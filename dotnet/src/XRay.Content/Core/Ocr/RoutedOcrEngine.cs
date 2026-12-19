@@ -4,8 +4,8 @@ namespace XRay.Content.Core.Ocr;
 
 /// <summary>
 /// <see cref="OcrEngineKind.MynaWithPaddleOcrVL"/>: Myna reads and classifies every image, and an
-/// image its page-type model calls a table or form page, or handwriting, is read again by
-/// PaddleOCR-VL, which reads those better at many times the cost.
+/// image MynaOCR's measured routing table (<see cref="PageRouting"/>) sends to PaddleOCR-VL —
+/// handwriting, and photos dense with text (receipts, photographed pages) — is read again by it.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -14,11 +14,14 @@ namespace XRay.Content.Core.Ocr;
 /// nothing. Only the Myna half can make the pass unavailable.
 /// </para>
 /// <para>
-/// The categories are <see cref="PageClassifier"/>'s, from the page-type model's verdict checked
-/// against Myna's reading. <c>Mixed</c> — the classifier unsure — keeps Myna's reading: in this
-/// pass every image is recognised, figures and screenshots included, and sending each one the
-/// classifier is unsure of to a recognizer that takes a minute a page would cost more than it
-/// gains.
+/// Two departures from <see cref="PageRouting"/>, both because this pass has no third engine and
+/// reads every figure. <c>Photo</c> (a scene) stays with Myna: its recommended engine, Florence-2,
+/// is not part of this package, and PaddleOCR-VL reads scenes no better than Myna (Total-Text
+/// word F1 0.185 against 0.141). <c>Mixed</c> stays with Myna too: in a document's figures and
+/// screenshots most unsure verdicts are pictures with little text, and sending each to a
+/// recognizer that takes a minute a page would cost more than it gains; <c>PageRouting</c> sends
+/// it on because on whole scanned pages it means a page Myna read poorly. Table pages stay with
+/// Myna as the table recommends, with SLANet's structure (<see cref="MynaOcrEngine"/>).
 /// </para>
 /// </remarks>
 internal sealed class RoutedOcrEngine : IOcrEngine
@@ -33,16 +36,17 @@ internal sealed class RoutedOcrEngine : IOcrEngine
         _paddle = new PaddleOcrEngine(options);
     }
 
-    /// <summary>The categories PaddleOCR-VL reads instead of Myna.</summary>
-    private static bool ForPaddle(PageCategory category) =>
-        category is PageCategory.TableOrComplex or PageCategory.Handwritten;
+    /// <summary>Whether PaddleOCR-VL reads a page of this category instead of Myna.</summary>
+    private static bool ForPaddle(PageClassification classification) =>
+        classification.Category != PageCategory.Mixed
+        && PageRouting.Recommend(classification).Engine == OcrEngine.PaddleOcrVL;
 
     public OcrImageResult Recognize(ReadOnlySpan<byte> imageBytes, CancellationToken cancellationToken = default)
     {
         if (_myna.Read(imageBytes, cancellationToken) is not { } page) return OcrImageResult.Empty;
 
         var mine = _myna.Render(page);
-        if (_paddleUnavailable || !ForPaddle(PageClassifier.Classify(page).Category)) return mine;
+        if (_paddleUnavailable || !ForPaddle(PageClassifier.Classify(page, PageClassifierOptions.Default))) return mine;
 
         try
         {

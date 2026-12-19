@@ -163,7 +163,7 @@ The recognizer is [MynaOCR](https://github.com/theolivenbaum/myna-ocr/tree/main/
 `MynaOCR.Models` (embedded, 53 MB) or set `OcrOptions.MynaModelDirectory`. `OcrEngineKind.PaddleOcrVL`
 selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/) (a checkpoint at
 `OcrOptions.ModelDirectory`), and `MynaWithPaddleOcrVL` sends the images Myna classifies as
-tables, forms or handwriting to PaddleOCR-VL. Turning OCR on loads SkiaSharp and PDFium; a caller
+handwriting or photographed documents to PaddleOCR-VL. Turning OCR on loads SkiaSharp and PDFium; a caller
 that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
 
 ## Links

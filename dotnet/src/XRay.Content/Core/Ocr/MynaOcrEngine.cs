@@ -62,7 +62,8 @@ internal sealed class MynaOcrEngine : IOcrEngine
         {
             // Resolving the folder is the part that can fail for want of models; the reader itself
             // opens each model on first use.
-            ModelLocator.Resolve(options);
+            string models = ModelLocator.Resolve(options);
+            options.SlaNet = HasSlaNet(models);
             _reader = new MynaOCR(options);
             return _reader;
         }
@@ -73,6 +74,18 @@ internal sealed class MynaOcrEngine : IOcrEngine
                 + "OcrOptions.MynaModelDirectory; nothing here downloads them.";
             throw new OcrUnavailableException(_loadFailure, e);
         }
+    }
+
+    /// <summary>
+    /// Whether SLANet_plus is in reach: in the model folder, or embedded in <c>MynaOCR.Models</c>. It gives
+    /// Myna's tables their structure for ~0.1 s a table and costs nothing on a page without one; the
+    /// released model folder alone does not carry it, and a reader asked for it without it fails to load.
+    /// </summary>
+    private static bool HasSlaNet(string models)
+    {
+        if (File.Exists(Path.Combine(models, "slanet_plus.onnx"))) return true;
+        using var embedded = ModelLocator.EmbeddedStream("slanet_plus.onnx");
+        return embedded is not null;
     }
 
     /// <summary>

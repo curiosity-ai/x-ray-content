@@ -69,9 +69,10 @@ public enum OcrEngineKind
     PaddleOcrVL = 1,
 
     /// <summary>
-    /// Myna reads and classifies every image; one its page-type model calls a table or form page
-    /// or handwriting is read again by PaddleOCR-VL. Myna's reading stands when PaddleOCR-VL is not
-    /// installed, fails, or reads nothing.
+    /// Myna reads and classifies every image; one MynaOCR's routing table sends to PaddleOCR-VL
+    /// (handwriting, a receipt or a photographed page) is read again by it. Table pages stay with
+    /// Myna, with SLANet's structure. Myna's reading stands when PaddleOCR-VL is not installed,
+    /// fails, or reads nothing.
     /// </summary>
     MynaWithPaddleOcrVL = 2,
 }

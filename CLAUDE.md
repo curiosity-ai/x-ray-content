@@ -612,7 +612,16 @@ picks it, and the rest of the pass does not know which one ran.
 |---|---|---|
 | `Myna` | `MynaOcrEngine` | MynaOCR: layout, tables, formulas, 26 scripts; ~1-3 s a page on a CPU. Models from the `MynaOCR.Models` package (embedded, extracted once to a cache folder) when the application references it, else `MynaModelDirectory`. |
 | `PaddleOcrVL` | `PaddleOcrEngine` | PaddleOCR-VL 1.6: a 0.9B vision-language model, better on handwriting and complex tables, tens of seconds to minutes a page; a 2 GB checkpoint at `ModelDirectory` or in PaddleOCR's cache. |
-| `MynaWithPaddleOcrVL` | `RoutedOcrEngine` | Myna reads and classifies every image (its page-type model, checked by `PageClassifier`); an image classified `TableOrComplex` or `Handwritten` is read again by PaddleOCR-VL. Myna's reading stands when PaddleOCR-VL's checkpoint is missing (one warning per document, through `OcrImageResult.Warning`), when it fails, or when it reads nothing. `Mixed` stays with Myna: this pass reads every figure, and the classifier's unsure pages are mostly figures. |
+| `MynaWithPaddleOcrVL` | `RoutedOcrEngine` | Myna reads and classifies every image (its page-type model, checked by `PageClassifier` with `PageClassifierOptions.Default`) and MynaOCR's measured routing table, `PageRouting`, decides: `Handwritten` and `DocumentPhoto` (receipts, photographed pages) are read again by PaddleOCR-VL; `PrintedText` and `TableOrComplex` stay with Myna. Myna's reading stands when PaddleOCR-VL's checkpoint is missing (one warning per document, through `OcrImageResult.Warning`), when it fails, or when it reads nothing. |
+
+Two departures from `PageRouting`, both because this pass has no third engine and reads every figure:
+`Photo` (a scene) stays with Myna, since its recommended engine, Florence-2, is not part of this package
+and PaddleOCR-VL reads scenes no better (Total-Text word F1 0.185 against Myna's 0.141); and `Mixed`
+stays with Myna, since among a document's figures and screenshots an unsure verdict is mostly a picture
+with little text, where `PageRouting` sends it on because on whole scanned pages it means a page Myna
+read poorly. `PageRouting`'s figures (myna-ocr `dotnet/tools/routing/README.md`): handwriting 0.859
+PaddleOCR-VL against 0.373 Myna; receipts 0.890 against 0.636; forms 0.886 Myna against 0.877; pages with
+tables 0.948 against 0.930 in words, but TEDS 0.44 against 0.95 in structure.
 
 - **This package references `MynaOCR`, not `MynaOCR.Models`.** The models are 53 MB, and every
   consumer of X-Ray.Content would carry them whether or not it turns OCR on. An application that
@@ -621,15 +630,15 @@ picks it, and the rest of the pass does not know which one ran.
 - **Model sessions are shared across documents.** `MynaOcrEngine` builds its reader on the first
   recognition (no work, no weights) over one process-wide `ModelProvider { ShareSessions = true }`,
   so each model file is parsed once per process rather than once per document.
+- **SLANet is on whenever its model is in reach** (`MynaOCR.Models` embeds it; a downloaded model
+  folder does not carry it): Myna's tables get SLANet_plus's rows, columns and spans for ~0.1 s a table,
+  and a page without a table pays nothing. Without it the reader would fail to load, so it is checked.
 - **Myna's markdown is its PaddleOCR-style markdown, not pretty** (`MarkdownOptions.Pretty = false`),
   for the same reason as PaddleOCR-VL's; its plain lines are its blocks' text, a table written as a
   bare HTML table so `OcrTables` turns it into a `Table` like PaddleOCR-VL's.
 - **A Myna recognition cannot be interrupted.** `ConvertImage` takes no token, so
   `PerImageTimeout` and a cancellation are checked before it; a page costs seconds, not minutes,
   so that is the latency. PaddleOCR-VL's is cancelled between blocks.
-- **The `MynaOCR` package has to carry a net10.0 build.** This package is net10.0, and the myna-ocr
-  repository builds net11.0 by default; it compiles for net10.0 unchanged, so its packages need
-  `<TargetFrameworks>net10.0;net11.0</TargetFrameworks>`.
 
 ### The three modes
 

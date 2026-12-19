@@ -178,8 +178,8 @@ page on a CPU. Its models are not in this package; reference `MynaOCR.Models` (t
 folder, embedded) or point `OcrOptions.MynaModelDirectory` at a model folder.
 `OcrEngineKind.PaddleOcrVL` selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/)
 instead (a 2 GB checkpoint at `OcrOptions.ModelDirectory`, minutes a page), and
-`MynaWithPaddleOcrVL` has Myna read every image and PaddleOCR-VL re-read the ones Myna's page-type
-model calls tables, forms or handwriting. Enabling OCR loads SkiaSharp, and PDFium to rasterise
+`MynaWithPaddleOcrVL` has Myna read every image and PaddleOCR-VL re-read the ones Myna classifies as
+handwriting or photographed documents. Enabling OCR loads SkiaSharp, and PDFium to rasterise
 scanned pages; a caller that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
 
 ## Repository layout

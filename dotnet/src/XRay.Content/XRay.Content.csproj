@@ -34,7 +34,7 @@
          Its core takes no dependencies, so this keeps extraction pure managed. -->
     <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.10.7019</XRayPsdVersion>
     <!-- The MynaOCR version the OCR pass builds against (published from theolivenbaum/myna-ocr). -->
-    <MynaOcrVersion Condition="'$(MynaOcrVersion)' == ''">26.12.1</MynaOcrVersion>
+    <MynaOcrVersion Condition="'$(MynaOcrVersion)' == ''">26.12.2</MynaOcrVersion>
   </PropertyGroup>
 
   <ItemGroup>
