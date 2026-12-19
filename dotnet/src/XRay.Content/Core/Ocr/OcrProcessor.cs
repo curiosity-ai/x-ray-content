@@ -33,8 +33,8 @@ internal static class OcrProcessor
     /// <param name="mimeType">The document's MIME type.</param>
     /// <param name="config">Extraction settings, including <see cref="OcrOptions"/>.</param>
     /// <param name="engineFactory">
-    /// Builds the recognizer. Injected so the flow can be tested without a multi-gigabyte
-    /// checkpoint; production passes null and gets <see cref="PaddleOcrEngine"/>.
+    /// Builds the recognizer. Injected so the flow can be tested without models; production
+    /// passes null and gets the engine <see cref="OcrOptions.Engine"/> names.
     /// </param>
     public static void Process(
         InternalDocument doc,
@@ -62,7 +62,7 @@ internal static class OcrProcessor
         IOcrEngine? engine = null;
         try
         {
-            engine = (engineFactory ?? (o => new PaddleOcrEngine(o)))(options);
+            engine = (engineFactory ?? CreateEngine)(options);
             int recognized = 0;
 
             if (pdfBytes is not null)
@@ -91,6 +91,14 @@ internal static class OcrProcessor
     }
 
     private const string PdfMime = "application/pdf";
+
+    /// <summary>The recognizer <see cref="OcrOptions.Engine"/> names.</summary>
+    private static IOcrEngine CreateEngine(OcrOptions options) => options.Engine switch
+    {
+        OcrEngineKind.PaddleOcrVL => new PaddleOcrEngine(options),
+        OcrEngineKind.MynaWithPaddleOcrVL => new RoutedOcrEngine(options),
+        _ => new MynaOcrEngine(options),
+    };
 
     /// <summary>
     /// The pages a scan detector flagged, read off the PDF metadata the extractor already
@@ -332,6 +340,7 @@ internal static class OcrProcessor
         try
         {
             result = engine.Recognize(bytes, timeout.Token);
+            if (result.Warning is { } warning) Warn(doc, warning);
             return true;
         }
         catch (OcrUnavailableException e)

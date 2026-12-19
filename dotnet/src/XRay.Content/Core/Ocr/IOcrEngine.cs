@@ -13,6 +13,12 @@ public readonly record struct OcrImageResult(string Text, int Blocks)
 
     /// <summary>Whether there is anything worth putting in the document.</summary>
     public bool HasText => Text.Length > 0;
+
+    /// <summary>
+    /// Something the caller should hear about although the image was read — a second recognizer
+    /// that was asked for and could not run, say. Recorded as a processing warning.
+    /// </summary>
+    public string? Warning { get; init; }
 }
 
 /// <summary>

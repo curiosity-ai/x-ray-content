@@ -155,12 +155,16 @@ var config = new ExtractionConfig
 
 `ScanOnly` recognises the PDF pages a scan detector flags; `AllImages` also reads every
 embedded image and inserts its text inline after the image it came from. OCR is additive —
-native text is never replaced — and never fatal: a missing checkpoint or an undecodable image
+native text is never replaced — and never fatal: missing models or an undecodable image
 becomes a `ProcessingWarning`, not an exception.
 
-Turning it on loads [PaddleOCR](https://github.com/curiosity-ai/PaddleOCR/), which brings
-SkiaSharp and PDFium. A caller that never sets `Ocr` loads neither. Nothing is downloaded on
-your behalf: point `OcrOptions.ModelDirectory` at a checkpoint you already have.
+The recognizer is [MynaOCR](https://github.com/theolivenbaum/myna-ocr/tree/main/dotnet) unless
+`OcrOptions.Engine` says otherwise. Its models are not in this package: reference
+`MynaOCR.Models` (embedded, 53 MB) or set `OcrOptions.MynaModelDirectory`. `OcrEngineKind.PaddleOcrVL`
+selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/) (a checkpoint at
+`OcrOptions.ModelDirectory`), and `MynaWithPaddleOcrVL` sends the images Myna classifies as
+tables, forms or handwriting to PaddleOCR-VL. Turning OCR on loads SkiaSharp and PDFium; a caller
+that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
 
 ## Links
 

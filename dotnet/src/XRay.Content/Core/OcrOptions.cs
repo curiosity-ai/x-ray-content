@@ -52,18 +52,55 @@ public enum OcrTextFormat
 }
 
 /// <summary>
+/// Which recognizer reads the images.
+/// </summary>
+public enum OcrEngineKind
+{
+    /// <summary>
+    /// Myna OCR (<c>MynaOCR</c>): layout, tables, formulas and 26 scripts in a few hundred
+    /// milliseconds to a couple of seconds a page on a CPU, from a 53 MB model folder. The default.
+    /// </summary>
+    Myna = 0,
+
+    /// <summary>
+    /// PaddleOCR-VL (<c>PaddleOCR</c>): a 0.9B vision-language model that reads handwriting and
+    /// complex tables better, at tens of seconds to minutes a page and a 2 GB checkpoint.
+    /// </summary>
+    PaddleOcrVL = 1,
+
+    /// <summary>
+    /// Myna reads and classifies every image; one its page-type model calls a table or form page
+    /// or handwriting is read again by PaddleOCR-VL. Myna's reading stands when PaddleOCR-VL is not
+    /// installed, fails, or reads nothing.
+    /// </summary>
+    MynaWithPaddleOcrVL = 2,
+}
+
+/// <summary>
 /// Settings for the optional OCR pass.
 /// </summary>
 /// <remarks>
-/// The recognizer is PaddleOCR-VL, which needs a model checkpoint on disk. Nothing here
-/// downloads it: <see cref="ModelDirectory"/> names where it already is, and OCR reports a
-/// processing warning and leaves the document's native text alone when it is not there. An
-/// extraction call should not be able to start a multi-gigabyte download as a side effect.
+/// The recognizer is Myna OCR unless <see cref="Engine"/> says otherwise. Its models come from
+/// the <c>MynaOCR.Models</c> package when the application references it, or from
+/// <see cref="MynaModelDirectory"/>; PaddleOCR-VL needs its checkpoint on disk
+/// (<see cref="ModelDirectory"/>). Nothing here downloads either: OCR reports a processing warning
+/// and leaves the document's native text alone when the models are not there. An extraction call
+/// should not be able to start a download as a side effect.
 /// </remarks>
 public sealed class OcrOptions
 {
     /// <summary>When the pass runs. Defaults to <see cref="OcrMode.Disabled"/>.</summary>
     public OcrMode Mode { get; set; } = OcrMode.Disabled;
+
+    /// <summary>Which recognizer reads the images. Defaults to <see cref="OcrEngineKind.Myna"/>.</summary>
+    public OcrEngineKind Engine { get; set; } = OcrEngineKind.Myna;
+
+    /// <summary>
+    /// Directory holding the Myna OCR model folder (<c>myna-ocr download --models DIR</c>). When
+    /// null, the models embedded in the <c>MynaOCR.Models</c> package are used if the application
+    /// references it.
+    /// </summary>
+    public string? MynaModelDirectory { get; set; }
 
     /// <summary>
     /// Directory holding the PaddleOCR-VL checkpoint. When null, the recognizer looks in the
@@ -147,6 +184,8 @@ public sealed class OcrOptions
     internal OcrOptions WithTextFormat(OcrTextFormat format) => new()
     {
         Mode = Mode,
+        Engine = Engine,
+        MynaModelDirectory = MynaModelDirectory,
         ModelDirectory = ModelDirectory,
         LayoutModelDirectory = LayoutModelDirectory,
         Dpi = Dpi,

@@ -2476,6 +2476,10 @@ Requested feature, not upstream parity. Recorded as a deviation in `../CLAUDE.md
       corrected: it claimed "No native dependencies", which these packages make false.
       They bring SkiaSharp and PDFium transitively, which is why the feature is off by default
       and why this breaks the "pure managed" convention in `../CLAUDE.md`.
+- [x] **`Core/Ocr/MynaOcrEngine.cs`, `RoutedOcrEngine.cs`** (added 2026-12) — MynaOCR as the
+      default engine (`OcrOptions.Engine`), PaddleOCR-VL selectable, and `MynaWithPaddleOcrVL`
+      (Myna reads and classifies; tables, forms and handwriting go to PaddleOCR-VL, Myna's reading
+      the fallback). Myna's models come from `MynaOCR.Models` or `MynaModelDirectory`.
 - [x] **`OcrProcessorTests.cs`** — 16 tests through a fake recognizer. Thirteen mutations of
       `OcrProcessor` were applied one at a time and each watched to fail a specific test.
       The first pass found one hole: the `Disabled` test used an image document, which the later
