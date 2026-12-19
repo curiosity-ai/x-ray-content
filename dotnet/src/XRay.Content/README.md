@@ -158,11 +158,11 @@ embedded image and inserts its text inline after the image it came from. OCR is 
 native text is never replaced — and never fatal: missing models or an undecodable image
 becomes a `ProcessingWarning`, not an exception.
 
-The recognizer is [MynaOCR](https://github.com/theolivenbaum/myna-ocr/tree/main/dotnet) unless
+The recognizer is [NanoOCR](https://github.com/curiosity-ai/nano-ocr) unless
 `OcrOptions.Engine` says otherwise. Its models are not in this package: reference
-`MynaOCR.Models` (embedded, 53 MB) or set `OcrOptions.MynaModelDirectory`. `OcrEngineKind.PaddleOcrVL`
+`NanoOCR.Models` (embedded, 53 MB) or set `OcrOptions.NanoOcrModelDirectory`. `OcrEngineKind.PaddleOcrVL`
 selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/) (a checkpoint at
-`OcrOptions.ModelDirectory`), and `MynaWithPaddleOcrVL` sends the images Myna classifies as
+`OcrOptions.ModelDirectory`), and `NanoOcrWithPaddleOcrVL` sends the images NanoOCR classifies as
 handwriting or photographed documents to PaddleOCR-VL. Turning OCR on loads SkiaSharp and PDFium; a caller
 that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
 

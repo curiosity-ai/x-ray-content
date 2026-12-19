@@ -660,32 +660,32 @@ public sealed class OcrProcessorTests
     }
     // ── Engines ───────────────────────────────────────────────────────────────
 
-    /// <summary>Myna is the engine a caller gets by turning OCR on, and a resolved copy keeps
+    /// <summary>NanoOCR is the engine a caller gets by turning OCR on, and a resolved copy keeps
     /// the engine settings the caller chose.</summary>
     [Fact]
-    public void MynaIsTheDefaultEngineAndTheCopyKeepsTheEngineSettings()
+    public void NanoOcrIsTheDefaultEngineAndTheCopyKeepsTheEngineSettings()
     {
-        Assert.Equal(OcrEngineKind.Myna, new OcrOptions().Engine);
+        Assert.Equal(OcrEngineKind.NanoOcr, new OcrOptions().Engine);
 
         var configured = new OcrOptions
         {
             Mode = OcrMode.AllImages,
-            Engine = OcrEngineKind.MynaWithPaddleOcrVL,
-            MynaModelDirectory = "/models/myna",
+            Engine = OcrEngineKind.NanoOcrWithPaddleOcrVL,
+            NanoOcrModelDirectory = "/models/nano-ocr",
         };
         var copy = configured.WithTextFormat(OcrTextFormat.Markdown);
 
-        Assert.Equal(OcrEngineKind.MynaWithPaddleOcrVL, copy.Engine);
-        Assert.Equal("/models/myna", copy.MynaModelDirectory);
+        Assert.Equal(OcrEngineKind.NanoOcrWithPaddleOcrVL, copy.Engine);
+        Assert.Equal("/models/nano-ocr", copy.NanoOcrModelDirectory);
     }
 
     /// <summary>
-    /// The shipped default with no Myna models in reach is a warning, not a failure: this test
-    /// project references MynaOCR but not MynaOCR.Models, and the model folder named does not
+    /// The shipped default with no NanoOCR models in reach is a warning, not a failure: this test
+    /// project references NanoOCR but not NanoOCR.Models, and the model folder named does not
     /// exist, so the real engine has nothing to load.
     /// </summary>
     [Fact]
-    public void MynaWithoutModelsIsAWarningAndTheDocumentIsKept()
+    public void NanoOcrWithoutModelsIsAWarningAndTheDocumentIsKept()
     {
         var doc = DocumentWithImage();
         var config = new ExtractionConfig
@@ -693,7 +693,7 @@ public sealed class OcrProcessorTests
             Ocr = new OcrOptions
             {
                 Mode = OcrMode.AllImages,
-                MynaModelDirectory = Path.Combine(Path.GetTempPath(), "no-myna-models-here"),
+                NanoOcrModelDirectory = Path.Combine(Path.GetTempPath(), "no-nano-ocr-models-here"),
             },
         };
 

@@ -172,13 +172,13 @@ native text is never replaced — and **never fatal**: a missing checkpoint, an 
 image, or a recognition that outruns its timeout becomes a `ProcessingWarning`, not an
 exception. A document is not a failure for lacking OCR.
 
-The recognizer is [MynaOCR](https://github.com/theolivenbaum/myna-ocr/tree/main/dotnet) unless
+The recognizer is [NanoOCR](https://github.com/curiosity-ai/nano-ocr) unless
 `OcrOptions.Engine` says otherwise: layout, tables, formulas and 26 scripts in a second or two a
-page on a CPU. Its models are not in this package; reference `MynaOCR.Models` (the 53 MB model
-folder, embedded) or point `OcrOptions.MynaModelDirectory` at a model folder.
+page on a CPU. Its models are not in this package; reference `NanoOCR.Models` (the 53 MB model
+folder, embedded) or point `OcrOptions.NanoOcrModelDirectory` at a model folder.
 `OcrEngineKind.PaddleOcrVL` selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/)
 instead (a 2 GB checkpoint at `OcrOptions.ModelDirectory`, minutes a page), and
-`MynaWithPaddleOcrVL` has Myna read every image and PaddleOCR-VL re-read the ones Myna classifies as
+`NanoOcrWithPaddleOcrVL` has NanoOCR read every image and PaddleOCR-VL re-read the ones NanoOCR classifies as
 handwriting or photographed documents. Enabling OCR loads SkiaSharp, and PDFium to rasterise
 scanned pages; a caller that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
 

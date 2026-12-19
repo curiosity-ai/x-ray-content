@@ -75,7 +75,7 @@ carries, which the packagers' note above is about:
 
 | Package | License | Brings |
 |---|---|---|
-| `MynaOCR` 26.12.3 | Apache-2.0 | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
+| `NanoOCR` 26.12.4 | Apache-2.0 (code and the Myna OCR weights in `NanoOCR.Models`) | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
 | `PaddleOCR` 26.9.5517 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
 | `PaddleOCR.Pdf` 26.9.5517 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
 
@@ -89,8 +89,8 @@ for the same reason.
 
 Model weights are **not** redistributed: nothing in this repository or its
 package downloads or ships a checkpoint. `OcrOptions.ModelDirectory` and
-`OcrOptions.MynaModelDirectory` name where one already is, or the application references
-`MynaOCR.Models` (Apache-2.0) itself, so whoever stages them accepts their license.
+`OcrOptions.NanoOcrModelDirectory` name where one already is, or the application references
+`NanoOCR.Models` (Apache-2.0) itself, so whoever stages them accepts their license.
 
 ## X-Ray.Psd — not a derivative work
 

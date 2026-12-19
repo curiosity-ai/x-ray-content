@@ -96,8 +96,8 @@ internal static class OcrProcessor
     private static IOcrEngine CreateEngine(OcrOptions options) => options.Engine switch
     {
         OcrEngineKind.PaddleOcrVL => new PaddleOcrEngine(options),
-        OcrEngineKind.MynaWithPaddleOcrVL => new RoutedOcrEngine(options),
-        _ => new MynaOcrEngine(options),
+        OcrEngineKind.NanoOcrWithPaddleOcrVL => new RoutedOcrEngine(options),
+        _ => new NanoOcrEngine(options),
     };
 
     /// <summary>

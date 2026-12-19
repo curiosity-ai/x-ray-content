@@ -1,21 +1,21 @@
 using System.Net;
 using System.Text;
-using MynaOcr;
-using MynaOcr.Markdown;
-using MynaOcr.Onnx;
-using MynaOcr.Routing;
+using NanoOcr;
+using NanoOcr.Markdown;
+using NanoOcr.Onnx;
+using NanoOcr.Routing;
 
 namespace XRay.Content.Core.Ocr;
 
 /// <summary>
-/// The default recognizer: Myna OCR through the <c>MynaOCR</c> package — layout, tables,
+/// The default recognizer: NanoOCR (the C# port of Myna OCR, the <c>NanoOCR</c> package) — layout, tables,
 /// formulas and 26 scripts, on the CPU, in a few hundred milliseconds to a couple of seconds a page.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Its models are a 53 MB folder, not a checkpoint of gigabytes: they come from the
-/// <c>MynaOCR.Models</c> package when the application references it (extracted once to a cache
-/// folder), or from <see cref="OcrOptions.MynaModelDirectory"/>. Nothing here downloads them; with
+/// <c>NanoOCR.Models</c> package when the application references it (extracted once to a cache
+/// folder), or from <see cref="OcrOptions.NanoOcrModelDirectory"/>. Nothing here downloads them; with
 /// neither, the first recognition raises <see cref="OcrUnavailableException"/>.
 /// </para>
 /// <para>
@@ -25,32 +25,32 @@ namespace XRay.Content.Core.Ocr;
 /// <see cref="ModelProvider.ShareSessions"/> asks of them.
 /// </para>
 /// </remarks>
-internal sealed class MynaOcrEngine : IOcrEngine
+internal sealed class NanoOcrEngine : IOcrEngine
 {
     private static readonly ModelProvider SharedModels = new() { ShareSessions = true };
 
     private readonly OcrOptions _options;
     private readonly bool _classify;
-    private MynaOCR? _reader;
+    private NanoOCR? _reader;
     private string? _loadFailure;
 
     /// <param name="options">The pass's options.</param>
     /// <param name="classify">Run the page-type model on each page (<see cref="Read"/> then carries
     /// <see cref="PageClassification"/>), for <see cref="RoutedOcrEngine"/>.</param>
-    public MynaOcrEngine(OcrOptions options, bool classify = false)
+    public NanoOcrEngine(OcrOptions options, bool classify = false)
     {
         _options = options;
         _classify = classify;
     }
 
-    private MynaOCR EnsureReader()
+    private NanoOCR EnsureReader()
     {
         if (_reader is not null) return _reader;
         if (_loadFailure is not null) throw new OcrUnavailableException(_loadFailure);
 
-        var options = new MynaOcrOptions
+        var options = new NanoOcrOptions
         {
-            ModelDir = _options.MynaModelDirectory is { Length: > 0 } dir ? dir : null,
+            ModelDir = _options.NanoOcrModelDirectory is { Length: > 0 } dir ? dir : null,
             Provider = SharedModels,
             ClassifyPages = _classify,
             // What the table stages measured, for RoutedOcrEngine's table escalation: no model run.
@@ -66,21 +66,21 @@ internal sealed class MynaOcrEngine : IOcrEngine
             // opens each model on first use.
             string models = ModelLocator.Resolve(options);
             options.SlaNet = HasSlaNet(models);
-            _reader = new MynaOCR(options);
+            _reader = new NanoOCR(options);
             return _reader;
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             _loadFailure =
-                $"the Myna OCR models could not be found: {e.Message} Reference the MynaOCR.Models package or set "
-                + "OcrOptions.MynaModelDirectory; nothing here downloads them.";
+                $"the Myna OCR models could not be found: {e.Message} Reference the NanoOCR.Models package or set "
+                + "OcrOptions.NanoOcrModelDirectory; nothing here downloads them.";
             throw new OcrUnavailableException(_loadFailure, e);
         }
     }
 
     /// <summary>
-    /// Whether SLANet_plus is in reach: in the model folder, or embedded in <c>MynaOCR.Models</c>. It gives
-    /// Myna's tables their structure for ~0.1 s a table and costs nothing on a page without one; the
+    /// Whether SLANet_plus is in reach: in the model folder, or embedded in <c>NanoOCR.Models</c>. It gives
+    /// NanoOCR's tables their structure for ~0.1 s a table and costs nothing on a page without one; the
     /// released model folder alone does not carry it, and a reader asked for it without it fails to load.
     /// </summary>
     private static bool HasSlaNet(string models)

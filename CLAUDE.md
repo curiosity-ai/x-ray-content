@@ -585,16 +585,16 @@ pass**, `XRay.Content.Core.Ocr`, driven by `ExtractionConfig.Ocr`. Three things 
 deviation rather than a port:
 
 1. **Different engine family.** Upstream reaches for Tesseract, or candle-hosted VLMs
-   through `ort`. The port uses [MynaOCR](https://github.com/theolivenbaum/myna-ocr/tree/main/dotnet)
-   (`MynaOCR` on NuGet, `MynaOcr` assembly) by default, and
+   through `ort`. The port uses [NanoOCR](https://github.com/curiosity-ai/nano-ocr)
+   (`NanoOCR` on NuGet, `NanoOcr` assembly) by default, and
    [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/) (`PaddleOCR` on NuGet,
    `PaddleOcrSharp` assembly) on request — see [Engines](#engines). Two OCR engines never agree
    character-for-character, so **no golden fixture can compare OCR output across the two
    implementations.** Do not write one. The tests guard the *flow* — gating, placement,
    budgets, failure handling — not the recognition.
-2. **It breaks the "pure managed" convention.** `MynaOCR` and `PaddleOCR` bring SkiaSharp for
+2. **It breaks the "pure managed" convention.** `NanoOCR` and `PaddleOCR` bring SkiaSharp for
    image decoding, and `PaddleOCR.Pdf` brings PDFium (via `PDFtoImage`) for page rasterisation
-   (`MynaOCR` references PDFium too, for its own PDF reading, which this pass does not use).
+   (`NanoOCR` references PDFium too, for its own PDF reading, which this pass does not use).
    Both are native. This is exactly what the Conventions section forbids, and the reason
    the feature is **off by default**: a consumer that never sets `Ocr` never loads either.
    PDFium is not optional-in-principle — the port's PDF reader extracts text and geometry
@@ -605,38 +605,38 @@ deviation rather than a port:
 
 ### Engines
 
-`OcrOptions.Engine`, default `Myna`. Every engine is an `IOcrEngine`; `OcrProcessor.CreateEngine`
+`OcrOptions.Engine`, default `NanoOcr`. Every engine is an `IOcrEngine`; `OcrProcessor.CreateEngine`
 picks it, and the rest of the pass does not know which one ran.
 
 | Engine | Class | What it is |
 |---|---|---|
-| `Myna` | `MynaOcrEngine` | MynaOCR: layout, tables, formulas, 26 scripts; ~1-3 s a page on a CPU. Models from the `MynaOCR.Models` package (embedded, extracted once to a cache folder) when the application references it, else `MynaModelDirectory`. |
+| `NanoOcr` | `NanoOcrEngine` | NanoOCR (the C# port of Myna OCR): layout, tables, formulas, 26 scripts; ~1-3 s a page on a CPU. Models from the `NanoOCR.Models` package (embedded, extracted once to a cache folder) when the application references it, else `NanoOcrModelDirectory`. |
 | `PaddleOcrVL` | `PaddleOcrEngine` | PaddleOCR-VL 1.6: a 0.9B vision-language model, better on handwriting and complex tables, tens of seconds to minutes a page; a 2 GB checkpoint at `ModelDirectory` or in PaddleOCR's cache. |
-| `MynaWithPaddleOcrVL` | `RoutedOcrEngine` | Myna reads and classifies every image (its page-type model, checked by `PageClassifier` with `PageClassifierOptions.Default`) and MynaOCR's measured routing table, `PageRouting`, decides: `Handwritten` and `DocumentPhoto` (receipts, photographed pages) are read again by PaddleOCR-VL; `PrintedText` and `TableOrComplex` stay with Myna unless `TableEscalation` scores one of the image's tables as likely read wrong or missed (`PageRouting.Recommend(RoutedPage, TableEscalationOptions.Default)`: 72% of the table-structure gain for 38% of those pages; the reader runs with `TableQuality`, which costs no model run). Myna's reading stands when PaddleOCR-VL's checkpoint is missing (one warning per document, through `OcrImageResult.Warning`), when it fails, or when it reads nothing. |
+| `NanoOcrWithPaddleOcrVL` | `RoutedOcrEngine` | NanoOCR reads and classifies every image (its page-type model, checked by `PageClassifier` with `PageClassifierOptions.Default`) and NanoOCR's measured routing table, `PageRouting`, decides: `Handwritten` and `DocumentPhoto` (receipts, photographed pages) are read again by PaddleOCR-VL; `PrintedText` and `TableOrComplex` stay with NanoOCR unless `TableEscalation` scores one of the image's tables as likely read wrong or missed (`PageRouting.Recommend(RoutedPage, TableEscalationOptions.Default)`: 72% of the table-structure gain for 38% of those pages; the reader runs with `TableQuality`, which costs no model run). NanoOCR's reading stands when PaddleOCR-VL's checkpoint is missing (one warning per document, through `OcrImageResult.Warning`), when it fails, or when it reads nothing. |
 
 Two departures from `PageRouting`, both because this pass has no third engine and reads every figure:
-`Photo` (a scene) stays with Myna, since its recommended engine, Florence-2, is not part of this package
-and PaddleOCR-VL reads scenes no better (Total-Text word F1 0.185 against Myna's 0.141); and `Mixed`
-stays with Myna, since among a document's figures and screenshots an unsure verdict is mostly a picture
-with little text, where `PageRouting` sends it on because on whole scanned pages it means a page Myna
-read poorly. `PageRouting`'s figures (myna-ocr `dotnet/tools/routing/README.md`): handwriting 0.859
-PaddleOCR-VL against 0.373 Myna; receipts 0.890 against 0.636; forms 0.886 Myna against 0.877; pages with
+`Photo` (a scene) stays with NanoOCR, since its recommended engine, Florence-2, is not part of this package
+and PaddleOCR-VL reads scenes no better (Total-Text word F1 0.185 against NanoOCR's 0.141); and `Mixed`
+stays with NanoOCR, since among a document's figures and screenshots an unsure verdict is mostly a picture
+with little text, where `PageRouting` sends it on because on whole scanned pages it means a page NanoOCR
+read poorly. `PageRouting`'s figures (nano-ocr's `tools/routing/README.md`): handwriting 0.859
+PaddleOCR-VL against 0.373 NanoOCR; receipts 0.890 against 0.636; forms 0.886 NanoOCR against 0.877; pages with
 tables 0.948 against 0.930 in words, but TEDS 0.44 against 0.95 in structure.
 
-- **This package references `MynaOCR`, not `MynaOCR.Models`.** The models are 53 MB, and every
+- **This package references `NanoOCR`, not `NanoOCR.Models`.** The models are 53 MB, and every
   consumer of X-Ray.Content would carry them whether or not it turns OCR on. An application that
-  wants them embedded adds the package (same version); without it or a model folder, Myna raises
+  wants them embedded adds the package (same version); without it or a model folder, NanoOCR raises
   `OcrUnavailableException` like a missing PaddleOCR-VL checkpoint does.
-- **Model sessions are shared across documents.** `MynaOcrEngine` builds its reader on the first
+- **Model sessions are shared across documents.** `NanoOcrEngine` builds its reader on the first
   recognition (no work, no weights) over one process-wide `ModelProvider { ShareSessions = true }`,
   so each model file is parsed once per process rather than once per document.
-- **SLANet is on whenever its model is in reach** (`MynaOCR.Models` embeds it; a downloaded model
-  folder does not carry it): Myna's tables get SLANet_plus's rows, columns and spans for ~0.1 s a table,
+- **SLANet is on whenever its model is in reach** (`NanoOCR.Models` embeds it; a downloaded model
+  folder does not carry it): NanoOCR's tables get SLANet_plus's rows, columns and spans for ~0.1 s a table,
   and a page without a table pays nothing. Without it the reader would fail to load, so it is checked.
-- **Myna's markdown is its PaddleOCR-style markdown, not pretty** (`MarkdownOptions.Pretty = false`),
+- **NanoOCR's markdown is its PaddleOCR-style markdown, not pretty** (`MarkdownOptions.Pretty = false`),
   for the same reason as PaddleOCR-VL's; its plain lines are its blocks' text, a table written as a
   bare HTML table so `OcrTables` turns it into a `Table` like PaddleOCR-VL's.
-- **A Myna recognition cannot be interrupted.** `ConvertImage` takes no token, so
+- **A NanoOCR recognition cannot be interrupted.** `ConvertImage` takes no token, so
   `PerImageTimeout` and a cancellation are checked before it; a page costs seconds, not minutes,
   so that is the latency. PaddleOCR-VL's is cancelled between blocks.
 
@@ -700,7 +700,7 @@ follows the extraction's own `OutputFormat`: markdown for `Markdown` and `Html` 
 reaches the text through the same markdown AST) and for `Djot` (whose renderer emits it as a
 verbatim block), plain lines for everything else. `PlainText` and `Markdown` override that.
 
-Markdown means the recognizer's own rendering — Myna's `OcrPage.Markdown` or PaddleOCR-VL's
+Markdown means the recognizer's own rendering — NanoOCR's `OcrPage.Markdown` or PaddleOCR-VL's
 `ParsedPage.ToMarkdown`, which is what makes a recognised heading a heading, a formula LaTeX and a
 table a table — asked for plain rather than
 the pipeline's "pretty" default, because those decorations are for a standalone page of HTML and
@@ -719,7 +719,7 @@ Two mechanics hold it together:
 ### Tables come back as tables, not as markup
 
 PaddleOCR-VL reads a table region as OTSL and its pipeline converts that to an HTML
-`<table>` (`OtslTable.ToHtml`), and Myna's markdown writes each table as one line of HTML, so a
+`<table>` (`OtslTable.ToHtml`), and NanoOCR's markdown writes each table as one line of HTML, so a
 recognition arrives as text with HTML tables embedded in it. Dropping that into a text element
 would make every output format wrong in its own way — Markdown emitting raw HTML where a pipe table belongs, plain text emitting the tags
 themselves.
@@ -779,8 +779,8 @@ Note this differs from `QrPostProcessor`, which runs after rendering.
   `Option` whose `None` means no image extraction. The extractors that already attach
   unconditionally (docx, rtf, epub, hwp, odf) are left alone: upstream gates them on the same
   flag, but retrofitting it here would *remove* images that callers already receive.
-- **Nothing downloads.** Myna's models come from the `MynaOCR.Models` package or
-  `OcrOptions.MynaModelDirectory`. `OcrOptions.ModelDirectory` (and `LayoutModelDirectory`) name
+- **Nothing downloads.** NanoOCR's models come from the `NanoOCR.Models` package or
+  `OcrOptions.NanoOcrModelDirectory`. `OcrOptions.ModelDirectory` (and `LayoutModelDirectory`) name
   where the PaddleOCR-VL checkpoint already is; absent those, PaddleOCR's own cache root is
   consulted so a cache warmed out of band works unconfigured. Missing models raise
   `OcrUnavailableException` — the pass will not pull models as a side effect of an
@@ -810,7 +810,7 @@ a hand-built document has whatever images the test gave it, which is precisely w
 pass. Keep that one end to end.
 
 The recognizers themselves are exercised by hand, against the real models, because nothing else
-can. For Myna, a console app referencing the project and `MynaOCR.Models` is all it takes (a scanned
+can. For NanoOCR, a console app referencing the project and `NanoOCR.Models` is all it takes (a scanned
 PDF with `ScanOnly`, an image with `AllImages`, in Markdown and Plain: ~3 s a page, tables arrive in
 `Tables`). For PaddleOCR-VL:
 
