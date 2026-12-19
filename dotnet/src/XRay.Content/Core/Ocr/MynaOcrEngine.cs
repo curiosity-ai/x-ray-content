@@ -53,6 +53,8 @@ internal sealed class MynaOcrEngine : IOcrEngine
             ModelDir = _options.MynaModelDirectory is { Length: > 0 } dir ? dir : null,
             Provider = SharedModels,
             ClassifyPages = _classify,
+            // What the table stages measured, for RoutedOcrEngine's table escalation: no model run.
+            TableQuality = _classify,
             // A standalone page of HTML wants PaddleOCR's styled tables and centred captions; this
             // text is spliced into a document being rendered, next to markdown its own extractors wrote.
             Markdown = MarkdownOptions.Default with { Pretty = false },

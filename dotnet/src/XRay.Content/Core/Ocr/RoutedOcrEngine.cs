@@ -1,3 +1,4 @@
+using MynaOcr;
 using MynaOcr.Routing;
 
 namespace XRay.Content.Core.Ocr;
@@ -20,8 +21,11 @@ namespace XRay.Content.Core.Ocr;
 /// word F1 0.185 against 0.141). <c>Mixed</c> stays with Myna too: in a document's figures and
 /// screenshots most unsure verdicts are pictures with little text, and sending each to a
 /// recognizer that takes a minute a page would cost more than it gains; <c>PageRouting</c> sends
-/// it on because on whole scanned pages it means a page Myna read poorly. Table pages stay with
-/// Myna as the table recommends, with SLANet's structure (<see cref="MynaOcrEngine"/>).
+/// it on because on whole scanned pages it means a page Myna read poorly. A page Myna keeps (printed
+/// text, tables) is still read again when <see cref="TableEscalation"/> scores one of its tables as
+/// likely read wrong or likely missed, the same rule <c>PageRouting.Recommend(RoutedPage,
+/// TableEscalationOptions)</c> applies: on 115 OmniDocBench pages it recovers 72% of the table
+/// structure PaddleOCR-VL would add by re-reading 38% of those pages.
 /// </para>
 /// </remarks>
 internal sealed class RoutedOcrEngine : IOcrEngine
@@ -36,17 +40,17 @@ internal sealed class RoutedOcrEngine : IOcrEngine
         _paddle = new PaddleOcrEngine(options);
     }
 
-    /// <summary>Whether PaddleOCR-VL reads a page of this category instead of Myna.</summary>
-    private static bool ForPaddle(PageClassification classification) =>
-        classification.Category != PageCategory.Mixed
-        && PageRouting.Recommend(classification).Engine == OcrEngine.PaddleOcrVL;
+    /// <summary>Whether PaddleOCR-VL reads this page instead of Myna.</summary>
+    private static bool ForPaddle(OcrPage page, PageClassification classification) =>
+        classification.Category is not (PageCategory.Mixed or PageCategory.Photo)
+        && PageRouting.Recommend(new RoutedPage(page, classification), TableEscalationOptions.Default).Engine == OcrEngine.PaddleOcrVL;
 
     public OcrImageResult Recognize(ReadOnlySpan<byte> imageBytes, CancellationToken cancellationToken = default)
     {
         if (_myna.Read(imageBytes, cancellationToken) is not { } page) return OcrImageResult.Empty;
 
         var mine = _myna.Render(page);
-        if (_paddleUnavailable || !ForPaddle(PageClassifier.Classify(page, PageClassifierOptions.Default))) return mine;
+        if (_paddleUnavailable || !ForPaddle(page, PageClassifier.Classify(page, PageClassifierOptions.Default))) return mine;
 
         try
         {

@@ -75,7 +75,7 @@ carries, which the packagers' note above is about:
 
 | Package | License | Brings |
 |---|---|---|
-| `MynaOCR` 26.12.2 | Apache-2.0 | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
+| `MynaOCR` 26.12.3 | Apache-2.0 | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
 | `PaddleOCR` 26.9.5517 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
 | `PaddleOCR.Pdf` 26.9.5517 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
 
