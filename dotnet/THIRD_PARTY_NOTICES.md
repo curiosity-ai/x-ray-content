@@ -75,8 +75,9 @@ carries, which the packagers' note above is about:
 
 | Package | License | Brings |
 |---|---|---|
-| `PaddleOCR` 26.8.4668 | Apache-2.0 | the recognizer; SkiaSharp (MIT) transitively |
-| `PaddleOCR.Pdf` 26.8.4668 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
+| `NanoOCR` 26.12.9637 | Apache-2.0 (code and the Myna OCR weights in `NanoOCR.Models`) | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
+| `PaddleOCR` 26.9.5517 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
+| `PaddleOCR.Pdf` 26.9.5517 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
 
 Two consequences worth stating plainly. **Native binaries** now reach a consumer
 who restores the package — SkiaSharp's and PDFium's — which is the trade-off the
@@ -87,8 +88,9 @@ dependencies as well as derived files. That declaration is still left as it is,
 for the same reason.
 
 Model weights are **not** redistributed: nothing in this repository or its
-package downloads or ships a checkpoint. `OcrOptions.ModelDirectory` names where
-one already is, so whoever stages it accepts its own license.
+package downloads or ships a checkpoint. `OcrOptions.ModelDirectory` and
+`OcrOptions.NanoOcrModelDirectory` name where one already is, or the application references
+`NanoOCR.Models` (Apache-2.0) itself, so whoever stages them accepts their license.
 
 ## X-Ray.Psd — not a derivative work
 

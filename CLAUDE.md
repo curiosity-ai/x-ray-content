@@ -585,13 +585,16 @@ pass**, `XRay.Content.Core.Ocr`, driven by `ExtractionConfig.Ocr`. Three things 
 deviation rather than a port:
 
 1. **Different engine family.** Upstream reaches for Tesseract, or candle-hosted VLMs
-   through `ort`. The port uses [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/)
-   (`PaddleOCR` on NuGet, `PaddleOcrSharp` assembly). Two OCR engines never agree
+   through `ort`. The port uses [NanoOCR](https://github.com/curiosity-ai/nano-ocr)
+   (`NanoOCR` on NuGet, `NanoOcr` assembly) by default, and
+   [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/) (`PaddleOCR` on NuGet,
+   `PaddleOcrSharp` assembly) on request — see [Engines](#engines). Two OCR engines never agree
    character-for-character, so **no golden fixture can compare OCR output across the two
    implementations.** Do not write one. The tests guard the *flow* — gating, placement,
    budgets, failure handling — not the recognition.
-2. **It breaks the "pure managed" convention.** `PaddleOCR` brings SkiaSharp for image
-   decoding, and `PaddleOCR.Pdf` brings PDFium (via `PDFtoImage`) for page rasterisation.
+2. **It breaks the "pure managed" convention.** `NanoOCR` and `PaddleOCR` bring SkiaSharp for
+   image decoding, and `PaddleOCR.Pdf` brings PDFium (via `PDFtoImage`) for page rasterisation
+   (`NanoOCR` references PDFium too, for its own PDF reading, which this pass does not use).
    Both are native. This is exactly what the Conventions section forbids, and the reason
    the feature is **off by default**: a consumer that never sets `Ocr` never loads either.
    PDFium is not optional-in-principle — the port's PDF reader extracts text and geometry
@@ -599,6 +602,43 @@ deviation rather than a port:
    could not work at all without a rasteriser.
 3. **Upstream's config shape is not mirrored.** `OcrOptions` is designed for this pass, not
    ported from `.reference/crates/xberg/src/core/config/`. Do not try to reconcile the two.
+
+### Engines
+
+`OcrOptions.Engine`, default `NanoOcr`. Every engine is an `IOcrEngine`; `OcrProcessor.CreateEngine`
+picks it, and the rest of the pass does not know which one ran.
+
+| Engine | Class | What it is |
+|---|---|---|
+| `NanoOcr` | `NanoOcrEngine` | NanoOCR (the C# port of Myna OCR): layout, tables, formulas, 26 scripts; ~1-3 s a page on a CPU. Models from the `NanoOCR.Models` package (embedded, extracted once to a cache folder) when the application references it, else `NanoOcrModelDirectory`. |
+| `PaddleOcrVL` | `PaddleOcrEngine` | PaddleOCR-VL 1.6: a 0.9B vision-language model, better on handwriting and complex tables, tens of seconds to minutes a page; a 2 GB checkpoint at `ModelDirectory` or in PaddleOCR's cache. |
+| `NanoOcrWithPaddleOcrVL` | `RoutedOcrEngine` | NanoOCR reads and classifies every image (its page-type model, checked by `PageClassifier` with `PageClassifierOptions.Default`) and NanoOCR's measured routing table, `PageRouting`, decides: `Handwritten` and `DocumentPhoto` (receipts, photographed pages) are read again by PaddleOCR-VL; `PrintedText` and `TableOrComplex` stay with NanoOCR unless `TableEscalation` scores one of the image's tables as likely read wrong or missed (`PageRouting.Recommend(RoutedPage, TableEscalationOptions.Default)`: 72% of the table-structure gain for 38% of those pages; the reader runs with `TableQuality`, which costs no model run). NanoOCR's reading stands when PaddleOCR-VL's checkpoint is missing (one warning per document, through `OcrImageResult.Warning`), when it fails, or when it reads nothing. |
+
+Two departures from `PageRouting`, both because this pass has no third engine and reads every figure:
+`Photo` (a scene) stays with NanoOCR, since its recommended engine, Florence-2, is not part of this package
+and PaddleOCR-VL reads scenes no better (Total-Text word F1 0.185 against NanoOCR's 0.141); and `Mixed`
+stays with NanoOCR, since among a document's figures and screenshots an unsure verdict is mostly a picture
+with little text, where `PageRouting` sends it on because on whole scanned pages it means a page NanoOCR
+read poorly. `PageRouting`'s figures (nano-ocr's `tools/routing/README.md`): handwriting 0.859
+PaddleOCR-VL against 0.373 NanoOCR; receipts 0.890 against 0.636; forms 0.886 NanoOCR against 0.877; pages with
+tables 0.948 against 0.930 in words, but TEDS 0.44 against 0.95 in structure.
+
+- **This package references `NanoOCR`, not `NanoOCR.Models`.** The models are 53 MB, and every
+  consumer of X-Ray.Content would carry them whether or not it turns OCR on. An application that
+  wants them embedded adds the package (same version); without it or a model folder, NanoOCR raises
+  `OcrUnavailableException` like a missing PaddleOCR-VL checkpoint does.
+- **Model sessions are shared across documents.** `NanoOcrEngine` builds its reader on the first
+  recognition (no work, no weights) over one process-wide `ModelProvider { ShareSessions = true }`,
+  so each model file is parsed once per process rather than once per document.
+- **SLANet is on whenever its model is in reach** (`NanoOCR.Models` embeds it; a downloaded model
+  folder does not carry it): NanoOCR's tables get SLANet_plus's rows, columns and spans for ~0.1 s a table,
+  and a page without a table pays nothing. Without it the reader would fail to load, so it is checked.
+- **NanoOCR's markdown is its PaddleOCR-style markdown, not pretty** (`MarkdownOptions.Pretty = false`),
+  for the same reason as PaddleOCR-VL's; its plain lines are its blocks' text, a table written as a
+  bare HTML table so `OcrTables` turns it into a `Table` like PaddleOCR-VL's.
+- **A NanoOCR recognition cannot be interrupted.** `ConvertImage` takes no token, so
+  `PerImageTimeout` and a cancellation are checked before it; a page costs seconds, not minutes,
+  so that is the latency. PaddleOCR-VL's is cancelled between blocks.
 
 ### The three modes
 
@@ -660,8 +700,9 @@ follows the extraction's own `OutputFormat`: markdown for `Markdown` and `Html` 
 reaches the text through the same markdown AST) and for `Djot` (whose renderer emits it as a
 verbatim block), plain lines for everything else. `PlainText` and `Markdown` override that.
 
-Markdown means the recognizer's own rendering — `ParsedPage.ToMarkdown`, which is what makes a
-recognised heading a heading, a formula LaTeX and a table a table — asked for plain rather than
+Markdown means the recognizer's own rendering — NanoOCR's `OcrPage.Markdown` or PaddleOCR-VL's
+`ParsedPage.ToMarkdown`, which is what makes a recognised heading a heading, a formula LaTeX and a
+table a table — asked for plain rather than
 the pipeline's "pretty" default, because those decorations are for a standalone page of HTML and
 this text is spliced into a document being rendered as markdown.
 
@@ -678,9 +719,9 @@ Two mechanics hold it together:
 ### Tables come back as tables, not as markup
 
 PaddleOCR-VL reads a table region as OTSL and its pipeline converts that to an HTML
-`<table>` (`OtslTable.ToHtml`), so a recognition arrives as text with HTML tables embedded in
-it. Dropping that into a text element would make every output format wrong in its own way —
-Markdown emitting raw HTML where a pipe table belongs, plain text emitting the tags
+`<table>` (`OtslTable.ToHtml`), and NanoOCR's markdown writes each table as one line of HTML, so a
+recognition arrives as text with HTML tables embedded in it. Dropping that into a text element
+would make every output format wrong in its own way — Markdown emitting raw HTML where a pipe table belongs, plain text emitting the tags
 themselves.
 
 `OcrTables.Split` therefore cuts a recognition into its text runs and its tables before any of
@@ -718,7 +759,7 @@ Note this differs from `QrPostProcessor`, which runs after rendering.
 ### Invariants worth not breaking
 
 - **Additive only.** Native text is never replaced. A page that already has text keeps it.
-- **Never fatal.** A missing checkpoint, an undecodable image, or a recognition that
+- **Never fatal.** Missing models, an undecodable image, or a recognition that
   outruns `PerImageTimeout` becomes a `ProcessingWarning` with source `"ocr"`; the document
   comes back intact. A document is not a failure for lacking OCR.
 - **No work, no weights.** What there is to recognise is computed before the engine is
@@ -738,10 +779,11 @@ Note this differs from `QrPostProcessor`, which runs after rendering.
   `Option` whose `None` means no image extraction. The extractors that already attach
   unconditionally (docx, rtf, epub, hwp, odf) are left alone: upstream gates them on the same
   flag, but retrofitting it here would *remove* images that callers already receive.
-- **Nothing downloads.** `OcrOptions.ModelDirectory` (and `LayoutModelDirectory`) name where
-  the checkpoint already is; absent those, PaddleOCR's own cache root is consulted so a
-  cache warmed out of band works unconfigured. A missing checkpoint raises
-  `OcrUnavailableException` — the pass will not pull gigabytes as a side effect of an
+- **Nothing downloads.** NanoOCR's models come from the `NanoOCR.Models` package or
+  `OcrOptions.NanoOcrModelDirectory`. `OcrOptions.ModelDirectory` (and `LayoutModelDirectory`) name
+  where the PaddleOCR-VL checkpoint already is; absent those, PaddleOCR's own cache root is
+  consulted so a cache warmed out of band works unconfigured. Missing models raise
+  `OcrUnavailableException` — the pass will not pull models as a side effect of an
   extraction call.
 - **Extraction output is unchanged with OCR off.** Everything the pass needs that an ordinary
   extraction does not — the image bytes above, above all — is gated on the mode, so the goldens
@@ -755,9 +797,9 @@ Note this differs from `QrPostProcessor`, which runs after rendering.
 
 ### Testing
 
-`IOcrEngine` exists so the flow is testable: the shipped recognizer needs a multi-gigabyte
-checkpoint, so `OcrProcessorTests` drives everything through a fake. Recognition quality is
-PaddleOCR's own business and is not re-tested here. Every assertion in that file has been
+`IOcrEngine` exists so the flow is testable: the shipped recognizers need models this test
+project does not carry, so `OcrProcessorTests` drives everything through a fake. Recognition
+quality is the engines' own business and is not re-tested here. Every assertion in that file has been
 mutation-proved — each behaviour above was reverted in turn and the corresponding test watched
 to fail.
 
@@ -767,7 +809,10 @@ a hand-built document has whatever images the test gave it, which is precisely w
 `AllImagesRecognisesAStandaloneImageFile` therefore runs the real `ImageExtractor` and then the
 pass. Keep that one end to end.
 
-The recognizer itself is exercised by hand, against the real checkpoint, because nothing else can:
+The recognizers themselves are exercised by hand, against the real models, because nothing else
+can. For NanoOCR, a console app referencing the project and `NanoOCR.Models` is all it takes (a scanned
+PDF with `ScanOnly`, an image with `AllImages`, in Markdown and Plain: ~3 s a page, tables arrive in
+`Tables`). For PaddleOCR-VL:
 
 ```sh
 # stage the checkpoints once (~2 GB), into the cache root the engine consults
@@ -775,10 +820,11 @@ The recognizer itself is exercised by hand, against the real checkpoint, because
 # then, from a console app referencing the project:
 #   new Extractor().Extract(ExtractInput.FromUri(path),
 #       new ExtractionConfig { OutputFormat = OutputFormat.Markdown,
-#                              Ocr = new OcrOptions { Mode = OcrMode.AllImages } })
+#                              Ocr = new OcrOptions { Mode = OcrMode.AllImages,
+#                                                     Engine = OcrEngineKind.PaddleOcrVL } })
 ```
 
-Measured on four cores: about 15 s for a single-line image, 80 s for a dense page with a table,
+PaddleOCR-VL, measured on four cores: about 15 s for a single-line image, 80 s for a dense page with a table,
 and roughly two minutes per page of a scan — which is why `PerImageTimeout` defaults to two
 minutes and why a caller with a page budget should set its own.
 

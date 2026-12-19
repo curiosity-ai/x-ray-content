@@ -658,4 +658,66 @@ public sealed class OcrProcessorTests
         Assert.False(config.NeedsImageData());
         Assert.Empty(new ImageExtractor().Extract(Png(), PngMime, config).Images);
     }
+    // ── Engines ───────────────────────────────────────────────────────────────
+
+    /// <summary>NanoOCR is the engine a caller gets by turning OCR on, and a resolved copy keeps
+    /// the engine settings the caller chose.</summary>
+    [Fact]
+    public void NanoOcrIsTheDefaultEngineAndTheCopyKeepsTheEngineSettings()
+    {
+        Assert.Equal(OcrEngineKind.NanoOcr, new OcrOptions().Engine);
+
+        var configured = new OcrOptions
+        {
+            Mode = OcrMode.AllImages,
+            Engine = OcrEngineKind.NanoOcrWithPaddleOcrVL,
+            NanoOcrModelDirectory = "/models/nano-ocr",
+        };
+        var copy = configured.WithTextFormat(OcrTextFormat.Markdown);
+
+        Assert.Equal(OcrEngineKind.NanoOcrWithPaddleOcrVL, copy.Engine);
+        Assert.Equal("/models/nano-ocr", copy.NanoOcrModelDirectory);
+    }
+
+    /// <summary>
+    /// The shipped default with no NanoOCR models in reach is a warning, not a failure: this test
+    /// project references NanoOCR but not NanoOCR.Models, and the model folder named does not
+    /// exist, so the real engine has nothing to load.
+    /// </summary>
+    [Fact]
+    public void NanoOcrWithoutModelsIsAWarningAndTheDocumentIsKept()
+    {
+        var doc = DocumentWithImage();
+        var config = new ExtractionConfig
+        {
+            Ocr = new OcrOptions
+            {
+                Mode = OcrMode.AllImages,
+                NanoOcrModelDirectory = Path.Combine(Path.GetTempPath(), "no-nano-ocr-models-here"),
+            },
+        };
+
+        OcrProcessor.Process(doc, Array.Empty<byte>(), PngMime, config);
+
+        var warning = Assert.Single(doc.ProcessingWarnings);
+        Assert.Equal("ocr", warning.Source);
+        Assert.Contains("Myna OCR models", warning.Message);
+        Assert.Equal(3, doc.Elements.Count);
+        Assert.False(doc.Metadata.OcrUsed);
+    }
+
+    /// <summary>An engine that read the image but has something to say about it (a second
+    /// recognizer that could not run) gets its text placed and its warning recorded.</summary>
+    [Fact]
+    public void AResultsWarningIsRecordedBesideItsText()
+    {
+        var doc = DocumentWithImage();
+        var engine = new FakeEngine(_ => new OcrImageResult("recognised text", 1) { Warning = "second reader missing" });
+
+        OcrProcessor.Process(doc, Array.Empty<byte>(), PngMime,
+            new ExtractionConfig { Ocr = new OcrOptions { Mode = OcrMode.AllImages } }, _ => engine);
+
+        Assert.Equal(new[] { "recognised text" }, OcrTexts(doc));
+        Assert.Equal("second reader missing", Assert.Single(doc.ProcessingWarnings).Message);
+    }
 }

@@ -33,6 +33,8 @@
            dotnet build dotnet/XRay.Content.sln -p:XRayPsdVersion=0.1.0-local -p:RestoreAdditionalProjectSources=<feed>
          Its core takes no dependencies, so this keeps extraction pure managed. -->
     <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.10.7019</XRayPsdVersion>
+    <!-- The NanoOCR version the OCR pass builds against (published from curiosity-ai/nano-ocr). -->
+    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9637</NanoOcrVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -75,6 +77,11 @@
          calls a four-argument overload that no longer exists, so a consumer whose graph resolves
          the newer package gets a MissingMethodException inside ScanOnly. OCR is never fatal here,
          so that surfaces as a processing warning and a scanned page that silently reads empty. -->
+    <!-- The default OCR engine (OcrOptions.Engine = NanoOCR). Its models are not referenced here: an
+         application that wants them embedded references NanoOCR.Models (53 MB of models) at the same
+         version, or points OcrOptions.NanoOcrModelDirectory at a model folder. Like PaddleOCR it loads
+         only once a caller turns OCR on. -->
+    <PackageReference Include="NanoOCR" Version="$(NanoOcrVersion)" />
     <PackageReference Include="PaddleOCR" Version="26.9.5517" />
     <PackageReference Include="PaddleOCR.Pdf" Version="26.9.5517" />
   </ItemGroup>
