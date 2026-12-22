@@ -37,7 +37,7 @@
          X-Ray.Psd and overridden the same way (-p:XRayCgmVersion). -->
     <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9777</XRayCgmVersion>
     <!-- The NanoOCR version the OCR pass builds against (published from curiosity-ai/nano-ocr). -->
-    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9637</NanoOcrVersion>
+    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9638</NanoOcrVersion>
   </PropertyGroup>
 
   <ItemGroup>

@@ -351,7 +351,7 @@ public class CancellationTests
     {
         // A zip holding a zip: the inner extraction passes no token of its own, so it only stops
         // if the outer one is still in force.
-        var inner = Zip(Enumerable.Range(0, 30_000).Select(i => ($"x{i}.txt", $"inner {i}")).ToArray());
+        var inner = Zip(Enumerable.Range(0, 120_000).Select(i => ($"x{i}.txt", $"inner {i}")).ToArray());
         var outer = Zip(("inner.zip", Encoding.Latin1.GetString(inner)));
         // Latin-1 round-trips bytes only for a Latin-1 aware writer; build the outer zip by bytes.
         using var ms = new MemoryStream();
