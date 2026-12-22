@@ -56,6 +56,17 @@ public sealed class PdfStructureContentTests
         Assert.Contains(texts, t => t.Contains("F \u00B7 d and the power is F \u00B7 v", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("а) в трета алинея датата се заменя", "а)")]
+    [InlineData("Ú. v. EÚ sa mení takto", "Ú.")]
+    public void AListLabelInAnyScriptIsWrittenOnce(string text, string label)
+    {
+        var item = PdfStructure.Build(new List<List<SegmentData>> { new() { Seg(text, 72, 700) } })!.Elements
+            .Single(e => e.Kind.Tag == ElementKindTag.ListItem);
+        Assert.Equal(text, item.TextWithSourceLabel);
+        Assert.Equal(text[(label.Length + 1)..], item.Text);
+    }
+
     [Fact]
     public void KoreanWordsKeepTheirSpaceAcrossALineBreak()
     {

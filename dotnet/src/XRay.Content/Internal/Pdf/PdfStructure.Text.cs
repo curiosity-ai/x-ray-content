@@ -92,7 +92,7 @@ public static partial class PdfStructure
             // ordinance is cross-referenced by printed clause number, so a synthesized sequence
             // position is not an acceptable substitute — "B." rendering as "1." renumbers the text.
             if (ordered && removedPrefixLen > 0)
-                builder.SetListItemSourceLabel(item, text[..removedPrefixLen].Trim());
+                builder.SetListItemSourceLabel(item, text[..(text.Length - normalized.Length)].Trim());
             return item;
         }
 
@@ -103,11 +103,99 @@ public static partial class PdfStructure
             return furniture;
         }
 
-        if (!PdfMathSentinels.In(text)) return builder.PushParagraph(text, annotations, page, bbox);
+        if (!PdfMathSentinels.In(text))
+        {
+            // TeX sets a formula in a math font and code in a typewriter face, whatever its relations read as.
+            bool typewriter = runs.Segments.TrueForAll(s => s.IsMonospace || string.IsNullOrWhiteSpace(s.Text));
+            var marks = typewriter ? null : MarkInlineMath(text, annotations);
+            if (marks is null) return builder.PushParagraph(text, annotations, page, bbox);
+            uint prose = builder.PushParagraph(marks.Value.Text, marks.Value.Annotations, page, bbox);
+            builder.MergeAttribute(prose, InternalElement.MarkdownPlainTextAttribute, text);
+            return prose;
+        }
         var (resolved, marked) = PdfMathSentinels.Resolve(text, annotations);
         uint paragraph = builder.PushParagraph(resolved, marked, page, bbox);
         KeepPlainSource(builder, paragraph, text, marked);
         return paragraph;
+    }
+
+    /// <summary>
+    /// Writes <c>$..$</c> around each formula a line of prose holds, with its scripts as TeX and a math
+    /// annotation over it, or null when there is none. Ports <c>push_text_with_inline_math</c>.
+    /// </summary>
+    internal static (string Text, List<TextAnnotation> Annotations)? MarkInlineMath(
+        string text, List<TextAnnotation> annotations)
+    {
+        if (text.Contains('$')) return null;
+        var spans = PdfInlineMath.Spans(text);
+        if (spans.Count == 0) return null;
+
+        var marked = new StringBuilder(text.Length + 2 * spans.Count);
+        var math = new List<TextAnnotation>();
+        // Where each formula was, and how much longer the text is behind it.
+        var moves = new List<(uint Start, uint End, uint Shift)>();
+        var inOrder = annotations.OrderBy(a => a.Start).ToList();
+        int copied = 0, first = 0;
+        uint source = 0, target = 0;
+        foreach (var (from, to) in spans)
+        {
+            uint start = source + (uint)Encoding.UTF8.GetByteCount(text.AsSpan(copied, from - copied));
+            uint end = start + (uint)Encoding.UTF8.GetByteCount(text.AsSpan(from, to - from));
+            target += start - source;
+            marked.Append(text, copied, from - copied);
+            copied = from;
+            source = start;
+
+            while (first < inOrder.Count && inOrder[first].End <= start) first++;
+            var touching = new List<TextAnnotation>();
+            for (int i = first; i < inOrder.Count && inOrder[i].Start < end; i++)
+                if (inOrder[i].End > start) touching.Add(inOrder[i]);
+            // Delimiters inside a run that begins or ends in the formula would interleave with its markers.
+            bool holds = touching.TrueForAll(a => (a.Start >= start && a.End <= end)
+                || (a.Start <= start && a.End >= end && a.Kind.Which is AnnotationKind.Tag.Bold or AnnotationKind.Tag.Italic));
+            var scripts = touching
+                .Where(a => a.Kind.Which is AnnotationKind.Tag.Superscript or AnnotationKind.Tag.Subscript)
+                .Select(a => new TextAnnotation { Start = a.Start - start, End = a.End - start, Kind = a.Kind })
+                .ToList();
+            if (!holds || PdfScripts.AsTex(text[from..to], scripts) is not { } tex) continue;
+
+            marked.Append('$').Append(tex).Append('$');
+            uint length = (uint)Utf8Len(tex) + 2;
+            math.Add(new TextAnnotation { Start = target, End = target + length, Kind = AnnotationKind.Math(false) });
+            target += length;
+            source = end;
+            copied = to;
+            moves.Add((start, end, target - end));
+        }
+        if (math.Count == 0) return null;
+        marked.Append(text, copied, text.Length - copied);
+
+        uint Shift(uint offset)
+        {
+            int low = 0, high = moves.Count;
+            while (low < high)
+            {
+                int middle = (low + high) / 2;
+                if (moves[middle].End <= offset) low = middle + 1;
+                else high = middle;
+            }
+            return offset + (low == 0 ? 0 : moves[low - 1].Shift);
+        }
+        bool Inside(TextAnnotation a)
+        {
+            int low = 0, high = moves.Count;
+            while (low < high)
+            {
+                int middle = (low + high) / 2;
+                if (moves[middle].End < a.End) low = middle + 1;
+                else high = middle;
+            }
+            return low < moves.Count && moves[low].Start <= a.Start;
+        }
+        var result = annotations.Where(a => !Inside(a))
+            .Select(a => new TextAnnotation { Start = Shift(a.Start), End = Shift(a.End), Kind = a.Kind })
+            .Concat(math).OrderBy(a => a.Start).ThenByDescending(a => a.End).ToList();
+        return (marked.ToString(), result);
     }
 
     /// <summary>An element with delimited formulas keeps their undelimited source for plain text.</summary>

@@ -357,6 +357,7 @@ public static partial class PdfStructure
             MergeContinuationParagraphs(paras, gapYs, rowBreaks);
             SynchronizeParagraphTextMetadata(paras);
             DemoteStructureAnnotationHeadings(paras);
+            ClassifyFormulaParagraphs(paras);
             RetainPageFurnitureSafely(paras);
             allPageParagraphs.Add(paras);
         }

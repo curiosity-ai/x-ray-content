@@ -193,6 +193,53 @@ public static partial class PdfStructure
     private static bool IsGreekLetter(char c) =>
         c is (>= '\u0391' and <= '\u03A9') or (>= '\u03B1' and <= '\u03C9');
 
+    /// <summary>
+    /// Marks the paragraphs whose text reads as an equation of its own, whatever font sets it. Ports
+    /// <c>classify_formula_paragraphs</c> (<c>pdf/structure/classify.rs</c>): a fragment, a legend or a
+    /// row of numbers carries math characters without a relation that joins two operands.
+    /// </summary>
+    private static void ClassifyFormulaParagraphs(List<PdfParagraph> paragraphs)
+    {
+        const int maxWords = 30;
+        foreach (var para in paragraphs)
+        {
+            if (para.IsFormula || para.HeadingLevel is not null || para.IsListItem || para.IsCodeBlock || para.IsPageFurniture)
+                continue;
+            string text = para.Text.Length > 0 ? para.Text
+                : string.Join(" ", para.Lines.SelectMany(l => l.Segments).Select(s => s.Text));
+            if (Words(text).Length <= maxWords && ReadsAsFormula(text)) para.IsFormula = true;
+        }
+    }
+
+    internal static bool ReadsAsFormula(string text)
+    {
+        const int minMathCharacters = 3;
+        const double minMathDensity = 0.15;
+        if (text.Length == 0) return false;
+        int math = text.Count(IsMathOperator);
+        return (math >= minMathCharacters || (double)math / text.EnumerateRunes().Count() >= minMathDensity)
+            && ReadsAsEquationStructure(text)
+            && PdfInlineMath.RelationsJoinOperands(text)
+            && !PdfInlineMath.RelationsSideBySide(text);
+    }
+
+    /// <summary>An equation holds only operands, function names and operators, so one ordinary
+    /// lowercase word keeps the line prose.</summary>
+    private static bool ReadsAsEquationStructure(string text)
+    {
+        int start = 0;
+        for (int i = 0; i <= text.Length; i++)
+        {
+            if (i < text.Length && (char.IsLetterOrDigit(text[i]) || char.IsNumber(text[i]) || text[i] == '_'
+                || char.IsSurrogate(text[i]))) continue;
+            string word = text[start..i];
+            start = i + 1;
+            if (word.Count(char.IsLetter) > 2 && !word.Any(char.IsNumber) && word.Any(char.IsLower)
+                && !PdfInlineMath.IsMathName(word)) return false;
+        }
+        return true;
+    }
+
     private static bool ReadsAsMathFragment(string text)
     {
         text = text.Trim();
