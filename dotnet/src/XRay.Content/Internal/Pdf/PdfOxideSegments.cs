@@ -189,7 +189,9 @@ internal static class PdfOxideSegments
         PermuteBy(spans, proxies => { dense = PdfColumnReorder.ReorderDenseTwoColumnPage(proxies, pageWidth); return proxies; });
         if (dense) return true;
         if (!IsColumnAwarePage(spans, pageWidth, pageHeight)) return sparse;
-        PermuteBy(spans, PdfReadingOrder.Order);
+        var ordered = OxReadingOrder.OrderSpansColumnAware(spans);
+        spans.Clear();
+        spans.AddRange(ordered);
         return true;
     }
 
