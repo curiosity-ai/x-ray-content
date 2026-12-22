@@ -247,4 +247,28 @@ public class EmailDecodingTests
     public void AnExchangePathStaysWhenItIsAllThereIs() =>
         Assert.Contains(Directory, Extract(Msg((0x0037, "Hi"), (0x0C1F, Directory), (0x1000, "Body.")),
             "application/vnd.ms-outlook").Content);
+
+    [Fact]
+    public void AnUnclosedCommentDoesNotHideAClosedOne()
+    {
+        var parsed = Internal.Email.AddressHeader.Parse("(a a@b.c (note)");
+        Assert.Contains("a@b.c", parsed.Display);
+        Assert.DoesNotContain("note)", parsed.Display);
+    }
+
+    /// <summary>
+    /// Each of these made the parser read the rest of the header again for every character. Four
+    /// million of them took hours then and take well under a second now, so the wide limit is safe.
+    /// </summary>
+    [Theory]
+    [InlineData("(", "")]
+    [InlineData("<", "")]
+    [InlineData("\\\"", "\"")]
+    [InlineData(":", "a@b ")]
+    public async Task AHeaderOfOpenersTakesLinearTime(string unit, string start)
+    {
+        string header = start + string.Concat(Enumerable.Repeat(unit, 4_000_000 / unit.Length));
+        var parse = Task.Run(() => Internal.Email.AddressHeader.Parse(header));
+        Assert.Same(parse, await Task.WhenAny(parse, Task.Delay(TimeSpan.FromSeconds(60))));
+    }
 }

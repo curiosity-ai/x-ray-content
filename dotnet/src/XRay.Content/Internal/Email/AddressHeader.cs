@@ -29,6 +29,8 @@ internal sealed class AddressHeader
 {
     internal static readonly AddressHeader Empty = new();
 
+    private const int MaxUnclosedComments = 64;
+
     /// <summary>Every mailbox, those of a group included, in header order.</summary>
     public List<Mailbox> Mailboxes { get; } = new();
 
@@ -56,10 +58,16 @@ internal sealed class AddressHeader
         string? group = null;
         int groupStart = 0;
 
+        // What keeps a header full of openers linear: past a quote or bracket that has no end, no later
+        // one has an end either. Past an unclosed comment one may, so those get a number of tries.
+        bool quotesEnd = true, anglesEnd = true, mayBeGroup = true;
+        int unclosedComments = 0;
+
         void Flush()
         {
             string words = Unquote(text.ToString());
             string note = Clean(comment.ToString());
+            mayBeGroup = true;
             text.Clear();
             comment.Clear();
             string? address = angle?.Trim();
@@ -91,16 +99,16 @@ internal sealed class AddressHeader
                 case '"':
                     {
                         // An unclosed quote is a stray character, not the start of the rest.
-                        int end = QuotedEnd(raw, i);
-                        if (end < 0) break;
+                        int end = quotesEnd ? QuotedEnd(raw, i) : -1;
+                        if (end < 0) { quotesEnd = false; break; }
                         text.Append(raw, i, end - i + 1);
                         i = end;
                         break;
                     }
                 case '(':
                     {
-                        int end = CommentEnd(raw, i);
-                        if (end < 0) { text.Append(c); break; }
+                        int end = unclosedComments < MaxUnclosedComments ? CommentEnd(raw, i) : -1;
+                        if (end < 0) { unclosedComments++; text.Append(c); break; }
                         if (comment.Length > 0) comment.Append(' ');
                         comment.Append(raw, i + 1, end - i - 1);
                         text.Append(' ');
@@ -109,8 +117,8 @@ internal sealed class AddressHeader
                     }
                 case '<':
                     {
-                        int end = raw.IndexOf('>', i + 1);
-                        if (end < 0) { text.Append(' '); break; }
+                        int end = anglesEnd ? raw.IndexOf('>', i + 1) : -1;
+                        if (end < 0) { anglesEnd = false; text.Append(' '); break; }
                         angle ??= raw.Substring(i + 1, end - i - 1);
                         text.Append(' ');
                         i = end;
@@ -119,8 +127,9 @@ internal sealed class AddressHeader
                 case ',':
                     Flush();
                     break;
-                case ':' when group is null && angle is null && text.ToString() is var name
-                              && name.Trim().Length > 0 && !name.Contains('@') && !name.Contains("=?"):
+                case ':' when mayBeGroup && group is null && angle is null && text.ToString() is var name
+                              && name.Trim().Length > 0
+                              && (mayBeGroup = !name.Contains('@') && !name.Contains("=?")):
                     group = Unquote(name);
                     text.Clear();
                     comment.Clear();
