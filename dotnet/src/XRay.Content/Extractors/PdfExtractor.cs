@@ -300,6 +300,7 @@ public sealed class PdfExtractor : IExtractor
         {
             PdfTableScripts.Annotate(table, tableMarks);
             table.SourceRuns = null;
+            table.SourceReread = null;
         }
 
         lostGlyphs += PdfLostGlyphs.Strip(doc);
@@ -576,13 +577,15 @@ public sealed class PdfExtractor : IExtractor
         {
             Cancel.ThrowIfRequested();
             int page = i;
+            List<Internal.PdfOxide.OxTextChar>? glyphs = null;
             uint pageNumber = (uint)(i + 1);
             try
             {
                 tables.AddRange(
                     PdfSpatialTables.DetectPageRuledTables(
                         pageWords[i], pagePaths[i], pageNumber, config, pdf.DecimalRoles.GetValueOrDefault(i),
-                        grid => PdfBodyPaint.ReplaceCollapsed(pdf, page, config, grid)));
+                        grid => PdfBodyPaint.ReplaceCollapsed(pdf, page, config, grid),
+                        () => glyphs ??= Internal.PdfOxide.Text.OxPageExtractor.ReadGlyphs(pdf, page)));
             }
             catch (Exception) when (Cancel.NotCancelling) { }
         }

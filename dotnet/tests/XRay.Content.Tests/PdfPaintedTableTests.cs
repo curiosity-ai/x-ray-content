@@ -525,4 +525,31 @@ public class PdfPaintedTableTests
         ];
         Assert.Equal(0, Tables(prose, CellRules()));
     }
+
+    [Fact]
+    public void AGridWithoutOneSideOfACellKeepsTheLowerCaseSignal()
+    {
+        float[] x = [62.6f, 205.9f, 333.8f, 528.3f], y = [615.9f, 636.7f, 657.4f, 678.1f, 698.9f];
+        var table = new RuledGrid { ColCount = 3 };
+        var rules = new List<PdfPath>();
+        for (int r = 3; r >= 0; r--)
+        {
+            var row = new RuledRow(r == 3);
+            for (int c = 0; c < 3; c++)
+            {
+                row.Cells.Add(new RuledCell(c > 0 ? "ca. 6 Wochen" : "Person", r == 3) { Bbox = new OxRect(x[c], y[r], x[c + 1] - x[c], y[r + 1] - y[r]) });
+                rules.Add(Line(x[c], y[r + 1], x[c + 1], y[r + 1]));
+                rules.Add(Line(x[c], y[r], x[c + 1], y[r]));
+                rules.Add(Line(x[c], y[r], x[c], y[r + 1]));
+                rules.Add(Line(x[c + 1], y[r], x[c + 1], y[r + 1]));
+            }
+            table.Rows.Add(row);
+        }
+        Assert.True(PdfRuledTables.LooksLikeProse(table));
+        Assert.False(PdfRuledTables.LooksLikeProse(table, closedGrid: true));
+        Assert.True(PdfRuledTables.EveryCellClosed(table, rules.ConvertAll(p => new RuledPath(p))));
+        // Each neighbour draws the side once.
+        Assert.Equal(2, rules.RemoveAll(p => p.Operations[0].X1 == x[2] && p.Operations[1].X1 == x[2] && p.Operations[0].Y1 == y[2]));
+        Assert.False(PdfRuledTables.EveryCellClosed(table, rules.ConvertAll(p => new RuledPath(p))));
+    }
 }

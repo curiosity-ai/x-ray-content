@@ -133,7 +133,7 @@ internal static class PdfDecimalRoles
     private static bool HasDecimalLeaves(int rows, int columns, IEnumerable<string> second) =>
         rows >= 3 && second.Count(IsPlainDecimal) > columns / 2;
 
-    private static bool IsPlainDecimal(string text)
+    internal static bool IsPlainDecimal(string text)
     {
         var value = text.AsSpan().Trim();
         int dot = value.IndexOf('.');

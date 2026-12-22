@@ -264,6 +264,10 @@ internal static class OxPageExtractor
         return (extractor, content);
     }
 
+    /// <summary>One page's glyphs, read again for a table that needs them (`cached_page_chars`).</summary>
+    internal static List<OxTextChar> ReadGlyphs(PdfDocument doc, int pageIndex) =>
+        ExtractChars(doc, pageIndex, doc.Pages[pageIndex], null, false);
+
     /// <summary>An extractor of single glyphs with the fonts of a page, to be fed its operators one by one.</summary>
     internal static OxTextExtractor NewGlyphExtractor(PdfDocument doc, int pageIndex, PdfObject resources)
     {

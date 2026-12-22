@@ -55,6 +55,8 @@ internal sealed class TableSpan
     public double FontSize;
     public bool IsBold;
     public string Font = "";
+    /// <summary>Whether the page marks the word's content for its structure tree.</summary>
+    public bool IsMarked;
     /// <summary>Where the point of a decimal number starts, for a level word that has exactly one.</summary>
     public float? PointX;
     public OxRect Box => new((float)Bbox.X, (float)Bbox.Y, (float)Bbox.Width, (float)Bbox.Height);
@@ -180,6 +182,7 @@ internal static partial class PdfSpatialTables
                 FontSize = w.AvgFontSize,
                 IsBold = w.IsBold,
                 Font = w.DominantFont,
+                IsMarked = w.Mcid is not null,
                 PointX = w.PointX is { } x && w.RotationDegrees == 0f && x >= w.Bbox.Left && x <= w.Bbox.Right
                     && w.Text.IndexOf('.') == w.Text.LastIndexOf('.') ? x : null,
             });
@@ -310,9 +313,11 @@ internal static partial class PdfSpatialTables
     /// </summary>
     public static List<RuledTable> DetectPageRuledTables(
         List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, TableDetectionConfig config,
-        List<PdfDecimalRoles.Witness>? decimalRoles = null, Func<RuledGrid, RuledGrid?>? readBodyPaint = null)
+        List<PdfDecimalRoles.Witness>? decimalRoles = null, Func<RuledGrid, RuledGrid?>? readBodyPaint = null,
+        Func<List<OxTextChar>>? glyphs = null)
     {
         var result = new List<RuledTable>();
+        if (CannotBoundACell(paths, config)) return result;
         var lines = RulingPaths(spans, paths);
         if (lines.Count == 0) return result;
 
@@ -330,8 +335,10 @@ internal static partial class PdfSpatialTables
             bool open = found.FromDoubleRule && !ReadsWithoutPaint(spans, lines, ref rulings);
             foreach (var t in PdfRuledTables.SplitTitledSections(found))
             {
+                if (glyphs is not null) PdfRuledDecimalRows.Restore(t, glyphs, paths);
                 if (PdfRuledTables.ToTable(t, pageNumber) is not { } table) continue;
                 if (!t.BelowThreshold && table.Cells.Count < 2) continue;
+                if (table.SourceReread is { } reread) reread.IsNewRoute = open;
                 result.Add(new RuledTable(table, t.ColumnBoundaries, t.BelowThreshold, open));
             }
         }
@@ -354,6 +361,23 @@ internal static partial class PdfSpatialTables
             || tables[only].AllCells.Any(static c => c.OverhangsPaint))
             return;
         if (read(tables[only]) is { } table && IsPublic(table, lines, ref rulings)) tables[only] = table;
+    }
+
+    /// <summary>
+    /// Whether a page has a few horizontal rules at most, as under a running head and over a foot: no column can be
+    /// drawn with them, whatever the words are (`rulings_cannot_bound_a_cell`).
+    /// </summary>
+    internal static bool CannotBoundACell(List<PdfPath> paths, TableDetectionConfig config)
+    {
+        int rules = 0;
+        foreach (var path in paths)
+        {
+            if (!path.IsTablePrimitive()) continue;
+            if (++rules >= config.MinTableCells) return false;
+            var rule = new RuledPath(path);
+            if (!rule.IsHorizontal((float)LineAxisTol) || rule.IsVertical((float)LineAxisTol)) return false;
+        }
+        return true;
     }
 
     /// <summary>The paths of a page that may be the rules of a table; none where the page is a drawing.</summary>
@@ -398,12 +422,15 @@ internal static partial class PdfSpatialTables
     /// The wide table of a page neither pass found one on; see <see cref="PdfRuledTables.RecoverWideTable"/>.
     /// </summary>
     public static RuledTable? DetectWideTable(
-        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, Func<OxRect?> page) =>
-        PdfRuledTables.MayHoldWideTable(spans, paths)
-        && PdfRuledTables.RecoverWideTable(spans, RulingPaths(spans, paths), TableDetectionConfig.Bordered(), page) is { } found
-        && PdfRuledTables.ToTable(found, pageNumber) is { } table
-            ? new RuledTable(table, found.ColumnBoundaries, false, LeavesPageOpen: true)
-            : null;
+        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, Func<OxRect?> page)
+    {
+        if (!PdfRuledTables.MayHoldWideTable(spans, paths)
+            || PdfRuledTables.RecoverWideTable(spans, RulingPaths(spans, paths), TableDetectionConfig.Bordered(), page) is not { } found
+            || PdfRuledTables.ToTable(found, pageNumber) is not { } table)
+            return null;
+        if (table.SourceReread is { } reread) reread.IsNewRoute = true;
+        return new RuledTable(table, found.ColumnBoundaries, false, LeavesPageOpen: true);
+    }
 
     /// <summary>
     /// Drop the horizontal strokes that are text decoration rather than ruling: a

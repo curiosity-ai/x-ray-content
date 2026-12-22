@@ -84,6 +84,9 @@ internal sealed class RuledGrid
     /// <summary>Whether the rows were read from paint or rules that hold every word on them (`certifies_recovered_rows`).</summary>
     public bool IsRecovered;
 
+    /// <summary>The words whose text was shared out among cells, each with the texts it became.</summary>
+    public List<(TableSpan Word, List<string> Parts)>? Moved;
+
     public IEnumerable<RuledCell> AllCells => Rows.SelectMany(r => r.Cells);
 }
 

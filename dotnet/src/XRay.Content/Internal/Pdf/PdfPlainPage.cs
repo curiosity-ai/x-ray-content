@@ -41,7 +41,25 @@ internal static class PdfPlainPage
             if (doc.Resolve(doc.Resolve(font).AsDict()?.Get("Subtype")).AsName() is not ("Type1" or "TrueType")) return null;
 
         byte[] content = doc.GetPageContent(page);
-        return content.Length <= MaxContentBytes && IsPlain(content, fonts.Has) ? media : null;
+        return content.Length <= MaxContentBytes && IsWhole(stream.RawData, content, stream.Dict.Has("Filter")) && IsPlain(content, fonts.Has)
+            ? media : null;
+    }
+
+    /// <summary>
+    /// Whether the decoded content is all of the stored stream (`matches_source_stream`): a deflated one ends with the
+    /// checksum of its content, which neither a cut stream nor one with bytes behind it does.
+    /// </summary>
+    internal static bool IsWhole(ReadOnlySpan<byte> raw, ReadOnlySpan<byte> content, bool deflated)
+    {
+        if (!deflated) return raw.SequenceEqual(content);
+        if (raw.Length < 6) return false;
+        uint a = 1, b = 0;
+        foreach (byte value in content)
+        {
+            a = (a + value) % 65521;
+            b = (b + a) % 65521;
+        }
+        return System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(raw[^4..]) == ((b << 16) | a);
     }
 
     private static OxRect? Box(PdfDocument doc, PdfObject? value)

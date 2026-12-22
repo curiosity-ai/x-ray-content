@@ -335,6 +335,7 @@ public static partial class PdfStructure
             coverageByPage.Add(pageTables);
         }
 
+        allPageSegments = PdfTableSources.WithoutMoved(allPageSegments, coverageByPage);
         var allPageParagraphs = new List<List<PdfParagraph>>(pageCount);
         for (int i = 0; i < pageCount; i++)
         {

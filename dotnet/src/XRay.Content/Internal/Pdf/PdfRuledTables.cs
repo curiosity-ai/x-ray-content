@@ -266,7 +266,8 @@ internal sealed partial class PdfRuledTables
             Columns = HasCompleteLeadingHeader(table) ? new List<string>(cells[0]) : null,
             RetainedGrid = roles || spans ? grid : null,
             IsRuled = true,
-            SourceRuns = PdfTableSources.Capture(table),
+            SourceRuns = table.IsRecovered ? null : PdfTableSources.Capture(table),
+            SourceReread = PdfTableSources.CaptureReread(table),
         };
     }
 
@@ -303,6 +304,14 @@ internal sealed partial class PdfRuledTables
     internal static string TextInReadingOrder(RuledCell cell)
     {
         if (cell.Spans.Count == 0) return cell.Text.Trim().Replace('\n', ' ');
+        if (cell.Spans.Count == 1)
+            return string.Join(' ', cell.Spans[0].Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return string.Join(' ', InReadingOrder(cell).SelectMany(s => s.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+    }
+
+    /// <summary>The words of a cell by row and then along it.</summary>
+    internal static List<TableSpan> InReadingOrder(RuledCell cell)
+    {
         var placed = cell.Spans.ConvertAll(s => (Span: s, Row: s.Box.Y));
         OxSpanCompare.SortStable(placed, static (a, b) => a.Span.Box.X.CompareTo(b.Span.Box.X));
         for (int i = 1; i < placed.Count; i++)
@@ -313,7 +322,7 @@ internal sealed partial class PdfRuledTables
             int row = b.Row.CompareTo(a.Row);
             return row != 0 ? row : a.Span.Box.X.CompareTo(b.Span.Box.X);
         });
-        return string.Join(' ', placed.SelectMany(p => p.Span.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+        return placed.ConvertAll(static p => p.Span);
     }
 
     private static bool IsScriptOf(TableSpan previous, TableSpan next)
