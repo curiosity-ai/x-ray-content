@@ -175,7 +175,8 @@ public sealed class PdfExtractor : IExtractor
                 }
                 structured = PdfStructure.BuildWithFrames(
                     structureSegments, frames, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage,
-                    tableSegments: pageSegments, taggedHeadings: PdfTaggedHeadings.RolesByPage(pdf) is not null);
+                    tableSegments: pageSegments, taggedHeadings: PdfTaggedHeadings.RolesByPage(pdf) is not null,
+                    footnoteRule: config.ContentFilter?.IncludeFootnotes == true ? null : page => PdfFootnoteRule.Of(pdf, page));
             }
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }

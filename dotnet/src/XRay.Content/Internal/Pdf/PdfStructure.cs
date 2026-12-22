@@ -134,6 +134,8 @@ internal sealed class PdfParagraph
     public bool IsCodeBlock;
     public bool IsFormula;
     public bool IsPageFurniture;
+    /// <summary>A note at the foot of the page that a superscript above refers to.</summary>
+    public bool IsFootnote;
     // (left, bottom, right, top) PDF coords.
     public (float L, float B, float R, float T)? BlockBbox;
     public int WordCount;
@@ -253,7 +255,7 @@ public static partial class PdfStructure
     internal static InternalDocument? BuildWithFrames(
         List<List<SegmentData>> allPageSegments, List<PageBandFrame>? pageFrames, int kClusters = DEFAULT_FONT_CLUSTERS,
         List<Table>? ruledTables = null, List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null,
-        List<List<SegmentData>>? tableSegments = null, bool taggedHeadings = false)
+        List<List<SegmentData>>? tableSegments = null, bool taggedHeadings = false, Func<int, PdfFootnoteRule?>? footnoteRule = null)
     {
         tableSegments ??= allPageSegments;
         int pageCount = allPageSegments.Count;
@@ -391,6 +393,9 @@ public static partial class PdfStructure
         }
 
         PdfDisplayMath.Split(allPageParagraphs);
+        if (footnoteRule is not null)
+            for (int i = 0; i < pageCount; i++)
+                ClassifyLinkedFootnote(allPageParagraphs[i], (uint)(i + 1), ruledTables, () => footnoteRule(i), witnesses);
         var doc = AssembleInternalDocument(allPageParagraphs, tablesByPage, witnesses);
         PdfMathSentinels.StripDocument(doc);
 
@@ -1539,6 +1544,7 @@ public static partial class PdfStructure
         IsCodeBlock = false,
         IsFormula = false,
         IsPageFurniture = source.IsPageFurniture,
+        IsFootnote = source.IsFootnote,
         BlockBbox = source.BlockBbox,
         WordCount = WordCount(text),
     };
@@ -2094,6 +2100,7 @@ public static partial class PdfStructure
 
     private static ContentLayer GuessFurnitureLayer(PdfParagraph para)
     {
+        if (para.IsFootnote) return ContentLayer.Footnote;
         // Page numbers etc.; header vs footer by vertical position is approximate.
         // Rust guess_furniture_layer defaults based on position; use Footer for low bbox, else Header.
         if (para.BlockBbox is { } bb) return bb.B < 200f ? ContentLayer.Footer : ContentLayer.Header;
