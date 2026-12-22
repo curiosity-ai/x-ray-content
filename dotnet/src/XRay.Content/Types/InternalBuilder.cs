@@ -98,6 +98,8 @@ public sealed class InternalDocumentBuilder
         return element;
     }
 
+    internal void AnnotateLastTable(List<TableCellAnnotation> annotations) => _doc.Tables[^1].CellAnnotations = annotations;
+
     public uint PushImage(string? description, ExtractedImage image, uint? page, BoundingBox? bbox)
     {
         uint imageIndex = _doc.PushImage(image);
@@ -157,6 +159,9 @@ public sealed class InternalDocumentBuilder
         _doc.PushElement(elem);
     }
 
+    /// <summary>A page break that names the page it ends.</summary>
+    internal void PushPageBreak(uint page) => _doc.PushElement(MakeElement(ElementKind.PageBreak, "", 0, page, null, null));
+
     public uint PushSlide(uint number, string? title, uint? page)
     {
         var attrs = title is null ? null : SingleAttr("title", title);
@@ -168,6 +173,17 @@ public sealed class InternalDocumentBuilder
         var attrs = new Dictionary<string, string> { ["kind"] = kind };
         if (title is not null) attrs["title"] = title;
         return PushSimple(ElementKind.Admonition, title ?? kind, page, null, new(), attrs, null);
+    }
+
+    /// <summary>
+    /// Give an admonition its body, in place of the label <see cref="PushAdmonition"/> stored as its text, and record
+    /// that it has one, so a body equal to the label is still a body. An empty body leaves the label.
+    /// </summary>
+    internal void SetAdmonitionBody(uint index, string text)
+    {
+        if (text.Length == 0) return;
+        SetText(index, text);
+        SetAttribute(index, InternalElement.AdmonitionBodyAttribute, "");
     }
 
     public uint PushRawBlock(string format, string content, uint? page) =>
@@ -233,11 +249,9 @@ public sealed class InternalDocumentBuilder
         if (index < _doc.Elements.Count) _doc.Elements[(int)index].Attributes = attributes;
     }
 
-    /// <summary>Set one attribute, keeping the others.</summary>
-    internal void MergeAttribute(uint index, string key, string value)
+    internal void SetAttribute(uint index, string key, string value)
     {
-        if (index < _doc.Elements.Count)
-            (_doc.Elements[(int)index].Attributes ??= new Dictionary<string, string>())[key] = value;
+        if (index < _doc.Elements.Count) _doc.Elements[(int)index].SetAttribute(key, value);
     }
 
     public void SetAnnotations(uint index, List<TextAnnotation> annotations)
@@ -357,6 +371,27 @@ public sealed class InternalDocumentBuilder
     /// The delimiter row follows the first row whether or not any rows follow, since a table with
     /// one row is still a table and without the delimiter it is not one at all.
     /// </remarks>
+    /// <summary>A cell stays on its row: a pipe is escaped and a line break written as one.
+    /// Ports <c>push_escaped_cell</c> (<c>rendering/common.rs</c>).</summary>
+    internal static void AppendMarkdownCell(StringBuilder sb, string cell)
+    {
+        if (cell.AsSpan().IndexOfAny("|\n\r") < 0)
+        {
+            sb.Append(cell);
+            return;
+        }
+        for (int i = 0; i < cell.Length; i++)
+        {
+            switch (cell[i])
+            {
+                case '|': sb.Append("\\|"); break;
+                case '\r' when i + 1 < cell.Length && cell[i + 1] == '\n': break;
+                case '\r' or '\n': sb.Append("<br>"); break;
+                default: sb.Append(cell[i]); break;
+            }
+        }
+    }
+
     internal static string CellsToMarkdown(IReadOnlyList<List<string>> cells)
     {
         if (cells.Count == 0) return "";
@@ -371,7 +406,7 @@ public sealed class InternalDocumentBuilder
             for (int col = 0; col < numCols; col++)
             {
                 md.Append(' ');
-                if (col < row.Count) md.Append(row[col]);
+                if (col < row.Count) AppendMarkdownCell(md, row[col]);
                 md.Append(" |");
             }
             md.Append('\n');

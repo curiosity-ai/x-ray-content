@@ -18,7 +18,7 @@ internal readonly record struct ImageHeader(string Format, int Width, int Height
         if (b.Length >= 10 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return Gif(b);
         if (b.Length >= 26 && b[0] == 'B' && b[1] == 'M') return Bmp(b);
         if (b.Length >= 16 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return WebP(b);
-        if (TiffExif.HasHeader(b)) return Tiff(b);
+        if (b.Length >= 8 && b[0] == b[1] && b[0] is (byte)'I' or (byte)'M' && TiffFile.Open(b.ToArray()) is { } tiff) return Tiff(tiff);
         throw new InvalidDataException("Unrecognised image format");
     }
 
@@ -130,35 +130,20 @@ internal readonly record struct ImageHeader(string Format, int Width, int Height
         return new ImageHeader("WEBP", width, height, 1, exif);
     }
 
-    private static ImageHeader Tiff(ReadOnlySpan<byte> b)
+    private static ImageHeader Tiff(TiffFile tiff)
     {
-        bool le = b[0] == 'I';
-        var seen = new HashSet<uint>();
-        uint ifd = TiffExif.U32(b, 4, le);
-        int frames = 0, width = 0, height = 0;
+        var (offsets, _) = tiff.Walk(100_000);
+        if (offsets.Count == 0) throw Truncated("TIFF");
+        var (width, height) = TiffFrameSize(tiff, offsets[0]);
+        if (width == 0 || height == 0) throw Truncated("TIFF");
+        return new ImageHeader("TIFF", width, height, offsets.Count, default);
+    }
 
-        while (ifd >= 8 && ifd <= (uint)b.Length - 2 && seen.Add(ifd) && frames < 100_000)
-        {
-            frames++;
-            int count = TiffExif.U16(b, (int)ifd, le);
-            long entries = ifd + 2;
-            if (frames == 1)
-            {
-                for (int i = 0; i < count && entries + (i + 1) * 12L <= b.Length; i++)
-                {
-                    int at = (int)(entries + i * 12L);
-                    ushort tag = TiffExif.U16(b, at, le), type = TiffExif.U16(b, at + 2, le);
-                    if (tag is not (0x0100 or 0x0101) || TiffExif.U32(b, at + 4, le) != 1) continue;
-                    int value = type == 3 ? TiffExif.U16(b, at + 8, le) : (int)Math.Min(TiffExif.U32(b, at + 8, le), int.MaxValue);
-                    if (tag == 0x0100) width = value; else height = value;
-                }
-            }
-            long next = entries + count * 12L;
-            if (next + 4 > b.Length) break;
-            ifd = TiffExif.U32(b, (int)next, le);
-        }
-
-        if (frames == 0 || width == 0 || height == 0) throw Truncated("TIFF");
-        return new ImageHeader("TIFF", width, height, frames, default);
+    /// <summary>The size a TIFF frame declares, zero for a side it does not.</summary>
+    internal static (int Width, int Height) TiffFrameSize(TiffFile tiff, ulong directory)
+    {
+        var entries = tiff.Directory(directory);
+        int Side(ushort tag) => (int)Math.Min(tiff.Scalar(entries, tag) ?? 0, int.MaxValue);
+        return (Side(0x0100), Side(0x0101));
     }
 }

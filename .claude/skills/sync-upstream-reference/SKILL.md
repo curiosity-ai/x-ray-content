@@ -144,8 +144,7 @@ Bringing `vendor/xberg/` up to date changes nothing about the shipped package. T
 re-deriving the C# port against the new Rust, and `CLAUDE.md` ("Re-syncing after an upstream
 merge") is the authority on how. In outline:
 
-1. Materialise the fixture corpus (`git submodule update --init --depth 1 test_documents`, then
-   `python3 test_documents/scripts/fetch_corpus.py`).
+1. Materialise the fixture corpus (`git submodule update --init --depth 1 test_documents`).
 2. Regenerate the goldens against the new Rust with `dotnet/tools/xberg-reference-gen`, passing
    `--overwrite`. The diff against those goldens **is** the list of upstream changes still to
    port.

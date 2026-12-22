@@ -293,17 +293,13 @@ happens *after* the tree is up to date.
 
 The loop that works:
 
-1. **Sync upstream, then materialize the corpus.** (Once the submodule points at the
-   curiosity-ai/test_documents fork, binaries are committed in git and the fetch step below
-   is unnecessary; see [`.claude/skills/test-documents`](.claude/skills/test-documents/SKILL.md).)
-   Upstream's `test_documents` is
-   LFS-free: text fixtures are in git, but every binary (office, PDF, epub, images) lives
-   in a public bucket listed in `corpus.lock.json`. Fetch them first, or the office and
-   PDF fixtures silently do not exist:
+1. **Sync upstream, then materialize the corpus.** The submodule is
+   curiosity-ai/test_documents, which has upstream's fixtures with the binaries committed (see
+   [`.claude/skills/test-documents`](.claude/skills/test-documents/SKILL.md)). When upstream moves its
+   corpus, sync that repository first: its `UPSTREAM.md` records the last commit taken.
 
    ```sh
    git submodule update --init --depth 1 test_documents
-   python3 test_documents/scripts/fetch_corpus.py     # ~580 MiB, re-runnable
    ```
 
 2. **Regenerate the goldens against the merged Rust.** This is the whole point — the

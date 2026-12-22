@@ -602,7 +602,7 @@ public sealed class HtmlWalker
         {
             if (source.Cells.Count == 0) return;
             ChargeCells(source.Cells);
-            _b.PushTableFromGrid(source.Cells, source.Grid, null, null);
+            source.Push(_b);
         }, (alt, src) => EmitImage(alt, src));
     }
 

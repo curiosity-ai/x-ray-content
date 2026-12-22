@@ -93,12 +93,12 @@ public class SecurityBudgetTests
 
     /// <summary>
     /// A zip whose declared sizes exceed the compression-ratio cap is refused from the central
-    /// directory alone, before a single entry is decompressed.
+    /// directory alone, before a single entry is decompressed. The cap applies from 32 MiB on.
     /// </summary>
     [Fact]
     public void AZipBombIsRefusedOnItsDeclaredSizes()
     {
-        byte[] zip = ZipOf(("bomb.txt", new string('A', 200_000)));
+        byte[] zip = ZipOf(("bomb.txt", new string('A', 40_000_000)));
         var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxCompressionRatio = 2) };
 
         var result = new Extractor().Extract(

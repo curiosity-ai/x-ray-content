@@ -32,6 +32,7 @@ if (args.Length >= 2 && args[0] == "--extract")
     for (int i = 2; i < args.Length - 1; i++)
         if (args[i] == "--format") fmt = OutputFormat.FromString(args[i + 1]);
     var res = new Extractor().Extract(ExtractInput.FromUri(args[1]), new ExtractionConfig { OutputFormat = fmt });
+    foreach (var error in res.Errors) Console.Error.WriteLine(error.Message);
     Console.Out.Write(res.Results.FirstOrDefault()?.Content ?? "");
     return 0;
 }

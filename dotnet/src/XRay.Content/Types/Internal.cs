@@ -136,10 +136,10 @@ public sealed class InternalElement
     internal const string InternalAttributePrefix = "xberg:internal:";
 
     /// <summary>The text plain output writes for a block that held images: its text with their alternative text.</summary>
-    internal const string MarkdownPlainTextAttribute = InternalAttributePrefix + "markdown-plain-text";
+    internal const string PlainTextAttribute = InternalAttributePrefix + "markdown-plain-text";
 
     /// <summary>Marks an image that stood inside a block, which plain output writes as part of that block.</summary>
-    internal const string MarkdownImageReferenceAttribute = InternalAttributePrefix + "markdown-image-reference";
+    internal const string ImageReferenceAttribute = InternalAttributePrefix + "markdown-image-reference";
 
     /// <summary>Marks a paragraph, list item or table whose line feeds are line breaks the source asked for.</summary>
     internal const string HardLineBreaksAttribute = InternalAttributePrefix + "hard-line-breaks";
@@ -174,22 +174,9 @@ public sealed class InternalElement
     /// <summary>Whether this is a group start that holds one record.</summary>
     internal bool IsRecordGroup => Attribute("label") == RecordGroupLabel;
 
-    /// <summary>The attributes a caller may see (<c>public_attributes</c>, `types/internal.rs`).</summary>
-    internal Dictionary<string, string>? PublicAttributes()
-    {
-        if (Attributes is null) return null;
-        var result = new Dictionary<string, string>(Attributes.Count);
-        foreach (var (key, value) in Attributes)
-            if (!key.StartsWith(InternalAttributePrefix, StringComparison.Ordinal)) result[key] = value;
-        return result.Count == 0 && Attributes.Count > 0 ? null : result;
-    }
-
     /// <summary>The value of an attribute, or null.</summary>
     internal string? Attribute(string key) =>
         Attributes is not null && Attributes.TryGetValue(key, out var value) ? value : null;
-
-    /// <summary>The text with the literal source label before it, when there is one.</summary>
-    internal string TextWithSourceLabel => ListItemSourceLabel is { Length: > 0 } label ? $"{label} {Text}" : Text;
 
     /// <summary>
     /// Attribute key holding a list item's literal source marker text (e.g. <c>"B."</c>,
@@ -203,6 +190,29 @@ public sealed class InternalElement
     /// needed in the derivation.
     /// </remarks>
     public const string ListItemSourceLabelAttribute = "list_marker";
+
+    /// <summary>Attribute key marking an entry of a table of contents.</summary>
+    internal const string TocEntryAttribute = "toc_entry";
+
+    /// <summary>The attributes a caller may see, or <c>null</c> when there are none.</summary>
+    internal Dictionary<string, string>? PublicAttributes
+    {
+        get
+        {
+            if (Attributes is null) return null;
+            var visible = Attributes.Where(kv => !kv.Key.StartsWith(InternalAttributePrefix, StringComparison.Ordinal))
+                .ToDictionary(kv => kv.Key, kv => kv.Value);
+            return visible.Count == 0 && Attributes.Count > 0 ? null : visible;
+        }
+    }
+
+    internal bool HasAttribute(string key) => Attributes?.ContainsKey(key) == true;
+
+    internal void SetAttribute(string key, string value) =>
+        (Attributes ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] = value;
+
+    /// <summary>The text as a reader sees it, with the source's own list label or heading number.</summary>
+    internal string TextWithSourceLabel => ListItemSourceLabel is { Length: > 0 } label ? label + " " + Text : Text;
 
     /// <summary>
     /// The literal source list-marker text, if one was captured.
@@ -290,6 +300,10 @@ public sealed class InternalDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PageContent>? PrebuiltPages { get; set; }
 
+    /// <summary>Whether the elements of a prebuilt page say all it does, so that a page can be rendered
+    /// from them as the document is.</summary>
+    internal bool RenderPrebuiltPages { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PreRenderedContent { get; set; }
 
@@ -302,6 +316,40 @@ public sealed class InternalDocument
     public InternalDocument() { }
 
     public InternalDocument(string sourceFormat) => SourceFormat = sourceFormat;
+
+    /// <summary>
+    /// Drop the header and footer elements the filter excludes, with the tables only they show, and mark the others
+    /// to be rendered with the body (<c>types/internal.rs::apply_furniture_filter</c>).
+    /// </summary>
+    internal void ApplyFurnitureFilter(Core.ContentFilterConfig filter)
+    {
+        var droppedTables = new HashSet<uint>();
+        Elements.RemoveAll(element =>
+        {
+            if (element.Layer is not (ContentLayer.Header or ContentLayer.Footer)) return false;
+            if (element.Layer == ContentLayer.Header ? filter.IncludeHeaders : filter.IncludeFooters)
+            {
+                element.SetAttribute(InternalElement.RetainedFurnitureAttribute, "true");
+                return false;
+            }
+            if (element.Kind.Tag == ElementKindTag.Table) droppedTables.Add(element.Kind.TableIndex);
+            return true;
+        });
+        if (droppedTables.Count == 0) return;
+
+        var renumbered = new uint[Tables.Count];
+        var kept = new List<Table>(Tables.Count);
+        for (int i = 0; i < Tables.Count; i++)
+        {
+            renumbered[i] = (uint)kept.Count;
+            if (!droppedTables.Contains((uint)i)) kept.Add(Tables[i]);
+        }
+        Tables.Clear();
+        Tables.AddRange(kept);
+        foreach (var element in Elements)
+            if (element.Kind.Tag == ElementKindTag.Table && element.Kind.TableIndex < renumbered.Length)
+                element.Kind = ElementKind.Table(renumbered[element.Kind.TableIndex]);
+    }
 
     public uint PushElement(InternalElement element)
     {

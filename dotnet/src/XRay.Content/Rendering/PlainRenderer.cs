@@ -43,10 +43,10 @@ public static class PlainRenderer
 
             int depth = Math.Max(0, elem.Depth - openRecords);
             // A block that held images reads with their alternative text in it.
-            string text = elem.Attribute(InternalElement.MarkdownPlainTextAttribute) ?? elem.Text;
+            string text = elem.Attribute(InternalElement.PlainTextAttribute) ?? elem.Text;
             afterTextBlock = text.Length > 0 && elem.Kind.Tag is (ElementKindTag.Title or ElementKindTag.Heading
                 or ElementKindTag.Paragraph or ElementKindTag.ListItem or ElementKindTag.DefinitionDescription);
-            if (elem.Attribute(InternalElement.MarkdownImageReferenceAttribute) is not null)
+            if (elem.Attribute(InternalElement.ImageReferenceAttribute) is not null)
             {
                 // The image stood inside a block that already names it.
                 if (elem.Kind.Tag == ElementKindTag.Image && RenderCommon.ImageOcrText(doc, elem) is { } recognised)
@@ -79,7 +79,7 @@ public static class PlainRenderer
                             break;
                         }
                         sb.Append(elem.TextWithSourceLabel);
-                        var attributes = elem.PublicAttributes()?
+                        var attributes = elem.PublicAttributes?
                             .Where(kv => kv.Value.Length > 0 && !RenderCommon.IsStructuralHeadingAttribute(kv.Key))
                             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
                             .Select(kv => $"{kv.Key}: {kv.Value}")
@@ -122,8 +122,8 @@ public static class PlainRenderer
                             var table = doc.Tables[ti];
                             // An extractor that already rendered canonical plain text for this
                             // table stores it on the element; prefer it over re-rendering cells.
-                            string tableStr = elem.Text.Length > 0
-                                ? elem.Text
+                            string tableStr = text.Length > 0
+                                ? text
                                 : table.Cells.Count > 0
                                     ? RenderCommon.RenderTablePlain(table.Cells)
                                     : table.Markdown;

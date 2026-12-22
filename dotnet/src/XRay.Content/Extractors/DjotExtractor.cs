@@ -1,7 +1,7 @@
 using System.Text;
-using System.Text.Json.Nodes;
 using XRay.Content.Core;
 using XRay.Content.Internal.Djot;
+using XRay.Content.Internal.Markup;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -11,8 +11,8 @@ namespace XRay.Content.Extractors;
 /// <c>crates/xberg/src/extractors/djot_format/extractor.rs</c> and
 /// <c>parsing/table_extraction.rs</c>.
 ///
-/// Uses <see cref="DjotParser"/> (a pragmatic Djot parser) in place of Rust's <c>jotdown</c>
-/// crate: it emits a jotdown-like event stream that this extractor walks to build the
+/// Uses <see cref="DjotParser"/> in place of Rust's <c>jotdown</c>
+/// crate: it emits the same event stream, which this extractor walks to build the
 /// <see cref="InternalDocument"/>. Frontmatter/metadata/annotation-trim/table-markdown helpers
 /// are shared verbatim with <see cref="MarkdownExtractor"/> (both mirror the same Rust
 /// <c>frontmatter_utils</c> / <c>annotation_utils</c>).
@@ -55,413 +55,396 @@ public sealed class DjotExtractor : IExtractor
         return doc;
     }
 
-    // ------------------------------------------------------------------
-    // build_internal_document (port of extractor.rs)
-    // ------------------------------------------------------------------
+    /// <summary>Text being collected for one block, with its annotations in UTF-8 offsets.</summary>
+    private sealed class Run
+    {
+        internal readonly StringBuilder Text = new();
+        internal readonly List<TextAnnotation> Annotations = [];
+        internal uint Bytes { get; private set; }
 
+        internal void Append(string text)
+        {
+            Text.Append(text);
+            Bytes += (uint)Encoding.UTF8.GetByteCount(text);
+        }
+
+        internal void Clear()
+        {
+            Text.Clear();
+            Annotations.Clear();
+            Bytes = 0;
+        }
+
+        /// <summary>The trimmed text and its annotations, and nothing left behind.</summary>
+        internal (string Text, List<TextAnnotation> Annotations) Take()
+        {
+            string raw = Text.ToString(), trimmed = raw.Trim();
+            var annotations = MarkdownExtractor.AdjustAnnotationsForTrim([.. Annotations], raw, trimmed);
+            Clear();
+            return (trimmed, annotations);
+        }
+    }
+
+    /// <summary>Port of <c>build_internal_document</c>.</summary>
     internal static InternalDocument BuildInternalDocument(List<DjotEvent> events)
     {
         var b = new InternalDocumentBuilder("djot");
+        Run paragraph = new(), heading = new(), item = new(), term = new(), details = new();
+        bool inParagraph = false, inHeading = false, inTerm = false, inDetails = false;
+        bool inCode = false, inRaw = false, inMath = false, inImage = false, inFootnote = false, inCell = false, inCaption = false;
+        int itemDepth = 0;
+        var lists = new Stack<bool>();
+        StringBuilder code = new(), raw = new(), math = new(), alt = new(), footnote = new(), cell = new(), caption = new();
+        string codeLanguage = "", rawFormat = "", footnoteLabel = "";
+        var rows = new List<List<string>>();
+        var row = new List<string>();
+        uint? figure = null;
+        bool figureDisqualified = false;
+        var references = new PendingFootnoteRefs();
+        var spans = new List<(DjotEventKind Kind, uint Start, string? Url, int TextStart)>();
 
-        var paragraphText = new StringBuilder();
-        var paragraphAnns = new List<TextAnnotation>();
-        bool inParagraph = false;
-        var headingText = new StringBuilder();
-        var headingAnns = new List<TextAnnotation>();
-        byte headingLevel = 0;
-        bool inHeading = false;
-        var codeText = new StringBuilder();
-        string? codeLang = null;
-        bool inCodeBlock = false;
-        bool inMath = false;
-        var mathText = new StringBuilder();
-        var listStack = new List<bool>();
-        var listItemText = new StringBuilder();
-        var listItemAnns = new List<TextAnnotation>();
-        bool inListItem = false;
-        bool inRawBlock = false;
-        string? rawFormat = null;
-        var rawText = new StringBuilder();
-        bool inVerbatim = false;
-        uint verbatimStart = 0;
-        bool inImage = false;
-        var imageAlt = new StringBuilder();
-        bool inFootnote = false;
-        string footnoteLabel = "";
-        var footnoteText = new StringBuilder();
-        List<List<string>>? tableRows = null;
-        var tableRow = new List<string>();
-        var tableCell = new StringBuilder();
-        bool inTableCell = false;
+        // The block whose text is being collected, in the order upstream asks.
+        Run? Current() => inHeading ? heading : itemDepth > 0 ? item : inTerm ? term : inDetails ? details : inParagraph ? paragraph : null;
+        Run? Annotated() => inParagraph ? paragraph : inHeading ? heading : itemDepth > 0 ? item : null;
 
-        // Annotation tracking: (kindTag 0=strong 1=emphasis 2=delete 4=link, byteStart, linkUrl).
-        var annStarts = new List<(int kind, uint start, string? url)>();
+        void FlushItem()
+        {
+            if (lists.Count > 0 && item.Text.ToString().AsSpan().Trim().Length > 0)
+            {
+                var (text, annotations) = item.Take();
+                b.PushListItem(text, lists.Peek(), annotations, null, null);
+            }
+            references.Flush(b, FootnoteRefHolder.ListItem(itemDepth));
+            item.Clear();
+            spans.Clear();
+        }
 
-        static uint Off(StringBuilder buf) => (uint)Encoding.UTF8.GetByteCount(buf.ToString());
+        void OpenSpan(DjotEventKind kind, string? url = null)
+        {
+            if (Annotated() is { } run) spans.Add((kind, run.Bytes, url, run.Text.Length));
+        }
 
-        int eventCounter = 0;
+        void CloseSpan(DjotEventKind kind, AnnotationKind annotation)
+        {
+            int at = spans.FindLastIndex(span => span.Kind == kind);
+            if (at < 0) return;
+            var (_, start, url, textStart) = spans[at];
+            spans.RemoveAt(at);
+            if (Annotated() is not { } run) return;
+            bool any = start < run.Bytes;
+            if (any) run.Annotations.Add(new TextAnnotation { Start = start, End = run.Bytes, Kind = annotation });
+            if (!string.IsNullOrEmpty(url))
+                b.PushUri(MarkupHelpers.Hyperlink(url, any ? run.Text.ToString(textStart, run.Text.Length - textStart) : null));
+        }
+
+        int counter = 0;
         foreach (var e in events)
         {
-            Cancel.Every(eventCounter++, 0xFF);
+            Cancel.Every(counter++, 0xFF);
+            if (inFootnote) SeparateFootnoteBlock(e.Kind, footnote);
             switch (e.Kind)
             {
                 case DjotEventKind.StartHeading:
-                    headingText.Clear(); headingAnns.Clear(); annStarts.Clear();
-                    headingLevel = e.Level;
+                    heading.Clear();
+                    spans.Clear();
                     inHeading = true;
                     break;
                 case DjotEventKind.EndHeading:
                 {
                     inHeading = false;
-                    string raw = headingText.ToString();
-                    string trimmed = raw.Trim();
-                    if (trimmed.Length > 0)
+                    var (text, annotations) = heading.Take();
+                    if (text.Length > 0)
                     {
-                        var anns = MarkdownExtractor.AdjustAnnotationsForTrim(headingAnns, raw, trimmed);
-                        uint idx = b.PushHeading(headingLevel, trimmed, null, null);
-                        if (anns.Count > 0) b.SetAnnotations(idx, anns);
+                        uint index = b.PushHeading(e.Level, text, null, null);
+                        if (annotations.Count > 0) b.SetAnnotations(index, annotations);
                     }
-                    headingText.Clear(); headingAnns.Clear();
+                    references.Flush(b, FootnoteRefHolder.Heading);
                     break;
                 }
 
-                case DjotEventKind.StartParagraph:
-                    if (!inHeading && !inListItem)
-                    {
-                        paragraphText.Clear(); paragraphAnns.Clear();
-                        inParagraph = true;
-                    }
+                // The paragraphs of a list item share its text: a space keeps their words apart.
+                case DjotEventKind.StartParagraph when itemDepth > 0:
+                    if (item.Text.Length > 0 && !char.IsWhiteSpace(item.Text[^1])) item.Append(" ");
                     break;
-                case DjotEventKind.EndParagraph:
-                    if (inParagraph)
-                    {
-                        inParagraph = false;
-                        string raw = paragraphText.ToString();
-                        string trimmed = raw.Trim();
-                        if (trimmed.Length > 0)
-                        {
-                            var anns = MarkdownExtractor.AdjustAnnotationsForTrim(paragraphAnns, raw, trimmed);
-                            b.PushParagraph(trimmed, anns, null, null);
-                        }
-                        paragraphText.Clear(); paragraphAnns.Clear();
-                    }
+                case DjotEventKind.StartParagraph when !inHeading && !inTerm && !inDetails:
+                    paragraph.Clear();
+                    inParagraph = true;
+                    figure = null;
+                    figureDisqualified = false;
                     break;
+                case DjotEventKind.EndParagraph when inParagraph:
+                {
+                    inParagraph = false;
+                    var (text, annotations) = paragraph.Take();
+                    if (text.Length > 0)
+                    {
+                        uint index = b.PushParagraph(text, annotations, null, null);
+                        if (figure is { } image && !figureDisqualified)
+                            b.PushRelationship(index, RelationshipTarget.FromIndex(image), RelationshipKind.Caption);
+                    }
+                    references.Flush(b, FootnoteRefHolder.Paragraph);
+                    break;
+                }
 
-                case DjotEventKind.StartStrong:
-                    PushAnnStart(annStarts, 0, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
+                case DjotEventKind.StartStrong or DjotEventKind.StartEmphasis or DjotEventKind.StartDelete or DjotEventKind.StartVerbatim:
+                    OpenSpan(e.Kind);
+                    break;
+                case DjotEventKind.StartLink:
+                    OpenSpan(e.Kind, e.Url);
                     break;
                 case DjotEventKind.EndStrong:
-                    EndAnn(annStarts, 0, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, AnnotationKind.Bold);
-                    break;
-                case DjotEventKind.StartEmphasis:
-                    PushAnnStart(annStarts, 1, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
+                    CloseSpan(DjotEventKind.StartStrong, AnnotationKind.Bold);
                     break;
                 case DjotEventKind.EndEmphasis:
-                    EndAnn(annStarts, 1, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, AnnotationKind.Italic);
-                    break;
-                case DjotEventKind.StartDelete:
-                    PushAnnStart(annStarts, 2, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
+                    CloseSpan(DjotEventKind.StartEmphasis, AnnotationKind.Italic);
                     break;
                 case DjotEventKind.EndDelete:
-                    EndAnn(annStarts, 2, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, new AnnotationKind { Which = AnnotationKind.Tag.Strikethrough });
-                    break;
-
-                case DjotEventKind.StartVerbatim:
-                    if (inParagraph) { inVerbatim = true; verbatimStart = Off(paragraphText); }
-                    else if (inHeading) { inVerbatim = true; verbatimStart = Off(headingText); }
-                    else if (inListItem) { inVerbatim = true; verbatimStart = Off(listItemText); }
+                    CloseSpan(DjotEventKind.StartDelete, new AnnotationKind { Which = AnnotationKind.Tag.Strikethrough });
                     break;
                 case DjotEventKind.EndVerbatim:
-                    if (inVerbatim)
-                    {
-                        inVerbatim = false;
-                        var codeKind = new AnnotationKind { Which = AnnotationKind.Tag.Code };
-                        if (inParagraph)
-                        {
-                            uint end = Off(paragraphText);
-                            if (verbatimStart < end) paragraphAnns.Add(new TextAnnotation { Start = verbatimStart, End = end, Kind = codeKind });
-                        }
-                        else if (inHeading)
-                        {
-                            uint end = Off(headingText);
-                            if (verbatimStart < end) headingAnns.Add(new TextAnnotation { Start = verbatimStart, End = end, Kind = codeKind });
-                        }
-                        else if (inListItem)
-                        {
-                            uint end = Off(listItemText);
-                            if (verbatimStart < end) listItemAnns.Add(new TextAnnotation { Start = verbatimStart, End = end, Kind = codeKind });
-                        }
-                    }
-                    break;
-
-                case DjotEventKind.StartLink:
-                    if (inParagraph) annStarts.Add((4, Off(paragraphText), e.Url));
-                    else if (inHeading) annStarts.Add((4, Off(headingText), e.Url));
-                    else if (inListItem) annStarts.Add((4, Off(listItemText), e.Url));
+                    CloseSpan(DjotEventKind.StartVerbatim, new AnnotationKind { Which = AnnotationKind.Tag.Code });
                     break;
                 case DjotEventKind.EndLink:
-                {
-                    int pos = annStarts.FindLastIndex(a => a.kind == 4);
-                    if (pos >= 0)
-                    {
-                        var (_, start, url) = annStarts[pos];
-                        annStarts.RemoveAt(pos);
-                        if (url is not null)
-                        {
-                            var kind = new AnnotationKind { Which = AnnotationKind.Tag.Link, Url = url };
-                            string? label = null;
-                            if (inParagraph)
-                            {
-                                uint end = Off(paragraphText);
-                                if (start < end) { paragraphAnns.Add(new TextAnnotation { Start = start, End = end, Kind = kind }); label = Slice(paragraphText, start, end); }
-                            }
-                            else if (inHeading)
-                            {
-                                uint end = Off(headingText);
-                                if (start < end) { headingAnns.Add(new TextAnnotation { Start = start, End = end, Kind = kind }); label = Slice(headingText, start, end); }
-                            }
-                            else if (inListItem)
-                            {
-                                uint end = Off(listItemText);
-                                if (start < end) { listItemAnns.Add(new TextAnnotation { Start = start, End = end, Kind = kind }); label = Slice(listItemText, start, end); }
-                            }
-                            if (url.Length > 0)
-                                b.PushUri(new ExtractedUri
-                                {
-                                    Url = url,
-                                    Label = string.IsNullOrEmpty(label) ? null : label,
-                                    Kind = ClassifyUri(url),
-                                });
-                        }
-                    }
+                    CloseSpan(DjotEventKind.StartLink, new AnnotationKind { Which = AnnotationKind.Tag.Link, Url = e.Url });
                     break;
-                }
 
                 case DjotEventKind.StartCodeBlock:
-                    codeText.Clear();
-                    codeLang = string.IsNullOrEmpty(e.Text) ? null : e.Text;
-                    inCodeBlock = true;
+                    code.Clear();
+                    codeLanguage = e.Text;
+                    inCode = true;
                     break;
                 case DjotEventKind.EndCodeBlock:
                 {
-                    inCodeBlock = false;
-                    string trimmed = codeText.ToString().TrimEnd();
-                    if (trimmed.Length > 0) b.PushCode(trimmed, codeLang, null, null);
-                    codeText.Clear(); codeLang = null;
+                    inCode = false;
+                    string text = code.ToString().TrimEnd();
+                    if (text.Length > 0) b.PushCode(text, codeLanguage.Length == 0 ? null : codeLanguage, null, null);
+                    code.Clear();
                     break;
                 }
-
                 case DjotEventKind.StartRawBlock:
-                    inRawBlock = true;
+                    raw.Clear();
                     rawFormat = e.Text;
-                    rawText.Clear();
+                    inRaw = true;
                     break;
                 case DjotEventKind.EndRawBlock:
                 {
-                    inRawBlock = false;
-                    string trimmed = rawText.ToString().Trim();
-                    if (trimmed.Length > 0) b.PushRawBlock(string.IsNullOrEmpty(rawFormat) ? "unknown" : rawFormat!, trimmed, null);
-                    rawText.Clear(); rawFormat = null;
+                    inRaw = false;
+                    string text = raw.ToString().Trim();
+                    if (text.Length > 0) b.PushRawBlock(rawFormat, text, null);
+                    raw.Clear();
                     break;
                 }
 
-                case DjotEventKind.StartBlockquote: b.PushQuoteStart(); break;
-                case DjotEventKind.EndBlockquote: b.PushQuoteEnd(); break;
-
-                case DjotEventKind.StartList:
-                    b.PushList(e.Ordered);
-                    listStack.Add(e.Ordered);
+                case DjotEventKind.StartBlockquote:
+                    b.PushQuoteStart();
                     break;
-                case DjotEventKind.EndList:
-                    if (listStack.Count > 0)
-                    {
-                        listStack.RemoveAt(listStack.Count - 1);
-                        b.EndList();
-                    }
+                case DjotEventKind.EndBlockquote:
+                    b.PushQuoteEnd();
+                    break;
+                case DjotEventKind.StartDiv:
+                    b.PushGroupStart(e.Text.Length == 0 ? null : e.Text, null);
+                    break;
+                case DjotEventKind.EndDiv:
+                    b.PushGroupEnd();
+                    break;
+
+                case DjotEventKind.StartTerm:
+                    inTerm = true;
+                    term.Clear();
+                    break;
+                case DjotEventKind.EndTerm:
+                {
+                    inTerm = false;
+                    string text = term.Take().Text;
+                    if (text.Length > 0) b.PushDefinitionTerm(text, null);
+                    references.Flush(b, FootnoteRefHolder.DefinitionTerm);
+                    break;
+                }
+                case DjotEventKind.StartDetails:
+                    inDetails = true;
+                    details.Clear();
+                    break;
+                case DjotEventKind.EndDetails:
+                {
+                    inDetails = false;
+                    string text = details.Take().Text;
+                    if (text.Length > 0) b.PushDefinitionDescription(text, null);
+                    references.Flush(b, FootnoteRefHolder.DefinitionDescription);
+                    break;
+                }
+
+                // A list inside an item comes after the text the item has so far.
+                case DjotEventKind.StartList:
+                    if (itemDepth > 0) FlushItem();
+                    b.PushList(e.Flag);
+                    lists.Push(e.Flag);
+                    break;
+                case DjotEventKind.EndList when lists.TryPop(out _):
+                    b.EndList();
                     break;
                 case DjotEventKind.StartListItem:
-                    listItemText.Clear(); listItemAnns.Clear(); annStarts.Clear();
-                    inListItem = true;
+                    item.Clear();
+                    spans.Clear();
+                    itemDepth++;
                     break;
                 case DjotEventKind.EndListItem:
-                {
-                    inListItem = false;
-                    string raw = listItemText.ToString();
-                    string trimmed = raw.Trim();
-                    if (listStack.Count > 0 && trimmed.Length > 0)
-                    {
-                        bool ordered = listStack[^1];
-                        var anns = MarkdownExtractor.AdjustAnnotationsForTrim(listItemAnns, raw, trimmed);
-                        b.PushListItem(trimmed, ordered, anns, null, null);
-                    }
-                    listItemText.Clear(); listItemAnns.Clear();
+                    FlushItem();
+                    itemDepth = Math.Max(0, itemDepth - 1);
                     break;
-                }
 
-                case DjotEventKind.StartMath when e.Display:
-                    inMath = true; mathText.Clear();
+                case DjotEventKind.StartMath when e.Flag:
+                    inMath = true;
+                    math.Clear();
                     break;
-                case DjotEventKind.EndMath when e.Display:
+                case DjotEventKind.EndMath when e.Flag:
                 {
                     inMath = false;
-                    string trimmed = mathText.ToString().Trim();
-                    if (trimmed.Length > 0) b.PushFormula(trimmed, null, null);
-                    mathText.Clear();
+                    string text = math.ToString().Trim();
+                    if (text.Length > 0) b.PushFormula(text, null, null);
+                    math.Clear();
                     break;
                 }
+                case DjotEventKind.StartMath or DjotEventKind.EndMath:
+                    Current()?.Append("$");
+                    break;
 
                 case DjotEventKind.StartImage:
-                    inImage = true; imageAlt.Clear();
+                    inImage = true;
+                    alt.Clear();
                     break;
                 case DjotEventKind.EndImage:
                 {
                     inImage = false;
-                    string alt = imageAlt.ToString().Trim();
+                    string text = alt.ToString().Trim();
+                    alt.Clear();
                     var kind = ElementKind.Image(uint.MaxValue);
-                    var elem = new InternalElement
+                    uint index = b.PushElement(new InternalElement
                     {
-                        Id = InternalElementId.Generate(kind.Discriminant(), alt, null, 0),
+                        Id = InternalElementId.Generate(kind.Discriminant(), text, null, 0),
                         Kind = kind,
-                        Text = alt,
-                        Depth = 0,
+                        Text = text,
                         Layer = ContentLayer.Body,
-                    };
-                    b.PushElement(elem);
-                    string src = e.Url ?? "";
-                    if (src.Length > 0)
-                        b.PushUri(new ExtractedUri
-                        {
-                            Url = src,
-                            Label = alt.Length == 0 ? null : alt,
-                            Kind = UriKind.Image,
-                        });
-                    imageAlt.Clear();
+                    });
+                    // An image that opens a paragraph and is followed by text is a figure with its caption.
+                    if (inParagraph)
+                    {
+                        if (figure is null && !figureDisqualified && paragraph.Text.ToString().AsSpan().Trim().Length == 0) figure = index;
+                        else figureDisqualified = true;
+                    }
+                    if (!string.IsNullOrEmpty(e.Url))
+                        b.PushUri(new ExtractedUri { Url = e.Url, Label = text.Length == 0 ? null : text, Kind = UriKind.Image });
                     break;
                 }
 
                 case DjotEventKind.StartFootnote:
                     inFootnote = true;
                     footnoteLabel = e.Text;
-                    footnoteText.Clear();
+                    footnote.Clear();
                     break;
-                case DjotEventKind.EndFootnote:
+                case DjotEventKind.EndFootnote when inFootnote:
+                {
+                    inFootnote = false;
+                    string text = footnote.ToString().Trim();
+                    if (text.Length > 0) b.PushFootnoteDefinition(text, footnoteLabel, null);
+                    footnote.Clear();
+                    break;
+                }
+                case DjotEventKind.FootnoteReference:
+                {
+                    // Held until the block that has the text around it is pushed.
+                    FootnoteRefHolder? holder = inCaption ? FootnoteRefHolder.TableCaption
+                        : inCell ? FootnoteRefHolder.Table
+                        : inFootnote ? null
+                        : inHeading ? FootnoteRefHolder.Heading
+                        : itemDepth > 0 ? FootnoteRefHolder.ListItem(itemDepth)
+                        : inTerm ? FootnoteRefHolder.DefinitionTerm
+                        : inDetails ? FootnoteRefHolder.DefinitionDescription
+                        : inParagraph ? FootnoteRefHolder.Paragraph : null;
+                    if (holder is { } known) references.Hold(known, e.Text);
+                    else b.PushFootnoteRef(e.Text, e.Text, null);
+                    break;
+                }
+
+                case DjotEventKind.StartCaption:
+                    inCaption = true;
+                    break;
+                case DjotEventKind.EndCaption:
+                    inCaption = false;
                     if (inFootnote)
                     {
-                        inFootnote = false;
-                        string t = footnoteText.ToString().Trim();
-                        if (t.Length > 0) b.PushFootnoteDefinition(t, footnoteLabel, null);
-                        footnoteText.Clear(); footnoteLabel = "";
+                        footnote.Append(caption.ToString().Trim());
+                        caption.Clear();
                     }
                     break;
-                case DjotEventKind.FootnoteReference:
-                    b.PushFootnoteRef(e.Text, e.Text, null);
-                    break;
-
-                case DjotEventKind.StartTable:
-                    tableRows = new List<List<string>>();
-                    break;
                 case DjotEventKind.StartTableRow:
-                    tableRow = new List<string>();
+                    row = [];
+                    break;
+                case DjotEventKind.EndTableRow when row.Count > 0:
+                    rows.Add(row);
                     break;
                 case DjotEventKind.StartTableCell:
-                    tableCell.Clear();
-                    inTableCell = true;
+                    inCell = true;
+                    cell.Clear();
                     break;
-                case DjotEventKind.EndTableCell when inTableCell:
-                    tableRow.Add(tableCell.ToString().Trim());
-                    tableCell.Clear();
-                    inTableCell = false;
+                case DjotEventKind.EndTableCell:
+                    inCell = false;
+                    row.Add(cell.ToString().Trim());
                     break;
-                case DjotEventKind.EndTableRow:
-                    if (tableRow.Count > 0 && tableRows is not null) tableRows.Add(tableRow);
-                    tableRow = new List<string>();
+                case DjotEventKind.EndTable when rows.Count > 0:
+                {
+                    uint index = b.PushTableFromCells(rows, null, null);
+                    rows = [];
+                    references.Flush(b, FootnoteRefHolder.Table);
+                    string text = caption.ToString().Trim();
+                    caption.Clear();
+                    if (text.Length > 0)
+                        b.PushRelationship(b.PushParagraph(text, [], null, null), RelationshipTarget.FromIndex(index), RelationshipKind.Caption);
+                    references.Flush(b, FootnoteRefHolder.TableCaption);
                     break;
+                }
                 case DjotEventKind.EndTable:
-                    if (tableRows is { Count: > 0 } rows) b.PushTableFromCells(rows, null, null);
-                    tableRows = null;
+                    // A table without rows is not pushed, and neither is what belongs to it.
+                    caption.Clear();
+                    references.Discard(FootnoteRefHolder.TableCaption);
                     break;
-                case DjotEventKind.Str when inTableCell:
-                    tableCell.Append(e.Text);
-                    break;
+
                 case DjotEventKind.Str:
-                    if (inImage) imageAlt.Append(e.Text);
-                    else if (inFootnote) footnoteText.Append(e.Text);
-                    else if (inCodeBlock) codeText.Append(e.Text);
-                    else if (inRawBlock) rawText.Append(e.Text);
-                    else if (inMath) mathText.Append(e.Text);
-                    else if (inHeading) headingText.Append(e.Text);
-                    else if (inListItem) listItemText.Append(e.Text);
-                    else if (inParagraph) paragraphText.Append(e.Text);
+                    // An image in a caption or a cell keeps its description there too.
+                    if (inImage && (inCaption || inCell)) alt.Append(e.Text);
+                    if (inCaption) caption.Append(e.Text);
+                    else if (inCell) cell.Append(e.Text);
+                    else if (inImage) alt.Append(e.Text);
+                    else if (inFootnote) footnote.Append(e.Text);
+                    else if (inCode) code.Append(e.Text);
+                    else if (inRaw) raw.Append(e.Text);
+                    else if (inMath) math.Append(e.Text);
+                    else Current()?.Append(e.Text);
                     break;
-                case DjotEventKind.Softbreak:
-                    if (inCodeBlock) codeText.Append('\n');
-                    else if (inHeading) headingText.Append(' ');
-                    else if (inListItem) listItemText.Append(' ');
-                    else if (inParagraph) paragraphText.Append(' ');
+                case DjotEventKind.Softbreak or DjotEventKind.Hardbreak:
+                {
+                    string space = e.Kind == DjotEventKind.Softbreak ? " " : "\n";
+                    if (inCaption)
+                    {
+                        caption.Append(space);
+                        if (inImage) alt.Append(space);
+                    }
+                    else if (inImage) alt.Append(space);
+                    else if (inFootnote) footnote.Append(space);
+                    else Current()?.Append(space);
                     break;
-                case DjotEventKind.Hardbreak:
-                    if (inCodeBlock) codeText.Append('\n');
-                    else if (inParagraph) paragraphText.Append('\n');
-                    break;
+                }
             }
         }
-
+        references.FlushAll(b);
         return b.Build();
     }
 
-    // ------------------------------------------------------------------
-    // Annotation helpers (mirror the Rust builder::bold/italic/... offset logic)
-    // ------------------------------------------------------------------
-
-    private static void PushAnnStart(List<(int, uint, string?)> annStarts, int kind,
-        bool inParagraph, bool inHeading, bool inListItem,
-        StringBuilder para, StringBuilder heading, StringBuilder item)
+    /// <summary>The blocks of a footnote are set apart by an empty line.</summary>
+    private static void SeparateFootnoteBlock(DjotEventKind kind, StringBuilder text)
     {
-        if (inParagraph) annStarts.Add((kind, (uint)Encoding.UTF8.GetByteCount(para.ToString()), null));
-        else if (inHeading) annStarts.Add((kind, (uint)Encoding.UTF8.GetByteCount(heading.ToString()), null));
-        else if (inListItem) annStarts.Add((kind, (uint)Encoding.UTF8.GetByteCount(item.ToString()), null));
-    }
-
-    private static void EndAnn(List<(int kind, uint start, string? url)> annStarts, int kind,
-        bool inParagraph, bool inHeading, bool inListItem,
-        StringBuilder para, StringBuilder heading, StringBuilder item,
-        List<TextAnnotation> paraAnns, List<TextAnnotation> headingAnns, List<TextAnnotation> itemAnns,
-        AnnotationKind annKind)
-    {
-        int pos = annStarts.FindLastIndex(a => a.kind == kind);
-        if (pos < 0) return;
-        uint start = annStarts[pos].start;
-        annStarts.RemoveAt(pos);
-        if (inParagraph)
-        {
-            uint end = (uint)Encoding.UTF8.GetByteCount(para.ToString());
-            if (start < end) paraAnns.Add(new TextAnnotation { Start = start, End = end, Kind = annKind });
-        }
-        else if (inHeading)
-        {
-            uint end = (uint)Encoding.UTF8.GetByteCount(heading.ToString());
-            if (start < end) headingAnns.Add(new TextAnnotation { Start = start, End = end, Kind = annKind });
-        }
-        else if (inListItem)
-        {
-            uint end = (uint)Encoding.UTF8.GetByteCount(item.ToString());
-            if (start < end) itemAnns.Add(new TextAnnotation { Start = start, End = end, Kind = annKind });
-        }
-    }
-
-    private static string Slice(StringBuilder buf, uint start, uint end)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(buf.ToString());
-        return Encoding.UTF8.GetString(bytes, (int)start, (int)(end - start));
-    }
-
-    private static UriKind ClassifyUri(string url)
-    {
-        if (url.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)) return UriKind.Email;
-        if (url.StartsWith("#", StringComparison.Ordinal)) return UriKind.Anchor;
-        return UriKind.Hyperlink;
+        if (text.Length == 0 || kind is not (DjotEventKind.StartParagraph or DjotEventKind.StartHeading or DjotEventKind.StartListItem
+            or DjotEventKind.StartTerm or DjotEventKind.StartDetails or DjotEventKind.StartCaption)) return;
+        if (text[^1] != '\n') text.Append('\n');
+        if (text.Length < 2 || text[^2] != '\n') text.Append('\n');
     }
 }

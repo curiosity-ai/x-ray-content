@@ -1,3 +1,4 @@
+using XRay.Content.Internal.Imaging;
 using XRay.Content.Types;
 
 namespace XRay.Content.Core.Ocr;
@@ -54,6 +55,7 @@ internal static class OcrProcessor
         // page and no image must not pay for a checkpoint it will not use.
         var scannedPages = mimeType == PdfMime ? ScannedPageNumbers(doc) : Array.Empty<uint>();
         bool wantsImages = options.Mode == OcrMode.AllImages;
+        if (wantsImages) ReadMetafiles(doc, config);
         var imageTargets = wantsImages ? ImageTargets(doc, options) : Array.Empty<int>();
         if (scannedPages.Length == 0 && imageTargets.Length == 0) return;
 
@@ -87,6 +89,39 @@ internal static class OcrProcessor
         finally
         {
             engine?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The text of the EMF and WMF pictures, which is stored in them and needs no recognizer
+    /// (<c>extraction/image_ocr.rs::extract_metafile_text</c>). It is kept on the image, which the renderers write
+    /// after it, and the document stays native.
+    /// </summary>
+    private static void ReadMetafiles(InternalDocument doc, ExtractionConfig config)
+    {
+        const string source = "metafile_text";
+        var limits = config.SecurityLimits ?? new SecurityLimits();
+        var budget = new SecurityBudget(limits);
+        HashSet<uint>? shown = null;
+        for (int i = 0; i < doc.Images.Count; i++)
+        {
+            var image = doc.Images[i];
+            if (image.Data.Length == 0 || !MetafileText.IsMetafile(image.Data, image.Format)) continue;
+            Cancel.ThrowIfRequested();
+            try
+            {
+                var metafile = MetafileText.Read(image.Data, image.Format, budget, limits);
+                if (metafile.Incomplete)
+                    Warn(doc, "Some metafile text requires a font-specific glyph map or unsupported ANSI code page", source);
+                if (metafile.Text.Length == 0) continue;
+                image.OcrResult = new ExtractedDocument { Content = metafile.Text };
+                shown ??= doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.Image).Select(e => e.Kind.ImageIndex).ToHashSet();
+                if (!shown.Contains((uint)i)) doc.PushElement(InternalElement.TextElement(ElementKind.Paragraph, metafile.Text, 0));
+            }
+            catch (Exception e) when (e is InvalidDataException or SecurityException)
+            {
+                Warn(doc, e.Message, source);
+            }
         }
     }
 
@@ -142,7 +177,7 @@ internal static class OcrProcessor
     /// </remarks>
     private static bool IsWorthRecognising(ExtractedImage image, OcrOptions options)
     {
-        if (image.Data.Length == 0) return false;
+        if (image.Data.Length == 0 || MetafileText.IsMetafile(image.Data, image.Format)) return false;
         if (image.Data.Length > options.MaxImageBytes) return false;
 
         if (image.Width is not { } width || image.Height is not { } height) return true;
@@ -360,6 +395,6 @@ internal static class OcrProcessor
         }
     }
 
-    private static void Warn(InternalDocument doc, string message) =>
-        doc.ProcessingWarnings.Add(new ProcessingWarning { Source = WarningSource, Message = message });
+    private static void Warn(InternalDocument doc, string message, string source = WarningSource) =>
+        doc.ProcessingWarnings.Add(new ProcessingWarning { Source = source, Message = message });
 }

@@ -11,18 +11,21 @@ internal static class GzipReader
     /// <summary>Decompress a gzip stream and extract metadata/text/bytes. If the decompressed
     /// payload is a TAR archive, delegates to <see cref="TarReader"/>; Rust keeps the outer
     /// "GZIP" format label for .tar.gz, so we do too.</summary>
-    public static ArchiveReadResult Read(byte[] bytes, XRay.Content.Core.SecurityLimits? limits = null)
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
-        byte[] decompressed = Decompress(bytes, (limits ?? new XRay.Content.Core.SecurityLimits()).MaxArchiveSize);
+        string filename = ReadGzipFilename(bytes) ?? "compressed_content";
+        byte[] decompressed;
+        using (var input = new MemoryStream(bytes, writable: false))
+        using (var gzip = new GZipStream(input, CompressionMode.Decompress))
+            decompressed = budget.Read(gzip, filename);
 
         if (TarReader.IsTarArchive(decompressed))
         {
-            var tar = TarReader.Read(decompressed);
+            var tar = TarReader.Read(decompressed, budget, alreadyCharged: true);
             tar.Info.Format = "GZIP";
             return tar;
         }
 
-        string filename = ReadGzipFilename(bytes) ?? "compressed_content";
         ulong size = (ulong)decompressed.Length;
 
         var result = new ArchiveReadResult
@@ -39,23 +42,9 @@ internal static class GzipReader
 
         string? text = ZipReader.TryDecodeUtf8(decompressed);
         if (text is not null)
-            result.TextContents.Add(new KeyValuePair<string, string>(filename, text));
+            result.AddText(filename, text, budget);
 
         return result;
-    }
-
-    /// <summary>
-    /// Decompress with a size ceiling, as upstream does (<c>decompress_gzip_limited</c>), so a few
-    /// kilobytes of gzip cannot inflate to gigabytes; cancellable between chunks.
-    /// </summary>
-    private static byte[] Decompress(byte[] bytes, long maxSize)
-    {
-        using var input = new MemoryStream(bytes, writable: false);
-        using var gz = new GZipStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream();
-        if (!Cancel.CopyBounded(gz, output, maxSize))
-            throw new XRay.Content.Core.ValidationException($"Gzip decompressed size exceeds {maxSize} byte limit");
-        return output.ToArray();
     }
 
     /// <summary>Extract the original filename from the gzip header (FNAME flag), if present.</summary>

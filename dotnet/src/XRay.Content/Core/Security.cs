@@ -67,6 +67,14 @@ public sealed class SecurityLimits
     /// </remarks>
     [JsonPropertyName("max_pages")]
     public long? MaxPages { get; set; }
+
+    /// <summary>
+    /// Maximum approximate count of markup tags in HTML input: every <c>&lt;</c> followed by a letter,
+    /// <c>!</c>, <c>?</c> or <c>/</c>, counted before anything is parsed. The documents of one EPUB share it; an
+    /// e-mail body over it is read as text.
+    /// </summary>
+    [JsonPropertyName("max_html_elements")]
+    public long MaxHtmlElements { get; set; } = 1_000_000;
 }
 
 /// <summary>Which limit a <see cref="SecurityException"/> reports.</summary>
@@ -83,6 +91,7 @@ public enum SecurityViolation
     TooManyCells,
     TooManyPages,
     UnreadableEntry,
+    TooManyHtmlElements,
 }
 
 /// <summary>
@@ -133,6 +142,11 @@ public sealed class SecurityException : Exception
         new(SecurityViolation.TooManyPages,
             $"Document has too many pages: {count} (max: {max}). Raise `security_limits.max_pages` "
             + "if this document is legitimate, or split it before extraction.");
+
+    internal static SecurityException TooManyHtmlElements(long count, long max) =>
+        new(SecurityViolation.TooManyHtmlElements,
+            $"HTML document has too many elements: {count} (max: {max}). Raise "
+            + "`security_limits.max_html_elements` if this document is legitimate.");
 
     internal static SecurityException UnreadableEntry(int index, string reason) =>
         new(SecurityViolation.UnreadableEntry,
@@ -286,6 +300,19 @@ public sealed class SecurityBudget
         catch (SecurityException) { return false; }
     }
 
+    /// <summary>Table cells that can still be charged.</summary>
+    internal long RemainingTableCells => Math.Max(_maxTableCells - _cells, 0);
+
+    /// <summary>Give back cells that were charged and turned out not to exist.</summary>
+    internal void ReleaseTableCells(long count) => _cells = Math.Max(_cells - count, 0);
+
+    /// <summary>The table-cell and text charges, which a part that is left out gives back.</summary>
+    internal readonly record struct Charges(long Cells, long Text);
+
+    internal Charges CurrentCharges => new(_cells, _contentSize);
+
+    internal void Restore(Charges charges) => (_cells, _contentSize) = (charges.Cells, charges.Text);
+
     private static long SaturatingAdd(long a, long b)
     {
         long sum = unchecked(a + b);
@@ -352,16 +379,16 @@ public static class ZipBombValidator
     }
 
     /// <summary>
-    /// Smallest uncompressed member size the per-member ratio cap applies to.
+    /// Smallest uncompressed size, of one member or of the whole archive, the ratio cap applies to.
     /// </summary>
     /// <remarks>
-    /// The ratio cap guards against one member that inflates to hundreds of megabytes. A member
-    /// measured in kilobytes cannot exhaust memory whatever its ratio, and blank-page JPEGs, empty
-    /// stylesheets and whitespace-padded pages routinely deflate past 100:1 — one 76 KB blank-page
-    /// JPEG rejected whole EPUBs (upstream GH#1496). The total-size cap and the whole-archive ratio
-    /// cap still bound the aggregate.
+    /// The ratio cap guards against one member that inflates to hundreds of megabytes. Below
+    /// this size the ratio says nothing about memory use, and real documents exceed 100:1 there:
+    /// blank-page JPEGs, empty stylesheets and whitespace-padded pages (upstream GH#1496), and the
+    /// EMF/WMF drawings Office embeds for charts, which reach several MiB at 100-300:1 (GH#3416).
+    /// The total-size cap still bounds the aggregate.
     /// </remarks>
-    private const ulong MemberRatioFloor = 1024 * 1024;
+    private const ulong RatioFloor = 32 * 1024 * 1024;
 
     public static void Validate(System.IO.Compression.ZipArchive archive, SecurityLimits limits)
     {
@@ -390,7 +417,7 @@ public static class ZipBombValidator
             totalUncompressed = SaturatingAdd(totalUncompressed, uncompressed);
             totalCompressed = SaturatingAdd(totalCompressed, compressed);
 
-            if (uncompressed > 0 && (compressed == 0 || uncompressed >= MemberRatioFloor))
+            if (uncompressed > 0 && (compressed == 0 || uncompressed >= RatioFloor))
             {
                 // A zero compressed size against a non-zero uncompressed one is not something any
                 // compressor produces; calling the ratio infinite stops the entry slipping past
@@ -404,7 +431,7 @@ public static class ZipBombValidator
                 throw SecurityException.ArchiveTooLarge(totalUncompressed, limits.MaxArchiveSize);
         }
 
-        if (totalCompressed > 0)
+        if (totalCompressed > 0 && totalUncompressed >= RatioFloor)
         {
             double ratio = (double)totalUncompressed / totalCompressed;
             if (ratio > maxRatio)
@@ -412,10 +439,57 @@ public static class ZipBombValidator
         }
     }
 
+    /// <summary>
+    /// Read an entry, stopping at <paramref name="maxBytes"/> whatever size its header declares.
+    /// </summary>
+    internal static byte[] ReadBounded(System.IO.Compression.ZipArchiveEntry entry, long maxBytes)
+    {
+        using var source = entry.Open();
+        using var buffer = new MemoryStream();
+        if (!Cancel.CopyBounded(source, buffer, maxBytes))
+            throw SecurityException.ArchiveTooLarge((ulong)Math.Max(entry.Length, maxBytes + 1), maxBytes);
+        return buffer.ToArray();
+    }
+
     private static ulong SaturatingAdd(ulong a, ulong b)
     {
         ulong sum = unchecked(a + b);
         return sum < a ? ulong.MaxValue : sum;
+    }
+}
+
+/// <summary>XML parsing held to the element depth a document may have.</summary>
+internal static class XmlLimits
+{
+    /// <summary>
+    /// <see cref="Cancel.ParseXml"/>, refusing a document whose elements nest deeper than
+    /// <see cref="SecurityLimits.MaxXmlDepth"/> or <see cref="SecurityLimits.MaxNestingDepth"/>. Code
+    /// that recurses over the result is bounded by the same number.
+    /// </summary>
+    public static System.Xml.Linq.XDocument Parse(string xml, System.Xml.Linq.LoadOptions options, SecurityLimits? limits)
+    {
+        limits ??= new SecurityLimits();
+        long maxDepth = Math.Min(limits.MaxXmlDepth, limits.MaxNestingDepth);
+        var document = Cancel.ParseXml(xml, options);
+        long depth = 1;
+        var element = document.Root;
+        for (long visited = 0; element is not null; visited++)
+        {
+            Cancel.Every(visited, 0xFFFF);
+            if (depth > maxDepth) throw SecurityException.XmlDepthExceeded(depth, maxDepth);
+            if (element.Elements().FirstOrDefault() is { } child) { element = child; depth++; continue; }
+            System.Xml.Linq.XElement? next = null;
+            while (element is not null && (next = NextElement(element)) is null) { element = element.Parent; depth--; }
+            element = next;
+        }
+        return document;
+    }
+
+    private static System.Xml.Linq.XElement? NextElement(System.Xml.Linq.XElement element)
+    {
+        for (var node = element.NextNode; node is not null; node = node.NextNode)
+            if (node is System.Xml.Linq.XElement next) return next;
+        return null;
     }
 }
 
@@ -434,6 +508,28 @@ public static class PathSafety
         foreach (var part in path.Split('/', '\\'))
             if (part == "..") return true;
         return false;
+    }
+
+    /// <summary>
+    /// The archive entry a part's relationship names: <paramref name="target"/> resolved against the
+    /// folder <paramref name="baseFolder"/>, or from the archive root when it starts with a slash.
+    /// <c>null</c> when it leaves the archive or is not a path. Port of <c>resolve_container_entry</c>.
+    /// </summary>
+    internal static string? ResolveContainerEntry(string baseFolder, string target)
+    {
+        target = target.Replace('\\', '/');
+        if (target.Contains('\0') || target.StartsWith("//", StringComparison.Ordinal)
+            || (target.Length >= 2 && char.IsAsciiLetter(target[0]) && target[1] == ':')) return null;
+
+        var parts = new List<string>();
+        foreach (var part in (target.StartsWith('/') ? target : baseFolder + "/" + target).Split('/'))
+        {
+            if (part is "" or ".") continue;
+            if (part != "..") parts.Add(part);
+            else if (parts.Count == 0) return null;
+            else parts.RemoveAt(parts.Count - 1);
+        }
+        return parts.Count == 0 ? null : string.Join('/', parts);
     }
 }
 

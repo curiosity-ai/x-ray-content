@@ -37,9 +37,22 @@ public sealed class HtmlExtractor : IExtractor
         // `extraction/html/converter.rs::map_output_format` sends Plain to the conversion
         // library's own plain-text mode and everything else to Markdown; the structure the
         // walk collects is the same either way, so only the fallback text changes.
+        new HtmlElementCap(config.SecurityLimits).Charge(html);
+
+        // Markdown keeps its equations where they stand; the other formats get them as elements below.
+        string converted = html;
+        var math = config.OutputFormat.Which == OutputFormat.Kind.Markdown ? HtmlMath.Mask(ref converted) : null;
+
         bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
-        string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure);
-        var doc = MapStructure(structure, contentText, config.SecurityLimits);
+        string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure, config.Html, config.ContentFilter);
+        var doc = MapStructure(structure, ScriptMarks.Drop(contentText), config.SecurityLimits);
+        if (structure.DepthLimitReached)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "html",
+                Message = $"HTML conversion: DOM traversal reached the effective depth limit of {HtmlToMarkdown.MaxDepth} elements, {HtmlToMarkdown.MaxContainers} lists or {HtmlToMarkdown.MaxContainers / 5} tables; "
+                    + "the structure below it was flattened.",
+            });
 
         // Upstream normalizes the input once, before anything reads it, so the metadata collector
         // — which runs inside its conversion — never sees a carriage return. This port collects
@@ -63,7 +76,9 @@ public sealed class HtmlExtractor : IExtractor
         if (config.OutputFormat.Which == OutputFormat.Kind.Markdown)
         {
             metadata.OutputFormat = "markdown";
-            doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(contentText);
+            string markdown = math is null ? contentText : HtmlToMarkdown.ConvertWithStructure(converted, false, out _, config.Html, config.ContentFilter);
+            markdown = MathmlCommentRe.Replace(ScriptMarks.ToTags(markdown), "");
+            doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(math?.Write(markdown) ?? markdown);
         }
 
         doc.Metadata = metadata;
@@ -74,17 +89,12 @@ public sealed class HtmlExtractor : IExtractor
         return doc;
     }
 
-    /// <summary>A <c>&lt;math&gt;</c> element and its subtree.</summary>
-    private static readonly Regex MathTagRe = new(
-        @"<math\b[^>]*>.*?</math>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-
     /// <summary>
-    /// A <c>&lt;script type="math/tex"&gt;</c> block, which MathJax v2 pages use to carry the
-    /// LaTeX source. <c>math/tex; mode=display</c> marks display math.
+    /// The type of a script MathJax v2 pages use to carry the LaTeX source. <c>math/tex; mode=display</c>
+    /// marks display math.
     /// </summary>
-    private static readonly Regex MathScriptRe = new(
-        @"<script[^>]*\btype\s*=\s*[""']?math/tex[^""'>]*[""']?[^>]*>(.*?)</script>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline);
+    private static readonly Regex MathScriptTypeRe = new(
+        @"\btype\s*=\s*[""']?math/tex", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>An image whose class marks it as a rendered equation, the shape legacy MathJax
     /// and MediaWiki pages use.</summary>
@@ -119,13 +129,10 @@ public sealed class HtmlExtractor : IExtractor
     /// </remarks>
     private static void RecoverMathmlFormulas(string html, InternalDocument doc)
     {
-        if (doc.PreRenderedContent is { } content)
-            doc.PreRenderedContent = MathmlCommentRe.Replace(content, "");
-
         void PushFormula(string latex)
         {
             string trimmed = latex.Trim();
-            if (trimmed.Length == 0) return;
+            if (Rendering.TexText.JoinLines(trimmed).Length == 0) return;
             doc.Elements.Add(InternalElement.TextElement(ElementKind.Formula, trimmed, 0));
         }
 
@@ -135,18 +142,21 @@ public sealed class HtmlExtractor : IExtractor
         // that already has MathML would report every equation twice. A page repeats a short
         // formula legitimately, so the test is which carriers the page uses, not whether two
         // formulas share their text.
-        bool hasMathml = MathTagRe.IsMatch(html);
-
-        foreach (Match m in MathTagRe.Matches(html))
-            PushFormula(MathMl.ConvertMathmlStrToLatex(m.Value));
+        bool hasMathml = false;
+        foreach (var (start, _, end) in HtmlMath.Elements(html, "math"))
+        {
+            hasMathml = true;
+            PushFormula(HtmlMath.Latex(html[start..end]));
+        }
 
         if (hasMathml) return;
 
         // A `math/tex` script holds the LaTeX source itself, so it needs no conversion; only its
         // delimiters and entities come off.
-        foreach (Match m in MathScriptRe.Matches(html))
+        foreach (var (start, body, end) in HtmlMath.Elements(html, "script"))
         {
-            string raw = HtmlWalker.DecodeEntitiesFull(m.Groups[1].Value);
+            if (!MathScriptTypeRe.IsMatch(html[start..body])) continue;
+            string raw = HtmlWalker.DecodeEntitiesFull(html[body..html.LastIndexOf('<', end - 1)]);
             PushFormula(MathMl.StripStyleWrapper(MathMl.StripMathDelimiters(raw.Trim())));
         }
 
@@ -160,10 +170,6 @@ public sealed class HtmlExtractor : IExtractor
             PushFormula(MathMl.StripStyleWrapper(MathMl.StripMathDelimiters(raw.Trim())));
         }
     }
-
-    /// <summary>Inner content of a <c>&lt;caption&gt;</c>, wherever it appears in the raw HTML.</summary>
-    private static readonly Regex TableCaptionRe = new(
-        @"<caption\b[^>]*>(.*?)</caption>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
     /// <summary>Any tag, used to strip inline markup out of a captured caption body.</summary>
     private static readonly Regex AnyTagRe = new(
@@ -182,9 +188,9 @@ public sealed class HtmlExtractor : IExtractor
     private static void RecoverTableCaptions(string html, InternalDocument doc)
     {
         var captions = new List<string>();
-        foreach (Match m in TableCaptionRe.Matches(html))
+        foreach (var (_, body, end) in HtmlMath.Elements(html, "caption"))
         {
-            string inner = AnyTagRe.Replace(m.Groups[1].Value, "").Trim();
+            string inner = AnyTagRe.Replace(html[body..html.LastIndexOf('<', end - 1)], "").Trim();
             if (inner.Length > 0) captions.Add(inner);
         }
         if (captions.Count == 0) return;
@@ -195,8 +201,14 @@ public sealed class HtmlExtractor : IExtractor
 
         // Inserted back-to-front so an earlier insertion does not shift a later position.
         for (int i = Math.Min(tablePositions.Count, captions.Count) - 1; i >= 0; i--)
-            doc.Elements.Insert(tablePositions[i], InternalElement.TextElement(ElementKind.Paragraph, captions[i], 0));
+            if (!HasAdjacentText(doc.Elements, tablePositions[i], captions[i]))
+                doc.Elements.Insert(tablePositions[i], InternalElement.TextElement(ElementKind.Paragraph, captions[i], 0));
     }
+
+    /// <summary>Whether the element before or after the table already holds the caption's text.</summary>
+    private static bool HasAdjacentText(List<InternalElement> elements, int table, string caption) =>
+        (table > 0 && elements[table - 1].Text.Trim() == caption)
+        || (table + 1 < elements.Count && elements[table + 1].Text.Trim() == caption);
 
     /// <summary>
     /// Build the document from the converter's structure, falling back to the whole markdown as
@@ -236,18 +248,20 @@ public sealed class HtmlExtractor : IExtractor
             {
                 case StructureKind.Group:
                     budget.Enter();
-                    b.PushGroupStart(node.Label, null);
+                    b.PushGroupStart(node.Label is null ? null : ScriptMarks.Drop(node.Label), null);
                     WalkStructure(s, node.Children, b, budget);
                     b.PushGroupEnd();
                     budget.Leave();
                     break;
                 case StructureKind.Heading:
                     budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    b.PushHeading(node.Level, node.Text, null, null);
+                    uint heading = b.PushHeading(node.Level, ScriptMarks.ToAnnotations(node.Text, out var headingScripts), null, null);
+                    if (headingScripts.Count > 0) b.SetAnnotations(heading, headingScripts);
                     break;
                 case StructureKind.Paragraph:
                     budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    b.PushParagraph(node.Text, new(), null, null);
+                    string paragraph = ScriptMarks.ToAnnotations(node.Text, out var paragraphScripts);
+                    b.PushParagraph(paragraph, paragraphScripts, null, null);
                     break;
                 case StructureKind.List:
                     budget.Enter();
@@ -261,7 +275,8 @@ public sealed class HtmlExtractor : IExtractor
                     bool ordered = node.Parent >= 0
                         && s.Nodes[node.Parent] is { Kind: StructureKind.List, Ordered: true };
                     budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    b.PushListItem(node.Text, ordered, new(), null, null);
+                    string item = ScriptMarks.ToAnnotations(node.Text, out var itemScripts);
+                    b.PushListItem(item, ordered, itemScripts, null, null);
                     WalkStructure(s, node.Children, b, budget);
                     break;
                 }
@@ -271,7 +286,7 @@ public sealed class HtmlExtractor : IExtractor
                         long cellCount = 0;
                         foreach (var row in table.Cells) cellCount += row.Count;
                         budget.AddCells(cellCount);
-                        b.PushTableFromGrid(table.Cells, table.Grid, null, null);
+                        table.Push(b);
                     }
                     break;
                 case StructureKind.Image:

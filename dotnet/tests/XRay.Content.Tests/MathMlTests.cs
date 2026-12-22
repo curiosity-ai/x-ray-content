@@ -108,8 +108,8 @@ public class MathMlTests
     // ── scripts and accents ─────────────────────────────────────────────────
 
     [Fact]
-    public void MunderRendersUnderset() =>
-        Assert.Equal("\\underset{n}{lim}", Convert("<munder><mi>lim</mi><mi>n</mi></munder>"));
+    public void MunderOnLimIsItsLimit() =>
+        Assert.Equal("\\lim_{n}", Convert("<munder><mi>lim</mi><mi>n</mi></munder>"));
 
     [Fact]
     public void MoverHatAccent() => Assert.Equal("\\hat{x}", Convert("<mover><mi>x</mi><mo>^</mo></mover>"));
@@ -135,8 +135,8 @@ public class MathMlTests
         Assert.Equal("\\overset{n}{x}", Convert("<mover><mi>x</mi><mi>n</mi></mover>"));
 
     [Fact]
-    public void MunderoverStacksBothScripts() =>
-        Assert.Equal("\\overset{n}{\\underset{i}{\\sum }}",
+    public void MunderoverOnASumIsItsLimits() =>
+        Assert.Equal("\\sum_{i}^{n}",
             Convert("<munderover><mo>∑</mo><mi>i</mi><mi>n</mi></munderover>"));
 
     [Fact]

@@ -205,8 +205,13 @@ public sealed class DocbookExtractor : IExtractor
                     }
                     case "note": case "warning": case "tip": case "caution": case "important":
                     {
-                        string t = ExtractElementText(reader);
-                        if (t.Length > 0) { builder.PushAdmonition(tag, null, null); builder.PushParagraph(t, new(), null, null); }
+                        var (title, t) = ExtractTextParts(reader, splitTitle: true);
+                        if (t.Length > 0 || title.Length > 0)
+                        {
+                            uint index = builder.PushAdmonition(tag, title.Length > 0 ? title : null, null);
+                            if (t.Length > 0) builder.SetAdmonitionBody(index, t);
+                            else builder.SetText(index, "");
+                        }
                         break;
                     }
                     case "figure":
@@ -299,32 +304,37 @@ public sealed class DocbookExtractor : IExtractor
     }
 
     // ── text extraction helpers ──────────────────────────────────────────────
-    internal static string ExtractElementText(XmlPullReader reader)
+    internal static string ExtractElementText(XmlPullReader reader) => ExtractTextParts(reader, splitTitle: false).Text;
+
+    /// <summary>
+    /// The text of an element, with that of a <c>title</c> child apart when <paramref name="splitTitle"/> is set: an
+    /// admonition's title is not part of its body.
+    /// </summary>
+    private static (string Title, string Text) ExtractTextParts(XmlPullReader reader, bool splitTitle)
     {
-        var text = new StringBuilder();
+        StringBuilder text = new(), title = new();
+        bool inTitle = false;
         int depth = 0;
         while (true)
         {
             var ev = reader.Read();
             if (ev.Kind == XmlEv.Eof) break;
-            if (ev.Kind == XmlEv.Start) depth++;
-            else if (ev.Kind == XmlEv.End) { if (depth == 0) break; depth--; }
-            else if (ev.Kind == XmlEv.Text)
+            if (ev.Kind == XmlEv.Start) inTitle |= ++depth == 1 && splitTitle && StripNamespace(ev.Name) == "title";
+            else if (ev.Kind == XmlEv.End)
             {
-                string trimmed = ev.Text.Trim();
-                if (trimmed.Length > 0)
-                {
-                    if (text.Length > 0 && text[^1] != ' ' && text[^1] != '\n') text.Append(' ');
-                    text.Append(trimmed);
-                }
+                if (depth == 0) break;
+                if (--depth == 0) inTitle = false;
             }
-            else if (ev.Kind == XmlEv.CData)
+            else if (ev.Kind is XmlEv.Text or XmlEv.CData)
             {
                 string trimmed = ev.Text.Trim();
-                if (trimmed.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(trimmed); }
+                if (trimmed.Length == 0) continue;
+                var target = inTitle ? title : text;
+                if (target.Length > 0 && (ev.Kind == XmlEv.CData || target[^1] is not (' ' or '\n'))) target.Append(' ');
+                target.Append(trimmed);
             }
         }
-        return text.ToString().Trim();
+        return (title.ToString().Trim(), text.ToString().Trim());
     }
 
     private static string ExtractFigureCaption(XmlPullReader reader)

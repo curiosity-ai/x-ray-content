@@ -26,7 +26,7 @@ public sealed partial class OpmlExtractor : IExtractor
     {
         var decoded = SourceText.DecodeXml(content);
         string xml = decoded.Text;
-        XDocument xdoc = Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace);
+        XDocument xdoc = XmlLimits.Parse(xml, LoadOptions.PreserveWhitespace, config.SecurityLimits);
 
         var meta = new Metadata();
         var additional = new Dictionary<string, object>();
@@ -107,7 +107,7 @@ public sealed partial class OpmlExtractor : IExtractor
         string converted = ConvertInlineHtml(text);
         uint idx = builder.PushHeading(level, converted, null, null);
         if (attrs.Count > 0) builder.SetAttributes(idx, attrs);
-        foreach (var c in childOutlines) BuildOutline(c, (byte)(depth + 1), builder);
+        foreach (var c in childOutlines) BuildOutline(c, (byte)Math.Min(depth + 1, 6), builder);
     }
 
     private static Dictionary<string, string> ExtractOutlineAttributes(XElement node)

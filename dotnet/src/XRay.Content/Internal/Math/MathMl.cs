@@ -57,9 +57,14 @@ internal static class MathMl
     /// <summary>Fenced group: <c>\left(open) a, b, ...\right(close)</c>.</summary>
     private sealed record Fenced(string Open, string Close, string Sep, List<MmlNode> Elements) : MmlNode;
 
-    private sealed record Under(MmlNode Base, MmlNode UnderScript) : MmlNode;
-    private sealed record Over(MmlNode Base, MmlNode OverScript) : MmlNode;
-    private sealed record UnderOver(MmlNode Base, MmlNode UnderScript, MmlNode OverScript) : MmlNode;
+    /// <summary>
+    /// Scripts under and over a base: an accent (<c>\hat{base}</c>), the limits of an operator
+    /// (<c>\sum_{under}^{over}</c>), or <c>\underset</c> / <c>\overset</c>. <c>Stacked</c> is set when the
+    /// base operator has <c>movablelimits="false"</c>; <c>NoAccent</c> and <c>NoAccentUnder</c> when
+    /// <c>accent</c> / <c>accentunder</c> resolves to false, which keeps an accent-like script a script.
+    /// </summary>
+    private sealed record UnderOver(MmlNode Base, MmlNode? UnderScript, MmlNode? OverScript,
+        bool Stacked, bool NoAccent, bool NoAccentUnder) : MmlNode;
     private sealed record Phantom(MmlNode Body) : MmlNode;
     private sealed record Table(List<List<MmlNode>> Rows) : MmlNode;
 
@@ -101,6 +106,14 @@ internal static class MathMl
         return ConvertMathmlNodeToLatex(mathNode);
     }
 
+    /// <summary>
+    /// How deep elements nest before the rest of a branch reads as its text. A formula nests a few levels, and
+    /// the converter recurses once per level (upstream bounds it with its nesting budget).
+    /// </summary>
+    private const int MaxDepth = 128;
+
+    [ThreadStatic] private static int _depth;
+
     /// <summary>Convert an already-parsed MathML element to LaTeX.</summary>
     public static string ConvertMathmlNodeToLatex(XElement node)
     {
@@ -141,9 +154,10 @@ internal static class MathMl
     public static string StripMathDelimiters(string text)
     {
         string t = text.Trim();
-        foreach (var (open, close) in new[] { ("$$", "$$"), ("\\[", "\\]"), ("$", "$") })
+        foreach (var (open, close) in new[] { ("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$") })
         {
-            if (t.Length > open.Length + close.Length
+            if (t.Length >= open.Length + close.Length
+                && t != "$$"
                 && t.StartsWith(open, StringComparison.Ordinal)
                 && t.EndsWith(close, StringComparison.Ordinal))
             {
@@ -180,7 +194,7 @@ internal static class MathMl
         foreach (var child in parent.Nodes())
         {
             if (child is XElement e) nodes.Add(CollectNode(e));
-            else if (child is XText t && t.Value.Trim().Length != 0) nodes.Add(new Run(t.Value));
+            else if (child is XText t && t.Value.Trim().Length != 0) nodes.Add(new Run(CleanText(t.Value, false)));
         }
         return nodes;
     }
@@ -192,21 +206,118 @@ internal static class MathMl
         return child is null ? new Group(new List<MmlNode>()) : CollectNode(child);
     }
 
-    private static MmlNode CollectNode(XElement node)
+    /// <summary>Runs one level of a recursion, or gives what stands for it past the limit.</summary>
+    private static T Nested<T>(XElement node, Func<XElement, T> read, Func<XElement, T> flat)
+    {
+        Cancel.ThrowIfRequested();
+        if (_depth >= MaxDepth) return flat(node);
+        _depth++;
+        try { return read(node); }
+        finally { _depth--; }
+    }
+
+    private static MmlNode CollectNode(XElement node) =>
+        Nested<MmlNode>(node, CollectElement, n => new Run(CleanText(n.Value, false)));
+
+    private static bool IsAnnotation(XElement element) =>
+        AnnotationElements.Any(a => IsTag(element, a));
+
+    /// <summary>The value of a boolean attribute, or null when it is absent or neither true nor false.</summary>
+    private static bool? BooleanAttribute(XElement? node, string name) =>
+        bool.TryParse(node?.Attribute(name)?.Value, out bool value) ? value : null;
+
+    /// <summary>
+    /// The <c>mo</c> at the core of an element, looking through single-child grouping and a <c>semantics</c>
+    /// with one presentation child.
+    /// </summary>
+    private static XElement? CoreMo(XElement? element)
+    {
+        while (element is not null)
+        {
+            if (IsTag(element, "mo")) return element;
+            bool semantics = IsTag(element, "semantics");
+            if (!semantics && element.Name.LocalName.ToLowerInvariant() is not ("math" or "mrow" or "mstyle" or "mpadded" or "merror"))
+                return null;
+            var children = element.Elements().Where(c => !(semantics && IsAnnotation(c))).Take(2).ToList();
+            element = children.Count == 1 ? children[0] : null;
+        }
+        return null;
+    }
+
+    /// <summary>An <c>munder</c>, <c>mover</c> or <c>munderover</c>; an index of 0 is a script it does not have.</summary>
+    private static MmlNode CollectUnderOver(XElement node, int under, int over)
+    {
+        // The element's own attribute decides when given, else the script's operator.
+        bool Disabled(string attribute, int index) => index > 0
+            && (BooleanAttribute(node, attribute) ?? BooleanAttribute(CoreMo(node.Elements().ElementAtOrDefault(index)), "accent")) == false;
+
+        return new UnderOver(CollectNthChild(node, 0),
+            under > 0 ? CollectNthChild(node, under) : null,
+            over > 0 ? CollectNthChild(node, over) : null,
+            BooleanAttribute(CoreMo(node.Elements().FirstOrDefault()), "movablelimits") == false,
+            Disabled("accent", over), Disabled("accentunder", under));
+    }
+
+    /// <summary>
+    /// An <c>mmultiscripts</c>: a base, then sub/sup pairs after it and, past <c>mprescripts</c>, before it. Each
+    /// pair becomes plain scripts, a prescript on an empty base (<c>{}_{6}^{14}C</c>), which is how LaTeX writes
+    /// one. A <c>none</c> or empty script is left out.
+    /// </summary>
+    private static MmlNode CollectMultiscripts(XElement node)
+    {
+        MmlNode? body = null;
+        List<MmlNode?> post = new(), pre = new();
+        var scripts = post;
+        foreach (var child in node.Elements())
+        {
+            if (body is null) body = CollectNode(child);
+            else if (IsTag(child, "mprescripts")) scripts = pre;
+            else scripts.Add(IsTag(child, "none") || CollectNode(child) is not { } script || IsBlankScript(script) ? null : script);
+        }
+
+        static MmlNode Scripted(MmlNode scripted, List<MmlNode?> scripts, int i) =>
+            (scripts[i], i + 1 < scripts.Count ? scripts[i + 1] : null) switch
+            {
+                ({ } sub, { } sup) => new SubSup(scripted, sub, sup),
+                ({ } sub, null) => new Sub(scripted, sub),
+                (null, { } sup) => new Sup(scripted, sup),
+                _ => scripted,
+            };
+
+        var empty = new Group(new List<MmlNode>());
+        var children = new List<MmlNode>();
+        for (int i = 0; i < pre.Count; i += 2) children.Add(Scripted(empty, pre, i));
+        if (body is not null) children.Add(post.Count > 0 ? Scripted(body, post, 0) : body);
+        for (int i = 2; i < post.Count; i += 2) children.Add(Scripted(empty, post, i));
+        return new Group(children);
+    }
+
+    /// <summary>Whether a script renders to nothing. A blank <c>mtext</c> is kept, since <c>\text{ }</c> shows.</summary>
+    private static bool IsBlankScript(MmlNode node) => node switch
+    {
+        Run r => string.IsNullOrWhiteSpace(r.Text),
+        TextRun t => t.Text.Length == 0,
+        Group g => g.Children.TrueForAll(IsBlankScript),
+        _ => false,
+    };
+
+    private static MmlNode CollectElement(XElement node)
     {
         string tag = node.Name.LocalName;
-        if (AnnotationElements.Any(a => string.Equals(a, tag, StringComparison.OrdinalIgnoreCase)))
-            return new Group(new List<MmlNode>());
+        if (IsAnnotation(node)) return new Group(new List<MmlNode>());
 
         switch (tag.ToLowerInvariant())
         {
             case "mi":
             case "mn":
-            case "ms":
             case "mo":
                 return new Run(CollectText(node));
+            case "ms":
+                return new Run(CollectText(node, textMode: true));
             case "mtext":
-                return new TextRun(CollectText(node));
+                return new TextRun(CollectText(node, textMode: true));
+            case "mmultiscripts":
+                return CollectMultiscripts(node);
             case "mspace":
                 return new Space();
             // Content MathML states meaning rather than layout, so it converts by operator. It
@@ -239,11 +350,11 @@ internal static class MathMl
             case "mfenced":
                 return CollectFenced(node);
             case "munder":
-                return new Under(CollectNthChild(node, 0), CollectNthChild(node, 1));
+                return CollectUnderOver(node, 1, 0);
             case "mover":
-                return new Over(CollectNthChild(node, 0), CollectNthChild(node, 1));
+                return CollectUnderOver(node, 0, 1);
             case "munderover":
-                return new UnderOver(CollectNthChild(node, 0), CollectNthChild(node, 1), CollectNthChild(node, 2));
+                return CollectUnderOver(node, 1, 2);
             case "mphantom":
                 return new Phantom(new Group(CollectChildren(node)));
             case "mtable":
@@ -266,7 +377,7 @@ internal static class MathMl
         if (TexAnnotation(node) is { } tex) return new Verbatim(tex);
 
         var children = node.Elements()
-            .Where(c => !AnnotationElements.Any(a => string.Equals(a, c.Name.LocalName, StringComparison.OrdinalIgnoreCase)))
+            .Where(c => !IsAnnotation(c))
             .Select(CollectNode)
             .ToList();
 
@@ -322,16 +433,14 @@ internal static class MathMl
     }
 
     /// <summary>Collect the direct text content of a leaf element.</summary>
-    private static string CollectText(XElement node)
+    private static string CollectText(XElement node, bool textMode = false)
     {
         var text = new StringBuilder();
         // Only real text nodes: MathML fixtures commonly annotate an entity with a comment
         // (`<mo>&#x222B;<!-- ∫ --></mo>`) whose body must not be rendered a second time.
         foreach (var child in node.Nodes())
         {
-            if (child is not XText t) continue;
-            foreach (var rune in t.Value.EnumerateRunes())
-                if (!IsPrivateUse(rune)) text.Append(rune.ToString());
+            if (child is XText t) text.Append(CleanText(t.Value, textMode));
         }
         return text.ToString();
     }
@@ -347,11 +456,26 @@ internal static class MathMl
     private static bool IsPrivateUse(Rune rune) =>
         rune.Value is (>= 0xE000 and <= 0xF8FF) or (>= 0xF0000 and <= 0xFFFFD) or (>= 0x100000 and <= 0x10FFFD);
 
-    private static string StripPrivateUse(string value)
+    /// <summary>
+    /// Function application, invisible times, separator and plus. Sources write <c>&lt;mo&gt;&amp;#x2061;&lt;/mo&gt;</c>
+    /// between a function name and its argument so that a screen reader can say "of". It sets nothing, but removed
+    /// it would merge the two into <c>sinx</c>.
+    /// </summary>
+    private static bool IsInvisibleOperator(char c) => c is >= '\u2061' and <= '\u2064';
+
+    /// <summary>
+    /// Element text without private use characters and with invisible operators as spaces; in
+    /// <paramref name="textMode"/> they are dropped, since a space inside <c>\text{...}</c> shows.
+    /// </summary>
+    private static string CleanText(string value, bool textMode)
     {
         var sb = new StringBuilder(value.Length);
         foreach (var rune in value.EnumerateRunes())
-            if (!IsPrivateUse(rune)) sb.Append(rune.ToString());
+        {
+            if (IsPrivateUse(rune)) continue;
+            if (!rune.IsBmp || !IsInvisibleOperator((char)rune.Value)) sb.Append(rune.ToString());
+            else if (!textMode) sb.Append(' ');
+        }
         return sb.ToString();
     }
 
@@ -362,13 +486,17 @@ internal static class MathMl
         // A fence may be a private use codepoint, which OpenOffice writes for the bracket shapes
         // of its own font. It has no meaning to a renderer, so it is dropped the way it is in
         // element text.
-        string open = node.Attribute("open") is { } o ? StripPrivateUse(o.Value) : "(";
-        string close = node.Attribute("close") is { } c ? StripPrivateUse(c.Value) : ")";
+        string open = node.Attribute("open") is { } o ? CleanText(o.Value, false).Trim() : "(";
+        string close = node.Attribute("close") is { } c ? CleanText(c.Value, false).Trim() : ")";
 
+        // An invisible operator child means the author wrote the operators, so the element is grouping.
         string sep = ",";
-        if (node.Attribute("separators") is { } s)
+        if (node.Elements().Any(e => IsTag(e, "mo") && string.Concat(e.Nodes().OfType<XText>().Select(t => t.Value)).Trim()
+                is { Length: > 0 } text && text.All(ch => char.IsWhiteSpace(ch) || IsInvisibleOperator(ch))))
+            sep = "";
+        else if (node.Attribute("separators") is { } s)
         {
-            string stripped = StripPrivateUse(s.Value);
+            string stripped = CleanText(s.Value, false);
             foreach (var rune in stripped.EnumerateRunes())
             {
                 sep = rune.ToString();
@@ -426,15 +554,6 @@ internal static class MathMl
         ("compose", " \\circ "),
     };
 
-    /// <summary>Content MathML operators that render as a named LaTeX function.</summary>
-    private static readonly (string Name, string Latex)[] FunctionOperators =
-    {
-        ("sin", "\\sin"), ("cos", "\\cos"), ("tan", "\\tan"), ("sec", "\\sec"), ("csc", "\\csc"),
-        ("cot", "\\cot"), ("arcsin", "\\arcsin"), ("arccos", "\\arccos"), ("arctan", "\\arctan"),
-        ("sinh", "\\sinh"), ("cosh", "\\cosh"), ("tanh", "\\tanh"), ("exp", "\\exp"), ("ln", "\\ln"),
-        ("log", "\\log"), ("det", "\\det"), ("gcd", "\\gcd"), ("max", "\\max"), ("min", "\\min"),
-    };
-
     /// <summary>
     /// Convert a content-MathML <c>apply</c> subtree to LaTeX.
     /// </summary>
@@ -476,7 +595,7 @@ internal static class MathMl
             if (name == "minus" && rendered.Count == 1) return "-" + rendered[0];
             return string.Join(infix.Latex, rendered);
         }
-        if (Array.Find(FunctionOperators, op => op.Name == name) is { Name: not null } func)
+        if (MathSymbols.OperatorNameToLatex(name) is { } func)
             return $"{func.Latex}\\left({string.Join(", ", rendered)}\\right)";
 
         switch (name)
@@ -539,7 +658,10 @@ internal static class MathMl
     }
 
     /// <summary>Convert one content-MathML node to LaTeX.</summary>
-    private static string ConvertContentNode(XElement node)
+    private static string ConvertContentNode(XElement node) =>
+        Nested(node, ConvertContentElement, n => CleanText(n.Value, false).Trim());
+
+    private static string ConvertContentElement(XElement node)
     {
         switch (node.Name.LocalName.ToLowerInvariant())
         {
@@ -662,46 +784,8 @@ internal static class MathMl
             case Fenced f:
                 RenderFenced(f, output);
                 break;
-            case Under u:
-                if (UnderScriptCommand(u.UnderScript) is { } underCmd)
-                {
-                    output.Append(underCmd).Append('{');
-                    RenderNode(u.Base, output);
-                    output.Append('}');
-                }
-                else
-                {
-                    output.Append("\\underset{");
-                    RenderNode(u.UnderScript, output);
-                    output.Append("}{");
-                    RenderNode(u.Base, output);
-                    output.Append('}');
-                }
-                break;
-            case Over o:
-                if (OverScriptCommand(o.OverScript, o.Base) is { } overCmd)
-                {
-                    output.Append(overCmd).Append('{');
-                    RenderNode(o.Base, output);
-                    output.Append('}');
-                }
-                else
-                {
-                    output.Append("\\overset{");
-                    RenderNode(o.OverScript, output);
-                    output.Append("}{");
-                    RenderNode(o.Base, output);
-                    output.Append('}');
-                }
-                break;
             case UnderOver uo:
-                output.Append("\\overset{");
-                RenderNode(uo.OverScript, output);
-                output.Append("}{\\underset{");
-                RenderNode(uo.UnderScript, output);
-                output.Append("}{");
-                RenderNode(uo.Base, output);
-                output.Append("}}");
+                RenderUnderOver(uo, output);
                 break;
             case Phantom p:
                 output.Append("\\phantom{");
@@ -839,14 +923,54 @@ internal static class MathMl
         _ => null,
     };
 
-    /// <summary>True when the base renders to a single glyph (possibly one LaTeX command), used
-    /// to pick <c>\bar</c>/<c>\vec</c> over <c>\overline</c>/<c>\overrightarrow</c>.</summary>
-    private static bool BaseIsSingleGlyph(MmlNode node)
+    /// <summary>
+    /// Scripts under and over a base: accents as their commands, the limits of a big operator or <c>lim</c>, or
+    /// <c>\overset{over}{\underset{under}{base}}</c>. An accent in either script rules out limits, since it is
+    /// decoration.
+    /// </summary>
+    private static void RenderUnderOver(UnderOver node, StringBuilder output)
     {
-        var rendered = new StringBuilder();
-        RenderNode(node, rendered);
-        string t = rendered.ToString().Trim();
-        return RuneCount(t) == 1 || (t.StartsWith('\\') && AllAsciiLetters(t, 1));
+        // Rendered once and reused: the accent choice reads it, and rendering it again there would make
+        // nested accents cost 2^depth.
+        string body = RenderNodes([node.Base]);
+        bool single = body.Trim() is var glyph
+            && (RuneCount(glyph) == 1 || (glyph.StartsWith('\\') && AllAsciiLetters(glyph, 1)));
+        var (under, over) = (node.UnderScript, node.OverScript);
+        string? underCommand = under is null || node.NoAccentUnder ? null : ScriptMark(under)?.Under;
+        string? overCommand = over is null || node.NoAccent ? null : ScriptMark(over)?.Over;
+        // Over an `\underset` stack the accent spans more than one glyph, so it takes the wide form.
+        if (!single || (under is not null && underCommand is null))
+            overCommand = overCommand switch { "\\bar" => "\\overline", "\\vec" => "\\overrightarrow", _ => overCommand };
+
+        if (underCommand is null && overCommand is null
+            && ScriptLeafText(node.Base) is { } leaf && MathSymbols.LimitsOperatorToLatex(leaf) is { } op)
+        {
+            output.Append(op);
+            if (node.Stacked && !op.EndsWith("\\limits", StringComparison.Ordinal)) output.Append("\\limits");
+            Script("_{", under);
+            Script("^{", over);
+            return;
+        }
+
+        if (over is not null) Decoration(overCommand, "\\overset{", over);
+        if (under is not null) Decoration(underCommand, "\\underset{", under);
+        output.Append(body).Append('}', (over is null ? 0 : 1) + (under is null ? 0 : 1));
+
+        void Decoration(string? command, string set, MmlNode script)
+        {
+            if (command is null) Script(set, script);
+            else output.Append(command);
+            output.Append('{');
+        }
+
+        void Script(string opening, MmlNode? script)
+        {
+            if (script is null) return;
+            output.Append(opening);
+            if (ScriptMark(script)?.Standalone is { } mark) output.Append(mark);
+            else RenderNode(script, output);
+            output.Append('}');
+        }
     }
 
     private static int RuneCount(string s)
@@ -864,46 +988,37 @@ internal static class MathMl
     }
 
     /// <summary>
-    /// Map an <c>mover</c> script char to a LaTeX accent command. MathML sources write accents as
-    /// literal combining/spacing characters (<c>&lt;mover&gt;&lt;mi&gt;x&lt;/mi&gt;&lt;mo&gt;^&lt;/mo&gt;&lt;/mover&gt;</c>);
-    /// <c>\overset{^}{x}</c> is not valid LaTeX (a bare <c>^</c> needs a group), so these must
-    /// become accent macros.
+    /// The accent an accent-like script character applies over and under a base, and the mark written for it when
+    /// it is a plain script, where a combining mark has nothing to attach to; null where the character itself
+    /// shows. MathML sources write accents as literal characters
+    /// (<c>&lt;mover&gt;&lt;mi&gt;x&lt;/mi&gt;&lt;mo&gt;^&lt;/mo&gt;&lt;/mover&gt;</c>).
     /// </summary>
-    private static string? OverScriptCommand(MmlNode over, MmlNode baseNode)
-    {
-        string? script = ScriptLeafText(over);
-        if (script is null) return null;
-        return script switch
+    private static (string? Over, string? Under, string? Standalone)? ScriptMark(MmlNode script) =>
+        ScriptLeafText(script) switch
         {
-            "^" or "ˆ" or "̂" => "\\hat",
-            "~" or "˜" or "̃" or "∼" => "\\tilde",
-            "˙" or "̇" => "\\dot",
-            "¨" or "̈" => "\\ddot",
-            "¯" or "‾" or "̄" or "̅" => BaseIsSingleGlyph(baseNode) ? "\\bar" : "\\overline",
-            "→" or "⃗" => BaseIsSingleGlyph(baseNode) ? "\\vec" : "\\overrightarrow",
-            "ˇ" or "̌" => "\\check",
-            "˘" or "̆" => "\\breve",
-            "´" or "́" => "\\acute",
-            "`" or "̀" => "\\grave",
-            "˚" or "̊" => "\\mathring",
-            "⏞" => "\\overbrace",
+            "^" => ("\\hat", null, null),
+            "\u02C6" or "\u0302" => ("\\hat", null, "\\hat{}"),
+            "~" => ("\\tilde", null, null),
+            "\u02DC" or "\u0303" => ("\\tilde", null, "\\tilde{}"),
+            "\u223C" => ("\\tilde", null, "\\sim "),
+            "\u02D9" or "\u0307" => ("\\dot", null, "\\dot{}"),
+            "\u00A8" or "\u0308" => ("\\ddot", null, "\\ddot{}"),
+            "\u00AF" or "\u203E" => ("\\bar", "\\underline", "\\bar{}"),
+            "\u0304" or "\u0305" => ("\\bar", null, "\\bar{}"),
+            "\u2192" => ("\\vec", null, null),
+            "\u20D7" => ("\\vec", null, "\\vec{}"),
+            "\u02C7" or "\u030C" => ("\\check", null, "\\check{}"),
+            "\u02D8" or "\u0306" => ("\\breve", null, "\\breve{}"),
+            "\u00B4" or "\u0301" => ("\\acute", null, "\\acute{}"),
+            "`" or "\u0300" => ("\\grave", null, "\\grave{}"),
+            "\u02DA" or "\u030A" => ("\\mathring", null, "\\mathring{}"),
+            // A brace over nothing has no width, so it spans a quad to show.
+            "\u23DE" => ("\\overbrace", null, "\\overbrace{\\qquad}"),
+            "_" => (null, "\\underline", null),
+            "\u0332" or "\u02CD" => (null, "\\underline", "\\_"),
+            "\u23DF" => (null, "\\underbrace", "\\underbrace{\\qquad}"),
             _ => null,
         };
-    }
-
-    /// <summary>Map an <c>munder</c> script char to a LaTeX command, like
-    /// <see cref="OverScriptCommand"/>.</summary>
-    private static string? UnderScriptCommand(MmlNode under)
-    {
-        string? script = ScriptLeafText(under);
-        if (script is null) return null;
-        return script switch
-        {
-            "_" or "̲" or "ˍ" or "¯" or "‾" => "\\underline",
-            "⏟" => "\\underbrace",
-            _ => null,
-        };
-    }
 
     /// <summary>
     /// Render an argument (sup/sub base), wrapping in braces unless it is a single atom (one

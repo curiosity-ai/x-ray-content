@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using XRay.Content.Core;
 using XRay.Content.Internal.Biff;
 using XRay.Content.Internal.Excel;
 
@@ -29,6 +30,7 @@ public static class XlsbReader
     private const int BrtFmlaError = 0x000B;
     private const int BrtSstItem = 0x0013;
     private const int BrtBundleSh = 0x009C;
+    private const int BrtWbProp = 0x0099;
     private const int BrtFmt = 0x002C;
     private const int BrtXF = 0x002F;
     private const int BrtBeginCellXFs = 0x0269;
@@ -41,17 +43,31 @@ public static class XlsbReader
     /// False keeps the bare value calamine hands the Rust original — see "Deviation: formatted
     /// Excel cells" in <c>CLAUDE.md</c>.
     /// </param>
-    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats = true)
+    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats = true) => Read(content, numberFormats, null);
+
+    internal static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats, SecurityLimits? limits)
     {
-        using var pkg = new OoxmlPackage(content);
-        var wb = new ExcelWorkbook();
+        using var pkg = new OoxmlPackage(content, limits);
+        var budget = new WorkbookBudget(limits);
+        var wb = new ExcelWorkbook { Warnings = budget.Warnings };
 
         var shared = ReadSharedStrings(pkg);
-        var sheetRefs = ReadSheetOrder(pkg);
-        var formats = numberFormats ? ReadCellFormats(pkg) : ExcelCellFormats.Empty;
+        var sheetRefs = ReadSheetOrder(pkg, out bool date1904);
+        var formats = ReadCellFormats(pkg, numberFormats);
+        formats.Date1904 = date1904;
 
-        foreach (var (name, target) in sheetRefs)
-            wb.Sheets.Add(ProcessSheet(pkg, name, target, shared, formats));
+        foreach (var (name, target, isHidden) in sheetRefs)
+        {
+            Cancel.ThrowIfRequested();
+            if (target.Length == 0 || pkg.ReadBytes(target) is not { } part)
+            {
+                budget.Warn($"Sheet '{name}' could not be processed and was skipped (its part '{target}' is missing)");
+                continue;
+            }
+            var sheet = ProcessSheet(part, name, shared, formats, budget);
+            sheet.Hidden = isHidden;
+            wb.Sheets.Add(sheet);
+        }
 
         // Mirrors read_excel_bytes ".xlsb": no office metadata, just sheet_count/sheet_names.
         var names = sheetRefs.Select(s => s.Name).ToList();
@@ -59,13 +75,16 @@ public static class XlsbReader
         wb.Metadata["sheet_names"] = names.Count <= 5
             ? string.Join(", ", names)
             : string.Join(", ", names.Take(5)) + $", ... ({names.Count} total)";
+        var hidden = sheetRefs.Where(s => s.Hidden).Select(s => s.Name).ToList();
+        if (hidden.Count > 0) wb.Metadata["hidden_sheets"] = string.Join(", ", hidden);
         return wb;
     }
 
     // ── workbook.bin: ordered (sheet name → worksheet part path) ────────────────
-    private static List<(string Name, string Target)> ReadSheetOrder(OoxmlPackage pkg)
+    private static List<(string Name, string Target, bool Hidden)> ReadSheetOrder(OoxmlPackage pkg, out bool date1904)
     {
-        var result = new List<(string, string)>();
+        date1904 = false;
+        var result = new List<(string, string, bool)>();
         var bin = pkg.ReadBytes("xl/workbook.bin");
         if (bin is null) return result;
 
@@ -82,7 +101,9 @@ public static class XlsbReader
 
         foreach (var (id, data) in Records(bin))
         {
-            if (id != BrtBundleSh) continue;
+            // BrtWbProp [MS-XLSB 2.4.822]: the first flag selects the 1904 date system.
+            if (id == BrtWbProp && data.Length > 0) date1904 = (data[0] & 1) != 0;
+            if (id != BrtBundleSh || data.Length < 8) continue;
             // u32 hsState, u32 iTabID, XLNullableWideString strRelID, XLWideString strName.
             int pos = 8;
             string? relId = ReadNullableString(data, ref pos);
@@ -90,7 +111,7 @@ public static class XlsbReader
             string target = "";
             if (relId is not null && rels.TryGetValue(relId, out var t))
                 target = t.StartsWith('/') ? t[1..] : (t.StartsWith("xl/", StringComparison.Ordinal) ? t : "xl/" + t);
-            result.Add((name, target));
+            result.Add((name, target, U32(data, 0) != 0));
         }
         return result;
     }
@@ -113,61 +134,46 @@ public static class XlsbReader
 
     // ── worksheet part → ExcelSheet ─────────────────────────────────────────────
     private static ExcelSheet ProcessSheet(
-        OoxmlPackage pkg, string name, string target, List<string> shared, ExcelCellFormats formats)
+        byte[] part, string name, List<string> shared, ExcelCellFormats formats, WorkbookBudget budget)
     {
-        var cellsByPos = new Dictionary<(int Row, int Col), string>();
-        int rowMin = int.MaxValue, rowMax = -1, colMin = int.MaxValue, colMax = -1;
-
-        var bin = target.Length > 0 ? pkg.ReadBytes(target) : null;
-        if (bin is not null)
+        var grid = new SheetGrid(budget, name);
+        int row = 0;
+        foreach (var (id, data) in Records(part))
         {
-            int row = 0;
-            foreach (var (id, data) in Records(bin))
+            if (grid.IsFull) break;
+            if (id == BrtRowHdr)
             {
-                if (id == BrtRowHdr)
-                {
-                    if (data.Length >= 4) row = (int)U32(data, 0);
-                    continue;
-                }
-                if (id < BrtCellBlank || id > BrtFmlaError || data.Length < 8) continue;
-
-                int col = (int)U32(data, 0);
-                // Cell [MS-XLSB 2.5.9]: the column, then a 24-bit index into cellXfs.
-                int style = data[4] | (data[5] << 8) | (data[6] << 16);
-                string? value = id switch
-                {
-                    BrtCellRk when data.Length >= 12 => Render(formats, style, BiffReader.RkToDouble(U32(data, 8))),
-                    BrtCellError or BrtFmlaError when data.Length >= 9 => $"#ERR: {data[8]}",
-                    BrtCellBool or BrtFmlaBool when data.Length >= 9 => data[8] != 0 ? "true" : "false",
-                    BrtCellReal or BrtFmlaNum when data.Length >= 16 =>
-                        Render(formats, style, BitConverter.Int64BitsToDouble((long)U64(data, 8))),
-                    BrtCellSt or BrtFmlaString => ReadStringAt(data, 8),
-                    BrtCellIsst when data.Length >= 12 && U32(data, 8) < (uint)shared.Count => shared[(int)U32(data, 8)],
-                    _ => null,
-                };
-                if (string.IsNullOrEmpty(value)) continue;
-
-                cellsByPos[(row, col)] = value;
-                if (row < rowMin) rowMin = row;
-                if (row > rowMax) rowMax = row;
-                if (col < colMin) colMin = col;
-                if (col > colMax) colMax = col;
+                if (data.Length >= 4) row = (int)U32(data, 0);
+                continue;
             }
+            if (id < BrtCellBlank || id > BrtFmlaError || data.Length < 8) continue;
+
+            int col = (int)U32(data, 0);
+            // Cell [MS-XLSB 2.5.9]: the column, then a 24-bit index into cellXfs.
+            int style = data[4] | (data[5] << 8) | (data[6] << 16);
+            string? value = id switch
+            {
+                BrtCellRk when data.Length >= 12 => Render(formats, style, BiffReader.RkToDouble(U32(data, 8))),
+                BrtCellError or BrtFmlaError when data.Length >= 9 => $"#ERR: {data[8]}",
+                BrtCellBool or BrtFmlaBool when data.Length >= 9 => data[8] != 0 ? "true" : "false",
+                BrtCellReal or BrtFmlaNum when data.Length >= 16 =>
+                    Render(formats, style, BitConverter.Int64BitsToDouble((long)U64(data, 8))),
+                BrtCellSt or BrtFmlaString => ReadStringAt(data, 8),
+                BrtCellIsst when data.Length >= 12 && U32(data, 8) < (uint)shared.Count => shared[(int)U32(data, 8)],
+                _ => null,
+            };
+            if (string.IsNullOrEmpty(value)) continue;
+
+            grid.Add(row, col, value);
         }
 
-        if (rowMax < 0)
-            return new ExcelSheet { Name = name, Markdown = $"## {name}\n\n*Empty sheet*", TableCells = null };
-
-        int width = colMax - colMin + 1;
-        var grid = new List<List<string>>(rowMax - rowMin + 1);
-        for (int r = rowMin; r <= rowMax; r++)
+        var cells = grid.Build();
+        return new ExcelSheet
         {
-            var rowCells = new List<string>(width);
-            for (int c = colMin; c <= colMax; c++)
-                rowCells.Add(cellsByPos.TryGetValue((r, c), out var v) ? v : "");
-            grid.Add(rowCells);
-        }
-        return new ExcelSheet { Name = name, Markdown = XlsxReader.GenerateMarkdown(name, grid), TableCells = grid };
+            Name = name,
+            Markdown = cells is null ? $"## {name}\n\n*Empty sheet*" : XlsxReader.GenerateMarkdown(name, cells),
+            TableCells = cells,
+        };
     }
 
     /// <summary>
@@ -187,9 +193,9 @@ public static class XlsbReader
     /// <c>BrtXF</c> would shift every index. The BIFF8 reader has no such split, which is why
     /// it can take them all.
     /// </remarks>
-    private static ExcelCellFormats ReadCellFormats(OoxmlPackage pkg)
+    private static ExcelCellFormats ReadCellFormats(OoxmlPackage pkg, bool showAsFormatted)
     {
-        var formats = new ExcelCellFormats();
+        var formats = new ExcelCellFormats { ShowAsFormatted = showAsFormatted };
         var bin = pkg.ReadBytes("xl/styles.bin");
         if (bin is null) return formats;
 
