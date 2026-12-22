@@ -919,7 +919,7 @@ public sealed class PdfExtractor : IExtractor
     /// <remarks>A text string of ISO 32000-1 §7.9.2.2 (`parse_string_value`, xberg-native-pdf annotations.rs).</remarks>
     private static string? AnnotationStringValue(PdfObject? value) => value switch
     {
-        PdfString s => PdfFormFields.DecodeTextString(s.Bytes),
+        PdfString s => PdfTextString.Decode(s.Bytes),
         PdfName n => n.Value,
         PdfNumber { IsInteger: true } n => ((long)n.Value).ToString(System.Globalization.CultureInfo.InvariantCulture),
         PdfNumber n => n.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
