@@ -95,6 +95,7 @@ public sealed class Extractor
                     internalDoc = ParseFallback.ExtractPlainText(bytes, mimeType, config, reason);
                 }
                 Cancel.ThrowIfRequested();
+                if (config.ContentFilter is { } filter && mimeType != "application/pdf") internalDoc.ApplyFurnitureFilter(filter);
                 // Before derive, unlike the QR pass: working on the element stream lets an
                 // image's recognised text be inserted where the image sits, so every renderer
                 // places it inline rather than appending it to the end of the document.

@@ -205,6 +205,15 @@ public sealed class ExtractionConfig
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public HtmlOutputConfig? HtmlOutput { get; set; }
 
+    /// <summary>
+    /// Which running headers and footers are part of the text. <c>null</c>, the default, leaves those of an office
+    /// document out of the text (they stay among the elements, on their own layer) and keeps the <c>&lt;header&gt;</c>
+    /// and <c>&lt;footer&gt;</c> elements of a page.
+    /// </summary>
+    [JsonPropertyName("content_filter")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ContentFilterConfig? ContentFilter { get; set; }
+
     /// <summary>How an HTML page is converted. Upstream's <c>html_options</c>, of which this holds the choices below.</summary>
     [JsonPropertyName("html_options")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

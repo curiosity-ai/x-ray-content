@@ -293,6 +293,10 @@ public sealed class WordPerfectExtractor : IExtractor
             _diversions.Add(new Diversion { Kind = DiversionKind.Note, Key = key });
         }
 
+        /// <summary>Headers and footers follow the body, each distinct one once.</summary>
+        private readonly List<(string Text, List<TextAnnotation> Annotations, ContentLayer Layer)> _furniture = new();
+        private readonly HashSet<(ContentLayer, string)> _seenFurniture = new();
+
         private void ExitDiversion()
         {
             if (_diversions.Count == 0) return;
@@ -302,12 +306,9 @@ public sealed class WordPerfectExtractor : IExtractor
             var (text, annotations) = diversion.Ctx.Take();
             switch (diversion.Kind)
             {
-                case DiversionKind.Header when text.Trim().Length > 0:
-                    _builder.SetLayer(_builder.PushParagraph(text, annotations, null, null), ContentLayer.Header);
-                    break;
-
-                case DiversionKind.Footer when text.Trim().Length > 0:
-                    _builder.SetLayer(_builder.PushParagraph(text, annotations, null, null), ContentLayer.Footer);
+                case DiversionKind.Header or DiversionKind.Footer when text.Trim().Length > 0:
+                    var layer = diversion.Kind == DiversionKind.Header ? ContentLayer.Header : ContentLayer.Footer;
+                    if (_seenFurniture.Add((layer, text.Trim()))) _furniture.Add((text, annotations, layer));
                     break;
 
                 case DiversionKind.Aside when text.Trim().Length > 0:
@@ -409,6 +410,9 @@ public sealed class WordPerfectExtractor : IExtractor
             }
             // A table left open by a truncated document still holds rows worth keeping.
             EndTable();
+
+            foreach (var (text, annotations, layer) in _furniture)
+                _builder.SetLayer(_builder.PushParagraph(text, annotations, null, null), layer);
         }
 
         private void EndTable()

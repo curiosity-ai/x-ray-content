@@ -18,10 +18,10 @@ namespace XRay.Content.Internal.Html;
 internal static class HtmlToMarkdown
 {
     // ── public entry ─────────────────────────────────────────────────────────
-    public static string Convert(string html)
+    public static string Convert(string html, HtmlConversionOptions? options = null, ContentFilterConfig? filter = null)
     {
         var math = HtmlMath.Mask(ref html);
-        string markdown = ScriptMarks.ToTags(Convert(html, null));
+        string markdown = ScriptMarks.ToTags(Convert(html, null, false, options, filter));
         return math?.Write(markdown) ?? markdown;
     }
 
@@ -44,10 +44,10 @@ internal static class HtmlToMarkdown
     /// <see cref="HtmlPlainText"/>'s when the caller asked for plain output.
     /// </remarks>
     public static string ConvertWithStructure(string html, bool plainText, out HtmlStructureCollector structure,
-        HtmlConversionOptions? options = null)
+        HtmlConversionOptions? options = null, ContentFilterConfig? filter = null)
     {
         structure = new HtmlStructureCollector();
-        return Convert(html, structure, plainText, options);
+        return Convert(html, structure, plainText, options, filter);
     }
 
     /// <summary>
@@ -88,13 +88,31 @@ internal static class HtmlToMarkdown
         return result;
     }
 
-    private static string Convert(string html, HtmlStructureCollector? structure, bool plainText = false, HtmlConversionOptions? options = null)
+    private static string Convert(string html, HtmlStructureCollector? structure, bool plainText = false, HtmlConversionOptions? options = null,
+        ContentFilterConfig? filter = null)
     {
         html = NormalizeInput(html);
         string prepared = StripHiddenElements(StripScriptAndStyleTags(html));
         var root = HtmlDom.Parse(prepared, out bool flattened);
         if (structure is not null) structure.DepthLimitReached = flattened;
+        if (filter is not null) DropFurniture(root, filter);
         return WithRoomFor(root, () => Convert(prepared, root, structure, plainText, options));
+    }
+
+    /// <summary>Empties the <c>header</c> and <c>footer</c> elements the filter excludes (<c>apply_content_filter_to_html_options</c>).</summary>
+    private static void DropFurniture(HNode root, ContentFilterConfig filter)
+    {
+        var pending = new Stack<HNode>([root]);
+        while (pending.TryPop(out var node))
+        {
+            if (node.Tag == "header" && !filter.IncludeHeaders || node.Tag == "footer" && !filter.IncludeFooters)
+            {
+                node.Tag = null;
+                node.IsComment = true;
+                node.Children.Clear();
+            }
+            foreach (var child in node.Children) pending.Push(child);
+        }
     }
 
     private static string Convert(string prepared, HNode root, HtmlStructureCollector? structure, bool plainText,

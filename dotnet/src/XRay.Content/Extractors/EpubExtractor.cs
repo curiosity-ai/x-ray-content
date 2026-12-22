@@ -105,7 +105,7 @@ public sealed class EpubExtractor : IExtractor
         {
             var fragments = new List<string>(spineDocuments.Count);
             foreach (var spineDoc in spineDocuments)
-                fragments.Add(Internal.Html.HtmlToMarkdown.Convert(spineDoc.Xhtml).TrimEnd('\n', '\r'));
+                fragments.Add(Internal.Html.HtmlToMarkdown.Convert(spineDoc.Xhtml, config.Html, config.ContentFilter).TrimEnd('\n', '\r'));
 
             string combined = string.Join("\n\n", fragments);
             combined = string.Join("\n", combined.Split('\n').Select(l => l.TrimEnd()));

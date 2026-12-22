@@ -309,6 +309,40 @@ public sealed class InternalDocument
 
     public InternalDocument(string sourceFormat) => SourceFormat = sourceFormat;
 
+    /// <summary>
+    /// Drop the header and footer elements the filter excludes, with the tables only they show, and mark the others
+    /// to be rendered with the body (<c>types/internal.rs::apply_furniture_filter</c>).
+    /// </summary>
+    internal void ApplyFurnitureFilter(Core.ContentFilterConfig filter)
+    {
+        var droppedTables = new HashSet<uint>();
+        Elements.RemoveAll(element =>
+        {
+            if (element.Layer is not (ContentLayer.Header or ContentLayer.Footer)) return false;
+            if (element.Layer == ContentLayer.Header ? filter.IncludeHeaders : filter.IncludeFooters)
+            {
+                element.SetAttribute(InternalElement.RetainedFurnitureAttribute, "true");
+                return false;
+            }
+            if (element.Kind.Tag == ElementKindTag.Table) droppedTables.Add(element.Kind.TableIndex);
+            return true;
+        });
+        if (droppedTables.Count == 0) return;
+
+        var renumbered = new uint[Tables.Count];
+        var kept = new List<Table>(Tables.Count);
+        for (int i = 0; i < Tables.Count; i++)
+        {
+            renumbered[i] = (uint)kept.Count;
+            if (!droppedTables.Contains((uint)i)) kept.Add(Tables[i]);
+        }
+        Tables.Clear();
+        Tables.AddRange(kept);
+        foreach (var element in Elements)
+            if (element.Kind.Tag == ElementKindTag.Table && element.Kind.TableIndex < renumbered.Length)
+                element.Kind = ElementKind.Table(renumbered[element.Kind.TableIndex]);
+    }
+
     public uint PushElement(InternalElement element)
     {
         // Every extractor builds its document through here, so this is where a long extraction

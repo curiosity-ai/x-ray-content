@@ -49,6 +49,28 @@ public class MarkupHtmlOptionsTests
         Assert.True(table.HasHeaderRow);
     }
 
+    [Theory]
+    [InlineData(null, null, "Top\n\nBody\n\nLow")]
+    [InlineData(true, false, "Top\n\nBody")]
+    [InlineData(false, true, "Body\n\nLow")]
+    public void PageHeadersAndFootersFollowTheContentFilter(bool? headers, bool? footers, string expected)
+    {
+        var filter = headers is null ? null : new ContentFilterConfig { IncludeHeaders = headers.Value, IncludeFooters = footers!.Value };
+        foreach (var format in new[] { OutputFormat.Plain, OutputFormat.Markdown })
+            Assert.Equal(expected, new Extractor().Extract(
+                ExtractInput.FromBytes("<header><p>Top</p></header><p>Body</p><footer><p>Low</p></footer>"u8.ToArray(), "text/html"),
+                new ExtractionConfig { OutputFormat = format, ContentFilter = filter }).Results[0].Content.Trim());
+    }
+
+    [Theory]
+    [InlineData(true, false, "Body\n\nTop")]
+    [InlineData(false, true, "Body\n\nLow")]
+    [InlineData(false, false, "Body")]
+    public void RtfHeadersAndFootersFollowTheBodyWhenIncluded(bool headers, bool footers, string expected) =>
+        Assert.Equal(expected, new Extractor().Extract(
+            ExtractInput.FromBytes(@"{\rtf1{\header Top\par}{\footer Low\par}Body\par}"u8.ToArray(), "application/rtf"),
+            new ExtractionConfig { ContentFilter = new() { IncludeHeaders = headers, IncludeFooters = footers } }).Results[0].Content.Trim());
+
     [Fact]
     public void ALineBreakIsABackslash() => Assert.Equal("one\\\ntwo", Markdown("<p>one<br>two</p>"));
 }

@@ -44,7 +44,7 @@ public sealed class HtmlExtractor : IExtractor
         var math = config.OutputFormat.Which == OutputFormat.Kind.Markdown ? HtmlMath.Mask(ref converted) : null;
 
         bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
-        string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure, config.Html);
+        string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure, config.Html, config.ContentFilter);
         var doc = MapStructure(structure, ScriptMarks.Drop(contentText), config.SecurityLimits);
         if (structure.DepthLimitReached)
             doc.ProcessingWarnings.Add(new ProcessingWarning
@@ -76,7 +76,7 @@ public sealed class HtmlExtractor : IExtractor
         if (config.OutputFormat.Which == OutputFormat.Kind.Markdown)
         {
             metadata.OutputFormat = "markdown";
-            string markdown = math is null ? contentText : HtmlToMarkdown.ConvertWithStructure(converted, false, out _, config.Html);
+            string markdown = math is null ? contentText : HtmlToMarkdown.ConvertWithStructure(converted, false, out _, config.Html, config.ContentFilter);
             markdown = MathmlCommentRe.Replace(ScriptMarks.ToTags(markdown), "");
             doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(math?.Write(markdown) ?? markdown);
         }
