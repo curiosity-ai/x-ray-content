@@ -61,10 +61,10 @@ public sealed class OxTextDecodingTests : IDisposable
             ToUnicode = toUnicode,
         };
 
-    private static List<(ushort Code, int Consumed)> Walk(byte[] bytes, OxFontInfo? font)
+    private static List<(uint Code, int Consumed)> Walk(byte[] bytes, OxFontInfo? font)
     {
-        var codes = new List<(ushort, int)>();
-        foreach ((ushort code, int consumed) in new OxTextCharIter(bytes, font)) codes.Add((code, consumed));
+        var codes = new List<(uint, int)>();
+        foreach ((uint code, int consumed) in new OxTextCharIter(bytes, font)) codes.Add((code, consumed));
         return codes;
     }
 
@@ -78,19 +78,19 @@ public sealed class OxTextDecodingTests : IDisposable
         var simple = SimpleFont();
         Assert.Equal(OxByteMode.OneByte, OxTextDecoding.GetByteMode(simple));
         Assert.Equal(
-            new List<(ushort, int)> { (0x00, 1), (0x41, 1), (0x00, 1), (0x42, 1) },
+            new List<(uint, int)> { (0x00, 1), (0x41, 1), (0x00, 1), (0x42, 1) },
             Walk(bytes, simple));
 
         var cid = Type0Font("Identity-H");
         Assert.Equal(OxByteMode.TwoByte, OxTextDecoding.GetByteMode(cid));
-        Assert.Equal(new List<(ushort, int)> { (0x0041, 2), (0x0042, 2) }, Walk(bytes, cid));
+        Assert.Equal(new List<(uint, int)> { (0x0041, 2), (0x0042, 2) }, Walk(bytes, cid));
     }
 
     [Fact]
     public void NoFontIsOneByte()
     {
         Assert.Equal(OxByteMode.OneByte, OxTextDecoding.GetByteMode(null));
-        Assert.Equal(new List<(ushort, int)> { (0xC3, 1), (0xA9, 1) }, Walk(new byte[] { 0xC3, 0xA9 }, null));
+        Assert.Equal(new List<(uint, int)> { (0xC3, 1), (0xA9, 1) }, Walk(new byte[] { 0xC3, 0xA9 }, null));
     }
 
     [Fact]
@@ -99,7 +99,7 @@ public sealed class OxTextDecodingTests : IDisposable
         // The last byte has no partner, so it is taken single-byte rather than reading past
         // the end of the string.
         Assert.Equal(
-            new List<(ushort, int)> { (0x0041, 2), (0x42, 1) },
+            new List<(uint, int)> { (0x0041, 2), (0x42, 1) },
             Walk(new byte[] { 0x00, 0x41, 0x42 }, Type0Font("Identity-H")));
     }
 
@@ -129,7 +129,7 @@ public sealed class OxTextDecodingTests : IDisposable
     {
         // 0x82 is a lead byte, 0x41 is not.
         Assert.Equal(
-            new List<(ushort, int)> { (0x82A0, 2), (0x41, 1) },
+            new List<(uint, int)> { (0x82A0, 2), (0x41, 1) },
             Walk(new byte[] { 0x82, 0xA0, 0x41 }, Type0Font("90ms-RKSJ-H")));
     }
 

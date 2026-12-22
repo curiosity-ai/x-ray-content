@@ -755,8 +755,8 @@ internal static class OxEncodingTables
                 // quotes and accents. Annex D Table D.1.
                 if (code >= 32 && code <= 126)
                 {
-                    // 0x27 is quoteright (U+2019); every other printable ASCII code is identity.
-                    char ch = code == 0x27 ? '\u2019' : (char)code;
+                    // 0x27 is quoteright and 0x60 is quoteleft; every other printable ASCII code is identity.
+                    char ch = code switch { 0x27 => '\u2019', 0x60 => '\u2018', _ => (char)code };
                     return ch.ToString();
                 }
                 char? std = code switch

@@ -741,14 +741,14 @@ internal sealed partial class OxTextExtractor
             else if (wmode == 0)
             {
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w = font.GetGlyphWidth(cid) * fsFactor * hsFactor;
+                    float w = font.GetGlyphWidth(font.CodeToCid(code)) * fsFactor * hsFactor;
                     w += csHs;
                     // §9.3.3: Tw applies to the single-byte code 32 only, never to a byte 32
                     // inside a multi-byte code — a 2-byte CID 0x0020 in an Identity-H font
                     // taking Tw would over-advance and mis-position the whole run.
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wsHs;
                     }
@@ -761,12 +761,12 @@ internal sealed partial class OxTextExtractor
                 // Vertical: ty = w1y * Tfs + Tc + Tw, with no Th — Tz stretches glyphs on
                 // the horizontal axis only (§9.3.4).
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w1y = font.GetVerticalMetrics(cid).W1y;
+                    float w1y = font.GetVerticalMetrics(font.CodeToCid(code)).W1y;
                     float w = w1y * fsFactor;
                     w += charSpace;
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wordSpace;
                     }
@@ -861,11 +861,11 @@ internal sealed partial class OxTextExtractor
             {
                 buffer.Append(text);
                 float wSum = 0.0f;
-                foreach ((ushort charCode, _) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w = font.GetGlyphWidth(charCode) * fsFactor * hsFactor;
+                    float w = font.GetGlyphWidth(font.CodeToCid(code)) * fsFactor * hsFactor;
                     w += csHs;
-                    if (charCode == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wsHs;
                     }
@@ -878,12 +878,12 @@ internal sealed partial class OxTextExtractor
             {
                 buffer.Append(text);
                 float wSum = 0.0f;
-                foreach ((ushort charCode, _) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w1y = font.GetVerticalMetrics(charCode).W1y;
+                    float w1y = font.GetVerticalMetrics(font.CodeToCid(code)).W1y;
                     float w = w1y * fsFactor;
                     w += charSpace;
-                    if (charCode == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wordSpace;
                     }
@@ -978,11 +978,11 @@ internal sealed partial class OxTextExtractor
                 // font whose encoding name matches none of the Identity-H/EUC patterns but
                 // whose /ToUnicode declares a 2-byte range still measures correctly (§9.7.5).
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w = font.GetGlyphWidth(cid) * fsFactor * hsFactor;
+                    float w = font.GetGlyphWidth(font.CodeToCid(code)) * fsFactor * hsFactor;
                     w += csHs;
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wsHs;
                     }
@@ -995,12 +995,12 @@ internal sealed partial class OxTextExtractor
             {
                 buffer.Append(text);
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w1y = font.GetVerticalMetrics(cid).W1y;
+                    float w1y = font.GetVerticalMetrics(font.CodeToCid(code)).W1y;
                     float w = w1y * fsFactor;
                     w += charSpace;
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wordSpace;
                     }
@@ -1294,7 +1294,7 @@ internal sealed partial class OxTextExtractor
 
         OxFontInfo? font = CachedCurrentFont;
 
-        foreach ((ushort charCode, _) in new OxTextCharIter(text, font))
+        foreach ((uint charCode, int nbytes) in OxTextCharIter.Codes(text, font))
         {
             // Re-read each glyph: earlier characters of this same string moved the matrix.
             OxMatrix textMatrix = StateStack.Current.TextMatrix;
@@ -1320,7 +1320,7 @@ internal sealed partial class OxTextExtractor
             float effectiveFontSize = fontSize
                 * MathF.Sqrt(combinedChar.D * combinedChar.D + combinedChar.B * combinedChar.B);
 
-            float glyphWidthFontUnits = font is not null ? font.GetGlyphWidth(charCode) : 500.0f;
+            float glyphWidthFontUnits = font is not null ? font.GetGlyphWidth(font.CodeToCidIfType0(charCode)) : 500.0f;
 
             float fontMatrixA = font?.FontMatrixA ?? 0.001f;
             float fsFactor = fontSize * fontMatrixA;
@@ -1334,14 +1334,14 @@ internal sealed partial class OxTextExtractor
             {
                 tx = glyphWidthUserSpace
                     + charSpace * hsFactor
-                    + (charCode == 32 ? wordSpace * hsFactor : 0.0f);
+                    + (nbytes == 1 && charCode == 32 ? wordSpace * hsFactor : 0.0f);
             }
             else
             {
                 float w1y = font is not null
-                    ? font.GetVerticalMetrics(charCode).W1y
+                    ? font.GetVerticalMetrics(font.CodeToCidIfType0(charCode)).W1y
                     : OxVerticalMetrics.SpecDefault.W1y;
-                tx = w1y * fsFactor + charSpace + (charCode == 32 ? wordSpace : 0.0f);
+                tx = w1y * fsFactor + charSpace + (nbytes == 1 && charCode == 32 ? wordSpace : 0.0f);
             }
 
             float glyphWidthDeviceSpace = glyphWidthUserSpace * MathF.Abs(combinedChar.A);
