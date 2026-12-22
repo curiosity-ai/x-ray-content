@@ -796,6 +796,7 @@ public sealed class MarkdownExtractor : IExtractor
         int start = 0;
         for (int i = 0; i < text.Length; i++)
         {
+            Cancel.Every(i, 0xFFFF);
             if (text[i] == '\n')
             {
                 int end = i;

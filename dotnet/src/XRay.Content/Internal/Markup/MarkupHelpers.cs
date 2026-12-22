@@ -58,6 +58,7 @@ internal static class MarkupHelpers
         int start = 0;
         for (int i = 0; i < s.Length; i++)
         {
+            Cancel.Every(i, 0xFFFF);
             if (s[i] == '\n')
             {
                 string line = s.Substring(start, i - start);

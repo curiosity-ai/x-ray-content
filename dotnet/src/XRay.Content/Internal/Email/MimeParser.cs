@@ -88,6 +88,7 @@ internal static class MimeParser
         var attachments = new List<EmailAttachment>();
         foreach (var part in attachmentParts)
         {
+            Cancel.ThrowIfRequested();
             string? filename = part.AttachmentName;
             string mimeType = ParseContentType($"{part.ContentTypeMain}/{NonEmptyOr(part.ContentSubtype, "octet-stream")}");
             byte[] bytes = part.DecodedBytes();
@@ -145,6 +146,7 @@ internal static class MimeParser
 
     private static void Collect(MimePart p, MimePart? parent, List<MimePart> text, List<MimePart> html, List<MimePart> attach)
     {
+        Cancel.ThrowIfRequested();
         if (p.IsMultipart)
         {
             foreach (var child in p.Children) Collect(child, p, text, html, attach);
@@ -174,6 +176,7 @@ internal static class MimeParser
 
     private static MimePart ParsePart(string latin1, bool unterminated)
     {
+        Cancel.ThrowIfRequested();
         var part = new MimePart();
 
         int sepIdx = latin1.IndexOf("\r\n\r\n", StringComparison.Ordinal);
@@ -263,6 +266,7 @@ internal static class MimeParser
         ParseHeaders(text, root);
         foreach (var part in parts)
         {
+            Cancel.ThrowIfRequested();
             if (part != root)
                 for (int i = 0; i < part.Headers.Count; i++)
                     part.Headers[i] = (part.Headers[i].Name, Read(part.Headers[i].Value));

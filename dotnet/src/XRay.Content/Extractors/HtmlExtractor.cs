@@ -29,6 +29,7 @@ public sealed class HtmlExtractor : IExtractor
     {
         var decoded = SourceText.DecodeHtml(content);
         string html = decoded.Text;
+        Cancel.ThrowIfRequested();
 
         // The document is built from the structure the markdown converter reports, not from a
         // second walk: upstream's HTML extractor maps the converter's own document structure, and
@@ -44,6 +45,7 @@ public sealed class HtmlExtractor : IExtractor
         string converted = html;
         var math = config.OutputFormat.Which == OutputFormat.Kind.Markdown ? HtmlMath.Mask(ref converted) : null;
 
+        Cancel.ThrowIfRequested();
         bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
         string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure, config.Html, config.ContentFilter);
         var doc = MapStructure(structure, ScriptMarks.Drop(contentText), config.SecurityLimits);

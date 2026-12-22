@@ -95,7 +95,9 @@ internal static class HtmlToMarkdown
         ContentFilterConfig? filter = null)
     {
         html = NormalizeInput(html);
+        Cancel.ThrowIfRequested();
         string prepared = StripHiddenElements(StripBogusComments(StripScriptAndStyleTags(html)));
+        Cancel.ThrowIfRequested();
         var root = HtmlDom.Parse(prepared, out bool flattened, out bool repaired);
         if (structure is not null) structure.DepthLimitReached = flattened;
         if (filter is not null) DropFurniture(root, filter);

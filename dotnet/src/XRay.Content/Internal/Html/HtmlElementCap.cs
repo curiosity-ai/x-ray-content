@@ -17,6 +17,7 @@ internal sealed class HtmlElementCap(SecurityLimits? limits)
         int at;
         while ((at = html.IndexOf('<')) >= 0)
         {
+            Cancel.Every(count, 0xFFF);
             html = html[(at + 1)..];
             if (!html.IsEmpty && (char.IsAsciiLetter(html[0]) || html[0] is '!' or '?' or '/')) count++;
         }
