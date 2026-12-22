@@ -66,6 +66,14 @@ public sealed class SegmentData
         return (X * cos - Y * sin, X * sin + Y * cos);
     }
 
+    /// <summary>The box on the page, which a turned run's own frame does not give.</summary>
+    internal (float L, float B, float R, float T) PageRect()
+    {
+        if (IsUnrotated) return (X, Y, X + Width, Y + Height);
+        var (advance, cross) = UprightOrigin();
+        return PdfStructure.TurnRect((advance, cross, advance + Width, cross + Height), RotationDegrees);
+    }
+
     /// <summary>(start, end) along this segment's reading direction.</summary>
     public (float Start, float End) UprightAdvanceExtent()
     {
@@ -235,8 +243,10 @@ public static partial class PdfStructure
     /// are looked for in the tenth of the page a reader sees, not of its paper.</summary>
     internal static InternalDocument? BuildWithFrames(
         List<List<SegmentData>> allPageSegments, List<PageBandFrame>? pageFrames, int kClusters = 4,
-        List<Table>? ruledTables = null, List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null)
+        List<Table>? ruledTables = null, List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null,
+        List<List<SegmentData>>? tableSegments = null)
     {
+        tableSegments ??= allPageSegments;
         int pageCount = allPageSegments.Count;
 
         // Fragments that row-gap region clustering split out of one physical table are joined
@@ -245,7 +255,7 @@ public static partial class PdfStructure
         // from the unstitched list, so this must stay local to the structure pipeline.
         if (ruledTables is not null)
         {
-            try { ruledTables = PdfTableStitch.StitchFragmentedTables(ruledTables, allPageSegments); }
+            try { ruledTables = PdfTableStitch.StitchFragmentedTables(ruledTables, tableSegments); }
             catch (Exception) when (Cancel.NotCancelling) { }
         }
         ruledCoverage ??= ruledTables;
@@ -295,7 +305,7 @@ public static partial class PdfStructure
             }
             try
             {
-                var words = PdfTableReconstruct.SegmentsToWords(allPageSegments[i], pageHeights[i]);
+                var words = PdfTableReconstruct.SegmentsToWords(tableSegments[i], pageHeights[i]);
                 var hints = PdfLayoutTables.DetectGeometricTableHints(words, pageHeights[i]);
                 pageTables = hints.Count == 0
                     ? new List<Table>()
@@ -319,7 +329,7 @@ public static partial class PdfStructure
             // afterwards).
             var gapYs = ComputeParagraphGapYs(allPageSegments[i]);
             var segs = OrderSegmentsInReadingFrames(
-                FilterSegmentsByTableBboxes(allPageSegments[i], coverageByPage[i]));
+                PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i])));
             var paras = BlocksToParagraphs(segs, headingMap, gapYs);
             // Segment-level repair runs here, before paragraphs are merged, because the
             // continuation and dehyphenation rules read the last and first characters of
@@ -1813,7 +1823,7 @@ public static partial class PdfStructure
     }
 
     /// <summary>Whether at least half of a paragraph's box lies in a table's box (Rust <c>rect_is_covered_by_box</c>).</summary>
-    private static bool IsCoveredByBox((float L, float B, float R, float T) rect, BoundingBox box)
+    internal static bool IsCoveredByBox((float L, float B, float R, float T) rect, BoundingBox box)
     {
         float area = (rect.R - rect.L) * (rect.T - rect.B);
         if (!(float.IsFinite(area) && area > 0f)) return false;
@@ -2061,364 +2071,12 @@ public static partial class PdfStructure
 
     // ── assembly (assembly.rs) ───────────────────────────────────────────────────
 
-    /// <summary>
-    /// Drop the segments a table already covers: a segment overlapping a table's box by at least
-    /// half is that table's own text, and leaving it in the stream emits the grid twice.
-    /// </summary>
-    private static List<SegmentData> FilterSegmentsByTableBboxes(List<SegmentData> segments, List<Table> tables)
-    {
-        var boxes = tables.Select(t => t.BoundingBox).OfType<BoundingBox>().ToList();
-        if (boxes.Count == 0) return segments;
-
-        return segments.Where(seg =>
-        {
-            float area = seg.Width * seg.Height;
-            if (area <= 0.0f || seg.Text.Trim().Length == 0) return true;
-            return !boxes.Any(bb =>
-            {
-                float left = Math.Max(seg.X, (float)bb.X0);
-                float right = Math.Min(seg.X + seg.Width, (float)bb.X1);
-                float bottom = Math.Max(seg.Y, (float)bb.Y0);
-                float top = Math.Min(seg.Y + seg.Height, (float)bb.Y1);
-                if (left >= right || bottom >= top) return false;
-                return (right - left) * (top - bottom) / area >= 0.5f;
-            });
-        }).ToList();
-    }
-
-    private static InternalDocument AssembleInternalDocument(
-        List<List<PdfParagraph>> pages, List<List<Table>> tablesByPage, PdfTextRepairWitnesses witnesses)
-    {
-        var builder = new InternalDocumentBuilder("pdf");
-        bool hasEmitted = false;
-        for (int pageIdx = 0; pageIdx < pages.Count; pageIdx++)
-        {
-            Cancel.ThrowIfRequested();
-            var paragraphs = pages[pageIdx];
-            var pageTables = pageIdx < tablesByPage.Count
-                ? tablesByPage[pageIdx].Where(t => t.Markdown.Trim().Length > 0).ToList()
-                : new List<Table>();
-            uint pageNum = (uint)(pageIdx + 1);
-            bool pageHasContent = paragraphs.Count > 0 || pageTables.Count > 0;
-            if (pageHasContent && hasEmitted) builder.PushPageBreak();
-            if (pageTables.Count > 0) AssemblePageElementsWithTables(builder, paragraphs, pageTables, pageNum, witnesses);
-            else AssemblePageElements(builder, paragraphs, pageNum, witnesses);
-            if (pageHasContent) hasEmitted = true;
-        }
-        return builder.Build();
-    }
-
-    private static void AssemblePageElements(
-        InternalDocumentBuilder builder, List<PdfParagraph> paragraphs, uint page, PdfTextRepairWitnesses witnesses)
-    {
-        bool inList = false;
-        foreach (var para in paragraphs)
-        {
-            if (para.IsListItem && !inList) { builder.PushList(ListItemIsOrdered(para)); inList = true; }
-            else if (!para.IsListItem && inList) { builder.EndList(); inList = false; }
-            PushParagraphElement(builder, para, page, witnesses);
-        }
-        if (inList) builder.EndList();
-    }
-
-    /// <summary>
-    /// Emit a page whose paragraphs are interleaved with tables, each table placed at the reading
-    /// -order boundary its top edge falls on.
-    /// </summary>
-    private static void AssemblePageElementsWithTables(
-        InternalDocumentBuilder builder, List<PdfParagraph> paragraphs, List<Table> tables, uint page,
-        PdfTextRepairWitnesses witnesses)
-    {
-        var positioned = new List<(float Top, Table Table)>();
-        var unpositioned = new List<Table>();
-        foreach (var table in tables)
-        {
-            if (table.BoundingBox is { } bb && float.IsFinite((float)bb.Y1)) positioned.Add(((float)bb.Y1, table));
-            else unpositioned.Add(table);
-        }
-        positioned.Sort((a, b) => b.Top.CompareTo(a.Top));
-
-        var tablesAtSlot = new List<Table>[paragraphs.Count + 1];
-        for (int i = 0; i <= paragraphs.Count; i++) tablesAtSlot[i] = new List<Table>();
-        foreach (var (top, table) in positioned)
-            tablesAtSlot[TableInsertionSlot(paragraphs, table, top)].Add(table);
-
-        bool inList = false;
-        for (int slot = 0; slot <= paragraphs.Count; slot++)
-        {
-            foreach (var table in tablesAtSlot[slot])
-            {
-                if (inList) { builder.EndList(); inList = false; }
-                PushTableElement(builder, table, page);
-            }
-            if (slot >= paragraphs.Count) break;
-
-            var para = paragraphs[slot];
-            if (para.IsListItem && !inList) { builder.PushList(ListItemIsOrdered(para)); inList = true; }
-            else if (!para.IsListItem && inList) { builder.EndList(); inList = false; }
-            PushParagraphElement(builder, para, page, witnesses);
-        }
-        if (inList) builder.EndList();
-
-        foreach (var table in unpositioned) PushTableElement(builder, table, page);
-    }
-
-    private static void PushTableElement(InternalDocumentBuilder builder, Table table, uint page) =>
-        builder.PushTable(table, page, table.BoundingBox);
-
-    /// <summary>
-    /// The reading-order boundary a table belongs at: the first paragraph that starts below it.
-    /// When every paragraph has horizontal geometry and the table overlaps only some of them,
-    /// those identify the table's column and the others are ignored.
-    /// </summary>
-    private static int TableInsertionSlot(List<PdfParagraph> paragraphs, Table table, float tableY)
-    {
-        int Fallback() => VerticalInsertionSlot(
-            Enumerable.Range(0, paragraphs.Count).Select(i => (i, paragraphs[i])), tableY, paragraphs.Count);
-
-        if (table.BoundingBox is not { } bbox) return Fallback();
-
-        var overlapping = new List<(int Slot, PdfParagraph Para)>();
-        bool hasNonOverlapping = false;
-        for (int slot = 0; slot < paragraphs.Count; slot++)
-        {
-            if (ParagraphHorizontalBounds(paragraphs[slot]) is not { } bounds) return Fallback();
-            if (HorizontalRangesOverlap((float)bbox.X0, (float)bbox.X1, bounds.Left, bounds.Right))
-                overlapping.Add((slot, paragraphs[slot]));
-            else hasNonOverlapping = true;
-        }
-
-        if (overlapping.Count == 0 || !hasNonOverlapping) return Fallback();
-
-        int endSlot = overlapping[^1].Slot + 1;
-        return VerticalInsertionSlot(overlapping.Select(o => (o.Slot, o.Para)), tableY, endSlot);
-    }
-
-    private static int VerticalInsertionSlot(
-        IEnumerable<(int Slot, PdfParagraph Para)> paragraphs, float tableY, int endSlot)
-    {
-        foreach (var (slot, para) in paragraphs)
-            if (ParagraphVerticalAnchor(para) is { } anchor && anchor < tableY) return slot;
-        return endSlot;
-    }
-
-    private static (float Left, float Right)? ParagraphHorizontalBounds(PdfParagraph paragraph)
-    {
-        if (paragraph.BlockBbox is { } bb && float.IsFinite(bb.L) && float.IsFinite(bb.R) && bb.R > bb.L)
-            return (bb.L, bb.R);
-
-        float left = float.PositiveInfinity, right = float.NegativeInfinity;
-        foreach (var line in paragraph.Lines)
-            foreach (var segment in line.Segments)
-            {
-                left = Math.Min(left, segment.X);
-                right = Math.Max(right, segment.X + segment.Width);
-            }
-        return float.IsFinite(left) && float.IsFinite(right) && right > left ? (left, right) : null;
-    }
-
-    private static bool HorizontalRangesOverlap(float firstLeft, float firstRight, float secondLeft, float secondRight) =>
-        float.IsFinite(firstLeft) && float.IsFinite(firstRight) && firstRight > firstLeft
-        && firstLeft < secondRight && firstRight > secondLeft;
-
-    private static float? ParagraphVerticalAnchor(PdfParagraph paragraph)
-    {
-        float? anchor = paragraph.BlockBbox is { } bb ? bb.T
-            : paragraph.Lines.Count > 0 ? paragraph.Lines[0].BaselineY : null;
-        return anchor is { } value && float.IsFinite(value) ? value : null;
-    }
-
-    private static BoundingBox? Bbox(PdfParagraph p) => p.BlockBbox is { } bb
-        ? new BoundingBox { X0 = bb.L, Y0 = bb.B, X1 = bb.R, Y1 = bb.T } : null;
-
-    private static string GetText(PdfParagraph para, PdfTextRepairWitnesses witnesses) =>
-        para.Text.Length > 0 ? para.Text : JoinLineTextsPlain(para.Lines, witnesses);
-
-    private static void PushParagraphElement(
-        InternalDocumentBuilder builder, PdfParagraph para, uint page, PdfTextRepairWitnesses witnesses)
-    {
-        var bbox = Bbox(para);
-        if (para.HeadingLevel is byte level) { builder.PushHeading(level, GetText(para, witnesses), page, bbox); return; }
-
-        if (para.IsCodeBlock)
-        {
-            string text = para.Text.Length > 0 ? para.Text
-                : string.Join("\n", para.Lines.Select(l => CollapseInnerSpaces(string.Join(" ", l.Segments.Select(s => s.Text)))));
-            builder.PushCode(text, null, page, bbox);
-            return;
-        }
-
-        if (para.IsFormula) { builder.PushFormula(GetText(para, witnesses), page, bbox); return; }
-
-        if (para.IsListItem)
-        {
-            string text = GetText(para, witnesses);
-            bool ordered = ListItemIsOrdered(para);
-            List<TextAnnotation> anns;
-            if (para.Text.Length == 0)
-            {
-                // Segment-derived annotations are byte offsets into the segment-derived text.
-                // Where that text and the emitted text disagree — hyphen finalization moved a
-                // byte — an offset into the wrong string is worse than no emphasis at all.
-                var (annotatedText, segmentAnnotations) = ExtractTextAndAnnotations(para, witnesses);
-                anns = annotatedText == text ? segmentAnnotations : new List<TextAnnotation>();
-            }
-            else if (para.IsBold)
-                anns = new() { new TextAnnotation { Start = 0, End = (uint)Utf8Len(text), Kind = AnnotationKind.Bold } };
-            else anns = new();
-            var (normalized, removedPrefixLen) = NormalizeListText(text);
-            anns = ShiftAnnotationsAfterPrefixRemoval(anns, removedPrefixLen, Utf8Len(normalized));
-            uint listItemIndex = builder.PushListItem(normalized, ordered, anns, page, bbox);
-            // The marker just stripped off `text` is the document's own label. Keep it: an
-            // ordinance is cross-referenced by printed clause number, so a synthesized sequence
-            // position is not an acceptable substitute — "B." rendering as "1." renumbers the text.
-            if (ordered && removedPrefixLen > 0)
-                builder.SetListItemSourceLabel(listItemIndex, text[..removedPrefixLen].Trim());
-            return;
-        }
-
-        if (para.IsPageFurniture)
-        {
-            string text = GetText(para, witnesses);
-            uint idx = builder.PushParagraph(text, new(), page, bbox);
-            builder.SetLayer(idx, GuessFurnitureLayer(para));
-            return;
-        }
-
-        // Default body paragraph.
-        if (para.Text.Length > 0)
-        {
-            var anns = para.IsBold
-                ? new List<TextAnnotation> { new TextAnnotation { Start = 0, End = (uint)Utf8Len(para.Text), Kind = AnnotationKind.Bold } }
-                : new List<TextAnnotation>();
-            builder.PushParagraph(para.Text, anns, page, bbox);
-        }
-        else
-        {
-            var (text, anns) = ExtractTextAndAnnotations(para, witnesses);
-            builder.PushParagraph(text, anns, page, bbox);
-        }
-    }
-
     private static ContentLayer GuessFurnitureLayer(PdfParagraph para)
     {
         // Page numbers etc.; header vs footer by vertical position is approximate.
         // Rust guess_furniture_layer defaults based on position; use Footer for low bbox, else Header.
         if (para.BlockBbox is { } bb) return bb.B < 200f ? ContentLayer.Footer : ContentLayer.Header;
         return ContentLayer.Header;
-    }
-
-    private static (string, List<TextAnnotation>) ExtractTextAndAnnotations(
-        PdfParagraph para, PdfTextRepairWitnesses witnesses)
-    {
-        var all = para.Lines.SelectMany(l => l.Segments).ToList();
-        if (all.Count == 0) return ("", new());
-        var text = new StringBuilder();
-        var annotations = new List<TextAnnotation>();
-        int i = 0;
-        while (i < all.Count)
-        {
-            bool bold = all[i].IsBold;
-            bool italic = all[i].IsItalic;
-            int runStart = i;
-            while (i < all.Count && all[i].IsBold == bold && all[i].IsItalic == italic) i++;
-
-            // Each word remembers the segment it came from: whether two words want a space
-            // between them is a geometric question once they cross a segment boundary.
-            var runWords = new List<(string Word, int Segment)>();
-            for (int k = runStart; k < i; k++)
-                foreach (var w in all[k].Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-                    runWords.Add((w, k));
-
-            if (text.Length > 0 && runWords.Count > 0)
-            {
-                string prevLast = all[runStart - 1].Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
-                AppendJoint(text, prevLast, all[runStart - 1], runWords[0].Word, all[runWords[0].Segment], witnesses);
-            }
-
-            int spanStart = Utf8Len(text.ToString());
-            for (int wi = 0; wi < runWords.Count; wi++)
-            {
-                if (wi > 0)
-                {
-                    var (prev, prevIdx) = runWords[wi - 1];
-                    var (word, wordIdx) = runWords[wi];
-                    AppendJoint(text, prev, all[prevIdx], word, all[wordIdx], witnesses);
-                }
-                text.Append(runWords[wi].Word);
-            }
-            int spanEnd = Utf8Len(text.ToString());
-
-            if (spanStart < spanEnd)
-            {
-                if (bold) annotations.Add(new TextAnnotation { Start = (uint)spanStart, End = (uint)spanEnd, Kind = AnnotationKind.Bold });
-                if (italic) annotations.Add(new TextAnnotation { Start = (uint)spanStart, End = (uint)spanEnd, Kind = AnnotationKind.Italic });
-            }
-        }
-        return (text.ToString(), annotations);
-    }
-
-    private static string JoinLineTextsPlain(List<PdfLine> lines, PdfTextRepairWitnesses witnesses)
-    {
-        if (lines.Count == 0) return "";
-        var wordsPerLine = lines
-            .Select(l => l.Segments
-                .SelectMany(seg => seg.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-                    .Select(word => (Word: word, Segment: seg)))
-                .ToList())
-            .ToList();
-        var result = new StringBuilder();
-        for (int li = 0; li < wordsPerLine.Count; li++)
-        {
-            var lineWords = wordsPerLine[li];
-            for (int wi = 0; wi < lineWords.Count; wi++)
-            {
-                var (word, seg) = lineWords[wi];
-                if (result.Length == 0) { result.Append(word); continue; }
-
-                (string Word, SegmentData Segment)? prev = null;
-                if (wi > 0) prev = lineWords[wi - 1];
-                else
-                    for (int p = li - 1; p >= 0; p--)
-                        if (wordsPerLine[p].Count > 0) { prev = wordsPerLine[p][^1]; break; }
-                if (prev is not { } previous) { result.Append(word); continue; }
-
-                AppendJoint(result, previous.Word, previous.Segment, word, seg, witnesses);
-                result.Append(word);
-            }
-        }
-        return result.ToString();
-    }
-
-    /// <summary>
-    /// Put what belongs between two words at the end of the text: nothing, a space, or, where the
-    /// first ends in a hyphen that only marks a line break, nothing and that hyphen taken off.
-    /// </summary>
-    private static void AppendJoint(
-        StringBuilder text,
-        string previousWord,
-        SegmentData previous,
-        string word,
-        SegmentData next,
-        PdfTextRepairWitnesses witnesses)
-    {
-        if (ReferenceEquals(previous, next))
-        {
-            if (PdfSegmentSpacing.NeedsSpaceBetween(previousWord, word)) text.Append(' ');
-            return;
-        }
-
-        switch (ClassifyLineBreakHyphen(previousWord, word, previous, next, witnesses))
-        {
-            case WrapHyphen.Weld:
-                if (text.Length > 0) text.Remove(text.Length - 1, 1);
-                break;
-            case WrapHyphen.KeepHyphen:
-                break;
-            default:
-                if (PdfSegmentSpacing.SegmentsNeedSpace(previous, previousWord, next, word)) text.Append(' ');
-                break;
-        }
     }
 
     /// <summary>Rust <c>classify_line_break_hyphen</c> (<c>structure/assembly.rs</c>).</summary>

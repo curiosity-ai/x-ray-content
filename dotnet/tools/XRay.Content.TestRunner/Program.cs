@@ -480,7 +480,7 @@ if (args.Length >= 2 && args[0] == "--dump-pdfpaths")
     if (pdf is null) { Console.Error.WriteLine($"not a readable PDF: {args[1]}"); return 2; }
     XRay.Content.Extractors.PdfExtractor.ExtractTextAndSegments(
         pdf, DateTime.UtcNow.AddMinutes(5).Ticks, XRayOptions.Default,
-        out _, out var pageWords, out var pagePaths);
+        out _, out _, out var pageWords, out var pagePaths);
 
     for (int i = 0; i < pagePaths.Count; i++)
     {

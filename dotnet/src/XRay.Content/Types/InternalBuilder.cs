@@ -189,6 +189,12 @@ public sealed class InternalDocumentBuilder
         if (index < _doc.Elements.Count) _doc.Elements[(int)index].Annotations = annotations;
     }
 
+    internal string ElementText(uint index) =>
+        index < _doc.Elements.Count ? _doc.Elements[(int)index].Text : "";
+
+    internal List<TextAnnotation> ElementAnnotations(uint index) =>
+        index < _doc.Elements.Count ? _doc.Elements[(int)index].Annotations : new List<TextAnnotation>();
+
     public void SetText(uint index, string text)
     {
         if (index < _doc.Elements.Count) _doc.Elements[(int)index].Text = text;

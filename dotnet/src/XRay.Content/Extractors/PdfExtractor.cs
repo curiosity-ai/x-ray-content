@@ -60,7 +60,7 @@ public sealed class PdfExtractor : IExtractor
             || config.OutputFormat.Equals(OutputFormat.Html);
 
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
-            out var pageWords, out var pagePaths);
+            out var structureSegments, out var pageWords, out var pagePaths);
 
         // --- Metadata ---
         var meta = PdfMetadataExtractor.Extract(pdf);
@@ -161,7 +161,8 @@ public sealed class PdfExtractor : IExtractor
                     frames.Add(new PdfStructure.PageBandFrame(view.Top, view.Bottom));
                 }
                 structured = PdfStructure.BuildWithFrames(
-                    pageSegments, frames, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage);
+                    structureSegments, frames, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage,
+                    tableSegments: pageSegments);
             }
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }
@@ -674,11 +675,12 @@ public sealed class PdfExtractor : IExtractor
     // `oxide::text::extract_text` + `oxide::hierarchy::extract_all_segments` sharing spans.
     internal static string ExtractTextAndSegments(
         PdfDocument pdf, long deadline, XRayOptions options,
-        out List<List<SegmentData>> pageSegments,
+        out List<List<SegmentData>> pageSegments, out List<List<SegmentData>> structureSegments,
         out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths)
     {
         int pageCount = pdf.PageCount;
         pageSegments = new List<List<SegmentData>>(pageCount);
+        structureSegments = new List<List<SegmentData>>(pageCount);
         pageWords = new List<List<TableSpan>>(pageCount);
         pagePaths = new List<List<PdfPath>>(pageCount);
         var sb = new System.Text.StringBuilder();
@@ -692,6 +694,7 @@ public sealed class PdfExtractor : IExtractor
 
             string pageText = "";
             List<SegmentData> segs = new();
+            List<SegmentData>? marked = null;
             List<TableSpan> words = new();
             List<PdfPath> paths = new();
             try
@@ -705,7 +708,7 @@ public sealed class PdfExtractor : IExtractor
                     var (mbLlx, mbLly, mbUrx, mbUry) = pdf.GetPageMediaBox(i);
                     double pageWidth = Math.Abs(mbUrx - mbLlx);
                     List<PdfPageText.LineSeg> lines;
-                    List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null;
+                    List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null, preservedSpans = null;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? wordSpans = null;
                     float structurePageWidth = 0f, structurePageHeight = 0f;
                     if (options.UsePortedPdfSpans)
@@ -727,6 +730,7 @@ public sealed class PdfExtractor : IExtractor
                         // see PdfOxideSegments — so it keeps the spans whole rather than the
                         // assembler's lines.
                         structureSpans = oxResult.HierarchySpans;
+                        preservedSpans = oxResult.PreservedScriptSpans;
                         structurePageWidth = oxPage.PageWidth;
                         structurePageHeight = oxPage.PageHeight;
                     }
@@ -741,6 +745,11 @@ public sealed class PdfExtractor : IExtractor
                         ? PdfOxideSegments.FromPage(
                             structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i))
                         : PdfStructure.SegmentsFromLines(lines);
+                    // Paragraphs mark raised and lowered text; tables read it folded into its line.
+                    if (preservedSpans is not null)
+                        marked = PdfOxideSegments.FromPage(
+                            preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
+                            preserveScripts: true);
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word
                     // path's spans are post-processed and ordered by `page_reading_order`,
@@ -758,9 +767,10 @@ public sealed class PdfExtractor : IExtractor
                 var formValues = CollectWidgetTextValues(pdf, i);
                 pageText = AppendMissingWidgetValues(pageText, formValues);
             }
-            catch (Exception) when (Cancel.NotCancelling) { pageText = ""; segs = new(); words = new(); paths = new(); }
+            catch (Exception) when (Cancel.NotCancelling) { pageText = ""; segs = new(); marked = null; words = new(); paths = new(); }
 
             pageSegments.Add(segs);
+            structureSegments.Add(marked ?? segs);
             pageWords.Add(words);
             pagePaths.Add(paths);
             if (i > 0) sb.Append("\n\n");

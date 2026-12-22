@@ -1150,11 +1150,35 @@ internal sealed partial class OxTextExtractor
         // destroys it (§14.8.2.3.3 method 1).
         DetectRtlDrawDirection();
 
+        // The structure pipeline marks raised and lowered text, so it reads the spans at the
+        // baselines they were drawn on (interpret_and_finish_both, run.rs).
+        var interpreted = Spans.ConvertAll(span => span.Clone());
+        List<OxTextSpan> flattened = FinishSpans(preserveScripts: false);
+        Spans = interpreted;
+        PreservedScriptSpans = FinishSpans(preserveScripts: true);
+        return flattened;
+    }
+
+    /// <summary>The last extraction's spans with raised and lowered text on its own baseline.</summary>
+    internal List<OxTextSpan> PreservedScriptSpans { get; private set; } = new();
+
+    private List<OxTextSpan> FinishSpans(bool preserveScripts)
+    {
+        var baselines = new Dictionary<OxTextSpan, float>(ReferenceEqualityComparer.Instance);
+        if (preserveScripts)
+        {
+            foreach (var span in Spans) baselines[span] = span.Bbox.Y;
+        }
+
         // Super/subscript glyphs are snapped onto an adjacent baseline before the row-aware
         // sort, or every raised glyph forms its own Y-band above the body.
         SnapSuperscriptBaselines();
 
         SortSpansByReadingOrder();
+        foreach (var span in Spans)
+        {
+            if (baselines.TryGetValue(span, out float y)) span.Bbox = WithY(span.Bbox, y);
+        }
         DeduplicateOverlappingSpans();
         MergeAdjacentSpans();
 

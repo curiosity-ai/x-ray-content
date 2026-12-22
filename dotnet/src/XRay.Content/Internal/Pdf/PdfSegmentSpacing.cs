@@ -9,7 +9,7 @@ namespace XRay.Content.Internal.Pdf;
 /// </summary>
 internal static class PdfSegmentSpacing
 {
-    private const float SEGMENT_GAP_SPACE_RATIO = 0.15f;
+    public const float SEGMENT_GAP_SPACE_RATIO = 0.15f;
     private const float TOUCHING_SPAN_GAP_EM_RATIO = 0.025f;
     private const float TOUCHING_PUNCTUATION_OVERLAP_EM_RATIO = 0.1f;
     private const float TOUCHING_SPAN_BASELINE_TOLERANCE = 0.05f;

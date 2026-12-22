@@ -39,6 +39,8 @@ internal static class PdfOxideSegments
     private const float INLINE_SCRIPT_MIN_BASELINE_SHIFT_EM = 0.08f;
     private const float INLINE_SCRIPT_MAX_BASELINE_SHIFT_EM = 0.35f;
     private const float INLINE_SCRIPT_MAX_SUFFIX_GAP_EM = 0.12f;
+    private const float INLINE_SCRIPT_MIN_SUFFIX_OVERLAP_EM = 0.001f;
+    private const float INLINE_SCRIPT_MAX_SUFFIX_OVERLAP_EM = 0.1f;
     private const float INLINE_SCRIPT_SAME_BASELINE_TOLERANCE_EM = 0.02f;
     private const int INLINE_SCRIPT_MAX_CHARS = 4;
     private const float INLINE_SCRIPT_MIN_WIDTH_COVERAGE = 0.7f;
@@ -50,8 +52,15 @@ internal static class PdfOxideSegments
     /// <param name="spans">The page's spans as the extractor produced them.</param>
     /// <param name="pageWidth">MediaBox width, used only by the two-column tests.</param>
     /// <param name="pageHeight">MediaBox height, likewise.</param>
+    /// <param name="view">The page's visible box and rotation.</param>
+    /// <param name="preserveScripts">
+    /// Keep a raised or lowered run on its own baseline, as a segment of its own, so that the
+    /// structure pipeline can mark it (<c>ScriptGeometry::Preserve</c>). Tables read their words
+    /// with scripts folded into the base line.
+    /// </param>
     public static List<SegmentData> FromPage(
-        IReadOnlyList<OxTextSpan> spans, float pageWidth, float pageHeight, PdfPageView? view = null)
+        IReadOnlyList<OxTextSpan> spans, float pageWidth, float pageHeight, PdfPageView? view = null,
+        bool preserveScripts = false)
     {
         if (spans.Count == 0) return new List<SegmentData>();
 
@@ -62,22 +71,28 @@ internal static class PdfOxideSegments
         // total order on (Y band, X) and the sort stable.
         var work = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) work.Add(s.Clone());
-        OxSpanCompare.SortSpansRowAware(work);
-
-        ReorderPageReadingOrder(work, pageWidth, pageHeight);
+        void Order(List<OxTextSpan> list)
+        {
+            OxSpanCompare.SortSpansRowAware(list);
+            ReorderPageReadingOrder(list, pageWidth, pageHeight);
+        }
+        if (preserveScripts) PdfScriptOrder.OrderOnBaseLines(work, Order);
+        else Order(work);
         PdfArtifactTyping.ResolveUntypedPagination(work, view ?? PdfPageView.Upright(pageWidth, pageHeight));
-        work = RejoinInlineScripts(work);
+        work = RejoinInlineScripts(work, preserveScripts);
 
         var segments = new List<SegmentData>(work.Count);
         foreach (var span in work)
         {
             if (span.ArtifactType is not null) continue;
             if (span.Text.Trim().Length == 0) continue;
+            // Text set with a rise is drawn above its box's own baseline.
+            float baseline = preserveScripts ? span.Bbox.Y + span.TextRise * span.FontSize : span.Bbox.Y;
             segments.Add(new SegmentData
             {
                 Text = span.Text,
                 X = span.Bbox.X,
-                Y = span.Bbox.Y,
+                Y = baseline,
                 Width = span.Bbox.Width,
                 Height = span.Bbox.Height,
                 FontSize = span.FontSize,
@@ -86,7 +101,7 @@ internal static class PdfOxideSegments
                 IsBold = span.FontWeight == OxFontWeight.Bold,
                 IsItalic = span.IsItalic,
                 IsMonospace = span.IsMonospace,
-                BaselineY = span.Bbox.Y,
+                BaselineY = baseline,
                 RotationDegrees = span.RotationDegrees,
             });
         }
@@ -304,7 +319,7 @@ internal static class PdfOxideSegments
 
     // ── inline scripts ──────────────────────────────────────────────────────────────
 
-    private readonly record struct ScriptAttachment(int ScriptIndex, int InsertionIndex);
+    private readonly record struct ScriptAttachment(int ScriptIndex, int InsertionIndex, bool SeparateNote);
 
     /// <summary>
     /// Fold a super- or subscript run back into the word it belongs to.
@@ -315,17 +330,19 @@ internal static class PdfOxideSegments
     /// it into three and defeats every downstream test that reads whole words. Ports Rust
     /// <c>rejoin_inline_scripts</c>.
     /// </remarks>
-    private static List<OxTextSpan> RejoinInlineScripts(List<OxTextSpan> spans)
+    private static List<OxTextSpan> RejoinInlineScripts(List<OxTextSpan> spans, bool preserveScripts)
     {
+        var notes = PdfNumericNotes.Collect(spans);
         var byBase = new Dictionary<int, List<ScriptAttachment>>();
         var attached = new bool[spans.Count];
         for (int scriptIndex = 0; scriptIndex < spans.Count; scriptIndex++)
         {
             if (byBase.ContainsKey(scriptIndex)) continue;
-            if (FindInlineScriptBase(spans, attached, scriptIndex) is not var (baseIndex, insertionIndex)) continue;
+            if (FindInlineScriptBase(spans, attached, scriptIndex, preserveScripts) is not var (baseIndex, insertionIndex)) continue;
             attached[scriptIndex] = true;
             if (!byBase.TryGetValue(baseIndex, out var list)) byBase[baseIndex] = list = new List<ScriptAttachment>();
-            list.Add(new ScriptAttachment(scriptIndex, insertionIndex));
+            list.Add(new ScriptAttachment(scriptIndex, insertionIndex, notes.NeedsBoundary(
+                spans[baseIndex], spans[scriptIndex], scriptIndex + 1 < spans.Count ? spans[scriptIndex + 1] : null)));
         }
 
         if (byBase.Count == 0) return spans;
@@ -337,7 +354,7 @@ internal static class PdfOxideSegments
             if (byBase.TryGetValue(index, out var scripts))
             {
                 byBase.Remove(index);
-                EmitBaseWithScripts(spans[index], scripts, spans, repaired);
+                EmitBaseWithScripts(spans[index], scripts, spans, repaired, preserveScripts);
             }
             else repaired.Add(spans[index]);
         }
@@ -345,7 +362,7 @@ internal static class PdfOxideSegments
     }
 
     private static (int BaseIndex, int InsertionIndex)? FindInlineScriptBase(
-        List<OxTextSpan> spans, bool[] attached, int scriptIndex)
+        List<OxTextSpan> spans, bool[] attached, int scriptIndex, bool preserveScripts)
     {
         if (scriptIndex < 0 || scriptIndex >= spans.Count) return null;
         var script = spans[scriptIndex];
@@ -353,15 +370,18 @@ internal static class PdfOxideSegments
 
         int start = Math.Max(0, scriptIndex - INLINE_SCRIPT_LOOKBACK);
         (int baseIndex, int insertion, float shift, float distance, int lag)? best = null;
-        for (int baseIndex = start; baseIndex < scriptIndex; baseIndex++)
+        int end = preserveScripts ? Math.Min(spans.Count, scriptIndex + INLINE_SCRIPT_LOOKBACK + 1) : scriptIndex;
+        for (int baseIndex = start; baseIndex < end; baseIndex++)
         {
-            if (attached[baseIndex]) continue;
+            if (attached[baseIndex] || baseIndex == scriptIndex) continue;
             var baseSpan = spans[baseIndex];
-            if (InlineScriptInsertion(baseSpan, script, baseIndex + 1 == scriptIndex) is not int insertion) continue;
+            if (baseIndex > scriptIndex && !IsDisplacedScript(baseSpan, script)) continue;
+            if (InlineScriptInsertion(baseSpan, script, baseIndex + 1 == scriptIndex, preserveScripts) is not int insertion)
+                continue;
             var candidate = (baseIndex, insertion,
                 Math.Abs(script.Bbox.Y - baseSpan.Bbox.Y),
                 HorizontalAttachmentDistance(baseSpan, script),
-                scriptIndex - baseIndex);
+                Math.Abs(scriptIndex - baseIndex));
             if (best is not { } b
                 || candidate.Item3 < b.shift
                 || (candidate.Item3 == b.shift && candidate.Item4 < b.distance)
@@ -371,12 +391,13 @@ internal static class PdfOxideSegments
         return best is { } chosen ? (chosen.baseIndex, chosen.insertion) : null;
     }
 
-    private static int? InlineScriptInsertion(OxTextSpan baseSpan, OxTextSpan script, bool immediatelyFollows)
+    private static int? InlineScriptInsertion(
+        OxTextSpan baseSpan, OxTextSpan script, bool immediatelyFollows, bool preserveScripts)
     {
         if (baseSpan.ArtifactType is not null || script.ArtifactType is not null
             || !IsHorizontalLtr(baseSpan)
             || !IsAscii(baseSpan.Text)
-            || !baseSpan.Text.Any(char.IsAsciiLetter)
+            || (!baseSpan.Text.Any(char.IsAsciiLetter) && !(preserveScripts && IsDisplacedScript(baseSpan, script)))
             || !HasValidSpanGeometry(baseSpan)
             || !HasValidSpanGeometry(script))
             return null;
@@ -390,7 +411,8 @@ internal static class PdfOxideSegments
         if (baselineShift > baseSpan.FontSize * INLINE_SCRIPT_MAX_BASELINE_SHIFT_EM) return null;
 
         bool sameBaselineSuffix = immediatelyFollows
-            && gap >= 0f
+            && gap >= -baseSpan.FontSize * INLINE_SCRIPT_MAX_SUFFIX_OVERLAP_EM
+            && (gap >= 0f || -gap >= baseSpan.FontSize * INLINE_SCRIPT_MIN_SUFFIX_OVERLAP_EM)
             && gap <= baseSpan.FontSize * INLINE_SCRIPT_MAX_SUFFIX_GAP_EM
             && baselineShift <= baseSpan.FontSize * INLINE_SCRIPT_SAME_BASELINE_TOLERANCE_EM;
         bool shiftedScript = baselineShift >= baseSpan.FontSize * INLINE_SCRIPT_MIN_BASELINE_SHIFT_EM
@@ -403,12 +425,21 @@ internal static class PdfOxideSegments
         if (script.Bbox.X < baseSpan.Bbox.X || gap > baseSpan.FontSize * INLINE_SCRIPT_MAX_SUFFIX_GAP_EM) return null;
 
         int charCount = baseSpan.Text.Length;
-        if (script.Bbox.X >= baseRight) return charCount;
+        if (script.Bbox.X >= baseRight || baseRight - script.Bbox.X <= baseSpan.FontSize * 0.05f) return charCount;
         var origins = CharacterOrigins(baseSpan);
         if (origins is null) return null;
         int partition = 0;
         while (partition < origins.Count && origins[partition] < script.Bbox.X) partition++;
         return partition;
+    }
+
+    /// <summary>Raised or lowered against its base (<c>has_displaced_script_geometry</c>).</summary>
+    private static bool IsDisplacedScript(OxTextSpan baseSpan, OxTextSpan script)
+    {
+        if (baseSpan.IsMonospace || script.IsMonospace || baseSpan.FontSize <= 0f) return false;
+        float shift = Math.Abs(script.Bbox.Y + script.TextRise * script.FontSize
+            - (baseSpan.Bbox.Y + baseSpan.TextRise * baseSpan.FontSize)) / baseSpan.FontSize;
+        return shift is >= INLINE_SCRIPT_MIN_BASELINE_SHIFT_EM and <= INLINE_SCRIPT_MAX_BASELINE_SHIFT_EM;
     }
 
     private static bool IsCompactHorizontalAsciiSpan(OxTextSpan span)
@@ -488,7 +519,8 @@ internal static class PdfOxideSegments
     }
 
     private static void EmitBaseWithScripts(
-        OxTextSpan baseSpan, List<ScriptAttachment> scripts, List<OxTextSpan> spans, List<OxTextSpan> output)
+        OxTextSpan baseSpan, List<ScriptAttachment> scripts, List<OxTextSpan> spans, List<OxTextSpan> output,
+        bool preserveScripts)
     {
         scripts.Sort((left, right) =>
         {
@@ -502,7 +534,17 @@ internal static class PdfOxideSegments
         {
             var fragment = script.InsertionIndex > rangeStart
                 ? SplitSpan(baseSpan, rangeStart, script.InsertionIndex) : null;
-            var normalized = NormalizeScriptSpan(spans[script.ScriptIndex], baseSpan);
+            var original = spans[script.ScriptIndex];
+            if (preserveScripts && !script.SeparateNote && IsDisplacedScript(baseSpan, original))
+            {
+                if (fragment is not null) output.Add(fragment);
+                output.Add(original);
+                rangeStart = script.InsertionIndex;
+                continue;
+            }
+            var normalized = NormalizeScriptSpan(original, baseSpan);
+            // The join loses the size and rise that tell a note's number from the digits before it.
+            if (script.SeparateNote) normalized.Text = " " + normalized.Text;
             if (script.InsertionIndex == charCount)
             {
                 if (fragment is not null)

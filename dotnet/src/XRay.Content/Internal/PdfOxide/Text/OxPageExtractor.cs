@@ -55,6 +55,9 @@ internal static class OxPageExtractor
         /// and the TopToBottom path never runs it.
         /// </remarks>
         public List<OxTextSpan> HierarchySpans = new();
+
+        /// <summary><see cref="HierarchySpans"/> with raised and lowered text on its own baseline.</summary>
+        public List<OxTextSpan> PreservedScriptSpans = new();
     }
 
     /// <summary>
@@ -73,7 +76,7 @@ internal static class OxPageExtractor
         var result = new OxPage { Text = new OxPageText { PageWidth = (float)urx, PageHeight = (float)ury } };
         if (page is null) return result;
 
-        var (spans, mcWins) = ExtractSpans(doc, pageIndex, page);
+        var (spans, mcWins, preserved) = ExtractSpans(doc, pageIndex, page);
         if (spans.Count == 0) return result;
 
         var chars = ExtractChars(doc, pageIndex, page);
@@ -99,6 +102,10 @@ internal static class OxPageExtractor
         OxSpanCompare.SortSpansRowAware(hierarchySpans);
         OxActualText.ApplyToSpans(doc, pageIndex, hierarchySpans, mcWins);
         result.HierarchySpans = hierarchySpans;
+
+        OxReadingOrder.DropOffpageSpans(preserved, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxActualText.ApplyToSpans(doc, pageIndex, preserved, mcWins);
+        result.PreservedScriptSpans = preserved;
 
         // Stamp the char extractor's own per-glyph x-origins onto the finished spans, so
         // everything that decomposes a span through `to_chars` sees spec-aligned positions
@@ -145,18 +152,19 @@ internal static class OxPageExtractor
     /// `BDC /ActualText` the extractor already applied — `take_mc_actualtext_mcids`, which
     /// upstream stashes on the document for the struct-tree applier to defer to.
     /// </summary>
-    private static (List<OxTextSpan> Spans, HashSet<int> McWins) ExtractSpans(
+    private static (List<OxTextSpan> Spans, HashSet<int> McWins, List<OxTextSpan> Preserved) ExtractSpans(
         PdfDocument doc, int pageIndex, PdfDict page)
     {
         var prepared = NewPageExtractor(doc, pageIndex, page);
-        if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>());
+        if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>(), new List<OxTextSpan>());
 
         try
         {
             var spans = prepared.Value.Extractor.ExtractTextSpans(prepared.Value.Content);
-            return (spans, prepared.Value.Extractor.TakeMcActualTextMcids());
+            return (spans, prepared.Value.Extractor.TakeMcActualTextMcids(),
+                prepared.Value.Extractor.PreservedScriptSpans);
         }
-        catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>()); }
+        catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>(), new List<OxTextSpan>()); }
     }
 
     /// <summary>
