@@ -3,7 +3,7 @@
 Part of the **X-Ray** family of .NET libraries; this is its content-extraction package.
 
 This repository contains a **native C# port** of the content-extraction engine from the
-Rust [`xberg`](.reference/crates/xberg) crate. It is *not* a wrapper around the Rust library or its
+Rust [`xberg`](vendor/xberg/crates/xberg) crate. It is *not* a wrapper around the Rust library or its
 NuGet package — every extractor, type, and renderer is reimplemented in managed C#, shipped
 as the `X-Ray.Content` NuGet package, whose API lives in the `XRay.Content` namespace (a NuGet id may carry
 a hyphen; a C# identifier may not).
@@ -12,7 +12,7 @@ The family's umbrella package, `X-Ray`, is not built here; it lives in
 [curiosity-ai/x-ray](https://github.com/curiosity-ai/x-ray). See
 [The `X-Ray` umbrella package lives elsewhere](#the-x-ray-umbrella-package-lives-elsewhere).
 
-The original Rust sources under [`.reference/`](.reference) are left untouched so that upstream
+The original Rust sources under [`vendor/xberg/`](vendor/xberg) are left untouched so that upstream
 Rust work can be merged and the C# port re-synchronized.
 
 ---
@@ -66,7 +66,7 @@ intermediate representation — `InternalDocument` — and the output format is 
 
 ### The intermediate representation — `InternalDocument`
 
-Rust: `.reference/crates/xberg/src/types/internal.rs`. This is the spine of the whole system.
+Rust: `vendor/xberg/crates/xberg/src/types/internal.rs`. This is the spine of the whole system.
 
 - `InternalDocument`
   - `Elements: List<InternalElement>` — flat, in reading order.
@@ -101,7 +101,7 @@ Rust: `.reference/crates/xberg/src/types/internal.rs`. This is the spine of the 
 
 ### The public result — `ExtractedDocument`
 
-Rust: `.reference/crates/xberg/src/types/extraction.rs`. This is the public output type. Fields we
+Rust: `vendor/xberg/crates/xberg/src/types/extraction.rs`. This is the public output type. Fields we
 keep: `Content`, `MimeType`, `Metadata`, `ExtractionMethod` (Native/Ocr/Mixed — `Native`
 in the port unless the optional OCR pass contributed, which makes it `Mixed`), `Tables`, `DetectedLanguages`, `Images`, `Pages`, `Elements`
 (element-based format), `DjotContent`, `Document` (DocumentStructure tree), `Uris`,
@@ -112,7 +112,7 @@ ocr_elements, keywords, quality_score, llm_usage.
 
 ### Renderers
 
-Rust: `.reference/crates/xberg/src/rendering/`. One function per output format, all consuming
+Rust: `vendor/xberg/crates/xberg/src/rendering/`. One function per output format, all consuming
 `InternalDocument`:
 
 | Format | Rust file | Notes |
@@ -153,7 +153,7 @@ renderers depend on it.
 
 ### Config
 
-Rust: `.reference/crates/xberg/src/core/config/`. Port a trimmed `ExtractionConfig` with the fields
+Rust: `vendor/xberg/crates/xberg/src/core/config/`. Port a trimmed `ExtractionConfig` with the fields
 content extraction actually reads: `OutputFormat`, format-specific options (PDF, HTML,
 Excel, email), `IncludeDocumentStructure`, image-extraction toggles, `ResultFormat`
 (Unified vs ElementBased). Drop the embedding/chunking/LLM config sections. `Ocr` is
@@ -165,7 +165,7 @@ Excel, email), `IncludeDocumentStructure`, image-extraction toggles, `ResultForm
 
 ### MIME detection & format registry
 
-Rust: `.reference/crates/xberg/src/core/mime.rs`, `core/formats.rs`. Maps extension + magic bytes to
+Rust: `vendor/xberg/crates/xberg/src/core/mime.rs`, `core/formats.rs`. Maps extension + magic bytes to
 a canonical MIME type, which selects the extractor. Port the detection table and magic-byte
 sniffing. Each extractor advertises the MIME types / extensions it handles; a registry
 dispatches by MIME.
@@ -215,7 +215,7 @@ dotnet/
   tests/XRay.Content.Tests/      # xUnit unit tests (renderers, types, per-extractor)
   tools/XRay.Content.TestRunner/ # CLI: runs every test_documents fixture, diffs vs *-results-rust.json
   tools/xberg-reference-gen/     # Rust helper that produces the golden *-results-rust.json files
-.reference/                      # the upstream Xberg tree, byte-identical (see below)
+vendor/xberg/                      # the upstream Xberg tree, byte-identical (see below)
 test_documents/                  # the fixture corpus submodule
 CLAUDE.md                        # this file
 README.md                        # hand-maintained; NOT generated — see below
@@ -223,10 +223,10 @@ README.md                        # hand-maintained; NOT generated — see below
 .claude/skills/                  # this project's own skills
 ```
 
-**`.reference/` is not part of this package** and is never built, published or edited. Keeping
+**`vendor/xberg/` is not part of this package** and is never built, published or edited. Keeping
 it identical to upstream is what makes an upstream sync a mechanical replay; a local edit there
 turns the next sync into a conflict. If one is unavoidable, record it in
-`.reference/UPSTREAM.md`.
+`vendor/xberg/UPSTREAM.md`.
 
 ### The `X-Ray` umbrella package lives elsewhere
 
@@ -237,9 +237,9 @@ it: this repository publishes `X-Ray.Content` alone, and adding a family member 
 there, not here. Do not bring the project back.
 
 **`README.md` is hand-maintained.** It used to be generated by alef from what is now
-`.reference/templates/readme/root.md`, driven by `.reference/alef.toml`. That config is pristine
-upstream and still declares a root README target — but it now lives inside `.reference/`, so
-running alef there writes `.reference/README.md` and cannot reach this one. Do not copy that
+`vendor/xberg/templates/readme/root.md`, driven by `vendor/xberg/alef.toml`. That config is pristine
+upstream and still declares a root README target — but it now lives inside `vendor/xberg/`, so
+running alef there writes `vendor/xberg/README.md` and cannot reach this one. Do not copy that
 config back to the repository root, and do not run a README generator here.
 
 ---
@@ -251,7 +251,7 @@ config back to the repository root, and do not run a README generator here.
    writes `{filename}-results-rust.json` next to each fixture. The goldens are **generated
    locally, not committed** — `test_documents` is upstream's repo, and the goldens must be
    re-derived from whatever Rust revision you are syncing against anyway. Regenerate them
-   whenever `.reference/crates/xberg` or the submodule pin moves. Format:
+   whenever `vendor/xberg/crates/xberg` or the submodule pin moves. Format:
 
    ```json
    {
@@ -281,14 +281,14 @@ whitespace where the Rust path uses comrak — document any deliberate normaliza
 
 ## Re-syncing after an upstream sync
 
-The Rust tree under `.reference/` is deliberately left byte-identical to upstream, so pulling
+The Rust tree under `vendor/xberg/` is deliberately left byte-identical to upstream, so pulling
 upstream in is mechanical and the whole job is re-deriving the C# port's behaviour.
 
-**Getting upstream in is its own procedure**, because upstream's files live under `.reference/`
+**Getting upstream in is its own procedure**, because upstream's files live under `vendor/xberg/`
 here and its commits are written against the repository root. A `git merge` cannot bridge that;
-the commits are replayed with `git am --directory=.reference` instead. That is a skill:
+the commits are replayed with `git am --directory=vendor/xberg` instead. That is a skill:
 [`.claude/skills/sync-upstream-reference`](.claude/skills/sync-upstream-reference/SKILL.md), and
-`.reference/UPSTREAM.md` records the last upstream commit replayed. Everything below is what
+`vendor/xberg/UPSTREAM.md` records the last upstream commit replayed. Everything below is what
 happens *after* the tree is up to date.
 
 The loop that works:
@@ -621,7 +621,7 @@ deviation rather than a port:
    but does not rasterise, and a scanned page's text exists *only* as pixels, so `ScanOnly`
    could not work at all without a rasteriser.
 3. **Upstream's config shape is not mirrored.** `OcrOptions` is designed for this pass, not
-   ported from `.reference/crates/xberg/src/core/config/`. Do not try to reconcile the two.
+   ported from `vendor/xberg/crates/xberg/src/core/config/`. Do not try to reconcile the two.
 
 ### Engines
 

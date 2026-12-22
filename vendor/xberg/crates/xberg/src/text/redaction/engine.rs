@@ -1,0 +1,3127 @@
+//! Redaction engine: orchestrates pattern matching, optional NER, span merging,
+//! and the destructive rewrite of every textual field on [`ExtractedDocument`].
+//!
+//! The engine is invoked from the Late-stage post-processor at
+//! [`crate::plugins::processor::builtin::redaction`].
+//!
+//! # One pass, every field
+//!
+//! A single `RedactionPass` carries the whole matcher set — pattern engine,
+//! user-supplied terms and patterns, *and* the terms derived from NER
+//! detections — and every text-bearing field is rewritten through it. The NER
+//! backend only ever sees [`ExtractedDocument::content`], so its byte spans are
+//! meaningless for a table cell or a metadata value; the detected mentions are
+//! therefore also compiled into literal matchers that run against every field
+//! and every occurrence (xberg-io/xberg#200, #202, #203).
+//!
+//! # Audit trail
+//!
+//! A [`RedactionFinding`] is recorded only once the replacement has actually
+//! been applied to the field (xberg-io/xberg#201), and the report carries the
+//! findings from *every* field, not just `content` (xberg-io/xberg#204).
+//! `RedactionFinding::start`/`end` are byte offsets within the field the
+//! finding came from — for `content` findings that is the original content, as
+//! documented on the type; for a secondary field it is that field's own
+//! pre-redaction text.
+
+use std::collections::HashSet;
+
+use super::formatted::{
+    FormattedPlan, HtmlBudget, HtmlPlan, PagePlan, SurfacePlans, content_matches, escaped_plain_markdown,
+    html_budget_error, literal_binary_markdown,
+};
+use crate::Result;
+use crate::core::config::redaction::{ExternalRedactionFinding, RedactionConfig, RedactionOffsetEncoding};
+use crate::extraction::derive::surfaces::{RedactionSurfaces, VerifiedMarkup};
+use crate::extractors::security::SecurityLimits;
+use crate::types::ExtractedDocument;
+use crate::types::document_structure::AnnotationKind;
+use crate::types::entity::{Entity, EntityCategory};
+use crate::types::metadata::FormatMetadata;
+use crate::types::redaction::{PiiCategory, RedactionFinding, RedactionReport};
+use crate::types::revisions::{DiffLine, RevisionAnchor};
+
+#[cfg(feature = "tokio-runtime")]
+use super::external::compile_configured_findings_async;
+use super::external::{ExternalRedactionRequest, compile_configured_findings, compile_external_findings};
+use super::literal_leaf::plan::{self as literal_plan, LiteralPlan, Matchers};
+use super::literal_matcher::{LiteralMatcher, compile_literal};
+use super::ner_terms::NerTerms;
+use super::patterns::{
+    BorrowedMatch, PatternMatch, default_pattern_categories, scan_text_normalized, visit_category_in,
+};
+use super::strategy::{TokenCounter, apply_strategy};
+
+/// Maximum nesting depth followed into embedded sub-documents (image OCR
+/// results, archive members).
+///
+/// Redaction walks the same tree the extractor built; a hostile deeply-nested
+/// archive must not be able to turn that walk into a stack overflow.
+const MAX_NESTED_DOCUMENT_DEPTH: usize = 16;
+
+/// Maximum nesting depth followed into djot block trees, for the same reason.
+const MAX_BLOCK_NESTING_DEPTH: usize = 32;
+
+/// Compile within the first fitting NFA allocation cap, so small patterns do not
+/// consume the maximum search budget per input byte. ~keep
+const HTML_REGEX_SIZE_LIMITS: [usize; 5] = [256, 512, 1024, 2048, 4096];
+
+/// Run pattern redaction (and optional NER-driven redaction) over `result` and
+/// rewrite every textual field. Populates `result.redaction_report`.
+pub async fn redact(result: &mut ExtractedDocument, config: &RedactionConfig) -> Result<()> {
+    redact_with_security_limits(result, config, &SecurityLimits::default(), &()).await
+}
+
+/// Redact an owned document using a JSON array or JSON Lines payload from an external inspection engine.
+///
+/// The payload is parsed in Rust so vendor aliases and nested fields remain intact across language bindings.
+/// `offset_encoding` defaults to `unicode_code_points` and `max_findings` defaults to 10,000 when omitted.
+/// Unknown encodings return a validation error.
+#[cfg_attr(feature = "alef-meta", alef(since = "1.3.1"))]
+pub async fn redact_external(
+    document: ExtractedDocument,
+    config: RedactionConfig,
+    findings_json: &str,
+    offset_encoding: Option<&str>,
+    max_findings: Option<u32>,
+) -> Result<ExtractedDocument> {
+    let offset_encoding = offset_encoding.unwrap_or("unicode_code_points").parse()?;
+    let requested_limit = max_findings.unwrap_or(super::external::DEFAULT_MAX_FINDINGS);
+    let default_limits = SecurityLimits::default();
+    let security_limit = super::external::security_finding_limit(&default_limits);
+    let effective_limit = u32::try_from(security_limit.min(requested_limit as usize)).map_err(|_| {
+        crate::XbergError::validation("effective redaction finding limit exceeds the supported u32 range".to_string())
+    })?;
+    let findings = super::external::parse_external_findings_bounded(findings_json, effective_limit)?;
+    redact_external_with_findings(document, config, findings, offset_encoding, max_findings).await
+}
+
+pub(crate) async fn redact_external_with_findings(
+    mut document: ExtractedDocument,
+    config: RedactionConfig,
+    findings: Vec<ExternalRedactionFinding>,
+    offset_encoding: RedactionOffsetEncoding,
+    max_findings: Option<u32>,
+) -> Result<ExtractedDocument> {
+    let requested_limit = max_findings.unwrap_or(super::external::DEFAULT_MAX_FINDINGS);
+    let default_limits = SecurityLimits::default();
+    let security_limit = super::external::security_finding_limit(&default_limits);
+    let effective_limit = security_limit.min(requested_limit as usize);
+    if findings.len() > effective_limit {
+        let message = if requested_limit as usize <= security_limit {
+            format!("redaction findings exceed maximum of {requested_limit}")
+        } else {
+            format!("redaction findings exceed the effective redaction finding limit ({effective_limit})")
+        };
+        return Err(crate::XbergError::validation(message));
+    }
+    config.validate()?;
+    let external_terms = compile_external_findings(
+        &document.content,
+        &findings,
+        offset_encoding,
+        effective_limit as u32,
+        config.min_score,
+    )?;
+    redact_counted(
+        &mut document,
+        &config,
+        CompiledExternalFindings {
+            terms: &external_terms,
+            count: findings.len(),
+            limit: Some(effective_limit),
+        },
+        true,
+        &default_limits,
+        &(),
+    )
+    .await?;
+    Ok(document)
+}
+
+pub(crate) async fn redact_with_security_limits(
+    result: &mut ExtractedDocument,
+    config: &RedactionConfig,
+    limits: &SecurityLimits,
+    surfaces: &impl RedactionSurfaces,
+) -> Result<()> {
+    redact_counted(
+        result,
+        config,
+        CompiledExternalFindings::default(),
+        true,
+        limits,
+        surfaces,
+    )
+    .await
+    .map(|_counter| ())
+}
+
+pub(crate) async fn redact_with_external_findings(
+    result: &mut ExtractedDocument,
+    config: &RedactionConfig,
+    request: &ExternalRedactionRequest,
+    limits: &SecurityLimits,
+    surfaces: &impl RedactionSurfaces,
+) -> Result<()> {
+    surfaces.validate(result)?;
+    config.validate()?;
+    let external_terms = compile_external_findings(
+        &result.content,
+        &request.findings,
+        request.offset_encoding,
+        request.max_findings,
+        config.min_score,
+    )?;
+    redact_counted(
+        result,
+        config,
+        CompiledExternalFindings {
+            terms: &external_terms,
+            count: request.findings.len(),
+            limit: Some(request.max_findings as usize),
+        },
+        request.include_configured_sources,
+        limits,
+        surfaces,
+    )
+    .await
+    .map(|_counter| ())
+}
+
+/// Like [`redact`], additionally returning the token to original-text map for
+/// later rehydration. Only `RedactionStrategy::TokenReplace` allocations
+/// appear in the map; `Mask`, `Hash`, and `Drop` are not reversible. The map
+/// never touches disk here; encrypt it with
+/// [`super::rehydration::encrypt_map`] and persistence stays with the caller.
+#[cfg(feature = "redaction-rehydrate")]
+#[cfg_attr(alef, alef(skip))]
+pub async fn redact_capturing_rehydration_map(
+    result: &mut ExtractedDocument,
+    config: &RedactionConfig,
+) -> Result<super::rehydration::RehydrationMap> {
+    let counter = redact_counted(
+        result,
+        config,
+        CompiledExternalFindings::default(),
+        true,
+        &SecurityLimits::default(),
+        &(),
+    )
+    .await?;
+    Ok(counter.rehydration_map())
+}
+
+/// Redact `result` using `config` plus a caller-supplied entity stream, without
+/// invoking a NER backend.
+///
+/// [`redact`] is this function with the entities the backend configured in
+/// [`RedactionConfig::ner`] produced. Callers that already have an entity
+/// stream — from `crate::enrich`, from the NER post-processor, or from their
+/// own model — pass it here and skip the second inference pass. Entities of a
+/// category the pattern engine already covers (email, phone, URL) are ignored:
+/// the regex engine is the more reliable detector for those.
+#[cfg_attr(alef, alef(skip))]
+pub fn redact_with_entities(
+    result: &mut ExtractedDocument,
+    config: &RedactionConfig,
+    entities: &[Entity],
+) -> Result<()> {
+    config.validate()?;
+    let configured = compile_configured_findings(&result.content, config, &SecurityLimits::default())?;
+    redact_pass(
+        result,
+        config,
+        entities,
+        &configured.terms,
+        true,
+        (&(), &SecurityLimits::default()),
+    )?;
+    Ok(())
+}
+
+/// Shared body for [`redact`] and the map-capturing variant: runs the full
+/// pass and hands back the token counter it used.
+#[derive(Default)]
+struct CompiledExternalFindings<'a> {
+    terms: &'a [(PiiCategory, regex::Regex)],
+    count: usize,
+    limit: Option<usize>,
+}
+
+async fn redact_counted(
+    result: &mut ExtractedDocument,
+    config: &RedactionConfig,
+    external: CompiledExternalFindings<'_>,
+    include_configured_sources: bool,
+    limits: &SecurityLimits,
+    surfaces: &impl RedactionSurfaces,
+) -> Result<TokenCounter> {
+    surfaces.validate(result)?;
+    config.validate()?;
+    #[cfg(feature = "tokio-runtime")]
+    let configured = compile_configured_findings_async(&result.content, config, limits).await?;
+    #[cfg(not(feature = "tokio-runtime"))]
+    let configured = compile_configured_findings(&result.content, config, limits)?;
+    let total_findings = configured.count.saturating_add(external.count);
+    let security_limit = super::external::security_finding_limit(limits);
+    let limit = external
+        .limit
+        .map_or(security_limit, |request_limit| security_limit.min(request_limit));
+    if total_findings > limit {
+        return Err(crate::XbergError::validation(format!(
+            "RedactionConfig: {total_findings} findings exceed the effective redaction finding limit ({limit})"
+        )));
+    }
+    let mut all_external_terms = configured.terms;
+    all_external_terms.extend_from_slice(external.terms);
+
+    #[cfg(feature = "ner")]
+    let entities: Vec<Entity> = match (include_configured_sources, &config.ner) {
+        (true, Some(ner_config)) => {
+            let active = active_categories(config);
+            let mut entities = collect_ner_entities(&result.content, ner_config, &active).await?;
+            // NER mentions are matched by text, so offsets into this second input are never applied. ~keep
+            let (annotation_text, field_breaks) = annotation_text(result);
+            if !annotation_text.is_empty() {
+                let found = collect_ner_entities(&annotation_text, ner_config, &active).await?;
+                entities.extend(split_at_field_breaks(found, &field_breaks));
+            }
+            entities
+        }
+        _ => Vec::new(),
+    };
+    #[cfg(not(feature = "ner"))]
+    let entities: Vec<Entity> = Vec::new();
+
+    redact_pass(
+        result,
+        config,
+        &entities,
+        &all_external_terms,
+        include_configured_sources,
+        (surfaces, limits),
+    )
+}
+
+/// Annotation authors and notes, one per line, and the byte offset of each line break it inserted
+/// between two fields. The NER backend reads them apart from `content`, which does not list them
+/// with `PdfConfig::annotations_in_content` off. A note that also occurs inside `content` is not
+/// skipped: the backend can read it differently there. ~keep
+#[cfg(feature = "ner")]
+fn annotation_text(result: &ExtractedDocument) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut field_breaks = Vec::new();
+    for field in result
+        .annotations
+        .iter()
+        .flatten()
+        .flat_map(|annotation| [annotation.author.as_deref(), annotation.content.as_deref()])
+        .flatten()
+        .filter(|field| !field.trim().is_empty())
+    {
+        if !text.is_empty() {
+            field_breaks.push(text.len());
+            text.push('\n');
+        }
+        text.push_str(field);
+    }
+    (text, field_breaks)
+}
+
+/// Cut each mention at the line breaks `annotation_text` inserted between fields. A mention the
+/// backend reads across two fields matches neither field's text, so each part is redacted alone;
+/// a line break inside one field stays inside the mention. A mention whose offsets do not describe
+/// its text is cut at every line break, which only over-splits. ~keep
+#[cfg(feature = "ner")]
+fn split_at_field_breaks(entities: Vec<Entity>, field_breaks: &[usize]) -> Vec<Entity> {
+    entities
+        .into_iter()
+        .flat_map(|entity| {
+            let (start, end) = (entity.start as usize, entity.end as usize);
+            let described = end.checked_sub(start) == Some(entity.text.len());
+            let cuts: Vec<usize> = if described {
+                field_breaks
+                    .iter()
+                    .filter(|&&at| at >= start && at < end)
+                    .map(|&at| at - start)
+                    .collect()
+            } else {
+                entity.text.match_indices('\n').map(|(at, _)| at).collect()
+            };
+            let mut parts = Vec::new();
+            let mut from = 0;
+            for at in cuts.into_iter().chain([entity.text.len()]) {
+                if let Some(part) = entity.text.get(from..at) {
+                    parts.push(part);
+                }
+                from = at + 1;
+            }
+            parts
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .map(|part| Entity {
+                    text: part.to_string(),
+                    ..entity.clone()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Rewrite every text-bearing field on `result` and populate its audit report.
+fn redact_pass(
+    result: &mut ExtractedDocument,
+    config: &RedactionConfig,
+    entities: &[Entity],
+    external_terms: &[(PiiCategory, regex::Regex)],
+    include_configured_sources: bool,
+    context: (&impl RedactionSurfaces, &SecurityLimits),
+) -> Result<TokenCounter> {
+    let (surfaces, limits) = context;
+    if result.metadata.output_format.as_deref() == Some("html") && !surfaces.formatted_html() {
+        return Err(crate::XbergError::validation(
+            "HTML redaction requires verified renderer output",
+        ));
+    }
+    if result.metadata.output_format.as_deref() == Some("djot")
+        && surfaces.formatted_markup() != Some(VerifiedMarkup::Djot)
+    {
+        return Err(crate::XbergError::validation(
+            "Djot redaction requires verified renderer output",
+        ));
+    }
+    validate_nested_markup(result, limits.max_iterations)?;
+    let active = if include_configured_sources {
+        active_categories(config)
+    } else {
+        HashSet::new()
+    };
+    let categories = ordered_categories(&active);
+    let countries = config.normalized_countries()?;
+    let custom = if include_configured_sources {
+        let budgeted_markup = surfaces.formatted_markup().is_some();
+        let can_share_literals = !budgeted_markup && surfaces.formatted_literal_backup().is_none();
+        compile_custom(
+            config,
+            budgeted_markup,
+            can_share_literals.then_some(result.content.as_str()),
+        )?
+    } else {
+        CompiledCustom::default()
+    };
+    let ner_terms = if include_configured_sources {
+        compile_ner_terms(entities, config)?
+    } else {
+        NerTerms::default()
+    };
+
+    let mut pass = RedactionPass {
+        categories: &categories,
+        countries: &countries,
+        config,
+        custom_regexes: &custom.regexes,
+        custom_literals: custom.literals.as_ref(),
+        custom_literal_count: custom.literal_count,
+        html_pattern_caps: &custom.html_pattern_caps,
+        ner_terms: &ner_terms,
+        external_terms,
+        include_configured_sources,
+        counter: TokenCounter::new(),
+        findings: Vec::new(),
+        plans: SurfacePlans::default(),
+        limits,
+    };
+
+    pass.plans = pass.plan_surfaces(result, surfaces, limits)?;
+    if let Some(FormattedPlan::Literal(plan)) = &pass.plans.formatted {
+        pass.findings.try_reserve_exact(plan.matches.len()).map_err(|_| {
+            crate::XbergError::validation("formatted literal Markdown redaction: requested helper capacity limit")
+        })?;
+    }
+    pass.redact_document(result, 0);
+    if surfaces.formatted_finishes_as_binary()
+        && let Some(markdown) = result.formatted_content.as_deref()
+    {
+        pass.verify_binary_math(markdown, limits)?;
+    }
+
+    let findings = std::mem::take(&mut pass.findings);
+    let total_redacted = findings.len() as u32;
+    result.redaction_report = Some(RedactionReport {
+        findings,
+        total_redacted,
+    });
+
+    Ok(pass.counter)
+}
+
+pub(crate) fn validate_nested_markup(doc: &ExtractedDocument, max_iterations: usize) -> Result<()> {
+    let mut remaining = max_iterations;
+    reject_nested_markup(doc, 0, &mut remaining)
+}
+
+fn reject_nested_markup(doc: &ExtractedDocument, depth: usize, remaining: &mut usize) -> Result<()> {
+    let images = doc.images.as_deref().unwrap_or_default();
+    let children = doc.children.as_deref().unwrap_or_default();
+    *remaining = remaining
+        .checked_sub(images.len())
+        .and_then(|n| n.checked_sub(children.len()))
+        .ok_or_else(|| crate::XbergError::validation("Nested redaction exceeds the document inspection limit"))?;
+    let descendants = images
+        .iter()
+        .filter_map(|image| image.ocr_result.as_deref())
+        .chain(children.iter().map(|child| child.result.as_ref()));
+    for nested in descendants {
+        if depth >= MAX_NESTED_DOCUMENT_DEPTH {
+            return Err(crate::XbergError::validation(
+                "Nested redaction exceeds the document depth limit",
+            ));
+        }
+        if nested.metadata.output_format.as_deref() == Some("html") {
+            return Err(crate::XbergError::validation(
+                "Nested HTML redaction requires verified renderer output",
+            ));
+        }
+        if nested.metadata.output_format.as_deref() == Some("djot") {
+            return Err(crate::XbergError::validation(
+                "Nested Djot redaction requires verified renderer output",
+            ));
+        }
+        reject_nested_markup(nested, depth + 1, remaining)?;
+    }
+    Ok(())
+}
+
+/// Fail when a table cell or column label of `doc` or a document nested in it holds Markdown
+/// whose visible reading cannot be built within `limits`: a term split by its markup could not be
+/// found there. A text without ASCII punctuation holds no markup and is not read. ~keep
+fn verify_table_text_readable(doc: &ExtractedDocument, limits: &SecurityLimits, depth: usize) -> Result<()> {
+    let pages = doc.pages.as_deref().unwrap_or_default();
+    let tables = doc.tables.iter().map(std::sync::Arc::as_ref).chain(
+        pages
+            .iter()
+            .flat_map(|page| page.tables.iter().map(std::sync::Arc::as_ref)),
+    );
+    for table in tables {
+        let texts = table.cells.iter().flatten().chain(table.columns.iter().flatten());
+        for text in texts {
+            if text.bytes().any(|byte| byte.is_ascii_punctuation())
+                && crate::rendering::VisibleMarkdown::parse(text, limits).is_none()
+            {
+                return Err(crate::XbergError::validation(
+                    "Cannot prove complete table cell redaction",
+                ));
+            }
+        }
+    }
+    if depth >= MAX_NESTED_DOCUMENT_DEPTH {
+        return Ok(());
+    }
+    let images = doc.images.as_deref().unwrap_or_default();
+    let children = doc.children.as_deref().unwrap_or_default();
+    let nested = images
+        .iter()
+        .filter_map(|image| image.ocr_result.as_deref())
+        .chain(children.iter().map(|child| child.result.as_ref()));
+    for nested in nested {
+        verify_table_text_readable(nested, limits, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// One document-wide redaction pass.
+///
+/// Owns the compiled matcher set, the strategy counter, and the audit findings
+/// so that every field is rewritten by exactly the same matchers. Holding the
+/// matchers here is what makes NER-derived terms reach fields other than
+/// `content` (xberg-io/xberg#202).
+/// How a Markdown surface was made, as the surfaces record it.
+#[derive(Clone, Copy)]
+struct MarkdownOrigin {
+    tag_exemptions: bool,
+    /// The Markdown writer made the text, so its dollar math is escaped as Markdown text. A page
+    /// is always written by it; formatted text from an extractor or a custom renderer is not.
+    written_by_xberg: bool,
+    finishes_as_binary: bool,
+}
+
+struct RedactionPass<'a> {
+    categories: &'a [PiiCategory],
+    countries: &'a [String],
+    config: &'a RedactionConfig,
+    custom_regexes: &'a [(String, regex::Regex)],
+    custom_literals: Option<&'a LiteralMatcher<'a>>,
+    custom_literal_count: usize,
+    html_pattern_caps: &'a [usize],
+    ner_terms: &'a NerTerms,
+    external_terms: &'a [(PiiCategory, regex::Regex)],
+    include_configured_sources: bool,
+    counter: TokenCounter,
+    findings: Vec<RedactionFinding>,
+    plans: SurfacePlans<'a>,
+    limits: &'a SecurityLimits,
+}
+
+impl<'a> RedactionPass<'a> {
+    fn plan_surfaces(
+        &self,
+        doc: &ExtractedDocument,
+        surfaces: &'a impl RedactionSurfaces,
+        limits: &SecurityLimits,
+    ) -> Result<SurfacePlans<'a>> {
+        if surfaces.formatted_markdown() || surfaces.html_heading_sources().is_some() {
+            self.verify_html_heading_redaction(doc, surfaces.html_heading_sources(), limits)?;
+        }
+        verify_table_text_readable(doc, limits, 0)?;
+        if let Some(kind) = surfaces.formatted_markup() {
+            return self.plan_verified_surfaces(doc, surfaces, limits, kind);
+        }
+        let mut plans = SurfacePlans::default();
+        if let Some(source) = surfaces.formatted_literal_backup() {
+            plans.formatted = Some(FormattedPlan::Literal(literal_plan::plan(
+                source,
+                Matchers {
+                    categories: self.categories,
+                    countries: self.countries,
+                    requested: &self.config.categories,
+                    custom: self.custom_regexes,
+                    ner: self.ner_terms,
+                    external: self.external_terms,
+                    builtins: self.include_configured_sources,
+                },
+                limits,
+                self.config.strategy,
+            )?));
+        } else if surfaces.discard_formatted() {
+            plans.formatted = Some(FormattedPlan::ProcessorDiscard);
+        } else if surfaces.formatted_markdown()
+            && let Some(text) = doc.formatted_content.as_deref()
+        {
+            plans.formatted = Some(self.plan_markdown(
+                text,
+                Some(&doc.content),
+                MarkdownOrigin {
+                    tag_exemptions: surfaces.formatted_tag_exemptions(),
+                    written_by_xberg: surfaces.formatted_written_by_xberg(),
+                    finishes_as_binary: surfaces.formatted_finishes_as_binary(),
+                },
+                surfaces.formatted_owned_tags(),
+                surfaces.formatted_plain_annotation_separator(),
+                limits,
+            )?);
+        }
+        for (index, page) in doc.pages.as_deref().unwrap_or_default().iter().enumerate() {
+            if !surfaces.page_markdown(index) {
+                continue;
+            }
+            let plan = self.plan_page(&page.content, index, surfaces, limits)?;
+            plans.pages.insert(index, plan);
+        }
+        Ok(plans)
+    }
+
+    fn verify_html_heading_redaction(
+        &self,
+        doc: &ExtractedDocument,
+        sources: Option<&[crate::extraction::derive::surfaces::HtmlHeadingSource]>,
+        limits: &SecurityLimits,
+    ) -> Result<()> {
+        let unproved = || crate::XbergError::validation("Cannot prove complete styled HTML heading redaction");
+        let sources = sources.unwrap_or_default();
+        if sources
+            .iter()
+            .any(|source| source.unproved_markup && !self.applicable_matches(&source.text).is_empty())
+        {
+            return Err(unproved());
+        }
+
+        let Some(html) = doc.metadata.format.as_ref().and_then(|format| format.html()) else {
+            return Ok(());
+        };
+        let paired = sources.len() == html.headers.len();
+        for (index, heading) in html.headers.iter().enumerate() {
+            let text = &heading.text;
+            let source = sources
+                .get(index)
+                .filter(|source| paired && source.level == heading.level);
+            if source.is_some_and(|source| source.text == *text) {
+                continue;
+            }
+            let projection = crate::rendering::VisibleMarkdown::parse(text, limits).ok_or_else(unproved)?;
+            if source.is_some_and(|source| {
+                source.styled_metadata.as_deref() == Some(text)
+                    && projection.text != source.text
+                    && !self.applicable_matches(&source.text).is_empty()
+            }) {
+                return Err(unproved());
+            }
+            let sensitive = match_ranges(&self.applicable_matches(&projection.text));
+            if !projection.covered(&sensitive, &match_ranges(&self.applicable_matches(text))) {
+                return Err(unproved());
+            }
+        }
+        Ok(())
+    }
+
+    fn applicable_matches(&self, text: &str) -> Vec<PatternMatch> {
+        self.matches_for(text)
+            .into_iter()
+            .filter(|finding| is_applicable(text, finding))
+            .collect()
+    }
+
+    fn verify_binary_math(&self, markdown: &str, limits: &SecurityLimits) -> Result<()> {
+        let invalid = || crate::XbergError::validation("Cannot prove complete binary document math redaction");
+        let projection = crate::rendering::VisibleMarkdown::parse_binary(markdown, limits).ok_or_else(invalid)?;
+        if projection.has_normalized_math()
+            && projection.has_normalized_math_match(&match_ranges(&self.applicable_matches(&projection.text)))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn plan_markdown(
+        &self,
+        text: &str,
+        plain: Option<&str>,
+        origin: MarkdownOrigin,
+        owned_tags: Option<&[std::ops::Range<usize>]>,
+        plain_annotation_separator: Option<usize>,
+        limits: &SecurityLimits,
+    ) -> Result<FormattedPlan> {
+        let invalid = || crate::XbergError::validation("Cannot prove complete generated Markdown redaction coverage");
+        let projection = if origin.written_by_xberg {
+            crate::rendering::VisibleMarkdown::parse_written(text, limits)
+        } else {
+            crate::rendering::VisibleMarkdown::parse(text, limits)
+        }
+        .ok_or_else(invalid)?;
+        let sensitive = match_ranges(&self.applicable_matches(&projection.text));
+        if let Some(matches) = content_matches(text, self.applicable_matches(text), origin.tag_exemptions, owned_tags)
+            && projection.covered(&sensitive, &match_ranges(&matches))
+        {
+            return Ok(FormattedPlan::Preserve(matches));
+        }
+        let plain =
+            plain.ok_or_else(|| crate::XbergError::validation("Generated Markdown has no verified plain backup"))?;
+        let selected = self.applicable_matches(plain);
+        let correspondence = projection
+            .on_plain(plain, plain_annotation_separator)
+            .ok_or_else(invalid)?;
+        if !correspondence.covered(&sensitive, &match_ranges(&selected)) {
+            return Err(invalid());
+        }
+        if origin.finishes_as_binary && projection.has_escaped_math_match(&sensitive) {
+            return Ok(FormattedPlan::RebuildBinaryMarkdown);
+        }
+        Ok(FormattedPlan::Discard)
+    }
+
+    fn plan_verified_surfaces(
+        &self,
+        doc: &ExtractedDocument,
+        surfaces: &'a impl RedactionSurfaces,
+        limits: &SecurityLimits,
+        kind: VerifiedMarkup,
+    ) -> Result<SurfacePlans<'a>> {
+        let html = kind == VerifiedMarkup::Html;
+        let budget = HtmlBudget::new(limits);
+        let plan = |plain: &str, render_html| {
+            if plain.len() > limits.max_content_size || plain.len() > u32::MAX as usize {
+                return Err(html_budget_error());
+            }
+            HtmlPlan::new(
+                plain,
+                self.bounded_html_matches(plain, &budget)?,
+                self.config.strategy,
+                &budget,
+                render_html,
+            )
+        };
+        let mut plans = SurfacePlans {
+            formatted: Some(FormattedPlan::VerifiedMarkup {
+                plan: plan(&doc.content, html)?,
+                kind,
+            }),
+            ..SurfacePlans::default()
+        };
+        for (index, page) in doc.pages.as_deref().unwrap_or_default().iter().enumerate() {
+            let source = surfaces.page_markup_backup(index);
+            let plan = plan(source.unwrap_or(&page.content), html && source.is_some())?;
+            plans.pages.insert(index, PagePlan::Html { plan, source });
+        }
+        Ok(plans)
+    }
+
+    fn bounded_html_matches(&self, text: &str, budget: &HtmlBudget) -> Result<Vec<PatternMatch>> {
+        let mut matches = Vec::new();
+        if self.include_configured_sources {
+            for category in self.categories {
+                budget.charge(text.len().saturating_add(1))?;
+                visit_category_in(
+                    text,
+                    category,
+                    self.countries,
+                    &mut |_| budget.charge(1),
+                    &mut |matched| budget.record(&mut matches, matched, category),
+                    &mut |bytes| budget.reserve(bytes),
+                )?;
+            }
+        }
+        let custom = self.custom_regexes.iter().enumerate().map(|(index, (label, regex))| {
+            (
+                PiiCategory::Custom(label.clone()),
+                regex,
+                index
+                    .checked_sub(self.custom_literal_count)
+                    .map(|index| self.html_pattern_caps[index]),
+            )
+        });
+        let requested = &self.config.categories;
+        let excluded = |category: &PiiCategory| {
+            !requested.is_empty() && !matches!(category, PiiCategory::Custom(_)) && !requested.contains(category)
+        };
+        for (category, regex, pattern_cap) in custom {
+            if excluded(&category) {
+                continue;
+            }
+            append_html_regex_matches(text, &category, regex, pattern_cap, budget, &mut matches)?;
+        }
+        if !self.ner_terms.is_empty() {
+            budget.charge(text.len().saturating_add(1))?;
+            for (category, span) in self.ner_terms.find(text) {
+                if excluded(category) {
+                    continue;
+                }
+                budget.charge(1)?;
+                budget.record(
+                    &mut matches,
+                    BorrowedMatch {
+                        start: span.start,
+                        end: span.end,
+                        text: &text[span],
+                        detector: None,
+                    },
+                    category,
+                )?;
+            }
+        }
+        for (category, regex) in self.external_terms {
+            if excluded(category) {
+                continue;
+            }
+            append_html_regex_matches(text, category, regex, None, budget, &mut matches)?;
+        }
+        let sort_work = (usize::BITS - matches.len().leading_zeros()) as usize;
+        budget.charge(matches.len().checked_mul(sort_work).ok_or_else(html_budget_error)?)?;
+        let mut selected = dedupe_overlaps(matches);
+        selected.retain(|finding| is_applicable(text, finding));
+        Ok(selected)
+    }
+
+    fn plan_page(
+        &self,
+        text: &str,
+        index: usize,
+        surfaces: &impl RedactionSurfaces,
+        limits: &SecurityLimits,
+    ) -> Result<PagePlan<'a>> {
+        let source = surfaces.page_backup(index);
+        if !surfaces.page_is_literal(index)
+            && let FormattedPlan::Preserve(matches) = self.plan_markdown(
+                text,
+                source,
+                MarkdownOrigin {
+                    tag_exemptions: surfaces.page_tag_exemptions(index),
+                    written_by_xberg: true,
+                    finishes_as_binary: false,
+                },
+                surfaces.page_owned_tags(index),
+                None,
+                limits,
+            )?
+        {
+            return Ok(PagePlan::Preserve(matches));
+        }
+        let source = source
+            .ok_or_else(|| crate::XbergError::validation("Generated Markdown page has no verified plain backup"))?;
+        Ok(PagePlan::Plain {
+            source: source.to_owned(),
+            matches: self.applicable_matches(source),
+        })
+    }
+
+    /// Every match in `text`, deduped and in ascending byte order.
+    fn matches_for(&self, text: &str) -> Vec<PatternMatch> {
+        let mut matches = if self.include_configured_sources {
+            scan_text_normalized(text, self.categories, self.countries)
+        } else {
+            Vec::new()
+        };
+
+        if let Some(literals) = self.custom_literals {
+            literals.append_matches(text, &mut matches);
+        }
+        let custom = self
+            .custom_regexes
+            .iter()
+            .map(|(label, regex)| (PiiCategory::Custom(label.clone()), regex));
+        matches.extend(scan_regexes(text, custom));
+
+        matches.extend(
+            self.ner_terms
+                .find(text)
+                .into_iter()
+                .map(|(category, span)| PatternMatch {
+                    start: span.start,
+                    end: span.end,
+                    category: category.clone(),
+                    text: text[span].to_string(),
+                    country: None,
+                    identifier: None,
+                }),
+        );
+
+        let external = self
+            .external_terms
+            .iter()
+            .map(|(category, regex)| (category.clone(), regex));
+        matches.extend(scan_regexes(text, external));
+
+        if !self.config.categories.is_empty() {
+            let requested = &self.config.categories;
+            matches.retain(|m| matches!(m.category, PiiCategory::Custom(_)) || requested.contains(&m.category));
+        }
+        // A zero-length or inverted span carries no PII and would either insert a
+        // stray token or underflow the interval dedupe. ~keep
+        matches.retain(|m| m.start < m.end);
+        dedupe_overlaps(matches)
+    }
+
+    /// Rewrite `text`, recording one finding per replacement that was actually
+    /// applied.
+    ///
+    /// A match whose span is not a valid slice of `text`, or whose slice no
+    /// longer holds the matched text, is skipped and produces no finding. The
+    /// audit trail must never claim a redaction that did not happen — a false
+    /// audit trail is worse than a visibly missing one (xberg-io/xberg#201).
+    fn redact(&mut self, text: &str) -> String {
+        let matches = self.matches_for(text);
+        self.apply_matches(text, matches)
+    }
+
+    fn apply_matches(&mut self, text: &str, matches: Vec<PatternMatch>) -> String {
+        if matches.is_empty() {
+            return text.to_string();
+        }
+
+        // Forward pass allocates replacements in ascending order, so TokenReplace
+        // numbering still follows reading order; the rewrite then runs in reverse
+        // so earlier byte offsets stay valid. ~keep
+        let mut applied: Vec<(usize, usize, String)> = Vec::with_capacity(matches.len());
+        for m in &matches {
+            if !is_applicable(text, m) {
+                continue;
+            }
+            let replacement = self.record_match(m);
+            applied.push((m.start, m.end, replacement));
+        }
+
+        let mut out = text.to_string();
+        for (start, end, replacement) in applied.iter().rev() {
+            out.replace_range(*start..*end, replacement);
+        }
+        out
+    }
+
+    fn record_match(&mut self, matched: &PatternMatch) -> String {
+        let replacement = apply_strategy(
+            self.config.strategy,
+            &matched.text,
+            &matched.category,
+            &mut self.counter,
+        );
+        self.findings.push(RedactionFinding {
+            start: matched.start as u32,
+            end: matched.end as u32,
+            category: matched.category.clone(),
+            strategy: self.config.strategy,
+            replacement_token: replacement.clone(),
+            country: matched.country.clone(),
+            identifier: matched.identifier.clone(),
+        });
+        replacement
+    }
+
+    fn apply_html_plan(&mut self, source: &str, mut plan: HtmlPlan) -> (String, Option<String>) {
+        let mut previous_end = 0;
+        for matched in &plan.matches {
+            plan.plain.push_str(&source[previous_end..matched.start]);
+            plan.plain.push_str(&self.record_match(matched));
+            previous_end = matched.end;
+        }
+        plan.plain.push_str(&source[previous_end..]);
+        plan.finish()
+    }
+
+    fn apply_literal(&mut self, mut plan: LiteralPlan) -> String {
+        for finding in plan.matches {
+            let text = if finding.decoded { &plan.decoded } else { &plan.source };
+            let identity = &text[finding.identity];
+            let replacement = apply_strategy(self.config.strategy, identity, &finding.category, &mut self.counter);
+            self.findings.push(RedactionFinding {
+                start: finding.raw.start as u32,
+                end: finding.raw.end as u32,
+                category: finding.category,
+                strategy: self.config.strategy,
+                replacement_token: replacement.clone(),
+                country: finding.detector.map(|detector| detector.country.to_string()),
+                identifier: finding.detector.map(|detector| detector.id.to_string()),
+            });
+            // Drop preflights data and owned syntax removals together; finding spans remain original. ~keep
+            if !matches!(self.config.strategy, crate::types::redaction::RedactionStrategy::Drop) {
+                plan.replacements
+                    .push((finding.raw.start, finding.raw.end, replacement));
+            }
+        }
+        for (start, end, replacement) in plan.replacements.iter().rev() {
+            plan.source.replace_range(*start..*end, replacement);
+        }
+        plan.source
+    }
+
+    /// Rewrite a string field in place.
+    fn redact_in_place(&mut self, text: &mut String) {
+        let redacted = self.redact(text);
+        *text = redacted;
+    }
+
+    /// Rewrite an optional string field in place.
+    fn redact_optional(&mut self, text: &mut Option<String>) {
+        if let Some(text) = text.as_mut() {
+            self.redact_in_place(text);
+        }
+    }
+
+    /// Redact every string in a JSON value tree in place. Keys are left alone;
+    /// only values are masked.
+    fn redact_json_value(&mut self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => self.redact_in_place(text),
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    self.redact_json_value(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for value in map.values_mut() {
+                    self.redact_json_value(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn redact_primary_surfaces(&mut self, doc: &mut ExtractedDocument, depth: usize) {
+        let plan = match (depth == 0).then(|| self.plans.formatted.take()).flatten() {
+            Some(FormattedPlan::Literal(plan)) => {
+                doc.content = self.apply_literal(plan);
+                doc.formatted_content = None;
+                crate::core::diagnostics::push_warning(
+                    &mut doc.processing_warnings,
+                    "output_format",
+                    "A post-processor edited formatted text; its current literal data was redacted \
+                     and returned as plain text",
+                );
+                return;
+            }
+            Some(FormattedPlan::VerifiedMarkup { plan, kind }) => {
+                (doc.content, doc.formatted_content) = self.apply_html_plan(&doc.content, plan);
+                if kind == VerifiedMarkup::Djot
+                    && let Some(pages) = doc.metadata.pages.as_mut()
+                {
+                    pages.boundaries = None;
+                }
+                let message = match kind {
+                    VerifiedMarkup::Html => {
+                        "HTML was rebuilt from verified redacted plain text. Original formatting was removed. \
+                         Finding offsets refer to the original plain text"
+                    }
+                    VerifiedMarkup::Djot => {
+                        "Djot rendering was discarded. Verified redacted plain text is returned. \
+                         Finding offsets refer to the original plain text"
+                    }
+                };
+                crate::core::diagnostics::push_warning(&mut doc.processing_warnings, "output_format", message);
+                return;
+            }
+            plan => plan,
+        };
+        // A nested result that its own pipeline already packaged (DOCX, PDF) holds base64 in
+        // `content`. That pipeline ran with the same redaction config and redacted the
+        // text before packaging it; masking a stretch of the encoding would corrupt it.
+        let packaged = depth > 0
+            && crate::plugins::registry::holds_encoded_package(doc.metadata.output_format.as_deref(), &doc.content);
+        if !packaged {
+            let content = std::mem::take(&mut doc.content);
+            doc.content = self.redact(&content);
+        }
+
+        self.redact_formatted_surface(doc, plan);
+    }
+
+    fn redact_formatted_surface(&mut self, doc: &mut ExtractedDocument, plan: Option<FormattedPlan>) {
+        doc.formatted_content = match (plan, doc.formatted_content.take()) {
+            (Some(FormattedPlan::ProcessorDiscard), _) => {
+                crate::core::diagnostics::push_warning(
+                    &mut doc.processing_warnings,
+                    "output_format",
+                    "A post-processor changed the captured document text; the unproved rendering was discarded \
+                     and current redacted plain text is returned",
+                );
+                None
+            }
+            (Some(FormattedPlan::Preserve(matches)), Some(formatted)) => Some(self.apply_matches(&formatted, matches)),
+            (Some(FormattedPlan::RebuildBinaryMarkdown), Some(_)) => {
+                crate::core::diagnostics::push_warning(
+                    &mut doc.processing_warnings,
+                    "output_format",
+                    "Formatted Markdown contained a redaction crossing generated syntax; the binary document was \
+                     rebuilt from redacted plain text",
+                );
+                Some(literal_binary_markdown(&doc.content))
+            }
+            (Some(FormattedPlan::Discard), Some(_)) => {
+                crate::core::diagnostics::push_warning(
+                    &mut doc.processing_warnings,
+                    "output_format",
+                    "Formatted Markdown contained a redaction crossing generated syntax; rendering was discarded \
+                     and redacted plain text is returned",
+                );
+                None
+            }
+            (_, Some(formatted)) => Some(self.redact(&formatted)),
+            (_, None) => None,
+        };
+    }
+
+    /// Rewrite every text surface of `doc`, recursing into embedded
+    /// sub-documents up to [`MAX_NESTED_DOCUMENT_DEPTH`].
+    fn redact_document(&mut self, doc: &mut ExtractedDocument, depth: usize) {
+        let incoming_warnings = doc.processing_warnings.len();
+        self.redact_primary_surfaces(doc, depth);
+
+        self.redact_chunks(doc);
+
+        if let Some(entities) = doc.entities.as_mut() {
+            for entity in entities.iter_mut() {
+                self.redact_in_place(&mut entity.text);
+            }
+        }
+
+        if let Some(summary) = doc.summary.as_mut() {
+            self.redact_in_place(&mut summary.text);
+        }
+
+        if let Some(translation) = doc.translation.as_mut() {
+            self.redact_in_place(&mut translation.content);
+            self.redact_optional(&mut translation.formatted_content);
+        }
+
+        if let Some(pages) = doc.page_classifications.as_mut() {
+            for page in pages.iter_mut() {
+                for label in page.labels.iter_mut() {
+                    self.redact_in_place(&mut label.label);
+                }
+            }
+        }
+
+        self.redact_secondary_text_fields(doc, depth, incoming_warnings);
+    }
+
+    /// Rewrite chunk text, keeping chunk byte ranges consistent when the
+    /// caller asked for it.
+    fn redact_chunks(&mut self, doc: &mut ExtractedDocument) {
+        let Some(chunks) = doc.chunks.as_mut() else {
+            return;
+        };
+        for chunk in chunks.iter_mut() {
+            let original_len = chunk.content.len();
+            self.redact_in_place(&mut chunk.content);
+            let new_len = chunk.content.len();
+
+            if self.config.preserve_offsets && new_len != original_len {
+                let delta = new_len as isize - original_len as isize;
+                let new_end = (chunk.metadata.byte_end as isize + delta).max(chunk.metadata.byte_start as isize);
+                chunk.metadata.byte_end = new_end as usize;
+            }
+
+            for heading in chunk.metadata.heading_path.iter_mut() {
+                self.redact_in_place(heading);
+            }
+            if let Some(context) = chunk.metadata.heading_context.as_mut() {
+                for heading in context.headings.iter_mut() {
+                    self.redact_in_place(&mut heading.text);
+                }
+            }
+        }
+    }
+
+    /// Mask PII in every text-bearing output field beyond the primary
+    /// content/chunk/entity set.
+    ///
+    /// This is an allowlist of *fields*, but it is meant to be exhaustive over
+    /// the text surfaces of [`ExtractedDocument`]; when a new text field is
+    /// added there it must be added here too.
+    fn redact_secondary_text_fields(&mut self, doc: &mut ExtractedDocument, depth: usize, incoming_warnings: usize) {
+        self.redact_tables(doc);
+        self.redact_pages(doc, depth);
+        self.redact_elements(doc);
+        self.redact_djot(doc);
+        self.redact_document_structure(doc);
+        self.redact_revisions(doc);
+        self.redact_nested_documents(doc, depth);
+        self.redact_references(doc);
+        self.redact_metadata(doc);
+        self.redact_processing_warnings(doc, incoming_warnings);
+
+        if let Some(structured) = doc.structured_output.as_mut() {
+            self.redact_json_value(structured);
+        }
+        #[cfg(feature = "tree-sitter")]
+        if let Some(code) = doc.code_intelligence.as_mut() {
+            self.redact_json_value(code);
+        }
+    }
+
+    /// Rewrite the document-level table cells and their rendered markdown.
+    fn redact_tables(&mut self, doc: &mut ExtractedDocument) {
+        for table in doc.tables.iter_mut() {
+            self.redact_table(std::sync::Arc::make_mut(table));
+        }
+    }
+
+    /// Rewrite a table's cells and column labels. A cell or column label can hold inline markup
+    /// (`Jane <sup>Doe</sup>`) that splits a term in its source text, so each is matched as it
+    /// reads; one whose source matches cannot cover that reading is rewritten as its redacted
+    /// visible text. ~keep
+    fn redact_table(&mut self, table: &mut crate::types::tables::Table) {
+        let before = (!table.cell_annotations.is_empty()).then(|| table.cells.clone());
+        for cell in table.cells.iter_mut().flatten() {
+            self.redact_table_text(cell);
+        }
+        if let Some(before) = before {
+            table.drop_stale_cell_annotations(&before);
+        }
+        if let Some(columns) = table.columns.as_mut() {
+            for column in columns.iter_mut() {
+                self.redact_table_text(column);
+            }
+        }
+    }
+
+    /// Redact a cell or column label as it reads. [`verify_table_text_readable`] proved every
+    /// such text readable. ~keep
+    fn redact_table_text(&mut self, text: &mut String) {
+        if self.redact_covered_markdown(text) {
+            return;
+        }
+        *text = match crate::rendering::VisibleMarkdown::parse(text, self.limits) {
+            Some(view) => self.redact(&view.text),
+            None => self.redact(text),
+        };
+    }
+
+    /// Redact `text` from its source matches when they cover every match its visible Markdown
+    /// reading holds, and report whether they did; `text` is unchanged when they did not.
+    fn redact_covered_markdown(&mut self, text: &mut String) -> bool {
+        if !text.bytes().any(|byte| byte.is_ascii_punctuation()) {
+            self.redact_in_place(text);
+            return true;
+        }
+        let Some(projection) = crate::rendering::VisibleMarkdown::parse(text, self.limits) else {
+            return false;
+        };
+        let sensitive = match_ranges(&self.applicable_matches(&projection.text));
+        let Some(matches) = content_matches(text, self.applicable_matches(text), false, None) else {
+            return false;
+        };
+        if !projection.covered(&sensitive, &match_ranges(&matches)) {
+            return false;
+        }
+        *text = self.apply_matches(text, matches);
+        true
+    }
+
+    /// Rewrite per-page text, slide/sheet names, hierarchy blocks, and page tables.
+    fn redact_pages(&mut self, doc: &mut ExtractedDocument, depth: usize) {
+        let Some(pages) = doc.pages.as_mut() else {
+            return;
+        };
+        for (index, page) in pages.iter_mut().enumerate() {
+            let plan = (depth == 0).then(|| self.plans.pages.remove(&index)).flatten();
+            page.content = match plan {
+                Some(PagePlan::Preserve(matches)) => self.apply_matches(&page.content, matches),
+                Some(PagePlan::Html { source, plan }) => {
+                    let (plain, html) = self.apply_html_plan(source.unwrap_or(&page.content), plan);
+                    html.unwrap_or(plain)
+                }
+                Some(PagePlan::Plain { source, matches }) => {
+                    let redacted = self.apply_matches(&source, matches);
+                    crate::core::diagnostics::push_warning(
+                        &mut doc.processing_warnings,
+                        "output_format",
+                        format!(
+                            "Page {} Markdown could not retain syntax authority; its verified current backup was \
+                             redacted and escaped as Markdown. Finding offsets refer to the backup before escaping",
+                            page.page_number
+                        ),
+                    );
+                    escaped_plain_markdown(&redacted)
+                }
+                None => self.redact(&page.content),
+            };
+            self.redact_optional(&mut page.native_content);
+            self.redact_optional(&mut page.speaker_notes);
+            self.redact_optional(&mut page.section_name);
+            self.redact_optional(&mut page.sheet_name);
+            if let Some(hierarchy) = page.hierarchy.as_mut() {
+                for block in hierarchy.blocks.iter_mut() {
+                    self.redact_in_place(&mut block.text);
+                }
+            }
+            for table in page.tables.iter_mut() {
+                self.redact_table(std::sync::Arc::make_mut(table));
+            }
+        }
+    }
+
+    /// Rewrite semantic elements, OCR elements, and formula source.
+    fn redact_elements(&mut self, doc: &mut ExtractedDocument) {
+        if let Some(elements) = doc.elements.as_mut() {
+            for element in elements.iter_mut() {
+                self.redact_in_place(&mut element.text);
+                self.redact_optional(&mut element.metadata.filename);
+                for value in element.metadata.additional.values_mut() {
+                    self.redact_in_place(value);
+                }
+            }
+        }
+        if let Some(ocr_elements) = doc.ocr_elements.as_mut() {
+            for element in ocr_elements.iter_mut() {
+                self.redact_in_place(&mut element.text);
+            }
+        }
+        for formula in doc.formulas.iter_mut() {
+            self.redact_in_place(&mut formula.latex);
+        }
+    }
+
+    /// Rewrite the structured document tree (`ExtractedDocument::document`).
+    ///
+    /// `NodeContent` carries the document body verbatim across every text-bearing
+    /// node type; without this, a redaction pass leaves the structured tree
+    /// holding everything the caller just asked to have hidden from `content`
+    /// (xberg-io/xberg#298).
+    fn redact_document_structure(&mut self, doc: &mut ExtractedDocument) {
+        let Some(structure) = doc.document.as_mut() else {
+            return;
+        };
+        for node in structure.nodes.iter_mut() {
+            node.content.for_each_text_field_mut(|text| self.redact_in_place(text));
+            // Attributes hold text of their own, such as the number label of a list item or heading.
+            for value in node
+                .attributes
+                .iter_mut()
+                .flat_map(|attributes| attributes.values_mut())
+            {
+                self.redact_in_place(value);
+            }
+            for annotation in node.annotations.iter_mut() {
+                match &mut annotation.kind {
+                    AnnotationKind::Link { url, title } => {
+                        self.redact_in_place(url);
+                        self.redact_optional(title);
+                    }
+                    AnnotationKind::Color { value } | AnnotationKind::FontSize { value } => {
+                        self.redact_in_place(value);
+                    }
+                    AnnotationKind::Custom { name, value } => {
+                        self.redact_in_place(name);
+                        self.redact_optional(value);
+                    }
+                    AnnotationKind::Bold
+                    | AnnotationKind::Italic
+                    | AnnotationKind::Underline
+                    | AnnotationKind::Strikethrough
+                    | AnnotationKind::Code
+                    | AnnotationKind::Subscript
+                    | AnnotationKind::Superscript
+                    | AnnotationKind::Highlight => {}
+                }
+            }
+        }
+    }
+
+    /// Rewrite the djot representation: plain text, block tree, links, images,
+    /// and footnotes.
+    fn redact_djot(&mut self, doc: &mut ExtractedDocument) {
+        let Some(djot) = doc.djot_content.as_mut() else {
+            return;
+        };
+        self.redact_in_place(&mut djot.plain_text);
+        for block in djot.blocks.iter_mut() {
+            self.redact_djot_block(block, 0);
+        }
+        for link in djot.links.iter_mut() {
+            self.redact_in_place(&mut link.url);
+            self.redact_in_place(&mut link.text);
+            self.redact_optional(&mut link.title);
+        }
+        for image in djot.images.iter_mut() {
+            self.redact_in_place(&mut image.src);
+            self.redact_in_place(&mut image.alt);
+            self.redact_optional(&mut image.title);
+        }
+        for footnote in djot.footnotes.iter_mut() {
+            self.redact_in_place(&mut footnote.label);
+            for block in footnote.content.iter_mut() {
+                self.redact_djot_block(block, 0);
+            }
+        }
+    }
+
+    /// Rewrite tracked-change text: the diff lines carry the document body
+    /// verbatim, so an unredacted revision hands back what `content` just hid.
+    fn redact_revisions(&mut self, doc: &mut ExtractedDocument) {
+        let Some(revisions) = doc.revisions.as_mut() else {
+            return;
+        };
+        for revision in revisions.iter_mut() {
+            self.redact_optional(&mut revision.author);
+            if let Some(RevisionAnchor::Sheet { name, .. }) = revision.anchor.as_mut() {
+                self.redact_optional(name);
+            }
+            for line in revision.delta.content.iter_mut() {
+                match line {
+                    DiffLine::Context(text) | DiffLine::Added(text) | DiffLine::Removed(text) => {
+                        self.redact_in_place(text);
+                    }
+                }
+            }
+            for change in revision.delta.table_changes.iter_mut() {
+                self.redact_in_place(&mut change.from);
+                self.redact_in_place(&mut change.to);
+            }
+            for change in revision.delta.property_changes.iter_mut() {
+                self.redact_optional(&mut change.from);
+                self.redact_optional(&mut change.to);
+            }
+        }
+    }
+
+    /// Rewrite embedded sub-documents: image OCR results and archive members.
+    fn redact_nested_documents(&mut self, doc: &mut ExtractedDocument, depth: usize) {
+        if let Some(images) = doc.images.as_mut() {
+            for image in images.iter_mut() {
+                self.redact_optional(&mut image.caption);
+                self.redact_optional(&mut image.description);
+                for code in image.qr_codes.iter_mut().flatten() {
+                    self.redact_in_place(&mut code.payload);
+                }
+                if let Some(ocr_doc) = image.ocr_result.as_mut()
+                    && depth < MAX_NESTED_DOCUMENT_DEPTH
+                {
+                    self.redact_document(ocr_doc, depth + 1);
+                }
+            }
+        }
+
+        if let Some(children) = doc.children.as_mut() {
+            for child in children.iter_mut() {
+                self.redact_in_place(&mut child.path);
+                if depth < MAX_NESTED_DOCUMENT_DEPTH {
+                    self.redact_document(&mut child.result, depth + 1);
+                }
+            }
+        }
+    }
+
+    /// Rewrite URIs, annotations, form fields, and extracted keywords.
+    fn redact_references(&mut self, doc: &mut ExtractedDocument) {
+        if let Some(uris) = doc.uris.as_mut() {
+            for uri in uris.iter_mut() {
+                self.redact_in_place(&mut uri.url);
+                self.redact_optional(&mut uri.label);
+            }
+        }
+
+        if let Some(annotations) = doc.annotations.as_mut() {
+            for annotation in annotations.iter_mut() {
+                self.redact_optional(&mut annotation.content);
+                self.redact_optional(&mut annotation.author);
+            }
+        }
+
+        for field in doc.form_fields.iter_mut() {
+            self.redact_in_place(&mut field.name);
+            self.redact_optional(&mut field.value);
+            self.redact_optional(&mut field.default_value);
+            self.redact_optional(&mut field.tooltip);
+        }
+
+        #[cfg(any(feature = "keywords-yake", feature = "keywords-rake"))]
+        if let Some(keywords) = doc.extracted_keywords.as_mut() {
+            for keyword in keywords.iter_mut() {
+                self.redact_in_place(&mut keyword.text);
+            }
+        }
+    }
+
+    /// Rewrite the free-text metadata surfaces.
+    fn redact_metadata(&mut self, doc: &mut ExtractedDocument) {
+        self.redact_optional(&mut doc.metadata.title);
+        self.redact_optional(&mut doc.metadata.subject);
+        self.redact_optional(&mut doc.metadata.created_by);
+        self.redact_optional(&mut doc.metadata.modified_by);
+        self.redact_optional(&mut doc.metadata.category);
+        self.redact_optional(&mut doc.metadata.abstract_text);
+
+        if let Some(authors) = doc.metadata.authors.as_mut() {
+            for author in authors.iter_mut() {
+                self.redact_in_place(author);
+            }
+        }
+        if let Some(keywords) = doc.metadata.keywords.as_mut() {
+            for keyword in keywords.iter_mut() {
+                self.redact_in_place(keyword);
+            }
+        }
+        if let Some(tags) = doc.metadata.tags.as_mut() {
+            for tag in tags.iter_mut() {
+                self.redact_in_place(tag);
+            }
+        }
+
+        if let Some(format) = doc.metadata.format.as_mut() {
+            self.redact_format_metadata(format);
+        }
+
+        // Format-specific metadata lands here as untyped JSON for several
+        // extractors, so it has to be walked as a value tree. ~keep
+        for value in doc.metadata.additional.values_mut() {
+            self.redact_json_value(value);
+        }
+    }
+
+    /// Rewrite the free-text surfaces of `Metadata::format`.
+    ///
+    /// `FormatMetadata` is a ~20-variant discriminated union and was not visited by
+    /// any redaction matcher at all: `EmailMetadata` alone carries sender/recipient
+    /// addresses and names verbatim (`from_email`, `from_name`, `to_emails`,
+    /// `cc_emails`, `bcc_emails`), and several other variants carry free text or
+    /// names (sheet names, archive file paths, HTML page metadata, bibliographic
+    /// author lists, source code chunks) (xberg-io/xberg#299). Variants with no
+    /// free-text field (page/row counts, codecs, PDF page geometry, etc.) are
+    /// intentionally left as no-ops.
+    fn redact_format_metadata(&mut self, format: &mut FormatMetadata) {
+        match format {
+            FormatMetadata::Excel(excel) => {
+                if let Some(sheet_names) = excel.sheet_names.as_mut() {
+                    for name in sheet_names.iter_mut() {
+                        self.redact_in_place(name);
+                    }
+                }
+            }
+            FormatMetadata::Email(email) => {
+                self.redact_optional(&mut email.from_email);
+                self.redact_optional(&mut email.from_name);
+                self.redact_optional(&mut email.message_id);
+                for address in email.to_emails.iter_mut() {
+                    self.redact_in_place(address);
+                }
+                for address in email.cc_emails.iter_mut() {
+                    self.redact_in_place(address);
+                }
+                for address in email.bcc_emails.iter_mut() {
+                    self.redact_in_place(address);
+                }
+                for attachment in email.attachments.iter_mut() {
+                    self.redact_in_place(attachment);
+                }
+            }
+            FormatMetadata::Archive(archive) => {
+                for path in archive.file_list.iter_mut() {
+                    self.redact_in_place(path);
+                }
+            }
+            FormatMetadata::Text(text) => {
+                self.redact_text_metadata_fields(text);
+            }
+            #[cfg(feature = "office")]
+            FormatMetadata::Docx(docx) => {
+                if let Some(core) = docx.core_properties.as_mut() {
+                    self.redact_optional(&mut core.title);
+                    self.redact_optional(&mut core.subject);
+                    self.redact_optional(&mut core.creator);
+                    self.redact_optional(&mut core.keywords);
+                    self.redact_optional(&mut core.description);
+                    self.redact_optional(&mut core.last_modified_by);
+                }
+                if let Some(app) = docx.app_properties.as_mut() {
+                    self.redact_optional(&mut app.company);
+                }
+                if let Some(custom) = docx.custom_properties.as_mut() {
+                    for value in custom.values_mut() {
+                        self.redact_json_value(value);
+                    }
+                }
+            }
+            #[cfg(feature = "office")]
+            FormatMetadata::Bibtex(bibtex) => {
+                for author in bibtex.authors.iter_mut() {
+                    self.redact_in_place(author);
+                }
+            }
+            #[cfg(feature = "office")]
+            FormatMetadata::Citation(citation) => {
+                for author in citation.authors.iter_mut() {
+                    self.redact_in_place(author);
+                }
+                for keyword in citation.keywords.iter_mut() {
+                    self.redact_in_place(keyword);
+                }
+            }
+            #[cfg(feature = "office")]
+            FormatMetadata::FictionBook(fiction_book) => {
+                self.redact_optional(&mut fiction_book.annotation);
+            }
+            #[cfg(feature = "xml")]
+            FormatMetadata::Jats(jats) => {
+                self.redact_optional(&mut jats.copyright);
+                for contributor in jats.contributor_roles.iter_mut() {
+                    self.redact_in_place(&mut contributor.name);
+                }
+            }
+            FormatMetadata::Html(html) => {
+                self.redact_html_metadata_fields(html);
+            }
+            #[cfg(feature = "tree-sitter")]
+            FormatMetadata::Code(code) => {
+                for chunk in code.chunks.iter_mut() {
+                    self.redact_in_place(&mut chunk.text);
+                }
+                if let Some(data) = code.data.as_mut() {
+                    self.redact_code_data_node(data);
+                }
+            }
+            #[cfg(feature = "pdf")]
+            FormatMetadata::Pdf(_) => {}
+            // Slide titles are the direct analogue of `ExcelMetadata::sheet_names`
+            // handled above — a deck routinely names people in them
+            // ("Performance review — J. Smith"). ~keep
+            FormatMetadata::Pptx(pptx) => {
+                for name in pptx.slide_names.iter_mut() {
+                    self.redact_in_place(name);
+                }
+            }
+            // EXIF values carry Artist, Copyright, camera-owner and GPS tags. Only the
+            // values are redacted: the keys are EXIF tag names from a fixed vocabulary,
+            // and rewriting them would corrupt the map without hiding anything.
+            FormatMetadata::Image(image) => {
+                for value in image.exif.values_mut() {
+                    self.redact_in_place(value);
+                }
+            }
+            // No string-bearing fields, or only format descriptors (delimiter, column
+            // types, codec) that cannot carry document content.
+            FormatMetadata::Xml(_) | FormatMetadata::Ocr(_) | FormatMetadata::Csv(_) | FormatMetadata::Pst(_) => {}
+            #[cfg(feature = "office")]
+            FormatMetadata::Dbf(_) | FormatMetadata::Epub(_) => {}
+            #[cfg(feature = "transcription-types")]
+            FormatMetadata::Audio(_) => {}
+        }
+    }
+
+    /// Rewrite the free-text surfaces of `TextMetadata` (Markdown headers/links/code).
+    fn redact_text_metadata_fields(&mut self, text: &mut crate::types::metadata::TextMetadata) {
+        if let Some(headers) = text.headers.as_mut() {
+            for header in headers.iter_mut() {
+                self.redact_in_place(header);
+            }
+        }
+        if let Some(links) = text.links.as_mut() {
+            for link in links.iter_mut() {
+                self.redact_in_place(&mut link.text);
+                self.redact_in_place(&mut link.url);
+            }
+        }
+        if let Some(code_blocks) = text.code_blocks.as_mut() {
+            for code_block in code_blocks.iter_mut() {
+                self.redact_in_place(&mut code_block.code);
+            }
+        }
+    }
+
+    /// Rewrite the free-text surfaces of `HtmlMetadata`: page-level metadata,
+    /// social-card metadata, and every extracted header/link/image/structured-data
+    /// element.
+    fn redact_html_metadata_fields(&mut self, html: &mut crate::types::metadata::HtmlMetadata) {
+        self.redact_optional(&mut html.title);
+        self.redact_optional(&mut html.description);
+        self.redact_optional(&mut html.author);
+        self.redact_optional(&mut html.canonical_url);
+        self.redact_optional(&mut html.base_href);
+        for keyword in html.keywords.iter_mut() {
+            self.redact_in_place(keyword);
+        }
+        for value in html.meta_tags.values_mut() {
+            self.redact_in_place(value);
+        }
+        for value in html.open_graph.values_mut() {
+            self.redact_in_place(value);
+        }
+        for value in html.twitter_card.values_mut() {
+            self.redact_in_place(value);
+        }
+        for header in html.headers.iter_mut() {
+            self.redact_in_place(&mut header.text);
+            self.redact_optional(&mut header.id);
+        }
+        for link in html.links.iter_mut() {
+            self.redact_in_place(&mut link.href);
+            self.redact_in_place(&mut link.text);
+            self.redact_optional(&mut link.title);
+        }
+        for image in html.images.iter_mut() {
+            self.redact_in_place(&mut image.src);
+            self.redact_optional(&mut image.alt);
+            self.redact_optional(&mut image.title);
+        }
+        for structured in html.structured_data.iter_mut() {
+            self.redact_in_place(&mut structured.raw_json);
+        }
+    }
+
+    /// Rewrite a code-format data-tree node (JSON/YAML/TOML/XML/CSV structural
+    /// tree) and its children, bounded by [`MAX_BLOCK_NESTING_DEPTH`].
+    #[cfg(feature = "tree-sitter")]
+    fn redact_code_data_node(&mut self, node: &mut crate::types::metadata::CodeDataNode) {
+        self.redact_code_data_node_at_depth(node, 0);
+    }
+
+    #[cfg(feature = "tree-sitter")]
+    fn redact_code_data_node_at_depth(&mut self, node: &mut crate::types::metadata::CodeDataNode, depth: usize) {
+        self.redact_optional(&mut node.value);
+        if depth >= MAX_BLOCK_NESTING_DEPTH {
+            return;
+        }
+        for child in node.children.iter_mut() {
+            self.redact_code_data_node_at_depth(child, depth + 1);
+        }
+    }
+
+    /// Rewrite processing-warning messages: they can embed source paths or other
+    /// diagnostic detail carrying a person's name (e.g. a home-directory path).
+    fn redact_processing_warnings(&mut self, doc: &mut ExtractedDocument, incoming: usize) {
+        // Static diagnostics produced by this pass carry no source data or replacement identity. ~keep
+        for warning in doc.processing_warnings.iter_mut().take(incoming) {
+            let redacted = self.redact(&warning.message);
+            warning.message = std::borrow::Cow::Owned(redacted);
+        }
+    }
+
+    /// Rewrite a djot block and its children, bounded by
+    /// [`MAX_BLOCK_NESTING_DEPTH`].
+    fn redact_djot_block(&mut self, block: &mut crate::types::djot::FormattedBlock, depth: usize) {
+        for inline in block.inline_content.iter_mut() {
+            self.redact_in_place(&mut inline.content);
+        }
+        self.redact_optional(&mut block.code);
+        if depth >= MAX_BLOCK_NESTING_DEPTH {
+            return;
+        }
+        for child in block.children.iter_mut() {
+            self.redact_djot_block(child, depth + 1);
+        }
+    }
+}
+
+fn append_html_regex_matches(
+    text: &str,
+    category: &PiiCategory,
+    regex: &regex::Regex,
+    pattern_cap: Option<usize>,
+    budget: &HtmlBudget,
+    matches: &mut Vec<PatternMatch>,
+) -> Result<()> {
+    if pattern_cap.is_none() {
+        budget.charge(text.len().saturating_add(1))?;
+    }
+    let mut search = regex.find_iter(text);
+    let mut previous_end = 0;
+    loop {
+        if let Some(cap) = pattern_cap {
+            // An arbitrary pattern can rescan the full suffix for every yield. The iterator
+            // can also repeat a search to skip an overlapping empty match. ~keep
+            let work = text
+                .len()
+                .checked_sub(previous_end)
+                .and_then(|n| n.checked_add(char::MAX.len_utf8()))
+                .and_then(|n| n.checked_mul(2 * cap))
+                .ok_or_else(html_budget_error)?;
+            budget.charge(work)?;
+        }
+        let Some(item) = search.next() else {
+            return Ok(());
+        };
+        previous_end = item.end();
+        budget.charge(1)?;
+        if !item.is_empty() {
+            budget.record(
+                matches,
+                BorrowedMatch {
+                    start: item.start(),
+                    end: item.end(),
+                    text: item.as_str(),
+                    detector: None,
+                },
+                category,
+            )?;
+        }
+    }
+}
+
+fn match_ranges(matches: &[PatternMatch]) -> Vec<std::ops::Range<usize>> {
+    matches.iter().map(|finding| finding.start..finding.end).collect()
+}
+
+/// A match is applied only when its span is a valid slice of `text` that still
+/// holds exactly the matched text.
+///
+/// NER backends report offsets the engine did not compute itself; a stale or
+/// shifted span must be skipped rather than rewriting an unrelated region of
+/// the document — and must not be reported as redacted either.
+fn is_applicable(text: &str, m: &PatternMatch) -> bool {
+    m.start < m.end
+        && m.end <= text.len()
+        && text.is_char_boundary(m.start)
+        && text.is_char_boundary(m.end)
+        && &text[m.start..m.end] == m.text.as_str()
+}
+
+/// Compute the set of categories the engine will consider during this run.
+fn active_categories(config: &RedactionConfig) -> HashSet<PiiCategory> {
+    if config.categories.is_empty() {
+        let mut s: HashSet<PiiCategory> = default_pattern_categories().into_iter().collect();
+        if config.ner.is_some() {
+            s.insert(PiiCategory::Person);
+            s.insert(PiiCategory::Organization);
+            s.insert(PiiCategory::Location);
+        }
+        s
+    } else {
+        config.categories.clone()
+    }
+}
+
+#[derive(Default)]
+struct CompiledCustom<'a> {
+    literals: Option<LiteralMatcher<'a>>,
+    regexes: Vec<(String, regex::Regex)>,
+    literal_count: usize,
+    html_pattern_caps: Vec<usize>,
+}
+
+/// Compile user-supplied terms into a shared matcher when possible and keep
+/// remaining regexes in declaration order, terms first, then patterns.
+///
+/// Regex compilation has already been validated by
+/// [`RedactionConfig::validate`]; this function silently skips malformed inputs
+/// so a residual stray pattern can't crash the engine.
+fn compile_custom<'a>(
+    config: &'a RedactionConfig,
+    html: bool,
+    shared_literal_text: Option<&str>,
+) -> Result<CompiledCustom<'a>> {
+    let literals = shared_literal_text.and_then(|text| LiteralMatcher::build(&config.custom_terms, text));
+    let mut out: Vec<(String, regex::Regex)> =
+        Vec::with_capacity(config.custom_terms.len() + config.custom_patterns.len());
+
+    if literals.is_none() {
+        out.extend(config.custom_terms.iter().filter_map(compile_literal));
+    }
+
+    let literal_count = out.len();
+    let mut html_pattern_caps = Vec::new();
+    for pattern in &config.custom_patterns {
+        if pattern.pattern.is_empty() {
+            continue;
+        }
+        let pattern_str = if pattern.case_sensitive {
+            pattern.pattern.clone()
+        } else {
+            format!("(?i){}", pattern.pattern)
+        };
+        if html {
+            let (regex, cap) = compile_html_pattern(&pattern_str)?;
+            html_pattern_caps.push(cap);
+            out.push((pattern.label.clone(), regex));
+        } else if let Ok(regex) = regex::Regex::new(&pattern_str) {
+            out.push((pattern.label.clone(), regex));
+        }
+    }
+
+    Ok(CompiledCustom {
+        literals,
+        regexes: out,
+        literal_count,
+        html_pattern_caps,
+    })
+}
+
+fn compile_html_pattern(pattern: &str) -> Result<(regex::Regex, usize)> {
+    for cap in HTML_REGEX_SIZE_LIMITS {
+        match regex::RegexBuilder::new(pattern).size_limit(cap).build() {
+            Ok(regex) => return Ok((regex, cap)),
+            Err(regex::Error::CompiledTooBig(_)) => {}
+            Err(_) => return Err(html_budget_error()),
+        }
+    }
+    Err(html_budget_error())
+}
+
+/// Compile NER detections into literal matchers applied to every field.
+///
+/// The backend only sees `ExtractedDocument::content`, so its byte spans cannot
+/// address a table cell, a chunk, or a metadata value, and matching by span
+/// alone also stops at the *first* mention inside `content` itself. Matching
+/// the detected mention as a word-boundary-anchored literal instead redacts it
+/// wherever it appears (xberg-io/xberg#200, #202).
+///
+/// Custom NER labels are honoured (xberg-io/xberg#203), but only when the
+/// caller actually asked for that label: a backend is free to invent a category
+/// string, and an allowlist keeps an invented one from silently widening
+/// redaction.
+fn compile_ner_terms(entities: &[Entity], config: &RedactionConfig) -> Result<NerTerms> {
+    let mut allowed_custom: HashSet<String> = config
+        .ner
+        .as_ref()
+        .map(|ner| {
+            ner.custom_labels
+                .iter()
+                .map(|l| l.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    for category in &config.categories {
+        if let PiiCategory::Custom(label) = category {
+            allowed_custom.insert(label.trim().to_ascii_lowercase());
+        }
+    }
+
+    let mut seen: HashSet<(PiiCategory, String)> = HashSet::new();
+    let mut out: Vec<(PiiCategory, String)> = Vec::new();
+    for entity in entities {
+        let Some(category) = redactable_category(&entity.category, &allowed_custom) else {
+            continue;
+        };
+        let mention = entity.text.trim();
+        if mention.is_empty() {
+            continue;
+        }
+        if !seen.insert((category.clone(), mention.to_string())) {
+            continue;
+        }
+        out.push((category, mention.to_string()));
+    }
+    NerTerms::build(out)
+}
+
+/// Map an NER category onto the PII category it redacts as, or `None` when the
+/// category is not NER-redactable.
+///
+/// Email / Phone / Url deliberately return `None`: the pattern engine detects
+/// those more reliably and already covers every field.
+fn redactable_category(category: &EntityCategory, allowed_custom: &HashSet<String>) -> Option<PiiCategory> {
+    match category {
+        EntityCategory::Person => Some(PiiCategory::Person),
+        EntityCategory::Organization => Some(PiiCategory::Organization),
+        EntityCategory::Location => Some(PiiCategory::Location),
+        EntityCategory::Custom(label) => {
+            let label = label.trim();
+            if label.is_empty() || !allowed_custom.contains(&label.to_ascii_lowercase()) {
+                return None;
+            }
+            Some(PiiCategory::Custom(label.to_string()))
+        }
+        EntityCategory::Date
+        | EntityCategory::Time
+        | EntityCategory::Money
+        | EntityCategory::Percent
+        | EntityCategory::Email
+        | EntityCategory::Phone
+        | EntityCategory::Url => None,
+    }
+}
+
+/// Word-boundary-anchored literal matcher for a detected mention.
+///
+/// Anchors are only added where the mention actually starts or ends on a word
+/// character, so mentions wrapped in punctuation still match. Matching is
+/// case-sensitive on purpose: a case-insensitive match on a short name would
+/// redact ordinary words ("Bill" would eat every "bill"), and destroying the
+/// document is not an acceptable price for redacting it.
+pub(super) fn literal_regex(mention: &str) -> Option<regex::Regex> {
+    let escaped = regex::escape(mention);
+    let prefix = if mention.chars().next().is_some_and(is_word_char) {
+        r"\b"
+    } else {
+        ""
+    };
+    let suffix = if mention.chars().next_back().is_some_and(is_word_char) {
+        r"\b"
+    } else {
+        ""
+    };
+    regex::Regex::new(&format!("{prefix}{escaped}{suffix}")).ok()
+}
+
+pub(super) fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Scan `text` with pre-compiled `(category, regex)` pairs.
+fn scan_regexes<'a>(text: &str, matchers: impl Iterator<Item = (PiiCategory, &'a regex::Regex)>) -> Vec<PatternMatch> {
+    let mut out = Vec::new();
+    for (category, regex) in matchers {
+        for m in regex.find_iter(text) {
+            out.push(PatternMatch {
+                start: m.start(),
+                end: m.end(),
+                category: category.clone(),
+                text: m.as_str().to_string(),
+                country: None,
+                identifier: None,
+            });
+        }
+    }
+    out
+}
+
+/// Position of `category` in the fixed scan order: the national identifier
+/// categories, the other built-in categories, then custom labels by name.
+fn category_key(category: &PiiCategory) -> (u8, &str) {
+    let rank = match category {
+        PiiCategory::NationalId => 0,
+        PiiCategory::TaxId => 1,
+        PiiCategory::SocialSecurityId => 2,
+        PiiCategory::HealthInsuranceId => 3,
+        PiiCategory::IdentityDocument => 4,
+        PiiCategory::PassportNumber => 5,
+        PiiCategory::DriverLicense => 6,
+        PiiCategory::VatId => 7,
+        PiiCategory::Email => 8,
+        PiiCategory::Phone => 9,
+        PiiCategory::Ssn => 10,
+        PiiCategory::CreditCard => 11,
+        PiiCategory::PostalCode => 12,
+        PiiCategory::IpAddress => 13,
+        PiiCategory::Iban => 14,
+        PiiCategory::SwiftBic => 15,
+        PiiCategory::DateOfBirth => 16,
+        PiiCategory::Person => 17,
+        PiiCategory::Organization => 18,
+        PiiCategory::Location => 19,
+        PiiCategory::Custom(_) => 20,
+    };
+    let label = match category {
+        PiiCategory::Custom(label) => label.as_str(),
+        _ => "",
+    };
+    (rank, label)
+}
+
+/// The active categories in [`category_key`] order. `active` is a hash set, so
+/// without a fixed order the scan order, and with it which built-in category
+/// wins a same-span tie in [`dedupe_overlaps`] and the literal Markdown plan,
+/// would vary between runs.
+pub(super) fn ordered_categories(active: &HashSet<PiiCategory>) -> Vec<PiiCategory> {
+    let mut categories: Vec<PiiCategory> = active.iter().cloned().collect();
+    categories.sort_by(|a, b| category_key(a).cmp(&category_key(b)));
+    categories
+}
+
+/// Pick the highest-priority match among overlapping spans.
+///
+/// Strategy: walk matches in (start, -length) order; keep a match only if its
+/// start is at or after the previously-kept end. This is a standard interval
+/// dedupe that prefers earlier and longer spans. Among matches of one span, a
+/// validated national identifier wins, then input order: built-in categories
+/// in scan order, custom literals, custom regexes, NER, then external findings.
+fn dedupe_overlaps(mut matches: Vec<PatternMatch>) -> Vec<PatternMatch> {
+    if matches.is_empty() {
+        return matches;
+    }
+    matches.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then((b.end - b.start).cmp(&(a.end - a.start)))
+            .then_with(|| a.identifier.is_none().cmp(&b.identifier.is_none()))
+    });
+    let mut kept: Vec<PatternMatch> = Vec::with_capacity(matches.len());
+    for m in matches {
+        if let Some(last) = kept.last()
+            && m.start < last.end
+        {
+            continue;
+        }
+        kept.push(m);
+    }
+    kept
+}
+
+/// Detect entities in `text` with the configured NER backend.
+///
+/// Custom labels alone are enough to justify the call: a caller can ask for
+/// `custom_labels` without asking for PERSON / ORGANIZATION / LOCATION, and
+/// skipping the backend in that case meant custom labels were never redacted
+/// (xberg-io/xberg#203).
+#[cfg(feature = "ner")]
+async fn collect_ner_entities(
+    text: &str,
+    ner_config: &crate::core::config::ner::NerConfig,
+    active: &HashSet<PiiCategory>,
+) -> Result<Vec<Entity>> {
+    let want_person = active.contains(&PiiCategory::Person);
+    let want_organization = active.contains(&PiiCategory::Organization);
+    let want_location = active.contains(&PiiCategory::Location);
+    let want_custom = ner_config.custom_labels.iter().any(|label| !label.trim().is_empty());
+    if !(want_person || want_organization || want_location || want_custom) {
+        return Ok(Vec::new());
+    }
+
+    let mut categories: Vec<EntityCategory> = Vec::new();
+    if want_person {
+        categories.push(EntityCategory::Person);
+    }
+    if want_organization {
+        categories.push(EntityCategory::Organization);
+    }
+    if want_location {
+        categories.push(EntityCategory::Location);
+    }
+
+    let backend = make_ner_backend(ner_config)?;
+    backend
+        .detect_with_custom(text, &categories, &ner_config.custom_labels)
+        .await
+}
+
+#[cfg(feature = "ner")]
+fn make_ner_backend(
+    config: &crate::core::config::ner::NerConfig,
+) -> Result<std::sync::Arc<dyn crate::text::ner::NerBackend>> {
+    use crate::core::config::ner::NerBackendKind;
+
+    match config.backend {
+        NerBackendKind::Onnx => {
+            #[cfg(feature = "ner-onnx")]
+            {
+                Ok(crate::text::ner::gline::get_or_init_backend_blocking(
+                    config.model.as_deref(),
+                )?)
+            }
+            #[cfg(not(feature = "ner-onnx"))]
+            {
+                Err(crate::XbergError::MissingDependency(
+                    "ner-onnx feature is not enabled — rebuild xberg with --features ner-onnx".to_string(),
+                ))
+            }
+        }
+        NerBackendKind::Llm => {
+            #[cfg(all(feature = "ner-llm", not(all(target_os = "android", target_arch = "x86_64"))))]
+            {
+                let llm = config.llm.clone().ok_or_else(|| {
+                    crate::XbergError::validation("Llm NER backend selected but NerConfig.llm is None".to_string())
+                })?;
+                let backend = crate::text::ner::llm::LlmBackend::new(llm);
+                Ok(std::sync::Arc::new(backend))
+            }
+            #[cfg(not(all(feature = "ner-llm", not(all(target_os = "android", target_arch = "x86_64")))))]
+            {
+                Err(crate::XbergError::MissingDependency(
+                    "ner-llm feature is not enabled — rebuild xberg with --features ner-llm".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity(category: EntityCategory, text: &str, start: u32, end: u32) -> Entity {
+        Entity {
+            category,
+            text: text.to_string(),
+            start,
+            end,
+            confidence: Some(0.99),
+        }
+    }
+
+    #[cfg(feature = "ner")]
+    #[test]
+    fn a_mention_across_two_annotation_fields_is_cut_at_the_break() {
+        let found = vec![
+            entity(EntityCategory::Person, "Jane Doe\nJr.", 0, 12),
+            entity(EntityCategory::Person, "Zarnak Quorlim", 13, 27),
+        ];
+
+        let texts: Vec<String> = split_at_field_breaks(found, &[8, 12])
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+
+        assert_eq!(texts, ["Jane Doe", "Jr.", "Zarnak Quorlim"]);
+    }
+
+    #[cfg(feature = "ner")]
+    #[test]
+    fn a_mention_with_a_line_break_inside_one_annotation_field_stays_whole() {
+        // Fields "Bank of\nAmerica" and "Jane": the second break is the only inserted one.
+        let found = vec![
+            entity(EntityCategory::Organization, "Bank of\nAmerica", 0, 15),
+            entity(EntityCategory::Person, "Jane", 16, 20),
+        ];
+
+        let texts: Vec<String> = split_at_field_breaks(found, &[15])
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+
+        assert_eq!(texts, ["Bank of\nAmerica", "Jane"]);
+    }
+
+    fn generated_literal_terms(
+        case: usize,
+        case_sensitive: bool,
+    ) -> Vec<crate::core::config::redaction::RedactionTerm> {
+        use crate::core::config::redaction::RedactionTerm;
+
+        const ALPHABET: [char; 6] = ['a', 'b', 'A', '-', '+', ' '];
+        let mut terms: Vec<_> = (0..16 + case)
+            .map(|index| {
+                // Only the first byte is '@', so the generated literal cannot overlap itself. ~keep
+                let identifier: String = (0..6)
+                    .map(|bit| if index & (1 << bit) == 0 { 'a' } else { 'b' })
+                    .collect();
+                let body: String = (0..2 + index % 5)
+                    .map(|offset| ALPHABET[(case * 17 + index * 3 + offset * 5) % ALPHABET.len()])
+                    .collect();
+                RedactionTerm {
+                    label: format!("term-{index}"),
+                    value: format!("@{identifier}{body}"),
+                    case_sensitive,
+                }
+            })
+            .collect();
+        terms[0].value = "kilo".to_string();
+        terms[1].value = "sample".to_string();
+        terms[3].value = format!("{}-", terms[2].value);
+        terms[4].value = format!("?{}", terms[2].value);
+        terms
+    }
+
+    fn match_records(matches: Vec<PatternMatch>) -> Vec<(usize, usize, PiiCategory, String)> {
+        dedupe_overlaps(matches)
+            .into_iter()
+            .map(|matched| (matched.start, matched.end, matched.category, matched.text))
+            .collect()
+    }
+
+    #[test]
+    fn generated_shared_literals_match_regex_spans() {
+        for case_sensitive in [false, true] {
+            for case in 0..=24 {
+                let terms = generated_literal_terms(case, case_sensitive);
+                let mut ascii = format!("a b + - {} ?{} ", terms[3].value, terms[3].value);
+                for (index, term) in terms.iter().cycle().skip(case).take(terms.len()).enumerate() {
+                    let value = if index % 3 == 0 {
+                        term.value.to_ascii_uppercase()
+                    } else {
+                        term.value.clone()
+                    };
+                    ascii.push_str(&value);
+                    ascii.push(' ');
+                }
+                let unicode = format!("Kilo ſample {ascii}");
+                let matcher =
+                    LiteralMatcher::build(&terms, &ascii).expect("every generated set must take the shared path");
+                let regexes: Vec<_> = terms
+                    .iter()
+                    .map(|term| compile_literal(term).expect("generated literal must compile"))
+                    .collect();
+
+                for text in [&ascii, &unicode] {
+                    let old = scan_regexes(
+                        text,
+                        regexes
+                            .iter()
+                            .map(|(label, regex)| (PiiCategory::Custom(label.clone()), regex)),
+                    );
+                    assert!(!old.is_empty(), "generated input must contain a match");
+                    let mut shared = Vec::new();
+                    matcher.append_matches(text, &mut shared);
+                    assert_eq!(
+                        match_records(shared),
+                        match_records(old),
+                        "case {case}, case_sensitive={case_sensitive}, input={text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_span_phone_and_tax_id_resolve_to_the_tax_id_in_either_order() {
+        let text = "Steuer-ID 65938214002";
+        let phone = crate::text::redaction::patterns::scan_text(text, &[PiiCategory::Phone]);
+        let tax = crate::text::redaction::patterns::scan_text(text, &[PiiCategory::TaxId]);
+        let span = |matches: &[PatternMatch]| matches.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>();
+        assert_eq!(span(&phone), vec![(10, 21)]);
+        assert_eq!(span(&tax), vec![(10, 21)]);
+        for matches in [
+            phone.iter().chain(&tax).cloned().collect::<Vec<_>>(),
+            tax.iter().chain(&phone).cloned().collect(),
+        ] {
+            let kept = dedupe_overlaps(matches);
+            assert_eq!(
+                kept.iter()
+                    .map(|m| (m.category.clone(), m.identifier.as_deref()))
+                    .collect::<Vec<_>>(),
+                vec![(PiiCategory::TaxId, Some("de.tax_id"))]
+            );
+        }
+    }
+
+    #[test]
+    fn same_span_findings_without_an_identifier_keep_input_order() {
+        let at = |category: PiiCategory| PatternMatch {
+            start: 0,
+            end: 11,
+            category,
+            text: "123-45-6789".into(),
+            country: None,
+            identifier: None,
+        };
+        for (first, second) in [
+            (PiiCategory::Ssn, PiiCategory::Phone),
+            (PiiCategory::Phone, PiiCategory::Ssn),
+            (PiiCategory::Custom("zulu".into()), PiiCategory::Custom("alpha".into())),
+            (PiiCategory::Custom("vip".into()), PiiCategory::Person),
+            (PiiCategory::Email, PiiCategory::Organization),
+        ] {
+            let kept = dedupe_overlaps(vec![at(first.clone()), at(second)]);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].category, first);
+        }
+    }
+
+    #[test]
+    fn custom_term_beats_an_ner_person_on_the_same_span() {
+        let mut doc = ExtractedDocument {
+            content: "Zarnak Quorlim signed.".to_string(),
+            ..Default::default()
+        };
+        let config = RedactionConfig {
+            custom_terms: vec![crate::core::config::redaction::RedactionTerm::labeled(
+                "vip",
+                "Zarnak Quorlim",
+            )],
+            ..Default::default()
+        };
+        let entities = vec![entity(EntityCategory::Person, "Zarnak Quorlim", 0, 14)];
+
+        redact_with_entities(&mut doc, &config, &entities).expect("redaction must succeed");
+
+        let report = doc.redaction_report.expect("report present");
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .map(|finding| (finding.start, finding.end, finding.category.clone()))
+                .collect::<Vec<_>>(),
+            vec![(0, 14, PiiCategory::Custom("vip".into()))]
+        );
+    }
+
+    #[test]
+    fn two_custom_labels_on_one_span_resolve_in_configuration_order() {
+        for (first, second) in [("zulu", "alpha"), ("alpha", "zulu")] {
+            let mut doc = ExtractedDocument {
+                content: "Ticket QX-1234 closed.".to_string(),
+                ..Default::default()
+            };
+            let config = RedactionConfig {
+                custom_patterns: vec![
+                    crate::core::config::redaction::RedactionPattern::labeled(first, r"QX-\d{4}"),
+                    crate::core::config::redaction::RedactionPattern::labeled(second, r"QX-[0-9]+"),
+                ],
+                ..Default::default()
+            };
+
+            redact_with_entities(&mut doc, &config, &[]).expect("redaction must succeed");
+
+            let report = doc.redaction_report.expect("report present");
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .map(|finding| (finding.start, finding.end, finding.category.clone()))
+                    .collect::<Vec<_>>(),
+                vec![(7, 14, PiiCategory::Custom(first.into()))]
+            );
+        }
+    }
+
+    #[test]
+    fn active_categories_are_ordered_national_first_then_by_declaration() {
+        let active: HashSet<PiiCategory> = [
+            PiiCategory::Custom("b".into()),
+            PiiCategory::Phone,
+            PiiCategory::Custom("a".into()),
+            PiiCategory::TaxId,
+            PiiCategory::Email,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            ordered_categories(&active),
+            vec![
+                PiiCategory::TaxId,
+                PiiCategory::Email,
+                PiiCategory::Phone,
+                PiiCategory::Custom("a".into()),
+                PiiCategory::Custom("b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_dedupe_overlaps_keeps_longer_first() {
+        let matches = vec![
+            PatternMatch {
+                start: 0,
+                end: 10,
+                category: PiiCategory::Email,
+                text: "long@x.com".into(),
+                country: None,
+                identifier: None,
+            },
+            PatternMatch {
+                start: 5,
+                end: 8,
+                category: PiiCategory::Phone,
+                text: "555".into(),
+                country: None,
+                identifier: None,
+            },
+        ];
+        let kept = dedupe_overlaps(matches);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].category, PiiCategory::Email);
+    }
+
+    #[test]
+    fn is_applicable_rejects_a_span_that_no_longer_holds_its_text() {
+        let text = "Contact Ada Lovelace today";
+        let stale = PatternMatch {
+            start: 0,
+            end: 7,
+            category: PiiCategory::Person,
+            text: "Ada Lovelace".into(),
+            country: None,
+            identifier: None,
+        };
+        assert!(!is_applicable(text, &stale));
+
+        let out_of_range = PatternMatch {
+            start: 100,
+            end: 112,
+            category: PiiCategory::Person,
+            text: "Ada Lovelace".into(),
+            country: None,
+            identifier: None,
+        };
+        assert!(!is_applicable(text, &out_of_range));
+
+        let good = PatternMatch {
+            start: 8,
+            end: 20,
+            category: PiiCategory::Person,
+            text: "Ada Lovelace".into(),
+            country: None,
+            identifier: None,
+        };
+        assert!(is_applicable(text, &good));
+    }
+
+    #[test]
+    fn literal_regex_anchors_on_word_boundaries() {
+        let regex = literal_regex("Bill").expect("compiles");
+        assert!(regex.is_match("Bill signed"));
+        assert!(!regex.is_match("Billingsgate"));
+        assert!(!regex.is_match("bill"), "matching must stay case-sensitive");
+    }
+
+    #[test]
+    fn redactable_category_requires_an_allowlisted_custom_label() {
+        let allowed: HashSet<String> = ["treatment".to_string()].into_iter().collect();
+        assert_eq!(
+            redactable_category(&EntityCategory::Custom("Treatment".into()), &allowed),
+            Some(PiiCategory::Custom("Treatment".into()))
+        );
+        assert_eq!(
+            redactable_category(&EntityCategory::Custom("Invented".into()), &allowed),
+            None
+        );
+        assert_eq!(
+            redactable_category(&EntityCategory::Person, &allowed),
+            Some(PiiCategory::Person)
+        );
+        assert_eq!(redactable_category(&EntityCategory::Email, &allowed), None);
+    }
+
+    /// The capturing variant returns exactly the TokenReplace substitutions:
+    /// every token in the rewritten content maps back to the original PII.
+    #[cfg(feature = "redaction-rehydrate")]
+    #[tokio::test]
+    async fn capture_returns_token_to_original_map() {
+        let email = "alice@example.com";
+        let phone = "+1-555-123-4567";
+        let mut doc = ExtractedDocument {
+            content: format!("Contact {email} or call {phone}. Again: {email}."),
+            ..Default::default()
+        };
+        let config = RedactionConfig {
+            strategy: crate::types::redaction::RedactionStrategy::TokenReplace,
+            ..Default::default()
+        };
+
+        let map = redact_capturing_rehydration_map(&mut doc, &config)
+            .await
+            .expect("capture must succeed");
+
+        assert!(
+            !doc.content.contains(email),
+            "content still holds the email: {}",
+            doc.content
+        );
+        assert_eq!(
+            map.values().filter(|v| v.as_str() == email).count(),
+            1,
+            "repeated originals must dedupe to one token: {map:?}"
+        );
+        let mut rehydrated = doc.content.clone();
+        for (token, original) in &map {
+            rehydrated = rehydrated.replace(token, original);
+        }
+        assert!(
+            rehydrated.contains(email) && rehydrated.contains(phone),
+            "rehydrated: {rehydrated}"
+        );
+    }
+
+    /// Regression for xberg-io/xberg#1223: redaction must mask PII on every
+    /// structured surface, not just `content`.
+    #[tokio::test]
+    async fn redaction_rewrites_the_kept_text_layer() {
+        let email = "alice@example.com";
+        let mut doc = ExtractedDocument {
+            pages: Some(vec![crate::types::PageContent {
+                page_number: 1,
+                content: format!("OCR reading of {email}."),
+                tables: Vec::new(),
+                image_indices: Vec::new(),
+                image_preprocessing: None,
+                hierarchy: None,
+                is_blank: None,
+                layout_regions: None,
+                speaker_notes: None,
+                section_name: None,
+                sheet_name: None,
+                ocr_confidence: None,
+                native_content: Some(format!("Text layer with {email}.")),
+                geometry: None,
+                viewports: None,
+            }]),
+            ..Default::default()
+        };
+
+        redact(&mut doc, &RedactionConfig::default())
+            .await
+            .expect("redaction must succeed");
+
+        let page = &doc.pages.as_ref().expect("the page is kept")[0];
+        let native_content = page
+            .native_content
+            .as_deref()
+            .expect("the kept text layer stays present");
+        assert!(
+            native_content.starts_with("Text layer with ") && !native_content.contains(email),
+            "the kept text layer must be redacted in place: {native_content:?}"
+        );
+        assert!(
+            page.content.starts_with("OCR reading of ") && !page.content.contains(email),
+            "the page content must be redacted too: {:?}",
+            page.content
+        );
+    }
+
+    #[tokio::test]
+    async fn redacts_every_text_bearing_field() {
+        use crate::types::form_field::PdfFormField;
+        use crate::types::uri::{ExtractedUri, UriKind};
+
+        let email = "alice@example.com";
+        let mut doc = ExtractedDocument {
+            content: format!("Contact {email} for details."),
+            tables: vec![std::sync::Arc::new(crate::types::tables::Table {
+                cells: vec![vec!["Name".into(), email.into()]],
+                columns: Some(vec!["Name".into(), email.into()]),
+                page_number: 1,
+                bounding_box: None,
+                ..Default::default()
+            })],
+            pages: Some(vec![crate::types::PageContent {
+                page_number: 1,
+                content: format!("Page mentions {email}."),
+                tables: vec![std::sync::Arc::new(crate::types::tables::Table {
+                    cells: vec![vec!["Name".into(), email.into()]],
+                    columns: Some(vec!["Name".into(), email.into()]),
+                    ..Default::default()
+                })],
+                image_indices: Vec::new(),
+                image_preprocessing: None,
+                hierarchy: None,
+                is_blank: None,
+                layout_regions: None,
+                speaker_notes: None,
+                section_name: None,
+                sheet_name: None,
+                ocr_confidence: None,
+                native_content: None,
+                geometry: None,
+                viewports: None,
+            }]),
+            uris: Some(vec![ExtractedUri {
+                url: format!("mailto:{email}"),
+                label: Some(email.into()),
+                page: None,
+                kind: UriKind::Email,
+            }]),
+            form_fields: vec![PdfFormField {
+                name: "applicant_email".into(),
+                full_name: "form.applicant_email".into(),
+                field_type: crate::types::form_field::FormFieldType::Text,
+                value: Some(email.into()),
+                default_value: None,
+                flags: 0,
+                page: None,
+                bbox: None,
+                max_length: None,
+                tooltip: None,
+            }],
+            structured_output: Some(serde_json::json!({ "email": email })),
+            ..Default::default()
+        };
+        doc.metadata.subject = Some(format!("Re: {email}"));
+        doc.metadata.created_by = Some(email.to_string());
+
+        let config = RedactionConfig::default();
+        redact(&mut doc, &config).await.expect("redaction must succeed");
+
+        let mut leaks: Vec<&str> = Vec::new();
+        if doc.content.contains(email) {
+            leaks.push("content");
+        }
+        if doc.tables[0].cells.iter().flatten().any(|c| c.contains(email))
+            || crate::table_to_markdown(&doc.tables[0]).contains(email)
+            || doc.tables[0]
+                .columns
+                .as_ref()
+                .is_some_and(|columns| columns.iter().any(|column| column.contains(email)))
+        {
+            leaks.push("tables");
+        }
+        let page = &doc.pages.as_ref().unwrap()[0];
+        if page.content.contains(email) {
+            leaks.push("pages");
+        }
+        if page.tables[0]
+            .columns
+            .as_ref()
+            .is_some_and(|columns| columns.iter().any(|column| column.contains(email)))
+        {
+            leaks.push("page.tables");
+        }
+        let uri = &doc.uris.as_ref().unwrap()[0];
+        if uri.url.contains(email) || uri.label.as_deref().unwrap_or("").contains(email) {
+            leaks.push("uris");
+        }
+        if doc.form_fields[0].value.as_deref().unwrap_or("").contains(email) {
+            leaks.push("form_fields");
+        }
+        if doc.metadata.subject.as_deref().unwrap_or("").contains(email) {
+            leaks.push("metadata.subject");
+        }
+        if doc.metadata.created_by.as_deref().unwrap_or("").contains(email) {
+            leaks.push("metadata.created_by");
+        }
+        if doc.structured_output.as_ref().unwrap().to_string().contains(email) {
+            leaks.push("structured_output");
+        }
+        assert!(leaks.is_empty(), "PII leaked on fields: {leaks:?}");
+    }
+
+    /// xberg-io/xberg#200 — every occurrence of an NER mention must be redacted,
+    /// not just the first.
+    #[test]
+    fn should_redact_a_table_term_split_by_script_tags_gh3541() {
+        let table = crate::types::tables::Table {
+            cells: vec![
+                vec!["Name".into()],
+                vec!["Zarnak Quorlim".into()],
+                vec!["H<sub>2</sub>O".into()],
+            ],
+            ..Default::default()
+        };
+        let mut doc = ExtractedDocument {
+            content: "Zarnak Quorlim".to_string(),
+            tables: vec![std::sync::Arc::new(table.clone())],
+            pages: Some(vec![crate::types::PageContent {
+                page_number: 1,
+                content: "Zarnak Quorlim".to_string(),
+                tables: vec![std::sync::Arc::new(table)],
+                image_indices: Vec::new(),
+                image_preprocessing: None,
+                hierarchy: None,
+                is_blank: None,
+                layout_regions: None,
+                speaker_notes: None,
+                section_name: None,
+                sheet_name: None,
+                ocr_confidence: None,
+                native_content: None,
+                geometry: None,
+                viewports: None,
+            }]),
+            ..Default::default()
+        };
+        let entities = vec![entity(EntityCategory::Person, "Zarnak Quorlim", 0, 14)];
+
+        redact_with_entities(&mut doc, &RedactionConfig::default(), &entities).expect("redaction must succeed");
+
+        let page_table = &doc.pages.as_ref().unwrap()[0].tables[0];
+        for table in [&doc.tables[0], page_table.as_ref()] {
+            assert_eq!(table.cells[1], ["[REDACTED]"]);
+            assert_eq!(
+                crate::table_to_markdown(table),
+                "| Name |\n| --- |\n| [REDACTED] |\n| H<sub>2</sub>O |\n"
+            );
+        }
+    }
+
+    #[test]
+    fn should_redact_a_table_term_split_by_underline_and_strikethrough_tags_gh3541() {
+        for markup in ["<u>Quorlim</u>", "~~Quorlim~~"] {
+            let mut doc = table_doc(vec![vec!["Name".into()], vec!["Zarnak Quorlim".into()]], None);
+
+            redact_person(&mut doc).expect("redaction must succeed");
+
+            assert_eq!(doc.tables[0].cells[1], ["[REDACTED]"], "{markup}");
+            assert_eq!(
+                crate::table_to_markdown(&doc.tables[0]),
+                "| Name |\n| --- |\n| [REDACTED] |\n",
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_write_a_rewritten_table_cell_as_literal_markdown_gh3541() {
+        let cell = "`Jane *Doe*` Zarnak <sup>Quorlim</sup>";
+        let mut doc = ExtractedDocument {
+            content: "Zarnak Quorlim".to_string(),
+            tables: vec![std::sync::Arc::new(crate::types::tables::Table {
+                cells: vec![vec![cell.into()]],
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        let entities = vec![
+            entity(EntityCategory::Person, "Zarnak Quorlim", 0, 14),
+            entity(EntityCategory::Person, "Jane Doe", 0, 8),
+        ];
+
+        redact_with_entities(&mut doc, &RedactionConfig::default(), &entities).expect("redaction must succeed");
+
+        assert_eq!(doc.tables[0].cells[0], ["Jane *Doe* [REDACTED]"]);
+        assert_eq!(
+            crate::table_to_markdown(&doc.tables[0]),
+            crate::rendering::common::render_table_markdown(&[vec!["Jane *Doe* [REDACTED]".to_string()]])
+        );
+    }
+
+    #[test]
+    fn should_drop_the_annotations_of_a_redacted_cell_only() {
+        let mut doc = table_doc(vec![vec!["Zarnak Quorlim".into(), "x2".into()]], None);
+        std::sync::Arc::make_mut(&mut doc.tables[0]).cell_annotations = [0, 1]
+            .map(|col| crate::types::TableCellAnnotation {
+                row: 0,
+                col,
+                annotation: crate::types::builder::superscript(1, 2),
+            })
+            .to_vec();
+
+        redact_person(&mut doc).expect("redaction must succeed");
+
+        assert_eq!(doc.tables[0].cells[0], ["[REDACTED]", "x2"]);
+        let kept: Vec<_> = doc.tables[0].cell_annotations.iter().map(|record| record.col).collect();
+        assert_eq!(kept, [1]);
+    }
+
+    fn table_doc(cells: Vec<Vec<String>>, columns: Option<Vec<String>>) -> ExtractedDocument {
+        ExtractedDocument {
+            content: "Zarnak Quorlim".to_string(),
+            tables: vec![std::sync::Arc::new(crate::types::tables::Table {
+                cells,
+                columns,
+                ..Default::default()
+            })],
+            ..Default::default()
+        }
+    }
+
+    fn redact_person(doc: &mut ExtractedDocument) -> Result<()> {
+        let entities = vec![entity(EntityCategory::Person, "Zarnak Quorlim", 0, 14)];
+        redact_with_entities(doc, &RedactionConfig::default(), &entities)
+    }
+
+    #[test]
+    fn should_refuse_a_table_cell_whose_markdown_reading_cannot_be_proved_gh3541() {
+        let cell = format!("{}Zarnak <sup>Quorlim</sup>", "> ".repeat(1100));
+        let mut doc = table_doc(vec![vec![cell]], None);
+
+        let error = redact_person(&mut doc).expect_err("an unreadable cell must fail closed");
+
+        assert!(error.to_string().contains("table cell"), "{error}");
+    }
+
+    #[test]
+    fn should_redact_table_cells_holding_character_references_gh3541() {
+        let mut doc = table_doc(
+            vec![vec!["Smith &amp; Sons".into(), "a?x=1&amp;y=2&nbsp;&#39;&copy;".into()]],
+            Some(vec!["Q &amp; A".into()]),
+        );
+
+        redact_person(&mut doc).expect("a cell with character references must redact");
+
+        assert_eq!(
+            doc.tables[0].cells[0],
+            ["Smith &amp; Sons", "a?x=1&amp;y=2&nbsp;&#39;&copy;"]
+        );
+        assert_eq!(doc.tables[0].columns.as_deref(), Some(&["Q &amp; A".to_string()][..]));
+    }
+
+    #[test]
+    fn should_redact_a_table_term_hidden_by_a_character_reference_gh3541() {
+        let mut doc = table_doc(vec![vec!["Zar&#110;ak Quorlim".into()]], None);
+
+        redact_person(&mut doc).expect("redaction must succeed");
+
+        assert_eq!(doc.tables[0].cells[0], ["[REDACTED]"]);
+        let markdown = crate::table_to_markdown(&doc.tables[0]);
+        assert!(!markdown.contains("Quorlim"), "{markdown}");
+    }
+
+    #[test]
+    fn should_redact_a_table_holding_an_empty_footnote_definition_cell_gh3541() {
+        let cells = ["[^1]:", "a[^1]\n\n[^1]:"];
+        for cell in cells {
+            assert!(
+                crate::rendering::VisibleMarkdown::parse(cell, &SecurityLimits::default()).is_some(),
+                "{cell:?}"
+            );
+        }
+        let mut doc = table_doc(vec![cells.iter().map(|cell| cell.to_string()).collect()], None);
+
+        redact_person(&mut doc).expect("an empty footnote definition cell must redact");
+
+        assert_eq!(doc.tables[0].cells[0], cells);
+    }
+
+    #[test]
+    fn should_keep_a_pipe_in_a_rewritten_table_cell_one_column_gh3541() {
+        let mut doc = table_doc(vec![vec!["a|b Zarnak <sup>Quorlim</sup>".into()]], None);
+
+        redact_person(&mut doc).expect("redaction must succeed");
+
+        assert_eq!(doc.tables[0].cells[0], ["a|b [REDACTED]"]);
+        assert_eq!(
+            crate::table_to_markdown(&doc.tables[0]),
+            crate::rendering::common::render_table_markdown(&[vec!["a|b [REDACTED]".to_string()]])
+        );
+    }
+
+    #[test]
+    fn should_redact_a_table_column_label_term_split_by_script_tags_gh3541() {
+        let mut doc = table_doc(vec![vec!["x".into()]], Some(vec!["Zarnak <sup>Quorlim</sup>".into()]));
+
+        redact_person(&mut doc).expect("redaction must succeed");
+
+        assert_eq!(doc.tables[0].columns.as_deref(), Some(&["[REDACTED]".to_string()][..]));
+    }
+
+    #[test]
+    fn redacts_every_occurrence_of_an_ner_mention() {
+        let mut doc = ExtractedDocument {
+            content: "Zarnak Quorlim signed. Later Zarnak Quorlim paid. Zarnak Quorlim left.".to_string(),
+            ..Default::default()
+        };
+        let entities = vec![entity(EntityCategory::Person, "Zarnak Quorlim", 0, 14)];
+
+        redact_with_entities(&mut doc, &RedactionConfig::default(), &entities).expect("redaction must succeed");
+
+        assert_eq!(doc.content.matches("[REDACTED]").count(), 3, "content: {}", doc.content);
+        assert!(!doc.content.contains("Zarnak Quorlim"), "content: {}", doc.content);
+    }
+
+    /// The Markdown writer escapes math, so `x*y` in math is `x&#42;y` in the formatted text. The
+    /// redaction pass must read that text as `x*y`, find the term, and not keep the formatted
+    /// content with the term hidden behind a character reference.
+    #[tokio::test]
+    async fn should_not_keep_formatted_markdown_that_hides_a_term_in_escaped_math() {
+        let mut doc = ExtractedDocument {
+            content: "Take x*y and more.\n".to_string(),
+            formatted_content: Some("Take $x&#42;y$ and more.\n".to_string()),
+            ..Default::default()
+        };
+        let config = RedactionConfig {
+            strategy: crate::types::redaction::RedactionStrategy::Mask,
+            custom_terms: vec![crate::core::config::redaction::RedactionTerm::labeled("expr", "x*y")],
+            ..Default::default()
+        };
+
+        struct MarkdownSurfaces;
+        impl RedactionSurfaces for MarkdownSurfaces {
+            fn formatted_markdown(&self) -> bool {
+                true
+            }
+            fn formatted_written_by_xberg(&self) -> bool {
+                true
+            }
+        }
+
+        redact_with_security_limits(&mut doc, &config, &SecurityLimits::default(), &MarkdownSurfaces)
+            .await
+            .expect("redaction must succeed");
+
+        assert!(!doc.content.contains("x*y"), "content: {}", doc.content);
+        assert!(
+            doc.formatted_content
+                .as_deref()
+                .is_none_or(|text| !text.contains("x&#42;y")),
+            "formatted: {:?}",
+            doc.formatted_content
+        );
+    }
+
+    /// Formatted Markdown that an extractor made, not the Markdown writer, holds a doubled backslash
+    /// in its math as the author wrote it. The pass must not read it as one backslash: a term of one
+    /// backslash is not in that text, and the formatted content stays as it is.
+    #[tokio::test]
+    async fn should_not_unescape_the_math_of_formatted_markdown_that_the_writer_did_not_make() {
+        let formatted = r"Take $a \\ b$ now.".to_string() + "\n";
+        let mut doc = ExtractedDocument {
+            content: formatted.clone(),
+            formatted_content: Some(formatted.clone()),
+            ..Default::default()
+        };
+        let config = RedactionConfig {
+            strategy: crate::types::redaction::RedactionStrategy::Mask,
+            custom_terms: vec![crate::core::config::redaction::RedactionTerm::labeled("expr", r"a \ b")],
+            ..Default::default()
+        };
+
+        struct SourceMarkdownSurfaces;
+        impl RedactionSurfaces for SourceMarkdownSurfaces {
+            fn formatted_markdown(&self) -> bool {
+                true
+            }
+        }
+
+        redact_with_security_limits(&mut doc, &config, &SecurityLimits::default(), &SourceMarkdownSurfaces)
+            .await
+            .expect("redaction must succeed");
+
+        assert_eq!(doc.formatted_content.as_deref(), Some(formatted.as_str()));
+    }
+
+    /// xberg-io/xberg#204 — the report must count findings from every field.
+    #[test]
+    fn report_counts_findings_from_secondary_fields() {
+        let mut doc = ExtractedDocument {
+            content: "Zarnak Quorlim signed.".to_string(),
+            ..Default::default()
+        };
+        doc.metadata.title = Some("Zarnak Quorlim".to_string());
+        let entities = vec![entity(EntityCategory::Person, "Zarnak Quorlim", 0, 14)];
+
+        redact_with_entities(&mut doc, &RedactionConfig::default(), &entities).expect("redaction must succeed");
+
+        let report = doc.redaction_report.expect("report present");
+        assert_eq!(report.total_redacted, 2);
+        assert_eq!(report.findings.len(), 2);
+    }
+
+    #[test]
+    fn redaction_covers_every_text_bearing_document_structure_field() {
+        use crate::types::document_structure::{
+            AnnotationKind, DocumentNode, DocumentStructure, GridCell, NodeContent, TableGrid, TextAnnotation,
+        };
+        use crate::types::metadata::KeyValueAttribute;
+
+        let term = "Zarnak Quorlim";
+        let node = |content: NodeContent| DocumentNode {
+            id: String::new(),
+            content,
+            parent: None,
+            children: vec![],
+            content_layer: Default::default(),
+            page: None,
+            page_end: None,
+            bbox: None,
+            annotations: vec![],
+            attributes: None,
+        };
+        let annotation = |start: u32, kind: AnnotationKind| TextAnnotation {
+            start,
+            end: start + 1,
+            kind,
+        };
+        let mut nodes = vec![
+            node(NodeContent::Group {
+                label: Some(term.to_string()),
+                heading_level: Some(1),
+                heading_text: Some(term.to_string()),
+            }),
+            node(NodeContent::Image {
+                description: Some(term.to_string()),
+                image_index: None,
+                src: Some(term.to_string()),
+            }),
+            node(NodeContent::Code {
+                text: term.to_string(),
+                language: Some(term.to_string()),
+            }),
+            node(NodeContent::Citation {
+                key: term.to_string(),
+                text: term.to_string(),
+            }),
+            node(NodeContent::Admonition {
+                kind: term.to_string(),
+                title: Some(term.to_string()),
+            }),
+            node(NodeContent::RawBlock {
+                format: term.to_string(),
+                content: term.to_string(),
+            }),
+            node(NodeContent::Table {
+                grid: TableGrid {
+                    rows: 1,
+                    cols: 1,
+                    cells: vec![GridCell {
+                        content: term.to_string(),
+                        row: 0,
+                        col: 0,
+                        row_span: 1,
+                        col_span: 1,
+                        is_header: false,
+                        bbox: None,
+                        heading_level: None,
+                        style_name: Some(term.to_string()),
+                    }],
+                },
+            }),
+            node(NodeContent::MetadataBlock {
+                entries: vec![KeyValueAttribute {
+                    key: term.to_string(),
+                    value: term.to_string(),
+                }],
+            }),
+        ];
+        nodes[0].attributes = Some(std::collections::HashMap::from([(
+            "list_marker".to_string(),
+            term.to_string(),
+        )]));
+        nodes[0].annotations = vec![
+            annotation(
+                0,
+                AnnotationKind::Link {
+                    url: term.to_string(),
+                    title: Some(term.to_string()),
+                },
+            ),
+            annotation(
+                1,
+                AnnotationKind::Color {
+                    value: term.to_string(),
+                },
+            ),
+            annotation(
+                2,
+                AnnotationKind::FontSize {
+                    value: term.to_string(),
+                },
+            ),
+            annotation(
+                3,
+                AnnotationKind::Custom {
+                    name: term.to_string(),
+                    value: Some(term.to_string()),
+                },
+            ),
+        ];
+
+        let mut doc = ExtractedDocument {
+            content: "safe content".to_string(),
+            ..Default::default()
+        };
+        doc.document = Some(DocumentStructure {
+            nodes,
+            source_format: None,
+            relationships: vec![],
+            node_types: vec![],
+        });
+        assert!(
+            serde_json::to_string(&doc.document).unwrap().contains(term),
+            "control must carry the term in every node surface"
+        );
+
+        let config = RedactionConfig {
+            custom_terms: vec![crate::core::config::redaction::RedactionTerm::labeled("person", term)],
+            ..Default::default()
+        };
+        redact_with_entities(&mut doc, &config, &[]).expect("redaction must succeed");
+
+        let serialized = serde_json::to_string(&doc.document).unwrap();
+        assert!(!serialized.contains("Zarnak"), "{serialized}");
+        assert!(!serialized.contains("Quorlim"), "{serialized}");
+    }
+}

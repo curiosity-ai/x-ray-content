@@ -1,0 +1,30 @@
+{
+  "name": "xberg",
+  "description": "Local document extraction: text, tables, metadata, images from 116 formats with optional OCR.",
+  "version": "2.0.0",
+  "author": {
+    "name": "Kreuzberg, Inc.",
+    "email": "contact@xberg.io",
+    "url": "https://xberg.io"
+  },
+  "homepage": "https://xberg.io",
+  "repository": "https://github.com/xberg-io/xberg",
+  "license": "MIT",
+  "keywords": [
+    "document-intelligence",
+    "extraction",
+    "ocr",
+    "pdf",
+    "tables"
+  ],
+  "mcpServers": {
+    "xberg": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/mcp-launch.sh",
+      "args": [
+        "mcp",
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}

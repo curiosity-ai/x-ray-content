@@ -1,0 +1,14 @@
+{
+  "schema_version": "v1",
+  "source_hash": "blake3:27125309038a5d7474b5fba178e400b0b58e2184d2dd789bae0d8686ba5c1c8e",
+  "outputs": {
+    ".agents/plugins/marketplace.json": {
+      "content_hash": "blake3:aba2ee097279e07151e48085987d89a62e71be383dc24e284f4098344b07b9df",
+      "mode": "0644"
+    },
+    ".claude-plugin/marketplace.json": {
+      "content_hash": "blake3:c01d487bce2543bd40020cef14452fc94036357dbf4ece52173500e233193c0f",
+      "mode": "0644"
+    }
+  }
+}

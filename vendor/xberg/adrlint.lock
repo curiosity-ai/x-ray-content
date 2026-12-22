@@ -1,0 +1,122 @@
+version = 1
+canonical = 1
+
+[adrs."adrs/0000-record-architecture-decisions.md"]
+number = 0
+status = "accepted"
+blake3 = "11819296694fb9781dafaf1b1b5ec12dec8f35ab3c23029cba88edac6daaae2d"
+
+[adrs."adrs/0001-synchronous-extraction-paths-on-wasm.md"]
+number = 1
+status = "accepted"
+blake3 = "5277a6ecdb290c3ecca432e3fc55a15447b54c9bfe00556c9889769224795255"
+
+[adrs."adrs/0002-pure-rust-native-pdf-engine-by-default.md"]
+number = 2
+status = "accepted"
+blake3 = "9c96736a932d390b7af6f9a4380aa5da75c1d15b5b3be7150fe120241fb1abc9"
+
+[adrs."adrs/0003-java-on-panama-ffm-jni-only-for-kotlin-android.md"]
+number = 3
+status = "accepted"
+blake3 = "d4a596340c4ac28f5eb3e2c3eccc2182f0308b59c79fd16153f2226a7cdacd9f"
+
+[adrs."adrs/0004-rust-only-engine-seams-for-the-enterprise-boundary.md"]
+number = 4
+status = "accepted"
+blake3 = "bafee6b0f4671c374e93eaa0610d60fefb8f4ebc0015db004b91b82e77850249"
+
+[adrs."adrs/0005-engine-neutral-inference-seam-over-ort-and-tract.md"]
+number = 5
+status = "accepted"
+blake3 = "d9b37e8d82cca07eaf2bbaca420280509d75e835ec0311f54c11a5b114f09c4b"
+
+[adrs."adrs/0006-bundle-regular-and-bold-latin-fallback-faces-on-all-targets.md"]
+number = 6
+status = "accepted"
+blake3 = "90bb0ace27bed9d8464fce89af486c340610bf0ccec877f1a0d301ec2c66c490"
+
+[adrs."adrs/0007-qualify-windows-wheels-in-isolated-userspace-without-global-vc-runtime.md"]
+number = 7
+status = "accepted"
+blake3 = "bb6a39507686ac3737169c52b8e1d7c4ce2c71fe142d986b9a1d83b73da9c46f"
+
+[adrs."adrs/0008-scope-cacheability-to-one-extraction-operation.md"]
+number = 8
+status = "accepted"
+blake3 = "aa22e213c162ef00a18629983627f7a93c7f7d727a1374d7a74d478bb16a87c6"
+
+[adrs."adrs/0009-preserve-certified-painted-pdf-cells-when-text-has-decorative-paint.md"]
+number = 9
+status = "accepted"
+blake3 = "532d2a2120cfc797b323eb4d4cc8291010eba74b853345cee97c50362598127b"
+
+[adrs."adrs/0010-reuse-immutable-windows-wheels-for-isolated-qualification.md"]
+number = 10
+status = "accepted"
+blake3 = "883a47bbefced500646a92c038565525a1e80fe3765cff4f2e3560cbe7f58d0e"
+
+[adrs."adrs/0011-carry-per-input-pdf-layout-options-in-an-additive-batch-input.md"]
+number = 11
+status = "accepted"
+blake3 = "cd5f2a0adc80f8c9df66b56d71c9b194f6431119f18628b1730c34b5b92f3890"
+
+[adrs."adrs/0012-expose-source-proven-pdf-layout-text-through-an-opt-in-rust-result.md"]
+number = 12
+status = "accepted"
+blake3 = "b13c4f6cd88062c5ae8f06056af271258b7c143a735b72a104ba392c29dc4415"
+
+[adrs."adrs/0013-scope-pdf-image-placement-evidence-to-one-extraction.md"]
+number = 13
+status = "accepted"
+blake3 = "9646553cc062e0821b6444652344d175e4b2823136f3b389925b372412622d68"
+
+[adrs."adrs/0014-gate-khmer-numeric-recovery-on-locally-provisioned-models.md"]
+number = 14
+status = "accepted"
+blake3 = "594a0e191e5d87c4ac154cb6f77badb9b56574d352b3fb68ed387b54fcceb5c0"
+
+[adrs."adrs/0015-publish-the-encoder-enabled-elixir-nif-under-gpl-3-0-or-later.md"]
+number = 15
+status = "accepted"
+blake3 = "adbf417a76fe2e0775cf1b163b00220b70016ed9828384c98e9f9b32cb59cad5"
+
+[adrs."adrs/0016-link-the-windows-libheif-decoders-dynamically-to-meet-lgpl-3-0.md"]
+number = 16
+status = "accepted"
+blake3 = "cb1a4dc988aae0b82f8ec6a63254406c16ef6c35bc537789e2e2586fccef5c49"
+
+[adrs."adrs/0019-open-libheif-on-first-heif-decode-in-the-unix-cli-release-builds.md"]
+number = 19
+status = "superseded by ADR-0024"
+blake3 = "42cd1becec3a0efb1ca4ea753258ff7ea281de43af8ca824fa64bf1bd23e796e"
+
+[adrs."adrs/0024-decode-heif-heic-and-avif-with-the-pure-rust-heifer-crate.md"]
+number = 24
+status = "accepted"
+blake3 = "ee313d82068c57cc68da217ebf36132811ae16cdbf3f630e40215049d76fd70b"
+
+[adrs."adrs/0025-drop-intel-macos-support-and-raise-the-onnx-runtime-floor-to-1-24.md"]
+number = 25
+status = "accepted"
+blake3 = "1596721d03243caf6aaf23c92c99f546d460965fd324c279f15dc549f7e0d392"
+
+[adrs."adrs/0026-detect-national-identifiers-with-generic-pii-categories-and-clean-room.md"]
+number = 26
+status = "accepted"
+blake3 = "2e14e062ee4fd5e91047cd824558e6aacca9887c21c4bcdcc3b4a223a69c2a8b"
+
+[adrs."adrs/0030-let-pushes-add-corpus-findings-and-nightly-reports-reconcile-them.md"]
+number = 30
+status = "accepted"
+blake3 = "51781db5ac38b96a681ce8ede20f37dfe7d4bd9666c45b66c5ac5ca3605a5658"
+
+[adrs."adrs/0032-read-ifc-and-step-with-a-handwritten-part-21-lexer-and-gml-with-roxmltree.md"]
+number = 32
+status = "accepted"
+blake3 = "a6a8d2e76a78fd08e0bdf14322790c2bf19bc6e5c34db70551fe33373feb9fa6"
+
+[adrs."adrs/0035-expose-typed-per-page-coordinate-frames.md"]
+number = 35
+status = "accepted"
+blake3 = "63ae312a4aaaa5f058479de373172358314210583503683d791819b4e56d718a"

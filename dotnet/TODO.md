@@ -965,6 +965,56 @@ counts their output as "rust failed, C# produced output".
       annotations, Photoshop list paragraphs as list items. The composite image is deliberately
       not offered to the OCR pass — producing it means rendering, which this extractor never does.
 
+## Upstream sync, 2026-12-22
+
+`vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
+yet.** The candidate list is [`UPSTREAM-GAPS.md`](UPSTREAM-GAPS.md).
+
+### Measured
+
+Both engines ran over the same corpus. Of 3,031 comparable files, the new one answers differently on 793 in plain text, 1,079 in
+Markdown and 964 in HTML. "Match" is this port's Markdown against each engine's:
+
+| Format | Files | Upstream changed (Markdown) | Port matches 1.1.3 | Port matches 2.0.0 |
+|---|---|---|---|---|
+| docx | 44 | 29 | 44 | 24 |
+| pptx | 11 | 8 | 11 | 3 |
+| html | 39 | 28 | 26 | 12 |
+| json | 240 | 230 | 240 | 10 |
+| eml | 112 | 62 | 87 | 68 |
+| pdf | 326 | 234 | not measured | not measured |
+
+The JSON difference is one deliberate change (no invented `Item N` headings). `office/` and the other files added to the corpus on
+the same day are not in these figures.
+
+### Reproduced on X-Ray.Content 26.12.9786
+
+- DOCX: text in `w:ins`, `w:moveTo`, `w:fldSimple`, `w:smartTag` and `w:sdt` (inline and block) is lost; a tracked-deleted row is kept;
+  a footnote with id 1 is lost. PPTX: a space is inserted between runs, which splits words. ODT: `text:s` is dropped, which joins them.
+  XLSX: the 1904 date system is ignored, so dates are four years off.
+- Markdown input: a list item that holds a nested list loses its own text, and its second paragraph is glued on.
+- Plain text omits footnotes of RST. HTML input: `<sup>` and `<sub>` are dropped (10⁹ reads 109), `<meta charset>` is ignored, and a
+  `# comment` above `---` inside a code block becomes a heading. JATS: `H<sub>2</sub>O` becomes `H 2 O`. LaTeX: a heading broken over two
+  lines loses its first line, accents are not decoded, and each source line is a paragraph.
+- By reading only, but certain: `PdfStructure.cs` still rewrites `a:b` to `atib` and `aMb` to `attib`, the rule #1556 removed from
+  `PdfTextRepair.cs`.
+
+### Order to work in
+
+1. DOCX run containers and footnote ids, nested Markdown lists, PPTX run joining, ODT spaces, 1904 dates, the `atib` rule. All small.
+2. Charset detection shared from `CsvExtractor`, plain-text footnotes, sup/sub, code blocks in the HTML normalizer, LaTeX.
+3. PDF text: ligature names in `/Differences`, `Do` operands in large streams, repeated paragraphs and arXiv citations that are deleted,
+   word spacing around `Tm`, `Tc` and Hangul, fonts set through ExtGState.
+4. DOCX numbering and notes, DOC and PPT, RTF, HWP.
+5. PDF tables, then column order as one piece (`xberg-native-pdf/src/document/columns.rs`), measured against the goldens.
+
+### Upstream changed the output on purpose: decide before porting
+
+Markdown as the default format; no `Item N` headings; heading numbers and list labels in the text; `<sub>`/`<sup>` as HTML in
+Markdown; native equations as `$..$`; PPTX notes out of plain text; ligatures expanded and U+2010/U+2011 as `-` in plain text; white text and
+diagonal watermarks dropped from PDFs; only a declared header row is a header; unparseable YAML/JSON/XML falls back to text;
+pages and image bytes only on request (the last contradicts a documented choice here).
+
 ## Upstream sync, 2026-09-09
 
 Upstream `xberg-io/xberg` was merged at `5717407b` — 391 commits since the last common ancestor,
@@ -2324,7 +2374,7 @@ reverted in turn and the test watched to fail.
 
 ### Corpus effect, and every fixture that moved checked against the page itself
 
-Measured over 398 PDF fixtures against goldens regenerated from the current `.reference` tree:
+Measured over 398 PDF fixtures against goldens regenerated from the current `vendor/xberg` tree:
 
     before  pdf  398  299  331/397 187/397 185/397 325/397 376/397 336/397
     after   pdf  398  287  331/397 184/397 182/397 320/397 376/397 325/397

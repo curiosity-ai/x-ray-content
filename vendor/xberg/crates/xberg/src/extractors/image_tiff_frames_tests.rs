@@ -1,0 +1,349 @@
+use super::*;
+use crate::extraction::image_tiff::walk_tiff_ifds;
+use crate::types::internal::InternalElement;
+use crate::types::{ExtractedImage, Table};
+use std::sync::Arc;
+
+/// A little-endian grayscale TIFF with one 1×1 frame per value.
+fn grayscale_tiff(frames: &[u8]) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut cursor).expect("tiff encoder");
+        for value in frames {
+            encoder
+                .write_image::<tiff::encoder::colortype::Gray8>(1, 1, &[*value])
+                .expect("write frame");
+        }
+    }
+    cursor.into_inner()
+}
+
+fn walk(bytes: &[u8]) -> TiffIfdWalk {
+    walk_tiff_ifds(bytes, 100).expect("TIFF header")
+}
+
+/// A frame as the per-image OCR path returns it: one paragraph, one table with its element, one image.
+fn frame_with_table_and_image(text: &str) -> InternalDocument {
+    let mut frame = InternalDocument::new("image");
+    frame.push_element(InternalElement::text(ElementKind::Paragraph, text, 0));
+    let table_index = frame.push_table(Table {
+        cells: vec![vec![text.to_string()]],
+        page_number: 1,
+        ..Default::default()
+    });
+    frame.push_element(InternalElement::text(ElementKind::Table { table_index }, "", 0));
+    let image_index = frame.push_image(ExtractedImage::default());
+    frame.push_element(InternalElement::text(ElementKind::Image { image_index }, "", 0));
+    let mut page = blank_page(1);
+    page.content = text.to_string();
+    page.tables = vec![Arc::new(frame.tables[0].clone())];
+    page.image_indices = vec![image_index];
+    frame.prebuilt_pages = Some(vec![page]);
+    frame
+}
+
+fn merged(texts: &[&str]) -> (InternalDocument, Vec<crate::types::PageContent>) {
+    let mut target = InternalDocument::new("image");
+    let mut ocr_elements = Vec::new();
+    let mut pages = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        let number = index as u32 + 1;
+        let mut page = append_frame(&mut target, frame_with_table_and_image(text), number, &mut ocr_elements);
+        page.page_number = number;
+        pages.push(page);
+    }
+    (target, pages)
+}
+
+#[test]
+fn tables_of_later_frames_carry_their_frame_page_and_index() {
+    let (target, pages) = merged(&["one", "two", "three"]);
+    let table_pages: Vec<u32> = target.tables.iter().map(|table| table.page_number).collect();
+    assert_eq!(table_pages, vec![1, 2, 3]);
+    let element_tables: Vec<(u32, Option<u32>)> = target
+        .elements
+        .iter()
+        .filter_map(|element| match element.kind {
+            ElementKind::Table { table_index } => Some((table_index, element.page)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(element_tables, vec![(0, Some(1)), (1, Some(2)), (2, Some(3))]);
+    for (page, expected) in pages.iter().zip(["one", "two", "three"]) {
+        assert_eq!(page.tables.len(), 1);
+        assert_eq!(page.tables[0].page_number, page.page_number);
+        assert_eq!(page.tables[0].cells, vec![vec![expected.to_string()]]);
+    }
+}
+
+#[test]
+fn images_of_later_frames_are_offset_into_the_merged_image_list() {
+    let (target, pages) = merged(&["one", "two", "three"]);
+    assert_eq!(target.images.len(), 3);
+    let element_images: Vec<u32> = target
+        .elements
+        .iter()
+        .filter_map(|element| match element.kind {
+            ElementKind::Image { image_index } => Some(image_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(element_images, vec![0, 1, 2]);
+    let page_images: Vec<Vec<u32>> = pages.iter().map(|page| page.image_indices.clone()).collect();
+    assert_eq!(page_images, vec![vec![0], vec![1], vec![2]]);
+}
+
+#[test]
+fn identical_text_on_two_frames_gets_distinct_element_ids() {
+    let (target, _) = merged(&["same", "same"]);
+    let paragraph_ids: Vec<String> = target
+        .elements
+        .iter()
+        .filter(|element| matches!(element.kind, ElementKind::Paragraph))
+        .map(|element| element.id.to_string())
+        .collect();
+    assert_eq!(paragraph_ids.len(), 2);
+    assert_ne!(paragraph_ids[0], paragraph_ids[1]);
+    let all: std::collections::HashSet<String> = target.elements.iter().map(|element| element.id.to_string()).collect();
+    assert_eq!(all.len(), target.elements.len(), "every merged element id is unique");
+}
+
+#[test]
+fn a_walk_with_one_frame_reads_by_frame_only_when_the_chain_is_broken() {
+    let one = |end| TiffIfdWalk { offsets: vec![8], end };
+    assert!(!reads_by_frame(&one(TiffWalkEnd::Complete)));
+    assert!(reads_by_frame(&one(TiffWalkEnd::Broken("cut"))));
+    assert!(reads_by_frame(&TiffIfdWalk {
+        offsets: vec![8, 40],
+        end: TiffWalkEnd::Complete,
+    }));
+    let warning = walk_warning(&one(TiffWalkEnd::Broken("cut"))).expect("broken chain warns");
+    assert!(warning.message.contains("frame 2"), "{}", warning.message);
+    assert!(walk_warning(&one(TiffWalkEnd::Complete)).is_none());
+}
+
+#[test]
+fn each_frame_becomes_its_own_compact_image() {
+    let tiff = grayscale_tiff(&[0, 128, 255]);
+    let spec = FrameImageSpec {
+        format: "TIFF",
+        dimensions: (1, 1),
+        image_kind: None,
+        kind_confidence: None,
+        limits: &crate::extractors::security::SecurityLimits::default(),
+    };
+    let images = frame_images(&tiff, &walk(&tiff), &spec);
+
+    assert_eq!(images.len(), 3);
+    for (index, image) in images.iter().enumerate() {
+        assert_eq!(image.page_number, Some(index as u32 + 1));
+        assert_eq!(image.image_index, index as u32);
+        assert_eq!(image.format, "png");
+        assert_eq!((image.width, image.height), (Some(1), Some(1)));
+        assert_eq!(
+            &image.data[..8],
+            b"\x89PNG\r\n\x1a\n",
+            "frame {} must be its own encoded image",
+            index + 1
+        );
+        assert!(
+            image.data.as_ref() != tiff.as_slice(),
+            "frame {} must not carry the whole multi-frame file",
+            index + 1
+        );
+    }
+    assert!(
+        images.windows(2).all(|pair| pair[0].data != pair[1].data),
+        "each frame must keep its own bytes"
+    );
+}
+
+#[test]
+fn a_failed_reencode_does_not_retain_a_full_copy_per_frame() {
+    let tiff = grayscale_tiff(&[0, 128, 255]);
+    let limits = crate::extractors::security::SecurityLimits {
+        max_content_size: 1,
+        ..Default::default()
+    };
+    let spec = FrameImageSpec {
+        format: "TIFF",
+        dimensions: (1, 1),
+        image_kind: None,
+        kind_confidence: None,
+        limits: &limits,
+    };
+    let images = frame_images(&tiff, &walk(&tiff), &spec);
+
+    assert_eq!(images.len(), 3);
+    assert_eq!(
+        images.iter().map(|image| image.page_number).collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    assert!(
+        images.iter().all(|image| image.data.is_empty()),
+        "a frame whose conversion failed must not retain the source file"
+    );
+    let retained: usize = images.iter().map(|image| image.data.len()).sum();
+    assert!(
+        retained <= tiff.len(),
+        "fallback retained {retained} bytes for a {} byte source",
+        tiff.len()
+    );
+
+    let mut doc = InternalDocument::new("image");
+    attach_frame_images(&mut doc, images);
+    assert_eq!(doc.images.len(), 3, "each frame keeps its image entry");
+    assert_eq!(
+        doc.elements
+            .iter()
+            .filter(|element| matches!(element.kind, ElementKind::Image { .. }))
+            .count(),
+        3,
+        "each frame keeps its placeholder"
+    );
+    assert!(
+        doc.processing_warnings
+            .iter()
+            .any(|warning| warning.source == WARNING_SOURCE && warning.message.contains("re-encoded")),
+        "the dropped frame bytes are reported: {:?}",
+        doc.processing_warnings
+    );
+}
+
+#[test]
+fn frame_images_get_one_placeholder_each_and_list_their_pages() {
+    let tiff = grayscale_tiff(&[0, 128, 255]);
+    let spec = FrameImageSpec {
+        format: "TIFF",
+        dimensions: (1, 1),
+        image_kind: None,
+        kind_confidence: None,
+        limits: &crate::extractors::security::SecurityLimits::default(),
+    };
+    let images = frame_images(&tiff, &walk(&tiff), &spec);
+    let mut doc = InternalDocument::new("image");
+    doc.prebuilt_pages = Some(vec![blank_page(1), blank_page(2), blank_page(3)]);
+
+    attach_frame_images(&mut doc, images);
+
+    let placeholders: Vec<(Option<u32>, u32)> = doc
+        .elements
+        .iter()
+        .filter_map(|element| match element.kind {
+            ElementKind::Image { image_index } => Some((element.page, image_index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placeholders, vec![(Some(1), 0), (Some(2), 1), (Some(3), 2)]);
+    assert_eq!(doc.page_numbers, vec![1, 2, 3]);
+    assert_eq!(
+        doc.images.iter().map(|image| image.image_index).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let page_images: Vec<Vec<u32>> = doc
+        .prebuilt_pages
+        .unwrap()
+        .iter()
+        .map(|page| page.image_indices.clone())
+        .collect();
+    assert_eq!(page_images, vec![vec![0], vec![1], vec![2]]);
+}
+
+#[test]
+fn inserting_a_placeholder_shifts_relationship_endpoints_after_it() {
+    use crate::types::internal::{Relationship, RelationshipKind, RelationshipTarget};
+
+    let mut doc = InternalDocument::new("image");
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, "second page", 0).with_page(2));
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, "third page", 0).with_page(3));
+    doc.push_relationship(Relationship {
+        source: 0,
+        target: RelationshipTarget::Index(1),
+        kind: RelationshipKind::Caption,
+    });
+
+    attach_frame_images(
+        &mut doc,
+        vec![ExtractedImage {
+            page_number: Some(1),
+            ..Default::default()
+        }],
+    );
+
+    assert_eq!(doc.elements.len(), 3);
+    assert_eq!(doc.elements[0].kind, ElementKind::Image { image_index: 0 });
+    assert_eq!(doc.elements[1].text, "second page");
+    assert_eq!(doc.elements[2].text, "third page");
+    assert_eq!(doc.relationships.len(), 1);
+    assert_eq!(doc.relationships[0].source, 1);
+    assert_eq!(doc.relationships[0].target, RelationshipTarget::Index(2));
+}
+
+#[test]
+fn dropping_an_unbacked_placeholder_remaps_surviving_relationships() {
+    use crate::types::internal::{Relationship, RelationshipKind, RelationshipTarget};
+
+    let mut doc = InternalDocument::new("image");
+    doc.push_element(InternalElement::text(ElementKind::Image { image_index: 1 }, "", 0));
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, "first kept", 0));
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, "second kept", 0));
+    doc.push_relationship(Relationship {
+        source: 1,
+        target: RelationshipTarget::Index(2),
+        kind: RelationshipKind::Caption,
+    });
+    doc.push_relationship(Relationship {
+        source: 0,
+        target: RelationshipTarget::Index(1),
+        kind: RelationshipKind::Caption,
+    });
+
+    drop_unbacked_image_elements(&mut doc);
+
+    assert_eq!(doc.elements.len(), 2);
+    assert_eq!(doc.elements[0].text, "first kept");
+    assert_eq!(doc.elements[1].text, "second kept");
+    assert_eq!(
+        doc.relationships.len(),
+        1,
+        "the relationship sourced at the placeholder is dropped"
+    );
+    assert_eq!(doc.relationships[0].source, 0);
+    assert_eq!(doc.relationships[0].target, RelationshipTarget::Index(1));
+}
+
+#[test]
+fn a_frame_without_a_prebuilt_page_gets_its_text_from_its_elements() {
+    let mut frame = InternalDocument::new("image");
+    frame.push_element(InternalElement::text(ElementKind::Paragraph, "region text", 0));
+    frame.formulas.push(crate::types::Formula {
+        latex: "x".into(),
+        bbox: None,
+        page: Some(1),
+    });
+    let mut target = InternalDocument::new("image");
+    let page = append_frame(&mut target, frame, 2, &mut Vec::new());
+    assert_eq!(page.content, "region text");
+    assert_eq!(page.is_blank, Some(false));
+    assert_eq!(target.formulas[0].page, Some(2));
+}
+
+#[test]
+fn table_ids_are_unique_across_frames_and_match_their_page_copies() {
+    let with_id = |text: &str| {
+        let mut frame = frame_with_table_and_image(text);
+        frame.tables[0].table_id = Some("table-1".to_string());
+        let mut page = frame.prebuilt_pages.take().unwrap();
+        page[0].tables = vec![Arc::new(frame.tables[0].clone())];
+        frame.prebuilt_pages = Some(page);
+        frame
+    };
+    let mut target = InternalDocument::new("image");
+    let mut ocr_elements = Vec::new();
+    let first = append_frame(&mut target, with_id("one"), 1, &mut ocr_elements);
+    let second = append_frame(&mut target, with_id("two"), 2, &mut ocr_elements);
+    let ids: Vec<Option<String>> = target.tables.iter().map(|table| table.table_id.clone()).collect();
+    assert_eq!(ids, vec![Some("table-1".to_string()), Some("table-2".to_string())]);
+    assert_eq!(first.tables[0].table_id.as_deref(), Some("table-1"));
+    assert_eq!(second.tables[0].table_id.as_deref(), Some("table-2"));
+}

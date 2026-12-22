@@ -1,0 +1,183 @@
+[graph]
+targets = []
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained only; paste 1.0.15 is a proc-macro dependency with no maintained drop-in replacement" },
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained only, no safe upgrade; chrono arrives through nom-exif and hf-hub (hf-xet, xet-*), with no maintained drop-in replacement yet" },
+  { id = "RUSTSEC-2026-0542", reason = "unmaintained only, wraps chrono; arrives transitively through xet-data" },
+]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "MIT-0",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unlicense",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "bzip2-1.0.6",
+  "BSL-1.0",
+  "OpenSSL",
+  "NCSA",
+  "MIT-0",
+]
+confidence-threshold = 0.8
+
+# Every entry here is asserted matched: `mise run rust:check:licenses` fails when no checked
+# graph encounters one, so a renamed or removed dependency cannot leave a stale acceptance
+# behind. The benchmark-only `inferno` (CDDL-1.0, tools/benchmark-harness `profiling`) and
+# `intel-mkl-src` (an unrecognized Intel license file, only reachable through `candle-mkl`)
+# deliberately have none: the check is rooted at each shipped manifest, neither crate is in
+# those graphs, and accepting either would hide it from every shipped graph too. Crates whose
+# manifest omits `license` are held to an explicit list in that script instead of passing on a
+# cargo-deny warning.
+exceptions = [
+  { allow = ["MPL-2.0"], crate = "cbindgen" },
+  { allow = ["MPL-2.0"], crate = "option-ext" },
+  # colored is pulled transitively by hf-xet (hf-hub 1.0's Xet transfer backend).
+  # MPL-2.0 is file-level weak copyleft; merely linking it imposes no obligation
+  # on xberg. Unavoidable while on hf-hub 1.0. ~keep
+  { allow = ["MPL-2.0"], crate = "colored" },
+  { allow = ["MPL-2.0"], crate = "symphonia" },
+  { allow = ["MPL-2.0"], crate = "symphonia-core" },
+  { allow = ["MPL-2.0"], crate = "symphonia-common" },
+  { allow = ["MPL-2.0"], crate = "symphonia-bundle-mp3" },
+  { allow = ["MPL-2.0"], crate = "symphonia-format-isomp4" },
+  { allow = ["MPL-2.0"], crate = "symphonia-format-mkv" },
+  { allow = ["MPL-2.0"], crate = "symphonia-codec-aac" },
+  { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
+  { allow = ["MPL-2.0"], crate = "symphonia-format-riff" },
+  { allow = ["MPL-2.0"], crate = "symphonia-codec-adpcm" },
+  { allow = ["MPL-2.0"], crate = "symphonia-codec-pcm" },
+]
+
+#[[licenses.clarify]]
+#{ path = "LICENSE", hash = 0xbd0eed23 }
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "deny"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+
+#[[bans.features]]
+
+# The older half of every duplicate that ships today (decision on #3873). A new duplicate, or a
+# further version of a crate listed here, fails the gate: resolve it or add an entry with its cause.
+skip = [
+  { crate = "alloc-no-stdlib@2.0.4", reason = "via alloc-stdlib, brotli-decompressor" },
+  { crate = "alloc-stdlib@0.2.4", reason = "via brotli-decompressor" },
+  { crate = "base64@0.13.1", reason = "via spm_precompiled" },
+  { crate = "base64@0.22.1", reason = "via hf-hub, ocipkg, ureq, xet-client and others" },
+  { crate = "bit-set@0.8.0", reason = "via fancy-regex" },
+  { crate = "bit-vec@0.8.0", reason = "via bit-set" },
+  { crate = "bitflags@1.3.2", reason = "via nix (pprof)" },
+  { crate = "block-buffer@0.10.4", reason = "via digest" },
+  { crate = "brotli-decompressor@5.0.3", reason = "via heifer, lopdf" },
+  { crate = "cfb@0.14.0", reason = "via infer" },
+  { crate = "cfb@0.16.0", reason = "via unhwp" },
+  { crate = "compact_str@0.9.1", reason = "via tokenizers" },
+  { crate = "core-foundation@0.9.4", reason = "via system-configuration" },
+  { crate = "crypto-common@0.1.7", reason = "via crypto-common, digest" },
+  { crate = "darling@0.20.11", reason = "via derive_builder_core" },
+  { crate = "darling_core@0.20.11", reason = "via darling, darling_macro" },
+  { crate = "darling_macro@0.20.11", reason = "via darling" },
+  { crate = "dashmap@5.5.3", reason = "via oslog" },
+  { crate = "digest@0.10.7", reason = "via crc-fast, digest, md-5, sha2" },
+  { crate = "dirs@6.0.0", reason = "via shellexpand, xet-runtime" },
+  { crate = "fancy-regex@0.17.0", reason = "via tokenizers" },
+  { crate = "fancy-regex@0.19.2", reason = "via candle-transformers" },
+  { crate = "fancy-regex@0.20.2", reason = "via jsonschema" },
+  { crate = "fax@0.2.7", reason = "via tiff" },
+  { crate = "foldhash@0.1.5", reason = "via hashbrown" },
+  { crate = "getrandom@0.2.17", reason = "via getrandom, hf-hub, redox_users, ring and others" },
+  { crate = "getrandom@0.3.4", reason = "via crawlberg, jsonschema, jsonschema-value, liter-llm and others" },
+  { crate = "hashbrown@0.14.5", reason = "via dashmap" },
+  { crate = "hashbrown@0.15.5", reason = "via whatlang" },
+  { crate = "hashbrown@0.16.1", reason = "via safetensors, string-interner" },
+  { crate = "itertools@0.13.0", reason = "via bindgen 0.72 (rb-sys, Ruby binding)" },
+  { crate = "itertools@0.14.0", reason = "via imageproc, rayon-cond, tokenizers, xet-core-structures and others" },
+  { crate = "libloading@0.8.9", reason = "via clang-sys" },
+  { crate = "lock_api@0.4.14", reason = "via dashmap, parking_lot, spin" },
+  { crate = "lru@0.18.5", reason = "via rqrr-zeroize" },
+  { crate = "lzma-rust2@0.15.8", reason = "via ort-sys" },
+  { crate = "lzma-rust2@0.25.0", reason = "via zip" },
+  { crate = "md-5@0.10.6", reason = "via flutter_rust_bridge_macros" },
+  { crate = "miniz_oxide@0.8.9", reason = "via exr, heifer, png" },
+  { crate = "nom@7.1.3", reason = "via cexpr, iso6709parse, nom, spm_precompiled" },
+  { crate = "parking_lot@0.12.5", reason = "via candle-core, moka, prometheus, referencing and others" },
+  { crate = "parking_lot_core@0.9.12", reason = "via dashmap, parking_lot" },
+  { crate = "pulldown-cmark@0.9.6", reason = "via skeptic" },
+  { crate = "pulldown-cmark-to-cmark@22.0.3", reason = "via unparser-shared" },
+  { crate = "quick-xml@0.41.0", reason = "via biblib, inferno" },
+  { crate = "r-efi@5.3.0", reason = "via getrandom" },
+  { crate = "rand@0.9.5", reason = "via candle-core, candle-transformers, float8, half and others" },
+  { crate = "rand_core@0.9.5", reason = "via rand, rand_chacha" },
+  { crate = "rand_distr@0.5.1", reason = "via candle-core, float8, half" },
+  { crate = "redox_syscall@0.5.18", reason = "via parking_lot_core" },
+  { crate = "serde_spanned@0.6.9", reason = "via toml, toml_edit" },
+  { crate = "shlex@1.3.0", reason = "via bindgen 0.72 (rb-sys, Ruby binding)" },
+  { crate = "spin@0.9.9", reason = "via multer" },
+  { crate = "strum@0.27.2", reason = "via biblatex" },
+  { crate = "strum_macros@0.27.2", reason = "via strum" },
+  { crate = "syn@1.0.109", reason = "via swift-bridge-build, swift-bridge-ir, swift-bridge-macro" },
+  { crate = "syn@2.0.119", reason = "via aws-smithy-runtime-api-macros, axum-macros, cbindgen, darling_core and others" },
+  { crate = "sysinfo@0.40.5", reason = "benchmark-harness needs the fallible load_average of 0.40; xet-runtime builds against vendored/sysinfo 0.39" },
+  { crate = "thiserror@1.0.69", reason = "via cargo_metadata, fast-socks5, oci-spec, ocipkg and others" },
+  { crate = "thiserror-impl@1.0.69", reason = "via thiserror" },
+  { crate = "toml@0.8.23", reason = "via ocipkg, toml, typst-syntax" },
+  { crate = "toml@0.9.12+spec-1.1.0", reason = "via cbindgen" },
+  { crate = "toml_datetime@0.6.11", reason = "via toml, toml_edit" },
+  { crate = "toml_datetime@0.7.5+spec-1.1.0", reason = "via toml" },
+  { crate = "tower-http@0.6.11", reason = "via reqwest, tower-http" },
+  { crate = "wasi@0.11.1+wasi-snapshot-preview1", reason = "via getrandom, mio" },
+  { crate = "walkdir@3.1.1", reason = "via tract-linalg, tract-nnef and the e2e harness; the rest of the graph is on 2.5" },
+  { crate = "weezl@0.1.12", reason = "via gif" },
+  { crate = "windows-link@0.2.1", reason = "via backtrace, chrono, jiff, jni and others" },
+  { crate = "windows-sys@0.48.0", reason = "via colored (xet-runtime)" },
+  { crate = "windows-sys@0.52.0", reason = "via ring, socket2" },
+  { crate = "windows-sys@0.59.0", reason = "via fd-lock" },
+  { crate = "windows-sys@0.61.2", reason = "via colored, crawlberg-chromiumoxide, errno, mio and others" },
+  { crate = "windows-targets@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_aarch64_gnullvm@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_aarch64_msvc@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_i686_gnu@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_i686_msvc@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_x86_64_gnu@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_x86_64_gnullvm@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "windows_x86_64_msvc@0.48.5", reason = "via windows-sys 0.48, colored" },
+  { crate = "winnow@0.7.15", reason = "via toml, toml_edit" },
+]
+skip-tree = []
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

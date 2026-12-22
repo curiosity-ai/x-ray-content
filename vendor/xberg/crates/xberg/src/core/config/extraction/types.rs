@@ -1,0 +1,1284 @@
+//! Feature-specific configuration types for extraction.
+//!
+//! This module contains configuration structs for specific extraction features:
+//! - Image extraction and processing
+//! - Token reduction
+//! - Language detection
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::types::ExtractedDocument;
+
+/// Spreadsheet extraction options.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "alef-meta", alef(since = "1.6.0"))]
+pub struct SpreadsheetConfig {
+    /// Render only what the saved workbook shows (default: `false`).
+    ///
+    /// Hidden and very-hidden sheets, hidden or zero-width columns, and hidden or
+    /// zero-height rows are omitted; cells covered by a merged range are left blank;
+    /// and each value is rendered with its saved number format. Saved formula results
+    /// are still used. The default keeps the raw extraction behavior, including hidden
+    /// content and unformatted numeric values.
+    ///
+    /// This applies to extracted content only. Workbook metadata keeps the raw
+    /// workbook's data: `formulas_<sheet>`, `hyperlinks_<sheet>` and `hidden_sheets`
+    /// still describe hidden sheets, rows and columns.
+    ///
+    /// `.xls` and `.xlsx` (including `.xlsm` and `.xltm`) read visibility and formats
+    /// from the workbook. Legacy `.xls` reads the BIFF records calamine does not expose:
+    /// row and column visibility, cell formats, and merged ranges. A workbook whose
+    /// visibility records cannot be read keeps the hidden content and reports the
+    /// limitation through an `excel_final_view` processing warning.
+    ///
+    /// Other spreadsheet containers apply final view only in part. `.xlam` hides hidden
+    /// sheets, blanks merged ranges and applies saved number formats, but keeps hidden
+    /// rows and columns. `.xlsb` hides hidden sheets and blanks merged ranges only;
+    /// `.ods` hides hidden sheets only. Hidden rows, hidden columns and number formats
+    /// are not applied there.
+    ///
+    /// Number formats are rendered best-effort. `.xls` reads BIFF8 `FORMAT` records
+    /// only; `CONTINUE` strings are not merged, so a format split across records falls
+    /// back to the raw value. Exotic formats (fractions, scientific notation, and
+    /// conditions or colours beyond simple sections) also fall back to the raw value
+    /// rather than printing a guess.
+    #[serde(default)]
+    pub final_view: bool,
+}
+
+/// ~keep: Selects which evidence is authoritative when Xberg infers a MIME type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "alef-meta", alef(since = "1.1.0"))]
+#[serde(rename_all = "snake_case")]
+pub enum MimeDetectionPolicy {
+    /// ~keep: Prefer a supported content signature, falling back to the filename extension.
+    #[default]
+    PreferContent,
+    /// ~keep: Trust a supported filename extension without reading content for detection.
+    ///
+    /// # Security
+    ///
+    /// Filenames are attacker-controlled input in uploads and downloads. Use this only for trusted sources;
+    /// otherwise a misleading extension can route arbitrary content to the wrong extractor.
+    TrustExtension,
+    /// ~keep: Ignore the filename extension and require content-based detection.
+    ContentOnly,
+}
+
+/// Target format for re-encoding extracted images.
+///
+/// Controls whether and how extracted images are normalised to a uniform
+/// container format before being returned in `ExtractedDocument.images`.
+/// The default (`Native`) preserves the format produced by each extractor
+/// without any additional encode pass.
+///
+/// Callers that need uniform output — e.g. cloud pipelines that always store
+/// WebP thumbnails — set this once on `ImageExtractionConfig.output_format`
+/// rather than re-encoding downstream.
+///
+/// # Serde shape
+///
+/// Uses a tagged enum: `{"type": "native"}`, `{"type": "png"}`,
+/// `{"type": "jpeg", "quality": 90}`, etc.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImageOutputFormat {
+    /// Preserve whatever format the extractor produced (default).
+    ///
+    /// No re-encode pass is performed. `ExtractedImage.format` reflects the
+    /// source format: JPEG for embedded PDF images, PNG for rasterised content,
+    /// or the native container format from office documents.
+    #[default]
+    Native,
+
+    /// Re-encode all extracted images as PNG (lossless).
+    Png,
+
+    /// Re-encode all extracted images as JPEG at the given quality level.
+    ///
+    /// `quality` must be in `1..=100`. Values outside this range are clamped
+    /// and a warning is emitted. Higher values produce larger files with less
+    /// artefacting; 85 is a reasonable default.
+    Jpeg {
+        /// JPEG quality (1–100, default 85).
+        #[serde(default = "default_jpeg_quality")]
+        quality: u8,
+    },
+
+    /// Re-encode all extracted images as WebP at the given quality level.
+    ///
+    /// `quality` must be in `1..=100`. Values outside this range are clamped
+    /// and a warning is emitted. 80 is a reasonable default.
+    Webp {
+        /// WebP quality (1–100, default 80).
+        #[serde(default = "default_webp_quality")]
+        quality: u8,
+    },
+
+    /// Re-encode all extracted images as HEIF/HEIC at the given quality level.
+    ///
+    /// `quality` must be in `1..=100`. Values outside this range are clamped
+    /// and a warning is emitted. 80 is a reasonable default.
+    ///
+    /// The encode path requires the `heic` feature; on builds without it, selecting
+    /// this variant returns an `EncodeFailed` warning and leaves the image untouched.
+    Heif {
+        /// HEIF quality (1–100, default 80).
+        #[serde(default = "default_heif_quality")]
+        quality: u8,
+    },
+
+    /// Output pure-vector SVG. Lossless. Raster sources are not re-encoded
+    /// (a warning is emitted and the image bytes are left untouched).
+    ///
+    /// When the source is already SVG, the bytes are passed through the
+    /// `usvg` sanitizer (strips external hrefs, JS event handlers, and
+    /// `foreignObject` elements) when [`SvgOptions::sanitize`] is `true`.
+    ///
+    /// Requires the `svg` feature.
+    #[cfg(feature = "svg")]
+    Svg,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum ImageOutputFormatWire {
+    Native {},
+    Png {},
+    Jpeg {
+        #[serde(default = "default_jpeg_quality")]
+        quality: u8,
+    },
+    Webp {
+        #[serde(default = "default_webp_quality")]
+        quality: u8,
+    },
+    Heif {
+        #[serde(default = "default_heif_quality")]
+        quality: u8,
+    },
+    #[cfg(feature = "svg")]
+    Svg {},
+}
+
+impl<'de> Deserialize<'de> for ImageOutputFormat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match ImageOutputFormatWire::deserialize(deserializer)? {
+            ImageOutputFormatWire::Native {} => Self::Native,
+            ImageOutputFormatWire::Png {} => Self::Png,
+            ImageOutputFormatWire::Jpeg { quality } => Self::Jpeg { quality },
+            ImageOutputFormatWire::Webp { quality } => Self::Webp { quality },
+            ImageOutputFormatWire::Heif { quality } => Self::Heif { quality },
+            #[cfg(feature = "svg")]
+            ImageOutputFormatWire::Svg {} => Self::Svg,
+        })
+    }
+}
+
+const fn default_jpeg_quality() -> u8 {
+    85
+}
+
+const fn default_webp_quality() -> u8 {
+    80
+}
+
+const fn default_heif_quality() -> u8 {
+    80
+}
+
+/// SVG-specific configuration for the image-encode pipeline.
+///
+/// Applies when the source image is SVG or when the output format is set to
+/// [`ImageOutputFormat::Svg`].  Available when the `svg` feature is active.
+///
+/// Used via [`ImageExtractionConfig::svg`].
+#[cfg(feature = "svg")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SvgOptions {
+    /// Run SVG bytes through `usvg` sanitization (strips external `href` attributes,
+    /// JavaScript event handlers, and `foreignObject` elements) even when the
+    /// output format is `Native`.  Defaults to `true`.
+    pub sanitize: bool,
+
+    /// Target DPI when rasterizing SVG to a pixel-based format (PNG, JPEG, WebP,
+    /// HEIF).  The tree's viewBox is scaled by `render_dpi / 96.0` before the
+    /// pixel buffer is allocated.  Defaults to `96.0` (1× CSS pixel density).
+    pub render_dpi: f32,
+}
+
+#[cfg(feature = "svg")]
+impl Default for SvgOptions {
+    fn default() -> Self {
+        Self {
+            sanitize: true,
+            render_dpi: 96.0,
+        }
+    }
+}
+
+/// Source kind for [`ExtractInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractInputKind {
+    /// Raw in-memory bytes.
+    Bytes,
+    /// A filesystem path, `file://` URI, or HTTP(S) URL.
+    Uri,
+}
+
+/// Deserialize optional input bytes from the 1.x integer-array shape or a base64 string.
+fn deserialize_optional_bytes<'de, D>(deserializer: D) -> Result<Option<bytes::Bytes>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use base64::Engine as _;
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BytesWire {
+        Array(Vec<u8>),
+        Base64(String),
+    }
+
+    let value = Option::<BytesWire>::deserialize(deserializer)?;
+    value
+        .map(|wire| match wire {
+            BytesWire::Array(bytes) => Ok(bytes::Bytes::from(bytes)),
+            BytesWire::Base64(encoded) => base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map(bytes::Bytes::from)
+                .map_err(|error| D::Error::custom(format!("invalid base64 bytes: {error}"))),
+        })
+        .transpose()
+}
+
+/// Serialize input bytes as the 1.x integer array, whatever the data format.
+fn serialize_optional_bytes<S>(value: &Option<bytes::Bytes>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(bytes) => serializer.collect_seq(bytes.iter()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Unified extraction input for all public extraction entry points.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(default)]
+pub struct ExtractInput {
+    /// Source kind. `bytes` requires `bytes`; `uri` requires `uri`.
+    pub kind: ExtractInputKind,
+    /// Raw bytes for `kind = "bytes"`.
+    ///
+    /// JSON serialization keeps the 1.x integer-array shape; deserialization also
+    /// accepts a base64-encoded string.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_bytes",
+        serialize_with = "serialize_optional_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "api", schema(value_type = Option<Vec<u8>>))]
+    pub bytes: Option<bytes::Bytes>,
+    /// Local path, `file://` URI, or HTTP(S) URL for `kind = "uri"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// MIME type hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Filename hint used for MIME detection and metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// Per-input extraction overrides.
+    #[cfg_attr(feature = "api", schema(value_type = Option<serde_json::Value>))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<super::FileExtractionConfig>,
+    /// Override `ExtractionConfig::use_layout_for_markdown` for this input.
+    ///
+    /// `None` inherits the containing batch or base configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_layout_for_markdown: Option<bool>,
+}
+
+impl Default for ExtractInput {
+    fn default() -> Self {
+        Self {
+            kind: ExtractInputKind::Uri,
+            bytes: None,
+            uri: None,
+            mime_type: None,
+            filename: None,
+            config: None,
+            use_layout_for_markdown: None,
+        }
+    }
+}
+
+impl ExtractInput {
+    /// Build a bytes input with a MIME type and optional filename hint.
+    pub fn from_bytes(bytes: impl Into<bytes::Bytes>, mime_type: impl Into<String>, filename: Option<String>) -> Self {
+        Self {
+            kind: ExtractInputKind::Bytes,
+            bytes: Some(bytes.into()),
+            mime_type: Some(mime_type.into()),
+            filename,
+            ..Default::default()
+        }
+    }
+
+    /// Reconstruct an extraction input from metadata and out-of-band bytes for native bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata is invalid or includes an inline byte payload.
+    pub fn from_json_with_bytes(bytes: impl Into<bytes::Bytes>, metadata_json: String) -> crate::Result<Self> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            #[serde(default = "bytes_kind")]
+            kind: ExtractInputKind,
+            bytes: Option<serde::de::IgnoredAny>,
+            uri: Option<serde::de::IgnoredAny>,
+            mime_type: Option<String>,
+            filename: Option<String>,
+            config: Option<super::FileExtractionConfig>,
+            #[serde(default)]
+            use_layout_for_markdown: Option<bool>,
+        }
+
+        fn bytes_kind() -> ExtractInputKind {
+            ExtractInputKind::Bytes
+        }
+
+        let metadata: Metadata = serde_json::from_str(&metadata_json)?;
+        if metadata.kind != ExtractInputKind::Bytes {
+            return Err(crate::XbergError::validation(
+                "extract input metadata kind must be bytes",
+            ));
+        }
+        if metadata.uri.is_some() {
+            return Err(crate::XbergError::validation("extract input metadata must omit uri"));
+        }
+        if metadata.bytes.is_some() {
+            return Err(crate::XbergError::validation("extract input metadata must omit bytes"));
+        }
+        Ok(Self {
+            kind: ExtractInputKind::Bytes,
+            bytes: Some(bytes.into()),
+            uri: None,
+            mime_type: metadata.mime_type,
+            filename: metadata.filename,
+            config: metadata.config,
+            use_layout_for_markdown: metadata.use_layout_for_markdown,
+        })
+    }
+
+    /// Build a URI input from a local path, `file://` URI, or HTTP(S) URL.
+    pub fn from_uri(uri: impl Into<String>) -> Self {
+        Self {
+            kind: ExtractInputKind::Uri,
+            uri: Some(uri.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// An extraction input with additional per-input options.
+///
+/// The contained input retains its existing file overrides and its own
+/// [`ExtractInput::use_layout_for_markdown`]. An omitted wrapper layout option
+/// inherits the nested input's option (or the batch setting when both are omitted);
+/// an explicit wrapper boolean overrides it for this input.
+/// Construct with [`Self::new`] or [`Default`] to allow future options to be added.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[expect(
+    clippy::manual_non_exhaustive,
+    reason = "Alef requires a private field for Default-based Dart/PHP construction"
+)]
+pub struct ExtractInputWithOptions {
+    /// The bytes or URI input, including its existing file overrides.
+    pub input: ExtractInput,
+    /// Override the existing native PDF layout setting for this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_layout_for_markdown: Option<bool>,
+    /// Extract up to this many physical pages (including blank pages) of a PDF input. Must be positive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_page_limit: Option<i64>,
+    #[serde(skip)]
+    _private: (),
+}
+
+impl ExtractInputWithOptions {
+    /// Wrap an input while inheriting the batch's layout setting.
+    pub const fn new(input: ExtractInput) -> Self {
+        Self {
+            input,
+            use_layout_for_markdown: None,
+            pdf_page_limit: None,
+            _private: (),
+        }
+    }
+}
+
+/// Non-fatal per-input extraction error captured by [`ExtractionResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+pub struct ExtractionErrorItem {
+    /// Input index in the original request.
+    pub index: usize,
+    /// Stable numeric error code.
+    pub code: u32,
+    /// Stable snake_case error kind.
+    pub error_type: String,
+    /// Best-effort source identifier.
+    pub source: String,
+    /// Error message.
+    pub message: String,
+}
+
+/// Summary for a unified extraction call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+pub struct ExtractionSummary {
+    /// Number of inputs submitted by the caller.
+    pub inputs: usize,
+    /// Number of extraction results produced.
+    pub results: usize,
+    /// Number of per-input errors.
+    pub errors: usize,
+    /// Number of URI inputs that resolved to remote HTTP(S) URLs.
+    pub remote_urls: usize,
+    /// Number of HTML pages crawled or scraped.
+    pub pages_crawled: usize,
+    /// Number of downloaded non-HTML documents extracted from URLs.
+    pub documents_downloaded: usize,
+}
+
+/// Unified extraction result envelope.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+pub struct ExtractionResult {
+    /// Extracted documents in discovery order.
+    pub results: Vec<ExtractedDocument>,
+    /// Non-fatal per-input errors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ExtractionErrorItem>,
+    /// Aggregate counts for the operation.
+    pub summary: ExtractionSummary,
+    /// Final URLs reached after redirects during URL ingestion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crawl_final_urls: Vec<String>,
+    /// Total redirects followed while fetching or crawling URLs.
+    #[serde(default, skip_serializing_if = "crate::core::config::extraction::types::is_zero")]
+    pub crawl_redirect_count: usize,
+    /// Unique normalized URLs discovered by crawls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crawl_unique_normalized_urls: Vec<String>,
+}
+
+impl ExtractionResult {
+    /// Build an output containing one successful result.
+    pub fn single(result: ExtractedDocument) -> Self {
+        Self {
+            results: vec![result],
+            summary: ExtractionSummary {
+                inputs: 1,
+                results: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn refresh_counts(&mut self) {
+        self.summary.results = self.results.len();
+        self.summary.errors = self.errors.len();
+    }
+}
+
+pub(crate) fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// URL extraction mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UrlExtractionMode {
+    /// Classify HTTP(S) resources after fetch.
+    #[default]
+    Auto,
+    /// Treat the URI as a single remote document/page.
+    Document,
+    /// Crawl from the seed URI and extract discovered pages/documents.
+    Crawl,
+}
+
+/// URL ingestion and crawl configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct UrlExtractionConfig {
+    /// URL extraction mode.
+    pub mode: UrlExtractionMode,
+    /// Crawlberg crawl configuration used for HTTP(S) URL extraction.
+    #[cfg(any(feature = "url-ingestion", feature = "url-config-types"))]
+    #[cfg_attr(feature = "api", schema(value_type = serde_json::Value))]
+    pub crawl: crawlberg::CrawlConfig,
+    /// Optional regex filter for document-discovered URLs.
+    pub document_url_pattern: Option<String>,
+    /// Maximum URLs to follow per extraction result.
+    pub max_document_urls_per_result: Option<u32>,
+    /// Maximum URLs followed across the whole extraction call.
+    pub max_total_urls: Option<u32>,
+    /// Allow bare local filesystem path inputs.
+    pub allow_local_file_inputs: bool,
+    /// Allow local `file://` URI inputs.
+    pub allow_file_uris: bool,
+}
+
+impl Default for UrlExtractionConfig {
+    fn default() -> Self {
+        Self {
+            mode: UrlExtractionMode::Auto,
+            #[cfg(any(feature = "url-ingestion", feature = "url-config-types"))]
+            crawl: UrlExtractionConfig::default_xberg_crawl_config(),
+            document_url_pattern: None,
+            max_document_urls_per_result: Some(100),
+            max_total_urls: Some(1_000),
+            allow_local_file_inputs: true,
+            allow_file_uris: true,
+        }
+    }
+}
+
+#[cfg(any(feature = "url-ingestion", feature = "url-config-types"))]
+impl UrlExtractionConfig {
+    /// Default [`Self::crawl`] policy.
+    ///
+    /// Public and on the type rather than a free private `fn` because generated bindings
+    /// have to call it to reproduce the default, and a private one is out of their reach.
+    pub fn default_xberg_crawl_config() -> crawlberg::CrawlConfig {
+        crawlberg::CrawlConfig {
+            max_depth: Some(1),
+            max_pages: Some(100),
+            max_concurrent: Some(10),
+            respect_robots_txt: true,
+            soft_http_errors: true,
+            stay_on_domain: true,
+            allow_subdomains: true,
+            document_url_depth: Some(1),
+            ..Default::default()
+        }
+    }
+}
+
+/// Per-page embedded PDF image policy for pages with a usable native text layer.
+///
+/// Applies only to embedded image extraction and output and the OCR of those extracted
+/// images. Page rasters, layout and vision inputs, and pages without a usable native text
+/// layer (scanned or image-only pages) keep their existing behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "alef-meta", alef(since = "2.0.0"))]
+#[serde(rename_all = "snake_case")]
+pub enum TextLayerImagePolicy {
+    /// Extract embedded images on every page (default; existing behavior).
+    #[default]
+    Extract,
+    /// Skip embedded image extraction, placeholders and image OCR on text-layer pages.
+    Skip,
+    /// Extract embedded images on text-layer pages downscaled to fit the configured bound.
+    Downscale,
+}
+
+/// Image extraction configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "super::wire::ImageExtractionConfigWire")]
+pub struct ImageExtractionConfig {
+    /// Extract images from documents
+    #[serde(default = "default_true")]
+    pub extract_images: bool,
+
+    /// Target DPI for image normalization. `None` leaves it unset: 300.
+    #[serde(default)]
+    pub target_dpi: Option<i32>,
+
+    /// Maximum dimension for images (width or height). `None` leaves it unset: 4096.
+    #[serde(default)]
+    pub max_image_dimension: Option<i32>,
+
+    /// Whether to inject image reference placeholders into markdown output.
+    /// When `true` (default), image references like `![Image 1](embedded:p1_i0)`
+    /// are appended to the markdown. Set to `false` to extract images as data
+    /// without polluting the markdown output.
+    #[serde(default = "default_true")]
+    pub inject_placeholders: bool,
+
+    /// Automatically adjust DPI based on image content. `None` leaves it unset: `true`.
+    #[serde(default)]
+    pub auto_adjust_dpi: Option<bool>,
+
+    /// Minimum DPI threshold. `None` leaves it unset: 72.
+    #[serde(default)]
+    pub min_dpi: Option<i32>,
+
+    /// Maximum DPI threshold. `None` leaves it unset: 600.
+    #[serde(default)]
+    pub max_dpi: Option<i32>,
+
+    /// Maximum number of image objects to extract per PDF page.
+    ///
+    /// Some PDFs (e.g. technical diagrams stored as thousands of raster fragments)
+    /// can trigger extremely long or indefinite extraction times when every image
+    /// object on a dense page is decoded individually via the PDF extractor. Setting this
+    /// limit causes xberg to stop collecting individual images once the count
+    /// per page reaches the cap and emit a warning instead.
+    ///
+    /// `None` (default) means no limit — all images are extracted.
+    #[serde(default)]
+    pub max_images_per_page: Option<u32>,
+
+    /// When `true`, extracted images are classified by kind and grouped
+    /// into clusters where they appear to belong to one figure.
+    /// Defaults to `false` — opt in explicitly to avoid unexpected ML overhead.
+    #[serde(default)]
+    pub classify: bool,
+
+    /// When `true`, full-page renders produced during OCR preprocessing are captured
+    /// and returned as `ImageKind::PageRaster` entries in `ExtractedDocument.images`.
+    ///
+    /// **PDF + OCR only.** No rasters are captured for non-PDF inputs or when the
+    /// document-level OCR bypass is active (whole-document backend). When OCR is
+    /// enabled and this flag is set but the active backend skips per-page rendering,
+    /// a `ProcessingWarning` is emitted in `ExtractedDocument.processing_warnings`.
+    ///
+    /// Defaults to `false`. Enable when downstream consumers need page thumbnails
+    /// (e.g. citation previews, visual grounding).
+    #[serde(default)]
+    pub include_page_rasters: bool,
+
+    /// Run OCR on extracted images and include the recognized text in the document content.
+    ///
+    /// When `true` (default) and `ExtractionConfig.ocr` is configured, extracted images
+    /// are processed with the configured OCR backend. Set to `false` to extract images
+    /// without OCR processing, even when OCR is enabled.
+    #[serde(default = "default_true")]
+    pub run_ocr_on_images: bool,
+
+    /// When `true`, image OCR results are rendered as plain text without the
+    /// `![...](...)` markdown placeholder. Only takes effect when `run_ocr_on_images`
+    /// is also `true`.
+    #[serde(default)]
+    pub ocr_text_only: bool,
+
+    /// Append the OCR text of an image after its placeholder in Markdown and HTML output.
+    ///
+    /// When `true` (default), the text that `run_ocr_on_images` recognizes follows the
+    /// placeholder. Set to `false` to show the placeholder alone. Plain and Djot output
+    /// hold the text with either value. Has no effect when `ocr_text_only` is `true`.
+    #[serde(default = "default_true")]
+    pub append_ocr_text: bool,
+
+    /// Target format for re-encoding extracted images.
+    ///
+    /// When set to anything other than `Native`, each extracted image is
+    /// re-encoded to the requested format before being returned. This lets
+    /// callers receive uniform output without duplicating encode logic
+    /// downstream.
+    ///
+    /// Defaults to `Native` — no re-encode pass is performed and
+    /// `ExtractedImage.format` reflects the source extractor's output.
+    #[serde(default)]
+    pub output_format: ImageOutputFormat,
+
+    /// SVG-specific knobs for the image-encode pipeline.
+    ///
+    /// Controls sanitization and rasterization DPI when the source or output
+    /// format is SVG.  Only available when the `svg` feature is active.
+    #[cfg(feature = "svg")]
+    #[serde(default)]
+    pub svg: SvgOptions,
+
+    /// Per-page policy for embedded PDF images on pages whose native text layer is usable.
+    ///
+    /// A page without a usable native text layer (a scanned, garbled, implausible or forced-OCR
+    /// page) keeps the existing extraction behavior so its images remain available to OCR,
+    /// regardless of this setting. The policy only governs embedded image extraction/output and
+    /// the OCR of those extracted images; page rasters and layout/vision inputs are never skipped.
+    ///
+    /// Added after the existing fields so the Rust struct and generated record/struct layouts
+    /// append it. Generated positional constructors that group non-optional fields first may place
+    /// it before optional fields; pass optional arguments by keyword in those languages.
+    /// Defaults to [`TextLayerImagePolicy::Extract`] — existing behavior is unchanged.
+    #[serde(default)]
+    #[cfg_attr(feature = "alef-meta", alef(since = "2.0.0"))]
+    pub text_layer_image_policy: TextLayerImagePolicy,
+
+    /// Maximum width or height in pixels for embedded PDF images extracted from pages with a
+    /// usable native text layer when [`text_layer_image_policy`](Self::text_layer_image_policy)
+    /// is [`TextLayerImagePolicy::Downscale`].
+    ///
+    /// When `None`, `max_image_dimension` is used when set, otherwise the default 4096 px bound.
+    /// Must be greater than zero.
+    #[serde(default)]
+    #[cfg_attr(feature = "alef-meta", alef(since = "2.0.0"))]
+    pub text_layer_max_image_dimension: Option<u32>,
+}
+
+/// Token reduction configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenReductionOptions {
+    /// Reduction mode: "off", "light", "moderate", "aggressive", "maximum"
+    #[serde(default = "default_reduction_mode")]
+    pub mode: String,
+
+    /// Preserve important words (capitalized, technical terms)
+    #[serde(default = "default_true")]
+    pub preserve_important_words: bool,
+}
+
+/// Language detection configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanguageDetectionConfig {
+    /// Enable language detection
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Minimum confidence threshold (0.0-1.0)
+    #[serde(default = "default_confidence")]
+    pub min_confidence: f64,
+
+    /// Detect multiple languages in the document
+    #[serde(default)]
+    pub detect_multiple: bool,
+}
+
+impl ImageExtractionConfig {
+    /// Bound applied to embedded images on text-layer pages when the policy is `downscale`.
+    ///
+    /// A text-layer-specific bound wins; otherwise the existing `max_image_dimension` bound is
+    /// used, falling back to its documented default of 4096 pixels.
+    pub(crate) fn effective_text_layer_max_image_dimension(&self) -> u32 {
+        self.text_layer_max_image_dimension
+            .filter(|&value| value > 0)
+            .or_else(|| {
+                self.max_image_dimension
+                    .filter(|&value| value > 0)
+                    .and_then(|value| u32::try_from(value).ok())
+            })
+            .unwrap_or(4096)
+    }
+}
+
+impl Default for ImageExtractionConfig {
+    fn default() -> Self {
+        Self {
+            extract_images: true,
+            target_dpi: None,
+            max_image_dimension: None,
+            inject_placeholders: true,
+            auto_adjust_dpi: None,
+            min_dpi: None,
+            max_dpi: None,
+            max_images_per_page: None,
+            classify: false,
+            include_page_rasters: false,
+            run_ocr_on_images: true,
+            ocr_text_only: false,
+            append_ocr_text: true,
+            output_format: ImageOutputFormat::Native,
+            #[cfg(feature = "svg")]
+            svg: SvgOptions::default(),
+            text_layer_image_policy: TextLayerImagePolicy::Extract,
+            text_layer_max_image_dimension: None,
+        }
+    }
+}
+
+impl Default for TokenReductionOptions {
+    fn default() -> Self {
+        Self {
+            mode: default_reduction_mode(),
+            preserve_important_words: true,
+        }
+    }
+}
+
+impl Default for LanguageDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_confidence: 0.8,
+            detect_multiple: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_reduction_mode() -> String {
+    "off".to_string()
+}
+
+fn default_confidence() -> f64 {
+    0.8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn test_image_extraction_config_default_booleans() {
+        let cfg = ImageExtractionConfig::default();
+        assert!(cfg.extract_images, "extract_images must default to true");
+        assert!(cfg.inject_placeholders, "inject_placeholders must default to true");
+        assert!(!cfg.classify, "classify must default to false (#1116)");
+        assert_eq!(cfg.auto_adjust_dpi, None);
+        assert_eq!(cfg.target_dpi, None);
+        assert_eq!(cfg.max_image_dimension, None);
+        assert_eq!(cfg.min_dpi, None);
+        assert_eq!(cfg.max_dpi, None);
+    }
+
+    #[test]
+    fn test_image_extraction_config_defaults() {
+        let cfg = ImageExtractionConfig::default();
+        assert!(cfg.run_ocr_on_images, "run_ocr_on_images must default to true");
+    }
+
+    #[test]
+    fn test_image_extraction_config_explicit_false_disables_placeholders() {
+        let cfg = ImageExtractionConfig {
+            inject_placeholders: false,
+            ..ImageExtractionConfig::default()
+        };
+        assert!(!cfg.inject_placeholders);
+        assert!(cfg.extract_images);
+    }
+
+    #[test]
+    fn test_image_extraction_config_explicit_false_disables_classify() {
+        let cfg = ImageExtractionConfig {
+            classify: false,
+            ..ImageExtractionConfig::default()
+        };
+        assert!(!cfg.classify);
+        assert!(cfg.extract_images);
+    }
+
+    #[test]
+    fn test_image_extraction_config_absent_json_fields_get_canonical_defaults() {
+        let json = r#"{"extract_images": true}"#;
+        let cfg: ImageExtractionConfig = serde_json::from_str(json).unwrap();
+        assert!(
+            cfg.inject_placeholders,
+            "absent inject_placeholders must deserialize to true"
+        );
+        assert_eq!(cfg.auto_adjust_dpi, None);
+        assert_eq!(cfg.target_dpi, None);
+    }
+
+    #[test]
+    fn test_image_extraction_config_dpi_fields_keep_an_explicit_default_value() {
+        let cfg: ImageExtractionConfig =
+            serde_json::from_str(r#"{"target_dpi": 300, "auto_adjust_dpi": true}"#).unwrap();
+        assert_eq!(cfg.target_dpi, Some(300));
+        assert_eq!(cfg.auto_adjust_dpi, Some(true));
+        assert_eq!(cfg.max_dpi, None);
+    }
+
+    #[test]
+    fn test_max_images_per_page_defaults_none() {
+        let config = ImageExtractionConfig::default();
+        assert_eq!(config.max_images_per_page, None);
+    }
+
+    #[test]
+    fn test_max_images_per_page_serializes_as_null_when_none() {
+        let config = ImageExtractionConfig::default();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"max_images_per_page\":null"));
+    }
+
+    #[test]
+    fn test_max_images_per_page_roundtrips_via_json() {
+        let config = ImageExtractionConfig {
+            max_images_per_page: Some(50),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let back: ImageExtractionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.max_images_per_page, Some(50));
+    }
+
+    /// Regression test for issue #766: missing field in JSON must not break
+    /// deserialization (backwards-compat — existing configs without this key
+    /// must still deserialize cleanly).
+    #[test]
+    fn test_max_images_per_page_absent_in_json_deserializes_as_none() {
+        let json = r#"{"extract_images":true,"target_dpi":300,"max_image_dimension":4096,
+                       "inject_placeholders":true,"auto_adjust_dpi":true,
+                       "min_dpi":72,"max_dpi":600}"#;
+        let config: ImageExtractionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.max_images_per_page, None);
+    }
+
+    #[test]
+    fn test_include_page_rasters_defaults_false() {
+        let config = ImageExtractionConfig::default();
+        assert!(
+            !config.include_page_rasters,
+            "include_page_rasters must default to false"
+        );
+    }
+
+    #[test]
+    fn test_include_page_rasters_absent_in_json_deserializes_as_false() {
+        let json = r#"{"extract_images":true,"target_dpi":300,"max_image_dimension":4096,
+                       "inject_placeholders":true,"auto_adjust_dpi":true,
+                       "min_dpi":72,"max_dpi":600}"#;
+        let config: ImageExtractionConfig = serde_json::from_str(json).unwrap();
+        assert!(
+            !config.include_page_rasters,
+            "absent include_page_rasters must deserialize to false (backward compat)"
+        );
+    }
+
+    #[test]
+    fn test_include_page_rasters_roundtrips_via_json() {
+        let config = ImageExtractionConfig {
+            include_page_rasters: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let back: ImageExtractionConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.include_page_rasters);
+    }
+
+    #[test]
+    fn test_text_layer_image_policy_defaults_to_extract() {
+        let config = ImageExtractionConfig::default();
+        assert_eq!(config.text_layer_image_policy, TextLayerImagePolicy::Extract);
+        assert_eq!(config.text_layer_max_image_dimension, None);
+        assert_eq!(
+            config.effective_text_layer_max_image_dimension(),
+            4096,
+            "the default downscale bound falls back to the documented max_image_dimension default"
+        );
+    }
+
+    #[test]
+    fn test_text_layer_image_policy_roundtrips_and_is_snake_case() {
+        for (policy, wire) in [
+            (TextLayerImagePolicy::Extract, "extract"),
+            (TextLayerImagePolicy::Skip, "skip"),
+            (TextLayerImagePolicy::Downscale, "downscale"),
+        ] {
+            let config = ImageExtractionConfig {
+                text_layer_image_policy: policy,
+                text_layer_max_image_dimension: Some(512),
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json.get("text_layer_image_policy").and_then(|v| v.as_str()), Some(wire));
+            assert_eq!(
+                json.get("text_layer_max_image_dimension").and_then(|v| v.as_u64()),
+                Some(512)
+            );
+            let back: ImageExtractionConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(back.text_layer_image_policy, policy);
+            assert_eq!(back.text_layer_max_image_dimension, Some(512));
+        }
+    }
+
+    #[test]
+    fn test_text_layer_image_policy_rejects_unknown_value() {
+        let error = serde_json::from_str::<ImageExtractionConfig>(
+            r#"{"extract_images":true,"text_layer_image_policy":"delete"}"#,
+        )
+        .expect_err("unknown policy values must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("delete"), "{message}");
+        assert!(
+            message.contains("extract") && message.contains("skip") && message.contains("downscale"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_text_layer_image_policy_fields_are_optional_for_backwards_compat() {
+        let config: ImageExtractionConfig = serde_json::from_str(r#"{"extract_images":true}"#).unwrap();
+        assert_eq!(config.text_layer_image_policy, TextLayerImagePolicy::Extract);
+        assert_eq!(config.text_layer_max_image_dimension, None);
+    }
+
+    #[test]
+    fn test_text_layer_max_image_dimension_falls_back_to_max_image_dimension() {
+        let config = ImageExtractionConfig {
+            max_image_dimension: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(config.effective_text_layer_max_image_dimension(), 2048);
+        let explicit = ImageExtractionConfig {
+            max_image_dimension: Some(2048),
+            text_layer_max_image_dimension: Some(512),
+            ..Default::default()
+        };
+        assert_eq!(explicit.effective_text_layer_max_image_dimension(), 512);
+    }
+
+    #[test]
+    fn test_effective_text_layer_max_image_dimension_ignores_nonpositive_bounds() {
+        let zero_max = ImageExtractionConfig {
+            max_image_dimension: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zero_max.effective_text_layer_max_image_dimension(), 4096);
+        let negative_max = ImageExtractionConfig {
+            max_image_dimension: Some(-20),
+            ..Default::default()
+        };
+        assert_eq!(negative_max.effective_text_layer_max_image_dimension(), 4096);
+        let zero_text_layer = ImageExtractionConfig {
+            text_layer_max_image_dimension: Some(0),
+            max_image_dimension: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(zero_text_layer.effective_text_layer_max_image_dimension(), 2048);
+    }
+
+    #[test]
+    fn test_image_output_format_default_is_native() {
+        assert_eq!(ImageOutputFormat::default(), ImageOutputFormat::Native);
+    }
+
+    #[test]
+    fn test_image_extraction_config_default_output_format_is_native() {
+        let cfg = ImageExtractionConfig::default();
+        assert_eq!(cfg.output_format, ImageOutputFormat::Native);
+    }
+
+    #[test]
+    fn test_image_extraction_config_empty_json_gives_native_output_format() {
+        let cfg: ImageExtractionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.output_format, ImageOutputFormat::Native);
+    }
+
+    #[test]
+    fn test_image_extraction_config_ignores_removed_include_data_base64_key() {
+        let cfg: ImageExtractionConfig =
+            serde_json::from_str(r#"{"extract_images":true,"include_data_base64":true,"run_ocr_on_images":false}"#)
+                .unwrap();
+        assert!(cfg.extract_images);
+        assert!(!cfg.run_ocr_on_images);
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert!(json.get("include_data_base64").is_none(), "{json}");
+    }
+
+    #[test]
+    fn test_output_format_native_roundtrips_via_json() {
+        let fmt = ImageOutputFormat::Native;
+        let json = serde_json::to_string(&fmt).unwrap();
+        assert_eq!(json, r#"{"type":"native"}"#);
+        let back: ImageOutputFormat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ImageOutputFormat::Native);
+    }
+
+    #[test]
+    fn test_output_format_png_roundtrips_via_json() {
+        let fmt = ImageOutputFormat::Png;
+        let json = serde_json::to_string(&fmt).unwrap();
+        assert_eq!(json, r#"{"type":"png"}"#);
+        let back: ImageOutputFormat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ImageOutputFormat::Png);
+    }
+
+    #[test]
+    fn test_output_format_jpeg_roundtrips_via_json() {
+        let fmt = ImageOutputFormat::Jpeg { quality: 90 };
+        let json = serde_json::to_string(&fmt).unwrap();
+        let back: ImageOutputFormat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ImageOutputFormat::Jpeg { quality: 90 });
+    }
+
+    #[test]
+    fn test_output_format_jpeg_default_quality_applied_when_field_absent() {
+        let json = r#"{"type":"jpeg"}"#;
+        let fmt: ImageOutputFormat = serde_json::from_str(json).unwrap();
+        assert_eq!(fmt, ImageOutputFormat::Jpeg { quality: 85 });
+    }
+
+    #[test]
+    fn test_output_format_webp_roundtrips_via_json() {
+        let fmt = ImageOutputFormat::Webp { quality: 75 };
+        let json = serde_json::to_string(&fmt).unwrap();
+        let back: ImageOutputFormat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ImageOutputFormat::Webp { quality: 75 });
+    }
+
+    #[test]
+    fn test_output_format_webp_default_quality_applied_when_field_absent() {
+        let json = r#"{"type":"webp"}"#;
+        let fmt: ImageOutputFormat = serde_json::from_str(json).unwrap();
+        assert_eq!(fmt, ImageOutputFormat::Webp { quality: 80 });
+    }
+
+    #[test]
+    fn test_output_format_webp_wire_value_is_lowercase_webp() {
+        let fmt = ImageOutputFormat::Webp { quality: 80 };
+        let json = serde_json::to_string(&fmt).unwrap();
+        assert_eq!(json, r#"{"type":"webp","quality":80}"#);
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn test_output_format_heif_roundtrips_via_json() {
+        let fmt = ImageOutputFormat::Heif { quality: 70 };
+        let json = serde_json::to_string(&fmt).unwrap();
+        let back: ImageOutputFormat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ImageOutputFormat::Heif { quality: 70 });
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn test_output_format_heif_default_quality_applied_when_field_absent() {
+        let json = r#"{"type":"heif"}"#;
+        let fmt: ImageOutputFormat = serde_json::from_str(json).unwrap();
+        assert_eq!(fmt, ImageOutputFormat::Heif { quality: 80 });
+    }
+
+    #[test]
+    fn test_output_format_in_image_extraction_config_roundtrips_via_json() {
+        let config = ImageExtractionConfig {
+            output_format: ImageOutputFormat::Jpeg { quality: 92 },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let back: ImageExtractionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.output_format, ImageOutputFormat::Jpeg { quality: 92 });
+    }
+
+    #[test]
+    fn image_output_format_rejects_unknown_fields_for_every_variant_shape() {
+        for json in [
+            r#"{"type":"native","unexpected_quality":90}"#,
+            r#"{"type":"jpeg","quality":90,"unexpected_quality":90}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ImageOutputFormat>(json).is_err(),
+                "unknown field must be rejected: {json}"
+            );
+        }
+    }
+    #[test]
+    fn extract_input_from_bytes_accepts_vec_slice_and_bytes() {
+        let vec_input = ExtractInput::from_bytes(b"vec".to_vec(), "text/plain", Some("v.txt".into()));
+        let slice_input = ExtractInput::from_bytes(b"slice".as_slice(), "text/plain", None);
+        let shared = Bytes::from_static(b"shared");
+        let bytes_input = ExtractInput::from_bytes(shared.clone(), "text/plain", None);
+
+        assert_eq!(vec_input.bytes.as_deref(), Some(b"vec".as_slice()));
+        assert_eq!(slice_input.bytes.as_deref(), Some(b"slice".as_slice()));
+        assert_eq!(bytes_input.bytes.as_deref(), Some(b"shared".as_slice()));
+    }
+
+    #[test]
+    fn extract_input_bytes_round_trip_and_reads_1x_int_array_and_base64() {
+        let input = ExtractInput {
+            config: Some(super::super::FileExtractionConfig {
+                ocr_mode: Some(crate::core::config::OcrMode::Force),
+                ..Default::default()
+            }),
+            use_layout_for_markdown: Some(true),
+            ..ExtractInput::from_bytes(vec![0, 1, 255], "application/octet-stream", Some("f.bin".into()))
+        };
+
+        let encoded = serde_json::to_value(&input).expect("ExtractInput serializes");
+        assert_eq!(encoded.get("bytes"), Some(&serde_json::json!([0, 1, 255])));
+        assert_eq!(encoded.get("use_layout_for_markdown"), Some(&serde_json::json!(true)));
+
+        let decoded: ExtractInput = serde_json::from_value(encoded).expect("ExtractInput round-trips");
+        assert_eq!(decoded.bytes.as_deref(), Some([0, 1, 255].as_slice()));
+        assert_eq!(decoded.use_layout_for_markdown, Some(true));
+        assert!(decoded.config.and_then(|config| config.ocr_mode).is_some());
+
+        let legacy: ExtractInput = serde_json::from_value(serde_json::json!({
+            "kind": "bytes",
+            "bytes": [1, 2, 3],
+            "mime_type": "text/plain",
+            "config": {"ocr_mode": {"mode": "force"}},
+            "use_layout_for_markdown": false
+        }))
+        .expect("1.x integer-array bytes input parses");
+        assert_eq!(legacy.bytes.as_deref(), Some([1, 2, 3].as_slice()));
+        assert_eq!(legacy.use_layout_for_markdown, Some(false));
+        assert!(legacy.config.and_then(|config| config.ocr_mode).is_some());
+
+        let base64: ExtractInput = serde_json::from_value(serde_json::json!({
+            "kind": "bytes",
+            "bytes": "AQID",
+            "mime_type": "text/plain"
+        }))
+        .expect("base64 bytes input parses");
+        assert_eq!(base64.bytes.as_deref(), Some([1, 2, 3].as_slice()));
+
+        assert!(
+            serde_json::from_value::<ExtractInput>(serde_json::json!({
+                "kind": "bytes",
+                "bytes": "***not-base64***"
+            }))
+            .is_err(),
+            "invalid base64 must be rejected"
+        );
+    }
+
+    #[test]
+    fn extract_input_omitted_layout_option_stays_omitted_on_serialize() {
+        let input = ExtractInput::from_bytes(b"fixture".to_vec(), "text/plain", None);
+        assert_eq!(input.use_layout_for_markdown, None);
+        let encoded = serde_json::to_value(&input).expect("ExtractInput serializes");
+        assert!(encoded.get("use_layout_for_markdown").is_none());
+        let decoded: ExtractInput = serde_json::from_value(encoded).expect("ExtractInput round-trips");
+        assert_eq!(decoded.use_layout_for_markdown, None);
+    }
+
+    #[test]
+    fn extract_input_from_json_with_bytes_reads_layout_and_config() {
+        let input = ExtractInput::from_json_with_bytes(
+            b"payload".to_vec(),
+            r#"{"kind":"bytes","filename":"p.txt","mime_type":"text/plain","use_layout_for_markdown":true,"config":{"ocr_mode":{"mode":"force"}}}"#.to_string(),
+        )
+        .expect("metadata with layout and config parses");
+        assert_eq!(input.bytes.as_deref(), Some(b"payload".as_slice()));
+        assert_eq!(input.filename.as_deref(), Some("p.txt"));
+        assert_eq!(input.use_layout_for_markdown, Some(true));
+        assert!(input.config.and_then(|config| config.ocr_mode).is_some());
+
+        let from_vec = ExtractInput::from_json_with_bytes(b"payload".to_vec(), r#"{"kind":"bytes"}"#.to_string())
+            .expect("Vec<u8> metadata parses");
+        assert_eq!(from_vec.bytes.as_deref(), Some(b"payload".as_slice()));
+        assert_eq!(from_vec.use_layout_for_markdown, None);
+    }
+}

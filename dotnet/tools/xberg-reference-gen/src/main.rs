@@ -269,7 +269,9 @@ async fn generate(path: &Path, rel: &str) -> Result<ReferenceOutput, String> {
                     if *name == "plain" {
                         extraction_method = doc.extraction_method.map(|m| m.as_str().to_string());
                         metadata = serde_json::to_value(&doc.metadata).ok().map(|m| normalize_metadata(m, rel));
-                        tables = serde_json::to_value(&doc.tables).ok();
+                        // Upstream shares its tables as `Arc<Table>`, which serde does not serialize by itself.
+                        let shared: Vec<&xberg::Table> = doc.tables.iter().map(|t| t.as_ref()).collect();
+                        tables = serde_json::to_value(&shared).ok();
                         detected_languages = doc.detected_languages.clone();
                     }
                 } else {

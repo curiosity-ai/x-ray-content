@@ -1,0 +1,891 @@
+//! Structured data extraction (JSON, JSONL, YAML, TOML).
+//!
+//! Parses structured data formats and extracts text content while preserving
+//! schema information and metadata.
+//!
+//! # Supported Formats
+//!
+//! - **JSON**: Using `serde_json` with schema extraction
+//! - **JSONL/NDJSON**: Line-delimited JSON, parsed per-line via `serde_json`
+//! - **YAML**: Using `yaml_serde`
+//! - **TOML**: Using `toml`
+//!
+//! # Features
+//!
+//! - **Text extraction**: Identifies text fields by common keywords (title, description, etc.)
+//! - **Schema extraction**: Optional JSON schema generation
+//! - **Depth limiting**: Prevents stack overflow on deeply nested data
+//! - **Flattening**: Converts nested structures to flat text representation
+//!
+//! # Example
+//!
+//! ```ignore
+//! use xberg::extraction::structured::parse_json;
+//!
+//! # fn example() -> xberg::Result<()> {
+//! let json = br#"{"title": "Example", "description": "Test document"}"#;
+//! let result = parse_json(json, None)?;
+//!
+//! assert!(result.content.contains("Example"));
+//! assert!(result.content.contains("Test document"));
+//! # Ok(())
+//! # }
+//! ```
+use crate::error::{Result, XbergError};
+use crate::text::utf8_validation;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+/// Result of parsing a structured data file (JSON, JSONL, YAML, or TOML).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuredDataResult {
+    /// The extracted text content, formatted for readability.
+    pub content: String,
+    /// The source format identifier (e.g. `"json"`, `"yaml"`, `"toml"`).
+    pub format: Cow<'static, str>,
+    /// Parser metadata; holds `json_schema` when schema extraction is enabled.
+    pub metadata: HashMap<String, String>,
+    /// Number of string fields classified as text-bearing.
+    pub text_field_count: usize,
+    /// The parsed document as a canonical `serde_json::Value` tree. ~keep
+    /// Successful parsing stores `Some`; TOML dates and times are represented
+    /// as their canonical TOML text strings.
+    pub value: Option<serde_json::Value>,
+}
+
+/// Configuration options for JSON extraction behaviour.
+#[cfg_attr(alef, alef(skip))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonExtractionConfig {
+    /// When `true`, a JSON schema summary is generated and stored in metadata.
+    pub extract_schema: bool,
+    /// Maximum object/array nesting depth before extraction stops recursing.
+    pub max_depth: usize,
+    /// Maximum number of array items to process per array node.
+    pub array_item_limit: usize,
+    /// When `true`, nested objects are walked. When `false`, nested objects are
+    /// skipped when counting text fields.
+    pub flatten_nested_objects: bool,
+    /// Additional field-name patterns (exact match, case-insensitive) treated as text fields.
+    pub custom_text_field_patterns: Vec<String>,
+}
+
+impl Default for JsonExtractionConfig {
+    fn default() -> Self {
+        Self {
+            extract_schema: false,
+            max_depth: 20,
+            array_item_limit: 500,
+            flatten_nested_objects: true,
+            custom_text_field_patterns: Vec::new(),
+        }
+    }
+}
+
+const TEXT_FIELD_KEYWORDS: &[&str] = &[
+    "title",
+    "name",
+    "subject",
+    "description",
+    "content",
+    "body",
+    "text",
+    "message",
+    "payload",
+    "data",
+    "properties",
+    "metadata",
+    "value",
+    "result",
+    "summary",
+    "label",
+    "comment",
+    "note",
+    "info",
+    "spec",
+    "status",
+    "kind",
+    "type",
+    "key",
+    "id",
+    "url",
+    "path",
+    "author",
+    "email",
+    "address",
+    "version",
+    "tag",
+    "category",
+    "caption",
+    "heading",
+    "abstract",
+    "readme",
+    "changelog",
+    "license",
+];
+
+pub(crate) fn parse_json(data: &[u8], config: Option<JsonExtractionConfig>) -> Result<StructuredDataResult> {
+    parse_json_rendering(data, config, true)
+}
+
+/// [`parse_json`] without the pretty-printed `content` for roots the document builder walks (object,
+/// non-empty array) when `render_content` is off.
+pub(crate) fn parse_json_rendering(
+    data: &[u8],
+    config: Option<JsonExtractionConfig>,
+    render_content: bool,
+) -> Result<StructuredDataResult> {
+    let config = config.unwrap_or_default();
+
+    let value: serde_json::Value =
+        serde_json::from_slice(data).map_err(|e| XbergError::parsing(format!("Failed to parse JSON: {}", e)))?;
+
+    let mut metadata = HashMap::new();
+    let mut text_field_count = 0usize;
+
+    if config.extract_schema {
+        let mut path_buf = String::new();
+        if let Ok(schema_json) = serde_json::to_string(&extract_json_schema(&value, &mut path_buf, 0, &config)) {
+            metadata.insert("json_schema".to_string(), schema_json);
+        }
+    }
+
+    let mut path_buf = String::new();
+    extract_from_json_value(&value, &mut path_buf, &config, &mut text_field_count);
+    let walked_by_builder = match &value {
+        serde_json::Value::Object(_) => true,
+        serde_json::Value::Array(items) => !items.is_empty(),
+        _ => false,
+    };
+    let content = if render_content || !walked_by_builder {
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| String::from_utf8_lossy(data).to_string())
+    } else {
+        String::new()
+    };
+
+    Ok(StructuredDataResult {
+        content,
+        format: Cow::Borrowed("json"),
+        metadata,
+        text_field_count,
+        value: Some(value),
+    })
+}
+
+fn extract_json_schema(
+    value: &serde_json::Value,
+    path: &mut String,
+    depth: usize,
+    config: &JsonExtractionConfig,
+) -> serde_json::Value {
+    if depth >= config.max_depth {
+        return serde_json::json!({"max_depth_reached": true});
+    }
+
+    match value {
+        serde_json::Value::Null => serde_json::json!({"type": "null"}),
+        serde_json::Value::Bool(_) => serde_json::json!({"type": "bool"}),
+        serde_json::Value::Number(_) => serde_json::json!({"type": "number"}),
+        serde_json::Value::String(_) => serde_json::json!({"type": "string"}),
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                serde_json::json!({"type": "array", "length": 0})
+            } else if arr.len() <= config.array_item_limit {
+                let base_len = path.len();
+                path.push_str("[0]");
+                let items = extract_json_schema(&arr[0], path, depth + 1, config);
+                path.truncate(base_len);
+                serde_json::json!({
+                    "type": "array",
+                    "length": arr.len(),
+                    "items": items
+                })
+            } else {
+                serde_json::json!({
+                    "type": "array",
+                    "length": arr.len(),
+                    "truncated": true,
+                    "items": {"type": "truncated"}
+                })
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            let mut properties = serde_json::Map::new();
+            for (key, val) in obj {
+                let base_len = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+                let schema = extract_json_schema(val, path, depth + 1, config);
+                path.truncate(base_len);
+                properties.insert(key.clone(), schema);
+            }
+            serde_json::json!({"type": "object", "properties": properties})
+        }
+    }
+}
+
+fn extract_from_json_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    path: &mut String,
+    config: &JsonExtractionConfig,
+    text_field_count: &mut usize,
+) {
+    if !config.flatten_nested_objects && !path.is_empty() {
+        return;
+    }
+
+    for (key, val) in obj {
+        let base_len = path.len();
+        if !path.is_empty() {
+            path.push('.');
+        }
+        path.push_str(key);
+        extract_from_json_value(val, path, config, text_field_count);
+        path.truncate(base_len);
+    }
+}
+
+fn extract_from_json_array(
+    arr: &[serde_json::Value],
+    path: &mut String,
+    config: &JsonExtractionConfig,
+    text_field_count: &mut usize,
+) {
+    for (i, item) in arr.iter().enumerate() {
+        let base_len = path.len();
+        if path.is_empty() {
+            path.push_str("item_");
+            path.push_str(&i.to_string());
+        } else {
+            path.push('[');
+            path.push_str(&i.to_string());
+            path.push(']');
+        }
+        extract_from_json_value(item, path, config, text_field_count);
+        path.truncate(base_len);
+    }
+}
+
+fn extract_from_json_value(
+    value: &serde_json::Value,
+    path: &mut String,
+    config: &JsonExtractionConfig,
+    text_field_count: &mut usize,
+) {
+    match value {
+        serde_json::Value::Object(obj) => extract_from_json_object(obj, path, config, text_field_count),
+        serde_json::Value::Array(arr) => extract_from_json_array(arr, path, config, text_field_count),
+        serde_json::Value::String(s)
+            if !s.trim().is_empty() && is_text_field(path, &config.custom_text_field_patterns) =>
+        {
+            *text_field_count += 1;
+        }
+        _ => {}
+    }
+}
+
+fn is_text_field(key: &str, custom_patterns: &[String]) -> bool {
+    let leaf = key.rsplit('.').next().unwrap_or(key);
+    let leaf = if let Some(bracket_pos) = leaf.find('[') {
+        &leaf[..bracket_pos]
+    } else {
+        leaf
+    };
+    let leaf_lower = leaf.to_lowercase();
+
+    for keyword in TEXT_FIELD_KEYWORDS {
+        if leaf_lower == *keyword {
+            return true;
+        }
+    }
+
+    for pattern in custom_patterns {
+        if leaf_lower == pattern.to_lowercase() {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Parse JSONL (newline-delimited JSON) into a structured data result.
+///
+/// Each non-empty line is parsed as an independent JSON value. Blank lines
+/// and whitespace-only lines are skipped. The output is a pretty-printed
+/// JSON array of all parsed objects.
+///
+/// # Errors
+///
+/// Returns an error if any line contains invalid JSON (with 1-based line number)
+/// or if the input is not valid UTF-8.
+///
+/// # Example
+///
+/// ```ignore
+/// use xberg::extraction::structured::parse_jsonl;
+///
+/// # fn example() -> xberg::Result<()> {
+/// let jsonl = b"{\"name\": \"Alice\"}\n{\"name\": \"Bob\"}";
+/// let result = parse_jsonl(jsonl, None)?;
+/// assert!(result.content.contains("Alice"));
+/// assert!(result.content.contains("Bob"));
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(test)]
+pub(crate) fn parse_jsonl(data: &[u8], config: Option<JsonExtractionConfig>) -> Result<StructuredDataResult> {
+    parse_jsonl_rendering(data, config, true)
+}
+
+/// [`parse_jsonl`] with the [`parse_json_rendering`] switch.
+pub(crate) fn parse_jsonl_rendering(
+    data: &[u8],
+    config: Option<JsonExtractionConfig>,
+    render_content: bool,
+) -> Result<StructuredDataResult> {
+    let text =
+        utf8_validation::from_utf8(data).map_err(|e| XbergError::parsing(format!("Invalid UTF-8 in JSONL: {}", e)))?;
+
+    let config = config.unwrap_or_default();
+    let line_count_estimate = memchr::memchr_iter(b'\n', data).count().saturating_add(1);
+    let mut all_objects = Vec::with_capacity(line_count_estimate);
+    let metadata = HashMap::new();
+    let mut text_field_count = 0usize;
+    let mut path_buf = String::new();
+
+    for (line_num, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| XbergError::parsing(format!("Failed to parse JSONL line {}: {}", line_num + 1, e)))?;
+
+        path_buf.clear();
+        extract_from_json_value(&value, &mut path_buf, &config, &mut text_field_count);
+        all_objects.push(value);
+    }
+
+    let array_value = serde_json::Value::Array(all_objects);
+    let content = if render_content || matches!(&array_value, serde_json::Value::Array(items) if items.is_empty()) {
+        serde_json::to_string_pretty(&array_value).expect("serializing Vec<serde_json::Value> to JSON cannot fail")
+    } else {
+        String::new()
+    };
+
+    Ok(StructuredDataResult {
+        content,
+        format: Cow::Borrowed("jsonl"),
+        metadata,
+        text_field_count,
+        value: Some(array_value),
+    })
+}
+
+pub(crate) fn parse_yaml(data: &[u8]) -> Result<StructuredDataResult> {
+    let yaml_str =
+        utf8_validation::from_utf8(data).map_err(|e| XbergError::parsing(format!("Invalid UTF-8 in YAML: {}", e)))?;
+
+    // `yaml_serde::from_str` rejects input containing more than one `---`-separated
+    // document. Kubernetes manifests, Docker Compose bundles, and Ansible playbooks all use
+    // multi-document YAML, so iterate the document stream via `Deserializer` instead
+    // (xberg-io/xberg#167). A single-document input still deserializes to that document's
+    // own value, unchanged from prior behavior; multiple documents are wrapped in an array. ~keep
+    let documents: Vec<serde_json::Value> = yaml_serde::Deserializer::from_str(yaml_str)
+        .map(serde_json::Value::deserialize)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| XbergError::parsing(format!("Failed to parse YAML: {}", e)))?;
+
+    let value = match <[serde_json::Value; 1]>::try_from(documents) {
+        Ok([single]) => single,
+        Err(documents) => serde_json::Value::Array(documents),
+    };
+
+    let metadata = HashMap::new();
+    let mut text_field_count = 0usize;
+
+    let mut path_buf = String::new();
+    extract_from_value(&value, &mut path_buf, &mut text_field_count);
+    let content = yaml_str.to_string();
+
+    Ok(StructuredDataResult {
+        content,
+        format: Cow::Borrowed("yaml"),
+        metadata,
+        text_field_count,
+        value: Some(value),
+    })
+}
+
+fn extract_from_value(value: &serde_json::Value, path: &mut String, text_field_count: &mut usize) {
+    match value {
+        serde_json::Value::String(s) => {
+            if !s.trim().is_empty() && is_text_field(path, &[]) {
+                *text_field_count += 1;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                let base_len = path.len();
+                if path.is_empty() {
+                    path.push_str("item_");
+                    path.push_str(&i.to_string());
+                } else {
+                    path.push('[');
+                    path.push_str(&i.to_string());
+                    path.push(']');
+                }
+                extract_from_value(item, path, text_field_count);
+                path.truncate(base_len);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            for (key, val) in obj {
+                let base_len = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+                extract_from_value(val, path, text_field_count);
+                path.truncate(base_len);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_toml(data: &[u8]) -> Result<StructuredDataResult> {
+    let toml_str =
+        utf8_validation::from_utf8(data).map_err(|e| XbergError::parsing(format!("Invalid UTF-8 in TOML: {}", e)))?;
+
+    let value: toml::Value =
+        toml::from_str(toml_str).map_err(|e| XbergError::parsing(format!("Failed to parse TOML: {}", e)))?;
+
+    let metadata = HashMap::new();
+    let mut text_field_count = 0usize;
+
+    let mut path_buf = String::new();
+    extract_from_toml_value(&value, &mut path_buf, &mut text_field_count);
+    let content = toml_str.to_string();
+
+    // Convert to a canonical `serde_json::Value` so the extractor can render document
+    // structure (headings/lists) the same way as JSON/YAML/JSONL (xberg-io/xberg#155). ~keep
+    let json_value = toml_to_json(&value);
+
+    Ok(StructuredDataResult {
+        content,
+        format: Cow::Borrowed("toml"),
+        metadata,
+        text_field_count,
+        value: Some(json_value),
+    })
+}
+
+/// The TOML document as a `serde_json::Value`, with each date or time as its TOML text, such as
+/// `2025-02-05` or `1979-05-27T07:32:00Z`.
+///
+/// `serde_json::to_value` turned a `toml::Value::Datetime` into
+/// `{"$__toml_private_datetime": "2025-02-05"}`, the marker the `toml` crate uses to carry a
+/// datetime through serde, and the structured renderer printed that key as part of the text. A
+/// float that JSON cannot hold (`nan`, `inf`) becomes `null`, as `serde_json::to_value` made it.
+fn toml_to_json(value: &toml::Value) -> serde_json::Value {
+    match value {
+        toml::Value::String(s) => serde_json::Value::String(s.clone()),
+        toml::Value::Integer(i) => serde_json::Value::from(*i),
+        toml::Value::Float(f) => {
+            serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+        }
+        toml::Value::Boolean(b) => serde_json::Value::Bool(*b),
+        toml::Value::Datetime(d) => serde_json::Value::String(d.to_string()),
+        toml::Value::Array(items) => serde_json::Value::Array(items.iter().map(toml_to_json).collect()),
+        toml::Value::Table(table) => serde_json::Value::Object(
+            table
+                .iter()
+                .map(|(key, value)| (key.clone(), toml_to_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn extract_from_toml_value(value: &toml::Value, path: &mut String, text_field_count: &mut usize) {
+    match value {
+        toml::Value::String(s) => {
+            if !s.trim().is_empty() && is_text_field(path, &[]) {
+                *text_field_count += 1;
+            }
+        }
+        toml::Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                let base_len = path.len();
+                if path.is_empty() {
+                    path.push_str("item_");
+                    path.push_str(&i.to_string());
+                } else {
+                    path.push('[');
+                    path.push_str(&i.to_string());
+                    path.push(']');
+                }
+                extract_from_toml_value(item, path, text_field_count);
+                path.truncate(base_len);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, val) in table {
+                let base_len = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+                extract_from_toml_value(val, path, text_field_count);
+                path.truncate(base_len);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_skip_the_pretty_copy_for_roots_the_document_builder_walks() {
+        let object = parse_json_rendering(br#"{"a": {"b": 1}}"#, None, false).unwrap();
+        assert!(object.content.is_empty());
+        assert!(object.value.is_some());
+        assert_eq!(
+            parse_json(br#"{"a": {"b": 1}}"#, None).unwrap().content,
+            "{\n  \"a\": {\n    \"b\": 1\n  }\n}"
+        );
+
+        let array = parse_json_rendering(b"[1, 2]", None, false).unwrap();
+        assert!(array.content.is_empty());
+
+        assert_eq!(parse_json_rendering(b"42", None, false).unwrap().content, "42");
+    }
+
+    #[test]
+    fn should_skip_the_pretty_copy_for_non_empty_jsonl() {
+        let lines = b"{\"a\": 1}\n{\"a\": 2}\n";
+        assert!(parse_jsonl_rendering(lines, None, false).unwrap().content.is_empty());
+        assert!(!parse_jsonl_rendering(lines, None, true).unwrap().content.is_empty());
+        assert_eq!(parse_jsonl_rendering(b"", None, false).unwrap().content, "[]");
+    }
+
+    #[test]
+    fn test_parse_json_simple() {
+        let json = r#"{"name": "John", "age": 30}"#;
+        let result = parse_json(json.as_bytes(), None).unwrap();
+        assert_eq!(result.format, "json");
+        assert!(result.content.contains("\"name\": \"John\""));
+        assert!(result.content.contains("\"age\": 30"));
+    }
+
+    #[test]
+    fn test_parse_json_nested() {
+        let json = r#"{"user": {"name": "Alice", "email": "alice@example.com"}}"#;
+        let result = parse_json(json.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"name\": \"Alice\""));
+        assert!(result.content.contains("\"email\": \"alice@example.com\""));
+        assert_eq!(result.text_field_count, 2);
+        assert!(result.metadata.is_empty());
+    }
+
+    #[test]
+    fn should_skip_nested_json_objects_when_flattening_is_disabled() {
+        let json = r#"{"user": {"name": "Alice", "email": "alice@example.com"}}"#;
+        let config = JsonExtractionConfig {
+            flatten_nested_objects: false,
+            ..Default::default()
+        };
+
+        let result = parse_json(json.as_bytes(), Some(config)).expect("nested JSON must parse");
+
+        assert_eq!(result.text_field_count, 0);
+    }
+
+    #[test]
+    fn test_parse_json_array() {
+        let json = r#"{"items": ["apple", "banana", "cherry"]}"#;
+        let result = parse_json(json.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"apple\""));
+        assert!(result.content.contains("\"banana\""));
+        assert!(result.content.contains("\"cherry\""));
+    }
+
+    #[test]
+    fn test_parse_json_with_schema() {
+        let json = r#"{"name": "Test", "count": 42}"#;
+        let config = JsonExtractionConfig {
+            extract_schema: true,
+            ..Default::default()
+        };
+        let result = parse_json(json.as_bytes(), Some(config)).unwrap();
+        assert!(result.metadata.contains_key("json_schema"));
+    }
+
+    #[test]
+    fn test_parse_yaml_simple() {
+        let yaml = "name: John\nage: 30";
+        let result = parse_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(result.format, "yaml");
+        assert!(result.content.contains("name: John"));
+        assert!(result.content.contains("age: 30"));
+    }
+
+    #[test]
+    fn test_parse_yaml_nested() {
+        let yaml = "user:\n  name: Alice\n  email: alice@example.com";
+        let result = parse_yaml(yaml.as_bytes()).unwrap();
+        assert!(result.content.contains("name: Alice"));
+        assert!(result.content.contains("email: alice@example.com"));
+    }
+
+    /// #167: multi-document YAML (`---`-separated), as produced by Kubernetes
+    /// manifests, Docker Compose bundles, and Ansible playbooks, must parse
+    /// successfully instead of erroring on the second `---` marker.
+    #[test]
+    fn test_parse_yaml_multi_document() {
+        let yaml = "name: first\nkind: A\n---\nname: second\nkind: B\n";
+        let result = parse_yaml(yaml.as_bytes()).expect("multi-document YAML must parse");
+        assert_eq!(result.format, "yaml");
+        assert!(
+            result.content.contains("first") && result.content.contains("second"),
+            "content should reflect both documents: {}",
+            result.content
+        );
+        let value = result.value.expect("multi-doc yaml should produce a value");
+        let serde_json::Value::Array(docs) = value else {
+            panic!("multi-document yaml should produce a top-level array, got: {value:?}");
+        };
+        assert_eq!(docs.len(), 2, "expected two documents, got: {docs:?}");
+        assert_eq!(docs[0]["name"], serde_json::json!("first"));
+        assert_eq!(docs[1]["name"], serde_json::json!("second"));
+    }
+
+    #[test]
+    fn test_parse_toml_simple() {
+        let toml = "name = \"John\"\nage = 30";
+        let result = parse_toml(toml.as_bytes()).unwrap();
+        assert_eq!(result.format, "toml");
+        assert!(result.content.contains("name = \"John\""));
+        assert!(result.content.contains("age = 30"));
+    }
+
+    #[test]
+    fn test_parse_toml_table() {
+        let toml = "[user]\nname = \"Alice\"\nemail = \"alice@example.com\"";
+        let result = parse_toml(toml.as_bytes()).unwrap();
+        assert!(result.content.contains("name = \"Alice\""));
+        assert!(result.content.contains("email = \"alice@example.com\""));
+    }
+
+    /// Against the unfixed code every date and time came out as
+    /// `{"$__toml_private_datetime": "..."}`.
+    #[test]
+    fn test_parse_toml_datetimes_are_their_toml_text() {
+        let toml = "created = 2025-02-05\n\
+                    published = 1979-05-27T07:32:00Z\n\
+                    local = 1979-05-27T07:32:00\n\
+                    alarm = 07:32:00\n\
+                    [[releases]]\n\
+                    on = 2024-12-31T23:59:59.5-08:00\n\
+                    ratio = nan\n";
+        let value = parse_toml(toml.as_bytes()).unwrap().value.expect("TOML value");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "created": "2025-02-05",
+                "published": "1979-05-27T07:32:00Z",
+                "local": "1979-05-27T07:32:00",
+                "alarm": "07:32:00",
+                "releases": [{"on": "2024-12-31T23:59:59.5-08:00", "ratio": null}],
+            })
+        );
+    }
+
+    #[test]
+    fn test_text_field_detection() {
+        assert!(is_text_field("title", &[]));
+        assert!(is_text_field("user.name", &[]));
+        assert!(is_text_field("description", &[]));
+        assert!(is_text_field("id", &[]));
+        assert!(is_text_field("summary", &[]));
+        assert!(is_text_field("metadata.label", &[]));
+        assert!(!is_text_field("count", &[]));
+        assert!(!is_text_field("offset", &[]));
+        assert!(!is_text_field("width", &[]));
+        assert!(!is_text_field("valid", &[]));
+    }
+
+    #[test]
+    fn test_parse_jsonl_simple() {
+        let jsonl = "{\"name\": \"Alice\"}\n{\"name\": \"Bob\"}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"name\": \"Alice\""));
+        assert!(result.content.contains("\"name\": \"Bob\""));
+    }
+
+    #[test]
+    fn test_parse_jsonl_format_field() {
+        let jsonl = "{\"a\": 1}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert_eq!(result.format, "jsonl");
+    }
+
+    #[test]
+    fn test_parse_jsonl_empty_lines_skipped() {
+        let jsonl = "{\"a\": 1}\n\n\n{\"b\": 2}\n";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"a\": 1"));
+        assert!(result.content.contains("\"b\": 2"));
+    }
+
+    #[test]
+    fn test_parse_jsonl_single_line() {
+        let jsonl = "{\"key\": \"value\"}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"key\": \"value\""));
+    }
+
+    #[test]
+    fn test_parse_jsonl_invalid_line() {
+        let jsonl = "{\"a\": 1}\nnot json\n{\"b\": 2}";
+        let result = parse_jsonl(jsonl.as_bytes(), None);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("line 2"), "Error should reference line 2, got: {}", err);
+    }
+
+    #[test]
+    fn test_parse_jsonl_empty_input() {
+        let result = parse_jsonl(b"", None).unwrap();
+        assert_eq!(result.content, "[]");
+    }
+
+    #[test]
+    fn test_parse_jsonl_metadata_extraction() {
+        let jsonl = "{\"name\": \"Alice\", \"title\": \"Engineer\"}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.metadata.is_empty());
+        assert_eq!(result.text_field_count, 2);
+    }
+
+    #[test]
+    fn test_parse_jsonl_bare_scalars() {
+        let jsonl = "42\n\"hello\"\ntrue\nnull";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("42"));
+        assert!(result.content.contains("\"hello\""));
+        assert!(result.content.contains("true"));
+        assert!(result.content.contains("null"));
+    }
+
+    #[test]
+    fn test_parse_jsonl_only_blank_lines() {
+        let jsonl = "\n\n\n";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert_eq!(result.content, "[]");
+    }
+
+    #[test]
+    fn test_parse_jsonl_windows_line_endings() {
+        let jsonl = "{\"a\": 1}\r\n{\"b\": 2}\r\n";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"a\": 1"));
+        assert!(result.content.contains("\"b\": 2"));
+    }
+
+    #[test]
+    fn test_parse_jsonl_counts_text_fields_across_lines() {
+        let jsonl = "{\"name\": \"Alice\"}\n{\"name\": \"Bob\"}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.metadata.is_empty());
+        assert_eq!(result.text_field_count, 2);
+    }
+
+    #[test]
+    fn test_parse_jsonl_unicode_content() {
+        let jsonl = "{\"name\": \"café\", \"emoji\": \"😀\"}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("café"));
+        assert!(result.content.contains("😀"));
+    }
+
+    #[test]
+    fn test_parse_jsonl_deeply_nested() {
+        let jsonl = "{\"a\":{\"b\":{\"c\":{\"d\":\"deep\"}}}}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("deep"));
+    }
+
+    #[test]
+    fn test_parse_jsonl_whitespace_only_lines() {
+        let jsonl = "{\"a\": 1}\n  \t  \n{\"b\": 2}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert!(result.content.contains("\"a\": 1"));
+        assert!(result.content.contains("\"b\": 2"));
+    }
+
+    #[test]
+    fn test_parse_jsonl_array_values_per_line() {
+        let jsonl = "[1,2,3]\n[4,5,6]";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        let arr = parsed.as_array().expect("top-level should be an array");
+        assert_eq!(arr.len(), 2, "should contain two inner arrays");
+        assert_eq!(arr[0], serde_json::json!([1, 2, 3]));
+        assert_eq!(arr[1], serde_json::json!([4, 5, 6]));
+    }
+
+    #[test]
+    fn test_parse_jsonl_empty_objects() {
+        let jsonl = "{}\n{}";
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        assert_eq!(result.format, "jsonl");
+        let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_parse_jsonl_invalid_utf8() {
+        let data: &[u8] = &[0xFF, 0xFE, 0x7B, 0x7D];
+        let result = parse_jsonl(data, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("UTF-8"), "Error should mention UTF-8, got: {}", err);
+    }
+
+    #[test]
+    fn test_parse_jsonl_large_line_count() {
+        let lines: Vec<String> = (0..1000).map(|i| format!("{{\"id\": {}}}", i)).collect();
+        let jsonl = lines.join("\n");
+        let result = parse_jsonl(jsonl.as_bytes(), None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1000);
+    }
+
+    #[test]
+    fn test_parse_json_invalid() {
+        let json = "not valid json {";
+        let result = parse_json(json.as_bytes(), None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_yaml_invalid() {
+        let yaml = "invalid: [unclosed";
+        let result = parse_yaml(yaml.as_bytes());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_toml_invalid() {
+        let toml = "invalid = [unclosed";
+        let result = parse_toml(toml.as_bytes());
+        assert!(result.is_err());
+    }
+}
