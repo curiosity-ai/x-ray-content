@@ -25,11 +25,11 @@ public sealed class FictionBookExtractor : IExtractor
         var decoded = SourceText.DecodeXml(content);
         string xml = decoded.Text;
 
-        var metadata = ExtractMetadata(xml);
+        var metadata = ExtractMetadata(xml, SecurityBudget.FromConfig(config));
         // Tables are parsed in place during the body walk. A separate pass raw-pushing them
         // recorded the data without a matching Table element, so no renderer emitted them and
         // every table's text was missing from the extracted document.
-        var doc = BuildInternalDocument(xml);
+        var doc = BuildInternalDocument(xml, SecurityBudget.FromConfig(config));
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
         SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "fictionbook", "FictionBook source");
@@ -38,9 +38,9 @@ public sealed class FictionBookExtractor : IExtractor
 
     // ── metadata ──────────────────────────────────────────────────────────
 
-    private static Metadata ExtractMetadata(string xml)
+    private static Metadata ExtractMetadata(string xml, SecurityBudget budget)
     {
-        var reader = new Reader(xml);
+        var reader = new Reader(xml, budget);
         var meta = new Metadata();
         var authorDetails = new List<Dictionary<string, string>>();
         bool inTitleInfo = false, inDescription = false, inAuthor = false, inAnnotation = false;
@@ -201,7 +201,10 @@ public sealed class FictionBookExtractor : IExtractor
                 {
                     case "table": tableDepth++; break;
                     case "tr": inRow = true; currentRow = new List<string>(); break;
-                    case "td" or "th" when inRow: currentRow.Add(ExtractTextContent(reader)); break;
+                    case "td" or "th" when inRow:
+                        reader.Budget.AddCells(1);
+                        currentRow.Add(ExtractTextContent(reader));
+                        break;
                 }
             }
             else if (ev.Kind == EvKind.End)
@@ -274,31 +277,21 @@ public sealed class FictionBookExtractor : IExtractor
     /// Read one paragraph, pushing it — and any footnote reference inside it — onto the builder.
     /// </summary>
     /// <remarks>
-    /// A footnote reference is an element of its own, not a marker in the prose, so the paragraph
-    /// is closed before it and reopened after: what precedes the reference is a paragraph, the
-    /// reference is a reference, and what follows is another paragraph.
+    /// The references follow the paragraph: pushing the text before each one as a paragraph of its own would split the
+    /// sentence around it. <paramref name="noteMarkers"/> learns what each note's reference shows.
     /// </remarks>
-    private static void ExtractParagraphWithAnnotations(Reader reader, InternalDocumentBuilder builder)
+    private static void ExtractParagraphWithAnnotations(Reader reader, InternalDocumentBuilder builder, Dictionary<string, string> noteMarkers)
     {
         var text = new Utf8Buf();
         var anns = new List<TextAnnotation>();
         int depth = 0;
+        bool endsWithSpace = false;
         // A list rather than a Stack: the joining space inserted below has to bump the
         // recorded start of every entry that begins exactly there, which means writing
         // through entries a Stack only lets us peek at.
         var formatStack = new List<(string Tag, uint Start)>();
 
-        // A split flushes what has been read so far verbatim; only the paragraph's own end
-        // trims it. The text after a footnote reference opens with the space that separated it
-        // from the marker, and that space is part of the sentence.
-        void FlushParagraph(bool trim)
-        {
-            string t = text.ToString();
-            if (trim) t = t.Trim();
-            if (t.Length != 0) builder.PushParagraph(t, new List<TextAnnotation>(anns), null, null);
-            text = new Utf8Buf();
-            anns.Clear();
-        }
+        var references = new List<(string Marker, string Key)>();
 
         while (true)
         {
@@ -314,8 +307,7 @@ public sealed class FictionBookExtractor : IExtractor
                         .Select(a => a.Item2).FirstOrDefault() ?? "";
                     if (href.StartsWith('#') && href.Length > 1)
                     {
-                        FlushParagraph(trim: false);
-                        builder.PushFootnoteRef(ExtractInlineLabel(reader), href[1..], null);
+                        references.Add((ExtractInlineLabel(reader), href[1..]));
                         continue;
                     }
                 }
@@ -352,7 +344,7 @@ public sealed class FictionBookExtractor : IExtractor
                 string normalized = NormalizeWhitespace(ev.Text);
                 if (normalized.Length != 0)
                 {
-                    if (text.Len != 0 && !EndsWithSpace(text))
+                    if (text.Len != 0 && !endsWithSpace)
                     {
                         // NormalizeWhitespace trims trailing whitespace off the preceding text
                         // run, so the joining space inserted here lands exactly at the byte offset
@@ -370,6 +362,7 @@ public sealed class FictionBookExtractor : IExtractor
                         }
                     }
                     text.Append(normalized);
+                    endsWithSpace = normalized[^1] == ' ';
                 }
             }
             else if (ev.Kind == EvKind.GeneralRef)
@@ -379,7 +372,13 @@ public sealed class FictionBookExtractor : IExtractor
             }
             else if (ev.Kind == EvKind.Eof) break;
         }
-        FlushParagraph(trim: true);
+        string paragraph = text.ToString().Trim();
+        if (paragraph.Length != 0) builder.PushParagraph(paragraph, anns, null, null);
+        foreach (var (marker, key) in references)
+        {
+            builder.PushFootnoteRef(marker, key, null);
+            noteMarkers.TryAdd(key, marker);
+        }
     }
 
     /// <summary>The visible text of an inline element, read to its closing tag.</summary>
@@ -404,40 +403,52 @@ public sealed class FictionBookExtractor : IExtractor
         return label.ToString();
     }
 
-    private static bool EndsWithSpace(Utf8Buf buf)
+    /// <summary>The note's own title, usually its number, and the rest of its text.</summary>
+    private static (string Title, string Body) ExtractFootnoteText(Reader reader)
     {
-        string s = buf.ToString();
-        return s.Length > 0 && s[^1] == ' ';
-    }
-
-    private static string ExtractFootnoteText(Reader reader)
-    {
-        var text = new StringBuilder();
-        int sectionDepth = 1;
+        StringBuilder title = new(), body = new();
+        int sectionDepth = 1, depth = 0, titleDepth = -1;
         while (true)
         {
             var ev = reader.Read();
-            if (ev.Kind == EvKind.Start) { if (ev.Name == "section") sectionDepth++; }
-            else if (ev.Kind == EvKind.End) { if (ev.Name == "section") { sectionDepth--; if (sectionDepth == 0) break; } }
+            if (ev.Kind == EvKind.Start)
+            {
+                if (ev.Name == "section") sectionDepth++;
+                else if (ev.Name == "title" && depth == 0 && title.Length == 0) titleDepth = depth;
+                depth++;
+            }
+            else if (ev.Kind == EvKind.End)
+            {
+                depth = Math.Max(depth - 1, 0);
+                if (ev.Name == "section")
+                {
+                    if (--sectionDepth == 0) break;
+                }
+                else if (titleDepth == depth) titleDepth = -1;
+            }
             else if (ev.Kind == EvKind.Text)
             {
                 string trimmed = ev.Text.Trim();
-                if (trimmed.Length != 0) { if (text.Length != 0) text.Append(' '); text.Append(trimmed); }
+                if (trimmed.Length == 0) continue;
+                var target = titleDepth >= 0 ? title : body;
+                if (target.Length != 0) target.Append(' ');
+                target.Append(trimmed);
             }
             else if (ev.Kind == EvKind.Eof) break;
         }
-        return text.ToString().Trim();
+        return (title.ToString().Trim(), body.ToString().Trim());
     }
 
     // ── build ────────────────────────────────────────────────────────────────
 
-    private static InternalDocument BuildInternalDocument(string xml)
+    private static InternalDocument BuildInternalDocument(string xml, SecurityBudget budget)
     {
-        var reader = new Reader(xml);
+        var reader = new Reader(xml, budget);
         var builder = new InternalDocumentBuilder("fictionbook");
         bool inBody = false, isNotesBody = false;
         int sectionDepth = 0;
         int footnoteCounter = 0;
+        var noteMarkers = new Dictionary<string, string>(StringComparer.Ordinal);
 
         while (true)
         {
@@ -468,13 +479,9 @@ public sealed class FictionBookExtractor : IExtractor
                         builder.PushHeading((byte)level, text, null, null);
                     }
                 }
-                else if (tag == "p" && inBody && !isNotesBody)
+                else if (tag is "p" or "v" && inBody && !isNotesBody)
                 {
-                    ExtractParagraphWithAnnotations(reader, builder);
-                }
-                else if (tag == "v" && inBody && !isNotesBody)
-                {
-                    ExtractParagraphWithAnnotations(reader, builder);
+                    ExtractParagraphWithAnnotations(reader, builder, noteMarkers);
                 }
                 else if (tag == "subtitle" && inBody && !isNotesBody)
                 {
@@ -511,9 +518,12 @@ public sealed class FictionBookExtractor : IExtractor
                     // so it is the key that pairs the two. A synthetic one is used only where the
                     // document omits the id, rather than dropping unreferenceable content.
                     string noteId = ev.Attributes.Where(a => a.Item1 == "id").Select(a => a.Item2).FirstOrDefault() ?? "";
-                    string text = ExtractFootnoteText(reader);
-                    if (text.Length != 0)
+                    var (title, body) = ExtractFootnoteText(reader);
+                    if (title.Length != 0 || body.Length != 0)
                     {
+                        // A title that repeats the marker its reference shows is left out; any other is content.
+                        bool repeats = title.Length != 0 && noteMarkers.GetValueOrDefault(noteId) == title;
+                        string text = repeats || title.Length == 0 ? body : body.Length == 0 ? title : $"{title} {body}";
                         string key = noteId;
                         if (key.Length == 0)
                         {
@@ -585,9 +595,37 @@ public sealed class FictionBookExtractor : IExtractor
         private readonly Queue<Ev> _pending = new();
         private static readonly List<(string, string)> Empty = new();
 
-        public Reader(string s) { _s = s; _i = 0; }
+        private bool _inBinary;
+        internal SecurityBudget Budget { get; }
 
+        public Reader(string s, SecurityBudget budget) => (_s, Budget) = (s, budget);
+
+        /// <summary>The next event, charged against the document's limits.</summary>
         public Ev Read()
+        {
+            Budget.Step();
+            var ev = Next();
+            switch (ev.Kind)
+            {
+                case EvKind.Start:
+                    Budget.Enter();
+                    _inBinary = ev.Name == "binary";
+                    break;
+                case EvKind.End:
+                    Budget.Leave();
+                    _inBinary = false;
+                    break;
+                // The Base64 of an embedded picture is one long run that is not read.
+                case EvKind.Text or EvKind.CData when !_inBinary:
+                    Budget.CheckEntity(ev.Text);
+                    Budget.AccountText(Encoding.UTF8.GetByteCount(ev.Text));
+                    break;
+            }
+            foreach (var (name, value) in ev.Attributes) Budget.CheckAttr(name, value);
+            return ev;
+        }
+
+        private Ev Next()
         {
             if (_pending.Count > 0) return _pending.Dequeue();
             while (true)

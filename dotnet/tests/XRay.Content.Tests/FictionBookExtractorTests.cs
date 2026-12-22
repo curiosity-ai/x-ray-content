@@ -52,18 +52,15 @@ public class FictionBookExtractorTests
     [Fact]
     public void AFootnoteReferenceIsItsOwnElement()
     {
-        // A reference is an element, not a marker in the prose: what precedes it is a paragraph,
-        // the reference is a reference, and what follows is another paragraph.
+        // The reference follows its paragraph, which stays one sentence.
         var doc = Parse("""
             <body><section><p>A claim<a l:href="#n1" type="note">[1]</a> and more text.</p></section></body>
             """);
 
         var refs = doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.FootnoteRef).ToList();
         Assert.Single(refs);
-        // The paragraph's own end trims; only a split mid-paragraph keeps the space that
-        // separated the text from the marker.
         var paragraphs = doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.Paragraph).Select(e => e.Text).ToList();
-        Assert.Equal(new[] { "A claim", "and more text." }, paragraphs);
+        Assert.Equal(new[] { "A claim  and more text." }, paragraphs);
     }
 
     [Fact]
