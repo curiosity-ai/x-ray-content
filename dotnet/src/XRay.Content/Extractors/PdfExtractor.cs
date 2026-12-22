@@ -154,8 +154,14 @@ public sealed class PdfExtractor : IExtractor
             coverage.AddRange(continuations);
             try
             {
-                structured = PdfStructure.Build(
-                    pageSegments, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage);
+                var frames = new List<PdfStructure.PageBandFrame>(pageSegments.Count);
+                for (int i = 0; i < pageSegments.Count; i++)
+                {
+                    var view = PdfPageView.Of(pdf, i);
+                    frames.Add(new PdfStructure.PageBandFrame(view.Top, view.Bottom));
+                }
+                structured = PdfStructure.BuildWithFrames(
+                    pageSegments, frames, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage);
             }
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }

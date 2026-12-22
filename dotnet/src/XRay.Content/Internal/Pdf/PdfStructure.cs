@@ -125,10 +125,10 @@ internal sealed class PdfParagraph
     public int WordCount;
 }
 
-public static class PdfStructure
+public static partial class PdfStructure
 {
     // constants.rs
-    private const int MAX_HEADING_WORD_COUNT = 20;
+    internal const int MAX_HEADING_WORD_COUNT = 20;
     private const float MAX_HEADING_DISTANCE_MULTIPLIER = 2.0f;
     private const float MIN_HEADING_FONT_RATIO = 1.15f;
     private const float MIN_HEADING_FONT_GAP = 1.5f;
@@ -228,7 +228,14 @@ public static class PdfStructure
     /// </param>
     public static InternalDocument? Build(
         List<List<SegmentData>> allPageSegments, int kClusters = 4, List<Table>? ruledTables = null,
-        List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null)
+        List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null) =>
+        BuildWithFrames(allPageSegments, null, kClusters, ruledTables, outlineEntries, ruledCoverage);
+
+    /// <summary><see cref="Build"/>, with the visible top and bottom of each page: running heads
+    /// are looked for in the tenth of the page a reader sees, not of its paper.</summary>
+    internal static InternalDocument? BuildWithFrames(
+        List<List<SegmentData>> allPageSegments, List<PageBandFrame>? pageFrames, int kClusters = 4,
+        List<Table>? ruledTables = null, List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null)
     {
         int pageCount = allPageSegments.Count;
 
@@ -249,8 +256,7 @@ public static class PdfStructure
         var witnesses = PdfTextRepairWitnesses.Collect(allPageSegments);
 
         var headingMap = BuildHeadingMap(allPageSegments, kClusters);
-        float? docBodyFontSize = null;
-        foreach (var (fs, lvl) in headingMap) { if (lvl is null) { docBodyFontSize = fs; break; } }
+        float? docBodyFontSize = BodyClusterFontSize(headingMap, allPageSegments);
 
         var pageHeights = new float[pageCount];
         for (int i = 0; i < pageCount; i++)
@@ -259,6 +265,12 @@ public static class PdfStructure
             foreach (var s in allPageSegments[i]) max = Math.Max(max, s.Y + s.Height);
             pageHeights[i] = Math.Max(max, 792.0f);
         }
+        // Without the pages' visible boxes a frame is the page's own height from zero.
+        var frames = new PageBandFrame[pageCount];
+        for (int i = 0; i < pageCount; i++)
+            frames[i] = pageFrames is not null && i < pageFrames.Count
+                ? pageFrames[i]
+                : new PageBandFrame(pageHeights[i], 0f);
 
         // Table regions are recovered from text geometry (upstream's fallback for what its layout
         // detector misses, and the whole path without one), then their words are taken out of the
@@ -319,20 +331,23 @@ public static class PdfStructure
             PdfWrapHyphen.Dehyphenate(paras, witnesses, FULL_LINE_FRACTION);
             PdfEmbeddedLists.Split(paras, sourceBullets);
             SynchronizeParagraphTextMetadata(paras);
-            MergeContinuationParagraphs(paras);
+            ReattachDetachedListMarkers(paras);
+            MergeContinuationParagraphs(paras, gapYs);
             SynchronizeParagraphTextMetadata(paras);
             DemoteStructureAnnotationHeadings(paras);
             RetainPageFurnitureSafely(paras);
             allPageParagraphs.Add(paras);
         }
 
+        if (outlineEntries is not { Count: > 0 }) RefineExistingFontHeadingTiers(allPageParagraphs);
         RefineHeadingHierarchy(allPageParagraphs);
         DemoteUnnumberedSubsections(allPageParagraphs);
         DemoteHeadingRuns(allPageParagraphs);
         SplitColonSemicolonRunInLists(allPageParagraphs);
 
         // strip_repeating_text default true
-        MarkCrossPageRepeatingText(allPageParagraphs, pageHeights);
+        ClassifyRunningMarginRegions(allPageParagraphs, frames);
+        MarkCrossPageRepeatingText(allPageParagraphs, frames);
         MarkCrossPageRepeatingShortText(allPageParagraphs);
         PdfArxivStamp.MarkNoise(allPageParagraphs, ParagraphPlainText);
         if (outlineEntries is { Count: > 0 }) RecoverHeadingsFromOutline(allPageParagraphs, outlineEntries);
@@ -343,6 +358,8 @@ public static class PdfStructure
         DeduplicateParagraphs(allPageParagraphs, coverageByPage);
         CompactFinalHeadingHierarchy(allPageParagraphs);
         PdfBodySizeBoldHeadings.Promote(allPageParagraphs, docBodyFontSize);
+        LevelNumberedHeadingsByDepth(allPageParagraphs);
+        LevelOutlineEnumeratedHeadings(allPageParagraphs, docBodyFontSize);
 
         var doc = AssembleInternalDocument(allPageParagraphs, tablesByPage, witnesses);
 
@@ -695,104 +712,6 @@ public static class PdfStructure
 
     // ── Gap detection + paragraph grouping (pipeline.rs) ─────────────────────────
 
-    /// <summary>The axis gap detection stacks lines along: page Y for an upright segment, the
-    /// segment's own upright baseline for a rotated one.</summary>
-    private static float ParagraphGapAxis(SegmentData segment) =>
-        segment.IsUnrotated ? segment.Y : segment.UprightBaseline();
-
-    /// <summary>
-    /// Paragraph-gap Y positions for a page. A page carrying rotated runs is split into
-    /// maximal same-rotation groups first and each measured in its own frame: a gap between an
-    /// upright line and a sideways one is not a paragraph break, it is a change of frame, and
-    /// mixing the two axes into one sorted stack invents breaks that are not there (Rust
-    /// <c>compute_paragraph_gap_ys</c>).
-    /// </summary>
-    private static List<float> ComputeParagraphGapYs(List<SegmentData> segments)
-    {
-        if (segments.Count < 2) return new();
-        bool allUpright = true;
-        foreach (var s in segments) { if (!s.IsUnrotated) { allUpright = false; break; } }
-        if (allUpright) return ComputeParagraphGapYsInSharedFrame(segments, 0, segments.Count);
-
-        var gaps = new List<float>();
-        int groupStart = 0;
-        for (int index = 1; index <= segments.Count; index++)
-        {
-            bool endsGroup = index == segments.Count || !segments[index - 1].HasSameRotation(segments[index]);
-            if (!endsGroup) continue;
-            gaps.AddRange(ComputeParagraphGapYsInSharedFrame(segments, groupStart, index));
-            groupStart = index;
-        }
-        return gaps;
-    }
-
-    private static List<float> ComputeParagraphGapYsInSharedFrame(List<SegmentData> segments, int from, int to)
-    {
-        if (to - from < 2) return new();
-        var order = Enumerable.Range(from, to - from).ToList();
-        order.Sort((a, b) => ParagraphGapAxis(segments[b]).CompareTo(ParagraphGapAxis(segments[a])));
-
-        var lines = new List<(float top, float bottom, float height, bool mono, float anchor)>();
-        foreach (var i in order)
-        {
-            var seg = segments[i];
-            var (segBottom, segTop) = seg.IsUnrotated ? (seg.Y, seg.Y + seg.Height) : seg.UprightCrossExtent();
-            float baseline = ParagraphGapAxis(seg);
-            float tol = Math.Max(seg.Height * 0.5f, 1.0f);
-            if (lines.Count > 0)
-            {
-                var last = lines[^1];
-                if (Math.Abs(baseline - last.anchor) <= tol)
-                {
-                    lines[^1] = (Math.Max(last.top, segTop), Math.Min(last.bottom, segBottom),
-                        Math.Max(last.height, seg.Height), last.mono && seg.IsMonospace, last.anchor);
-                    continue;
-                }
-            }
-            lines.Add((segTop, segBottom, seg.Height, seg.IsMonospace, baseline));
-        }
-        if (lines.Count < 2) return new();
-
-        var heights = lines.Select(l => l.height).OrderBy(h => h).ToList();
-        float medianHeight = heights[heights.Count / 2];
-        float gapThreshold = medianHeight * PARAGRAPH_GAP_HEIGHT_FACTOR;
-        float advanceThreshold = BodyLeading(lines, medianHeight) * PARAGRAPH_BREAK_LEADING_MULTIPLE;
-
-        var gapYs = new List<float>();
-        for (int i = 0; i + 1 < lines.Count; i++)
-        {
-            float gap = lines[i].bottom - lines[i + 1].top;
-            float advance = lines[i].anchor - lines[i + 1].anchor;
-            if ((gap > gapThreshold || advance > advanceThreshold) && !(lines[i].mono && lines[i + 1].mono))
-                gapYs.Add((lines[i].bottom + lines[i + 1].top) / 2.0f);
-        }
-        return gapYs;
-    }
-
-    /// <summary>
-    /// The page's body leading, read off its own line pitch: the tightest baseline-to-baseline
-    /// advance between consecutive lines, floored at the median line height.
-    /// </summary>
-    /// <remarks>
-    /// The tightest advance is used rather than the median or the mode because a short
-    /// block-structured page — a memo of five one-line blocks — has more break-sized advances
-    /// than body-sized ones, so any central statistic reports the break spacing as normal and no
-    /// break is ever found. The floor is what makes the minimum safe: an advance below one line
-    /// height is not a wrapped line at all (stacked accents, a subscript resolved onto its own
-    /// band) and must not shrink the estimate enough to split every ordinary line on the page.
-    /// </remarks>
-    private static float BodyLeading(
-        List<(float top, float bottom, float height, bool mono, float anchor)> lines, float medianHeight)
-    {
-        float tightest = float.PositiveInfinity;
-        for (int i = 0; i + 1 < lines.Count; i++)
-        {
-            float advance = lines[i].anchor - lines[i + 1].anchor;
-            if (float.IsFinite(advance) && advance > 0f && advance < tightest) tightest = advance;
-        }
-        return float.IsFinite(tightest) ? Math.Max(tightest, medianHeight) : medianHeight;
-    }
-
     /// <summary>
     /// Repair the reading order inside each maximal rotated run without touching the upright
     /// stream order or moving anything across a frame boundary.
@@ -863,126 +782,6 @@ public static class PdfStructure
         return result;
     }
 
-    private static List<PdfParagraph> BlocksToParagraphs(List<SegmentData> lines, List<(float centroid, byte? level)> headingMap, List<float> gapYs)
-    {
-        if (lines.Count == 0) return new();
-        float avgGap = PrecomputeAvgGap(headingMap);
-
-        var paragraphs = new List<PdfParagraph>();
-        var current = new List<SegmentData>();
-        bool currentIsSingleVisualLine = true;
-
-        for (int lineIdx = 0; lineIdx < lines.Count; lineIdx++)
-        {
-            var line = lines[lineIdx];
-            bool shouldBreak;
-            if (current.Count == 0) shouldBreak = false;
-            else
-            {
-                var prev = current[^1];
-                bool fontChange = Math.Abs(line.FontSize - prev.FontSize) > 1.5f;
-                // A change of weight only ends the paragraph when it is not an inline run
-                // continuing the same visual line — a bold lead-in and the prose after it are one
-                // paragraph with two styled runs, not two paragraphs.
-                bool boldChange = line.IsBold != prev.IsBold
-                    && !IsInlineStyleTransition(currentIsSingleVisualLine, prev, line);
-                // A run drawn in a different frame always begins a new element: it is a
-                // sideways caption or axis label, never a wrapped continuation of the prose
-                // above it, and its baseline is not even on the same axis.
-                bool rotationChange = !line.HasSameRotation(prev);
-                bool startsNewLine = rotationChange
-                    || Math.Abs(line.UprightBaseline() - prev.UprightBaseline()) > INLINE_STYLE_BASELINE_TOLERANCE;
-                bool hasSameLineFollower = lineIdx + 1 < lines.Count
-                    && lines[lineIdx + 1].HasSameRotation(line)
-                    && Math.Abs(lines[lineIdx + 1].UprightBaseline() - line.UprightBaseline())
-                        <= INLINE_STYLE_BASELINE_TOLERANCE;
-                bool isList = startsNewLine
-                    && (LooksLikeListItem(line.Text) || (hasSameLineFollower && IsBareListMarker(line.Text)));
-                // A numbered section heading always begins a new element. Without this term a run
-                // of same-size, same-weight, evenly-spaced headings gives the grouper no boundary
-                // at all — `LooksLikeListItem` deliberately declines numbered section headings —
-                // and the whole run collapses into one paragraph. The tighter
-                // `IsNumberedSectionHeading` is used so prose opening on a bare year does not
-                // break its own paragraph.
-                bool startsSection = startsNewLine && IsNumberedSectionHeading(line.Text);
-                // A numbered section heading also always ENDS the element it opens: nothing else
-                // distinguishes a heading from the body text that follows it when both share font
-                // size, weight, role and line spacing. `startsSection` above only fires while
-                // classifying the heading's own line and cannot see forward to close it; this
-                // looks backward at `prev` instead. Restricting to a single accumulated line
-                // scopes the break to the line directly after the heading, so a paragraph already
-                // several lines long is untouched, and `HeadingWrapsOnto` exempts a heading that
-                // is itself still wrapping onto its next physical line.
-                bool followsSection = startsNewLine
-                    && current.Count == 1
-                    && IsNumberedSectionHeading(prev.Text)
-                    && !HeadingWrapsOnto(prev, line);
-                bool crossedGap = false;
-                foreach (var gapY in gapYs)
-                {
-                    float previousBaseline = prev.UprightBaseline(), currentBaseline = line.UprightBaseline();
-                    float upper, lower;
-                    if (previousBaseline > currentBaseline) { upper = previousBaseline; lower = currentBaseline; }
-                    else { upper = currentBaseline; lower = previousBaseline; }
-                    if (gapY < upper && gapY > lower) { crossedGap = true; break; }
-                }
-                shouldBreak = rotationChange || fontChange || boldChange || isList
-                    || startsSection || followsSection || crossedGap;
-            }
-
-            if (shouldBreak && current.Count > 0)
-            {
-                var para = FinalizeParagraph(current, headingMap, avgGap);
-                if (para != null) paragraphs.Add(para);
-                current = new List<SegmentData>();
-                currentIsSingleVisualLine = true;
-            }
-            if (current.Count > 0)
-                currentIsSingleVisualLine &= line.HasSameRotation(current[0])
-                    && Math.Abs(line.UprightBaseline() - current[0].UprightBaseline())
-                        <= INLINE_STYLE_BASELINE_TOLERANCE;
-            current.Add(line);
-        }
-        if (current.Count > 0)
-        {
-            var para = FinalizeParagraph(current, headingMap, avgGap);
-            if (para != null) paragraphs.Add(para);
-        }
-        return paragraphs;
-    }
-
-    /// <summary>
-    /// Whether a change of weight or slant is an inline run continuing the same visual line
-    /// rather than a structural boundary (Rust <c>is_inline_style_transition</c>).
-    /// </summary>
-    /// <remarks>
-    /// PDF glyph runs can overlap slightly through font metrics, so a small negative advance gap
-    /// still reads as adjacency. A larger overlap, a run that starts to the left of the one
-    /// before it, or a wide forward gap all remain boundaries.
-    /// </remarks>
-    private static bool IsInlineStyleTransition(bool currentIsSingleVisualLine, SegmentData previous, SegmentData next)
-    {
-        if (!currentIsSingleVisualLine || previous.IsMonospace || next.IsMonospace) return false;
-        if (!previous.HasSameRotation(next)) return false;
-        if (!float.IsFinite(previous.FontSize) || !float.IsFinite(next.FontSize)
-            || previous.FontSize <= 0f || next.FontSize <= 0f
-            || !float.IsFinite(previous.UprightBaseline()) || !float.IsFinite(next.UprightBaseline())
-            || !float.IsFinite(previous.X) || !float.IsFinite(next.X)
-            || !float.IsFinite(previous.Width) || !float.IsFinite(next.Width)
-            || previous.Width < 0f || next.Width < 0f)
-            return false;
-        if (Math.Abs(next.UprightBaseline() - previous.UprightBaseline()) > INLINE_STYLE_BASELINE_TOLERANCE)
-            return false;
-
-        float fontSize = Math.Max(previous.FontSize, next.FontSize);
-        var (previousStart, previousEnd) = previous.UprightAdvanceExtent();
-        float nextStart = next.UprightAdvanceExtent().Start;
-        float advanceGap = nextStart - previousEnd;
-        return nextStart >= previousStart
-            && advanceGap >= -(fontSize * INLINE_STYLE_MAX_OVERLAP_FONT_FACTOR)
-            && advanceGap <= fontSize * INLINE_STYLE_MAX_FORWARD_GAP_FONT_FACTOR;
-    }
-
     private static float PrecomputeAvgGap(List<(float centroid, byte? level)> headingMap)
     {
         if (headingMap.Count <= 1) return float.PositiveInfinity;
@@ -1000,6 +799,28 @@ public static class PdfStructure
         return 0f;
     }
 
+    /// <summary>The body size: of the sizes that are not a heading's, the one most of the
+    /// document is set in (Rust <c>body_cluster_font_size</c>).</summary>
+    private static float? BodyClusterFontSize(
+        List<(float centroid, byte? level)> headingMap, List<List<SegmentData>> allPageSegments)
+    {
+        if (headingMap.Count == 0) return null;
+        var mass = new long[headingMap.Count];
+        foreach (var segment in allPageSegments.SelectMany(p => p))
+        {
+            if (string.IsNullOrWhiteSpace(segment.Text) || !float.IsFinite(segment.FontSize)) continue;
+            int nearest = 0;
+            for (int i = 1; i < headingMap.Count; i++)
+                if (Math.Abs(headingMap[i].centroid - segment.FontSize) < Math.Abs(headingMap[nearest].centroid - segment.FontSize))
+                    nearest = i;
+            mass[nearest] += Utf8Len(segment.Text);
+        }
+        int body = -1;
+        for (int i = 0; i < mass.Length; i++)
+            if (headingMap[i].level is null && mass[i] > 0 && (body < 0 || mass[i] >= mass[body])) body = i;
+        return body < 0 ? null : headingMap[body].centroid;
+    }
+
     private static byte? FindHeadingLevel(float fontSize, List<(float centroid, byte? level)> headingMap, float avgGap)
     {
         if (headingMap.Count == 0) return null;
@@ -1012,46 +833,6 @@ public static class PdfStructure
         }
         if (bestDist > MAX_HEADING_DISTANCE_MULTIPLIER * avgGap) return null;
         return bestLevel;
-    }
-
-    private static List<PdfLine> ReconstructPdfLines(List<SegmentData> segments)
-    {
-        var lines = new List<PdfLine>();
-        if (segments.Count == 0) return lines;
-        float currentBaseline = segments[0].UprightBaseline();
-        float currentRotation = segments[0].RotationDegrees;
-        var cur = new List<SegmentData>();
-
-        void Flush()
-        {
-            if (cur.Count == 0) return;
-            float dom = 0f;
-            foreach (var s in cur)
-            {
-                float b = s.FontSize;
-                if (dom > 0f && b > dom / 2f && b < dom * 2f) dom = (dom + b) / 2f;
-                else dom = Math.Max(dom, b);
-            }
-            bool isBold = cur.Count(s => s.IsBold) > cur.Count / 2;
-            bool isMono = cur.All(s => s.IsMonospace);
-            lines.Add(new PdfLine { Segments = cur.Select(s => s.Clone()).ToList(), BaselineY = currentBaseline, DominantFontSize = dom, IsBold = isBold, IsMonospace = isMono });
-        }
-
-        foreach (var seg in segments)
-        {
-            bool sameRotation = MathF.Abs(seg.RotationDegrees - currentRotation) <= 1.1920929e-7f;
-            float segmentBaseline = seg.UprightBaseline();
-            if (!sameRotation || Math.Abs(segmentBaseline - currentBaseline) > 0.5f)
-            {
-                Flush();
-                currentBaseline = segmentBaseline;
-                currentRotation = seg.RotationDegrees;
-                cur = new List<SegmentData>();
-            }
-            cur.Add(seg.Clone());
-        }
-        Flush();
-        return lines;
     }
 
     /// <summary>
@@ -1106,110 +887,6 @@ public static class PdfStructure
     {
         var parts = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         return parts.Length > 0 ? parts[0] : "";
-    }
-
-    private static PdfParagraph? FinalizeParagraph(List<SegmentData> lines, List<(float centroid, byte? level)> headingMap, float avgGap)
-    {
-        if (lines.Count == 0) return null;
-        string text = ParagraphText(lines);
-        string trimmed = text.Trim();
-        if (trimmed.Length == 0) return null;
-
-        var first = lines[0];
-        int wordCount = WordCount(trimmed);
-        bool isBold = lines.Count(l => l.IsBold) > lines.Count / 2;
-        var reconstructed = ReconstructPdfLines(lines);
-        float bodyFont = BodyFontSize(headingMap);
-
-        // A bare marker on its own line followed, at the same baseline, by the item's body is
-        // one list item split across two segments — the marker alone never reads as a list.
-        bool startsWithSplitListMarker = lines.Count > 1
-            && IsBareListMarker(first.Text)
-            && lines[1].HasSameRotation(first)
-            && Math.Abs(lines[1].UprightBaseline() - first.UprightBaseline()) <= INLINE_STYLE_BASELINE_TOLERANCE
-            && lines[1].Text.Trim().Length != 0;
-        bool isListCandidate = LooksLikeListItem(trimmed) || startsWithSplitListMarker;
-
-        // Shape-only page-number test. It is used here purely to *suppress* heading
-        // promotion, which is non-destructive.
-        bool pageNumberLike = wordCount <= MAX_PAGE_NUMBER_WORD_COUNT
-            && PdfPageNumber.ClassifyPageNumberText(trimmed) is not null;
-
-        // Pass 1: font-size heading.
-        byte? headingLevel = FindHeadingLevel(first.FontSize, headingMap, avgGap);
-        if (headingLevel.HasValue
-            && (wordCount > MAX_HEADING_WORD_COUNT || IsSeparatorText(trimmed) || pageNumberLike))
-            headingLevel = null;
-
-        // A bold, short, single-line paragraph is only a heading candidate when its font is
-        // also meaningfully larger than the document's body font — the same ratio/gap the
-        // font-size clustering path already requires. Without this check any bold one-word
-        // line, including body-sized emphasis, gets promoted regardless of scale.
-        bool clearsBoldFontGate = bodyFont > 0f
-            && first.FontSize >= bodyFont * MIN_HEADING_FONT_RATIO
-            && first.FontSize >= bodyFont + MIN_HEADING_FONT_GAP;
-
-        // Pass 2: a bold, oversized, single-line run of a few words. Always H2 — a bold run is
-        // evidence of a section head, never of a document title.
-        if (headingLevel is null
-            && isBold
-            && clearsBoldFontGate
-            && wordCount >= 1 && wordCount <= 8
-            && lines.Count == 1
-            && !trimmed.EndsWith('.') && !trimmed.EndsWith(':')
-            && !trimmed.EndsWith(',') && !trimmed.EndsWith(';')
-            && !trimmed.Contains('@') && !trimmed.Contains('(') && !trimmed.Contains(',')
-            && (char.IsUpper(trimmed[0]) || char.IsAsciiDigit(trimmed[0]))
-            && !IsSeparatorText(trimmed)
-            && !LooksLikeFigureLabel(trimmed))
-            headingLevel = 2;
-
-        // Pass 3: an oversized run that also reads as a section marker — numbered, all-caps,
-        // or one of the structural words a document divides itself with.
-        if (headingLevel is null)
-        {
-            float minHeadingThreshold = bodyFont * MIN_HEADING_FONT_RATIO;
-            if (bodyFont > 0f
-                && first.FontSize >= minHeadingThreshold
-                && first.FontSize > bodyFont + 0.5f
-                && wordCount <= MAX_BOLD_HEADING_WORD_COUNT
-                && lines.Count <= 2
-                && !trimmed.EndsWith(':')
-                && !trimmed.Contains('@')
-                && (IsSectionPattern(trimmed) || IsStructuralHeadingWord(trimmed))
-                && !IsSeparatorText(trimmed)
-                && !LooksLikeFigureLabel(trimmed)
-                && !isListCandidate
-                && !pageNumberLike)
-                headingLevel = 2;
-        }
-
-        bool isListItem = headingLevel is null && isListCandidate;
-        bool isCodeBlock = headingLevel is null && !isListItem && lines.All(l => l.IsMonospace) && lines.Count >= 2;
-        // Page-number furniture is decided document-wide by MarkValidatedPageNumbers, which
-        // needs every page in hand: shape alone matches table cells, list markers and footnote
-        // references, and furniture under 80 alphanumeric characters is physically deleted.
-
-        int finalWc = ComputeWordCount(trimmed, reconstructed);
-        float l0 = lines.Min(l => l.X);
-        float b0 = lines.Min(l => l.BaselineY);
-        float r0 = lines.Max(l => l.X + l.Width);
-        float t0 = lines.Max(l => l.BaselineY + l.Height);
-
-        return new PdfParagraph
-        {
-            Text = trimmed,
-            Lines = reconstructed,
-            DominantFontSize = first.FontSize,
-            HeadingLevel = headingLevel,
-            IsBold = isBold,
-            IsListItem = isListItem,
-            IsCodeBlock = isCodeBlock,
-            IsFormula = false,
-            IsPageFurniture = false,
-            BlockBbox = (l0, b0, r0, t0),
-            WordCount = finalWc,
-        };
     }
 
     private static int WordCount(string s) => s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
@@ -1331,58 +1008,6 @@ public static class PdfStructure
         return false;
     }
 
-    private static void MergeContinuationParagraphs(List<PdfParagraph> paragraphs)
-    {
-        if (paragraphs.Count < 2) return;
-        var old = new List<PdfParagraph>(paragraphs);
-        paragraphs.Clear();
-        var current = old[0];
-        for (int idx = 1; idx < old.Count; idx++)
-        {
-            var next = old[idx];
-            bool bothBody = current.HeadingLevel is null && next.HeadingLevel is null
-                && !current.IsListItem && !next.IsListItem
-                && !current.IsCodeBlock && !next.IsCodeBlock
-                && !current.IsFormula && !next.IsFormula;
-            bool fontsCompatible = Math.Abs(current.DominantFontSize - next.DominantFontSize) < 2.0f;
-            // Never merge across a bold-state boundary. A bold run following non-bold prose (or
-            // the reverse) is a formatting break — an emphasized heading, a list item's bold
-            // lead-in — not a wrapped continuation, and absorbing it buries the heading as inline
-            // bold before anything can classify it.
-            bool boldCompatible = current.IsBold == next.IsBold;
-            bool continuationSignal = !EndsWithSentenceTerminator(current) || StartsWithLowercaseContinuation(next);
-            bool sameRotation = ParagraphsShareRotation(current, next);
-            bool verticalGapCompatible = BaselinesWithinContinuationGap(current, next);
-            // A numbered section heading starts a new element. It does not end in `.?!:;`, so the
-            // continuation signal is satisfied by the *previous* heading alone — an `||` boost,
-            // not a requirement — and a run of consecutive subsection headings would be rejoined
-            // here even after the line grouper split them.
-            bool nextStartsSection = StartsNumberedSection(next);
-            // The mirror of `nextStartsSection`: a numbered section heading must never be absorbed
-            // AS a continuation either. The line grouper already splits a heading from unrelated
-            // text that follows it, but that split is undone here unless this pass independently
-            // refuses to re-join it — the two passes see none of each other's decisions. The one
-            // exception is a heading still wrapping onto its next physical line, which must stay
-            // joined; `HeadingWrapsOnto` is the same right-edge test the grouper uses, applied to
-            // the boundary segments so both passes agree on the same wrap.
-            bool currentStartsSection = StartsNumberedSection(current);
-            var boundaryPrev = current.Lines.LastOrDefault()?.Segments.LastOrDefault();
-            var boundaryNext = next.Lines.FirstOrDefault()?.Segments.FirstOrDefault();
-            bool boundaryIsHeadingWrap = boundaryPrev is not null && boundaryNext is not null
-                && HeadingWrapsOnto(boundaryPrev, boundaryNext);
-            if (bothBody && fontsCompatible && boldCompatible && continuationSignal
-                && sameRotation && verticalGapCompatible && !nextStartsSection
-                && (!currentStartsSection || boundaryIsHeadingWrap))
-            {
-                current.Text = "";
-                current.BlockBbox = UnionBlockBbox(current.BlockBbox, next.BlockBbox);
-                current.Lines.AddRange(next.Lines);
-            }
-            else { paragraphs.Add(current); current = next; }
-        }
-        paragraphs.Add(current);
-    }
-
     /// <summary>Whether the run ending one paragraph and the run opening the next were drawn
     /// in the same frame. Paragraphs without segments are treated as compatible, since no
     /// frame can be read off them (Rust <c>paragraphs_share_rotation</c>).</summary>
@@ -1414,46 +1039,12 @@ public static class PdfStructure
     }
 
     /// <summary>Union of two block boxes, so a merged paragraph's box spans all of its text.</summary>
-    private static (float L, float B, float R, float T)? UnionBlockBbox(
+    internal static (float L, float B, float R, float T)? UnionBlockBbox(
         (float L, float B, float R, float T)? current, (float L, float B, float R, float T)? next)
     {
         if (current is { } c && next is { } n)
             return (Math.Min(c.L, n.L), Math.Min(c.B, n.B), Math.Max(c.R, n.R), Math.Max(c.T, n.T));
         return current ?? next;
-    }
-
-    /// <summary>
-    /// Whether a paragraph's first visual line reads as a numbered section heading
-    /// ("1.3 Gasinstallatie", "IV. Results", "1. INTRODUCTION").
-    /// </summary>
-    /// <remarks>The line's segments are rejoined because word-processor output often splits the
-    /// numbering into its own run, leaving the leading segment as a bare "1.3".</remarks>
-    /// <summary>
-    /// Tolerance, as a multiple of font size, on the right-edge alignment that says a heading is
-    /// still wrapping onto its next physical line.
-    /// </summary>
-    private const float HEADING_WRAP_RIGHT_EDGE_TOLERANCE_FONT_FACTOR = 2.0f;
-
-    /// <summary>
-    /// Whether <paramref name="line"/> reads as the wrapped continuation of a heading on
-    /// <paramref name="prev"/>, rather than unrelated content handed off to.
-    /// </summary>
-    /// <remarks>
-    /// A wrapped heading line ends at roughly the same right edge as the line it wrapped from.
-    /// Both paragraph passes use this same test, so they agree on the same wrap.
-    /// </remarks>
-    private static bool HeadingWrapsOnto(SegmentData prev, SegmentData line)
-    {
-        if (!prev.HasSameRotation(line)) return false;
-        if (!float.IsFinite(prev.FontSize) || !float.IsFinite(line.FontSize)) return false;
-
-        float prevEnd = prev.UprightAdvanceExtent().End;
-        float lineEnd = line.UprightAdvanceExtent().End;
-        if (!float.IsFinite(prevEnd) || !float.IsFinite(lineEnd)) return false;
-
-        float tolerance = HEADING_WRAP_RIGHT_EDGE_TOLERANCE_FONT_FACTOR
-                          * Math.Max(Math.Max(prev.FontSize, line.FontSize), 1.0f);
-        return Math.Abs(prevEnd - lineEnd) <= tolerance;
     }
 
     private static bool StartsNumberedSection(PdfParagraph para)
@@ -1573,6 +1164,7 @@ public static class PdfStructure
             || paragraph.IsListItem
             || paragraph.IsCodeBlock
             || paragraph.IsPageFurniture
+            || ReadsVertically(paragraph)
             || paragraph.WordCount > MAX_PAGE_NUMBER_WORD_COUNT)
             return (0f, 0f, null);
         if (PdfPageNumber.ClassifyPageNumberText(ParagraphTextRaw(paragraph).Trim()) is not { } candidate)
@@ -2096,30 +1688,6 @@ public static class PdfStructure
         }
     }
 
-    private static bool LooksLikeTitleContinuation(PdfParagraph prev, PdfParagraph next)
-    {
-        string nextText = EffectiveText(next);
-        if (LooksLikeStandaloneHeadingText(nextText)) return false;
-        string prevText = EffectiveText(prev);
-        string pt = prevText.TrimEnd();
-        if (pt.Length > 0 && (pt[^1] is '.' or '!' or '?' or ':')) return false;
-        return WordCount(prevText) <= 4 && WordCount(nextText) <= 4;
-    }
-
-    private static bool LooksLikeStandaloneHeadingText(string text)
-    {
-        string trimmed = text.Trim();
-        var words = trimmed.Split(' ');
-        string firstW = words.Length > 0 ? words[0] : "";
-        string secondW = words.Length > 1 ? words[1] : "";
-        if (firstW.Length > 0 && char.IsAsciiDigit(firstW[0])) return true;
-        bool fAlpha = firstW.Any(c => char.IsAsciiLetter(c));
-        bool fDigit = firstW.Any(c => char.IsAsciiDigit(c));
-        if (fAlpha && fDigit) return true;
-        if (secondW.Length > 0 && firstW.All(c => char.IsAsciiLetter(c)) && char.IsAsciiDigit(secondW[0])) return true;
-        return false;
-    }
-
     private static void DemoteUnnumberedSubsections(List<List<PdfParagraph>> allPages)
     {
         var h2Info = new List<(int page, int para, bool numbered)>();
@@ -2164,117 +1732,6 @@ public static class PdfStructure
     }
 
     // ── repeating text / arxiv noise (classify.rs) ───────────────────────────────
-
-    private static void MarkCrossPageRepeatingText(List<List<PdfParagraph>> allPages, float[] pageHeights)
-    {
-        if (allPages.Count < 4) return;
-        const float marginFrac = 0.10f;
-
-        var textPageCount = new Dictionary<string, int>();
-        var alphanumToExact = new Dictionary<string, HashSet<string>>();
-        var firstSeen = new Dictionary<string, int>();
-
-        for (int pi = 0; pi < allPages.Count; pi++)
-        {
-            float ph = pi < pageHeights.Length ? pageHeights[pi] : 792.0f;
-            float topMargin = ph * (1f - marginFrac);
-            float bottomMargin = ph * marginFrac;
-            var seen = new HashSet<string>();
-            foreach (var para in allPages[pi])
-            {
-                if (para.IsPageFurniture) continue;
-                bool inMargin = para.BlockBbox is { } bb && (bb.T > topMargin || bb.B < bottomMargin);
-                if (!inMargin) continue;
-                string norm = ParagraphPlainText(para).Trim().ToLowerInvariant();
-                if (norm.Length == 0) continue;
-                string key = new string(norm.Where(char.IsLetterOrDigit).ToArray());
-                if (key.Length == 0) continue;
-                if (!alphanumToExact.TryGetValue(key, out var set)) alphanumToExact[key] = set = new();
-                set.Add(norm);
-                if (seen.Add(key))
-                {
-                    if (!textPageCount.TryGetValue(key, out int c) || c == 0) firstSeen[key] = pi;
-                    textPageCount[key] = c + 1;
-                }
-            }
-        }
-
-        int threshold = allPages.Count / 2;
-        var repeating = new HashSet<string>();
-        foreach (var (key, count) in textPageCount)
-            if (count > threshold && alphanumToExact.TryGetValue(key, out var variants))
-                foreach (var v in variants) repeating.Add(v);
-        if (repeating.Count == 0) return;
-
-        for (int pi = 0; pi < allPages.Count; pi++)
-        {
-            float ph = pi < pageHeights.Length ? pageHeights[pi] : 792.0f;
-            float topMargin = ph * (1f - marginFrac);
-            float bottomMargin = ph * marginFrac;
-            foreach (var para in allPages[pi])
-            {
-                if (para.IsPageFurniture) continue;
-                bool inMargin = para.BlockBbox is { } bb && (bb.T > topMargin || bb.B < bottomMargin);
-                if (!inMargin) continue;
-                string norm = ParagraphPlainText(para).Trim().ToLowerInvariant();
-                if (repeating.Contains(norm))
-                {
-                    string key = new string(norm.Where(char.IsLetterOrDigit).ToArray());
-                    if (firstSeen.TryGetValue(key, out int fp) && fp == pi) continue;
-                    para.IsPageFurniture = true;
-                    para.HeadingLevel = null;
-                }
-            }
-        }
-    }
-
-    private static void MarkCrossPageRepeatingShortText(List<List<PdfParagraph>> allPages)
-    {
-        if (allPages.Count < 5) return;
-        const int maxWords = 20;
-        int threshold = (int)Math.Ceiling(allPages.Count * 0.7);
-
-        var textPageCount = new Dictionary<string, int>();
-        var firstSeen = new Dictionary<string, int>();
-        for (int pi = 0; pi < allPages.Count; pi++)
-        {
-            var seen = new HashSet<string>();
-            foreach (var para in allPages[pi])
-            {
-                if (para.IsPageFurniture) continue;
-                string norm = ParagraphPlainText(para).Trim().ToLowerInvariant();
-                if (norm.Length == 0) continue;
-                if (WordCount(norm) > maxWords) continue;
-                string key = new string(norm.Where(char.IsLetterOrDigit).ToArray());
-                if (key.Length == 0) continue;
-                if (seen.Add(key))
-                {
-                    if (!textPageCount.TryGetValue(key, out int c) || c == 0) firstSeen[key] = pi;
-                    textPageCount[key] = c + 1;
-                }
-            }
-        }
-
-        var repeating = new HashSet<string>();
-        foreach (var (key, count) in textPageCount) if (count >= threshold) repeating.Add(key);
-        if (repeating.Count == 0) return;
-
-        for (int pi = 0; pi < allPages.Count; pi++)
-            foreach (var para in allPages[pi])
-            {
-                if (para.IsPageFurniture) continue;
-                string norm = ParagraphPlainText(para).Trim().ToLowerInvariant();
-                if (WordCount(norm) > maxWords) continue;
-                string key = new string(norm.Where(char.IsLetterOrDigit).ToArray());
-                if (key.Length == 0) continue;
-                if (repeating.Contains(key))
-                {
-                    if (firstSeen.TryGetValue(key, out int fp) && fp == pi) continue;
-                    para.IsPageFurniture = true;
-                    para.HeadingLevel = null;
-                }
-            }
-    }
 
     /// <summary>
     /// Remove a paragraph that was drawn or read twice (Rust <c>deduplicate_paragraphs</c>).
@@ -2514,34 +1971,6 @@ public static class PdfStructure
         int words = WordCount(t);
         if (words <= 6 && t.Where(char.IsLetter).All(char.IsUpper)) return true;
         return StartsWithSectionNumber(t);
-    }
-
-    internal static bool IsNumberedSectionHeading(string text)
-    {
-        string t = text.Trim();
-        if (t.Length == 0) return false;
-        // Roman-numeral markers.
-        int romanEnd = 0;
-        while (romanEnd < t.Length && "IVXLCDM".IndexOf(t[romanEnd]) >= 0) romanEnd++;
-        if (romanEnd > 0 && romanEnd < t.Length && (t[romanEnd] is '.' or ' ' or ')') && IsValidRoman(t.Substring(0, romanEnd)))
-            return true;
-
-        int levels = 0, idx = 0;
-        while (true)
-        {
-            int digitLen = 0;
-            while (idx + digitLen < t.Length && char.IsAsciiDigit(t[idx + digitLen])) digitLen++;
-            if (digitLen == 0) break;
-            levels++;
-            idx += digitLen;
-            if (idx < t.Length && t[idx] == '.' && idx + 1 < t.Length && char.IsAsciiDigit(t[idx + 1])) idx++;
-            else break;
-        }
-        if (levels == 0) return false;
-        if (levels >= 2) return true;
-        if (idx < t.Length && (t[idx] == '.' || t[idx] == ')')) idx++;
-        string remainder = idx < t.Length ? t.Substring(idx).TrimStart() : "";
-        return remainder.Any(char.IsLetter) && remainder.Where(char.IsLetter).All(char.IsUpper);
     }
 
     /// <summary>

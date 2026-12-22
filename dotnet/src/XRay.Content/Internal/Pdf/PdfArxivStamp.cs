@@ -96,7 +96,7 @@ internal static class PdfArxivStamp
         return r < 0f ? r + modulus : r;
     }
 
-    private static bool ReadsUpOrDown(float rotation) => Math.Abs(RemEuclid(rotation, 180f) - 90f) < 45f;
+    internal static bool ReadsUpOrDown(float rotation) => Math.Abs(RemEuclid(rotation, 180f) - 90f) < 45f;
 
     /// <summary>The run's extent across its reading direction, in page coordinates.</summary>
     private static (float Low, float High) AcrossExtent(SegmentData segment)
