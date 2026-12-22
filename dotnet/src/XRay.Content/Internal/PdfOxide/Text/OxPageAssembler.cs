@@ -51,7 +51,7 @@ internal static class OxPageAssembler
     /// <summary>Rust <c>f32::EPSILON</c>: machine epsilon, not C#'s smallest denormal.</summary>
     private const float F32Epsilon = 1.1920929e-7f;
 
-    private static bool IsUnrotated(OxTextSpan span) => MathF.Abs(span.RotationDegrees) <= F32Epsilon;
+    internal static bool IsUnrotated(OxTextSpan span) => MathF.Abs(span.RotationDegrees) <= F32Epsilon;
 
     /// <summary>Only same-rotation spans may be compared geometrically: their bboxes are
     /// flattened onto different axes otherwise.</summary>
@@ -60,7 +60,7 @@ internal static class OxPageAssembler
 
     /// <summary>Horizontal left-to-right <em>writing mode</em>, saying nothing about rotation:
     /// a rotated table header is still horizontal LTR text painted along a rotated baseline.</summary>
-    private static bool IsLtrWritingMode(OxTextSpan span) => span.Wmode == 0 && !span.RtlDrawLogical;
+    internal static bool IsLtrWritingMode(OxTextSpan span) => span.Wmode == 0 && !span.RtlDrawLogical;
 
     /// <summary>Horizontal LTR <em>and</em> painted on the page axis — for arithmetic that is
     /// expressed in raw page coordinates and cannot be lifted into the span's own frame.</summary>
@@ -74,13 +74,13 @@ internal static class OxPageAssembler
         return (span.Bbox.X * cos - span.Bbox.Y * sin, span.Bbox.X * sin + span.Bbox.Y * cos);
     }
 
-    private static (float Start, float End) UprightAdvanceExtent(OxTextSpan span)
+    internal static (float Start, float End) UprightAdvanceExtent(OxTextSpan span)
     {
         float start = UprightOrigin(span).Advance;
         return (start, start + span.Bbox.Width);
     }
 
-    private static (float Low, float High) UprightCrossExtent(OxTextSpan span)
+    internal static (float Low, float High) UprightCrossExtent(OxTextSpan span)
     {
         float low = UprightOrigin(span).Cross;
         return (low, low + span.Bbox.Height);
@@ -112,6 +112,7 @@ internal static class OxPageAssembler
         var assembly = rotated is null && IsFragmentedSpanList(spans)
             ? RebuildTextFromFragmentedSpans(spans)
             : AssemblePageText(spans);
+        assembly.Text = OxLineWrapHyphens.Rejoin(assembly.Text);
 
         // The repaired text replaces the assembly's, but the line decomposition still
         // comes from the assembly: the structure pipeline needs per-line geometry, which
@@ -127,7 +128,15 @@ internal static class OxPageAssembler
     {
         public readonly OxTextSpan Span;
         public readonly bool GlueToPrevious;
-        public OrderedSpan(OxTextSpan span, bool glueToPrevious) { Span = span; GlueToPrevious = glueToPrevious; }
+        /// <summary>The span after this one in the page's own order.</summary>
+        public readonly OxTextSpan? Following;
+
+        public OrderedSpan(OxTextSpan span, bool glueToPrevious, OxTextSpan? following)
+        {
+            Span = span;
+            GlueToPrevious = glueToPrevious;
+            Following = following;
+        }
     }
 
     internal static PageAssembly AssemblePageText(List<OxTextSpan> spans)
@@ -138,7 +147,9 @@ internal static class OxPageAssembler
         float medianHeight = heights.Count == 0 ? 1.0f : heights[heights.Count / 2];
         float paragraphGapThreshold = medianHeight * 1.5f;
 
-        var ordered = OrderSpansWithInlineFragments(spans);
+        var notes = OxNumericNotes.Of(spans);
+        var ordered = OrderSpansWithInlineFragments(spans, notes);
+        var body = OxColumnChange.BodyOf(spans);
 
         // Row resets are only meaningful for a purely left-to-right page: in RTL or mixed
         // text a span legitimately starts left of its predecessor.
@@ -155,7 +166,8 @@ internal static class OxPageAssembler
             var span = current.Span;
             if (prevSpan is not null)
             {
-                string separator = SpanSeparator(prevSpan, current, paragraphGapThreshold, allowLtrRowResets);
+                string separator = SpanSeparator(
+                    prevSpan, current, paragraphGapThreshold, allowLtrRowResets, body, notes);
                 text.Append(separator);
                 if (separator.Contains('\n'))
                 {
@@ -183,7 +195,8 @@ internal static class OxPageAssembler
     /// The separator emitted between two adjacent spans: "" (glued), " ", "\n" or "\n\n".
     /// </summary>
     private static string SpanSeparator(
-        OxTextSpan previous, OrderedSpan current, float paragraphGapThreshold, bool allowLtrRowResets)
+        OxTextSpan previous, OrderedSpan current, float paragraphGapThreshold, bool allowLtrRowResets,
+        OxColumnChange.LineType body, OxNumericNotes notes)
     {
         if (current.GlueToPrevious) return "";
 
@@ -199,7 +212,7 @@ internal static class OxPageAssembler
         // Everything below runs in the pair's shared upright frame: identical to the raw page
         // axes when the pair is unrotated, axis-swapped when it is not.
         var (previousStart, previousEnd) = UprightAdvanceExtent(previous);
-        float spanStart = UprightAdvanceExtent(span).Start;
+        var (spanStart, spanEnd) = UprightAdvanceExtent(span);
         float previousBaseline = UprightCrossExtent(previous).Low;
         float spanBaseline = UprightCrossExtent(span).Low;
         float baselineGap = MathF.Abs(previousBaseline - spanBaseline);
@@ -210,7 +223,9 @@ internal static class OxPageAssembler
             && !HasRtlOrBidiContent(previous.Text)
             && !HasRtlOrBidiContent(span.Text);
         if (allowLtrRowResets && isLtrPair && spanStart < previousStart - resetThreshold)
-            return baselineGap > paragraphGapThreshold ? "\n\n" : "\n";
+            return baselineGap > paragraphGapThreshold && !OxColumnChange.Continues(previous, span, body) ? "\n\n" : "\n";
+
+        if (notes.NeedsBoundary(previous, span, current.Following)) return " ";
 
         if (span.SplitBoundaryBefore)
         {
@@ -219,13 +234,23 @@ internal static class OxPageAssembler
 
         float effectiveHeight = MathF.Max(MathF.Max(span.Bbox.Height, previous.Bbox.Height), span.FontSize * 0.5f);
         if (baselineGap < effectiveHeight * 0.5f)
-            return spanStart - previousEnd > span.FontSize * 0.15f ? " " : "";
-        return baselineGap > paragraphGapThreshold ? "\n\n" : "\n";
+        {
+            // A right-to-left run stands left of its predecessor, so the gap is on its other side.
+            bool rtl = previous.RtlDrawLogical || span.RtlDrawLogical
+                || HasRtlOrBidiContent(previous.Text) || HasRtlOrBidiContent(span.Text);
+            float visualGap = spanStart < previousStart && rtl ? previousStart - spanEnd : spanStart - previousEnd;
+            // On a turned baseline a run that starts well inside its predecessor is another label.
+            bool startsInside = !IsUnrotated(span) && isLtrPair && visualGap < -span.FontSize * VisualWordGapRatio;
+            return startsInside || visualGap > span.FontSize * VisualWordGapRatio ? " " : "";
+        }
+        return baselineGap > paragraphGapThreshold && !OxColumnChange.Continues(previous, span, body) ? "\n\n" : "\n";
     }
 
     /// <summary>How far left of the previous span's start a span must begin before it counts
     /// as a new row rather than a continuation.</summary>
     private const float RowResetMinBacktrackEms = 4.0f;
+
+    private const float VisualWordGapRatio = 0.15f;
 
     private static bool EndsWithWhitespace(string text) =>
         text.Length > 0 && char.IsWhiteSpace(text[^1]);
@@ -337,7 +362,7 @@ internal static class OxPageAssembler
         return best;
     }
 
-    private static List<OrderedSpan> OrderSpansWithInlineFragments(List<OxTextSpan> spans)
+    private static List<OrderedSpan> OrderSpansWithInlineFragments(List<OxTextSpan> spans, OxNumericNotes notes)
     {
         var anchors = new int?[spans.Count];
         for (int index = 0; index < spans.Count; index++)
@@ -358,13 +383,19 @@ internal static class OxPageAssembler
                 UprightAdvanceExtent(spans[first]).Start, UprightAdvanceExtent(spans[second]).Start));
         }
 
+        OxTextSpan? Next(int index) => index + 1 < spans.Count ? spans[index + 1] : null;
+
         var ordered = new List<OrderedSpan>(spans.Count);
         for (int index = 0; index < spans.Count; index++)
         {
             if (anchors[index] is not null) continue;
-            ordered.Add(new OrderedSpan(spans[index], glueToPrevious: false));
-            if (children[index] is { } attached)
-                foreach (int child in attached) ordered.Add(new OrderedSpan(spans[child], glueToPrevious: true));
+            ordered.Add(new OrderedSpan(spans[index], glueToPrevious: false, Next(index)));
+            if (children[index] is not { } attached) continue;
+            foreach (int child in attached)
+                ordered.Add(new OrderedSpan(
+                    spans[child],
+                    glueToPrevious: !notes.NeedsBoundary(spans[index], spans[child], Next(child)),
+                    Next(child)));
         }
         return ordered;
     }

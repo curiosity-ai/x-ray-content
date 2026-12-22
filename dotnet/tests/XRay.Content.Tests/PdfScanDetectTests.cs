@@ -126,21 +126,20 @@ public class PdfTextRepairTests
 {
     [Fact]
     public void LigatureGlyphs_ExpandToAscii() =>
-        Assert.Equal("efficient offline", PdfTextRepair.ExpandLigaturesWithSpaceAbsorption("eﬃcient oﬀline"));
+        Assert.Equal("efficient offline", PdfTextRepair.ExpandLigatures("eﬃcient oﬀline"));
 
     [Fact]
-    public void ASpuriousSpaceAfterALigature_IsAbsorbed()
+    public void ASpaceAfterALigature_IsKept()
     {
-        Assert.Equal("the first floor", PdfTextRepair.ExpandLigaturesWithSpaceAbsorption("the ﬁ rst ﬂ oor"));
-        // Only when a word actually continues: a real space before punctuation stays.
-        Assert.Equal("fi .", PdfTextRepair.ExpandLigaturesWithSpaceAbsorption("ﬁ ."));
+        Assert.Equal("staff only", PdfTextRepair.ExpandLigatures("staﬀ only"));
+        Assert.Equal("fi .", PdfTextRepair.ExpandLigatures("ﬁ ."));
     }
 
     [Fact]
     public void TextWithoutLigatures_IsReturnedUnchanged()
     {
         const string s = "nothing to do here";
-        Assert.Same(s, PdfTextRepair.ExpandLigaturesWithSpaceAbsorption(s));
+        Assert.Same(s, PdfTextRepair.ExpandLigatures(s));
     }
 
     [Fact]

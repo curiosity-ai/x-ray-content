@@ -85,6 +85,7 @@ internal static class PdfOxideSegments
                 IsItalic = span.IsItalic,
                 IsMonospace = span.IsMonospace,
                 BaselineY = span.Bbox.Y,
+                InferredSpaces = PdfTextRepair.InferredSpacesOf(span.Text, span.InferredSpaceOffsets),
                 RotationDegrees = span.RotationDegrees,
             });
         }

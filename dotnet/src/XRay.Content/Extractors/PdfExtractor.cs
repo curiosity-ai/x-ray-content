@@ -548,7 +548,34 @@ public sealed class PdfExtractor : IExtractor
             || text.Contains("<span", StringComparison.Ordinal)
             || text.Contains("<table", StringComparison.Ordinal)
             || text.Contains("<a ", StringComparison.Ordinal)
-            || text.Contains("/>", StringComparison.Ordinal));
+            || HasSelfClosingTag(text));
+
+    /// <summary>
+    /// Whether the text holds a real self-closing tag: a name, then the end or white space. A
+    /// bracketed address ending in a slash (<c>&lt;www.example.org/data/&gt;</c>) is not one
+    /// (<c>has_self_closing_tag</c>, <c>pdf/text.rs</c>).
+    /// </summary>
+    private static bool HasSelfClosingTag(string text)
+    {
+        // The nearest `<` before each `/>` is found walking forward, so the scan stays linear.
+        int open = -1, close = -1;
+        for (int i = 0; i + 1 < text.Length; i++)
+        {
+            if (text[i] == '<') open = i;
+            else if (text[i] == '>') close = i;
+            else if (text[i] == '/' && text[i + 1] == '>' && open >= 0 && close < open)
+            {
+                int end = open + 1;
+                while (end < i && (char.IsAsciiLetterOrDigit(text[end])
+                    || (end > open + 1 && text[end] is '-' or ':'))) end++;
+                if (end > open + 1 && char.IsAsciiLetter(text[open + 1])
+                    && (end == i || char.IsWhiteSpace(text[end])))
+                    return true;
+                open = -1;
+            }
+        }
+        return false;
+    }
 
     /// <summary>Share of a table's cell tokens that must already be in the element stream
     /// before the table counts as represented.</summary>
