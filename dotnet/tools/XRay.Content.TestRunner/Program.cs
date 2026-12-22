@@ -687,7 +687,10 @@ foreach (var goldenPath in goldenFiles)
     if (tablesMatch) es.TablesMatch++; else { es.TablesMismatch++; allHard = false; failedDims.Add("tables"); AddExample(examples, "tables", rel, Compact(golden["tables"]), Compact(SerializeToNode(plainDoc?.Tables)), opts); }
 
     if (allHard) { es.Ok++; stats.Ok++; if (opts.ListOk) Console.WriteLine($"  ok  {rel}"); }
-    else if (opts.ListFail)
+    // A page that differs in its markup alone passes, but a change that loses one has to be seen.
+    if (allHard && opts.ListFail && failedDims.Count > 0)
+        Console.WriteLine($"SOFT\t{Path.GetExtension(rel).TrimStart('.').ToLowerInvariant()}\t{rel}\t{string.Join(",", failedDims)}");
+    if (!allHard && opts.ListFail)
         Console.WriteLine($"FAIL\t{Path.GetExtension(rel).TrimStart('.').ToLowerInvariant()}\t{rel}\t{string.Join(",", failedDims)}");
 
     // ── Content-parity (separate from byte-parity) ──────────────────────────
