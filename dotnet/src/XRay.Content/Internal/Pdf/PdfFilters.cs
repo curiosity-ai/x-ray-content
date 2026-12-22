@@ -6,8 +6,44 @@ namespace XRay.Content.Internal.Pdf;
 
 public static class PdfFilters
 {
-    /// <summary>Decode a stream's raw data by applying its /Filter chain.</summary>
-    public static byte[] Decode(PdfStream stream, PdfDocument doc) => Decode(stream, doc, long.MaxValue);
+    // What one stream, and all of them together, may expand to. Up to the cap a high ratio is allowed, and below
+    // the floor any: a small stream of repeated operators compresses very well. Past the cap only a ratio
+    // that ordinary drawing reaches is, so that large output takes a large file: a real page of a scatter plot
+    // stores 194 MB of operators in 24 MB.
+    private const long MaxRatio = 200;
+    private const long OrdinaryRatio = 20;
+    private const long MaxArrayBytes = 1024L * 1024 * 1024;
+    private const long MinStreamBytes = 32L * 1024 * 1024;
+    private const long MaxStreamBytes = 128L * 1024 * 1024;
+    internal const long MinDocumentBytes = 256L * 1024 * 1024;
+    internal const long MaxDocumentBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>More filters than this on one stream is not a document, it is work to be done.</summary>
+    private const int MaxFilters = 16;
+
+    internal static long ExpansionCeiling(long stored, long floor, long cap) =>
+        Math.Max(Math.Clamp(stored * MaxRatio, floor, cap), stored * OrdinaryRatio);
+
+    /// <summary>The most one decoded stream, or the joined content of one page, may hold.</summary>
+    internal static long StreamCeiling(long stored) =>
+        Math.Max(stored, Math.Min(ExpansionCeiling(stored, MinStreamBytes, MaxStreamBytes), MaxArrayBytes));
+
+    /// <summary>
+    /// Decode a stream's raw data by applying its /Filter chain. A stream that expands past its ceiling
+    /// yields no data, like one that is corrupt, and is counted in <see cref="PdfDocument.SkippedStreams"/>.
+    /// </summary>
+    public static byte[] Decode(PdfStream stream, PdfDocument doc)
+    {
+        try
+        {
+            // Stored bytes are already in memory: only what a filter makes of them needs a ceiling.
+            byte[] data = Decode(stream, doc, StreamCeiling(stream.RawData.LongLength));
+            if (ReferenceEquals(data, stream.RawData) || doc.ChargeDecoded(stream, data.LongLength)) return data;
+        }
+        catch (Core.SecurityException) { }
+        doc.SkippedStreams++;
+        return Array.Empty<byte>();
+    }
 
     /// <summary>
     /// Decode a stream, stopping with a <see cref="Core.SecurityException"/> as soon as a filter
@@ -23,6 +59,7 @@ public static class PdfFilters
             if (data.LongLength > maxBytes) throw Core.SecurityException.ContentTooLarge(data.LongLength, maxBytes);
             return data;
         }
+        if (filters.Count > MaxFilters) throw Core.SecurityException.NestingTooDeep(filters.Count, MaxFilters);
         var parms = GetDictList(stream.Dict.Get("DecodeParms") ?? stream.Dict.Get("DP"), doc, filters.Count);
 
         for (int i = 0; i < filters.Count; i++)
@@ -32,10 +69,10 @@ public static class PdfFilters
             data = f switch
             {
                 "FlateDecode" or "Fl" => ApplyPredictor(Inflate(data, maxBytes), parm, doc),
-                "LZWDecode" or "LZW" => ApplyPredictor(LzwDecode(data, EarlyChange(parm, doc)), parm, doc),
+                "LZWDecode" or "LZW" => ApplyPredictor(LzwDecode(data, EarlyChange(parm, doc), maxBytes), parm, doc),
                 "ASCIIHexDecode" or "AHx" => AsciiHexDecode(data),
-                "ASCII85Decode" or "A85" => Ascii85Decode(data),
-                "RunLengthDecode" or "RL" => RunLengthDecode(data),
+                "ASCII85Decode" or "A85" => Ascii85Decode(data, maxBytes),
+                "RunLengthDecode" or "RL" => RunLengthDecode(data, maxBytes),
                 // Image filters (DCT/CCITT/JBIG2/JPX) are not decoded for text; return as-is.
                 _ => data,
             };
@@ -134,9 +171,11 @@ public static class PdfFilters
         int colors = (int)(doc.Resolve(parm.Get("Colors")).AsLong() ?? 1);
         int bpc = (int)(doc.Resolve(parm.Get("BitsPerComponent")).AsLong() ?? 8);
         int columns = (int)(doc.Resolve(parm.Get("Columns")).AsLong() ?? 1);
-        int bytesPerPixel = Math.Max(1, (colors * bpc + 7) / 8);
-        int rowLen = (colors * bpc * columns + 7) / 8;
-        if (rowLen <= 0) return data;
+        if (colors <= 0 || bpc is <= 0 or > 32 || columns <= 0 || data.Length == 0) return data;
+        // A row is never longer than the data there is, whatever /Columns and /Colors say.
+        long rowBits = Math.Min((long)colors * bpc, int.MaxValue) * columns;
+        int rowLen = (int)Math.Min((rowBits + 7) / 8, data.Length);
+        int bytesPerPixel = (int)Math.Min(((long)colors * bpc + 7) / 8, rowLen);
 
         if (predictor == 2)
         {
@@ -197,9 +236,17 @@ public static class PdfFilters
         return pb <= pc ? b : c;
     }
 
-    public static byte[] LzwDecode(byte[] data, bool earlyChange)
+    private static void EnsureWithin(long size, long maxBytes)
     {
-        var outp = new List<byte>(data.Length * 3);
+        if (size > maxBytes) throw Core.SecurityException.ContentTooLarge(size, maxBytes);
+    }
+
+    /// <summary>Codes are at most 12 bits, so nothing can name an entry past this one.</summary>
+    private const int MaxLzwCodes = 4096;
+
+    public static byte[] LzwDecode(byte[] data, bool earlyChange, long maxBytes = long.MaxValue)
+    {
+        var outp = new List<byte>();
         var table = new List<byte[]>(4096);
         void Reset()
         {
@@ -236,8 +283,9 @@ public static class PdfFilters
             else if (prev != null) { entry = new byte[prev.Length + 1]; Array.Copy(prev, entry, prev.Length); entry[prev.Length] = prev[0]; }
             else break;
 
+            EnsureWithin((long)outp.Count + entry.Length, maxBytes);
             outp.AddRange(entry);
-            if (prev != null)
+            if (prev != null && table.Count < MaxLzwCodes)
             {
                 var newEntry = new byte[prev.Length + 1];
                 Array.Copy(prev, newEntry, prev.Length);
@@ -270,7 +318,7 @@ public static class PdfFilters
         return outp.ToArray();
     }
 
-    public static byte[] Ascii85Decode(byte[] data)
+    public static byte[] Ascii85Decode(byte[] data, long maxBytes = long.MaxValue)
     {
         var outp = new List<byte>();
         var tuple = new int[5];
@@ -280,6 +328,7 @@ public static class PdfFilters
         if (data.Length >= 2 && data[0] == (byte)'<' && data[1] == (byte)'~') i = 2;
         for (; i < data.Length; i++)
         {
+            EnsureWithin(outp.Count, maxBytes);
             byte b = data[i];
             if (b == (byte)'~') break;
             if (b == (byte)'z' && count == 0) { outp.Add(0); outp.Add(0); outp.Add(0); outp.Add(0); continue; }
@@ -306,7 +355,7 @@ public static class PdfFilters
         return outp.ToArray();
     }
 
-    public static byte[] RunLengthDecode(byte[] data)
+    public static byte[] RunLengthDecode(byte[] data, long maxBytes = long.MaxValue)
     {
         var outp = new List<byte>();
         int i = 0;
@@ -314,6 +363,7 @@ public static class PdfFilters
         while (i < data.Length)
         {
             Cancel.Every(runTick++, 0xFFFF);
+            EnsureWithin(outp.Count, maxBytes);
             int len = data[i++];
             if (len == 128) break;
             if (len < 128)

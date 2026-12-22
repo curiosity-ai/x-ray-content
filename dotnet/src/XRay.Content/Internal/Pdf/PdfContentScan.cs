@@ -18,6 +18,7 @@ internal static class PdfContentScan
         public int TextBytes;
         /// <summary>Bytes shown while the text render mode was 3 (invisible).</summary>
         public int InvisibleBytes;
+        internal readonly PdfFormBudget Forms = new();
     }
 
     private const int MaxDepth = 12;
@@ -148,7 +149,7 @@ internal static class PdfContentScan
                 AddImage(walk, ctm, CodecOf(doc, st.Dict));
             return;
         }
-        if (subtype != "Form") return;
+        if (subtype != "Form" || !walk.Forms.TryEnter(st)) return;
 
         // Recurse into form XObjects: a scanned page is often a single form wrapping the raster.
         var m = ctm;
@@ -156,7 +157,14 @@ internal static class PdfContentScan
             m = MatrixFrom(fm.Items, 0).Multiply(ctm);
 
         var formRes = doc.Resolve(st.Dict.Get("Resources")).AsDict();
-        try { Run(doc, walk, doc.DecodeStream(st), formRes, m, depth + 1); } catch (Exception) when (Cancel.NotCancelling) { }
+        try
+        {
+            byte[] content = doc.DecodeStream(st);
+            walk.Forms.Charge(content);
+            Run(doc, walk, content, formRes, m, depth + 1);
+        }
+        catch (Exception) when (Cancel.NotCancelling) { }
+        finally { walk.Forms.Leave(st); }
     }
 
     private static void InlineImage(PdfDocument doc, ScanWalk walk, PdfLexer lex, Matrix ctm)

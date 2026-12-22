@@ -31,16 +31,20 @@ internal static class PdfFormFields
         var acroForm = pdf.Resolve(pdf.Catalog?.Get("AcroForm")).AsDict();
         var fields = pdf.Resolve(acroForm?.Get("Fields")).AsArray();
         if (fields is null) return result;
-        foreach (var field in fields.Items) ExtractRecursive(pdf, field, "", result, 0);
+        var visited = new HashSet<PdfDict>(ReferenceEqualityComparer.Instance);
+        foreach (var field in fields.Items) ExtractRecursive(pdf, field, "", result, visited, 0);
         return result;
     }
 
     private static void ExtractRecursive(
-        PdfDocument pdf, PdfObject? fieldRef, string parentName, List<PdfAcroFormField> result, int depth)
+        PdfDocument pdf, PdfObject? fieldRef, string parentName, List<PdfAcroFormField> result,
+        HashSet<PdfDict> visited, int depth)
     {
         if (depth > MaxFieldDepth) return;
         var dict = pdf.Resolve(fieldRef).AsDict();
-        if (dict is null) return;
+        // A field belongs to one parent; without this, two /Kids pointing back at it double the work per level.
+        if (dict is null || !visited.Add(dict)) return;
+        Cancel.ThrowIfRequested();
 
         string partialName = pdf.Resolve(dict.Get("T")).AsStringBytes() is { } nameBytes
             ? DecodeTextString(nameBytes)
@@ -53,7 +57,7 @@ internal static class PdfFormFields
         // Kids are visited before the parent is judged, so a grouping node that is itself
         // skipped still contributes its name to the children's qualified names.
         if (pdf.Resolve(dict.Get("Kids")).AsArray() is { } kids)
-            foreach (var kid in kids.Items) ExtractRecursive(pdf, kid, fullName, result, depth + 1);
+            foreach (var kid in kids.Items) ExtractRecursive(pdf, kid, fullName, result, visited, depth + 1);
 
         string? fieldType = pdf.Resolve(dict.Get("FT")).AsName();
         // A parent carrying /T but no /FT (a logical grouping such as a multi-box SSN field)

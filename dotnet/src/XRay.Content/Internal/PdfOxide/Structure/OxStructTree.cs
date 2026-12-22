@@ -92,13 +92,13 @@ internal static class OxStructTree
                 // Record root element ids before descending, so a back-reference from a
                 // descendant to this root reads as a cycle.
                 if (elemObj is PdfRef r && !visited.Add(r.Number)) continue;
-                if (ParseStructElem(doc, elemObj, pageMap, visited) is { } elem)
+                if (ParseStructElem(doc, elemObj, pageMap, visited, 0) is { } elem)
                     tree.RootElements.Add(elem);
             }
         }
         else
         {
-            if (ParseStructElem(doc, k, pageMap, visited) is { } elem)
+            if (ParseStructElem(doc, k, pageMap, visited, 0) is { } elem)
                 tree.RootElements.Add(elem);
         }
 
@@ -113,12 +113,21 @@ internal static class OxStructTree
         return map;
     }
 
+    /// <summary>Two per level of elements. Tagged documents nest a few dozen levels at most.</summary>
+    private const int MaxDepth = 512;
+
     private static OxStructElem? ParseStructElem(
         PdfDocument doc,
         PdfObject? obj,
         Dictionary<int, int> pageMap,
-        HashSet<int> visited)
+        HashSet<int> visited,
+        int depth)
     {
+        // The visited set stops cycles, not a long chain. The walkers over the finished tree recurse too, so
+        // this is what bounds them.
+        if (depth > MaxDepth) return null;
+        Cancel.ThrowIfRequested();
+
         var resolved = doc.Resolve(obj);
         var dict = resolved.AsDict();
         if (dict is null) return null;
@@ -134,7 +143,7 @@ internal static class OxStructTree
                     if (!visited.Add(objRef.Number)) return null;
                     var target = doc.LoadObject(objRef.Number, objRef.Generation);
                     if (target is null) return null;
-                    return ParseStructElem(doc, target, pageMap, visited);
+                    return ParseStructElem(doc, target, pageMap, visited, depth + 1);
                 }
                 return null;
             }
@@ -165,11 +174,11 @@ internal static class OxStructTree
                 var kResolved = doc.LoadObject(kRef.Number, kRef.Generation);
                 if (kResolved is null) return elem;
                 if (kResolved.AsDict() is not null && !visited.Add(kRef.Number)) return elem;
-                ParseKChildren(doc, kResolved, elem, pageMap, visited);
+                ParseKChildren(doc, kResolved, elem, pageMap, visited, depth + 1);
             }
             else
             {
-                ParseKChildren(doc, doc.Resolve(kRaw), elem, pageMap, visited);
+                ParseKChildren(doc, doc.Resolve(kRaw), elem, pageMap, visited, depth + 1);
             }
         }
 
@@ -181,7 +190,8 @@ internal static class OxStructTree
         PdfObject kObj,
         OxStructElem parent,
         Dictionary<int, int> pageMap,
-        HashSet<int> visited)
+        HashSet<int> visited,
+        int depth)
     {
         switch (kObj)
         {
@@ -215,7 +225,7 @@ internal static class OxStructTree
                         case PdfDict:
                         case PdfStream:
                         {
-                            if (ParseStructElem(doc, child, pageMap, visited) is { } childElem)
+                            if (ParseStructElem(doc, child, pageMap, visited, depth + 1) is { } childElem)
                                 parent.Children.Add(new OxStructChild.Elem(childElem));
                             else if (ParseMarkedContentRef(doc, child, pageMap) is { } mcr)
                                 parent.Children.Add(mcr);
@@ -227,7 +237,7 @@ internal static class OxStructTree
                             if (!visited.Add(innerRef.Number)) break;
                             var target = doc.LoadObject(innerRef.Number, innerRef.Generation);
                             if (target is null) break;
-                            if (ParseStructElem(doc, target, pageMap, visited) is { } innerElem)
+                            if (ParseStructElem(doc, target, pageMap, visited, depth + 1) is { } innerElem)
                                 parent.Children.Add(new OxStructChild.Elem(innerElem));
                             else if (ParseMarkedContentRef(doc, target, pageMap) is { } innerMcr)
                                 parent.Children.Add(innerMcr);
@@ -241,7 +251,7 @@ internal static class OxStructTree
             case PdfDict:
             case PdfStream:
             {
-                if (ParseStructElem(doc, kObj, pageMap, visited) is { } childElem)
+                if (ParseStructElem(doc, kObj, pageMap, visited, depth + 1) is { } childElem)
                     parent.Children.Add(new OxStructChild.Elem(childElem));
                 else if (ParseMarkedContentRef(doc, kObj, pageMap) is { } mcr)
                     parent.Children.Add(mcr);
@@ -253,7 +263,7 @@ internal static class OxStructTree
                 if (!visited.Add(kRef.Number)) break;
                 var target = doc.LoadObject(kRef.Number, kRef.Generation);
                 if (target is null) break;
-                if (ParseStructElem(doc, target, pageMap, visited) is { } refElem)
+                if (ParseStructElem(doc, target, pageMap, visited, depth + 1) is { } refElem)
                     parent.Children.Add(new OxStructChild.Elem(refElem));
                 else if (ParseMarkedContentRef(doc, target, pageMap) is { } refMcr)
                     parent.Children.Add(refMcr);

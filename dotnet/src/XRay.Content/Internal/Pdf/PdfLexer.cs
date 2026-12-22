@@ -13,6 +13,11 @@ public sealed class PdfLexer
     public int Pos;
     private readonly Func<int, int, PdfObject?>? _resolve;
 
+    /// <summary>Deepest array/dictionary nesting that is read. Real files stay in single digits; a stack
+    /// overflow cannot be caught, so nothing here may recurse as deep as the file asks.</summary>
+    internal const int MaxNesting = 256;
+    private int _nesting;
+
     public PdfLexer(byte[] buf, int pos = 0, Func<int, int, PdfObject?>? resolve = null)
     {
         _buf = buf; Pos = pos; _resolve = resolve;
@@ -48,7 +53,17 @@ public sealed class PdfLexer
     }
 
     /// <summary>Parse a single object at the current position (skipping leading whitespace).</summary>
+    /// <remarks>Past <see cref="MaxNesting"/> it returns null without consuming the opening bracket; both
+    /// container loops step over a byte they could not read.</remarks>
     public PdfObject ParseObject()
+    {
+        if (_nesting >= MaxNesting) return PdfObject.Null;
+        _nesting++;
+        try { return ParseObjectCore(); }
+        finally { _nesting--; }
+    }
+
+    private PdfObject ParseObjectCore()
     {
         SkipWhitespace();
         if (Pos >= _buf.Length) return PdfObject.Null;

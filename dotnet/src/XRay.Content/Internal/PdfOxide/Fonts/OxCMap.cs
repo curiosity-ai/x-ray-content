@@ -250,20 +250,25 @@ internal sealed partial class OxCMap
         return TryCharFromU32(value, out string? direct) ? direct : null;
     }
 
+    // Each class below stops at the next '<' as well as at '>', and white space has one place to go, so a line
+    // that does not match is given up on in linear time.
     [GeneratedRegex(@"/WMode\s+([0-9]+)\s+def")]
     private static partial Regex WModeRegex();
 
-    [GeneratedRegex(@"<([^>]*)>\s*<([^>]*)>")]
+    [GeneratedRegex(@"<([^<>]*)>\s*<([^<>]*)>")]
     private static partial Regex PairRegex();
 
-    [GeneratedRegex(@"<([^>]*)>\s*<([^>]*)>\s*<([^>]*)>")]
+    [GeneratedRegex(@"<([^<>]*)>\s*<([^<>]*)>\s*<([^<>]*)>")]
     private static partial Regex SeqRegex();
 
-    [GeneratedRegex(@"<([^>]*)>\s*<([^>]*)>\s*\[((?:\s*<[^>]+>\s*)+)\]")]
+    [GeneratedRegex(@"<([^<>]*)>\s*<([^<>]*)>\s*\[((?:\s*<[^<>]+>)+\s*)\]")]
     private static partial Regex ArrayRegex();
 
     [GeneratedRegex(@"<([^>]*)>")]
     private static partial Regex HexTokenRegex();
+
+    /// <summary>Four times every two-byte code: past this, ranges only repeat one another.</summary>
+    private const int MaxExpandedMappings = 4 * 0x10000;
 
     /// <summary>Parse a ToUnicode CMap stream. Never fails; an unparseable stream yields an empty map.</summary>
     internal static OxCMap ParseToUnicodeCMap(byte[] data)
@@ -286,6 +291,9 @@ internal sealed partial class OxCMap
             }
         }
 
+        // A range is a few bytes however many codes it covers.
+        int expanded = 0;
+
         // bfchar and bfrange sections are walked in document order so later entries overwrite
         // earlier ones for the same code (§9.10.3) — the last-wins semantics pdf.js, MuPDF and
         // Poppler all implement.
@@ -298,6 +306,8 @@ internal sealed partial class OxCMap
                 {
                     List<(uint Src, string Dst)>? mappings = ParseBfRangeLine(line);
                     if (mappings == null) continue;
+                    expanded += mappings.Count;
+                    if (expanded > MaxExpandedMappings) break;
                     foreach ((uint src, string dst) in mappings) cmap.Insert(src, dst);
                 }
                 else
@@ -314,6 +324,8 @@ internal sealed partial class OxCMap
                 Cancel.ThrowIfRequested();
                 List<(uint Src, string Dst)>? mappings = ParseNotdefRangeLine(line);
                 if (mappings == null) continue;
+                expanded += mappings.Count;
+                if (expanded > MaxExpandedMappings) break;
                 foreach ((uint src, string dst) in mappings)
                 {
                     // notdef is a fallback for *unmapped* codes only; normal mappings win.
