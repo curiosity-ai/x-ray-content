@@ -166,13 +166,13 @@ public class RendererParityTests
         });
 
         Assert.Equal(
-            "Dash - test. Under _x_ y. Star *z*. Dot 1. two. Hash \\# h. Tilde \\~t\\~ end.\n\n"
+            "Dash - test. Under &#95;x_ y. Star *z*. Dot 1. two. Hash \\# h. Tilde \\~t\\~ end.\n\n"
             + "Second para: a\\~\\~b and c\\\\d and 3.5 and -5 and =eq.\n",
             MarkdownRenderer.Render(doc));
 
         // HTML escaping leaves ASCII punctuation untouched (only &, <, >, " are entity-escaped).
         Assert.Equal(
-            "<p>Dash - test. Under _x_ y. Star *z*. Dot 1. two. Hash # h. Tilde ~t~ end.</p>\n"
+            "<p>Dash - test. Under &#95;x_ y. Star *z*. Dot 1. two. Hash # h. Tilde ~t~ end.</p>\n"
             + "<p>Second para: a~~b and c\\d and 3.5 and -5 and =eq.</p>\n",
             HtmlRenderer.Render(doc));
     }

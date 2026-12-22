@@ -183,18 +183,27 @@ public static class RenderCommon
     internal static string HeadingText(string sourceFormat, InternalElement elem)
     {
         string text = elem.TextWithSourceLabel;
-        if (sourceFormat != "xml" || elem.PublicAttributes() is not { Count: > 0 } attributes) return text;
+        if (sourceFormat != "xml" || elem.Attributes is null) return text;
+        foreach (string value in ReadableXmlAttributeValues(elem.Attributes))
+            text += text.Length > 0 && !text.EndsWith(' ') ? " " + value : value;
+        return text;
+    }
+
+    /// <summary>The attribute values of an XML heading that read as prose, each once, by attribute name.
+    /// Port of <c>readable_xml_attribute_values</c>.</summary>
+    internal static List<string> ReadableXmlAttributeValues(Dictionary<string, string> attributes)
+    {
         var values = new List<string>();
         foreach (var (_, value) in attributes
-            .Where(kv => !IsStructuralHeadingAttribute(kv.Key))
+            .Where(kv => !kv.Key.StartsWith(InternalElement.InternalAttributePrefix, StringComparison.Ordinal)
+                && !IsStructuralHeadingAttribute(kv.Key))
             .OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (!IsReadableXmlAttributeValue(value)) continue;
             string normalized = string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
             if (!values.Contains(normalized)) values.Add(normalized);
         }
-        foreach (string value in values) text += text.Length > 0 && !text.EndsWith(' ') ? " " + value : value;
-        return text;
+        return values;
     }
 
     /// <summary>An attribute that describes the heading rather than carrying source content.</summary>
@@ -335,6 +344,18 @@ public static class RenderCommon
         cell.AsSpan().IndexOfAny('\r', '\n') < 0
             ? cell
             : cell.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
+
+    /// <summary>
+    /// The number of a source label that CommonMark and Djot can write as their own marker: <c>N.</c> with
+    /// up to nine digits and no leading zero. Any other label is kept as text. Port of <c>decimal_ordinal</c>.
+    /// </summary>
+    internal static int? DecimalOrdinal(string label)
+    {
+        if (label.Length is < 2 or > 10 || label[^1] != '.') return null;
+        var digits = label.AsSpan(0, label.Length - 1);
+        if (digits.IndexOfAnyExceptInRange('0', '9') >= 0 || (digits.Length > 1 && digits[0] == '0')) return null;
+        return int.Parse(digits, System.Globalization.CultureInfo.InvariantCulture);
+    }
 
     public static string NormalizeInlineText(string text)
     {

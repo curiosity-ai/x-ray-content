@@ -144,6 +144,12 @@ public sealed class InternalElement
     /// <summary>Marks a paragraph, list item or table whose line feeds are line breaks the source asked for.</summary>
     internal const string HardLineBreaksAttribute = InternalAttributePrefix + "hard-line-breaks";
 
+    /// <summary>Marks a paragraph or image text whose lines each become a paragraph (rows of a table read as text).</summary>
+    internal const string MarkdownRowLinesAttribute = InternalAttributePrefix + "markdown-row-lines";
+
+    /// <summary>Marks a paragraph whose lines stay on lines of their own in Markdown.</summary>
+    internal const string MarkdownLineBreaksAttribute = InternalAttributePrefix + "markdown-line-breaks";
+
     /// <summary>Marks an admonition whose text is a body, not the label <c>PushAdmonition</c> stores.</summary>
     internal const string AdmonitionBodyAttribute = InternalAttributePrefix + "admonition-body";
 

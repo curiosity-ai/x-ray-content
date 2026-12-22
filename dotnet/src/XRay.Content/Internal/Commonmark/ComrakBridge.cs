@@ -18,6 +18,9 @@ internal static class ComrakBridge
     {
         public MdNode Node = null!;
         public ContainerKind Kind;
+
+        /// <summary>The node may be an empty list that only marks where the next item goes.</summary>
+        public bool EmptyListCursor;
     }
 
     /// <summary>What the tree is written as. The two differ in how a table without a header row is
@@ -32,10 +35,25 @@ internal static class ComrakBridge
         var footnotes = new FootnoteCollector(doc);
         var state = new RenderState();
         var consolidated = ConsolidateParagraphs(doc.Elements);
+        var paragraphItems = output == Target.Markdown ? SourceLists.ParagraphItems(doc.Elements) : new HashSet<int>();
 
         var containerStack = new List<ContainerEntry>();
 
         MdNode CurrentParent() => containerStack.Count > 0 ? containerStack[^1].Node : root;
+
+        // The bullet list closed last and whether only page breaks have followed it. PDF assembly closes
+        // its lists at every page end, so a list that opens right after continues this one; elsewhere two
+        // lists around a page break are two lists.
+        MdNode? pagedList = null;
+        bool crossedPageBreak = false;
+        bool listsCloseAtPageEnds = doc.SourceFormat == "pdf";
+
+        // For each open group whether it is a record and what its container ended with when it opened;
+        // and where the last record that wrote something closed. A record that opens right there is set
+        // apart by a thematic break.
+        var openRecords = new Stack<(bool IsRecord, MdNode? LastAtOpen)>();
+        (MdNode Parent, MdNode Last)? closedRecord = null;
+        MdNode? lastRawBlock = null;
 
         int consolidatedIndex = 0;
         foreach (var ce in consolidated)
@@ -66,10 +84,25 @@ internal static class ComrakBridge
                     RenderCommon.HandleContainerEnd(elem.Kind, state);
                     switch (elem.Kind.Tag)
                     {
-                        case ElementKindTag.ListEnd: PopContainer(containerStack, ContainerKind.List); break;
+                        case ElementKindTag.ListEnd:
+                            pagedList = listsCloseAtPageEnds
+                                ? containerStack.FindLast(entry => entry.Kind == ContainerKind.List)?.Node
+                                : null;
+                            crossedPageBreak = false;
+                            PopContainer(containerStack, ContainerKind.List);
+                            break;
                         case ElementKindTag.QuoteEnd: PopContainer(containerStack, ContainerKind.BlockQuote); break;
-                        case ElementKindTag.GroupEnd: PopContainer(containerStack, ContainerKind.Group); break;
+                        case ElementKindTag.GroupEnd:
+                            PopContainer(containerStack, ContainerKind.Group);
+                            closedRecord = null;
+                            if (openRecords.TryPop(out var record) && record.IsRecord
+                                && CurrentParent() is { LastChild: { } last } container && !ReferenceEquals(last, record.LastAtOpen))
+                            {
+                                closedRecord = (container, last);
+                            }
+                            break;
                     }
+                    if (elem.Kind.Tag != ElementKindTag.ListEnd) pagedList = null;
                     continue;
                 }
                 state.PopToDepth(elem.Depth);
@@ -81,7 +114,19 @@ internal static class ComrakBridge
                 origIdx = ce.OriginalIndex;
             }
 
+            if (elemKind.Tag == ElementKindTag.PageBreak) crossedPageBreak = true;
+            else if (elemKind.Tag != ElementKindTag.ListStart || elemKind.Ordered) pagedList = null;
+
+            bool HasAttribute(string key) => elemAttributes is not null && elemAttributes.ContainsKey(key);
+            bool hardLineBreaks = HasAttribute(InternalElement.HardLineBreaksAttribute);
+
             var parent = CurrentParent();
+            void ReplaceOpenList(MdNode list, bool cursor)
+            {
+                if (containerStack.Count == 0 || !ReferenceEquals(containerStack[^1].Node, parent)) return;
+                containerStack[^1].Node = list;
+                containerStack[^1].EmptyListCursor |= cursor;
+            }
 
             // List nodes can only contain Item children; redirect non-Item blocks to the last Item.
             if (parent.Type == NodeType.List
@@ -114,71 +159,74 @@ internal static class ComrakBridge
                     {
                         Heading = new NodeHeading { Level = Math.Clamp(elemKind.Level, MinHeadingLevel, MaxHeadingLevel) },
                     };
+                    if (SourceLabel(elemAttributes) is { } label) AppendLabel(heading, label);
                     BuildInlines(heading, elemText, elemAnnotations);
+                    if (doc.SourceFormat == "xml" && elemAttributes is not null)
+                    {
+                        foreach (string value in RenderCommon.ReadableXmlAttributeValues(elemAttributes))
+                        {
+                            AppendText(heading, " ");
+                            AppendText(heading, value);
+                        }
+                    }
                     parent.Append(heading);
                     break;
                 }
                 case ElementKindTag.Paragraph:
                 {
                     if (elemText.Length == 0 && elemAnnotations.Count == 0) continue;
+                    if (elemAnnotations.Count == 0 && HasAttribute(InternalElement.MarkdownRowLinesAttribute))
+                    {
+                        AppendRowLines(parent, elemText);
+                        break;
+                    }
+                    if (output == Target.Markdown && elemAnnotations.Count == 0 && HasAttribute(InternalElement.MarkdownLineBreaksAttribute))
+                    {
+                        AppendLinesKept(parent, elemText);
+                        break;
+                    }
                     var para = new MdNode(NodeType.Paragraph);
-                    BuildInlines(para, elemText, elemAnnotations);
+                    if (hardLineBreaks) BuildInlinesWithBreaks(para, elemText, elemAnnotations, () => new MdNode(NodeType.LineBreak));
+                    else BuildInlines(para, elemText, elemAnnotations);
                     parent.Append(para);
                     break;
                 }
                 case ElementKindTag.ListItem:
                 {
-                    // The CommonMark writer takes the marker style and the running number from the
-                    // *enclosing* List node alone — an item's own NodeList is not consulted — and
-                    // CommonMark cannot express a lettered or parenthesized marker like "B." or
-                    // "(a)" as an ordinal at all. So when a source label survived, it is written as
-                    // leading text and the list is forced to bulleted: emitting it as ordered would
-                    // print a synthesized "1." beside the real "B.", renumbering a document whose
-                    // clauses are cross-referenced by their printed label. A bullet defers to the
-                    // label instead of competing with it.
-                    string? sourceLabel = elemAttributes is not null
-                        && elemAttributes.TryGetValue(InternalElement.ListItemSourceLabelAttribute, out var rawLabel)
-                        && rawLabel.Length > 0
-                        ? rawLabel
-                        : null;
-                    bool numbered = elemKind.Ordered && sourceLabel is null;
+                    // CommonMark can only number an item with a decimal that follows the one before it. A label
+                    // like "B." or "(a)" is written as text behind a bullet, and a decimal label starts or
+                    // continues an ordered list, so no printed number is replaced by a synthesized one.
+                    string? sourceLabel = SourceLabel(elemAttributes);
+                    int? ordinal = elemKind.Ordered && sourceLabel is not null ? RenderCommon.DecimalOrdinal(sourceLabel) : null;
+                    bool numbered = elemKind.Ordered && (sourceLabel is null || ordinal is not null);
                     var itemList = new NodeList
                     {
                         ListType = numbered ? ListType.Ordered : ListType.Bullet,
                         BulletChar = (byte)'-',
-                        Start = 1,
+                        Start = ordinal ?? 1,
                         Tight = true,
                         Delimiter = ListDelimType.Period,
                     };
-                    var item = new MdNode(NodeType.Item) { List = itemList };
-                    var itemPara = new MdNode(NodeType.Paragraph);
-                    if (sourceLabel is not null) itemPara.Append(MkText(sourceLabel + " "));
-                    var (itemText, itemAnnotations) = StripRedundantListMarker(elemText, elemAnnotations);
-                    BuildInlines(itemPara, itemText, itemAnnotations);
-                    item.Append(itemPara);
 
-                    MdNode listParent;
-                    if (parent.Type == NodeType.List)
+                    MdNode itemPara;
+                    if (origIdx is int itemIndex && paragraphItems.Contains(itemIndex))
                     {
-                        // A run opened by ListStart is already numbered; a labelled item joining it
-                        // has to demote the whole run, or the writer resumes counting around it.
-                        // NodeList is a struct, so the demoted copy has to be written back.
-                        if (!numbered)
-                        {
-                            var openList = parent.List;
-                            openList.ListType = ListType.Bullet;
-                            openList.BulletChar = (byte)'-';
-                            parent.List = openList;
-                        }
-                        listParent = parent;
+                        itemPara = SourceLists.Paragraph(parent, list => ReplaceOpenList(list, cursor: true));
                     }
                     else
                     {
-                        var implicitList = new MdNode(NodeType.List) { List = itemList };
-                        parent.Append(implicitList);
-                        listParent = implicitList;
+                        var (listParent, numberedItem) =
+                            SourceLists.ItemParent(parent, itemList, ordinal, list => ReplaceOpenList(list, cursor: false));
+                        itemPara = new MdNode(NodeType.Paragraph);
+                        var item = new MdNode(NodeType.Item) { List = numberedItem };
+                        item.Append(itemPara);
+                        listParent.Append(item);
                     }
-                    listParent.Append(item);
+
+                    if (sourceLabel is not null && ordinal is null) itemPara.Append(MkText(sourceLabel + " "));
+                    var (itemText, itemAnnotations) = StripRedundantListMarker(elemText, elemAnnotations, elemKind.Ordered);
+                    if (hardLineBreaks) BuildInlinesWithBreaks(itemPara, itemText, itemAnnotations, () => new MdNode(NodeType.LineBreak));
+                    else BuildInlines(itemPara, itemText, itemAnnotations);
                     break;
                 }
                 case ElementKindTag.Code:
@@ -246,7 +294,7 @@ internal static class ComrakBridge
                         url = "";
                     }
                     else if (image.Data.Length > 0) url = $"image_{elemKind.ImageIndex}.{image.Format}";
-                    else if (image.SourcePath is not null) url = image.SourcePath;
+                    else if (image.SourcePath is { } path && LinkUrl.IsSafeImage(path)) url = path;
                     else url = $"image_{elemKind.ImageIndex}.bin";
 
                     var para = new MdNode(NodeType.Paragraph);
@@ -254,6 +302,20 @@ internal static class ComrakBridge
                     imgNode.Append(MkText(desc));
                     para.Append(imgNode);
                     parent.Append(para);
+
+                    if (origIdx is int imageElement && RenderCommon.ImageOcrText(doc, doc.Elements[imageElement]) is { } ocrText)
+                    {
+                        if (HasAttribute(InternalElement.MarkdownRowLinesAttribute))
+                        {
+                            AppendRowLines(parent, ocrText);
+                        }
+                        else
+                        {
+                            var ocrPara = new MdNode(NodeType.Paragraph);
+                            AppendText(ocrPara, ocrText);
+                            parent.Append(ocrPara);
+                        }
+                    }
                     break;
                 }
                 case ElementKindTag.FootnoteRef:
@@ -270,7 +332,8 @@ internal static class ComrakBridge
                         };
                         MdNode inlineParent;
                         var last = parent.LastChild;
-                        if (last is { Type: NodeType.Paragraph }) inlineParent = last;
+                        // A reference follows the block that cites it, so it joins that block.
+                        if (last is { Type: NodeType.Paragraph or NodeType.Heading }) inlineParent = last;
                         else
                         {
                             inlineParent = new MdNode(NodeType.Paragraph);
@@ -361,7 +424,16 @@ internal static class ComrakBridge
                 }
                 case ElementKindTag.RawBlock:
                 {
-                    parent.Append(new MdNode(NodeType.Raw) { Literal = elemText });
+                    // Consecutive raw blocks form one run, a block to a line, and a blank line ends the run, so
+                    // the next block starts on a line of its own.
+                    if (parent.LastChild is { } previousRaw && ReferenceEquals(previousRaw, lastRawBlock))
+                    {
+                        string run = previousRaw.Literal[..^RawSeparator.Length];
+                        previousRaw.Literal = run + (run.EndsWith('\n') ? "" : "\n") + elemText + RawSeparator;
+                        break;
+                    }
+                    lastRawBlock = new MdNode(NodeType.Raw) { Literal = elemText + RawSeparator };
+                    parent.Append(lastRawBlock);
                     break;
                 }
                 case ElementKindTag.MetadataBlock:
@@ -397,7 +469,13 @@ internal static class ComrakBridge
                         if (elemAttributes is { } attributes
                             && attributes.ContainsKey(OcrProcessor.MarkdownAttribute))
                         {
-                            parent.Append(new MdNode(NodeType.Raw) { Literal = elemText });
+                            parent.Append(new MdNode(NodeType.Raw)
+                            {
+                                Literal = output == Target.Markdown
+                                    ? LiteralSpan.Mark(LiteralSpan.WithoutMarkers(elemText)) + RawSeparator
+                                    : elemText,
+                                IsLiteralSpan = output == Target.Markdown,
+                            });
                             break;
                         }
 
@@ -410,6 +488,15 @@ internal static class ComrakBridge
                 case ElementKindTag.ListStart:
                 {
                     state.PushContainer(NestingKind.ListKind(elemKind.Ordered, 0), elemDepth);
+                    bool resumes = pagedList is { List.ListType: ListType.Bullet } && crossedPageBreak
+                        && ReferenceEquals(pagedList.Parent, parent) && ReferenceEquals(parent.LastChild, pagedList);
+                    if (resumes)
+                    {
+                        containerStack.Add(new ContainerEntry { Node = pagedList!, Kind = ContainerKind.List });
+                        pagedList = null;
+                        break;
+                    }
+                    pagedList = null;
                     var listMeta = new NodeList
                     {
                         ListType = elemKind.Ordered ? ListType.Ordered : ListType.Bullet,
@@ -446,6 +533,15 @@ internal static class ComrakBridge
                 }
                 case ElementKindTag.GroupStart:
                 {
+                    bool isRecord = elemAttributes is not null && elemAttributes.TryGetValue("label", out var groupLabel)
+                        && groupLabel == InternalElement.RecordGroupLabel;
+                    var container = CurrentParent();
+                    if (isRecord && closedRecord is { } closed && ReferenceEquals(closed.Parent, container)
+                        && ReferenceEquals(container.LastChild, closed.Last))
+                    {
+                        parent.Append(new MdNode(NodeType.ThematicBreak));
+                    }
+                    openRecords.Push((isRecord, container.LastChild));
                     state.PushContainer(NestingKind.Group, elemDepth);
                     containerStack.Add(new ContainerEntry { Node = parent, Kind = ContainerKind.Group });
                     break;
@@ -465,7 +561,7 @@ internal static class ComrakBridge
                 FootnoteDefinition = new NodeFootnoteDefinition { Name = entry.Number.ToString(), TotalReferences = 1 },
             };
             var para = new MdNode(NodeType.Paragraph);
-            para.Append(MkText(entry.Text));
+            BuildInlines(para, entry.Text, entry.Annotations);
             fndef.Append(para);
             root.Append(fndef);
         }
@@ -499,13 +595,70 @@ internal static class ComrakBridge
                     FootnoteDefinition = new NodeFootnoteDefinition { Name = key, TotalReferences = 1 },
                 };
                 var para = new MdNode(NodeType.Paragraph);
-                para.Append(MkText(elem.Text));
+                BuildInlines(para, elem.Text, elem.Annotations);
                 fndef.Append(para);
                 root.Append(fndef);
             }
         }
 
+        TrimInlineEnds(root);
         return root;
+    }
+
+    /// <summary>What ends a run of raw blocks.</summary>
+    private const string RawSeparator = "\n\n";
+
+    private static string? SourceLabel(Dictionary<string, string>? attributes) =>
+        attributes is not null && attributes.TryGetValue(InternalElement.ListItemSourceLabelAttribute, out var label) && label.Length > 0
+            ? label
+            : null;
+
+    private static void AppendRowLines(MdNode parent, string text)
+    {
+        foreach (string line in RenderCommon.SplitLines(text))
+        {
+            string trimmed = line.Trim();
+            if (trimmed.Length == 0) continue;
+            var paragraph = new MdNode(NodeType.Paragraph);
+            AppendText(paragraph, trimmed);
+            parent.Append(paragraph);
+        }
+    }
+
+    /// <summary>A paragraph per run of lines, each line on its own, since a table's rows must stay rows.</summary>
+    private static void AppendLinesKept(MdNode parent, string text)
+    {
+        MdNode? paragraph = null;
+        foreach (string line in RenderCommon.SplitLines(MarkdownPrepare.UnixLines(text)))
+        {
+            string kept = RenderCommon.NormalizeInlineText(line).Trim();
+            if (kept.Length == 0)
+            {
+                paragraph = null;
+                continue;
+            }
+            if (paragraph is null) parent.Append(paragraph = new MdNode(NodeType.Paragraph));
+            else paragraph.Append(new MdNode(NodeType.SoftBreak));
+            paragraph.Append(new MdNode(NodeType.Text) { Literal = kept });
+        }
+    }
+
+    /// <summary>
+    /// Drops the blanks that end a paragraph, heading or cell: the writer would keep them as character
+    /// references, and they carry no content.
+    /// </summary>
+    private static void TrimInlineEnds(MdNode root)
+    {
+        foreach (var node in root.Descendants())
+        {
+            if (node.Type is not (NodeType.Paragraph or NodeType.Heading or NodeType.TableCell)) continue;
+            while (node.LastChild is { Type: NodeType.Text } last)
+            {
+                last.Literal = last.Literal.TrimEnd(' ', '\t', '\r', '\n');
+                if (last.Literal.Length > 0) break;
+                last.Detach();
+            }
+        }
     }
 
     private static void PopContainer(List<ContainerEntry> stack, ContainerKind target)
@@ -514,6 +667,7 @@ internal static class ComrakBridge
         {
             if (stack[i].Kind == target)
             {
+                if (stack[i].EmptyListCursor && stack[i].Node.FirstChild is null) stack[i].Node.Detach();
                 stack.RemoveAt(i);
                 return;
             }
@@ -524,6 +678,61 @@ internal static class ComrakBridge
 
     private static MdNode MkText(string text) =>
         new(NodeType.Text) { Literal = RenderCommon.NormalizeInlineText(text) };
+
+    /// <summary>
+    /// Appends text, with an underscore that would open emphasis as the character reference
+    /// <c>&amp;#95;</c>: a run opens only when no letter or digit precedes it and a non-blank follows, so an
+    /// underscore inside a word and a fill-in blank stay as they are.
+    /// </summary>
+    private static void AppendText(MdNode parent, string text)
+    {
+        string normalized = RenderCommon.NormalizeInlineText(text);
+        int start = 0;
+        for (int i = normalized.IndexOf('_'); i >= 0; i = i < normalized.Length ? normalized.IndexOf('_', i) : -1)
+        {
+            int end = i;
+            while (end < normalized.Length && normalized[end] == '_') end++;
+            bool opens = end < normalized.Length && !char.IsWhiteSpace(normalized[end])
+                && !(i > 0 && char.IsLetterOrDigit(normalized[i - 1]));
+            if (opens)
+            {
+                if (start < i) parent.Append(new MdNode(NodeType.Text) { Literal = normalized[start..i] });
+                for (int k = i; k < end; k++) parent.Append(new MdNode(NodeType.Raw) { Literal = "&#95;" });
+                start = end;
+            }
+            i = end;
+        }
+        if (start < normalized.Length) parent.Append(new MdNode(NodeType.Text) { Literal = normalized[start..] });
+    }
+
+    /// <summary>
+    /// A heading's source label and a space. The Markdown renderer drops a backslash before <c>*</c>,
+    /// <c>[</c> and <c>]</c>, so those are written as character references to stay literal.
+    /// </summary>
+    private static void AppendLabel(MdNode heading, string label)
+    {
+        label = label.Replace('\r', ' ').Replace('\n', ' ');
+        // After the `#` marks "1." is no list marker, but the writer would escape a text that is one.
+        bool ordinal = label.Length is >= 2 and <= 10 && label[^1] is '.' or ')'
+            && label.AsSpan(0, label.Length - 1).IndexOfAnyExceptInRange('0', '9') < 0;
+        if (ordinal)
+        {
+            heading.Append(new MdNode(NodeType.Raw) { Literal = label });
+        }
+        else
+        {
+            int start = 0;
+            for (int i = 0; i < label.Length; i++)
+            {
+                if (label[i] is not ('*' or '[' or ']')) continue;
+                AppendText(heading, label[start..i]);
+                heading.Append(new MdNode(NodeType.Raw) { Literal = $"&#{(int)label[i]};" });
+                start = i + 1;
+            }
+            AppendText(heading, label[start..]);
+        }
+        AppendText(heading, " ");
+    }
 
     /// <summary>Lower bound comrak accepts for a heading level.</summary>
     private const byte MinHeadingLevel = 1;
@@ -545,7 +754,7 @@ internal static class ComrakBridge
     /// label — and the CommonMark writer then backslash-escapes that second period, to keep it from
     /// being misread as a second list start on re-parse, producing "1. 1\. Land Use…".
     /// </remarks>
-    private static int RedundantListMarkerLength(string text)
+    private static int RedundantListMarkerLength(string text, bool ordered)
     {
         if (text.Length == 0) return 0;
 
@@ -556,6 +765,9 @@ internal static class ComrakBridge
             while (afterBullet + bulletSpaces < text.Length && text[afterBullet + bulletSpaces] == ' ') bulletSpaces++;
             return bulletSpaces > 0 ? afterBullet + bulletSpaces : 0;
         }
+
+        // A bullet item gets "-", so a number at its head is content, such as the day in "14. März".
+        if (!ordered) return 0;
 
         int digits = 0;
         while (digits < text.Length && text[digits] is >= '0' and <= '9') digits++;
@@ -574,9 +786,9 @@ internal static class ComrakBridge
     /// annotation offsets shifted to match. See <see cref="RedundantListMarkerLength"/>.
     /// </summary>
     private static (string Text, IReadOnlyList<TextAnnotation> Annotations) StripRedundantListMarker(
-        string text, IReadOnlyList<TextAnnotation> annotations)
+        string text, IReadOnlyList<TextAnnotation> annotations, bool ordered)
     {
-        int markerLen = RedundantListMarkerLength(text);
+        int markerLen = RedundantListMarkerLength(text, ordered);
         if (markerLen == 0) return (text, annotations);
 
         uint offset = (uint)Encoding.UTF8.GetByteCount(text.AsSpan(0, markerLen));
@@ -822,11 +1034,15 @@ internal static class ComrakBridge
 
     // ---- inline annotation building -------------------------------------
 
-    private static void BuildInlines(MdNode parent, string text, IReadOnlyList<TextAnnotation> annotations)
+    /// <summary>Annotations over the same range nest without using up text, so their nesting is bounded
+    /// (<c>MAX_INLINE_ANNOTATION_DEPTH</c>).</summary>
+    private const int MaxAnnotationDepth = 32;
+
+    private static void BuildInlines(MdNode parent, string text, IReadOnlyList<TextAnnotation> annotations, int depth = 0)
     {
-        if (annotations.Count == 0)
+        if (annotations.Count == 0 || depth >= MaxAnnotationDepth)
         {
-            if (text.Length > 0) parent.Append(MkText(text));
+            if (text.Length > 0) AppendText(parent, text);
             return;
         }
 
@@ -834,11 +1050,10 @@ internal static class ComrakBridge
         uint len = (uint)bytes.Length;
 
         var sorted = annotations
-            .Select((a, i) => (a, i))
-            .OrderBy(t => t.a.Start)
-            .ThenByDescending(t => t.a.End >= t.a.Start ? t.a.End - t.a.Start : 0u)
-            .ThenBy(t => t.a.Kind.Which == AnnotationKind.Tag.Link ? 0 : 1)
-            .Select(t => t.a)
+            .Where(a => a.Kind.MathDisplay is null || TexText.IsValidMath(bytes, a))
+            .OrderBy(a => a.Start)
+            .ThenByDescending(a => a.End >= a.Start ? a.End - a.Start : 0u)
+            .ThenBy(a => a.Kind.Which == AnnotationKind.Tag.Link ? 0 : a.Kind.MathDisplay is null ? 1 : 2)
             .ToList();
 
         uint pos = 0;
@@ -855,7 +1070,7 @@ internal static class ComrakBridge
             if (start > pos)
             {
                 string gap = Encoding.UTF8.GetString(bytes, (int)pos, (int)(start - pos));
-                if (gap.Length > 0) parent.Append(MkText(gap));
+                AppendText(parent, gap);
             }
 
             string span = Encoding.UTF8.GetString(bytes, (int)start, (int)(end - start));
@@ -865,12 +1080,13 @@ internal static class ComrakBridge
             {
                 var ia = sorted[j];
                 uint iStart = (uint)CeilCharBoundary(bytes, (int)Math.Min(ia.Start, len));
+                if (iStart >= end) break; // sorted by start, so nothing further can lie inside
                 uint iEnd = (uint)FloorCharBoundary(bytes, (int)Math.Min(ia.End, len));
                 if (iStart >= start && iEnd <= end && iStart < iEnd)
                     inner.Add(new TextAnnotation { Start = iStart - start, End = iEnd - start, Kind = ia.Kind });
             }
 
-            AppendAnnotatedSpan(parent, span, ann.Kind, inner);
+            AppendAnnotatedSpan(parent, span, ann.Kind, inner, depth + 1);
             pos = end;
 
             idx++;
@@ -885,7 +1101,7 @@ internal static class ComrakBridge
         if (pos < bytes.Length)
         {
             string tail = Encoding.UTF8.GetString(bytes, (int)pos, (int)(len - pos));
-            if (tail.Length > 0) parent.Append(MkText(tail));
+            AppendText(parent, tail);
         }
     }
 
@@ -921,8 +1137,17 @@ internal static class ComrakBridge
         }
     }
 
-    private static void AppendAnnotatedSpan(MdNode parent, string span, AnnotationKind kind, List<TextAnnotation> inner)
+    private static void AppendAnnotatedSpan(MdNode parent, string span, AnnotationKind kind, List<TextAnnotation> inner, int depth)
     {
+        if (TexText.AnnotatedMath(span, kind) is { } math)
+        {
+            parent.Append(new MdNode(NodeType.Math)
+            {
+                Math = new NodeMath { DollarMath = true, DisplayMath = math.Display, Literal = math.Tex },
+            });
+            return;
+        }
+
         string leadingWs = "", trimmed = span, trailingWs = "";
         bool isEmphKind = kind.Which is AnnotationKind.Tag.Bold or AnnotationKind.Tag.Italic or AnnotationKind.Tag.Strikethrough;
         if (isEmphKind)
@@ -959,14 +1184,14 @@ internal static class ComrakBridge
             case AnnotationKind.Tag.Bold:
             {
                 var strong = new MdNode(NodeType.Strong);
-                BuildInlines(strong, trimmed, innerForNode);
+                BuildInlines(strong, trimmed, innerForNode, depth);
                 parent.Append(strong);
                 break;
             }
             case AnnotationKind.Tag.Italic:
             {
                 var emph = new MdNode(NodeType.Emph);
-                BuildInlines(emph, trimmed, innerForNode);
+                BuildInlines(emph, trimmed, innerForNode, depth);
                 parent.Append(emph);
                 break;
             }
@@ -985,55 +1210,70 @@ internal static class ComrakBridge
             case AnnotationKind.Tag.Strikethrough:
             {
                 var strike = new MdNode(NodeType.Strikethrough);
-                BuildInlines(strike, trimmed, innerForNode);
+                BuildInlines(strike, trimmed, innerForNode, depth);
                 parent.Append(strike);
                 break;
             }
             case AnnotationKind.Tag.Underline:
             {
                 var u = new MdNode(NodeType.Underline);
-                BuildInlines(u, trimmed, innerForNode);
+                BuildInlines(u, trimmed, innerForNode, depth);
                 parent.Append(u);
                 break;
             }
             case AnnotationKind.Tag.Subscript:
             {
                 var sub = new MdNode(NodeType.Subscript);
-                BuildInlines(sub, trimmed, innerForNode);
+                BuildInlines(sub, trimmed, innerForNode, depth);
                 parent.Append(sub);
                 break;
             }
             case AnnotationKind.Tag.Superscript:
             {
                 var sup = new MdNode(NodeType.Superscript);
-                BuildInlines(sup, trimmed, innerForNode);
+                BuildInlines(sup, trimmed, innerForNode, depth);
                 parent.Append(sup);
                 break;
             }
             case AnnotationKind.Tag.Highlight:
             {
                 var hl = new MdNode(NodeType.Highlight);
-                BuildInlines(hl, trimmed, innerForNode);
+                BuildInlines(hl, trimmed, innerForNode, depth);
                 parent.Append(hl);
                 break;
             }
             case AnnotationKind.Tag.Link:
             {
+                if (!LinkUrl.IsSafeLink(kind.Url ?? ""))
+                {
+                    BuildInlines(parent, trimmed, inner, depth);
+                    break;
+                }
                 var link = new MdNode(NodeType.Link)
                 {
                     Link = new NodeLink { Url = kind.Url ?? "", Title = kind.Title ?? "" },
                 };
-                BuildInlines(link, trimmed, inner);
+                BuildInlines(link, trimmed, inner, depth);
                 parent.Append(link);
                 break;
             }
             default: // Color, FontSize, Custom
-                parent.Append(MkText(trimmed));
+            {
+                // These add no markup of their own; what they hold is kept only for a formula inside it.
+                byte[] utf8 = Encoding.UTF8.GetBytes(trimmed);
+                if (innerForNode.Exists(a => TexText.IsValidMath(utf8, a)))
+                    BuildInlines(parent, trimmed, innerForNode.FindAll(a => !IsTransparent(a.Kind)), depth);
+                else
+                    AppendText(parent, trimmed);
                 break;
+            }
         }
 
         if (trailingWs.Length > 0) parent.Append(MkText(trailingWs));
     }
+
+    private static bool IsTransparent(AnnotationKind kind) =>
+        kind.Which is AnnotationKind.Tag.Color or AnnotationKind.Tag.FontSize or AnnotationKind.Tag.Custom && kind.MathDisplay is null;
 
     private static int CeilCharBoundary(byte[] bytes, int index)
     {
@@ -1069,23 +1309,25 @@ internal static class ComrakBridge
             Cancel.Every(i, 0x3FF);
             var elem = elements[i];
             AnnotationKind? uniform = null;
-            if (elem.Kind.Tag == ElementKindTag.Paragraph && elem.Layer == ContentLayer.Body && elem.Text.Length > 0)
+            if (elem.Kind.Tag == ElementKindTag.Paragraph && elem.Layer == ContentLayer.Body && elem.Text.Length > 0
+                && elem.Attribute(InternalElement.HardLineBreaksAttribute) is null)
                 uniform = UniformAnnotationKind(elem);
 
             if (uniform is not null)
             {
-                string mergedText = elem.Text;
+                var merged = new StringBuilder(elem.Text);
                 int j = i + 1;
                 while (j < elements.Count)
                 {
-                    if (EndsAtSentenceBoundary(mergedText)) break;
+                    if (EndsAtSentenceBoundary(merged)) break;
                     var next = elements[j];
-                    if (next.Kind.Tag != ElementKindTag.Paragraph || next.Layer != ContentLayer.Body || next.Text.Length == 0)
+                    if (next.Kind.Tag != ElementKindTag.Paragraph || next.Layer != ContentLayer.Body || next.Text.Length == 0
+                        || next.Attribute(InternalElement.HardLineBreaksAttribute) is not null)
                         break;
                     var nextKind = UniformAnnotationKind(next);
                     if (nextKind is not null && nextKind.Which == uniform.Which)
                     {
-                        mergedText += " " + next.Text;
+                        merged.Append(' ').Append(next.Text);
                         j++;
                         continue;
                     }
@@ -1094,6 +1336,7 @@ internal static class ComrakBridge
 
                 if (j > i + 1)
                 {
+                    string mergedText = merged.ToString();
                     var ann = new TextAnnotation
                     {
                         Start = 0,
@@ -1119,7 +1362,10 @@ internal static class ComrakBridge
     private static AnnotationKind? UniformAnnotationKind(InternalElement elem)
     {
         AnnotationKind? formatting = null;
-        int textLen = Encoding.UTF8.GetByteCount(elem.Text);
+        if (elem.Annotations.Count == 0) return null;
+        byte[] utf8 = Encoding.UTF8.GetBytes(elem.Text);
+        int textLen = utf8.Length;
+        if (elem.Annotations.Exists(a => TexText.IsValidMath(utf8, a))) return null;
         foreach (var ann in elem.Annotations)
         {
             switch (ann.Kind.Which)
@@ -1139,9 +1385,10 @@ internal static class ComrakBridge
         return formatting;
     }
 
-    private static bool EndsAtSentenceBoundary(string text)
+    private static bool EndsAtSentenceBoundary(StringBuilder text)
     {
-        string trimmed = text.TrimEnd();
-        return trimmed.EndsWith('.') || trimmed.EndsWith('!') || trimmed.EndsWith('?') || trimmed.EndsWith(':');
+        int last = text.Length - 1;
+        while (last >= 0 && char.IsWhiteSpace(text[last])) last--;
+        return last >= 0 && text[last] is '.' or '!' or '?' or ':';
     }
 }
