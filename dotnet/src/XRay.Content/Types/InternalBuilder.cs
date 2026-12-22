@@ -24,6 +24,10 @@ public sealed class InternalDocumentBuilder
     public void SetMetadata(Metadata metadata) => _doc.Metadata = metadata;
     public void SetMimeType(string mimeType) => _doc.MimeType = mimeType;
     public void AddWarning(ProcessingWarning warning) => _doc.ProcessingWarnings.Add(warning);
+
+    internal int TableCount => _doc.Tables.Count;
+
+    internal List<ProcessingWarning> Warnings => _doc.ProcessingWarnings;
     public void PushUri(ExtractedUri uri) => _doc.PushUri(uri);
 
     public InternalDocument Build() => _doc;

@@ -143,8 +143,9 @@ public class SecurityBudgetTests
         Assert.Equal(1006u, error.Code);
     }
 
+    /// <summary>The one limit that truncates instead; see <see cref="TableCellLimitTests"/>.</summary>
     [Fact]
-    public void ACsvClaimingMoreCellsThanTheCapIsRefused()
+    public void ACsvWithMoreCellsThanTheCapIsCutThereAndSaysSo()
     {
         var text = new StringBuilder();
         for (int row = 0; row < 40; row++) text.Append(string.Join(',', Enumerable.Repeat("x", 40))).Append('\n');
@@ -153,9 +154,10 @@ public class SecurityBudgetTests
         var result = new Extractor().Extract(
             ExtractInput.FromBytes(Encoding.UTF8.GetBytes(text.ToString()), "text/csv", "wide.csv"), config);
 
-        var error = Assert.Single(result.Errors);
-        Assert.Equal("security", error.ErrorType);
-        Assert.Contains("table cells", error.Message);
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.Equal(100, doc.Tables.SelectMany(t => t.Cells).Sum(r => r.Count(c => c.Length > 0)));
+        Assert.Contains("limit of 100 table cells", Assert.Single(doc.ProcessingWarnings).Message);
     }
 
     [Fact]

@@ -9,6 +9,7 @@ measurements and the order to work in. This is the list behind it.
   fixing it. Several entries often share one cause.
 - Entry ids number the entries of four working lists and mean nothing outside this file; the C# and Rust locations are what to use.
 - Entries about limits on hostile input are not listed here. They belong with the security work.
+- An entry is removed once it is ported; the counts in the headings are those of the comparison.
 - C# paths are under `dotnet/src/XRay.Content/`, Rust paths under `vendor/xberg/crates/`.
 
 ## Value H (93)
@@ -51,7 +52,6 @@ measurements and the order to work in. This is the list behind it.
 | office-42 | M | Extractors/HwpExtractor.cs:141 | extraction/hwp/parser.rs | HWP tables are not read at all: cell paragraphs come out as loose body paragraphs. Port the table model with the new position rule. |
 | office-45 | S | Internal/Ooxml/PptxReader.cs:433 | extraction/pptx/elements.rs | JoinRuns inserts a space at every run boundary (breaks words) and the order is a plain (y,x) sort. Dropping notes from plain output (:697) is to DISCUSS. |
 | office-58 | M | Extractors/DocExtractor.cs:436 | extraction/doc/chpx.rs | Tracked-deleted text is extracted beside its replacement; no CHPX is read. |
-| office-60 | S | Internal/Excel/ExcelNumberFormat.cs:517 | extraction/excel/datetime.rs | The 1904 date system is never read, so with C#'s default formatting EVERY date of such a workbook is about four years off (not only serial 0). |
 | office-64 | S | Internal/Ooxml/DocxReader.cs:503 | extraction/docx/table/mod.rs | w:trPr/w:del is ignored, so tracked-deleted rows are extracted (as text or as empty rows). |
 | office-69 | S | Internal/Rtf/RtfParser.cs:748 | extractors/rtf/ | Closing a group that produced text inserts a space, so 12{\i 34}56 becomes "12 34 56" style output. |
 | office-71 | S | Internal/Rtf/RtfParser.cs:1185 | extractors/rtf/ | \deleted is not handled, so tracked-deleted text is extracted. |
@@ -267,20 +267,16 @@ measurements and the order to work in. This is the list behind it.
 | office-57 | S | Internal/Rtf/RtfParser.cs:1151 | extractors/rtf/ | Notes are literal [^N] text and "[^N]: ..." paragraphs, which Markdown then escapes. |
 | office-59 | M | Extractors/DocExtractor.cs:784 | extraction/doc/papx.rs | See office-40; end state is office-40. |
 | office-63 | S | Extractors/DocxExtractor.cs:598 | extraction/docx/table/mod.rs | Cells, notes and headers hold RunsToMarkdown text rendered through MkText, so &lt;u>/~~ markup can come out escaped, and Table.Cells carries markup. |
-| office-65 | M | Internal/Ooxml/XlsxReader.cs:249 | extraction/excel/table_budget/ | Over-budget sheets fail the whole workbook instead of keeping the leading rows with a warning. |
-| office-72 | S | Extractors/XlsxExtractor.cs:62 | extraction/excel/table_budget.rs | ChargeSheets throws for the workbook; superseded upstream by office-84/65 (skip or truncate per sheet). |
 | office-78 | S | Internal/Ooxml/OmmlMath.cs:59 | extraction/docx/math/ | No groupChr case (its content is lost) and n-th root degree is dropped when degHide is absent; PPTX reads no math at all (PptxReader.cs:293). |
 | office-79 | M | Extractors/PptExtractor.cs:129 | extraction/ppt/mod.rs | Tables on .ppt slides are not extracted as tables. |
 | office-82 | M | Extractors/XlsxExtractor.cs:155 | extraction/derive.rs | Sheet pages hold Markdown even for plain output, with the "## name" heading twice; DOCX/PPTX return no real pages. |
 | office-83 | S | Extractors/DocxExtractor.cs:192 | extraction/docx/drawing.rs | A drawn shape without an image relationship is skipped, so its description is lost. |
-| office-84 | S | Core/Security.cs | extraction/excel/table_budget.rs | One sheet over the limit fails the whole workbook. |
 | office-85 | S | Extractors/DocxExtractor.cs:139 | extraction/docx/parser.rs | A URI is pushed per run and de-duplicated on the first, so the label is only the first run's text. |
 | office-86 | S | Extractors/DocxExtractor.cs:127 | extraction/docx/parser.rs | The item kind is the first level's, not the item's own level's. |
 | office-89 | M | Extractors/DocExtractor.cs:436 | extraction/doc/chpx.rs | Super/subscript is not read (needs the CHPX reader of office-58). |
 | office-90 | M | Extractors/PptxExtractor.cs:112 | extractors/pptx.rs | With plain output the document is built by re-parsing the plain string, so slide titles and tables are not headings/tables in the structure or in Tables. |
 | office-94 | S | Extractors/DocxExtractor.cs:598 | extraction/docx/table/mod.rs | Equations in cells travel as literal $...$ in cell text, which goes through text escaping instead of a math node. |
 | office-97 | M | Extractors/DocExtractor.cs:787 | extraction/doc/images.rs | .doc pictures are not extracted; picture characters are dropped. |
-| office-98 | S | Internal/Ooxml/XlsxReader.cs:330 | extraction/excel.rs | General floats print the shortest round trip (0.30000000000000004); same at BiffReader.cs:487 and OdsExtractor.cs:433. |
 | office-99 | M | Extractors/AsciiDocExtractor.cs:634 | extractors/asciidoc/ | No &lt;&lt;xref>>, pass:/+...+ passthrough, backslash escape or ' +' hard-break handling; the markup stays in the text. |
 | office-103 | S | Extractors/DocExtractor.cs:436 | extraction/doc/mod.rs | Field state is per paragraph, so a TOC field spanning paragraphs can leak its instruction. |
 | office-104 | S | Extractors/PptExtractor.cs:119 | extractors/ppt.rs | Notes are pushed as definitions with no reference and no Footnote layer, so plain output drops them. |
@@ -291,7 +287,6 @@ measurements and the order to work in. This is the list behind it.
 | office-114 | M | Extractors/HwpxExtractor.cs:199 | extractors/hwpx.rs | HWPX pictures are not extracted at all. |
 | office-118 | S | Extractors/DocExtractor.cs:563 | extraction/doc/mod.rs | Most subdocuments are emitted, endnotes and header text boxes are not. |
 | office-120 | S | Internal/Excel/ExcelNumberFormat.cs:512 | extraction/excel/datetime.rs | Dates and times are rendered, but elapsed time ([h]:mm) falls back to the raw serial, and ODS durations print as "DURATION: PT..." (OdsExtractor.cs:318; upstream still does for ISO durations). |
-| office-123 | S | Extractors/OdsExtractor.cs:351 | extraction/excel/table_budget/ods.rs | XLSX row-only dimensions are fine; in ODS, indentation whitespace between elements of a string cell is appended to its text. |
 | office-127 | S | Extractors/DocExtractor.cs:58 | extraction/doc/mod.rs | Magic 0xA5DC (Word 6/95) is rejected, so those files always fail; no fast-saved error. |
 | office-129 | M | Extractors/PptExtractor.cs:129 | extraction/ppt/embedded.rs | Embedded OLE objects are not extracted into Children. |
 | other-1 | M | Extractors/XmlExtractor.cs; Internal/Commonmark/ComrakBridge.cs (attributes only read for list label, language, admonition) | extractors/xml.rs | prose attributes appear only in plain text |

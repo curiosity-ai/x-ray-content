@@ -125,7 +125,7 @@ public sealed class ExcelCellFormattingTests
 
     /// <summary>
     /// The switch back to upstream's rendering, which is what a run against the Rust goldens
-    /// needs: same workbook, bare values.
+    /// needs: same workbook, bare values at the fifteen digits its <c>format_excel_float</c> keeps.
     /// </summary>
     [Fact]
     public void TheSwitchRestoresTheUpstreamRendering()
@@ -134,7 +134,7 @@ public sealed class ExcelCellFormattingTests
 
         Assert.Equal(new[] { "3.2%", "$31,200" }, FirstRow(workbook));
         Assert.Equal(
-            new[] { "0.032280358222708555", "31200" },
+            new[] { "0.0322803582227086", "31200" },
             FirstRow(workbook, new ExtractionConfig
             {
                 Options = new XRayOptions { ExcelNumberFormats = false },

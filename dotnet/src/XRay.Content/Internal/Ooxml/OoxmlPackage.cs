@@ -48,6 +48,83 @@ public sealed class OoxmlPackage : IDisposable
         catch (Exception) when (Cancel.NotCancelling) { return null; }
     }
 
+    /// <summary>
+    /// Open a part for reading piece by piece, or null when it is absent. For parts that grow with
+    /// the document, where <see cref="ReadXml"/> would hold the whole tree at once.
+    /// </summary>
+    public Stream? OpenPart(string partName) =>
+        _entries.TryGetValue(Normalize(partName), out var entry) ? Cancel.Poll(entry.Open()) : null;
+
+    /// <summary>
+    /// An XML reader over a part. Text is decoded as <see cref="ReadXml"/> decodes it: by its byte
+    /// order mark, else as UTF-8, whatever the declaration says. A control character XML forbids is
+    /// let through, sloppy producers being common and the text around it being good.
+    /// </summary>
+    public System.Xml.XmlReader? OpenXml(string partName)
+    {
+        if (OpenPart(partName) is not { } stream) return null;
+        return System.Xml.XmlReader.Create(
+            new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 1 << 16),
+            new System.Xml.XmlReaderSettings
+            {
+                DtdProcessing = System.Xml.DtdProcessing.Parse,
+                XmlResolver = null,
+                // The ceiling XDocument.Load applies, which a reader made by hand does not have.
+                MaxCharactersFromEntities = 10_000_000,
+                CheckCharacters = false,
+                CloseInput = true,
+            });
+    }
+
+    /// <summary>
+    /// <see cref="ReadXml"/> for a part nobody promised is small: null when it is larger than
+    /// <paramref name="maxBytes"/>, checked while inflating rather than from the declared size.
+    /// </summary>
+    public XDocument? ReadXml(string partName, long maxBytes)
+    {
+        if (!_entries.TryGetValue(Normalize(partName), out var entry)) return null;
+        try
+        {
+            using var s = entry.Open();
+            using var ms = new MemoryStream();
+            if (!Cancel.CopyBounded(s, ms, maxBytes)) return null;
+            return Cancel.ParseXml(DecodeXmlText(ms.ToArray()), LoadOptions.PreserveWhitespace);
+        }
+        catch (Exception) when (Cancel.NotCancelling) { return null; }
+    }
+
+    /// <summary>The relationships of a part, by id. Internal targets are resolved to part names.</summary>
+    public Dictionary<string, OoxmlRelationship> Relationships(string partName)
+    {
+        var result = new Dictionary<string, OoxmlRelationship>(StringComparer.Ordinal);
+        partName = Normalize(partName);
+        int slash = partName.LastIndexOf('/');
+        string folder = slash < 0 ? "" : partName[..slash];
+        var xml = ReadXml($"{(folder.Length == 0 ? "" : folder + "/")}_rels/{partName[(slash + 1)..]}.rels", 64L << 20);
+        if (xml?.Root is null) return result;
+        foreach (var r in xml.Root.Elements().Where(e => e.Name.LocalName == "Relationship"))
+        {
+            if (r.Attribute("Id")?.Value is not { } id || r.Attribute("Target")?.Value is not { } target) continue;
+            bool external = r.Attribute("TargetMode")?.Value == "External";
+            result[id] = new OoxmlRelationship(
+                r.Attribute("Type")?.Value ?? "", external ? target : ResolveTarget(folder, target), external);
+        }
+        return result;
+    }
+
+    private static string ResolveTarget(string folder, string target)
+    {
+        var parts = target.StartsWith('/') ? new List<string>()
+            : folder.Split('/', StringSplitOptions.RemoveEmptyEntries).ToList();
+        foreach (string piece in target.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (piece == ".") continue;
+            if (piece != "..") parts.Add(piece);
+            else if (parts.Count > 0) parts.RemoveAt(parts.Count - 1);
+        }
+        return string.Join('/', parts);
+    }
+
     /// <summary>All part names, in archive order.</summary>
     public IEnumerable<string> PartNames => _archive.Entries.Select(e => e.FullName);
 
@@ -66,4 +143,11 @@ public sealed class OoxmlPackage : IDisposable
             return System.Text.Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
         return System.Text.Encoding.UTF8.GetString(bytes);
     }
+}
+
+/// <summary>One relationship: its type URI, and a part name or, when external, an address.</summary>
+public sealed record OoxmlRelationship(string Type, string Target, bool External)
+{
+    /// <summary>Whether this is the kind of relationship whose type URI ends in <paramref name="kind"/>.</summary>
+    public bool Is(string kind) => Type.EndsWith("/" + kind, StringComparison.OrdinalIgnoreCase);
 }
