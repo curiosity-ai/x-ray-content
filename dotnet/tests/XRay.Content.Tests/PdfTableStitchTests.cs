@@ -259,4 +259,59 @@ public class PdfTableStitchTests
         table.IsRuled = ruled;
         Assert.Equal(letterhead, PdfTableNormalize.IsPageLetterhead(table, 792));
     }
+
+    // ── A complete table keeps its rows ──────────────────────────────────────
+
+    private static SegmentData Printed(string text, float y) => new()
+    {
+        Text = text, X = 10, Y = y, BaselineY = y, Width = 80, Height = 10, FontSize = 10,
+    };
+
+    private static List<Table> WithCompleteTable(bool complete, double bottom, double top, params SegmentData[] segments)
+    {
+        var last = Fragment(1, 0, bottom, 100, top, ["g", "h"], ["i", "j"]);
+        last.IsComplete = complete;
+        return PdfTableStitch.StitchFragmentedTables(
+        [
+            Fragment(1, 0, 90, 100, 110, ["H1", "H2"], ["a", "b"]), Fragment(1, 0, 70, 100, 90, ["c", "d"], ["e", "f"]), last,
+        ], [[.. segments]]);
+    }
+
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 1)]
+    public void CompleteTablesAreNotJoined(bool complete, int count)
+    {
+        Table upper = Fragment(1, 0, 90, 100, 110, ["H1", "H2"], ["H3", "H4"]), lower = Fragment(1, 0, 70, 100, 90, ["a", "b"], ["c", "d"]);
+        upper.IsComplete = lower.IsComplete = complete;
+        var stitched = PdfTableStitch.StitchFragmentedTables([upper, lower], NoSegments);
+        Assert.Equal(count, stitched.Count);
+        if (complete) Assert.Equal([upper.Cells, lower.Cells], System.Linq.Enumerable.Select(stitched, t => t.Cells));
+    }
+
+    [Fact]
+    public void TheRowsOfACompleteTableAreNotTakenByTheOneAbove()
+    {
+        SegmentData[] rows = [Printed("12 34", 50), Printed("56 78", 40)];
+        var stitched = WithCompleteTable(true, 30, 60, rows);
+        Assert.Equal(2, stitched.Count);
+        Assert.Equal([["H1 a", "H2 b"], ["c e", "d f"]], stitched[0].Cells);
+
+        Assert.True(WithCompleteTable(false, 30, 60, rows)[0].Cells.Count > 2);
+    }
+
+    [Fact]
+    public void OnlyTheRowAboveACompleteTableIsRecovered()
+    {
+        foreach (var stitched in new[]
+                 {
+                     WithCompleteTable(true, 10, 50, Printed("12 34", 58), Printed("56 78", 40)),
+                     WithCompleteTable(true, 40, 50, Printed("12 34", 58), Printed("56 78", 40), Printed("90 11", 26)),
+                 })
+        {
+            Assert.Equal(2, stitched.Count);
+            Assert.Equal([["H1 a", "H2 b"], ["c e", "d f"], ["12", "34"]], stitched[0].Cells);
+            Assert.Equal(58, stitched[0].BoundingBox!.Y0);
+        }
+    }
 }

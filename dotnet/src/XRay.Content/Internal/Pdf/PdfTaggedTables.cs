@@ -160,6 +160,7 @@ internal static class PdfTaggedTables
             PageNumber = (uint)pageIndex + 1,
             BoundingBox = new BoundingBox { X0 = x0, Y0 = y0, X1 = x1, Y1 = y1 },
             Columns = HasCompleteLeadingHeader(grid) ? cells[0].ToList() : null,
+            IsComplete = true,
         };
     }
 

@@ -98,6 +98,10 @@ public sealed class Table
     [JsonIgnore]
     internal bool IsRuled { get; set; }
 
+    /// <summary>Whether the table already holds its logical rows, so that joining it with a neighbour would lose them.</summary>
+    [JsonIgnore]
+    internal bool IsComplete { get; set; }
+
     /// <summary>The words a PDF table was read from, until the page's own text has been checked against them.</summary>
     [JsonIgnore]
     internal List<Internal.Pdf.PdfTableSources.Run>? SourceRuns { get; set; }

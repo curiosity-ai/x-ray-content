@@ -125,6 +125,7 @@ internal static partial class PdfTableReconstruct
             BoundingBox = RegionBoundingBox(region, pageHeight),
             Columns = hasHeader ? new List<string>(cells[0]) : null,
             HasHeader = hasHeader,
+            IsComplete = true,
             RetainedGrid = RuledBandGrid(cells, hasHeader),
         };
     }

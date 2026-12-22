@@ -115,6 +115,10 @@ internal static class PdfTableStitch
             .OrderByDescending(t => t.Box is { } b ? b.Y1 : double.MinValue)
             .ToList();
 
+        List<BoundingBox>? complete = null;
+        foreach (var (table, box) in sorted)
+            if (table.IsComplete && box is not null) (complete ??= new()).Add(box);
+
         var output = new List<Table>(sorted.Count);
         int index = 0;
         while (index < sorted.Count)
@@ -127,7 +131,7 @@ internal static class PdfTableStitch
 
             if (chainEnd - index >= 2)
             {
-                var merged = MergeTableChain(sorted.GetRange(index, chainEnd - index), allPageSegments);
+                var merged = MergeTableChain(sorted.GetRange(index, chainEnd - index), allPageSegments, complete);
                 if (turned != 0f) merged.BoundingBox = PdfStructure.TurnBox(merged.BoundingBox!, turned);
                 output.Add(merged);
             }
@@ -147,6 +151,8 @@ internal static class PdfTableStitch
     {
         var (prev, next) = (above.Table, below.Table);
         if (prev.PageNumber != next.PageNumber) return false;
+        // The rows of a complete table would become one row of the joined one.
+        if (prev.IsComplete || next.IsComplete) return false;
         if (above.Box is not { } a || below.Box is not { } b) return false;
         // Two ruled grids that share a border are two tables, whose rows would be lost in one.
         if (prev.IsRuled && next.IsRuled && a.Y0 == b.Y1) return false;
@@ -165,7 +171,7 @@ internal static class PdfTableStitch
     /// fragment's rows collapse into the header, every other fragment's rows into one data
     /// row apiece.
     /// </summary>
-    private static Table MergeTableChain(List<(Table Table, BoundingBox? Box)> chain, List<List<SegmentData>> allPageSegments)
+    private static Table MergeTableChain(List<(Table Table, BoundingBox? Box)> chain, List<List<SegmentData>> allPageSegments, List<BoundingBox>? complete)
     {
         int columnCount = 0;
         foreach (var (table, _) in chain)
@@ -194,7 +200,7 @@ internal static class PdfTableStitch
         // as upstream does, rather than skipping recovery.
         int pageIndex = pageNumber == 0 ? 0 : (int)pageNumber - 1;
         if (pageIndex < allPageSegments.Count)
-            RecoverTrailingContinuationRows(rows, bbox, columnCount, allPageSegments[pageIndex]);
+            RecoverTrailingContinuationRows(rows, bbox, columnCount, allPageSegments[pageIndex], complete);
 
         return new Table
         {
@@ -214,7 +220,7 @@ internal static class PdfTableStitch
     /// count; any mismatch stops recovery rather than skipping past it.
     /// </summary>
     private static void RecoverTrailingContinuationRows(
-        List<List<string>> rows, BoundingBox bbox, int columnCount, List<SegmentData> pageSegments)
+        List<List<string>> rows, BoundingBox bbox, int columnCount, List<SegmentData> pageSegments, List<BoundingBox>? complete)
     {
         if (columnCount == 0 || pageSegments.Count == 0) return;
 
@@ -243,6 +249,15 @@ internal static class PdfTableStitch
             var (entityWords, entityBottomImageY) = TakeNextEntityBand(bandWords);
             if (entityWords is null) break;
 
+            // A complete table below owns its text: a band that crosses its top edge gives up only the rows above it.
+            float? completeTop = complete is null ? null : CompleteTopInBand(entityWords, pageHeight, xLo, xHi, complete);
+            if (completeTop is { } top)
+            {
+                entityWords.RemoveAll(w => !(pageHeight - w.Bottom > top + (float)YGapTolerancePts));
+                if (entityWords.Count == 0) break;
+                entityBottomImageY = entityWords.Max(static w => w.Bottom);
+            }
+
             uint colGap = PdfLayoutTables.ComputeAdaptiveColumnGap(entityWords, Math.Max(xHi - xLo, 1.0f));
             var grid = PdfTableReconstruct.ReconstructTable(entityWords, colGap, 0.5);
             if (grid.Count == 0 || grid[0].Count != columnCount) break;
@@ -254,7 +269,25 @@ internal static class PdfTableStitch
             rows.Add(mergedRow);
             bbox.Y0 = Math.Min(bbox.Y0, entityBottomPdfY);
             searchFloor = entityBottomPdfY;
+            if (completeTop is not null) break;
         }
+    }
+
+    /// <summary>The top edge of the highest complete table a band of words reaches into (`completed_table_top_in_band`).</summary>
+    private static float? CompleteTopInBand(List<HocrWord> band, float pageHeight, float xLo, float xHi, List<BoundingBox> complete)
+    {
+        double high = double.NegativeInfinity, low = double.PositiveInfinity;
+        foreach (var word in band)
+        {
+            high = Math.Max(high, pageHeight - (float)word.Top);
+            low = Math.Min(low, pageHeight - (float)word.Bottom);
+        }
+        float? top = null;
+        foreach (var box in complete)
+            if (box.X1 + YGapTolerancePts >= xLo && box.X0 - YGapTolerancePts <= xHi && low <= box.Y1 + YGapTolerancePts
+                && high >= box.Y0 - YGapTolerancePts)
+                top = Math.Max(top ?? float.NegativeInfinity, (float)box.Y1);
+        return top;
     }
 
     /// <summary>
