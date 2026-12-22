@@ -79,6 +79,8 @@ internal static class PdfOxideSegments
         if (preserveScripts) PdfScriptOrder.OrderOnBaseLines(work, Order);
         else Order(work);
         PdfArtifactTyping.ResolveUntypedPagination(work, view ?? PdfPageView.Upright(pageWidth, pageHeight));
+        // Formulas are rebuilt before scripts are folded, while each run still has its own baseline.
+        if (preserveScripts) work = PdfMathLatex.Rewrite(work);
         work = RejoinInlineScripts(work, preserveScripts);
 
         var segments = new List<SegmentData>(work.Count);

@@ -29,6 +29,14 @@ internal static class PdfElementText
         if (!isCode) Apply(element, ContextualLigature);
         Apply(element, ExpandLigature);
         Apply(element, NormalizePunctuation);
+        // The plain projection of an element with delimited math keeps in step.
+        if (element.Attributes is { } attributes
+            && attributes.TryGetValue(InternalElement.MarkdownPlainTextAttribute, out string? plain))
+        {
+            var projection = new InternalElement { Kind = element.Kind, Text = plain };
+            Normalize(projection);
+            attributes[InternalElement.MarkdownPlainTextAttribute] = projection.Text;
+        }
     }
 
     private static void Apply(InternalElement element, CharacterRepair repair)

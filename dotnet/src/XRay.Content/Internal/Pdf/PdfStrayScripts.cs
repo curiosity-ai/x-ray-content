@@ -30,7 +30,7 @@ internal static class PdfStrayScripts
             foreach (var line in paragraphs[p].Lines)
                 foreach (var segment in line.Segments)
                 {
-                    if (Math.Abs(segment.RotationDegrees) > float.Epsilon) return breaks;
+                    if (Math.Abs(segment.RotationDegrees) > float.Epsilon || PdfMathSentinels.In(segment.Text)) return breaks;
                     segments.Add(segment);
                     owner.Add(p);
                 }

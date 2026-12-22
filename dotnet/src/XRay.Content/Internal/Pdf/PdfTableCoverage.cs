@@ -8,9 +8,9 @@ namespace XRay.Content.Internal.Pdf;
 /// What a table prints, so that the page's own copy of it is taken out of the text and nothing
 /// else is: a run inside a table's box that no cell carries stays in the text.
 /// Ported from <c>TableCoverage</c> and <c>filter_segments_by_table_bboxes</c>
-/// (<c>xberg/src/pdf/structure/pipeline/tables.rs</c>), without its rules for TeX runs.
+/// (<c>xberg/src/pdf/structure/pipeline/tables.rs</c>).
 /// </summary>
-internal sealed class PdfTableCoverage
+internal sealed partial class PdfTableCoverage
 {
     /// <summary>A shorter run occurs in cells by accident, so it must be whole words of one.</summary>
     private const int MinCrossCellRunGlyphs = 8;
@@ -57,6 +57,12 @@ internal sealed class PdfTableCoverage
                 for (int i = 0; i < runs.Count; i++) Listed(_runIndex, runs[i].Run).Add((_cellRuns.Count, i));
                 _cellRuns.Add(runs);
             }
+            foreach (string word in words)
+            {
+                var glyphRows = Listed(_glyphRows, Normalize(word));
+                if (glyphRows.Count == 0 || glyphRows[^1] != index) glyphRows.Add(index);
+            }
+            _grid.Add(row.Select(cell => AsciiRuns(Runs(cell))).ToList());
             _rows.Add(text.ToString());
             _rowWords.Add(words);
             _rowCells.Add((first, _cellRuns.Count));
@@ -109,7 +115,7 @@ internal sealed class PdfTableCoverage
                 if (printed[i] || !table.CoversAndCarries(segment, ref budget)) continue;
                 string text = segment.Text.Trim();
                 var words = Words(text).ToList();
-                bool placeable = segment.IsUnrotated && words.Count > 0
+                bool placeable = segment.IsUnrotated && words.Count > 0 && !PdfMathSentinels.In(text)
                     && Normalize(text).Length < MinCrossCellRunGlyphs && words.All(table._wordCounts.ContainsKey);
                 bool? placed = placeable ? table.RowPlaces(words, Runs(text), Beside(i, table, words)) : null;
                 if (placed == false) { unplaced.Add((i, words)); continue; }
@@ -216,6 +222,7 @@ internal sealed class PdfTableCoverage
     private bool CoversAndCarries(SegmentData segment, ref long budget)
     {
         if (!Covers(segment)) return false;
+        if (PdfMathSentinels.In(segment.Text)) return CarriesFormula(segment.Text.Trim(), ref budget);
         string text = segment.Text.Trim(), glyphs = Normalize(text);
         // A run without a letter or digit has nothing a cell could be checked for. One without a
         // width either (a marker) is no part of the grid.

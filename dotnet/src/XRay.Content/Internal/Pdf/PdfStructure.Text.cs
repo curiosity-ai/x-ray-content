@@ -84,7 +84,10 @@ public static partial class PdfStructure
             bool ordered = ListItemIsOrdered(para);
             var (normalized, removedPrefixLen) = NormalizeListText(text);
             annotations = ShiftAnnotationsAfterPrefixRemoval(annotations, removedPrefixLen, Utf8Len(normalized));
-            uint item = builder.PushListItem(normalized, ordered, annotations, page, bbox);
+            var (itemText, itemAnnotations) = PdfMathSentinels.In(normalized)
+                ? PdfMathSentinels.Resolve(normalized, annotations) : (normalized, annotations);
+            uint item = builder.PushListItem(itemText, ordered, itemAnnotations, page, bbox);
+            KeepPlainSource(builder, item, normalized, itemAnnotations);
             // The marker just stripped off `text` is the document's own label. Keep it: an
             // ordinance is cross-referenced by printed clause number, so a synthesized sequence
             // position is not an acceptable substitute — "B." rendering as "1." renumbers the text.
@@ -100,7 +103,19 @@ public static partial class PdfStructure
             return furniture;
         }
 
-        return builder.PushParagraph(text, annotations, page, bbox);
+        if (!PdfMathSentinels.In(text)) return builder.PushParagraph(text, annotations, page, bbox);
+        var (resolved, marked) = PdfMathSentinels.Resolve(text, annotations);
+        uint paragraph = builder.PushParagraph(resolved, marked, page, bbox);
+        KeepPlainSource(builder, paragraph, text, marked);
+        return paragraph;
+    }
+
+    /// <summary>An element with delimited formulas keeps their undelimited source for plain text.</summary>
+    private static void KeepPlainSource(
+        InternalDocumentBuilder builder, uint element, string source, List<TextAnnotation> annotations)
+    {
+        if (annotations.Exists(a => a.Kind.MathDisplay is not null))
+            builder.MergeAttribute(element, InternalElement.MarkdownPlainTextAttribute, PdfMathSentinels.Strip(source));
     }
 
     private static (string Text, List<TextAnnotation> Annotations) ExtractTextAndAnnotations(

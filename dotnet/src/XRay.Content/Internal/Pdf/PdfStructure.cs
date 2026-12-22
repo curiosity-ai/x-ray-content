@@ -372,7 +372,9 @@ public static partial class PdfStructure
         LevelNumberedHeadingsByDepth(allPageParagraphs);
         LevelOutlineEnumeratedHeadings(allPageParagraphs, docBodyFontSize);
 
+        PdfDisplayMath.Split(allPageParagraphs);
         var doc = AssembleInternalDocument(allPageParagraphs, tablesByPage, witnesses);
+        PdfMathSentinels.StripDocument(doc);
 
         // Stage 5: element-level text normalization.
         foreach (var elem in doc.Elements) PdfElementText.Normalize(elem);

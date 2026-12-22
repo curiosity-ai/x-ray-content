@@ -107,7 +107,7 @@ public static partial class PdfStructure
                     var (text, annotations) = para.Lines.Count > 0
                         ? ExtractTextAndAnnotations(runs, witnesses)
                         : (GetText(para, witnesses), new List<TextAnnotation>());
-                    if (annotations.Count == 0)
+                    if (annotations.Count == 0 && !PdfMathSentinels.In(text))
                     {
                         AppendContinuation(builder, open, text, witnesses);
                         continue;
