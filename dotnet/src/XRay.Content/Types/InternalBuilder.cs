@@ -126,7 +126,18 @@ public sealed class InternalDocumentBuilder
     }
 
     public uint PushFootnoteDefinition(string text, string key, uint? page) =>
-        PushSimple(ElementKind.FootnoteDefinition, text, page, null, new(), null, key);
+        PushFootnoteDefinition(text, new(), key, page);
+
+    /// <summary>
+    /// Push a footnote definition with formatting. A definition is not body text: it goes to the
+    /// footnote layer, from where each renderer writes it after the body.
+    /// </summary>
+    internal uint PushFootnoteDefinition(string text, List<TextAnnotation> annotations, string key, uint? page)
+    {
+        uint index = PushSimple(ElementKind.FootnoteDefinition, text, page, null, annotations, null, key);
+        SetLayer(index, ContentLayer.Footnote);
+        return index;
+    }
 
     public uint PushCommentDefinition(string text, string key, uint? page) =>
         PushSimple(ElementKind.CommentDefinition, text, page, null, new(), null, key);
