@@ -28,6 +28,12 @@ public sealed class SegmentData
     public float BaselineY;
 
     /// <summary>
+    /// The spaces of <see cref="Text"/> that the extractor inferred from glyph positions, with the
+    /// text their offsets are for: an edit of <see cref="Text"/> since then makes them void.
+    /// </summary>
+    internal (string Text, List<int> Offsets)? InferredSpaces;
+
+    /// <summary>
     /// Heading level (1-6) the PDF structure tree assigned, or <c>null</c> when it is unknown and
     /// must be inferred from font-size clustering.
     /// </summary>
@@ -343,7 +349,7 @@ public static partial class PdfStructure
             // would be read as ordinary text and change the decision.
             // The bullets are read first: the repair turns a bullet into a middle dot.
             var sourceBullets = PdfEmbeddedLists.SourceBulletGlyphs(paras);
-            ApplyToAllSegments(paras, text => PdfTextRepair.RepairSegment(text, witnesses));
+            ApplyToAllSegments(paras, segment => PdfTextRepair.RepairSegment(segment, witnesses));
             PdfWrapHyphen.Dehyphenate(paras, witnesses, FULL_LINE_FRACTION);
             PdfEmbeddedLists.Split(paras, sourceBullets);
             SynchronizeParagraphTextMetadata(paras);
@@ -923,7 +929,7 @@ public static partial class PdfStructure
     // ── merge_continuation_paragraphs (paragraphs.rs) ────────────────────────────
 
     /// <summary>Apply a text repair to every segment of every paragraph, in place.</summary>
-    private static void ApplyToAllSegments(List<PdfParagraph> paragraphs, Func<string, string> repair)
+    private static void ApplyToAllSegments(List<PdfParagraph> paragraphs, Func<SegmentData, string> repair)
     {
         foreach (var para in paragraphs)
         {
@@ -931,7 +937,7 @@ public static partial class PdfStructure
             foreach (var line in para.Lines)
                 for (int i = 0; i < line.Segments.Count; i++)
                 {
-                    string repaired = repair(line.Segments[i].Text);
+                    string repaired = repair(line.Segments[i]);
                     if (!ReferenceEquals(repaired, line.Segments[i].Text) && repaired != line.Segments[i].Text)
                     {
                         line.Segments[i].Text = repaired;

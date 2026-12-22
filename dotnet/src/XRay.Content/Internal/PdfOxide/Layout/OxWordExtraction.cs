@@ -397,7 +397,7 @@ internal static class OxWordExtraction
         return merged;
     }
 
-    private static bool LooksRtl(string text)
+    internal static bool LooksRtl(string text)
     {
         foreach (Rune r in text.EnumerateRunes())
         {

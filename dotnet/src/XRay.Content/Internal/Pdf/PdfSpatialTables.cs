@@ -1700,7 +1700,7 @@ internal static partial class PdfSpatialTables
         return true;
     }
 
-    private static bool IsRealGrid(GridTable table)
+    internal static bool IsRealGrid(GridTable table)
     {
         if (table.ColCount < 2 || table.Rows.Count < 2) return false;
         int rowsWithTwo = table.Rows.Count(r => r.Cells.Count(c => c.Text.Trim().Length > 0) >= 2);

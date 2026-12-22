@@ -274,9 +274,9 @@ internal sealed partial class OxTextExtractor
     internal bool IsContentSuppressed() =>
         InsideExcludedLayer
         || InsideExcludedInk
-        || (InsidePlacedPdf && !PlacedPdfKeep);
+        || (InsidePlacedPdf && !PlacedPdfKeep && !ExtractSpans);
 
-    // ---- /PlacedPDF pre-scan (text.rs:3177-3308) ---------------------------------
+    // ---- /PlacedPDF regions (marked_content.rs, span_verdicts) ---------------------------------
 
     /// <summary>A placed region below this many characters is a decorative figure, not a body.</summary>
     private const int MinPlacedChars = 800;
@@ -284,162 +284,87 @@ internal sealed partial class OxTextExtractor
     /// <summary>Above this share of repeated words the placed region is a duplicate overlay.</summary>
     private const double MaxDupFraction = 0.5;
 
-    private static readonly byte[] PlacedPdfTag = Encoding.ASCII.GetBytes("PlacedPDF");
+    /// <summary>
+    /// Keep a page's /PlacedPDF text or drop it, once all of it is decoded.
+    ///
+    /// Such a region normally repeats logical text living outside it, as a draft-galley overlay
+    /// does, but some publishers place the entire article body in one, and there dropping it
+    /// drops the page. Three gates separate them: too little placed text is a figure; placed
+    /// text that dwarfs the rest is the body; otherwise it is kept only when its words and lines
+    /// are mostly absent outside.
+    ///
+    /// Judged on the finished spans, so codes that are not ASCII, text a form draws and a tag
+    /// written with escapes all count. The glyph pass takes the verdict over from here.
+    /// </summary>
+    private void SettlePlacedPdf()
+    {
+        PlacedPdfKeep = false;
+        if (!Spans.Exists(span => span.InPlacedPdf)) return;
+
+        PlacedPdfKeep = PlacedPdfTextIsKept(Spans);
+        if (!PlacedPdfKeep) Spans.RemoveAll(span => span.InPlacedPdf);
+    }
+
+    internal static bool PlacedPdfTextIsKept(List<OxTextSpan> spans)
+    {
+        var placed = new PlacedText();
+        var other = new PlacedText();
+        foreach (var span in spans) (span.InPlacedPdf ? placed : other).Add(span);
+
+        if (placed.Chars < MinPlacedChars) return false;
+        if (other.Chars * 3 < placed.Chars) return true;
+        return TextDuplicationFraction(placed.Bytes, other.Bytes) < MaxDupFraction
+            && CopiedLineFraction(placed.Lines, other.Lines) < MaxDupFraction;
+    }
+
+    /// <summary>The text on one side of the comparison: its characters, words and lines.</summary>
+    private sealed class PlacedText
+    {
+        public long Chars;
+        public readonly List<byte> Bytes = new();
+        /// <summary>The letters and digits of each line in stream order, lowercased.</summary>
+        public readonly List<StringBuilder> Lines = new();
+        private float? _lastY;
+
+        public void Add(OxTextSpan span)
+        {
+            Bytes.AddRange(Encoding.UTF8.GetBytes(span.Text));
+            Bytes.Add((byte)' ');
+
+            bool sameLine = _lastY is { } last && MathF.Abs(last - span.Bbox.Y) <= span.FontSize / 2.0f;
+            _lastY = span.Bbox.Y;
+            if (!sameLine || Lines.Count == 0) Lines.Add(new StringBuilder());
+            foreach (var rune in span.Text.EnumerateRunes())
+            {
+                Chars++;
+                if (Rune.IsLetterOrDigit(rune)) Lines[^1].Append(Rune.ToLowerInvariant(rune).ToString());
+            }
+        }
+    }
 
     /// <summary>
-    /// Decide whether a page's /PlacedPDF text is kept rather than suppressed.
-    ///
-    /// The suppression assumes the placed region duplicates logical text living outside it,
-    /// which holds for a draft-galley overlay but not for publishers who place the entire
-    /// article body in one region — there suppressing drops the page. Three gates separate
-    /// them: too little placed text is a figure; placed text that dwarfs the rest is the
-    /// body; otherwise it is kept only when its words are mostly absent outside.
-    ///
-    /// Deliberately conservative: placed text inside a nested XObject is undercounted by this
-    /// page-stream scan, and gate 1 then falls back to suppression.
+    /// The share of <paramref name="a"/>'s letters that sit in a line <paramref name="b"/> also
+    /// has, each of its lines standing for one copy.
     /// </summary>
-    internal static bool PlacedPdfTextDominates(byte[] contentStream)
+    private static double CopiedLineFraction(List<StringBuilder> a, List<StringBuilder> b)
     {
-        // Only pages that actually carry the InDesign tag pay for a parse.
-        if (!ContainsBytes(contentStream, PlacedPdfTag))
+        const int MIN_LINE_LETTERS = 8;
+        var unmatched = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var line in b)
         {
-            return false;
+            string text = line.ToString();
+            unmatched[text] = unmatched.GetValueOrDefault(text) + 1;
         }
 
-        var operators = OxContentParser.ParseContentStream(contentStream);
-
-        var placedStack = new List<bool>();
-        int placedChars = 0;
-        int otherChars = 0;
-        var placedTxt = new List<byte>();
-        var otherTxt = new List<byte>();
-
-        bool Inside()
+        long copied = 0, total = 0;
+        foreach (var line in a)
         {
-            foreach (bool p in placedStack)
-            {
-                if (p)
-                {
-                    return true;
-                }
-            }
-            return false;
+            total += line.Length;
+            if (line.Length < MIN_LINE_LETTERS || unmatched.GetValueOrDefault(line.ToString()) is not (> 0 and var left)) continue;
+            unmatched[line.ToString()] = left - 1;
+            copied += line.Length;
         }
-
-        foreach (var op in operators)
-        {
-            switch (op)
-            {
-                case OxOperator.BeginMarkedContent bmc:
-                    placedStack.Add(bmc.Tag == "PlacedPDF");
-                    break;
-
-                case OxOperator.BeginMarkedContentDict bdc:
-                    placedStack.Add(bdc.Tag == "PlacedPDF");
-                    break;
-
-                case OxOperator.EndMarkedContent:
-                    if (placedStack.Count > 0)
-                    {
-                        placedStack.RemoveAt(placedStack.Count - 1);
-                    }
-                    break;
-
-                case OxOperator.Tj tj:
-                    Bucket(Inside(), tj.Text, ref placedChars, ref otherChars, placedTxt, otherTxt);
-                    break;
-
-                case OxOperator.Quote quote:
-                    Bucket(Inside(), quote.Text, ref placedChars, ref otherChars, placedTxt, otherTxt);
-                    break;
-
-                case OxOperator.DoubleQuote dq:
-                    Bucket(Inside(), dq.Text, ref placedChars, ref otherChars, placedTxt, otherTxt);
-                    break;
-
-                case OxOperator.TJ tjArray:
-                {
-                    bool inside = Inside();
-                    var txt = inside ? placedTxt : otherTxt;
-                    foreach (var element in tjArray.Array)
-                    {
-                        if (element is OxTextElement.Str s)
-                        {
-                            if (inside)
-                            {
-                                placedChars += s.Bytes.Length;
-                            }
-                            else
-                            {
-                                otherChars += s.Bytes.Length;
-                            }
-                            txt.AddRange(s.Bytes);
-                        }
-                    }
-                    txt.Add((byte)' ');
-                    break;
-                }
-            }
-        }
-
-        // Gate 1: too little placed text — a decorative figure, suppress.
-        if (placedChars < MinPlacedChars)
-        {
-            return false;
-        }
-
-        // Gate 2: the placed region dominates the page — whole-body placed, keep.
-        if (SaturatingMul3(otherChars) < placedChars)
-        {
-            return true;
-        }
-
-        // Gate 3: substantial placed text against comparable outside text. Tokenising sits
-        // behind the first two gates so the common single-column page allocates nothing.
-        return TextDuplicationFraction(placedTxt, otherTxt) < MaxDupFraction;
-    }
-
-    private static void Bucket(
-        bool inside, byte[] text, ref int placedChars, ref int otherChars,
-        List<byte> placedTxt, List<byte> otherTxt)
-    {
-        if (inside)
-        {
-            placedChars += text.Length;
-            placedTxt.AddRange(text);
-            placedTxt.Add((byte)' ');
-        }
-        else
-        {
-            otherChars += text.Length;
-            otherTxt.AddRange(text);
-            otherTxt.Add((byte)' ');
-        }
-    }
-
-    private static int SaturatingMul3(int value) =>
-        value > int.MaxValue / 3 ? int.MaxValue : value * 3;
-
-    private static bool ContainsBytes(byte[] haystack, byte[] needle)
-    {
-        if (needle.Length == 0 || haystack.Length < needle.Length)
-        {
-            return false;
-        }
-
-        for (int i = 0; i + needle.Length <= haystack.Length; i++)
-        {
-            int j = 0;
-            while (j < needle.Length && haystack[i + j] == needle[j])
-            {
-                j++;
-            }
-            if (j == needle.Length)
-            {
-                return true;
-            }
-        }
-        return false;
+        return total == 0 ? 0.0 : (double)copied / total;
     }
 
     /// <summary>
@@ -1123,16 +1048,13 @@ internal sealed partial class OxTextExtractor
         Spans.Clear();
         SpanSequenceCounter = 0;
 
-        // Decided per page: whether a whole-body /PlacedPDF region must be kept.
-        PlacedPdfKeep = PlacedPdfTextDominates(contentStream);
-
         if (ExcludedInks.Count == 0)
         {
             OxContentParser.ParseAndExecuteTextOnly(contentStream, op =>
             {
                 ExecuteOperator(op);
                 return true;
-            });
+            }, name => ExtGStateFont(name) is not null);
         }
         else
         {
@@ -1145,10 +1067,14 @@ internal sealed partial class OxTextExtractor
         }
 
         FlushTjSpanBuffer();
+        SettlePlacedPdf();
+        DropUnpaintedWhiteText();
 
         // RTL draw direction is read off the raw stream order, before the reading-order sort
         // destroys it (§14.8.2.3.3 method 1).
         DetectRtlDrawDirection();
+        // Before the sort, the dedup and the merge, which all read a span's baseline and size.
+        LevelOcrLayerRows();
 
         // The structure pipeline marks raised and lowered text, so it reads the spans at the
         // baselines they were drawn on (interpret_and_finish_both, run.rs).
@@ -1224,7 +1150,6 @@ internal sealed partial class OxTextExtractor
 
         // Spans are cleared too, so a stale page's spans cannot poison the XObject span cache.
         Spans.Clear();
-        PlacedPdfKeep = PlacedPdfTextDominates(contentStream);
 
         if (ExcludedInks.Count == 0)
         {
@@ -1235,7 +1160,7 @@ internal sealed partial class OxTextExtractor
             {
                 ExecuteOperator(op);
                 return true;
-            });
+            }, name => ExtGStateFont(name) is not null);
         }
         else
         {
@@ -1248,6 +1173,7 @@ internal sealed partial class OxTextExtractor
 
         // Content streams are in rendering order, not reading order, and some PDFs render the
         // same glyph several times for weight or shadow effects.
+        DropUnpaintedWhiteChars();
         SortByReadingOrder();
         DeduplicateOverlappingChars();
     }

@@ -26,9 +26,11 @@ internal static class OxTextHelpers
     /// edge-to-edge runs apart (a "SalesForce" emitted as "SalesF" + "orce" with
     /// a zero gap would become "SalesF orce").
     /// </summary>
-    internal static float CorrectedSpaceGap(float rawGap, bool reliableWidths, float bboxWidth, bool textEmpty)
+    internal static float CorrectedSpaceGap(
+        float rawGap, bool reliableWidths, float bboxWidth, bool textEmpty, float positionMagnitude = 0.0f)
     {
-        if (!reliableWidths && rawGap < 0.0f && bboxWidth > 0.0f && !textEmpty)
+        // Two edges that meet may differ by the rounding of their coordinates; that is no overlap.
+        if (!reliableWidths && rawGap < -EdgeRoundingError(positionMagnitude) && bboxWidth > 0.0f && !textEmpty)
         {
             return rawGap + bboxWidth * (1.0f - 1.0f / 1.22f);
         }
@@ -66,16 +68,22 @@ internal static class OxTextHelpers
     // ("function add (a , b )"). Callers switch word_margin_ratio to 1.2 on a hit.
     private static readonly string[] MonoMarkers =
     [
-        "mono",
         "courier",
         "consolas",
         "menlo",
         "fira code",
-        "fira mono",
+        "firacode",
         "source code",
+        "sourcecode",
         "inconsolata",
         "cmtt",   // pdfTeX Computer Modern Typewriter
-        "lmmono", // Latin Modern Mono (pdfTeX)
+        "texgyrecursor",
+        "tex gyre cursor",
+        "monaco",
+        "lucidaconsole",
+        "lucida console",
+        "lucidasanstypewriter",
+        "lucida sans typewriter",
         "letter gothic",
         "ocr ",   // OCR-A, OCR-B
         "fixedsys",
@@ -86,6 +94,10 @@ internal static class OxTextHelpers
     internal static bool IsMonospaceFont(string fontName)
     {
         string lower = fontName.ToLowerInvariant();
+        if (lower.Contains("mono", StringComparison.Ordinal) && !lower.Contains("monotype", StringComparison.Ordinal))
+        {
+            return true;
+        }
         foreach (string marker in MonoMarkers)
         {
             if (lower.Contains(marker, StringComparison.Ordinal))
@@ -93,7 +105,81 @@ internal static class OxTextHelpers
                 return true;
             }
         }
+        return IsEcTypewriter(lower);
+    }
+
+    /// <summary>
+    /// The error two edges computed at this coordinate may differ by: two units in the last place
+    /// (extractors/text/mod.rs, <c>edge_rounding_error</c>).
+    /// </summary>
+    internal static float EdgeRoundingError(float coordinate)
+    {
+        coordinate = MathF.Abs(coordinate);
+        return 2.0f * (MathF.BitIncrement(coordinate) - coordinate);
+    }
+
+    /// <summary>Whether the text is exactly the letters of a Latin ligature (U+FB00 to U+FB06).</summary>
+    internal static bool IsLigatureExpansion(StringBuilder text) =>
+        text.Length is 2 or 3 && IsLigatureExpansion(text.ToString());
+
+    /// <inheritdoc cref="IsLigatureExpansion(StringBuilder)"/>
+    internal static bool IsLigatureExpansion(string text) => text is "ff" or "fi" or "fl" or "ffi" or "ffl" or "st";
+
+    /// <summary>
+    /// Whether the text holds a letter of a script written without spaces between words (Han, kana, Thai, Lao, Khmer,
+    /// Myanmar, Tibetan, ...), from text/complex_script_detector.rs. Hangul is not one.
+    /// </summary>
+    internal static bool HasSpacelessScript(StringBuilder text)
+    {
+        foreach (ReadOnlyMemory<char> chunk in text.GetChunks())
+        {
+            foreach (char c in chunk.Span)
+            {
+                // Supplementary planes: a lead surrogate of plane 2 or 3 (Han), or of Tangut, Khitan, Nushu, kana.
+                if (c is >= '\u0E01' and <= '\u0FDA' && c != '\u0E3F'
+                    || c is >= '\u1000' and <= '\u109F'
+                    || c is >= '\u1780' and <= '\u17FF'
+                    || c is >= '\u1950' and <= '\u1A1F'
+                    || c is >= '\u1A20' and <= '\u1AAD'
+                    || c is >= '\u1B00' and <= '\u1B7F'
+                    || c is >= '\u2E80' and <= '\u2FD5'
+                    || c is '\u3005' or '\u3007'
+                    || c is >= '\u3021' and <= '\u3029'
+                    || c is >= '\u3041' and <= '\u312F'
+                    || c is >= '\u31A0' and <= '\u31BF'
+                    || c is >= '\u31F0' and <= '\u31FF'
+                    || c is >= '\u3400' and <= '\u4DBF'
+                    || c is >= '\u4E00' and <= '\uA4C6'
+                    || c is >= '\uA980' and <= '\uA9DF'
+                    || c is >= '\uAA60' and <= '\uAADF'
+                    || c is >= '\uF900' and <= '\uFAD9'
+                    || c is >= '\uFF66' and <= '\uFF9D'
+                    || c is >= '\uD81C' and <= '\uD823'
+                    || c is '\uD82C'
+                    || c is >= '\uD840' and <= '\uD88F')
+                {
+                    return true;
+                }
+            }
+        }
         return false;
+    }
+
+    /// <summary>European Computer Modern Typewriter: <c>sftt1000</c>, <c>ectt1095</c>, with or without a subset tag.</summary>
+    private static bool IsEcTypewriter(string lower)
+    {
+        int start = 0;
+        if (lower.Length > 6 && lower.IndexOf('+') == 6)
+        {
+            start = 7;
+            for (int i = 0; i < 6; i++)
+            {
+                if (!char.IsAsciiLetter(lower[i])) { start = 0; break; }
+            }
+        }
+        ReadOnlySpan<char> name = lower.AsSpan(start);
+        return (name.StartsWith("sftt", StringComparison.Ordinal) || name.StartsWith("ectt", StringComparison.Ordinal))
+            && name.Length > 4 && char.IsAsciiDigit(name[4]);
     }
 
     /// <summary>

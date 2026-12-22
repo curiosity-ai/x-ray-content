@@ -15,7 +15,7 @@ internal static class PdfTextRepair
     {
         if (text.Length == 0) return text;
         string t = RepairContextualLigatures(text);
-        t = ExpandLigaturesWithSpaceAbsorption(t);
+        t = ExpandLigatures(t);
         return NormalizeUnicodeText(t);
     }
 
@@ -81,40 +81,36 @@ internal static class PdfTextRepair
     }
 
     /// <summary>
-    /// Expand Unicode ligature characters (U+FB00–U+FB06) to their ASCII equivalents,
-    /// absorbing a spurious space between the ligature glyph and the rest of the word — PDFs
-    /// often emit "ﬁ eld", which must come out as "field".
+    /// Expand Unicode ligature characters (U+FB00–U+FB06) to their letters (<c>expand_ligatures</c>).
     /// </summary>
-    public static string ExpandLigaturesWithSpaceAbsorption(string text)
+    /// <remarks>
+    /// A space after the ligature stays: the document wrote it ("staﬀ only"). Upstream absorbs it
+    /// only in recognised text, which never comes through here.
+    /// </remarks>
+    public static string ExpandLigatures(string text)
     {
         if (text.AsSpan().IndexOfAny(Ligatures) < 0) return text;
 
-        var result = new StringBuilder(text.Length);
-        for (int i = 0; i < text.Length; i++)
+        var result = new StringBuilder(text.Length + 8);
+        foreach (char c in text)
         {
-            string? expansion = text[i] switch
-            {
-                'ﬀ' => "ff",
-                'ﬁ' => "fi",
-                'ﬂ' => "fl",
-                'ﬃ' => "ffi",
-                'ﬄ' => "ffl",
-                'ﬅ' => "st",
-                'ﬆ' => "st",
-                _ => null,
-            };
-
-            if (expansion is null) { result.Append(text[i]); continue; }
-
-            result.Append(expansion);
-
-            // Absorb a following space only when a word character continues after it.
-            if (i + 2 < text.Length && text[i + 1] == ' '
-                && (char.IsLetterOrDigit(text[i + 2]) || text[i + 2] == '_'))
-                i++;
+            if (LigatureLetters(c) is { } letters) result.Append(letters);
+            else result.Append(c);
         }
         return result.ToString();
     }
+
+    private static string? LigatureLetters(char c) => c switch
+    {
+        'ﬀ' => "ff",
+        'ﬁ' => "fi",
+        'ﬂ' => "fl",
+        'ﬃ' => "ffi",
+        'ﬄ' => "ffl",
+        'ﬅ' => "st",
+        'ﬆ' => "st",
+        _   => null,
+    };
 
     /// <summary>
     /// Normalize Unicode punctuation to the ASCII forms the ground truth tokenizes on:
@@ -143,15 +139,29 @@ internal static class PdfTextRepair
     /// must run before <see cref="NormalizeUnicodeText"/>, while U+2010/U+2011 are still
     /// distinguishable from an ASCII hyphen.
     /// </remarks>
-    public static string RepairSegment(string text, PdfTextRepairWitnesses witnesses)
+    public static string RepairSegment(SegmentData segment, PdfTextRepairWitnesses witnesses)
     {
+        string text = segment.Text;
         if (text.Length == 0) return text;
-        string t = NormalizeTextEncoding(text);
-        t = RepairLigatureSpaces(t, witnesses);
-        t = ExpandLigaturesWithSpaceAbsorption(t);
+
+        // The offsets describe the text the segment was made with; an edit since then drops them.
+        var inferred = segment.InferredSpaces is { } spaces && ReferenceEquals(spaces.Text, text) ? spaces.Offsets : null;
+        string t = NormalizeTextEncoding(text, ref inferred);
+        // Every monospace glyph has the same advance, so a space there is a real word boundary.
+        if (!segment.IsMonospace) t = RepairLigatureSpaces(t, witnesses, inferred);
+        t = ExpandLigatures(t);
         t = CollapseSpacedHyphens(t);
         t = NormalizeUnicodeText(t);
         return CleanDuplicatePunctuation(t);
+    }
+
+    /// <summary>The inferred spaces of a run, without the offsets a later edit of the run left
+    /// pointing at something else.</summary>
+    internal static (string Text, List<int> Offsets)? InferredSpacesOf(string text, List<int> offsets)
+    {
+        if (offsets.Count == 0) return null;
+        var spaces = offsets.FindAll(offset => offset >= 0 && offset < text.Length && text[offset] == ' ');
+        return spaces.Count == 0 ? null : (text, spaces);
     }
 
     /// <summary>
@@ -165,32 +175,32 @@ internal static class PdfTextRepair
     /// then <c>i</c>, <c>l</c>, or <c>f</c> qualifies.
     /// </para>
     /// <para>
-    /// That same character pattern is also an ordinary word boundary whenever a word happens to
-    /// end in <c>f</c> and the next happens to begin with <c>i</c>, <c>l</c> or <c>f</c> —
-    /// "relief for", "itself infringes", "bedrijf is". At the string layer the two cases are
-    /// indistinguishable; only whether the document itself uses the word elsewhere tells them
-    /// apart, so the space survives when either fragment is attested in
-    /// <paramref name="witnesses"/>. The guard this replaces tested a hard-coded list of 33 short
-    /// English words against the <em>left</em> fragment only, so everything outside that list
-    /// welded, English included (xberg-io/xberg#1591).
+    /// That same character pattern is also an ordinary word boundary ("relief for", "bedrijf is"),
+    /// so only a space the extractor <em>inferred</em> from glyph positions is a candidate; one the
+    /// document encoded is never touched. An inferred one survives too when either fragment is
+    /// attested in <paramref name="witnesses"/>, and between <c>of</c>/<c>if</c> and an <c>i</c>-
+    /// or <c>l</c>-word unless the document writes the joined word.
     /// </para>
     /// <para>
-    /// Known limits, stated rather than silently accepted: a real word ending in <c>f</c> used
-    /// exactly once in the whole document, right before an <c>i</c>/<c>l</c>/<c>f</c>-initial
-    /// word, still welds; and a genuine ligature fragment that coincides with an attested word is
-    /// left split. Both need a coincidence the static list could never have caught either.
+    /// Ports <c>repair_ligature_spaces</c> (<c>pdf/structure/text_repair.rs</c>) without its last
+    /// arm, which welds after <c>of</c>/<c>if</c> in text its stop-word lists call not English:
+    /// the port carries no stop-word lists, and keeping the space is the harmless side.
     /// </para>
     /// </remarks>
-    public static string RepairLigatureSpaces(string text, PdfTextRepairWitnesses witnesses)
+    public static string RepairLigatureSpaces(
+        string text, PdfTextRepairWitnesses witnesses, IReadOnlyList<int>? inferredSpaceOffsets)
     {
-        if (!text.Contains("f ", StringComparison.Ordinal)) return text;
+        if (inferredSpaceOffsets is null || inferredSpaceOffsets.Count == 0
+            || !text.Contains("f ", StringComparison.Ordinal))
+            return text;
 
+        var inferred = new HashSet<int>(inferredSpaceOffsets);
         var result = new StringBuilder(text.Length);
         int wordStart = 0;
         for (int i = 0; i < text.Length; i++)
         {
             char ch = text[i];
-            if (ch == 'f' && i + 1 < text.Length && text[i + 1] == ' ')
+            if (ch == 'f' && i + 1 < text.Length && text[i + 1] == ' ' && inferred.Contains(i + 1))
             {
                 var rightWord = AlphabeticRunAt(text, i + 2);
                 if (rightWord.Length > 0 && PdfTextRepairWitnesses.IsLigatureContinuation(rightWord[0]))
@@ -198,7 +208,9 @@ internal static class PdfTextRepair
                     var leftWord = text.AsSpan(wordStart, i - wordStart + 1);
                     bool weldsAWitnessedWord =
                         witnesses.IsWitnessedWord(leftWord) || witnesses.IsWitnessedWord(rightWord);
-                    if (!weldsAWitnessedWord)
+                    if (!weldsAWitnessedWord
+                        && (!IsFunctionWordBeforeIOrL(leftWord, rightWord)
+                            || witnesses.IsWitnessedWord(string.Concat(leftWord, rightWord))))
                     {
                         result.Append(ch);
                         i++; // swallow the space
@@ -212,6 +224,10 @@ internal static class PdfTextRepair
         return result.Length == text.Length ? text : result.ToString();
     }
 
+    private static bool IsFunctionWordBeforeIOrL(ReadOnlySpan<char> left, ReadOnlySpan<char> right) =>
+        (left.Equals("of", StringComparison.OrdinalIgnoreCase) || left.Equals("if", StringComparison.OrdinalIgnoreCase))
+        && right[0] is ('i' or 'l');
+
     /// <summary>The maximal run of letters starting at <paramref name="start"/>, possibly empty.</summary>
     private static ReadOnlySpan<char> AlphabeticRunAt(string text, int start)
     {
@@ -222,20 +238,16 @@ internal static class PdfTextRepair
     }
 
     /// <summary>
-    /// Collapse spacing artifacts around Unicode hyphens between alphanumerics.
+    /// Collapse a Unicode hyphen that stands on a line of its own between alphanumerics.
     /// </summary>
     /// <remarks>
-    /// A hyphenated identifier rendered as separate PDF text runs — "DARPA", "‐", "BAA-15-58" —
-    /// gets reassembled with kerning-gap spaces as <c>DARPA ‐ BAA ‐ 15</c>. A spaced U+2010/U+2011
-    /// between alphanumerics is not a typographic construct (spaced dashes use en or em dashes),
-    /// so it collapses. ASCII <c>-</c> and the longer dashes are left alone: a spaced ASCII hyphen
-    /// can be a legitimate range or a minus sign.
+    /// A hyphenated identifier whose hyphens are separate text runs can arrive as
+    /// <c>DARPA\n‐\nBAA</c>; a hyphen with a break on both sides joins nothing on either line. One
+    /// between plain spaces is a drawn separator and stays (<c>collapse_spaced_hyphens</c>).
     /// </remarks>
     public static string CollapseSpacedHyphens(string text)
     {
         if (text.AsSpan().IndexOfAny(UnicodeHyphens) < 0) return text;
-
-        static bool IsGap(char c) => c is ' ' or '\u00A0' or '\n' or '\r' or '\t';
 
         var result = new StringBuilder(text.Length);
         int i = 0;
@@ -243,13 +255,11 @@ internal static class PdfTextRepair
         {
             if (char.IsLetterOrDigit(text[i]))
             {
-                int j = i + 1;
-                while (j < text.Length && IsGap(text[j])) j++;
-                if (j > i + 1 && j < text.Length && (text[j] == '\u2010' || text[j] == '\u2011'))
+                int j = SkipGap(text, i + 1, out bool breakBefore);
+                if (breakBefore && j < text.Length && text[j] is '\u2010' or '\u2011')
                 {
-                    int k = j + 1;
-                    while (k < text.Length && IsGap(text[k])) k++;
-                    if (k > j + 1 && k < text.Length && char.IsLetterOrDigit(text[k]))
+                    int k = SkipGap(text, j + 1, out bool breakAfter);
+                    if (breakAfter && k < text.Length && char.IsLetterOrDigit(text[k]))
                     {
                         result.Append(text[i]).Append('-');
                         i = k;
@@ -261,6 +271,14 @@ internal static class PdfTextRepair
             i++;
         }
         return result.ToString();
+    }
+
+    private static int SkipGap(string text, int index, out bool hasBreak)
+    {
+        hasBreak = false;
+        for (; index < text.Length && text[index] is ' ' or '\u00A0' or '\n' or '\r' or '\t'; index++)
+            hasBreak |= text[index] is '\n' or '\r';
+        return index;
     }
 
     /// <summary>
@@ -317,11 +335,22 @@ internal static class PdfTextRepair
     /// </remarks>
     public static string NormalizeTextEncoding(string text)
     {
+        List<int>? none = null;
+        return NormalizeTextEncoding(text, ref none);
+    }
+
+    /// <summary>The same, moving <paramref name="spaceOffsets"/> with the text
+    /// (<c>normalize_text_encoding_with_inferred_spaces</c>).</summary>
+    private static string NormalizeTextEncoding(string text, ref List<int>? spaceOffsets)
+    {
         bool needsWork = false;
         foreach (char c in text)
             if (c == '\u00AD' || (c < 0x20 && c != '\t' && c != '\n' && c != '\r')) { needsWork = true; break; }
         if (!needsWork) return text;
 
+        var tracked = spaceOffsets is null ? null : new HashSet<int>(spaceOffsets);
+        var moved = tracked is null ? null : new List<int>(tracked.Count);
+        spaceOffsets = moved;
         var result = new StringBuilder(text.Length);
         for (int i = 0; i < text.Length; i++)
         {
@@ -338,6 +367,7 @@ internal static class PdfTextRepair
                 continue;
             }
             if (char.IsControl(ch) && ch != '\n' && ch != '\r' && ch != '\t') continue;
+            if (tracked is not null && tracked.Contains(i)) moved!.Add(result.Length);
             result.Append(ch);
         }
         return result.ToString();

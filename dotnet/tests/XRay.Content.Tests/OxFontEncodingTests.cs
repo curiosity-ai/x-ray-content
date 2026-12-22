@@ -66,8 +66,8 @@ public class OxFontEncodingTests
     {
         Assert.Equal('f', OxGlyphNames.GlyphNameToUnicode("f_i")!.Value.Value);
         Assert.Equal('T', OxGlyphNames.GlyphNameToUnicode("T_h")!.Value.Value);
-        // The string surface short-circuits on the scalar result, matching the Rust order.
-        Assert.Equal("f", OxGlyphNames.GlyphNameToUnicodeString("f_i"));
+        // The string surface reads every component.
+        Assert.Equal("fi", OxGlyphNames.GlyphNameToUnicodeString("f_i"));
         Assert.Null(OxGlyphNames.GlyphNameToUnicodeString("xyzzy_plugh"));
     }
 

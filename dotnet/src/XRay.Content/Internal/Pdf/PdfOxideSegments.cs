@@ -68,9 +68,10 @@ internal static class PdfOxideSegments
         var work = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) work.Add(s.Clone());
         void Order(List<OxTextSpan> list) => ReorderPageReadingOrder(list, pageWidth, pageHeight);
-        SortByVisualRows(work);
+        OxSpanCompare.SortSpansByVisualRows(work);
         if (preserveScripts) PdfScriptOrder.OrderOnBaseLines(work, Order);
         else Order(work);
+        OxKeyValueRows.Reorder(work);
         PdfArtifactTyping.ResolveUntypedPagination(work, view ?? PdfPageView.Upright(pageWidth, pageHeight));
         // Formulas are rebuilt before scripts are folded, while each run still has its own baseline.
         if (preserveScripts) work = PdfMathLatex.Rewrite(work);
@@ -97,6 +98,7 @@ internal static class PdfOxideSegments
                 IsItalic = span.IsItalic,
                 IsMonospace = span.IsMonospace,
                 BaselineY = baseline,
+                InferredSpaces = PdfTextRepair.InferredSpacesOf(span.Text, span.InferredSpaceOffsets),
                 RotationDegrees = span.RotationDegrees,
                 AssignedRole = span.Mcid is { } mcid && headingRoles is not null
                     && headingRoles.TryGetValue(mcid, out byte level) ? level : null,
@@ -138,41 +140,6 @@ internal static class PdfOxideSegments
             else other += chars;
         }
         return oblique > 0 && oblique < other;
-    }
-
-    /// <summary>
-    /// Sorts spans into the rows they are printed on, each left to right. A row is measured from its topmost
-    /// span, not on a fixed grid, so runs of different sizes stay on one row wherever it lies on the page.
-    /// Port of <c>sort_by_visual_rows</c> (<c>xberg-native-pdf/src/lib.rs</c>), the <c>TopToBottom</c> order.
-    /// </summary>
-    internal static void SortByVisualRows(List<OxTextSpan> spans)
-    {
-        static float Scale(OxTextSpan span) => Math.Abs(Math.Max(span.FontSize, span.Bbox.Height));
-        if (spans.Exists(s => !float.IsFinite(s.Bbox.Y) || !float.IsFinite(s.Bbox.X) || !float.IsFinite(Scale(s))))
-        {
-            OxSpanCompare.SortSpansRowAware(spans);
-            return;
-        }
-        OxSpanCompare.SortStable(spans, (a, b) =>
-            b.Bbox.Y.CompareTo(a.Bbox.Y) is var c and not 0 ? c : a.Bbox.X.CompareTo(b.Bbox.X));
-        for (int start = 0; start < spans.Count;)
-        {
-            float anchor = spans[start].Bbox.Y, scale = Scale(spans[start]);
-            int end = start + 1;
-            for (; end < spans.Count; end++)
-            {
-                float candidate = Math.Max(scale, Scale(spans[end]));
-                if (anchor - spans[end].Bbox.Y > Math.Min(candidate * 0.25f, OxSpanCompare.RowBandTolerancePt)) break;
-                scale = candidate;
-            }
-            if (end - start > 1)
-            {
-                var row = spans.GetRange(start, end - start);
-                OxSpanCompare.SortStable(row, (a, b) => a.Bbox.X.CompareTo(b.Bbox.X));
-                for (int i = 0; i < row.Count; i++) spans[start + i] = row[i];
-            }
-            start = end;
-        }
     }
 
     // ── reading order ───────────────────────────────────────────────────────────────

@@ -61,10 +61,10 @@ public sealed class OxTextDecodingTests : IDisposable
             ToUnicode = toUnicode,
         };
 
-    private static List<(ushort Code, int Consumed)> Walk(byte[] bytes, OxFontInfo? font)
+    private static List<(uint Code, int Consumed)> Walk(byte[] bytes, OxFontInfo? font)
     {
-        var codes = new List<(ushort, int)>();
-        foreach ((ushort code, int consumed) in new OxTextCharIter(bytes, font)) codes.Add((code, consumed));
+        var codes = new List<(uint, int)>();
+        foreach ((uint code, int consumed) in new OxTextCharIter(bytes, font)) codes.Add((code, consumed));
         return codes;
     }
 
@@ -78,19 +78,19 @@ public sealed class OxTextDecodingTests : IDisposable
         var simple = SimpleFont();
         Assert.Equal(OxByteMode.OneByte, OxTextDecoding.GetByteMode(simple));
         Assert.Equal(
-            new List<(ushort, int)> { (0x00, 1), (0x41, 1), (0x00, 1), (0x42, 1) },
+            new List<(uint, int)> { (0x00, 1), (0x41, 1), (0x00, 1), (0x42, 1) },
             Walk(bytes, simple));
 
         var cid = Type0Font("Identity-H");
         Assert.Equal(OxByteMode.TwoByte, OxTextDecoding.GetByteMode(cid));
-        Assert.Equal(new List<(ushort, int)> { (0x0041, 2), (0x0042, 2) }, Walk(bytes, cid));
+        Assert.Equal(new List<(uint, int)> { (0x0041, 2), (0x0042, 2) }, Walk(bytes, cid));
     }
 
     [Fact]
     public void NoFontIsOneByte()
     {
         Assert.Equal(OxByteMode.OneByte, OxTextDecoding.GetByteMode(null));
-        Assert.Equal(new List<(ushort, int)> { (0xC3, 1), (0xA9, 1) }, Walk(new byte[] { 0xC3, 0xA9 }, null));
+        Assert.Equal(new List<(uint, int)> { (0xC3, 1), (0xA9, 1) }, Walk(new byte[] { 0xC3, 0xA9 }, null));
     }
 
     [Fact]
@@ -99,7 +99,7 @@ public sealed class OxTextDecodingTests : IDisposable
         // The last byte has no partner, so it is taken single-byte rather than reading past
         // the end of the string.
         Assert.Equal(
-            new List<(ushort, int)> { (0x0041, 2), (0x42, 1) },
+            new List<(uint, int)> { (0x0041, 2), (0x42, 1) },
             Walk(new byte[] { 0x00, 0x41, 0x42 }, Type0Font("Identity-H")));
     }
 
@@ -129,7 +129,7 @@ public sealed class OxTextDecodingTests : IDisposable
     {
         // 0x82 is a lead byte, 0x41 is not.
         Assert.Equal(
-            new List<(ushort, int)> { (0x82A0, 2), (0x41, 1) },
+            new List<(uint, int)> { (0x82A0, 2), (0x41, 1) },
             Walk(new byte[] { 0x82, 0xA0, 0x41 }, Type0Font("90ms-RKSJ-H")));
     }
 
@@ -354,7 +354,7 @@ public sealed class OxTextDecodingTests : IDisposable
             WordSpace = 1.5f,
             HorizontalScaling = 90.0f,
             FontName = "F1",
-            RenderMode = 3,
+            RenderMode = 2,
             TextWMode = 1,
         };
         var font = new OxFontInfo { BaseFont = "Courier-BoldOblique", Subtype = "Type1" };
@@ -374,7 +374,11 @@ public sealed class OxTextDecodingTests : IDisposable
         Assert.Equal(OxFontWeight.Bold, buffer.FontWeight);
         Assert.True(buffer.IsItalic);
         Assert.True(buffer.IsMonospace);
-        Assert.Equal((byte)3, buffer.RenderMode);
+        Assert.Equal((byte)2, buffer.RenderMode);
+
+        // The font of an invisible layer says nothing about the pitch of the page's own text.
+        state.RenderMode = 3;
+        Assert.False(OxTextDecoding.NewTjBuffer(state, mcid: 7, cachedFont: font).IsMonospace);
         Assert.Equal((byte)1, buffer.Wmode);
     }
 
@@ -434,11 +438,10 @@ public sealed class OxTextDecodingTests : IDisposable
     }
 
     [Fact]
-    public void HalfTurnsWithNoSkewTakeTheHorizontalFastPath()
+    public void AHalfTurnWithNoSkewIsNotUpright()
     {
-        // A clean 180 turn has b = c = 0, so it is indistinguishable from upright text by
-        // the fast path — upstream reports 0, and reading order treats the run as horizontal.
-        Assert.Equal(0.0f, OxTextDecoding.SnapRunRotation(new OxMatrix(-1, 0, 0, -1, 0, 0)));
+        // b = c = 0 for upright text and for a clean half turn alike; the sign of a tells them apart.
+        Assert.Equal(180.0f, OxTextDecoding.SnapRunRotation(new OxMatrix(-1, 0, 0, -1, 0, 0)));
         Assert.Equal(0.0f, OxTextDecoding.SnapRunRotation(OxMatrix.Identity));
         Assert.Equal(0.0f, OxTextDecoding.SnapRunRotation(OxMatrix.Scaling(3.0f, 3.0f)));
     }

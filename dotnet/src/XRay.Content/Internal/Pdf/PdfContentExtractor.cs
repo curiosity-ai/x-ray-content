@@ -97,6 +97,11 @@ public sealed class PdfContentExtractor
         public PdfFont? Font;
         public double LineWidth = 1.0;
         public int LineCap;
+        public int LineJoin;
+        public double StrokeAlpha = 1.0, FillAlpha = 1.0;
+        /// <summary>The box painting is confined to; null while nothing has clipped.</summary>
+        public PathRect? Clip;
+        public bool ClippedAway;
         // pdf_oxide's path extractor carries its own f32 graphics state, and rounding
         // the product after every concatenation is what makes `.23999999 3.125 cm cm`
         // land on exactly 0.75. Keeping it separate leaves the text CTM alone.
@@ -110,6 +115,9 @@ public sealed class PdfContentExtractor
     private Matrix _tlm = Matrix.Identity;
     private readonly long _deadline;
     private readonly PdfFormBudget _forms = new();
+    private PdfDict? _resources;
+    /// <summary>The state stack's height at the running form's start: its `Q`s stop there.</summary>
+    private int _stackFloor;
 
     // Show-op span buffer, mirroring pdf_oxide's TjBuffer (extractors/text.rs).
     // A whole TJ array — and consecutive Tj operators — accumulate into ONE
@@ -156,6 +164,7 @@ public sealed class PdfContentExtractor
     private void Run(byte[] content, PdfDict? resources, int depth)
     {
         if (depth > 12) return;
+        _resources = resources;
         var fonts = LoadFonts(resources);
         var xobjects = _doc.Resolve(resources?.Get("XObject")).AsDict();
 
@@ -227,7 +236,7 @@ public sealed class PdfContentExtractor
         switch (op)
         {
             case "q": _stack.Push(_gs.Clone()); break;
-            case "Q": FlushBuffer(); if (_stack.Count > 0) _gs = _stack.Pop(); break;
+            case "Q": FlushBuffer(); if (_stack.Count > _stackFloor) _gs = _stack.Pop(); _pendingClip = null; break;
             case "cm":
                 if (ops.Count >= 6)
                 {
@@ -302,6 +311,11 @@ public sealed class PdfContentExtractor
 
             // ── Path construction and painting (pdf_oxide `extractors::paths`) ────────
             case "w": _gs.LineWidth = (float)Num(ops, 0); break;
+            case "j": _gs.LineJoin = (int)Num(ops, 0); break;
+            case "gs": if (ops.Count >= 1 && ops[0] is PdfName state) ApplyExtGState(state.Value); break;
+            case "W": case "W*":
+                if (_currentOps.Count > 0) _pendingClip = PdfPath.ComputeBbox(_currentOps);
+                break;
             case "J": _gs.LineCap = (int)Num(ops, 0); break;
             // Path operands are read as f32 upstream, so round them here too: a
             // rectangle's far corner is `x + width` in single precision, and a double
@@ -317,18 +331,8 @@ public sealed class PdfContentExtractor
             case "s": PathClose(); FinalizePath(stroke: true, fill: false); break;
             case "f": case "F": case "f*": FinalizePath(stroke: false, fill: true); break;
             case "b": PathClose(); FinalizePath(stroke: true, fill: true); break;
-            // `B`, `B*` and `b*` paint nothing here, and that is deliberate. The path
-            // extractor upstream (`document.rs:17590`) answers only `S`, `f`/`F`, `f*`,
-            // `b` and `n`; every other painting operator falls to its catch-all arm, which
-            // neither emits the path nor clears the operations it built up. A run of
-            // fill-and-stroke subpaths therefore accumulates until the next clip
-            // (`W n` / `W* n`) discards it or a handled operator paints all of it as one
-            // path. Painting them individually is what a renderer would do, but it is not
-            // what the detectors downstream are calibrated against: the ruling-line tiers
-            // read this list, and on a page whose producer draws every cell border as
-            // `m l l l h B*` it turns 27 primitives into 231, flooding the edge grid with
-            // rules upstream never sees.
-            case "B": case "B*": case "b*": break;
+            case "B": case "B*": FinalizePath(stroke: true, fill: true); break;
+            case "b*": PathClose(); FinalizePath(stroke: true, fill: true); break;
             case "n": EndPath(); break;
         }
     }
@@ -404,9 +408,24 @@ public sealed class PdfContentExtractor
 
     private void PathRectangle(double x, double y, double w, double h)
     {
+        float right = (float)x + (float)w, top = (float)y + (float)h;
         var p1 = TransformPath(x, y);
-        var p2 = TransformPath((float)x + (float)w, (float)y + (float)h);
-        _currentOps.Add(PathOp.Rect(p1.x, p1.y, (float)(p2.x - p1.x), (float)(p2.y - p1.y)));
+        var p2 = TransformPath(right, y);
+        var p3 = TransformPath(right, top);
+        var p4 = TransformPath(x, top);
+        if (p1.y == p2.y && p2.x == p3.x && p3.y == p4.y && p4.x == p1.x)
+        {
+            _currentOps.Add(PathOp.Rect(p1.x, p1.y, (float)(p3.x - p1.x), (float)(p3.y - p1.y)));
+        }
+        else
+        {
+            // Turned or slanted: its two opposite corners do not describe it.
+            _currentOps.Add(PathOp.MoveTo(p1.x, p1.y));
+            _currentOps.Add(PathOp.LineTo(p2.x, p2.y));
+            _currentOps.Add(PathOp.LineTo(p3.x, p3.y));
+            _currentOps.Add(PathOp.LineTo(p4.x, p4.y));
+            _currentOps.Add(PathOp.Close);
+        }
         _pathCurrent = (p1.x, p1.y);
         _subpathStart = (p1.x, p1.y);
     }
@@ -419,38 +438,95 @@ public sealed class PdfContentExtractor
 
     private void EndPath()
     {
+        CommitPendingClip();
         _currentOps.Clear();
         _pathCurrent = null;
         _subpathStart = null;
     }
 
-    private void FinalizePath(bool stroke, bool fill)
+    /// <summary>
+    /// `W` marks the path under construction; the clip takes effect once that path is painted
+    /// or ended (extractors/paths.rs, <c>commit_pending_clip</c>).
+    /// </summary>
+    private void CommitPendingClip()
     {
-        if (_currentOps.Count == 0) return;
-        // Cap the collected set: a chart or map can paint tens of thousands of paths,
-        // none of which is a table rule, and the detector is quadratic in edge count.
-        if (_paths.Count < MaxPaths)
-        {
-            var candidate = new PdfPath
-            {
-                Operations = _currentOps,
-                Bbox = PdfPath.ComputeBbox(_currentOps),
-                Stroked = stroke,
-                Filled = fill,
-                LineCap = stroke ? _gs.LineCap : 0,
-                StrokeWidth = stroke ? StrokeWidthOf(_gs) : 0.0,
-            };
-            // Only rules and boxes are ever consulted; glyph outlines and chart fills
-            // would otherwise dominate the list on graphics-heavy pages. Rule candidates
-            // are kept alongside primitives because the borderless-table gate counts
-            // drawn rules over a slightly wider thickness band.
-            if (candidate.IsTablePrimitive() || candidate.IsRuleCandidate()) _paths.Add(candidate);
-        }
-        _currentOps = new List<PathOp>();
-        _pathCurrent = null;
-        _subpathStart = null;
+        if (_pendingClip is not { } clip) return;
+        _pendingClip = null;
+        if (_gs.ClippedAway) return;
+
+        var next = _gs.Clip is { } existing ? ClipBox(existing, clip) : clip;
+        _gs.ClippedAway = !(clip.Width > 0.0 && clip.Height > 0.0) || next is null;
+        _gs.Clip = next;
     }
 
+    /// <summary>The part of a box inside a clip, or null when none of it shows.</summary>
+    private static PathRect? ClipBox(in PathRect box, in PathRect clip)
+    {
+        double x0 = Math.Max(box.Left, clip.Left), y0 = Math.Max(box.Top, clip.Top);
+        double x1 = Math.Min(box.Right, clip.Right), y1 = Math.Min(box.Bottom, clip.Bottom);
+        if (x1 < x0 || y1 < y0) return null;
+        // A box with an extent that only touches the clip's edge shows nothing; a hairline has none to lose.
+        if ((box.Width > 0.0 && x1 == x0) || (box.Height > 0.0 && y1 == y0)) return null;
+        return new PathRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    /// <summary>
+    /// The opacities an extended graphics state sets. A rule stroked at opacity zero is not on
+    /// the page (document/paths.rs, <c>apply_path_extgstate</c>).
+    /// </summary>
+    private void ApplyExtGState(string name)
+    {
+        var states = _doc.Resolve(_resources?.Get("ExtGState")).AsDict();
+        if (_doc.Resolve(states?.Get(name)).AsDict() is not { } state) return;
+
+        if (_doc.Resolve(state.Get("CA")).AsNumber() is { } stroke && !double.IsNaN(stroke))
+            _gs.StrokeAlpha = Math.Clamp(stroke, 0.0, 1.0);
+        if (_doc.Resolve(state.Get("ca")).AsNumber() is { } fill && !double.IsNaN(fill))
+            _gs.FillAlpha = Math.Clamp(fill, 0.0, 1.0);
+    }
+
+    private void FinalizePath(bool stroke, bool fill)
+    {
+        // Cap the collected set: a chart or map can paint tens of thousands of paths,
+        // none of which is a table rule, and the detector is quadratic in edge count.
+        if (_currentOps.Count == 0 || _gs.ClippedAway || _paths.Count >= MaxPaths)
+        {
+            EndPath();
+            return;
+        }
+
+        bool stroked = stroke && _gs.StrokeAlpha > 0.0;
+        var candidate = new PdfPath
+        {
+            Operations = _currentOps,
+            Bbox = PdfPath.ComputeBbox(_currentOps),
+            Stroked = stroked,
+            Filled = fill && _gs.FillAlpha > 0.0,
+            LineCap = stroked ? _gs.LineCap : 0,
+            StrokeWidth = stroked ? StrokeWidthOf(_gs) : 0.0,
+        };
+
+        bool shows = true;
+        if (_gs.Clip is { } clip)
+        {
+            var visible = ClipBox(candidate.Bbox, clip);
+            if (visible is null && candidate.HasStroke)
+                visible = ClipBox(candidate.RenderedBbox(), clip) ?? ClipBox(candidate.MiterReach(_gs.LineJoin), clip);
+            shows = visible is not null;
+            if (visible is { } box) candidate.Bbox = box;
+        }
+
+        // Only rules and boxes are ever consulted; glyph outlines and chart fills
+        // would otherwise dominate the list on graphics-heavy pages. Rule candidates
+        // are kept alongside primitives because the borderless-table gate counts
+        // drawn rules over a slightly wider thickness band.
+        if (shows && (candidate.IsTablePrimitive() || candidate.IsRuleCandidate())) _paths.Add(candidate);
+
+        _currentOps = new List<PathOp>();
+        EndPath();
+    }
+
+    private PathRect? _pendingClip;
     private const int MaxPaths = 20000;
     private (double, double)? _pathCurrent;
 
@@ -607,13 +683,15 @@ public sealed class PdfContentExtractor
         _stack.Push(_gs.Clone());
         // A Form XObject is path-isolated at both boundaries: pdf_oxide discards whatever
         // path construction is pending on the way in and on the way out
-        // (`process_form_xobject_paths`, document.rs:18025 and :18204). Without that, a form
-        // whose subpaths are painted only by an operator the extractor does not answer
-        // (`B`, `B*`, `b*`) leaves them in the buffer, and the next `S` on the page emits
+        // (`process_form_xobject_paths`, document/paths.rs). Without that, a form
+        // that ends mid-path leaves its subpaths in the buffer, and the next `S` on the page emits
         // them as one path — a single primitive spanning the whole form, which bridges
         // unrelated ruling-line clusters and widens the table bounding boxes built from them.
         EndPath();
         var savedTm = _tm; var savedTlm = _tlm;
+        var savedResources = _resources;
+        int savedFloor = _stackFloor;
+        _stackFloor = _stack.Count;
         if (_doc.Resolve(st.Dict.Get("Matrix")).AsArray() is PdfArray fm && fm.Items.Count >= 6)
         {
             var m = new Matrix(fm.Items[0].AsNumber() ?? 1, fm.Items[1].AsNumber() ?? 0,
@@ -622,7 +700,7 @@ public sealed class PdfContentExtractor
             _gs.Ctm = m.Multiply(_gs.Ctm);
             _gs.PathCtm = RoundToSingle(m).MultiplySingle(_gs.PathCtm);
         }
-        var formRes = _doc.Resolve(st.Dict.Get("Resources")).AsDict();
+        var formRes = _doc.Resolve(st.Dict.Get("Resources")).AsDict() ?? savedResources; // absent: the caller's
         try
         {
             byte[] content = _doc.DecodeStream(st);
@@ -633,6 +711,9 @@ public sealed class PdfContentExtractor
         finally { _forms.Leave(st); }
         EndPath();
         FlushBuffer();
+        _resources = savedResources;
+        while (_stack.Count > _stackFloor) _stack.Pop(); // the form's unclosed `q`s
+        _stackFloor = savedFloor;
         if (_stack.Count > 0) _gs = _stack.Pop();
         _tm = savedTm; _tlm = savedTlm;
     }

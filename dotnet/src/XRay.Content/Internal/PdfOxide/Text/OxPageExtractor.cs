@@ -11,6 +11,7 @@
 // the operator dispatch that also needs them for Form XObjects.
 using System;
 using System.Collections.Generic;
+using XRay.Content.Internal.PdfOxide.Content;
 using System.Linq;
 using XRay.Content.Internal.Pdf;
 using XRay.Content.Internal.PdfOxide.Fonts;
@@ -58,6 +59,12 @@ internal static class OxPageExtractor
 
         /// <summary><see cref="HierarchySpans"/> with raised and lowered text on its own baseline.</summary>
         public List<OxTextSpan> PreservedScriptSpans = new();
+
+        /// <summary>
+        /// The page in the order plain text reads it (Rust `structured_path_page_spans`), or null where
+        /// <see cref="Text"/> already has it: a right-to-left page with a structure tree.
+        /// </summary>
+        public List<OxTextSpan>? TextFlow;
     }
 
     /// <summary>
@@ -73,13 +80,24 @@ internal static class OxPageExtractor
         Cancel.ThrowIfRequested();
         var page = pageIndex >= 0 && pageIndex < doc.PageCount ? doc.Pages[pageIndex] : null;
         var (llx, lly, urx, ury) = doc.GetPageMediaBox(pageIndex);
-        var result = new OxPage { Text = new OxPageText { PageWidth = (float)urx, PageHeight = (float)ury } };
+        var result = new OxPage { Text = new OxPageText { PageWidth = (float)(urx - llx), PageHeight = (float)(ury - lly) } };
         if (page is null) return result;
 
-        var (spans, mcWins, preserved) = ExtractSpans(doc, pageIndex, page);
+        // Both passes ask for the painted regions, and only a page with white text reads them.
+        List<OxRect>? regions = null;
+        bool regionsRead = false;
+        Func<List<OxRect>?>? painted = doc.KeepWhiteText ? null : () =>
+        {
+            if (!regionsRead) regions = ReadPaintedRegions(doc, pageIndex, page);
+            regionsRead = true;
+            return regions;
+        };
+
+        var (spans, mcWins, placedPdfKeep, preserved) = ExtractSpans(doc, pageIndex, page, painted);
+        doc.NativeText[pageIndex] = TextCoverage(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         if (spans.Count == 0) return result;
 
-        var chars = ExtractChars(doc, pageIndex, page);
+        var chars = ExtractChars(doc, pageIndex, page, painted, placedPdfKeep);
 
         // The word path works from its own copies: `postprocess_spans` rewrites text and
         // geometry in place, and the text path must not see either.
@@ -99,7 +117,7 @@ internal static class OxPageExtractor
         var hierarchySpans = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) hierarchySpans.Add(s.Clone());
         OxReadingOrder.DropOffpageSpans(hierarchySpans, (float)llx, (float)lly, (float)urx, (float)ury);
-        OxSpanCompare.SortSpansRowAware(hierarchySpans);
+        OxSpanCompare.SortSpansByVisualRows(hierarchySpans);
         OxActualText.ApplyToSpans(doc, pageIndex, hierarchySpans, mcWins);
         result.HierarchySpans = hierarchySpans;
 
@@ -115,25 +133,60 @@ internal static class OxPageExtractor
 
         OxReadingOrder.DropOffpageSpans(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         result.Text.Spans = OxReadingOrder.OrderSpansColumnAware(spans);
+        OxKeyValueRows.Reorder(result.Text.Spans);
 
         // Struct-tree-scope /ActualText (§14.9.4) is applied last, on the ordered list, the
         // way `extract_spans_filtered_with_reading_order` closes. The word path does not get
         // it: `postprocess_spans` never calls the applier.
         OxActualText.ApplyToSpans(doc, pageIndex, result.Text.Spans, mcWins);
 
+        // A tagged right-to-left page is read in the order its structure tree gives
+        // (Rust `prefer_tagged_rtl_structure_order`).
+        var mcidOrder = result.Text.Spans.Exists(s => OxWordExtraction.LooksRtl(s.Text))
+            ? OxStructureOrder.McidOrderForPage(doc, pageIndex)
+            : null;
+        if (mcidOrder is { Count: > 0 })
+            result.Text.Spans = OxPageOrder.PageReadingOrder(
+                result.Text.Spans, OxCharXOffsets.GetPageRotation(doc, pageIndex),
+                ((float)llx, (float)lly, (float)urx, (float)ury), mcidOrder);
+        else
+        {
+            result.TextFlow = new List<OxTextSpan>(hierarchySpans);
+            OxTextFlowOrder.Order(result.TextFlow, result.Text.PageWidth, result.Text.PageHeight);
+        }
+
         // `PageText.chars` is left empty: the per-glyph list is consumed by the stamp above
         // and nothing downstream asks for it whole.
         return result;
+    }
+
+    private static (int Glyphs, float AreaRatio) TextCoverage(
+        List<OxTextSpan> spans, float llx, float lly, float urx, float ury)
+    {
+        float left = MathF.Min(llx, urx), right = MathF.Max(llx, urx), bottom = MathF.Min(lly, ury), top = MathF.Max(lly, ury);
+        int glyphs = 0;
+        float area = 0.0f;
+        foreach (var span in spans)
+        {
+            if (span.ArtifactType is not null || span.Text.Length == 0) continue;
+            glyphs += span.Text.EnumerateRunes().Count();
+            float width = MathF.Min(span.Bbox.X + span.Bbox.Width, right) - MathF.Max(span.Bbox.X, left);
+            float height = MathF.Min(span.Bbox.Y + span.Bbox.Height, top) - MathF.Max(span.Bbox.Y, bottom);
+            if (width > 0.0f && height > 0.0f) area += width * height;
+        }
+        return (glyphs, Math.Clamp(area / MathF.Max((right - left) * (top - bottom), 1.0f), 0.0f, 1.0f));
     }
 
     /// <summary>
     /// One page's glyphs, in the order `extract_chars_impl` (document.rs:16508) leaves them:
     /// top-to-bottom, then left-to-right.
     /// </summary>
-    private static List<OxTextChar> ExtractChars(PdfDocument doc, int pageIndex, PdfDict page)
+    private static List<OxTextChar> ExtractChars(
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted, bool placedPdfKeep)
     {
-        var prepared = NewPageExtractor(doc, pageIndex, page);
+        var prepared = NewPageExtractor(doc, pageIndex, page, painted);
         if (prepared is null) return new List<OxTextChar>();
+        prepared.Value.Extractor.PlacedPdfKeep = placedPdfKeep;
 
         List<OxTextChar> chars;
         try { chars = prepared.Value.Extractor.ExtractOwned(prepared.Value.Content); }
@@ -152,19 +205,26 @@ internal static class OxPageExtractor
     /// `BDC /ActualText` the extractor already applied — `take_mc_actualtext_mcids`, which
     /// upstream stashes on the document for the struct-tree applier to defer to.
     /// </summary>
-    private static (List<OxTextSpan> Spans, HashSet<int> McWins, List<OxTextSpan> Preserved) ExtractSpans(
-        PdfDocument doc, int pageIndex, PdfDict page)
+    private static (List<OxTextSpan> Spans, HashSet<int> McWins, bool PlacedPdfKeep, List<OxTextSpan> Preserved) ExtractSpans(
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
     {
-        var prepared = NewPageExtractor(doc, pageIndex, page);
-        if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>(), new List<OxTextSpan>());
+        var prepared = NewPageExtractor(doc, pageIndex, page, painted);
+        if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>(), false, new List<OxTextSpan>());
 
         try
         {
             var spans = prepared.Value.Extractor.ExtractTextSpans(prepared.Value.Content);
-            return (spans, prepared.Value.Extractor.TakeMcActualTextMcids(),
+            if (prepared.Value.Extractor.DroppedWhiteSpans is > 0 and var dropped) doc.DroppedWhiteText[pageIndex] = dropped;
+            return (spans, prepared.Value.Extractor.TakeMcActualTextMcids(), prepared.Value.Extractor.PlacedPdfKeep,
                 prepared.Value.Extractor.PreservedScriptSpans);
         }
-        catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>(), new List<OxTextSpan>()); }
+        catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>(), false, new List<OxTextSpan>()); }
+    }
+
+    private static List<OxRect>? ReadPaintedRegions(PdfDocument doc, int pageIndex, PdfDict page)
+    {
+        try { return OxPaintedRegions.Read(doc, doc.GetPageContent(pageIndex), page.Get("Resources")); }
+        catch (Exception) when (Cancel.NotCancelling) { return null; }
     }
 
     /// <summary>
@@ -173,7 +233,7 @@ internal static class OxPageExtractor
     /// diverge. Null when the page cannot carry text at all.
     /// </summary>
     private static (OxTextExtractor Extractor, byte[] Content)? NewPageExtractor(
-        PdfDocument doc, int pageIndex, PdfDict page)
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
     {
         if (PageCannotHaveText(doc, page)) return null;
 
@@ -193,6 +253,8 @@ internal static class OxPageExtractor
             extractor.SetDocument(doc);
             extractor.LoadFontsForResources(extractor, resources);
         }
+
+        extractor.PaintedRegions = painted;
 
         return (extractor, content);
     }

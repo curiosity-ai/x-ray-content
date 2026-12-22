@@ -41,7 +41,7 @@ public class OxSpanMergeTests
     /// ligature inflation (text.rs:1438) so the ligature branch can be exercised.
     /// </summary>
     private static OxShouldInsertSpaceFn Geometric(float thresholdPt) =>
-        (prev, next, gap, fs, fontName, fonts, tj, cfg, prevBox, nextBox, prevFs, nextFs) =>
+        (prev, next, gap, fs, fontName, fonts, tj, cfg, prevBox, nextBox, prevFs, nextFs, _) =>
         {
             if (tj)
             {
@@ -57,7 +57,7 @@ public class OxSpanMergeTests
 
     /// <summary>Every boundary suppressed by the intra-word kerning guard — the only source the bimodal rescue may override.</summary>
     private static readonly OxShouldInsertSpaceFn AlwaysKerning =
-        (prev, next, gap, fs, fontName, fonts, tj, cfg, prevBox, nextBox, prevFs, nextFs) =>
+        (prev, next, gap, fs, fontName, fonts, tj, cfg, prevBox, nextBox, prevFs, nextFs, _) =>
             OxSpaceDecision.NoSpace(OxSpaceSource.IntraWordKerning, 0.7f);
 
     private static OxTextExtractor Extractor(

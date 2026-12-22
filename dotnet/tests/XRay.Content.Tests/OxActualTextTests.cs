@@ -53,6 +53,10 @@ public class OxActualTextTests
     {
         Assert.True(OxActualText.ActualTextIsDestructive(" ", "word"));
         Assert.True(OxActualText.ActualTextIsDestructive("-", "A1"));
+        // A replacement that loses a digit, a letter or a hyphen, or changes a digit, is one too.
+        Assert.True(OxActualText.ActualTextIsDestructive("2019", "2018"));
+        Assert.True(OxActualText.ActualTextIsDestructive("wor", "word"));
+        Assert.True(OxActualText.ActualTextIsDestructive("wellknown", "well-known"));
     }
 
     [Fact]
