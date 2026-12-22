@@ -346,27 +346,18 @@ public static partial class PdfStructure
             var gapYs = ComputeParagraphGapYs(allPageSegments[i]);
             var segs = OrderSegmentsInReadingFrames(
                 PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i])));
-            var paras = BlocksToParagraphs(segs, headingMap, gapYs);
-            var rowBreaks = PdfStrayScripts.Join(paras);
-            // Segment-level repair runs here, before paragraphs are merged, because the
-            // continuation and dehyphenation rules read the last and first characters of
-            // neighbouring segments — a trailing soft hyphen or control character left in place
-            // would be read as ordinary text and change the decision.
-            // The bullets are read first: the repair turns a bullet into a middle dot.
-            var sourceBullets = PdfEmbeddedLists.SourceBulletGlyphs(paras);
-            ApplyToAllSegments(paras, segment => PdfTextRepair.RepairSegment(segment, witnesses));
-            PdfWrapHyphen.Dehyphenate(paras, witnesses, FULL_LINE_FRACTION);
-            PdfEmbeddedLists.Split(paras, sourceBullets);
-            SynchronizeParagraphTextMetadata(paras);
-            ReattachDetachedListMarkers(paras);
-            MergeContinuationParagraphs(paras, gapYs, rowBreaks);
-            SynchronizeParagraphTextMetadata(paras);
+            var paras = new List<PdfParagraph>();
+            foreach (var (prose, listing) in PdfNumberedListing.Split(segs))
+                if (prose is null) paras.Add(listing!);
+                else paras.AddRange(ProseToParagraphs(prose, headingMap, gapYs, witnesses));
             DemoteStructureAnnotationHeadings(paras);
             ClassifyFormulaParagraphs(paras);
             RetainPageFurnitureSafely(paras);
             allPageParagraphs.Add(paras);
         }
 
+        if (!taggedHeadings)
+            foreach (var page in allPageParagraphs) PdfChartLegend.ReattachMarkers(page);
         if (!taggedHeadings && outlineEntries is not { Count: > 0 }) RefineExistingFontHeadingTiers(allPageParagraphs);
         RefineHeadingHierarchy(allPageParagraphs);
         DemoteUnnumberedSubsections(allPageParagraphs);
@@ -392,6 +383,7 @@ public static partial class PdfStructure
             LevelOutlineEnumeratedHeadings(allPageParagraphs, docBodyFontSize);
         }
 
+        MarkAuthorYearBibliographyEntries(allPageParagraphs);
         PdfDisplayMath.Split(allPageParagraphs);
         if (footnoteRule is not null)
             for (int i = 0; i < pageCount; i++)
@@ -913,13 +905,13 @@ public static partial class PdfStructure
         return text.ToString();
     }
 
-    private static string LastWhitespaceSeparatedWord(string text)
+    internal static string LastWhitespaceSeparatedWord(string text)
     {
         var parts = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         return parts.Length > 0 ? parts[^1] : "";
     }
 
-    private static string FirstWhitespaceSeparatedWord(string text)
+    internal static string FirstWhitespaceSeparatedWord(string text)
     {
         var parts = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         return parts.Length > 0 ? parts[0] : "";
@@ -1107,6 +1099,29 @@ public static partial class PdfStructure
         if (t.Length == 0) return false;
         char c = t[^1];
         return c is '.' or '?' or '!' or ':' or ';' or '。' or '？' or '！';
+    }
+
+    /// <summary>The paragraphs of a page's text outside its code listings (<c>prose_to_paragraphs</c>).</summary>
+    private static List<PdfParagraph> ProseToParagraphs(
+        List<SegmentData> segments, List<(float centroid, byte? level)> headingMap, List<float> gapYs, PdfTextRepairWitnesses witnesses)
+    {
+        PdfNumberedListing.DemoteInlineMonospace(segments);
+        var paras = BlocksToParagraphs(segments, headingMap, gapYs);
+        var rowBreaks = PdfStrayScripts.Join(paras);
+        // Segment-level repair runs here, before paragraphs are merged, because the
+        // continuation and dehyphenation rules read the last and first characters of
+        // neighbouring segments — a trailing soft hyphen or control character left in place
+        // would be read as ordinary text and change the decision.
+        // The bullets are read first: the repair turns a bullet into a middle dot.
+        var sourceBullets = PdfEmbeddedLists.SourceBulletGlyphs(paras);
+        ApplyToAllSegments(paras, segment => PdfTextRepair.RepairSegment(segment, witnesses));
+        PdfWrapHyphen.Dehyphenate(paras, witnesses, FULL_LINE_FRACTION);
+        PdfEmbeddedLists.Split(paras, sourceBullets);
+        SynchronizeParagraphTextMetadata(paras);
+        ReattachDetachedListMarkers(paras);
+        MergeContinuationParagraphs(paras, gapYs, rowBreaks);
+        SynchronizeParagraphTextMetadata(paras);
+        return paras;
     }
 
     private static void RetainPageFurnitureSafely(List<PdfParagraph> paragraphs)

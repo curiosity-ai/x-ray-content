@@ -414,7 +414,7 @@ public static partial class PdfStructure
         return lines;
     }
 
-    private static PdfLine FinishPdfLine(List<SegmentData> segments, float baseline)
+    internal static PdfLine FinishPdfLine(List<SegmentData> segments, float baseline)
     {
         if (segments.Count > 1 && !segments.Exists(s => ContainsRtl(s.Text)))
             segments = segments.OrderBy(s => s.UprightAdvanceExtent().Start).ToList();
