@@ -64,4 +64,42 @@ public class PdfTextOrderRuleTests
         Assert.Equal("logn below", Text(8));
         Assert.Equal("log below n", Text(10));
     }
+
+    /// <summary>
+    /// A page about markup is read as markup. A table's part outside a table loses its tag and keeps its text
+    /// (html-to-markdown-rs main_dispatch.rs); text moved before a table joins the text there (html5ever).
+    /// </summary>
+    [Fact]
+    public void ThePartsOfATableNamedInProseKeepTheTextBetweenThem()
+    {
+        Assert.StartsWith("two tokens ( and ). Further", XRay.Content.Extractors.PdfExtractor.ApplyTextCleanup("two tokens (<td> and </td>). Further <br/> x"));
+        Assert.StartsWith("ON\n\nSpecifies a name", XRay.Content.Extractors.PdfExtractor.ApplyTextCleanup("ON <table name>\n\nSpecifies a name\n\nmore <br/> x"));
+    }
+
+    private static string PageText(string pageExtras, params (string Text, int X, int Y)[] runs)
+    {
+        var builder = new SyntheticPdf();
+        builder.Add("<</Type/Catalog/Pages 2 0 R>>");
+        builder.Add("<</Type/Pages/Kids[3 0 R]/Count 1>>");
+        builder.Add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R" + pageExtras + ">>");
+        builder.Add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
+        builder.AddStream("", string.Concat(runs.Select(r => $"BT /F1 12 Tf {r.X} {r.Y} Td ({r.Text}) Tj ET ")));
+        return new XRay.Content.Core.Extractor().Extract(
+            XRay.Content.Core.ExtractInput.FromBytes(builder.Build(), "application/pdf"), new XRay.Content.Core.ExtractionConfig()).Results[0].Content.Trim();
+    }
+
+    /// <summary>Rust `get_page_visible_box` (document/pages.rs): a CropBox that is empty or off the page hides nothing.</summary>
+    [Theory]
+    [InlineData("/CropBox[90 90 500 700]", "inside")]
+    [InlineData("/CropBox[500 700 90 90]", "inside")]
+    [InlineData("/CropBox[700 0 900 700]", "printer mark inside")]
+    [InlineData("/CropBox[90 90 90 700]", "printer mark inside")]
+    [InlineData("", "printer mark inside")]
+    public void TextOutsideTheCropBoxIsNotRead(string crop, string expected) =>
+        Assert.Equal(expected, string.Join(' ', PageText(crop, ("printer mark", 100, 750), ("inside", 100, 600)).Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries)));
+
+    /// <summary>Rust `baseline_is_inside_page_margins` (native/text.rs) with no margins set.</summary>
+    [Fact]
+    public void ALineWhoseBaselineIsBelowThePageIsNotRead() =>
+        Assert.Equal("inside", PageText("", ("inside", 100, 600), ("7", 300, -2)));
 }

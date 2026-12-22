@@ -119,12 +119,14 @@ internal static class OxPageExtractor
         // inline-script rejoin measures character positions from the advance widths instead.
         var hierarchySpans = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) hierarchySpans.Add(s.Clone());
-        OxReadingOrder.DropOffpageSpans(hierarchySpans, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, hierarchySpans);
+        OxPageBounds.DropBaselinesOutside(doc, pageIndex, hierarchySpans);
         OxSpanCompare.SortSpansByVisualRows(hierarchySpans);
         OxActualText.ApplyToSpans(doc, pageIndex, hierarchySpans, mcWins);
         result.HierarchySpans = hierarchySpans;
 
-        OxReadingOrder.DropOffpageSpans(preserved, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, preserved);
+        OxPageBounds.DropBaselinesOutside(doc, pageIndex, preserved);
         OxActualText.ApplyToSpans(doc, pageIndex, preserved, mcWins);
         result.PreservedScriptSpans = preserved;
 
@@ -134,7 +136,8 @@ internal static class OxPageExtractor
         // spans, so the alignment sees the same text the consumers do.
         OxCharXOffsets.Stamp(doc, pageIndex, spans, chars);
 
-        OxReadingOrder.DropOffpageSpans(spans, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, spans);
+        OxPageBounds.DropBaselinesOutside(doc, pageIndex, spans);
         result.Text.Spans = OxReadingOrder.OrderSpansColumnAware(spans);
         OxKeyValueRows.Reorder(result.Text.Spans);
 
