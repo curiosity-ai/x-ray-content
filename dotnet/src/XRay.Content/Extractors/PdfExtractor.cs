@@ -66,7 +66,7 @@ public sealed class PdfExtractor : IExtractor
 
         pdf.KeepWhiteText = pdfOptions.KeepWhiteText;
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
-            out var structureSegments, out var pageWords, out var pagePaths);
+            out var structureSegments, out var pageWords, out var pagePaths, out var tableMarks);
         int lostGlyphs = 0;
         nativeText = PdfLostGlyphs.Strip(nativeText, ref lostGlyphs);
 
@@ -115,7 +115,7 @@ public sealed class PdfExtractor : IExtractor
         // a page whose only ruled reading was a band too small to keep.
         var ruledPages = new HashSet<uint>(
             ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
-        var (tables, continuations) = PdfTableContinuation.Join(ruled);
+        var (tables, continuations) = PdfTableContinuation.Join(ruled, t => PdfTableScripts.Annotate(t, tableMarks));
         // A table the structure tree declares stands wherever no ruled one lies: the rules also show merged cells,
         // which the tags are not read for.
         int ruledCount = tables.Count;
@@ -292,6 +292,7 @@ public sealed class PdfExtractor : IExtractor
         bool documentIsStructured = structured is not null && ReferenceEquals(doc, structured);
         InjectUnrepresentedTableElements(
             doc, documentIsStructured || !config.OutputFormat.Equals(OutputFormat.Plain));
+        foreach (var table in doc.Tables) PdfTableScripts.Annotate(table, tableMarks);
 
         lostGlyphs += PdfLostGlyphs.Strip(doc);
         if (lostGlyphs > 0)
@@ -749,13 +750,14 @@ public sealed class PdfExtractor : IExtractor
     internal static string ExtractTextAndSegments(
         PdfDocument pdf, long deadline, XRayOptions options,
         out List<List<SegmentData>> pageSegments, out List<List<SegmentData>> structureSegments,
-        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths)
+        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths, out List<List<PdfTableScripts.Mark>> tableMarks)
     {
         int pageCount = pdf.PageCount;
         pageSegments = new List<List<SegmentData>>(pageCount);
         structureSegments = new List<List<SegmentData>>(pageCount);
         pageWords = new List<List<TableSpan>>(pageCount);
         pagePaths = new List<List<PdfPath>>(pageCount);
+        tableMarks = new List<List<PdfTableScripts.Mark>>(pageCount);
         var sb = new System.Text.StringBuilder();
         var headingRoles = PdfTaggedHeadings.RolesByPage(pdf);
 
@@ -771,6 +773,7 @@ public sealed class PdfExtractor : IExtractor
             List<SegmentData>? marked = null;
             List<TableSpan> words = new();
             List<PdfPath> paths = new();
+            List<PdfTableScripts.Mark> marks = new();
             try
             {
                 byte[] contentBytes = pdf.GetPageContent(i);
@@ -825,9 +828,12 @@ public sealed class PdfExtractor : IExtractor
                         : PdfStructure.SegmentsFromLines(lines);
                     // Paragraphs mark raised and lowered text; tables read it folded into its line.
                     if (preservedSpans is not null)
+                    {
+                        marks = PdfTableScripts.Of(preservedSpans);
                         marked = PdfOxideSegments.FromPage(
                             preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
                             preserveScripts: true, headingRoles?.GetValueOrDefault(i));
+                    }
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word
                     // path's spans are post-processed and ordered by `page_reading_order`,
@@ -851,6 +857,7 @@ public sealed class PdfExtractor : IExtractor
             structureSegments.Add(marked ?? segs);
             pageWords.Add(words);
             pagePaths.Add(paths);
+            tableMarks.Add(marks);
             if (i > 0) sb.Append("\n\n");
             sb.Append(ApplyTextCleanup(pageText));
         }
