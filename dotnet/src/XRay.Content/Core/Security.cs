@@ -286,6 +286,13 @@ public sealed class SecurityBudget
         catch (SecurityException) { return false; }
     }
 
+    /// <summary>The table-cell and text charges, which a part that is left out gives back.</summary>
+    internal readonly record struct Charges(long Cells, long Text);
+
+    internal Charges CurrentCharges => new(_cells, _contentSize);
+
+    internal void Restore(Charges charges) => (_cells, _contentSize) = (charges.Cells, charges.Text);
+
     private static long SaturatingAdd(long a, long b)
     {
         long sum = unchecked(a + b);

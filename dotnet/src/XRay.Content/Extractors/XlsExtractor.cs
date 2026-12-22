@@ -3,6 +3,8 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Internal.Biff;
 using XRay.Content.Internal.Cfb;
+using XRay.Content.Internal.Excel;
+using XRay.Content.Internal.Ooxml;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -30,10 +32,12 @@ public sealed class XlsExtractor : IExtractor
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         var comp = CompoundFile.Open(content);
-        var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats);
-        TableBudget.ChargeSheets(SecurityBudget.FromConfig(config), sheets.Select(sh => sh.Cells));
+        var budget = new WorkbookBudget(config.SecurityLimits);
+        var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats, budget, config.Options.ExcelVisibleCellsOnly);
 
-        var doc = BuildInternalDocument(sheets);
+        var workbook = new ExcelWorkbook { Warnings = budget.Warnings };
+        workbook.Sheets.AddRange(sheets.Where(s => !s.Hidden || !config.Options.ExcelVisibleCellsOnly).Select(s => new ExcelSheet { Name = s.Name, TableCells = s.Cells, Hidden = s.Hidden }));
+        var doc = WorkbookDocument.Build(workbook, config.OutputFormat);
 
         var sheetNames = sheets.Select(s => s.Name).ToList();
         var excelMeta = new ExcelMetadata
@@ -49,6 +53,9 @@ public sealed class XlsExtractor : IExtractor
             ["sheet_count"] = JsonStr(sheets.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             ["sheet_names"] = JsonStr(FormatSheetNames(sheetNames)),
         };
+
+        if (sheets.Any(s => s.Hidden))
+            additional["hidden_sheets"] = JsonStr(string.Join(", ", sheets.Where(s => s.Hidden).Select(s => s.Name)));
 
         foreach (var sheet in sheets)
         {
@@ -71,75 +78,6 @@ public sealed class XlsExtractor : IExtractor
         var sb = new StringBuilder(100);
         for (int i = 0; i < 5; i++) { if (i > 0) sb.Append(", "); sb.Append(names[i]); }
         sb.Append($", ... ({names.Count} total)");
-        return sb.ToString();
-    }
-
-    private static InternalDocument BuildInternalDocument(List<BiffReader.Sheet> sheets)
-    {
-        var builder = new InternalDocumentBuilder("excel");
-        var pages = new List<PageContent>(sheets.Count);
-
-        for (int i = 0; i < sheets.Count; i++)
-        {
-            var sheet = sheets[i];
-            uint pageNumber = (uint)(i + 1);
-            string? nameOpt = sheet.Name.Length == 0 ? null : sheet.Name;
-
-            if (sheet.Cells is { Count: > 0 } cells)
-            {
-                if (sheet.Name.Length > 0) builder.PushHeading(2, sheet.Name, null, null);
-                builder.PushTableFromCells(cells, pageNumber, null);
-
-                string markdown = InternalDocumentBuilder.CellsToMarkdown(cells);
-                string pageContent = sheet.Name.Length == 0
-                    ? markdown
-                    : $"## {EscapeSheetNameForHeading(sheet.Name)}\n\n{markdown}";
-                var table = new Table
-                {
-                    Cells = cells.Select(r => new List<string>(r)).ToList(),
-                    Markdown = markdown,
-                    PageNumber = pageNumber,
-                };
-                pages.Add(new PageContent
-                {
-                    PageNumber = pageNumber,
-                    Content = pageContent,
-                    Tables = new List<Table> { table },
-                    IsBlank = false,
-                    SheetName = nameOpt,
-                });
-            }
-            else
-            {
-                string content = nameOpt is null ? "" : $"## {EscapeSheetNameForHeading(nameOpt)}\n\n";
-                pages.Add(new PageContent
-                {
-                    PageNumber = pageNumber,
-                    Content = content,
-                    IsBlank = true,
-                    SheetName = nameOpt,
-                });
-            }
-        }
-
-        var doc = builder.Build();
-        doc.PrebuiltPages = pages;
-        return doc;
-    }
-
-    private static readonly char[] InlineMetachars = { '\\', '`', '*', '_', '[', ']', '<', '>', '!' };
-
-    private static string EscapeSheetNameForHeading(string name)
-    {
-        name = name.TrimStart();
-        var sb = new StringBuilder(name.Length + 8);
-        for (int i = 0; i < name.Length; i++)
-        {
-            char ch = name[i];
-            bool needsEscape = (i == 0 && ch is '#' or '>' or '-' or '*' or '+' or '~') || Array.IndexOf(InlineMetachars, ch) >= 0;
-            if (needsEscape) sb.Append('\\');
-            sb.Append(ch);
-        }
         return sb.ToString();
     }
 

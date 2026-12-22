@@ -45,6 +45,8 @@ public static class Derive
         if (renderPagesInOutputFormat && pages is not null && formatted is not null
             && (doc.PrebuiltPages is null || doc.RenderPrebuiltPages))
             RenderPagesFormatted(doc, pages, outputFormat, htmlOutput);
+        else if (doc.RenderPrebuiltPages && pages is not null && formatted is null)
+            RenderPagesPlain(doc, pages);
 
         Cancel.ThrowIfRequested();
         DocumentStructure? document = includeDocumentStructure ? DeriveDocumentStructure(doc) : null;
@@ -102,6 +104,19 @@ public static class Derive
         InternalDocument doc, List<PageContent> pages, OutputFormat outputFormat,
         HtmlOutputConfig? htmlOutput)
     {
+        foreach (var (page, slice) in PageSlices(doc, pages))
+            page.FormattedContent = RenderFormatted(slice, outputFormat, htmlOutput) ?? page.Content;
+    }
+
+    /// <summary>The plain text of each page its extractor left without any.</summary>
+    private static void RenderPagesPlain(InternalDocument doc, List<PageContent> pages)
+    {
+        foreach (var (page, slice) in PageSlices(doc, pages))
+            if (page.Content.Length == 0) page.Content = PlainRenderer.Render(slice);
+    }
+
+    private static IEnumerable<(PageContent Page, InternalDocument Slice)> PageSlices(InternalDocument doc, List<PageContent> pages)
+    {
         var byPage = new Dictionary<uint, List<InternalElement>>();
         foreach (var elem in doc.Elements)
         {
@@ -126,7 +141,7 @@ public static class Derive
             slice.Images.AddRange(doc.Images);
             slice.Elements.AddRange(elements);
 
-            page.FormattedContent = RenderFormatted(slice, outputFormat, htmlOutput) ?? page.Content;
+            yield return (page, slice);
         }
     }
 
