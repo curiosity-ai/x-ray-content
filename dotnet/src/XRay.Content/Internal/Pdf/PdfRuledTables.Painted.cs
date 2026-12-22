@@ -209,11 +209,14 @@ internal sealed partial class PdfRuledTables
             MinTableCells = config.MinTableCells, MinTableColumns = config.MinTableColumns,
             MaxTableColumns = MaxSourceSpannedColumns,
         };
-        var tables = Detect(spans, paths, retry).FindAll(static t => !t.BelowThreshold);
+        var tables = Detect(spans, paths, retry, recover: false).FindAll(static t => !t.BelowThreshold);
         if (tables.Count != 1) return null;
         var table = tables[0];
-        return table.ColCount > config.MaxTableColumns && table.Bbox is { } box && bounds.ContainsRect(box)
-            && !LooksLikeProse(table) && CertifiesSourceSpannedTable(table, spans, lines) ? table : null;
+        if (table.ColCount <= config.MaxTableColumns || table.Bbox is not { } box || !bounds.ContainsRect(box)
+            || LooksLikeProse(table) || !CertifiesSourceSpannedTable(table, spans, lines))
+            return null;
+        table.IsRecovered = true;
+        return table;
     }
 
     /// <summary>Whether a page has the paths of sixteen columns, and no more words than such a table is read among.</summary>

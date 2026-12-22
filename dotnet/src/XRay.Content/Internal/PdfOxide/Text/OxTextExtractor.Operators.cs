@@ -703,6 +703,8 @@ internal sealed partial class OxTextExtractor
         var state = StateStack.Current;
         float tx = -offset / 1000.0f * state.FontSize * state.HorizontalScaling / 100.0f;
 
+        if (PaintRestarts is { } restarts && tx != 0.0f) restarts.Add(Chars.Count);
+
         float threshold = CalculateAdaptiveTjThreshold();
         if (offset < threshold)
         {

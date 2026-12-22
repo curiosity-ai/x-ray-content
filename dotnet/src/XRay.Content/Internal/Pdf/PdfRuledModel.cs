@@ -81,6 +81,9 @@ internal sealed class RuledGrid
     /// </summary>
     public bool FromDoubleRule;
 
+    /// <summary>Whether the rows were read from paint or rules that hold every word on them (`certifies_recovered_rows`).</summary>
+    public bool IsRecovered;
+
     public IEnumerable<RuledCell> AllCells => Rows.SelectMany(r => r.Cells);
 }
 

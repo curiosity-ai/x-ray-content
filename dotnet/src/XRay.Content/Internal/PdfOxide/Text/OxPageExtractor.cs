@@ -264,6 +264,17 @@ internal static class OxPageExtractor
         return (extractor, content);
     }
 
+    /// <summary>An extractor of single glyphs with the fonts of a page, to be fed its operators one by one.</summary>
+    internal static OxTextExtractor NewGlyphExtractor(PdfDocument doc, int pageIndex, PdfObject resources)
+    {
+        var extractor = new OxTextExtractor { ExtractSpans = false };
+        extractor.SetPageIndex(pageIndex);
+        extractor.SetResources(resources);
+        extractor.SetDocument(doc);
+        extractor.LoadFontsForResources(extractor, resources);
+        return extractor;
+    }
+
     /// <summary>
     /// Whether the page definitely cannot produce text, so its content stream need not be
     /// decompressed at all. Conservative: anything unreadable counts as "might have text".

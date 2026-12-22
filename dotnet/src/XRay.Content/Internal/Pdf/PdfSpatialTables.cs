@@ -310,14 +310,16 @@ internal static partial class PdfSpatialTables
     /// </summary>
     public static List<RuledTable> DetectPageRuledTables(
         List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, TableDetectionConfig config,
-        List<PdfDecimalRoles.Witness>? decimalRoles = null)
+        List<PdfDecimalRoles.Witness>? decimalRoles = null, Func<RuledGrid, RuledGrid?>? readBodyPaint = null)
     {
         var result = new List<RuledTable>();
         var lines = RulingPaths(spans, paths);
         if (lines.Count == 0) return result;
 
         List<RuledPath>? rulings = null;
-        foreach (var found in PdfRuledTables.Detect(spans, lines, config))
+        var tables = PdfRuledTables.Detect(spans, lines, config);
+        ReplaceCollapsed(tables, lines, readBodyPaint, ref rulings);
+        foreach (var found in tables)
         {
             // document.rs applies the same prose-rejection filter this public API gets. The
             // size-shaped half of it (two rows, two filled cells to a row) is what a
@@ -334,6 +336,24 @@ internal static partial class PdfSpatialTables
             }
         }
         return result;
+    }
+
+    /// <summary>`replace_collapsed_grids`: the page's one table, where its body was read as one row, as its paint shows it.</summary>
+    private static void ReplaceCollapsed(
+        List<RuledGrid> tables, List<PdfPath> lines, Func<RuledGrid, RuledGrid?>? read, ref List<RuledPath>? rulings)
+    {
+        if (read is null || !tables.Exists(PdfBodyPaint.MayBeCollapsed)) return;
+        int only = -1;
+        for (int i = 0; i < tables.Count; i++)
+        {
+            if (tables[i].BelowThreshold || !IsPublic(tables[i], lines, ref rulings)) continue;
+            if (only >= 0) return;
+            only = i;
+        }
+        if (only < 0 || tables[only].IsRecovered || !PdfBodyPaint.MayBeCollapsed(tables[only])
+            || tables[only].AllCells.Any(static c => c.OverhangsPaint))
+            return;
+        if (read(tables[only]) is { } table && IsPublic(table, lines, ref rulings)) tables[only] = table;
     }
 
     /// <summary>The paths of a page that may be the rules of a table; none where the page is a drawing.</summary>

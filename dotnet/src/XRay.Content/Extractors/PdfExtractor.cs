@@ -575,12 +575,14 @@ public sealed class PdfExtractor : IExtractor
         for (int i = 0; i < pageWords.Count && i < pagePaths.Count; i++)
         {
             Cancel.ThrowIfRequested();
+            int page = i;
             uint pageNumber = (uint)(i + 1);
             try
             {
                 tables.AddRange(
                     PdfSpatialTables.DetectPageRuledTables(
-                        pageWords[i], pagePaths[i], pageNumber, config, pdf.DecimalRoles.GetValueOrDefault(i)));
+                        pageWords[i], pagePaths[i], pageNumber, config, pdf.DecimalRoles.GetValueOrDefault(i),
+                        grid => PdfBodyPaint.ReplaceCollapsed(pdf, page, config, grid)));
             }
             catch (Exception) when (Cancel.NotCancelling) { }
         }

@@ -103,12 +103,15 @@ internal sealed partial class PdfRuledTables
             }
             if (_recover && grid.CellsAreIntersections && groups.Count == 1
                 && PdfPaintedCells.PreserveRecordBands(rows, _spans, lines, _config) is { } records)
+            {
+                records.IsRecovered = true;
                 return new List<RuledGrid> { records };
+            }
             var found = FinalizeTables(rows, group, grid.CellsAreIntersections ? lines : null);
             if (_recover && grid.CellsAreIntersections && !found.Exists(static t => !t.BelowThreshold && IsRealGrid(t))
                 && RecoverDoubleRuleGrid(group, lines) is { } recovered)
             {
-                recovered.FromDoubleRule = groups.Count == 1;
+                recovered.FromDoubleRule = recovered.IsRecovered = groups.Count == 1;
                 found = new List<RuledGrid> { recovered };
             }
             tables.AddRange(found);
