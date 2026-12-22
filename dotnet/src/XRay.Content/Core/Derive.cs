@@ -301,7 +301,7 @@ public static class Derive
                 Page = elem.Page,
                 Bbox = elem.Bbox,
                 Annotations = annotations,
-                Attributes = elem.Attributes is null ? null : new Dictionary<string, string>(elem.Attributes),
+                Attributes = elem.PublicAttributes(),
             };
             int idx = nodes.Count;
             nodes.Add(node);

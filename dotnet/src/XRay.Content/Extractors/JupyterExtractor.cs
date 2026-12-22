@@ -130,7 +130,7 @@ public sealed class JupyterExtractor : IExtractor
                     // markdown, so it gets the same treatment a .md file would — smart
                     // punctuation, emphasis, lists and all.
                     var cellEvents = Internal.Commonmark.MarkdownParser.Parse(trimmed);
-                    builder.AppendDocument(MarkdownExtractor.BuildInternalDocument(cellEvents, null, "jupyter"));
+                    builder.AppendDocument(MarkdownExtractor.BuildInternalDocument(cellEvents, null));
                     break;
                 }
                 case "code":

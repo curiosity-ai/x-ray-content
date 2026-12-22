@@ -31,7 +31,7 @@ public sealed class DjotExtractor : IExtractor
     {
         var decoded = SourceText.Decode(content);
         string text = decoded.Text;
-        var (yaml, remaining) = MarkdownExtractor.ExtractFrontmatter(text);
+        var (yaml, remaining, frontmatterWarning) = MarkdownExtractor.ExtractFrontmatter(text);
 
         var metadata = yaml is not null ? MarkdownExtractor.ExtractMetadataFromYaml(yaml) : new Metadata();
         if (metadata.Title is null)
@@ -50,6 +50,7 @@ public sealed class DjotExtractor : IExtractor
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
 
+        if (frontmatterWarning is not null) doc.ProcessingWarnings.Add(frontmatterWarning);
         SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "djot", "Djot source");
         return doc;
     }

@@ -48,7 +48,7 @@ public sealed class MarkdownExtractor : IExtractor
         SecurityBudget.FromConfig(config).AccountText(content.Length);
         var decoded = SourceText.Decode(content);
         string text = decoded.Text;
-        var (yaml, remaining) = ExtractFrontmatter(text);
+        var (yaml, remaining, warning) = ExtractFrontmatter(text);
 
         var metadata = yaml is not null ? ExtractMetadataFromYaml(yaml) : new Metadata();
         if (metadata.Title is null)
@@ -58,9 +58,11 @@ public sealed class MarkdownExtractor : IExtractor
         }
 
         var events = MarkdownParser.Parse(remaining);
-        var doc = BuildInternalDocument(events, yaml);
+        // Front matter is metadata: it reaches the caller as such, and is not repeated in the body.
+        var doc = BuildInternalDocument(events, null);
         doc.Metadata = metadata;
         doc.MimeType = mimeType;
+        if (warning is not null) doc.ProcessingWarnings.Add(warning);
         SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "markdown", "Markdown source");
         return doc;
     }
@@ -70,9 +72,9 @@ public sealed class MarkdownExtractor : IExtractor
     // ------------------------------------------------------------------
 
     internal static InternalDocument BuildInternalDocument(List<MdEvent> events, JsonNode? yaml,
-        string sourceFormat = "markdown", IReadOnlyList<string>? rawJsxBlocks = null)
+        IReadOnlyList<string>? rawJsxBlocks = null)
     {
-        var b = new InternalDocumentBuilder(sourceFormat);
+        var b = new InternalDocumentBuilder("markdown");
 
         // Frontmatter as a metadata block.
         if (yaml is JsonObject map)
@@ -94,13 +96,19 @@ public sealed class MarkdownExtractor : IExtractor
             foreach (var jsx in rawJsxBlocks)
                 if (jsx.Trim().Length > 0) b.PushRawBlock("jsx", jsx, null);
 
-        var paragraphText = new StringBuilder();
-        var paragraphAnns = new List<TextAnnotation>();
+        var paragraph = new MarkdownBuffer();
         bool inParagraph = false;
-        var headingText = new StringBuilder();
-        var headingAnns = new List<TextAnnotation>();
+        var heading = new MarkdownBuffer();
         byte headingLevel = 0;
         bool inHeading = false;
+        var item = new MarkdownBuffer();
+        var listStack = new List<bool>();
+        // A depth, not a flag: a sublist closes its own items before the item that holds it closes,
+        // and the text after the sublist still belongs to that item.
+        int itemDepth = 0;
+        // Per open item: whether a block (table, code, heading, formula) already follows its text. Text
+        // after that block continues the item as a paragraph; as a list item it would be one item more.
+        var itemHoldsBlock = new Stack<bool>();
         var codeText = new StringBuilder();
         string? codeLang = null;
         bool inCodeBlock = false;
@@ -108,10 +116,6 @@ public sealed class MarkdownExtractor : IExtractor
         var currentRow = new List<string>();
         var currentCell = new StringBuilder();
         bool inTableCell = false;
-        var listStack = new List<bool>();
-        var listItemText = new StringBuilder();
-        var listItemAnns = new List<TextAnnotation>();
-        bool inListItem = false;
         bool inImage = false;
         var imageAlt = new StringBuilder();
         string? imageUrl = null;
@@ -122,11 +126,48 @@ public sealed class MarkdownExtractor : IExtractor
         bool inDefDesc = false;
         var defBuf = new StringBuilder();
         var blockQuoteStack = new List<bool>();
+        var footnoteRefs = new PendingFootnoteRefs();
+        var inlineImages = new PendingInlineImages();
 
-        // annotation_starts: (kind 0=bold 1=italic 2=strike 4=link, byteStart, linkUrl, linkTitle)
-        var annStarts = new List<(int kind, uint start, string? url, string? title)>();
+        // The block whose text can carry annotations, in the order upstream asks.
+        MarkdownBuffer? Formatted() => inParagraph ? paragraph : inHeading ? heading : itemDepth > 0 ? item : null;
 
-        uint Off(StringBuilder buf) => (uint)Encoding.UTF8.GetByteCount(buf.ToString());
+        void AppendText(string text)
+        {
+            if (inHeading) heading.Append(text);
+            else if (inTableCell) currentCell.Append(text);
+            else if (itemDepth > 0) item.Append(text);
+            else if (footnoteDefLabel is not null) footnoteDefText.Append(text);
+            else if (inDefTitle || inDefDesc) defBuf.Append(text);
+            else if (inParagraph) paragraph.Append(text);
+        }
+
+        void PushItemText()
+        {
+            var holder = FootnoteRefHolder.ListItem(itemDepth);
+            string raw = item.ToString(), trimmed = raw.Trim();
+            if (listStack.Count > 0 && (trimmed.Length > 0 || inlineImages.Contains(holder)))
+            {
+                var annotations = AdjustAnnotationsForTrim(item.Annotations, raw, trimmed);
+                uint index = itemHoldsBlock.Count > 0 && itemHoldsBlock.Peek()
+                    ? b.PushParagraph(trimmed, annotations, null, null)
+                    : b.PushListItem(trimmed, listStack[^1], annotations, null, null);
+                inlineImages.Flush(b, holder, index, raw);
+            }
+            footnoteRefs.Flush(b, holder);
+            item.Clear();
+        }
+
+        // A block inside an item is pushed as it starts or ends, while the item's own text waits for the
+        // end of the item, so the text goes out first or the block would stand before it.
+        void FlushItemText(bool block)
+        {
+            if (itemDepth == 0) return;
+            PushItemText();
+            if (!block || itemHoldsBlock.Count == 0) return;
+            itemHoldsBlock.Pop();
+            itemHoldsBlock.Push(true);
+        }
 
         int eventCounter = 0;
         foreach (var e in events)
@@ -135,28 +176,33 @@ public sealed class MarkdownExtractor : IExtractor
             switch (e.Kind)
             {
                 case MdEventKind.StartHeading:
-                    headingText.Clear(); headingAnns.Clear(); annStarts.Clear();
+                    FlushItemText(block: true);
+                    heading.Clear();
                     headingLevel = e.Level;
                     inHeading = true;
                     break;
                 case MdEventKind.EndHeading:
                 {
                     inHeading = false;
-                    string raw = headingText.ToString();
-                    string trimmed = raw.Trim();
+                    string raw = heading.ToString(), trimmed = raw.Trim();
                     if (trimmed.Length > 0)
                     {
-                        var anns = AdjustAnnotationsForTrim(headingAnns, raw, trimmed);
                         uint idx = b.PushHeading(headingLevel, trimmed, null, null);
+                        var anns = AdjustAnnotationsForTrim(heading.Annotations, raw, trimmed);
                         if (anns.Count > 0) b.SetAnnotations(idx, anns);
                     }
-                    headingText.Clear(); headingAnns.Clear();
+                    footnoteRefs.Flush(b, FootnoteRefHolder.Heading);
+                    heading.Clear();
                     break;
                 }
                 case MdEventKind.StartParagraph:
-                    if (!inHeading && !inListItem && footnoteDefLabel is null && !inDefDesc)
+                    if (itemDepth > 0)
                     {
-                        paragraphText.Clear(); paragraphAnns.Clear();
+                        if (item.Length > 0) item.Append("\n\n");
+                    }
+                    else if (!inHeading && footnoteDefLabel is null && !inDefDesc)
+                    {
+                        paragraph.Clear();
                         inParagraph = true;
                     }
                     break;
@@ -164,115 +210,47 @@ public sealed class MarkdownExtractor : IExtractor
                     if (inParagraph)
                     {
                         inParagraph = false;
-                        string raw = paragraphText.ToString();
-                        string trimmed = raw.Trim();
-                        if (trimmed.Length > 0)
+                        string raw = paragraph.ToString(), trimmed = raw.Trim();
+                        if (trimmed.Length > 0 || inlineImages.Contains(FootnoteRefHolder.Paragraph))
                         {
-                            var anns = AdjustAnnotationsForTrim(paragraphAnns, raw, trimmed);
-                            b.PushParagraph(trimmed, anns, null, null);
+                            uint idx = b.PushParagraph(
+                                trimmed, AdjustAnnotationsForTrim(paragraph.Annotations, raw, trimmed), null, null);
+                            inlineImages.Flush(b, FootnoteRefHolder.Paragraph, idx, raw);
                         }
-                        paragraphText.Clear(); paragraphAnns.Clear();
+                        footnoteRefs.Flush(b, FootnoteRefHolder.Paragraph);
+                        paragraph.Clear();
                     }
                     break;
 
-                case MdEventKind.StartStrong:
-                    PushAnnStart(annStarts, 0, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
-                    break;
-                case MdEventKind.EndStrong:
-                    EndAnn(annStarts, 0, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, MakeSimple(AnnotationKind.Tag.Bold));
-                    break;
-                case MdEventKind.StartEmphasis:
-                    PushAnnStart(annStarts, 1, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
-                    break;
-                case MdEventKind.EndEmphasis:
-                    EndAnn(annStarts, 1, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, MakeSimple(AnnotationKind.Tag.Italic));
-                    break;
-                case MdEventKind.StartStrikethrough:
-                    PushAnnStart(annStarts, 2, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
-                    break;
-                case MdEventKind.EndStrikethrough:
-                    EndAnn(annStarts, 2, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, MakeSimple(AnnotationKind.Tag.Strikethrough));
-                    break;
-
-                // Pandoc's `^x^` and `~x~`. Like emphasis, the markers are structure rather than
-                // content: they become annotations and leave the text alone.
-                case MdEventKind.StartSuperscript:
-                    PushAnnStart(annStarts, 5, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
-                    break;
-                case MdEventKind.EndSuperscript:
-                    EndAnn(annStarts, 5, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, MakeSimple(AnnotationKind.Tag.Superscript));
-                    break;
-                case MdEventKind.StartSubscript:
-                    PushAnnStart(annStarts, 6, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText);
-                    break;
-                case MdEventKind.EndSubscript:
-                    EndAnn(annStarts, 6, inParagraph, inHeading, inListItem, paragraphText, headingText, listItemText,
-                        paragraphAnns, headingAnns, listItemAnns, MakeSimple(AnnotationKind.Tag.Subscript));
-                    break;
+                case MdEventKind.StartStrong: Formatted()?.Open(AnnotationKind.Tag.Bold); break;
+                case MdEventKind.EndStrong: Formatted()?.Close(AnnotationKind.Tag.Bold); break;
+                case MdEventKind.StartEmphasis: Formatted()?.Open(AnnotationKind.Tag.Italic); break;
+                case MdEventKind.EndEmphasis: Formatted()?.Close(AnnotationKind.Tag.Italic); break;
+                case MdEventKind.StartStrikethrough: Formatted()?.Open(AnnotationKind.Tag.Strikethrough); break;
+                case MdEventKind.EndStrikethrough: Formatted()?.Close(AnnotationKind.Tag.Strikethrough); break;
+                // Pandoc's `^x^` and `~x~`: like emphasis, the markers are structure, not content.
+                case MdEventKind.StartSuperscript: Formatted()?.Open(AnnotationKind.Tag.Superscript); break;
+                case MdEventKind.EndSuperscript: Formatted()?.Close(AnnotationKind.Tag.Superscript); break;
+                case MdEventKind.StartSubscript: Formatted()?.Open(AnnotationKind.Tag.Subscript); break;
+                case MdEventKind.EndSubscript: Formatted()?.Close(AnnotationKind.Tag.Subscript); break;
 
                 case MdEventKind.StartLink:
-                {
-                    string? titleOpt = string.IsNullOrEmpty(e.LinkTitle) ? null : e.LinkTitle;
-                    if (inParagraph) annStarts.Add((4, Off(paragraphText), e.Url, titleOpt));
-                    else if (inHeading) annStarts.Add((4, Off(headingText), e.Url, titleOpt));
-                    else if (inListItem) annStarts.Add((4, Off(listItemText), e.Url, titleOpt));
+                    Formatted()?.Open(AnnotationKind.Tag.Link, e.Url, string.IsNullOrEmpty(e.LinkTitle) ? null : e.LinkTitle);
                     break;
-                }
                 case MdEventKind.EndLink:
-                {
-                    int pos = annStarts.FindLastIndex(a => a.kind == 4);
-                    if (pos >= 0)
-                    {
-                        var (_, start, url, title) = annStarts[pos];
-                        annStarts.RemoveAt(pos);
-                        string? label = null;
-                        if (url is not null)
+                    if (Formatted()?.Close(AnnotationKind.Tag.Link) is ({ Length: > 0 } linkUrl, var linkLabel))
+                        b.PushUri(new ExtractedUri
                         {
-                            var kind = new AnnotationKind { Which = AnnotationKind.Tag.Link, Url = url, Title = title };
-                            if (inParagraph)
-                            {
-                                uint end = Off(paragraphText);
-                                if (start < end)
-                                {
-                                    paragraphAnns.Add(new TextAnnotation { Start = start, End = end, Kind = kind });
-                                    label = Slice(paragraphText, start, end);
-                                }
-                            }
-                            else if (inHeading)
-                            {
-                                uint end = Off(headingText);
-                                if (start < end)
-                                {
-                                    headingAnns.Add(new TextAnnotation { Start = start, End = end, Kind = kind });
-                                    label = Slice(headingText, start, end);
-                                }
-                            }
-                            else if (inListItem)
-                            {
-                                uint end = Off(listItemText);
-                                if (start < end)
-                                {
-                                    listItemAnns.Add(new TextAnnotation { Start = start, End = end, Kind = kind });
-                                    label = Slice(listItemText, start, end);
-                                }
-                            }
-                            if (url.Length > 0)
-                                b.PushUri(new ExtractedUri
-                                {
-                                    Url = url,
-                                    Label = string.IsNullOrEmpty(label) ? null : label,
-                                    Kind = ClassifyUri(url),
-                                });
-                        }
-                    }
+                            Url = linkUrl,
+                            Label = string.IsNullOrEmpty(linkLabel) ? null : linkLabel,
+                            Kind = linkUrl.StartsWith("cite:", StringComparison.Ordinal)
+                                ? UriKind.Citation
+                                : MarkupHelpers.ClassifyUri(linkUrl),
+                        });
                     break;
-                }
 
                 case MdEventKind.StartCodeBlock:
+                    FlushItemText(block: true);
                     codeText.Clear();
                     codeLang = NormalizeFenceLang(e.Text);
                     inCodeBlock = true;
@@ -301,6 +279,8 @@ public sealed class MarkdownExtractor : IExtractor
                 }
 
                 case MdEventKind.StartList:
+                    // A sublist stands inside its parent item: the parent's text goes out before it.
+                    FlushItemText(block: false);
                     b.PushList(e.Ordered);
                     listStack.Add(e.Ordered);
                     break;
@@ -312,34 +292,29 @@ public sealed class MarkdownExtractor : IExtractor
                     }
                     break;
                 case MdEventKind.StartItem:
-                    listItemText.Clear(); listItemAnns.Clear(); annStarts.Clear();
-                    inListItem = true;
+                    item.Clear();
+                    itemDepth++;
+                    itemHoldsBlock.Push(false);
                     break;
                 case MdEventKind.EndItem:
-                {
-                    inListItem = false;
-                    string raw = listItemText.ToString();
-                    string trimmed = raw.Trim();
-                    if (listStack.Count > 0 && trimmed.Length > 0)
-                    {
-                        bool ordered = listStack[^1];
-                        var anns = AdjustAnnotationsForTrim(listItemAnns, raw, trimmed);
-                        b.PushListItem(trimmed, ordered, anns, null, null);
-                    }
-                    listItemText.Clear(); listItemAnns.Clear();
+                    PushItemText();
+                    if (itemDepth > 0) itemDepth--;
+                    if (itemHoldsBlock.Count > 0) itemHoldsBlock.Pop();
                     break;
-                }
 
-                case MdEventKind.StartTable: tableRows.Clear(); break;
+                case MdEventKind.StartTable:
+                    FlushItemText(block: true);
+                    tableRows.Clear();
+                    break;
                 case MdEventKind.EndTable:
                     if (tableRows.Count > 0)
                     {
                         string md = CellsToMarkdown(tableRows);
                         var table = new Table { Cells = tableRows, Markdown = md, PageNumber = 1, Columns = new List<string>(tableRows[0]) };
                         b.PushTable(table, null, null);
-                        tableRows = new List<List<string>>();
                     }
-                    else tableRows = new List<List<string>>();
+                    tableRows = new List<List<string>>();
+                    footnoteRefs.Flush(b, FootnoteRefHolder.Table);
                     break;
                 case MdEventKind.StartTableRow: currentRow = new List<string>(); break;
                 case MdEventKind.EndTableRow:
@@ -370,11 +345,22 @@ public sealed class MarkdownExtractor : IExtractor
                         ? MarkdownUtils.DecodeDataUriImage(url, imageCounter)
                         : null;
 
+                    // In a paragraph or list item the image's text also takes its place in the plain
+                    // text of that block.
+                    bool inBlockText = !inHeading && !inTableCell && !inCodeBlock && footnoteDefLabel is null
+                        && !inDefTitle && !inDefDesc && (inParagraph || itemDepth > 0);
+                    if (inBlockText)
+                    {
+                        if (inParagraph) inlineImages.Hold(FootnoteRefHolder.Paragraph, paragraph.Length, trimmed);
+                        else inlineImages.Hold(FootnoteRefHolder.ListItem(itemDepth), item.Length, trimmed);
+                    }
+
+                    uint? imageElement = null;
                     if (decodedImage is not null)
                     {
                         imageCounter++;
                         decodedImage.Description = desc;
-                        b.PushImage(desc, decodedImage, null, null);
+                        imageElement = b.PushImage(desc, decodedImage, null, null);
                     }
                     else
                     {
@@ -385,8 +371,10 @@ public sealed class MarkdownExtractor : IExtractor
                             (null, not null) => $"[Image: {desc}]",
                             _ => "",
                         };
-                        if (display.Length > 0) b.PushParagraph(display, new(), null, null);
+                        if (display.Length > 0) imageElement = b.PushParagraph(display, new(), null, null);
                     }
+                    if (inBlockText && imageElement is uint image)
+                        b.MergeAttribute(image, InternalElement.MarkdownImageReferenceAttribute, "true");
 
                     if (url is not null)
                         b.PushUri(new ExtractedUri
@@ -416,71 +404,65 @@ public sealed class MarkdownExtractor : IExtractor
 
                 case MdEventKind.Code:
                     if (inCodeBlock) codeText.Append(e.Text);
-                    else if (inHeading) AppendCode(headingText, headingAnns, e.Text);
+                    else if (inHeading) heading.AppendCode(e.Text);
                     else if (inImage) imageAlt.Append(e.Text);
                     else if (inTableCell) currentCell.Append(e.Text);
-                    else if (inListItem) AppendCode(listItemText, listItemAnns, e.Text);
-                    else if (footnoteDefLabel is not null) footnoteDefText.Append(e.Text);
-                    else if (inDefTitle || inDefDesc) defBuf.Append(e.Text);
-                    else if (inParagraph) AppendCode(paragraphText, paragraphAnns, e.Text);
+                    else if (itemDepth > 0) item.AppendCode(e.Text);
+                    else if (inParagraph && footnoteDefLabel is null && !inDefTitle && !inDefDesc) paragraph.AppendCode(e.Text);
+                    else AppendText(e.Text);
                     break;
                 // Inline math stays in the text with its delimiters, since `$x$` reads as maths
                 // wherever the text ends up. Display math is a block of its own and becomes a
                 // Formula element, delimiters dropped.
                 case MdEventKind.InlineMath:
-                    if (inHeading) headingText.Append('$').Append(e.Text).Append('$');
-                    else if (inTableCell) currentCell.Append('$').Append(e.Text).Append('$');
-                    else if (inListItem) listItemText.Append('$').Append(e.Text).Append('$');
-                    else if (footnoteDefLabel is not null) footnoteDefText.Append('$').Append(e.Text).Append('$');
-                    else if (inDefTitle || inDefDesc) defBuf.Append('$').Append(e.Text).Append('$');
-                    else if (inParagraph) paragraphText.Append('$').Append(e.Text).Append('$');
+                    AppendText("$" + e.Text + "$");
                     break;
                 case MdEventKind.DisplayMath:
                 {
+                    FlushItemText(block: true);
                     string formula = e.Text.Trim();
                     if (formula.Length > 0) b.PushFormula(formula, null, null);
                     break;
                 }
                 case MdEventKind.Text:
                     if (inCodeBlock) codeText.Append(e.Text);
-                    else if (inHeading) headingText.Append(e.Text);
-                    else if (inImage) imageAlt.Append(e.Text);
-                    else if (inTableCell) currentCell.Append(e.Text);
-                    else if (inListItem) listItemText.Append(e.Text);
-                    else if (footnoteDefLabel is not null) footnoteDefText.Append(e.Text);
-                    else if (inDefTitle || inDefDesc) defBuf.Append(e.Text);
-                    else if (inParagraph) paragraphText.Append(e.Text);
+                    else if (inImage && !inHeading) imageAlt.Append(e.Text);
+                    else AppendText(e.Text);
                     break;
                 case MdEventKind.SoftBreak:
                 case MdEventKind.HardBreak:
                     if (inCodeBlock) codeText.Append('\n');
-                    else if (inHeading) headingText.Append(' ');
-                    else if (inListItem) listItemText.Append(' ');
-                    else if (footnoteDefLabel is not null) footnoteDefText.Append(' ');
-                    else if (inDefTitle || inDefDesc) defBuf.Append(' ');
-                    else if (inParagraph) paragraphText.Append(' ');
+                    else if (!inTableCell || inHeading) AppendText(" ");
                     break;
                 case MdEventKind.FootnoteReference:
-                    b.PushFootnoteRef(e.Text, e.Text, null);
+                {
+                    // The reference waits for the block whose text surrounds it, in the order
+                    // `AppendText` asks: renderers attach it to the block it follows.
+                    FootnoteRefHolder? holder =
+                        inHeading ? FootnoteRefHolder.Heading
+                        : inTableCell ? FootnoteRefHolder.Table
+                        : itemDepth > 0 ? FootnoteRefHolder.ListItem(itemDepth)
+                        : footnoteDefLabel is not null ? null
+                        : inDefTitle ? FootnoteRefHolder.DefinitionTerm
+                        : inDefDesc ? FootnoteRefHolder.DefinitionDescription
+                        : inParagraph ? FootnoteRefHolder.Paragraph
+                        : null;
+                    if (holder is { } waiting) footnoteRefs.Hold(waiting, e.Text);
+                    else b.PushFootnoteRef(e.Text, e.Text, null);
                     break;
+                }
                 // Raw HTML goes into whichever block is currently open. Block-level HTML (e.g. a
                 // bare `<div>…</div>` or an `<!-- image -->` comment between blank lines) arrives
                 // with no block open at all; record it as a raw block instead of dropping it.
                 case MdEventKind.Html:
-                    if (inHeading) headingText.Append(e.Text);
-                    else if (inTableCell) currentCell.Append(e.Text);
-                    else if (inListItem) listItemText.Append(e.Text);
-                    else if (footnoteDefLabel is not null) footnoteDefText.Append(e.Text);
-                    else if (inDefTitle || inDefDesc) defBuf.Append(e.Text);
-                    else if (inParagraph) paragraphText.Append(e.Text);
-                    else
-                    {
-                        string trimmedHtml = e.Text.Trim();
-                        if (trimmedHtml.Length > 0) b.PushRawBlock("html", trimmedHtml, null);
-                    }
+                    if (inHeading || inTableCell || itemDepth > 0 || footnoteDefLabel is not null
+                        || inDefTitle || inDefDesc || inParagraph)
+                        AppendText(e.Text);
+                    else if (e.Text.Trim() is { Length: > 0 } html)
+                        b.PushRawBlock("html", html, null);
                     break;
                 case MdEventKind.TaskListMarker:
-                    if (inListItem) listItemText.Append(e.Checked ? "[x] " : "[ ] ");
+                    if (itemDepth > 0) item.Append(e.Checked ? "[x] " : "[ ] ");
                     break;
 
                 case MdEventKind.StartDefinitionListTitle:
@@ -491,6 +473,7 @@ public sealed class MarkdownExtractor : IExtractor
                     inDefTitle = false;
                     string term = defBuf.ToString().Trim();
                     if (term.Length > 0) b.PushDefinitionTerm(term, null);
+                    footnoteRefs.Flush(b, FootnoteRefHolder.DefinitionTerm);
                     defBuf.Clear();
                     break;
                 }
@@ -502,15 +485,15 @@ public sealed class MarkdownExtractor : IExtractor
                     inDefDesc = false;
                     string desc = defBuf.ToString().Trim();
                     if (desc.Length > 0) b.PushDefinitionDescription(desc, null);
+                    footnoteRefs.Flush(b, FootnoteRefHolder.DefinitionDescription);
                     defBuf.Clear();
                     break;
                 }
             }
         }
+        footnoteRefs.FlushAll(b);
 
         return b.Build();
-
-        static AnnotationKind MakeSimple(AnnotationKind.Tag tag) => new() { Which = tag };
     }
 
     /// <summary>
@@ -590,56 +573,6 @@ public sealed class MarkdownExtractor : IExtractor
         return sb.ToString();
     }
 
-    private static void PushAnnStart(List<(int, uint, string?, string?)> annStarts, int kind,
-        bool inParagraph, bool inHeading, bool inListItem,
-        StringBuilder para, StringBuilder heading, StringBuilder item)
-    {
-        if (inParagraph) annStarts.Add((kind, (uint)Encoding.UTF8.GetByteCount(para.ToString()), null, null));
-        else if (inHeading) annStarts.Add((kind, (uint)Encoding.UTF8.GetByteCount(heading.ToString()), null, null));
-        else if (inListItem) annStarts.Add((kind, (uint)Encoding.UTF8.GetByteCount(item.ToString()), null, null));
-    }
-
-    private static void EndAnn(List<(int kind, uint start, string? url, string? title)> annStarts, int kind,
-        bool inParagraph, bool inHeading, bool inListItem,
-        StringBuilder para, StringBuilder heading, StringBuilder item,
-        List<TextAnnotation> paraAnns, List<TextAnnotation> headingAnns, List<TextAnnotation> itemAnns,
-        AnnotationKind annKind)
-    {
-        int pos = annStarts.FindLastIndex(a => a.kind == kind);
-        if (pos < 0) return;
-        uint start = annStarts[pos].start;
-        annStarts.RemoveAt(pos);
-        if (inParagraph)
-        {
-            uint end = (uint)Encoding.UTF8.GetByteCount(para.ToString());
-            if (start < end) paraAnns.Add(new TextAnnotation { Start = start, End = end, Kind = annKind });
-        }
-        else if (inHeading)
-        {
-            uint end = (uint)Encoding.UTF8.GetByteCount(heading.ToString());
-            if (start < end) headingAnns.Add(new TextAnnotation { Start = start, End = end, Kind = annKind });
-        }
-        else if (inListItem)
-        {
-            uint end = (uint)Encoding.UTF8.GetByteCount(item.ToString());
-            if (start < end) itemAnns.Add(new TextAnnotation { Start = start, End = end, Kind = annKind });
-        }
-    }
-
-    private static void AppendCode(StringBuilder buf, List<TextAnnotation> anns, string s)
-    {
-        uint start = (uint)Encoding.UTF8.GetByteCount(buf.ToString());
-        buf.Append(s);
-        uint end = (uint)Encoding.UTF8.GetByteCount(buf.ToString());
-        if (start < end) anns.Add(new TextAnnotation { Start = start, End = end, Kind = new AnnotationKind { Which = AnnotationKind.Tag.Code } });
-    }
-
-    private static string Slice(StringBuilder buf, uint start, uint end)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(buf.ToString());
-        return Encoding.UTF8.GetString(bytes, (int)start, (int)(end - start));
-    }
-
     // ------------------------------------------------------------------
     // annotation_utils / frontmatter_utils ports
     // ------------------------------------------------------------------
@@ -660,49 +593,69 @@ public sealed class MarkdownExtractor : IExtractor
         }).Where(a => a.Start < a.End).ToList();
     }
 
-    internal static (JsonNode? Yaml, string Remaining) ExtractFrontmatter(string content)
+    /// <summary>
+    /// Split YAML front matter (between <c>---</c> lines) or TOML front matter (between <c>+++</c> lines)
+    /// from a document. Delimiters that never close, or that hold something unreadable, leave the document
+    /// as it is and say so, since a caller could not tell that from a document without front matter.
+    /// Port of <c>extract_frontmatter_with_warning</c> (`extractors/frontmatter_utils.rs`).
+    /// </summary>
+    internal static (JsonNode? Yaml, string Remaining, ProcessingWarning? Warning) ExtractFrontmatter(string content)
     {
-        if (!content.StartsWith("---", StringComparison.Ordinal)) return (null, content);
-        string rest = content.Substring(3);
-
-        int? endPos = null;
-        int searchStart = 0;
-        while (true)
+        if (content.StartsWith("+++", StringComparison.Ordinal))
         {
-            int pos = rest.IndexOf('\n', searchStart);
-            if (pos < 0) break;
-            int afterNewline = pos + 1;
-            if (afterNewline >= rest.Length) break;
-            string remaining = rest.Substring(afterNewline);
-            if (remaining.StartsWith("---", StringComparison.Ordinal) || remaining.StartsWith("...", StringComparison.Ordinal))
+            var (toml, rest) = ExtractTomlFrontmatter(content);
+            return (toml, rest, null);
+        }
+        if (!content.StartsWith("---", StringComparison.Ordinal)) return (null, content, null);
+
+        int end = -1;
+        for (int newline = content.IndexOf('\n', 3); newline >= 0 && newline + 1 < content.Length;
+             newline = content.IndexOf('\n', newline + 1))
+        {
+            var line = content.AsSpan(newline + 1);
+            if ((line.StartsWith("---") || line.StartsWith("...")) && (line.Length == 3 || line[3] is '\n' or '\r'))
             {
-                int delimiterEnd = afterNewline + 3;
-                if (delimiterEnd >= rest.Length || rest[delimiterEnd] == '\n')
-                {
-                    endPos = pos;
-                    break;
-                }
+                end = newline;
+                break;
             }
-            searchStart = afterNewline;
         }
+        if (end < 0)
+            return (null, content, Warn("frontmatter opening delimiter (`---`) found but no matching closing delimiter; "
+                + "treating the entire document as plain content"));
 
-        if (endPos is not int end) return (null, content);
-
-        string frontmatterStr = rest.Substring(0, end);
-        int afterDelimiter = end + 1;
-        int remainingStart;
-        if (afterDelimiter + 3 < rest.Length)
+        int after = content.IndexOf('\n', end + 1);
+        string remaining = after < 0 ? "" : content[(after + 1)..];
+        try
         {
-            int afterDelim = afterDelimiter + 3;
-            remainingStart = (afterDelim < rest.Length && rest[afterDelim] == '\n') ? afterDelim + 1 : afterDelim;
+            return YamlParser.Parse(content[3..end]) is { } yaml ? (yaml, remaining, null) : (null, content, null);
         }
-        else remainingStart = rest.Length;
+        catch (Exception e) when (e is FormatException or InvalidDataException or JsonException)
+        {
+            return (null, content, Warn($"frontmatter delimiters found but the YAML between them failed to parse: {e.Message}"));
+        }
 
-        string remainingContent = remainingStart < rest.Length ? rest.Substring(remainingStart) : "";
+        static ProcessingWarning Warn(string message) => new() { Source = "frontmatter", Message = message };
+    }
 
-        var yaml = YamlParser.Parse(frontmatterStr);
-        if (yaml is null) return (null, content);
-        return (yaml, remainingContent);
+    /// <summary>TOML front matter as Hugo and Zola write it. Port of <c>extract_toml_frontmatter</c>.</summary>
+    private static (JsonNode? Toml, string Remaining) ExtractTomlFrontmatter(string content)
+    {
+        int open = content.IndexOf('\n');
+        if (open < 0 || !content.AsSpan(3, open - 3).IsWhiteSpace()) return (null, content);
+        for (int start = open + 1; start < content.Length;)
+        {
+            int newline = content.IndexOf('\n', start);
+            int lineEnd = newline < 0 ? content.Length : newline;
+            if (content.AsSpan(start, lineEnd - start).TrimEnd().SequenceEqual("+++"))
+            {
+                string remaining = newline < 0 ? "" : content[(newline + 1)..];
+                try { return (Internal.Toml.TomlParser.Parse(content[(open + 1)..start]), remaining); }
+                catch (Exception e) when (e is FormatException or InvalidDataException or JsonException) { break; }
+            }
+            if (newline < 0) break;
+            start = newline + 1;
+        }
+        return (null, content);
     }
 
     internal static Metadata ExtractMetadataFromYaml(JsonNode yaml)

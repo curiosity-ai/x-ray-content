@@ -143,7 +143,65 @@ public static class RenderCommon
             ? ""
             : "<h2>Annotations</h2>\n<ul>\n" + AnnotationLines(annotations, "<li><strong>", "</strong>", true) + "</ul>\n";
 
-    public static bool IsBodyElement(InternalElement elem) => elem.Layer == ContentLayer.Body;
+    public static bool IsBodyElement(InternalElement elem) =>
+        elem.Layer == ContentLayer.Body
+        || (elem.Layer is ContentLayer.Header or ContentLayer.Footer
+            && elem.Attribute(InternalElement.RetainedFurnitureAttribute) == "true");
+
+    /// <summary>
+    /// The recognised text of the picture an image element shows, unless whole-page recognition
+    /// already covers it. Port of <c>image_ocr_text</c>.
+    /// </summary>
+    internal static string? ImageOcrText(InternalDocument doc, InternalElement elem)
+    {
+        int index = (int)elem.Kind.ImageIndex;
+        if (elem.Attribute(InternalElement.SuppressImageOcrAttribute) == "true") return null;
+        return index >= 0 && index < doc.Images.Count && doc.Images[index].OcrResult?.Content is { Length: > 0 } text ? text : null;
+    }
+
+    /// <summary>
+    /// Whether an XML or SVG attribute value reads as prose rather than geometry, an identifier or a
+    /// style value: at least two alphabetic words, nothing but words and numbers, no more numbers than
+    /// words. Port of <c>is_readable_xml_attribute_value</c>.
+    /// </summary>
+    internal static bool IsReadableXmlAttributeValue(string value)
+    {
+        int words = 0, numbers = 0;
+        foreach (string token in value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token.EnumerateRunes().All(Rune.IsLetter)) words++;
+            else if (token.EnumerateRunes().All(Rune.IsNumber)) numbers++;
+            else return false;
+        }
+        return words >= 2 && numbers <= words;
+    }
+
+    /// <summary>
+    /// The text a structured renderer writes for a heading: its source label, its text and, for XML, the
+    /// attribute values that read as prose. Port of <c>heading_text_with_readable_xml_attributes</c>.
+    /// </summary>
+    internal static string HeadingText(string sourceFormat, InternalElement elem)
+    {
+        string text = elem.TextWithSourceLabel;
+        if (sourceFormat != "xml" || elem.PublicAttributes() is not { Count: > 0 } attributes) return text;
+        var values = new List<string>();
+        foreach (var (_, value) in attributes
+            .Where(kv => !IsStructuralHeadingAttribute(kv.Key))
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            if (!IsReadableXmlAttributeValue(value)) continue;
+            string normalized = string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (!values.Contains(normalized)) values.Add(normalized);
+        }
+        foreach (string value in values) text += text.Length > 0 && !text.EndsWith(' ') ? " " + value : value;
+        return text;
+    }
+
+    /// <summary>An attribute that describes the heading rather than carrying source content.</summary>
+    internal static bool IsStructuralHeadingAttribute(string key) =>
+        key.StartsWith("xmlns", StringComparison.Ordinal)
+        || key is InternalElement.StyleNameAttribute or InternalElement.ListItemSourceLabelAttribute
+            or InternalElement.SourceHeadingLevelAttribute;
 
     public static bool IsContainerEnd(InternalElement elem) => elem.Kind.IsContainerEnd;
 
@@ -430,6 +488,7 @@ public sealed class FootnoteEntry
 {
     public string Text = "";
     public uint Number;
+    internal List<TextAnnotation> Annotations = new();
 }
 
 /// <summary>Pre-scans elements and relationships to build sequential footnote numbering.</summary>
@@ -437,15 +496,16 @@ public sealed class FootnoteCollector
 {
     private readonly Dictionary<uint, uint> _refNumbers = new();
     private readonly List<FootnoteEntry> _definitions = new();
+    private readonly Dictionary<string, uint> _anchorNumbers = new();
 
     public FootnoteCollector(InternalDocument doc)
     {
-        var defByAnchor = new Dictionary<string, (uint Idx, string Text)>();
+        var defByAnchor = new Dictionary<string, InternalElement>();
         for (int i = 0; i < doc.Elements.Count; i++)
         {
             var elem = doc.Elements[i];
             if (elem.Kind.Tag == ElementKindTag.FootnoteDefinition && elem.Anchor is not null)
-                defByAnchor[elem.Anchor] = ((uint)i, elem.Text);
+                defByAnchor[elem.Anchor] = elem;
         }
 
         var refToDefAnchor = new Dictionary<uint, string>();
@@ -491,13 +551,16 @@ public sealed class FootnoteCollector
                     {
                         number = nextNumber++;
                         anchorToNumber[anchor] = number;
-                        string text = defByAnchor.TryGetValue(anchor, out var d) ? d.Text : "";
-                        _definitions.Add(new FootnoteEntry { Text = text, Number = number });
+                        _definitions.Add(defByAnchor.TryGetValue(anchor, out var d)
+                            ? new FootnoteEntry { Text = d.Text, Annotations = d.Annotations, Number = number }
+                            : new FootnoteEntry { Number = number });
                     }
                     _refNumbers[idx] = number;
                 }
             }
         }
+
+        foreach (var (anchor, number) in anchorToNumber) _anchorNumbers[anchor] = number;
 
         // A definition that no reference points at is still authored content. `_definitions` is
         // populated only from inside the FootnoteRef loop above, so an unreferenced definition
@@ -510,11 +573,14 @@ public sealed class FootnoteCollector
             if (anchorToNumber.ContainsKey(anchor)) continue;
             uint number = nextNumber++;
             anchorToNumber[anchor] = number;
-            _definitions.Add(new FootnoteEntry { Text = elem.Text, Number = number });
+            _definitions.Add(new FootnoteEntry { Text = elem.Text, Annotations = elem.Annotations, Number = number });
         }
     }
 
     public uint? RefNumber(uint elemIndex) => _refNumbers.TryGetValue(elemIndex, out var n) ? n : null;
+
+    /// <summary>The number of the definition with this anchor, when a reference points at it.</summary>
+    internal uint? AnchorNumber(string anchor) => _anchorNumbers.TryGetValue(anchor, out var n) ? n : null;
 
     public IReadOnlyList<FootnoteEntry> Definitions => _definitions;
 }
