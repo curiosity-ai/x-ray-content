@@ -999,7 +999,8 @@ rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of th
 - HTML input: the text of a table nested in a cell stays in plain output (upstream drops it), and words of neighbouring blocks in a
   cell are separated by a space (upstream joins them). This accounts for most of the remaining HTML differences.
 - PDF: where headings and paragraphs hold under 70% of the words of the page text, Markdown and HTML are the page text, as upstream
-  does. Words are counted by white space, so some Chinese files lose their headings with no text missing. Open for a decision.
+  does. Unlike upstream, each Chinese character counts as a word: by white space alone a line is one word, and files lost their
+  headings with no text missing.
 - GeoJSON keeps its full JSON. TIFF frames are copied as TIFF. EMF and WMF text is read only with `OcrMode.AllImages`.
 
 ## Upstream sync, 2026-09-09

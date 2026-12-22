@@ -71,7 +71,14 @@ internal static class PdfStructureFidelity
         return kept.Append(text, at, text.Length - at).ToString();
     }
 
-    /// <summary>The words between white space without the ASCII punctuation around them; one with no letter or digit is none.</summary>
+    /// <summary>
+    /// The words between white space without the ASCII punctuation around them; one with no letter or digit is none.
+    /// Each Chinese character is a word of its own.
+    /// </summary>
+    /// <remarks>
+    /// The last rule is not upstream's. Chinese is written without spaces, so a line there is one word, which no longer
+    /// matches once lines are joined to a paragraph: the headings were given up although no text was lost.
+    /// </remarks>
     private ref struct Words(string text)
     {
         private ReadOnlySpan<char> _rest = text;
@@ -86,8 +93,9 @@ internal static class PdfStructureFidelity
             {
                 _rest = _rest.TrimStart();
                 if (_rest.IsEmpty) return false;
-                int end = 0;
-                while (end < _rest.Length && !char.IsWhiteSpace(_rest[end])) end++;
+                int end = HanLength(_rest);
+                if (end == 0)
+                    while (end < _rest.Length && !char.IsWhiteSpace(_rest[end]) && HanLength(_rest[end..]) == 0) end++;
                 var word = _rest[..end];
                 _rest = _rest[end..];
                 while (word.Length > 0 && IsAsciiPunctuation(word[0])) word = word[1..];
@@ -96,6 +104,15 @@ internal static class PdfStructureFidelity
                 Current = word;
                 return true;
             }
+        }
+
+        /// <summary>The length of the Chinese character the text starts with, 0 for anything else.</summary>
+        private static int HanLength(ReadOnlySpan<char> text)
+        {
+            if (text[0] < '\u3400') return 0;
+            Rune.DecodeFromUtf16(text, out var rune, out int length);
+            return rune.Value is (>= 0x3400 and <= 0x4DBF) or (>= 0x4E00 and <= 0x9FFF) or (>= 0xF900 and <= 0xFAFF) or (>= 0x20000 and <= 0x323AF)
+                ? length : 0;
         }
 
         private static bool IsAsciiPunctuation(char c) => c is >= '!' and <= '~' && !char.IsAsciiLetterOrDigit(c);
