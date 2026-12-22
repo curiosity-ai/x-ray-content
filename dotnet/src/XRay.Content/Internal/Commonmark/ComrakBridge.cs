@@ -1049,12 +1049,7 @@ internal static class ComrakBridge
         byte[] bytes = Encoding.UTF8.GetBytes(text);
         uint len = (uint)bytes.Length;
 
-        var sorted = annotations
-            .Where(a => a.Kind.MathDisplay is null || TexText.IsValidMath(bytes, a))
-            .OrderBy(a => a.Start)
-            .ThenByDescending(a => a.End >= a.Start ? a.End - a.Start : 0u)
-            .ThenBy(a => a.Kind.Which == AnnotationKind.Tag.Link ? 0 : a.Kind.MathDisplay is null ? 1 : 2)
-            .ToList();
+        var sorted = NestedInline.Sorted(bytes, annotations);
 
         uint pos = 0;
         int idx = 0;
@@ -1262,7 +1257,7 @@ internal static class ComrakBridge
                 // These add no markup of their own; what they hold is kept only for a formula inside it.
                 byte[] utf8 = Encoding.UTF8.GetBytes(trimmed);
                 if (innerForNode.Exists(a => TexText.IsValidMath(utf8, a)))
-                    BuildInlines(parent, trimmed, innerForNode.FindAll(a => !IsTransparent(a.Kind)), depth);
+                    BuildInlines(parent, trimmed, innerForNode.FindAll(a => !NestedInline.IsTransparent(a.Kind)), depth);
                 else
                     AppendText(parent, trimmed);
                 break;
@@ -1271,9 +1266,6 @@ internal static class ComrakBridge
 
         if (trailingWs.Length > 0) parent.Append(MkText(trailingWs));
     }
-
-    private static bool IsTransparent(AnnotationKind kind) =>
-        kind.Which is AnnotationKind.Tag.Color or AnnotationKind.Tag.FontSize or AnnotationKind.Tag.Custom && kind.MathDisplay is null;
 
     private static int CeilCharBoundary(byte[] bytes, int index)
     {
