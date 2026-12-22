@@ -35,16 +35,16 @@ public sealed class EpubExtractor : IExtractor
     {
         byte[] bytes = content.ToArray();
         using var ms = new MemoryStream(bytes, writable: false);
-        using var archive = new ZipArchive(ms, ZipArchiveMode.Read);
+        using var archive = ZipBombValidator.OpenValidated(ms, config.SecurityLimits);
 
         string containerXml = EpubContainer.ReadFileFromZip(archive, "META-INF/container.xml");
-        string opfPath = EpubContainer.ParseContainerXml(containerXml);
+        string opfPath = EpubContainer.ParseContainerXml(containerXml, config.SecurityLimits);
 
         int lastSlash = opfPath.LastIndexOf('/');
         string manifestDir = lastSlash >= 0 ? opfPath.Substring(0, lastSlash) : "";
 
         string opfXml = EpubContainer.ReadFileFromZip(archive, opfPath);
-        var (package, processingWarnings) = EpubOpf.ParseOpf(opfXml, manifestDir);
+        var (package, processingWarnings) = EpubOpf.ParseOpf(opfXml, manifestDir, config.SecurityLimits);
 
         var additionalMetadata = EpubOpf.BuildAdditionalMetadata(package.Metadata);
 
@@ -62,7 +62,8 @@ public sealed class EpubExtractor : IExtractor
             },
         };
 
-        var (spineDocuments, bodyWarnings) = EpubContent.ReadBodyDocuments(archive, package, config.SecurityLimits);
+        var encrypted = EpubContainer.EncryptedMembers(archive, config.SecurityLimits, processingWarnings);
+        var (spineDocuments, bodyWarnings) = EpubContent.ReadBodyDocuments(archive, package, encrypted, config.SecurityLimits);
         processingWarnings.AddRange(bodyWarnings);
 
         // `epub:switch` branches are resolved per renderer: the markup renderers draw MathML,
@@ -130,8 +131,8 @@ public sealed class EpubExtractor : IExtractor
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
         var builder = new InternalDocumentBuilder("epub");
 
-        // Emit the cover image as the first element, if present.
-        if (coverImagePath is not null)
+        // Emit the cover image as the first element, unless a page of the book shows it.
+        if (coverImagePath is not null && !SpineShows(spineDocuments, coverImagePath))
         {
             byte[] buf = EpubContainer.ReadBytesFromZip(archive, coverImagePath);
             if (buf.Length > 0)
@@ -192,6 +193,24 @@ public sealed class EpubExtractor : IExtractor
         }
 
         return builder.Build();
+    }
+
+    /// <summary>Whether an <c>img</c> of the book refers to this member. Mirrors `spine_references_asset`.</summary>
+    private static bool SpineShows(List<EpubSpineDocument> documents, string member)
+    {
+        foreach (var document in documents)
+        {
+            if (!document.Xhtml.Contains("<img", StringComparison.OrdinalIgnoreCase)) continue;
+            System.Xml.Linq.XDocument parsed;
+            try { parsed = Cancel.ParseXml(document.Xhtml); }
+            catch (System.Xml.XmlException) { continue; }
+            int slash = document.FilePath.LastIndexOf('/');
+            string folder = slash < 0 ? "" : document.FilePath[..slash];
+            if (parsed.Descendants().Any(e => e.Name.LocalName.Equals("img", StringComparison.OrdinalIgnoreCase)
+                && e.Attribute("src")?.Value is { } src
+                && EpubContainer.TryResolvePath(folder, src, out var resolved, out _) && resolved.Path == member)) return true;
+        }
+        return false;
     }
 
     /// <summary>Convert flat structure nodes into internal elements. Mirrors the mod.rs match loop.</summary>

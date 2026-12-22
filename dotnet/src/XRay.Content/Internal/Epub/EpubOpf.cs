@@ -1,6 +1,7 @@
 // Ported from crates/xberg/src/extractors/epub/metadata.rs
 // OPF (Open Packaging Format) parsing: Dublin Core metadata, manifest, spine order.
 
+using XRay.Content.Core;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -144,12 +145,12 @@ internal sealed class EpubPackageDocument
 internal static class EpubOpf
 {
     /// <summary>Parse the OPF file, extracting metadata, manifest and spine order. Mirrors `parse_opf`.</summary>
-    public static (EpubPackageDocument Package, List<ProcessingWarning> Warnings) ParseOpf(string xml, string opfDir)
+    public static (EpubPackageDocument Package, List<ProcessingWarning> Warnings) ParseOpf(string xml, string opfDir, SecurityLimits? limits = null)
     {
         XDocument doc;
         try
         {
-            doc = Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace);
+            doc = XmlLimits.Parse(xml, LoadOptions.PreserveWhitespace, limits);
         }
         catch (Exception e) when (Cancel.NotCancelling)
         {
