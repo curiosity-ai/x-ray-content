@@ -20,10 +20,10 @@ public sealed partial class TypstExtractor : IExtractor
     // The hash is optional: inside `#figure(...)` the call is written bare, as `image("…")`.
     [GeneratedRegex(@"#?image\(""([^""]*)""")] private static partial Regex ImageRe();
     [GeneratedRegex(@"columns:\s*(\d+)")] private static partial Regex ColumnsRe();
-    [GeneratedRegex(@"#cite\(<([^>]+)>\)")] private static partial Regex CiteRe();
     [GeneratedRegex(@"(^|[\s(])@([A-Za-z][A-Za-z0-9_:.-]*)")] private static partial Regex AtCiteRe();
-    [GeneratedRegex(@"^#link\(""([^""]*)""\)\[([^\]]*)\]")] private static partial Regex LinkRe();
-    [GeneratedRegex(@"keywords:\s*(?:""([^""]*)""|(\([^)]*\)))")] private static partial Regex KeywordsRe();
+    // Linear in the text whatever it repeats: each of these can run to the end looking for its closer.
+    private static readonly Regex CiteRe = new(@"#cite\(<([^>]+)>\)", RegexOptions.NonBacktracking);
+    private static readonly Regex KeywordsRe = new(@"keywords:\s*(?:""([^""]*)""|(\([^)]*\)))", RegexOptions.NonBacktracking);
     [GeneratedRegex(@"""([^""]*)""")] private static partial Regex QuotedItemRe();
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
@@ -58,7 +58,7 @@ public sealed partial class TypstExtractor : IExtractor
 
     private static List<string>? ExtractKeywords(string content)
     {
-        var m = KeywordsRe().Match(content);
+        var m = KeywordsRe.Match(content);
         if (!m.Success) return null;
         if (m.Groups[1].Success)
         {
@@ -91,7 +91,7 @@ public sealed partial class TypstExtractor : IExtractor
         bool inDisplayMath = false;
         var mathBuf = new StringBuilder();
 
-        var lines = MarkupHelpers.Lines(content);
+        var lines = MarkupHelpers.Lines(TypstComments.Strip(content));
         int lineIdx = 0;
 
         while (lineIdx < lines.Count)
@@ -185,8 +185,19 @@ public sealed partial class TypstExtractor : IExtractor
                 continue;
             }
 
+            // An included file is not read by a parser that sees one document. An import only brings names into scope.
+            if (trimmed.StartsWith("#include ", StringComparison.Ordinal))
+            {
+                builder.AddWarning(new ProcessingWarning
+                {
+                    Source = "typst",
+                    Message = $"#include {trimmed["#include ".Length..].Trim()} references an external file that was not read; its content is missing from the extracted text",
+                });
+                continue;
+            }
+
             if (trimmed.StartsWith("#set ") || trimmed.StartsWith("#let ") || trimmed.StartsWith("#import ")
-                || trimmed.StartsWith("#include ") || trimmed.StartsWith("#pagebreak") || trimmed.StartsWith("#colbreak")
+                || trimmed.StartsWith("#pagebreak") || trimmed.StartsWith("#colbreak")
                 || trimmed.StartsWith("#v(") || trimmed.StartsWith("#h(") || trimmed.StartsWith("#bibliography("))
                 continue;
 
@@ -234,7 +245,7 @@ public sealed partial class TypstExtractor : IExtractor
                     FlushParagraph(paragraphBuf, builder);
                     // The marker run is the level and nothing else; it must not survive into the
                     // heading's text, or every renderer repeats it after its own marker.
-                    builder.PushHeading((byte)level, headingText, null, null);
+                    builder.PushHeading((byte)Math.Min(level, 255), headingText, null, null);
                 }
                 continue;
             }
@@ -317,6 +328,11 @@ public sealed partial class TypstExtractor : IExtractor
                 }
 
                 string figureSource = figureBuf.ToString();
+                int table = figureSource.IndexOf("#table", StringComparison.Ordinal) + 1;
+                if (table > 0 && CallOpenAt(figureSource, table, "table") is { } open
+                    && MatchingTypstParenthesis(figureSource, open) is { } close)
+                    EmitTable(figureSource[table..(close + 1)], builder);
+
                 var fm = ImageRe().Match(figureSource);
                 string? imagePath = fm.Success ? fm.Groups[1].Value : null;
                 string? caption = ExtractFigureCaption(figureSource);
@@ -432,7 +448,7 @@ public sealed partial class TypstExtractor : IExtractor
     private static (string Text, List<string> Keys) ExtractCitations(string raw)
     {
         var keys = new List<string>();
-        string afterCite = CiteRe().Replace(raw, m =>
+        string afterCite = CiteRe.Replace(raw, m =>
         {
             keys.Add(m.Groups[1].Value);
             return $"[{m.Groups[1].Value}]";
@@ -580,73 +596,79 @@ public sealed partial class TypstExtractor : IExtractor
     private static bool IsTypstIdentifierChar(char c) =>
         char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' || c > '\x7F';
 
-    // ── inline annotations (byte-based) ─────────────────────────────────────
+    // ── inline annotations ──────────────────────────────────────────────────
 
+    /// <summary>Text without its markers, with annotations for <c>*bold*</c>, <c>_italic_</c>, code and links.</summary>
     private static (string, List<TextAnnotation>) ParseInlineAnnotations(string raw)
     {
-        byte[] b = Encoding.UTF8.GetBytes(raw);
-        int len = b.Length;
-        var outBuf = new Utf8Buf();
+        var output = new Utf8Buf();
         var anns = new List<TextAnnotation>();
+        MarkupHelpers.ForwardSearch stars = new(raw, "*"), underscores = new(raw, "_"), ticks = new(raw, "`"),
+            urls = new(raw, "\")["), brackets = new(raw, "]");
+        const string link = "#link(\"";
         int i = 0;
 
-        while (i < len)
+        void Emit(string text, AnnotationKind kind)
         {
-            if (b[i] == (byte)'#' && SliceStartsWith(b, i, "#link(\""))
+            uint start = output.Len;
+            output.Append(text);
+            if (output.Len > start) anns.Add(MarkupHelpers.Annotation(start, output.Len, kind));
+        }
+
+        while (i < raw.Length)
+        {
+            Cancel.Every(i, 0xFFFF);
+            char c = raw[i];
+            if (c == '#' && string.CompareOrdinal(raw, i, link, 0, link.Length) == 0
+                && urls.At(i + link.Length) is var urlEnd and >= 0 && raw.IndexOf('"', i + link.Length) == urlEnd
+                && brackets.At(urlEnd + 3) is var labelEnd and >= 0)
             {
-                var link = ParseLinkAt(b, i);
-                if (link is not null)
-                {
-                    uint start = outBuf.Len;
-                    outBuf.Append(link.Value.display);
-                    uint end = outBuf.Len;
-                    anns.Add(MarkupHelpers.Annotation(start, end, MarkupHelpers.Link(link.Value.url, null)));
-                    i += link.Value.consumed;
-                    continue;
-                }
+                Emit(raw[(urlEnd + 3)..labelEnd], MarkupHelpers.Link(raw[(i + link.Length)..urlEnd], null));
+                i = labelEnd + 1;
+                continue;
             }
-
-            int clen = Utf8CharLen(b, i);
-            char c = (char)0;
-            if (clen == 1) c = (char)b[i];
-
-            if (c == '*') HandleMarker(b, ref i, len, outBuf, anns, (byte)'*', MarkupHelpers.Bold);
-            else if (c == '_') HandleMarker(b, ref i, len, outBuf, anns, (byte)'_', MarkupHelpers.Italic);
-            else if (c == '`') HandleMarker(b, ref i, len, outBuf, anns, (byte)'`', MarkupHelpers.Code);
-            else { outBuf.Append(Enc(b, i, i + clen)); i += clen; }
+            if (c == '\\' && ParseEscape(raw, i) is var (escaped, length))
+            {
+                output.Append(escaped);
+                i += length;
+                continue;
+            }
+            var (closers, kind) = c switch
+            {
+                '*' => (stars, MarkupHelpers.Bold),
+                '_' => (underscores, MarkupHelpers.Italic),
+                '`' => (ticks, MarkupHelpers.Code),
+                _ => (null, default(AnnotationKind)!),
+            };
+            if (closers?.At(i + 1) is { } close and >= 0)
+            {
+                Emit(raw[(i + 1)..close], kind);
+                i = close + 1;
+                continue;
+            }
+            int size = char.IsHighSurrogate(c) && i + 1 < raw.Length ? 2 : 1;
+            output.Append(raw.Substring(i, size));
+            i += size;
         }
-        return (outBuf.ToString(), anns);
+        return (output.ToString(), anns);
     }
 
-    private static void HandleMarker(byte[] b, ref int i, int len, Utf8Buf outBuf, List<TextAnnotation> anns, byte marker, AnnotationKind kind)
+    /// <summary>
+    /// What an escape stands for and its length: a backslash and an ASCII punctuation character, or <c>\u{...}</c>
+    /// with a hexadecimal code point.
+    /// </summary>
+    private static (string Text, int Length)? ParseEscape(string s, int at)
     {
-        int close = FindClosingMarkerByte(b, i + 1, marker);
-        if (close >= 0)
+        if (at + 1 >= s.Length) return null;
+        if (string.CompareOrdinal(s, at + 1, "u{", 0, 2) == 0)
         {
-            uint start = outBuf.Len;
-            outBuf.Append(Enc(b, i + 1, close));
-            uint end = outBuf.Len;
-            if (end > start) anns.Add(MarkupHelpers.Annotation(start, end, kind));
-            i = close + 1;
+            int end = at + 3;
+            while (end < s.Length && end < at + 11 && char.IsAsciiHexDigit(s[end])) end++;
+            return end > at + 3 && end < s.Length && s[end] == '}'
+                && Rune.TryCreate(Convert.ToUInt32(s[(at + 3)..end], 16), out var rune)
+                ? (rune.ToString(), end + 1 - at) : null;
         }
-        else { outBuf.AppendByte(marker); i += 1; }
-    }
-
-    private static int FindClosingMarkerByte(byte[] b, int start, byte marker)
-    {
-        for (int j = start; j < b.Length; j++) if (b[j] == marker) return j;
-        return -1;
-    }
-
-    private static (string url, string display, int consumed)? ParseLinkAt(byte[] b, int at)
-    {
-        string tail = Encoding.UTF8.GetString(b, at, b.Length - at);
-        var m = LinkRe().Match(tail);
-        if (!m.Success || m.Index != 0) return null;
-        string url = m.Groups[1].Value;
-        string display = m.Groups[2].Value;
-        int consumed = Encoding.UTF8.GetByteCount(m.Value);
-        return (url, display, consumed);
+        return char.IsAscii(s[at + 1]) && (char.IsPunctuation(s[at + 1]) || char.IsSymbol(s[at + 1])) ? (s.Substring(at + 1, 1), 2) : null;
     }
 
     private static string? ExtractBracketContent(string s, string prefix)
@@ -656,23 +678,5 @@ public sealed partial class TypstExtractor : IExtractor
         int end = after.IndexOf(']');
         if (end < 0) return null;
         return after.Substring(0, end);
-    }
-
-    private static string Enc(byte[] b, int s, int e) => Encoding.UTF8.GetString(b, s, e - s);
-    private static bool SliceStartsWith(byte[] b, int at, string s)
-    {
-        byte[] m = Encoding.ASCII.GetBytes(s);
-        if (at + m.Length > b.Length) return false;
-        for (int k = 0; k < m.Length; k++) if (b[at + k] != m[k]) return false;
-        return true;
-    }
-    private static int Utf8CharLen(byte[] b, int i)
-    {
-        byte c = b[i];
-        if (c < 0x80) return 1;
-        if ((c & 0xE0) == 0xC0) return 2;
-        if ((c & 0xF0) == 0xE0) return 3;
-        if ((c & 0xF8) == 0xF0) return 4;
-        return 1;
     }
 }
