@@ -65,6 +65,9 @@ internal static class OxPageExtractor
         /// <see cref="Text"/> already has it: a right-to-left page with a structure tree.
         /// </summary>
         public List<OxTextSpan>? TextFlow;
+
+        /// <summary>The drawn baselines of the scripts <see cref="Text"/> holds on their base's line.</summary>
+        public Dictionary<(float X, float Y, float Size), float> ScriptBaselines = new();
     }
 
     /// <summary>
@@ -93,7 +96,7 @@ internal static class OxPageExtractor
             return regions;
         };
 
-        var (spans, mcWins, placedPdfKeep, preserved) = ExtractSpans(doc, pageIndex, page, painted);
+        var (spans, mcWins, placedPdfKeep, preserved) = ExtractSpans(doc, pageIndex, page, painted, result.ScriptBaselines);
         doc.NativeText[pageIndex] = TextCoverage(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         if (spans.Count == 0) return result;
 
@@ -206,7 +209,8 @@ internal static class OxPageExtractor
     /// upstream stashes on the document for the struct-tree applier to defer to.
     /// </summary>
     private static (List<OxTextSpan> Spans, HashSet<int> McWins, bool PlacedPdfKeep, List<OxTextSpan> Preserved) ExtractSpans(
-        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted,
+        Dictionary<(float X, float Y, float Size), float> scriptBaselines)
     {
         var prepared = NewPageExtractor(doc, pageIndex, page, painted);
         if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>(), false, new List<OxTextSpan>());
@@ -215,6 +219,7 @@ internal static class OxPageExtractor
         {
             var spans = prepared.Value.Extractor.ExtractTextSpans(prepared.Value.Content);
             if (prepared.Value.Extractor.DroppedWhiteSpans is > 0 and var dropped) doc.DroppedWhiteText[pageIndex] = dropped;
+            foreach (var (script, y) in prepared.Value.Extractor.RawScriptBaselines) scriptBaselines[script] = y;
             return (spans, prepared.Value.Extractor.TakeMcActualTextMcids(), prepared.Value.Extractor.PlacedPdfKeep,
                 prepared.Value.Extractor.PreservedScriptSpans);
         }

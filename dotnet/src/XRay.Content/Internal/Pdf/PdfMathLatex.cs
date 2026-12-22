@@ -55,12 +55,23 @@ internal static class PdfMathLatex
     private const long PageBudget = 40_000_000;
 
     /// <summary>The page's runs with each formula as one run of LaTeX between sentinels; the runs given when nothing changes.</summary>
-    public static List<OxTextSpan> Rewrite(List<OxTextSpan> spans)
+    public static List<OxTextSpan> Rewrite(List<OxTextSpan> spans) => Rewrite(spans, null, sentinels: true);
+
+    /// <summary>
+    /// <see cref="Rewrite(List{OxTextSpan})"/> for plain text: a formula stands between <c>$</c> or <c>$$</c>, and a
+    /// script the page's reading moved onto its base's line is placed where it was drawn (Rust <c>rewrite_page_math</c>).
+    /// </summary>
+    public static List<OxTextSpan> RewriteForPlainText(
+        List<OxTextSpan> spans, Dictionary<(float X, float Y, float Size), float>? scriptBaselines) =>
+        Rewrite(spans, scriptBaselines, sentinels: false);
+
+    private static List<OxTextSpan> Rewrite(
+        List<OxTextSpan> spans, Dictionary<(float X, float Y, float Size), float>? scriptBaselines, bool sentinels)
     {
         if (!spans.Exists(s => PdfMathGlyphs.FontOf(s.FontName) != PdfMathFont.None)) return spans;
         try
         {
-            return new Page(spans).Rewrite();
+            return new Page(spans, scriptBaselines, sentinels).Rewrite();
         }
         catch (PdfMathBudgetException)
         {
@@ -296,11 +307,14 @@ internal static class PdfMathLatex
         private readonly Dictionary<int, List<int>> _overdraws = [];
         private readonly PdfMathBaselines _all, _prose;
         private readonly float _bodySize;
+        private readonly bool _sentinels;
 
-        public Page(List<OxTextSpan> spans)
+        public Page(List<OxTextSpan> spans, Dictionary<(float X, float Y, float Size), float>? drawn, bool sentinels)
         {
             _spans = spans;
-            _pieces = WithoutOverdraws(spans.Select((s, i) => Piece.Of(i, s)).OfType<Piece>().ToList());
+            _sentinels = sentinels;
+            _pieces = WithoutOverdraws(spans.Select((s, i) => Piece.Of(i, s,
+                drawn is not null && drawn.TryGetValue((s.Bbox.X, s.Bbox.Y, s.FontSize), out float y) ? y : null)).OfType<Piece>().ToList());
             _all = new PdfMathBaselines(_pieces, _budget);
             TakeTextScripts();
             var prose = _pieces.FindAll(p => p.Class == PdfMathClass.Prose);
@@ -361,10 +375,11 @@ internal static class PdfMathLatex
             return changed ? rewritten : _spans;
         }
 
-        private static OxTextSpan Written(PdfMathFormula formula, OxTextSpan anchor)
+        private OxTextSpan Written(PdfMathFormula formula, OxTextSpan anchor)
         {
             var span = anchor.Clone();
-            span.Text = PdfMathSentinels.Wrap(formula.Tex, formula.Display);
+            string dollars = formula.Display ? "$$" : "$";
+            span.Text = _sentinels ? PdfMathSentinels.Wrap(formula.Tex, formula.Display) : dollars + formula.Tex + dollars;
             span.Bbox = new OxRect(formula.X0, formula.Base, formula.X1 - formula.X0, Math.Max(span.Bbox.Height, formula.Size));
             span.FontSize = formula.Size;
             span.TextRise = 0f;

@@ -143,7 +143,7 @@ internal sealed partial class OxTextExtractor
     /// markers as a row preceding the author names they annotate. Snapping each
     /// candidate's Y onto its matched base puts them back in one Y-band.
     /// </remarks>
-    internal void SnapSuperscriptBaselines()
+    internal void SnapSuperscriptBaselines(Dictionary<(float X, float Y, float Size), float>? rawBaselines = null)
     {
         int n = Spans.Count;
         if (n < 2)
@@ -242,6 +242,7 @@ internal sealed partial class OxTextExtractor
             }
             if (bestBaseY is float baseY)
             {
+                rawBaselines?.TryAdd((sx, baseY, sfs), sy);
                 Spans[i].Bbox = WithY(Spans[i].Bbox, baseY);
             }
         }

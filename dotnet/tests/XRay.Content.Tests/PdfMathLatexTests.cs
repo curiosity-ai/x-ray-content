@@ -973,4 +973,15 @@ public sealed class PdfMathLatexTests
         ];
         Assert.Equal(["$$Participant\\ Rate=\\frac{students\\ reaching\\ proficiency}{number\\ of\\ students\\ tested}$$"], Rewrite(spans));
     }
+
+    [Fact]
+    public void PlainTextWritesAFormulaBetweenDollarsWithItsScriptWhereItWasDrawn()
+    {
+        // The page's reading holds the exponent on its base's baseline.
+        List<OxTextSpan> spans = [Span("Let", "CMR10", 10, 100, 14, 700), Span("x", "CMMI10", 10, 118, 5.7f, 700), Span("2", "CMR7", 7, 123.7f, 4, 700)];
+        var drawn = new Dictionary<(float X, float Y, float Size), float> { [(123.7f, 700f, 7f)] = 703.6f };
+        Assert.Equal(["Let", "$x^{2}$"], PdfMathLatex.RewriteForPlainText(spans, drawn).Select(s => s.Text));
+        List<OxTextSpan> prose = [Span("Let", "Times", 10, 100, 14, 700)];
+        Assert.Same(prose, PdfMathLatex.RewriteForPlainText(prose, drawn));
+    }
 }

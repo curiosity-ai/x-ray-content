@@ -798,7 +798,7 @@ public sealed class PdfExtractor : IExtractor
                             XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(oxSpans),
                             oxResult.TextFlow is { } flow
                                 ? XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(flow) : null,
-                            (float)pageWidth);
+                            (float)pageWidth, oxResult.ScriptBaselines);
                         pageText = assembly.Text;
                         lines = PdfPageText.LineSegsFromOx(assembly.Lines);
                         if (PdfTaggedTables.Extract(pdf, i, oxSpans) is { Count: > 0 } tagged) pdf.TaggedTables.AddRange(tagged);
