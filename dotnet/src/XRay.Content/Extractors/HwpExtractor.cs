@@ -1,17 +1,19 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Internal.Cfb;
+using XRay.Content.Internal.Hwp;
+using XRay.Content.Internal.Imaging;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
 
 /// <summary>
-/// Hangul Word Processor 5.0 (.hwp) extractor. Ports <c>extractors/hwp.rs</c> +
-/// <c>extraction/hwp/*</c>: opens the OLE/CFB container, reads the FileHeader flags, decompresses
-/// the BodyText/SectionN streams (raw deflate, zlib fallback), walks the HWP records for paragraph
-/// text/shape/char-shape, and emits headings (outline level &gt; 0) / paragraphs plus BinData images
-/// with char-shape annotations.
+/// Hangul Word Processor 5.0 (.hwp) extractor. Ports <c>extractors/hwp.rs</c> + <c>extraction/hwp/*</c>:
+/// opens the OLE/CFB container, reads the FileHeader flags, inflates the BodyText/SectionN streams (raw
+/// deflate, zlib fallback) within the security limits, and emits their paragraphs, headings (outline
+/// level &gt; 0), equations and tables, then the pictures under BinData, and the summary information.
 /// </summary>
 public sealed class HwpExtractor : IExtractor
 {
@@ -19,97 +21,75 @@ public sealed class HwpExtractor : IExtractor
 
     private static readonly byte[] Signature = Encoding.ASCII.GetBytes("HWP Document File");
 
-    private const int HwpTagBegin = 0x010;
-    // The offsets from HWPTAG_BEGIN are decimal, per the HWP 5.0 record specification. They had
-    // been written as though the spec's "+ 50" were hexadecimal, which put every body-text tag
-    // 14 records past where it belongs, so no paragraph record ever matched.
-    private const int TagParaHeader = HwpTagBegin + 50;  // 0x42
-    private const int TagParaText = HwpTagBegin + 51;    // 0x43
-    private const int TagParaShape = HwpTagBegin + 66;   // 0x52
-    private const int TagCharShape = HwpTagBegin + 67;   // 0x53
-    private const int TagCharShapeInfo = HwpTagBegin + 30; // 0x2E
+    private const string WarningSource = "hwp";
 
     private struct CharShape { public bool Bold, Italic, Underline; }
 
-    private sealed class Para
-    {
-        public string? Text;
-        public byte OutlineLevel;
-        public List<(uint Pos, ushort ShapeIdx)> Runs = new();
-    }
-
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
+        var limits = config.SecurityLimits ?? new SecurityLimits();
         var comp = CompoundFile.Open(content);
 
         byte[] header = comp.TryReadStream("/FileHeader")
             ?? throw new InvalidDataException("Stream 'FileHeader' not found");
         if (header.Length < 256) throw new InvalidDataException("FileHeader must be at least 256 bytes");
-        for (int i = 0; i < Signature.Length; i++)
-            if (header[i] != Signature[i]) throw new InvalidDataException("Invalid HWP signature");
+        if (!header.AsSpan().StartsWith(Signature)) throw new InvalidDataException("Invalid HWP signature");
         uint flags = OleUtil.U32(header, 36);
         if ((flags & 0x02) != 0) throw new InvalidDataException("Password-encrypted HWP documents are not supported");
         bool compressed = (flags & 0x01) != 0;
 
-        var charShapes = new List<CharShape>();
-        if (comp.TryReadStream("/DocInfo") is { } docInfo)
-            ParseDocInfo(docInfo, charShapes);
+        var warnings = new List<string>();
+        var b = new InternalDocumentBuilder("hwp");
+        // Everything the streams inflate to, sections and pictures, counts toward one total.
+        long budget = limits.MaxArchiveSize;
 
-        var paragraphs = new List<Para>();
-        // Compound-file paths are absolute, so they have to be made relative before being matched
-        // against a relative prefix. Comparing them as-is matched nothing, and every HWP fell
-        // through to the "no BodyText sections" error — silently, without a warning.
+        byte[]? docInfo = comp.TryReadStream("/DocInfo");
+        var charShapes = docInfo is null ? new List<CharShape>() : ReadCharShapes(docInfo);
+
+        // Compound-file paths are absolute, so they are made relative before a prefix is looked for.
         var streams = comp.Walk().Where(e => e.IsStream).Select(e => e.Path.TrimStart('/')).ToList();
         streams.Sort(StringComparer.Ordinal);
-        foreach (var path in streams)
+
+        bool anySection = false;
+        var padding = new TablePadding();
+        foreach (string path in streams)
         {
-            if (path.StartsWith("BodyText/Section", StringComparison.Ordinal))
+            if (!path.StartsWith("BodyText/Section", StringComparison.Ordinal) || comp.TryReadStream(path) is not { } data) continue;
+            if (compressed)
             {
-                byte[]? sec = comp.TryReadStream(path);
-                if (sec is null) continue;
-                byte[] data = compressed ? Decompress(sec) : sec;
-                ParseBodyText(data, paragraphs);
+                long limit = Math.Min(limits.MaxContentSize, budget);
+                // A section is a run of records, so the start of one can be read without its end.
+                var inflated = Inflate(data, limit, ref budget, out bool tooLarge, keepStart: true);
+                if (tooLarge)
+                    LimitWarnings.Note("max_content_size", "security_limits",
+                        $"A section of the document unpacks to more than {LimitWarnings.Number(limit)} bytes (max_content_size, "
+                        + "max_archive_size); it was read up to there. Raise the limit to extract the rest.");
+                data = inflated ?? data;
+            }
+            anySection = true;
+            foreach (var block in HwpBody.Read(data, path, warnings, padding))
+            {
+                Cancel.ThrowIfRequested();
+                if (block.Table is { } table) b.PushTableFromCells(table, null, null);
+                else PushParagraph(b, block.Paragraph!, charShapes);
             }
         }
+        if (!anySection) throw new InvalidDataException("no BodyText sections found in HWP document");
 
-        if (paragraphs.Count == 0)
-            throw new InvalidDataException("no BodyText sections found in HWP document");
-
-        var b = new InternalDocumentBuilder("hwp");
-        foreach (var para in paragraphs)
+        uint imageIndex = 0;
+        foreach (var (path, data) in ReadPictures(comp, streams, docInfo, compressed, limits, budget, warnings))
         {
-            Cancel.ThrowIfRequested();
-            if (para.Text is { Length: > 0 } t)
+            b.PushImage(null, new ExtractedImage
             {
-                var annotations = ApplyCharShapes(t, para.Runs, charShapes);
-                if (para.OutlineLevel > 0)
-                {
-                    uint idx = b.PushHeading(para.OutlineLevel, t, null, null);
-                    if (annotations.Count > 0) b.SetAnnotations(idx, annotations);
-                }
-                else
-                {
-                    b.PushParagraph(t, annotations, null, null);
-                }
-            }
+                Data = data,
+                Format = ImageFormats.Detect(data),
+                ImageIndex = imageIndex++,
+                SourcePath = path,
+            }, null, null);
         }
 
-        int imgIndex = 0;
-        foreach (var e in comp.Walk().Where(e => e.IsStream))
-        {
-            // Same leading-'/' behavior as Rust: `path.starts_with("BinData/")` never matches.
-            if (!e.Path.StartsWith("BinData/", StringComparison.Ordinal)) continue;
-            byte[]? imgData = comp.TryReadStream(e.Path);
-            if (imgData is null) continue;
-            var image = new ExtractedImage
-            {
-                Data = imgData,
-                Format = DetectImageMime(imgData),
-                ImageIndex = (uint)imgIndex++,
-                SourcePath = e.Path.TrimStart('/'),
-            };
-            b.PushImage(null, image, null, null);
-        }
+        if (comp.TryReadStream("/\x05HwpSummaryInformation") is { } summary) b.SetMetadata(ReadSummary(summary));
+        foreach (string warning in warnings) b.AddWarning(new ProcessingWarning { Source = WarningSource, Message = warning });
 
         var doc = b.Build();
         if (doc.Elements.Count == 0)
@@ -118,123 +98,154 @@ public sealed class HwpExtractor : IExtractor
         return doc;
     }
 
-    private static void ParseDocInfo(byte[] data, List<CharShape> shapes)
+    private static void PushParagraph(InternalDocumentBuilder b, HwpParagraph paragraph, List<CharShape> shapes)
     {
-        int pos = 0;
-        while (pos + 4 <= data.Length)
+        string text = paragraph.Text;
+        if (text.Length == 0) return;
+
+        // A paragraph that is one equation and nothing else is a formula; math inside a sentence stays there.
+        var trimmed = text.AsSpan().Trim();
+        if (trimmed.Length > 2 && trimmed[0] == '$' && trimmed[^1] == '$' && !trimmed[1..^1].Contains('$'))
+        {
+            b.PushFormula(trimmed[1..^1].ToString(), null, null);
+            return;
+        }
+
+        var annotations = ApplyCharShapes(text, paragraph.CharShapes, shapes);
+        if (paragraph.OutlineLevel > 0)
+        {
+            uint idx = b.PushHeading(paragraph.OutlineLevel, text, null, null);
+            if (annotations.Count > 0) b.SetAnnotations(idx, annotations);
+        }
+        else
+        {
+            b.PushParagraph(text, annotations, null, null);
+        }
+    }
+
+    // ── pictures ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The streams under BinData. Each is compressed or stored as its DocInfo record says, else as the
+    /// document is. One that cannot be read is named in a warning and skipped.
+    /// </summary>
+    private static IEnumerable<(string Path, byte[] Data)> ReadPictures(
+        CompoundFile comp, List<string> streams, byte[]? docInfo, bool compressed, SecurityLimits limits, long budget, List<string> warnings)
+    {
+        const string folder = "BinData/";
+        var paths = streams.Where(p => p.StartsWith(folder, StringComparison.Ordinal)).ToList();
+        if (paths.Count == 0) yield break;
+
+        var settings = new Dictionary<int, bool>();
+        if (docInfo is not null)
+        {
+            var info = docInfo;
+            if (compressed)
+            {
+                long limit = Math.Min(limits.MaxContentSize, budget);
+                info = Inflate(docInfo, limit, ref budget, out bool tooLarge) ?? docInfo;
+                if (tooLarge) warnings.Add("HWP DocInfo exceeds the size limit; pictures follow the document's compression setting");
+            }
+            settings = ReadPictureSettings(info);
+        }
+
+        foreach (string path in paths)
         {
             Cancel.ThrowIfRequested();
-            if (!ReadRecord(data, ref pos, out int tagId, out int dataStart, out int dataLen)) break;
-            if (tagId == TagCharShapeInfo && dataLen >= 4)
+            byte[] data = comp.TryReadStream(path) ?? [];
+            if (data.Length == 0)
             {
-                uint fontAttr = OleUtil.U32(data, dataStart);
-                shapes.Add(new CharShape
-                {
-                    Bold = (fontAttr & 0x01) != 0,
-                    Italic = (fontAttr & 0x02) != 0,
-                    Underline = (fontAttr & 0x04) != 0,
-                });
+                warnings.Add($"HWP picture '{path}' is empty and was skipped");
+                continue;
             }
-        }
-    }
 
-    private static void ParseBodyText(byte[] data, List<Para> paragraphs)
-    {
-        Para? current = null;
-        int pos = 0;
-        while (pos + 4 <= data.Length)
-        {
-            Cancel.ThrowIfRequested();
-            if (!ReadRecord(data, ref pos, out int tagId, out int dataStart, out int dataLen)) break;
-            switch (tagId)
+            bool? setting = PictureId(path[folder.Length..]) is { } id && settings.TryGetValue(id, out bool stated) ? stated : null;
+            bool isPicture = ImageFormats.Detect(data) != ImageFormats.Unknown;
+            // Without a setting of its own, a stream that already is a picture was stored.
+            if (!(setting ?? compressed) || (setting is null && isPicture))
             {
-                case TagParaHeader:
-                    if (current is not null) paragraphs.Add(current);
-                    current = new Para();
-                    break;
-                case TagParaText:
-                    if (current is not null) current.Text = DecodeParaText(data, dataStart, dataLen);
-                    break;
-                case TagParaShape:
-                    if (current is not null && dataLen > 18) current.OutlineLevel = data[dataStart + 18];
-                    break;
-                case TagCharShape:
-                    if (current is not null)
-                    {
-                        int p = dataStart;
-                        int end = dataStart + dataLen;
-                        while (end - p >= 6)
-                        {
-                            uint posVal = OleUtil.U32(data, p);
-                            ushort shapeIdx = (ushort)OleUtil.U16(data, p + 4);
-                            current.Runs.Add((posVal, shapeIdx));
-                            p += 6;
-                        }
-                    }
-                    break;
+                yield return (path, data);
+                continue;
             }
+
+            byte[]? inflated = Inflate(data, Math.Min(limits.MaxContentSize, budget), ref budget, out bool large);
+            if (inflated is not null) yield return (path, inflated);
+            else if (large) warnings.Add($"HWP picture '{path}' exceeds the size limit and was skipped");
+            else if (isPicture) yield return (path, data);
+            else warnings.Add($"HWP picture '{path}' is marked compressed but holds no complete deflate data and was skipped");
         }
-        if (current is not null) paragraphs.Add(current);
     }
 
-    /// <summary>Read one HWP record header + payload bounds; advances <paramref name="pos"/>.</summary>
-    private static bool ReadRecord(byte[] data, ref int pos, out int tagId, out int dataStart, out int dataLen)
+    /// <summary>Whether each BinData item states that it is compressed (true) or stored (false), by its id.
+    /// Ports <c>parse_bin_data_compression</c>.</summary>
+    private static Dictionary<int, bool> ReadPictureSettings(byte[] docInfo)
     {
-        tagId = 0; dataStart = 0; dataLen = 0;
-        if (pos + 4 > data.Length) return false;
-        uint headerWord = OleUtil.U32(data, pos);
-        pos += 4;
-        tagId = (int)(headerWord & 0x3FF);
-        uint size = headerWord >> 20;
-        if (size == 0xFFF)
+        var settings = new Dictionary<int, bool>();
+        foreach (var record in HwpRecord.ReadAll(docInfo, out _))
         {
-            if (pos + 4 > data.Length) return false;
-            size = OleUtil.U32(data, pos);
-            pos += 4;
+            if (record.Tag != HwpRecord.BinData || record.Length < 4) continue;
+            int properties = OleUtil.U16(docInfo, record.Start);
+            // Embedded and storage items have a stream; a linked one (0) has none.
+            if ((properties & 0xF) is not (1 or 2)) continue;
+            int id = OleUtil.U16(docInfo, record.Start + 2);
+            if (((properties >> 4) & 3) is var stated and (1 or 2)) settings[id] = stated == 1;
         }
-        dataLen = (int)size;
-        if (dataLen > data.Length - pos) return false;
-        dataStart = pos;
-        pos += dataLen;
-        return true;
+        return settings;
     }
 
-    /// <summary>Decode a ParaText record (UTF-16LE with HWP control chars).</summary>
-    private static string DecodeParaText(byte[] data, int start, int len)
+    /// <summary>The id in a stream name such as <c>BIN000A.png</c>, which is hexadecimal.</summary>
+    private static int? PictureId(string name)
     {
-        int count = len / 2;
-        var chars = new ushort[count];
-        for (int i = 0; i < count; i++)
-            chars[i] = (ushort)(data[start + i * 2] | (data[start + i * 2 + 1] << 8));
+        if (!name.StartsWith("BIN", StringComparison.Ordinal)) return null;
+        string digits = name[3..].Split('.')[0];
+        return ushort.TryParse(digits, System.Globalization.NumberStyles.AllowHexSpecifier, null, out ushort id) ? id : null;
+    }
 
-        var sb = new StringBuilder(count);
-        int idx = 0;
-        while (idx < count)
+    // ── DocInfo and summary information ───────────────────────────────────────
+
+    private static List<CharShape> ReadCharShapes(byte[] docInfo)
+    {
+        var shapes = new List<CharShape>();
+        foreach (var record in HwpRecord.ReadAll(docInfo, out _))
         {
-            ushort ch = chars[idx];
-            switch (ch)
+            if (record.Tag != HwpRecord.CharShapeInfo || record.Length < 4) continue;
+            uint attributes = OleUtil.U32(docInfo, record.Start);
+            shapes.Add(new CharShape
             {
-                case 0x0000: break;
-                case >= 0x0001 and <= 0x0008: idx += 7; break;
-                case 0x0009: sb.Append('\t'); idx += 7; break;
-                case 0x000A: sb.Append('\n'); break;
-                case 0x000D: break;
-                case (>= 0x000B and <= 0x000C) or (>= 0x000E and <= 0x001F): idx += 7; break;
-                case >= 0xF020 and <= 0xF07F: break;
-                default: sb.Append((char)ch); break;
-            }
-            idx++;
+                Bold = (attributes & 0x01) != 0,
+                Italic = (attributes & 0x02) != 0,
+                Underline = (attributes & 0x04) != 0,
+            });
         }
-        return sb.ToString();
+        return shapes;
     }
 
-    private static List<TextAnnotation> ApplyCharShapes(string text, List<(uint Pos, ushort ShapeIdx)> runs, List<CharShape> shapes)
+    private static Metadata ReadSummary(byte[] data)
+    {
+        var summary = new OleUtil.OleMetadata();
+        OleUtil.ParseSummaryInfo(data, summary);
+        var metadata = new Metadata
+        {
+            Title = summary.Title,
+            Subject = summary.Subject,
+            CreatedAt = summary.Created,
+            ModifiedAt = summary.Modified,
+        };
+        if (summary.Author is not null) metadata.Authors = [summary.Author];
+        // One free-form string, whose separator the format does not state.
+        if (summary.Keywords is not null) metadata.Keywords = [summary.Keywords];
+        if (summary.LastAuthor is not null)
+            metadata.Additional["last_author"] = JsonSerializer.SerializeToElement(summary.LastAuthor);
+        return metadata;
+    }
+
+    private static List<TextAnnotation> ApplyCharShapes(string text, List<(uint Position, int Shape)> runs, List<CharShape> shapes)
     {
         var annotations = new List<TextAnnotation>();
         if (runs.Count == 0 || shapes.Count == 0) return annotations;
 
         // Byte offset of each char (UTF-8), matching Rust's char_indices over a UTF-8 string.
-        var charByteOffsets = new List<int>();
+        var charByteOffsets = new List<int>(text.Length);
         int running = 0;
         foreach (var rune in text.EnumerateRunes())
         {
@@ -244,12 +255,12 @@ public sealed class HwpExtractor : IExtractor
         int totalChars = charByteOffsets.Count;
         int totalBytes = running;
 
-        var sorted = runs.OrderBy(r => r.Pos).ToList();
+        var sorted = runs.OrderBy(r => r.Position).ToList();
         for (int i = 0; i < sorted.Count; i++)
         {
-            uint startPos = sorted[i].Pos;
-            ushort shapeIdx = sorted[i].ShapeIdx;
-            uint endPos = i + 1 < sorted.Count ? sorted[i + 1].Pos : (uint)totalChars;
+            uint startPos = sorted[i].Position;
+            int shapeIdx = sorted[i].Shape;
+            uint endPos = i + 1 < sorted.Count ? sorted[i + 1].Position : (uint)totalChars;
             if (shapeIdx >= shapes.Count) continue;
             var shape = shapes[shapeIdx];
 
@@ -264,31 +275,29 @@ public sealed class HwpExtractor : IExtractor
         return annotations;
     }
 
-    private static byte[] Decompress(byte[] data)
+    /// <summary>
+    /// Inflate a stream, as raw deflate or else as zlib. Null when it is neither, or when it holds more
+    /// than <paramref name="limit"/>. What was inflated comes off <paramref name="budget"/> either way.
+    /// </summary>
+    private static byte[]? Inflate(byte[] data, long limit, ref long budget, out bool tooLarge, bool keepStart = false)
     {
-        if (data.Length == 0) return Array.Empty<byte>();
-        // Raw deflate (HWP standard).
-        try { return Inflate(data, 0); } catch (Exception) when (Cancel.NotCancelling) { }
-        // zlib (skip 2-byte header).
-        if (data.Length > 2) { try { return Inflate(data, 2); } catch (Exception) when (Cancel.NotCancelling) { } }
-        return data;
-    }
-
-    private static byte[] Inflate(byte[] data, int skip)
-    {
-        using var input = new MemoryStream(data, skip, data.Length - skip);
-        using var deflate = new DeflateStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream();
-        deflate.CopyTo(output);
-        return output.ToArray();
-    }
-
-    private static string DetectImageMime(byte[] data)
-    {
-        if (data.Length >= 4 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) return "image/png";
-        if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return "image/jpeg";
-        if (data.Length >= 3 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46) return "image/gif";
-        if (data.Length >= 2 && data[0] == 0x42 && data[1] == 0x4D) return "image/bmp";
-        return "application/octet-stream";
+        tooLarge = false;
+        // A zlib stream has a two-byte header before the same data.
+        foreach (int skip in (ReadOnlySpan<int>)[0, 2])
+        {
+            if (data.Length <= skip) break;
+            using var input = new MemoryStream(data, skip, data.Length - skip);
+            using var deflate = new DeflateStream(input, CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            try
+            {
+                tooLarge = !Cancel.CopyBounded(deflate, output, limit);
+                if (tooLarge) return keepStart ? output.ToArray() : null;
+                if (output.Length > 0) return output.ToArray();
+            }
+            catch (InvalidDataException) { }
+            finally { budget -= output.Length; }
+        }
+        return null;
     }
 }

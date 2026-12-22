@@ -16,33 +16,32 @@ internal static class ArchiveDocument
 
     [ThreadStatic] private static int _depth;
 
+    /// <summary>
+    /// Reads an archive and builds its document under the extraction's one budget: the enclosing archive's,
+    /// or a new one when this is the outermost.
+    /// </summary>
+    public static InternalDocument Extract(
+        ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config, Func<byte[], ArchiveBudget, ArchiveReadResult> read) =>
+        WithBudget(content, config, (bytes, budget) => Build(read(bytes, budget), mimeType, config, budget));
+
+    /// <summary>Runs a reader of archives under the extraction's one budget.</summary>
+    public static InternalDocument WithBudget(
+        ReadOnlySpan<byte> content, ExtractionConfig config, Func<byte[], ArchiveBudget, InternalDocument> extract)
+    {
+        using var scope = ArchiveBudget.Enter(config.SecurityLimits);
+        return extract(content.ToArray(), scope.Budget);
+    }
+
     private readonly record struct FileDetail(string Path, ulong Size, bool IsDir);
 
-    public static InternalDocument Build(ArchiveReadResult read, ArchiveBudget budget, string mimeType, ExtractionConfig config)
+    private static InternalDocument Build(
+        ArchiveReadResult read, string mimeType, ExtractionConfig config, ArchiveBudget budget)
     {
         var info = read.Info;
         string format = info.Format;
-
-        // Recursively extract children through the public pipeline, bounded by MaxArchiveDepth.
-        var children = new List<ArchiveEntry>();
         var warnings = new List<ProcessingWarning>();
-        var filtered = new SortedSet<string>(StringComparer.Ordinal);
-        // Walking the entries is what reads them, so it happens at any depth. Past the last
-        // level TryExtractChild extracts none of them and has the warning say so.
-        int entryIndex = 0;
-        foreach (var (path, bytes) in read.FileBytes)
-        {
-            Cancel.Every(entryIndex++, 0x07);
-            if (IsBookkeeping(path)) { filtered.Add(path); continue; }
-            string? mime = DetectChildMime(path, bytes);
-            if (mime is null || mime == Mime.OctetStream || !budget.HasRoomForText(path)) continue;
-
-            if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is { } entry)
-            {
-                children.Add(entry);
-                budget.ChargeText(entry.Result.Content.Length);
-            }
-        }
+        // First, because walking the entries is what reads them and fills TextContents.
+        var children = ExtractChildren(read, config, budget, warnings);
 
         var archiveMeta = new ArchiveMetadata
         {
@@ -79,25 +78,63 @@ internal static class ArchiveDocument
 
         // Text file contents.
         foreach (var (path, content) in read.TextContents)
-        {
-            // Upstream keeps these here and filters the children only. A resource fork is binary
-            // whatever its name ends in, so it is no more text than it is a child; the listing has it.
-            if (IsBookkeeping(path)) { filtered.Add(path); continue; }
             builder.PushParagraph($"=== {path} ===\n{content}", new(), null, null);
-        }
-        if (filtered.Count > 0)
-            warnings.Add(new ProcessingWarning
-            {
-                Source = "archive_extraction",
-                Message = $"Left out {filtered.Count} file(s) that belong to an operating system or a tool, not to the contents: "
-                    + string.Join(", ", filtered.Take(10)) + (filtered.Count > 10 ? ", ..." : ""),
-            });
 
         var doc = builder.Build();
         doc.Children = children.Count == 0 ? null : children;
         foreach (var w in warnings) doc.ProcessingWarnings.Add(w);
         return doc;
     }
+
+    /// <summary>
+    /// Every member extracted through the public pipeline, bounded by the nesting depth and the budget. What
+    /// was left out is named in <paramref name="warnings"/>.
+    /// </summary>
+    internal static List<ArchiveEntry> ExtractChildren(
+        ArchiveReadResult read, ExtractionConfig config, ArchiveBudget budget, List<ProcessingWarning> warnings)
+    {
+        var children = new List<ArchiveEntry>();
+        var filtered = new List<string>();
+        void Warn(string message) => warnings.Add(new ProcessingWarning { Source = "archive", Message = message });
+
+        // Walking the entries is what reads them, so it happens at any depth. Past the last
+        // level TryExtractChild extracts none of them and has the warning say so.
+        int entryIndex = 0;
+        foreach (var (path, bytes) in read.FileBytes)
+        {
+            Cancel.Every(entryIndex++, 0x07);
+            string? mime = IsBookkeeping(path) ? null : DetectChildMime(path, bytes);
+            if (mime is null || mime == Mime.OctetStream) { filtered.Add(path); continue; }
+            if (!budget.HasRoomForText(path)) continue;
+
+            if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is { } entry)
+            {
+                children.Add(entry);
+                budget.ChargeText(entry.Result.Content.Length);
+            }
+        }
+        // Upstream filters the children only. A resource fork is binary whatever its name ends in, so it is
+        // no more text than it is a child; the listing has it.
+        read.TextContents.RemoveAll(text => IsBookkeeping(text.Key));
+
+        if (read.Unreadable.Count > 0)
+            Warn($"Skipped {read.Unreadable.Count} archive {Entries(read.Unreadable.Count)} that could not be read: "
+                + NameList(read.Unreadable));
+        if (filtered.Count > 0)
+        {
+            filtered.Sort(StringComparer.Ordinal);
+            Warn($"Filtered {filtered.Count} bookkeeping/binary {Entries(filtered.Count)} (e.g. .DS_Store, __MACOSX, "
+                + $"__pycache__, .pyc) from archive children: {NameList(filtered)}");
+        }
+        return children;
+    }
+
+    private static string Entries(int count) => count == 1 ? "entry" : "entries";
+
+    /// <summary>The first ten names (<c>core/diagnostics.rs::format_entry_list</c>).</summary>
+    private static string NameList(List<string> names) => names.Count <= 10
+        ? string.Join(", ", names)
+        : $"{string.Join(", ", names.Take(10))}, and {names.Count - 10} more";
 
     /// <summary>
     /// Port of <c>is_archive_metadata_path</c>: macOS's <c>__MACOSX/</c> and <c>._name</c> resource forks and
@@ -156,11 +193,11 @@ internal static class ArchiveDocument
         }
     }
 
-    /// <summary>The MIME type of a child: what its bytes say, else what its name says.</summary>
+    /// <summary>The MIME type of a child: what its bytes say, unless that is only "text"; else what its name says.</summary>
     internal static string? DetectChildMime(string path, byte[] bytes)
     {
         string? detected = Mime.DetectMimeTypeFromBytes(bytes);
-        if (detected is not null && detected != Mime.OctetStream) return detected;
-        return Mime.DetectMimeType(path, checkExists: false);
+        if (detected is not null && detected != Mime.OctetStream && detected != "text/plain") return detected;
+        return Mime.DetectMimeType(path, checkExists: false) ?? detected;
     }
 }

@@ -57,15 +57,22 @@ public static class XlsbReader
         var wb = new ExcelWorkbook();
 
         var shared = ReadSharedStrings(pkg);
-        var sheetRefs = ReadSheetOrder(pkg);
-        var formats = numberFormats ? ReadCellFormats(pkg) : ExcelCellFormats.Empty;
+        var sheetRefs = ReadSheetOrder(pkg, out bool date1904);
+        var formats = ReadCellFormats(pkg, numberFormats);
+        formats.Date1904 = date1904;
 
         var parts = new SheetParts(pkg, sheetRefs.Select(s => s.Name), "xl/workbook.bin");
 
-        foreach (var (name, target) in sheetRefs)
+        foreach (var (name, target, isHidden) in sheetRefs)
         {
             Cancel.ThrowIfRequested();
-            var sheet = ProcessSheet(pkg, name, target, shared, formats, parts, budget);
+            if (target.Length == 0 || pkg.ReadBytes(target) is not { } part)
+            {
+                wb.Warn($"Sheet '{name}' could not be processed and was skipped (its part '{target}' is missing or could not be read)");
+                continue;
+            }
+            var sheet = ProcessSheet(wb, part, name, target, shared, formats, parts, budget);
+            sheet.Hidden = isHidden;
             wb.Sheets.Add(sheet);
             if (SheetLinks.Describe(sheet.Extras.Links) is { } links) wb.Metadata[$"hyperlinks_{name}"] = links;
         }
@@ -76,13 +83,16 @@ public static class XlsbReader
         wb.Metadata["sheet_names"] = names.Count <= 5
             ? string.Join(", ", names)
             : string.Join(", ", names.Take(5)) + $", ... ({names.Count} total)";
+        var hidden = sheetRefs.Where(s => s.Hidden).Select(s => s.Name).ToList();
+        if (hidden.Count > 0) wb.Metadata["hidden_sheets"] = string.Join(", ", hidden);
         return wb;
     }
 
     // ── workbook.bin: ordered (sheet name → worksheet part path) ────────────────
-    private static List<(string Name, string Target)> ReadSheetOrder(OoxmlPackage pkg)
+    private static List<(string Name, string Target, bool Hidden)> ReadSheetOrder(OoxmlPackage pkg, out bool date1904)
     {
-        var result = new List<(string, string)>();
+        date1904 = false;
+        var result = new List<(string, string, bool)>();
         var bin = pkg.ReadMainBytes("xl/workbook.bin");
         if (bin is null) return result;
 
@@ -99,7 +109,9 @@ public static class XlsbReader
 
         foreach (var (id, data) in Records(bin))
         {
-            if (id != BrtBundleSh) continue;
+            // BrtWbProp [MS-XLSB 2.4.822]: the first flag selects the 1904 date system.
+            if (id == BrtWbProp && data.Length > 0) date1904 = (data[0] & 1) != 0;
+            if (id != BrtBundleSh || data.Length < 8) continue;
             // u32 hsState, u32 iTabID, XLNullableWideString strRelID, XLWideString strName.
             int pos = 8;
             string? relId = ReadNullableString(data, ref pos);
@@ -107,7 +119,7 @@ public static class XlsbReader
             string target = "";
             if (relId is not null && rels.TryGetValue(relId, out var t))
                 target = t.StartsWith('/') ? t[1..] : (t.StartsWith("xl/", StringComparison.Ordinal) ? t : "xl/" + t);
-            result.Add((name, target));
+            result.Add((name, target, U32(data, 0) != 0));
         }
         return result;
     }
@@ -130,13 +142,13 @@ public static class XlsbReader
 
     // ── worksheet part → ExcelSheet ─────────────────────────────────────────────
     private static ExcelSheet ProcessSheet(
-        OoxmlPackage pkg, string name, string target, List<string> shared, ExcelCellFormats formats,
+        ExcelWorkbook wb, byte[] part, string name, string target, List<string> shared, ExcelCellFormats formats,
         SheetParts parts, SecurityBudget budget)
     {
         var cells = new SheetCells(budget, name);
         var links = new List<SheetParts.RawLink>();
         int row = 0;
-        foreach (var (id, data) in Records(target.Length > 0 ? pkg.ReadBytes(target) ?? [] : []))
+        foreach (var (id, data) in Records(part))
         {
             if (id == BrtRowHdr)
             {
@@ -171,10 +183,7 @@ public static class XlsbReader
 
         var sheet = new ExcelSheet { Name = name, LeftOut = cells.LeftOut };
         if (!cells.LeftOut) sheet.Extras = parts.Read(target, links, cells);
-        sheet.TableCells = cells.ToGrid();
-        sheet.Markdown = sheet.TableCells is { Count: > 0 } grid
-            ? XlsxReader.GenerateMarkdown(name, grid)
-            : $"## {name}\n\n*Empty sheet*";
+        sheet.TableCells = cells.ToGrid(wb.Warnings);
         return sheet;
     }
 
@@ -243,18 +252,11 @@ public static class XlsbReader
     /// <c>BrtXF</c> would shift every index. The BIFF8 reader has no such split, which is why
     /// it can take them all.
     /// </remarks>
-    private static ExcelCellFormats ReadCellFormats(OoxmlPackage pkg)
+    private static ExcelCellFormats ReadCellFormats(OoxmlPackage pkg, bool showAsFormatted)
     {
-        var formats = new ExcelCellFormats();
+        var formats = new ExcelCellFormats { ShowAsFormatted = showAsFormatted };
         var bin = pkg.ReadBytes("xl/styles.bin");
         if (bin is null) return formats;
-        // BrtWbProp [MS-XLSB 2.4.822]: the first flag is the 1904 date system.
-        foreach (var (id, data) in Records(pkg.ReadBytes("xl/workbook.bin") ?? []))
-        {
-            if (id != BrtWbProp) continue;
-            formats.Date1904 = data.Length > 0 && (data[0] & 1) != 0;
-            break;
-        }
 
         bool inCellXfs = false;
         foreach (var (id, data) in Records(bin))

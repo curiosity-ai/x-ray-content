@@ -22,19 +22,12 @@ public sealed class OdpExtractor : IExtractor
     {
         byte[] bytes = content.ToArray();
 
-        InternalDocument doc;
-        using (var archive = new ZipPackage(bytes, config.SecurityLimits))
-        {
-            doc = OdfPresentationParser.BuildInternalDocument(archive, config.SecurityLimits);
-        }
+        using var archive = new ZipPackage(bytes, config.SecurityLimits);
+        var doc = OdfPresentationParser.BuildInternalDocument(archive, config.SecurityLimits);
         doc.MimeType = mimeType;
 
-        // A presentation's meta.xml uses the same ODF schema as a text document's.
-        OdtProperties props;
-        using (var metaArchive = new ZipPackage(bytes, config.SecurityLimits))
-        {
-            props = OdfMetadata.Extract(metaArchive);
-        }
+        // meta.xml has the same schema in every ODF format.
+        var props = OdfMetadata.Extract(archive);
 
         doc.Metadata = OdtExtractor.BuildMetadata(props);
         OcrImageSource.AddPicturesFromZip(doc, bytes, config, "Pictures/");

@@ -22,7 +22,8 @@ public sealed partial class CsvExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = DecodeCsvBytes(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         char delimiter = mimeType == "text/tab-separated-values" ? '\t' : DetectDelimiter(text);
 
         // A CSV's cost is its cells, not its bytes, so rows past the limit are counted and not kept.
@@ -71,6 +72,7 @@ public sealed partial class CsvExtractor : IExtractor
             PageNumber = 1,
             BoundingBox = null,
             Columns = hasHeader && rows.Count > 0 ? new List<string>(rows[0]) : null,
+            HasHeader = hasHeader,
         };
 
         // The table is pushed as a real element (so every renderer sees a table, not a
@@ -84,6 +86,7 @@ public sealed partial class CsvExtractor : IExtractor
         doc.MimeType = mimeType;
         doc.Metadata = new Metadata { Format = FormatMetadata.Csv(csvMeta) };
         budget.Cells.Report(doc.ProcessingWarnings, "csv");
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "csv", "CSV source");
         return doc;
     }
 
@@ -92,14 +95,17 @@ public sealed partial class CsvExtractor : IExtractor
         char[] candidates = { ',', '\t', '|', ';' };
         char best = ',';
         int bestScore = 0;
-        int end = -1;
-        for (int line = 0; line < 10; line++)
+        // Spacer rows and leading comments say nothing about the columns, and a short sample is
+        // dominated by a title block.
+        var lines = new List<string>();
+        for (int at = 0; at < text.Length && lines.Count < 50;)
         {
-            int next = text.IndexOf('\n', end + 1);
-            if (next < 0) { end = text.Length; break; }
-            end = next;
+            int end = text.IndexOf('\n', at);
+            if (end < 0) end = text.Length;
+            if (text.AsSpan(at, end - at).Trim() is { Length: > 0 } trimmed && trimmed[0] != '#') lines.Add(text[at..end]);
+            at = end + 1;
         }
-        string sample = text[..end];
+        string sample = string.Join("\n", lines);
 
         foreach (var candidate in candidates)
         {
@@ -180,65 +186,6 @@ public sealed partial class CsvExtractor : IExtractor
         rowCount = allRows;
         colCount = widest;
         return rows;
-    }
-
-    // Ordered fallback labels, mirroring Rust `decode_csv_bytes_fallback` (encoding_rs).
-    private static readonly string[] CsvEncodingLabels =
-        { "shift_jis", "windows-31j", "windows-1252", "iso-8859-1", "gb18030", "big5" };
-
-    /// <summary>
-    /// Decode raw CSV bytes with encoding detection, porting Rust `decode_csv_bytes`.
-    /// UTF-8 fast path first; otherwise try the fallback labels in order and pick the first
-    /// that decodes without producing replacement characters (matching encoding_rs's
-    /// <c>had_errors == false</c> check). Legacy code pages are enabled by the module
-    /// initializer in <see cref="Core.Encodings"/>.
-    /// </summary>
-    private static string DecodeCsvBytes(ReadOnlySpan<byte> content)
-    {
-        // Fast path: valid UTF-8.
-        try
-        {
-            var strict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-            return strict.GetString(content);
-        }
-        catch (DecoderFallbackException)
-        {
-            // continue to legacy-charset detection
-        }
-
-        byte[] bytes = content.ToArray();
-
-        // First label that decodes cleanly (no U+FFFD replacement) wins.
-        foreach (var label in CsvEncodingLabels)
-        {
-            if (TryDecodeWithoutErrors(label, bytes, out string decoded))
-                return decoded;
-        }
-
-        // All candidates had errors: decode as Shift-JIS anyway (lossy), matching Rust,
-        // then fall back to lossy UTF-8.
-        try { return Encoding.GetEncoding("shift_jis").GetString(bytes); }
-        catch (ArgumentException) { return Encoding.UTF8.GetString(bytes); }
-    }
-
-    /// <summary>
-    /// Decode <paramref name="bytes"/> with <paramref name="label"/> using the encoding's
-    /// default replacement fallback, returning false when the label is unknown or the decoded
-    /// text contains a U+FFFD replacement character (i.e. the encoding had decode errors).
-    /// Note: we deliberately do NOT use <see cref="DecoderFallback.ExceptionFallback"/> — .NET's
-    /// CP932 flags valid NEC/IBM-extension characters (e.g. 髙, bytes EE E0) as best-fit and
-    /// would throw on them, unlike WHATWG shift_jis / encoding_rs which decode them correctly.
-    /// </summary>
-    private static bool TryDecodeWithoutErrors(string label, byte[] bytes, out string decoded)
-    {
-        decoded = "";
-        Encoding enc;
-        try { enc = Encoding.GetEncoding(label); }
-        catch (ArgumentException) { return false; }
-        string s = enc.GetString(bytes);
-        if (s.Contains('�')) return false;
-        decoded = s;
-        return true;
     }
 
     /// <summary>
@@ -354,8 +301,10 @@ public sealed partial class CsvExtractor : IExtractor
             md.Append('|');
             for (int j = 0; j < colCount; j++)
             {
-                string cell = j < rows[i].Count ? rows[i][j].Trim() : "";
-                md.Append(' ').Append(cell).Append(" |");
+                string cell = j < rows[i].Count ? rows[i][j] : "";
+                md.Append(' ');
+                InternalDocumentBuilder.AppendMarkdownCell(md, cell);
+                md.Append(" |");
             }
             md.Append('\n');
             if (hasHeader && i == 0)

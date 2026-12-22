@@ -15,9 +15,9 @@ internal static class ZipReader
     /// with a warning (see <see cref="ArchiveBudget"/>); upstream refuses the archive on what its
     /// directory declares.
     /// </remarks>
-    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget, SecurityLimits? limits)
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
-        var result = new ArchiveReadResult { Info = { Format = "ZIP" }, Text = new SecurityBudget(limits ?? new SecurityLimits()) };
+        var result = new ArchiveReadResult { Info = { Format = "ZIP" }, Text = new SecurityBudget(budget.Limits) };
         using (var archive = Open(bytes))
         {
             bool listing = true;
@@ -54,16 +54,24 @@ internal static class ZipReader
             }
 
             byte[] raw;
-            using (var stream = entry.Open())
+            bool whole;
+            // An encrypted or damaged entry is named in a warning; the others are read.
+            try
             {
-                bool whole = ArchiveBudget.ReadBounded(stream, budget.BytesLeft,
+                using var stream = entry.Open();
+                whole = ArchiveBudget.ReadBounded(stream, budget.BytesLeft,
                     ArchiveBudget.SizeHint(entry.Length, entry.CompressedLength), out raw);
-                budget.Charge(raw.Length);
-                if (!whole)
-                {
-                    budget.NoteTooLarge(path);
-                    continue;
-                }
+            }
+            catch (Exception e) when (e is InvalidDataException or NotSupportedException or IOException && Cancel.NotCancelling)
+            {
+                result.Unreadable.Add(path);
+                continue;
+            }
+            budget.Charge(raw.Length);
+            if (!whole)
+            {
+                budget.NoteTooLarge(path);
+                continue;
             }
             result.AddText(path, raw);
             yield return new(path, raw);
@@ -93,11 +101,12 @@ internal static class ZipReader
     /// <summary>
     /// Port of `decode_archive_text`. A member that reaches here has already been judged
     /// textual by its extension, so failing to decode it is not grounds for dropping it —
-    /// the bytes are substituted and the member still appears.
+    /// it is read in the encoding its bytes look like and the member still appears. An AppleDouble sidecar named
+    /// `._something.txt` is the case that makes the difference visible: it is binary under a
+    /// text extension, and skipping it loses a member the archive listing still announces.
     /// </summary>
     internal static string DecodeArchiveText(byte[] data)
     {
-        string text = TryDecodeUtf8(data) ?? Encoding.UTF8.GetString(data);
-        return text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
+        return Core.SourceText.Decode(data).Text;
     }
 }

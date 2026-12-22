@@ -25,6 +25,7 @@ internal static class OdfPresentationParser
     public static InternalDocument BuildInternalDocument(ZipPackage archive, SecurityLimits? limits = null)
     {
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
+        OdfContentParser.EnsureNotEncrypted(archive, limits);
         var imageData = OdfContentParser.PreExtractImages(archive);
         var formulaData = OdfContentParser.PreExtractFormulas(archive);
 
@@ -32,7 +33,7 @@ internal static class OdfPresentationParser
         if (contentXml is null)
             return new InternalDocumentBuilder("odp").Build();
 
-        var doc = Cancel.ParseXml(contentXml, LoadOptions.PreserveWhitespace);
+        var doc = XmlLimits.Parse(contentXml, LoadOptions.PreserveWhitespace, limits);
         var root = doc.Root!;
         var styleMap = OdfStyles.BuildStyleMap(root);
         var listStyleMap = OdfStyles.BuildListStyleMap(root);
@@ -70,7 +71,7 @@ internal static class OdfPresentationParser
                 builder.PushRawBlock("odp-speaker-notes", notesText, slideNumber);
         }
 
-        if (!budget.Stopped) ExtractMasterPageText(archive, builder);
+        if (!budget.Stopped) ExtractMasterPageText(archive, builder, limits);
         budget.Cells.Report(builder.Warnings, "odp");
         return builder.Build();
     }
@@ -138,6 +139,13 @@ internal static class OdfPresentationParser
                 string? formula = href is null ? null
                     : formulaData.GetValueOrDefault(href.StartsWith("./", StringComparison.Ordinal) ? href[2..] : href);
                 if (formula is not null) builder.PushFormula(formula, null, null);
+                else builder.AddWarning(new ProcessingWarning
+                {
+                    Source = "odp",
+                    Message = href is null
+                        ? "An embedded object could not be extracted as text"
+                        : $"Embedded object '{href}' is not a formula and could not be extracted as text",
+                });
                 break;
             }
         }
@@ -160,6 +168,7 @@ internal static class OdfPresentationParser
             Format = img.Format,
             ImageIndex = 0,
             IsMask = false,
+            SourcePath = href,
         };
         uint idx = builder.PushImage(null, image, null, null);
         builder.SetAttributes(idx, new Dictionary<string, string> { ["src"] = href });
@@ -187,13 +196,13 @@ internal static class OdfPresentationParser
     /// Read the static text on each slide master in <c>styles.xml</c> — footers and placeholder
     /// text that every slide using the master displays, and that the content traversal never sees.
     /// </summary>
-    private static void ExtractMasterPageText(ZipPackage archive, InternalDocumentBuilder builder)
+    private static void ExtractMasterPageText(ZipPackage archive, InternalDocumentBuilder builder, SecurityLimits? limits)
     {
         string? stylesXml = OdfContentParser.ReadEntry(archive, "styles.xml");
         if (stylesXml is null) return;
 
         XDocument doc;
-        try { doc = Cancel.ParseXml(stylesXml, LoadOptions.PreserveWhitespace); }
+        try { doc = XmlLimits.Parse(stylesXml, LoadOptions.PreserveWhitespace, limits); }
         catch (System.Xml.XmlException) { return; }
         if (doc.Root is null) return;
 

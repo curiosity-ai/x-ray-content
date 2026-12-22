@@ -14,25 +14,27 @@ namespace XRay.Content.Extractors;
 /// </summary>
 public sealed partial class TypstExtractor : IExtractor
 {
-    public IEnumerable<string> SupportedMimeTypes => new[] { "application/x-typst", "text/x-typst" };
+    public IEnumerable<string> SupportedMimeTypes => new[] { "text/vnd.typst", "application/x-typst", "text/x-typst" };
     public int Priority => 50;
 
     // The hash is optional: inside `#figure(...)` the call is written bare, as `image("…")`.
     [GeneratedRegex(@"#?image\(""([^""]*)""")] private static partial Regex ImageRe();
     [GeneratedRegex(@"columns:\s*(\d+)")] private static partial Regex ColumnsRe();
-    [GeneratedRegex(@"#cite\(<([^>]+)>\)")] private static partial Regex CiteRe();
     [GeneratedRegex(@"(^|[\s(])@([A-Za-z][A-Za-z0-9_:.-]*)")] private static partial Regex AtCiteRe();
-    [GeneratedRegex(@"^#link\(""([^""]*)""\)\[([^\]]*)\]")] private static partial Regex LinkRe();
-    [GeneratedRegex(@"keywords:\s*(?:""([^""]*)""|(\([^)]*\)))")] private static partial Regex KeywordsRe();
+    // Linear in the text whatever it repeats: each of these can run to the end looking for its closer.
+    private static readonly Regex CiteRe = new(@"#cite\(<([^>]+)>\)", RegexOptions.NonBacktracking);
+    private static readonly Regex KeywordsRe = new(@"keywords:\s*(?:""([^""]*)""|(\([^)]*\)))", RegexOptions.NonBacktracking);
     [GeneratedRegex(@"""([^""]*)""")] private static partial Regex QuotedItemRe();
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         var metadata = ExtractMetadata(text);
         var doc = BuildInternalDocument(text);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "typst", "Typst source");
         return doc;
     }
 
@@ -56,7 +58,7 @@ public sealed partial class TypstExtractor : IExtractor
 
     private static List<string>? ExtractKeywords(string content)
     {
-        var m = KeywordsRe().Match(content);
+        var m = KeywordsRe.Match(content);
         if (!m.Success) return null;
         if (m.Groups[1].Success)
         {
@@ -89,7 +91,7 @@ public sealed partial class TypstExtractor : IExtractor
         bool inDisplayMath = false;
         var mathBuf = new StringBuilder();
 
-        var lines = MarkupHelpers.Lines(content);
+        var lines = MarkupHelpers.Lines(TypstComments.Strip(content));
         int lineIdx = 0;
 
         while (lineIdx < lines.Count)
@@ -183,8 +185,19 @@ public sealed partial class TypstExtractor : IExtractor
                 continue;
             }
 
+            // An included file is not read by a parser that sees one document. An import only brings names into scope.
+            if (trimmed.StartsWith("#include ", StringComparison.Ordinal))
+            {
+                builder.AddWarning(new ProcessingWarning
+                {
+                    Source = "typst",
+                    Message = $"#include {trimmed["#include ".Length..].Trim()} references an external file that was not read; its content is missing from the extracted text",
+                });
+                continue;
+            }
+
             if (trimmed.StartsWith("#set ") || trimmed.StartsWith("#let ") || trimmed.StartsWith("#import ")
-                || trimmed.StartsWith("#include ") || trimmed.StartsWith("#pagebreak") || trimmed.StartsWith("#colbreak")
+                || trimmed.StartsWith("#pagebreak") || trimmed.StartsWith("#colbreak")
                 || trimmed.StartsWith("#v(") || trimmed.StartsWith("#h(") || trimmed.StartsWith("#bibliography("))
                 continue;
 
@@ -232,7 +245,7 @@ public sealed partial class TypstExtractor : IExtractor
                     FlushParagraph(paragraphBuf, builder);
                     // The marker run is the level and nothing else; it must not survive into the
                     // heading's text, or every renderer repeats it after its own marker.
-                    builder.PushHeading((byte)level, headingText, null, null);
+                    builder.PushHeading((byte)Math.Min(level, 255), headingText, null, null);
                 }
                 continue;
             }
@@ -315,6 +328,11 @@ public sealed partial class TypstExtractor : IExtractor
                 }
 
                 string figureSource = figureBuf.ToString();
+                int table = figureSource.IndexOf("#table", StringComparison.Ordinal) + 1;
+                if (table > 0 && CallOpenAt(figureSource, table, "table") is { } open
+                    && MatchingTypstParenthesis(figureSource, open) is { } close)
+                    EmitTable(figureSource[table..(close + 1)], builder);
+
                 var fm = ImageRe().Match(figureSource);
                 string? imagePath = fm.Success ? fm.Groups[1].Value : null;
                 string? caption = ExtractFigureCaption(figureSource);
@@ -430,7 +448,7 @@ public sealed partial class TypstExtractor : IExtractor
     private static (string Text, List<string> Keys) ExtractCitations(string raw)
     {
         var keys = new List<string>();
-        string afterCite = CiteRe().Replace(raw, m =>
+        string afterCite = CiteRe.Replace(raw, m =>
         {
             keys.Add(m.Groups[1].Value);
             return $"[{m.Groups[1].Value}]";
@@ -449,91 +467,208 @@ public sealed partial class TypstExtractor : IExtractor
         var cm = ColumnsRe().Match(tableStr);
         if (cm.Success && int.TryParse(cm.Groups[1].Value, out var nc)) numCols = nc;
 
-        var cells = new List<string>();
+        var cells = new List<(string Text, int Offset)>();
         bool inBracket = false;
+        int cellStart = 0;
         var cell = new StringBuilder();
-        foreach (char ch in tableStr)
+        for (int i = 0; i < tableStr.Length; i++)
         {
-            if (ch == '[') { inBracket = true; cell.Clear(); }
-            else if (ch == ']' && inBracket) { cells.Add(cell.ToString().Trim()); inBracket = false; cell.Clear(); }
+            char ch = tableStr[i];
+            if (ch == '[') { inBracket = true; cellStart = i; cell.Clear(); }
+            else if (ch == ']' && inBracket) { cells.Add((cell.ToString().Trim(), cellStart)); inBracket = false; cell.Clear(); }
             else if (inBracket) cell.Append(ch);
         }
         if (cells.Count == 0) return;
 
         int effCols = numCols > 0 ? numCols : cells.Count;
+        var header = ExplicitTableHeaderRange(tableStr);
+        int headerRow = -1;
         var rows = new List<List<string>>();
         for (int i = 0; i < cells.Count; i += effCols)
-            rows.Add(cells.GetRange(i, Math.Min(effCols, cells.Count - i)));
-        builder.PushTableFromCells(rows, null, null);
+        {
+            var row = cells.GetRange(i, Math.Min(effCols, cells.Count - i));
+            if (headerRow < 0 && header is var (from, to) && row.Count == effCols
+                && row.TrueForAll(c => c.Offset >= from && c.Offset < to))
+            {
+                headerRow = rows.Count;
+            }
+            rows.Add(row.ConvertAll(c => c.Text));
+        }
+
+        // The header may be written after body cells; it is the first row all the same.
+        List<string>? columns = null;
+        if (headerRow >= 0)
+        {
+            columns = new List<string>(rows[headerRow]);
+            rows.Insert(0, rows[headerRow]);
+            rows.RemoveAt(headerRow + 1);
+        }
+        builder.PushTable(new Table
+        {
+            Cells = rows,
+            Columns = columns,
+            HasHeader = columns is not null,
+            Markdown = Rendering.RenderCommon.RenderTableMarkdown(rows, columns is not null),
+        }, null, null);
     }
 
-    // ── inline annotations (byte-based) ─────────────────────────────────────
+    /// <summary>
+    /// The arguments of <c>table.header(...)</c>, or of its imported <c>header(...)</c> alias, outside
+    /// cell content, strings and comments; <c>null</c> when the table declares no header. Port of
+    /// <c>explicit_table_header_range</c>.
+    /// </summary>
+    private static (int From, int To)? ExplicitTableHeaderRange(string s)
+    {
+        int brackets = 0;
+        for (int i = 0; i < s.Length;)
+        {
+            Cancel.Every(i, 0xFFF);
+            if (s[i] == '"') { i = SkipTypstString(s, i); continue; }
+            if (brackets == 0 && SkipTypstComment(s, i) is { } next) { i = next; continue; }
 
+            if (s[i] == '[') brackets++;
+            else if (s[i] == ']') brackets = Math.Max(0, brackets - 1);
+            else if (brackets == 0 && (CallOpenAt(s, i, "table.header") ?? CallOpenAt(s, i, "header")) is { } open)
+                return MatchingTypstParenthesis(s, open) is { } close ? (open + 1, close) : null;
+            i++;
+        }
+        return null;
+    }
+
+    /// <summary>The index after the string literal that opens at <paramref name="open"/>.</summary>
+    private static int SkipTypstString(string s, int open)
+    {
+        int i = open + 1;
+        while (i < s.Length && s[i] != '"') i += s[i] == '\\' ? 2 : 1;
+        return Math.Min(i + 1, s.Length);
+    }
+
+    /// <summary>The index after a line comment or a nested block comment at <paramref name="i"/>, or
+    /// <c>null</c> when none starts there.</summary>
+    private static int? SkipTypstComment(string s, int i)
+    {
+        if (string.CompareOrdinal(s, i, "//", 0, 2) == 0)
+        {
+            int newline = s.IndexOf('\n', i);
+            return newline < 0 ? s.Length : newline + 1;
+        }
+        if (string.CompareOrdinal(s, i, "/*", 0, 2) != 0) return null;
+
+        int depth = 1;
+        i += 2;
+        while (i < s.Length && depth > 0)
+        {
+            if (string.CompareOrdinal(s, i, "/*", 0, 2) == 0) { depth++; i += 2; }
+            else if (string.CompareOrdinal(s, i, "*/", 0, 2) == 0) { depth--; i += 2; }
+            else i++;
+        }
+        return i;
+    }
+
+    /// <summary>The opening parenthesis of a call to <paramref name="name"/> at <paramref name="i"/>.</summary>
+    private static int? CallOpenAt(string s, int i, string name)
+    {
+        if (string.CompareOrdinal(s, i, name, 0, name.Length) != 0 || (i > 0 && IsTypstIdentifierChar(s[i - 1]))) return null;
+
+        int next = i + name.Length;
+        while (next < s.Length && char.IsWhiteSpace(s[next])) next++;
+        return next < s.Length && s[next] == '(' ? next : null;
+    }
+
+    private static int? MatchingTypstParenthesis(string s, int open)
+    {
+        int parentheses = 1, brackets = 0;
+        for (int i = open + 1; i < s.Length;)
+        {
+            Cancel.Every(i, 0xFFF);
+            if (s[i] == '"') { i = SkipTypstString(s, i); continue; }
+            if (SkipTypstComment(s, i) is { } next) { i = next; continue; }
+
+            if (s[i] == '[') brackets++;
+            else if (s[i] == ']') brackets = Math.Max(0, brackets - 1);
+            else if (brackets == 0 && s[i] == '(') parentheses++;
+            else if (brackets == 0 && s[i] == ')' && --parentheses == 0) return i;
+            i++;
+        }
+        return null;
+    }
+
+    private static bool IsTypstIdentifierChar(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' || c > '\x7F';
+
+    // ── inline annotations ──────────────────────────────────────────────────
+
+    /// <summary>Text without its markers, with annotations for <c>*bold*</c>, <c>_italic_</c>, code and links.</summary>
     private static (string, List<TextAnnotation>) ParseInlineAnnotations(string raw)
     {
-        byte[] b = Encoding.UTF8.GetBytes(raw);
-        int len = b.Length;
-        var outBuf = new Utf8Buf();
+        var output = new Utf8Buf();
         var anns = new List<TextAnnotation>();
+        MarkupHelpers.ForwardSearch stars = new(raw, "*"), underscores = new(raw, "_"), ticks = new(raw, "`"),
+            urls = new(raw, "\")["), brackets = new(raw, "]");
+        const string link = "#link(\"";
         int i = 0;
 
-        while (i < len)
+        void Emit(string text, AnnotationKind kind)
         {
-            if (b[i] == (byte)'#' && SliceStartsWith(b, i, "#link(\""))
+            uint start = output.Len;
+            output.Append(text);
+            if (output.Len > start) anns.Add(MarkupHelpers.Annotation(start, output.Len, kind));
+        }
+
+        while (i < raw.Length)
+        {
+            Cancel.Every(i, 0xFFFF);
+            char c = raw[i];
+            if (c == '#' && string.CompareOrdinal(raw, i, link, 0, link.Length) == 0
+                && urls.At(i + link.Length) is var urlEnd and >= 0 && raw.IndexOf('"', i + link.Length) == urlEnd
+                && brackets.At(urlEnd + 3) is var labelEnd and >= 0)
             {
-                var link = ParseLinkAt(b, i);
-                if (link is not null)
-                {
-                    uint start = outBuf.Len;
-                    outBuf.Append(link.Value.display);
-                    uint end = outBuf.Len;
-                    anns.Add(MarkupHelpers.Annotation(start, end, MarkupHelpers.Link(link.Value.url, null)));
-                    i += link.Value.consumed;
-                    continue;
-                }
+                Emit(raw[(urlEnd + 3)..labelEnd], MarkupHelpers.Link(raw[(i + link.Length)..urlEnd], null));
+                i = labelEnd + 1;
+                continue;
             }
-
-            int clen = Utf8CharLen(b, i);
-            char c = (char)0;
-            if (clen == 1) c = (char)b[i];
-
-            if (c == '*') HandleMarker(b, ref i, len, outBuf, anns, (byte)'*', MarkupHelpers.Bold);
-            else if (c == '_') HandleMarker(b, ref i, len, outBuf, anns, (byte)'_', MarkupHelpers.Italic);
-            else if (c == '`') HandleMarker(b, ref i, len, outBuf, anns, (byte)'`', MarkupHelpers.Code);
-            else { outBuf.Append(Enc(b, i, i + clen)); i += clen; }
+            if (c == '\\' && ParseEscape(raw, i) is var (escaped, length))
+            {
+                output.Append(escaped);
+                i += length;
+                continue;
+            }
+            var (closers, kind) = c switch
+            {
+                '*' => (stars, MarkupHelpers.Bold),
+                '_' => (underscores, MarkupHelpers.Italic),
+                '`' => (ticks, MarkupHelpers.Code),
+                _ => (null, default(AnnotationKind)!),
+            };
+            if (closers?.At(i + 1) is { } close and >= 0)
+            {
+                Emit(raw[(i + 1)..close], kind);
+                i = close + 1;
+                continue;
+            }
+            int size = char.IsHighSurrogate(c) && i + 1 < raw.Length ? 2 : 1;
+            output.Append(raw.Substring(i, size));
+            i += size;
         }
-        return (outBuf.ToString(), anns);
+        return (output.ToString(), anns);
     }
 
-    private static void HandleMarker(byte[] b, ref int i, int len, Utf8Buf outBuf, List<TextAnnotation> anns, byte marker, AnnotationKind kind)
+    /// <summary>
+    /// What an escape stands for and its length: a backslash and an ASCII punctuation character, or <c>\u{...}</c>
+    /// with a hexadecimal code point.
+    /// </summary>
+    private static (string Text, int Length)? ParseEscape(string s, int at)
     {
-        int close = FindClosingMarkerByte(b, i + 1, marker);
-        if (close >= 0)
+        if (at + 1 >= s.Length) return null;
+        if (string.CompareOrdinal(s, at + 1, "u{", 0, 2) == 0)
         {
-            uint start = outBuf.Len;
-            outBuf.Append(Enc(b, i + 1, close));
-            uint end = outBuf.Len;
-            if (end > start) anns.Add(MarkupHelpers.Annotation(start, end, kind));
-            i = close + 1;
+            int end = at + 3;
+            while (end < s.Length && end < at + 11 && char.IsAsciiHexDigit(s[end])) end++;
+            return end > at + 3 && end < s.Length && s[end] == '}'
+                && Rune.TryCreate(Convert.ToUInt32(s[(at + 3)..end], 16), out var rune)
+                ? (rune.ToString(), end + 1 - at) : null;
         }
-        else { outBuf.AppendByte(marker); i += 1; }
-    }
-
-    private static int FindClosingMarkerByte(byte[] b, int start, byte marker)
-    {
-        for (int j = start; j < b.Length; j++) if (b[j] == marker) return j;
-        return -1;
-    }
-
-    private static (string url, string display, int consumed)? ParseLinkAt(byte[] b, int at)
-    {
-        string tail = Encoding.UTF8.GetString(b, at, b.Length - at);
-        var m = LinkRe().Match(tail);
-        if (!m.Success || m.Index != 0) return null;
-        string url = m.Groups[1].Value;
-        string display = m.Groups[2].Value;
-        int consumed = Encoding.UTF8.GetByteCount(m.Value);
-        return (url, display, consumed);
+        return char.IsAscii(s[at + 1]) && (char.IsPunctuation(s[at + 1]) || char.IsSymbol(s[at + 1])) ? (s.Substring(at + 1, 1), 2) : null;
     }
 
     private static string? ExtractBracketContent(string s, string prefix)
@@ -543,23 +678,5 @@ public sealed partial class TypstExtractor : IExtractor
         int end = after.IndexOf(']');
         if (end < 0) return null;
         return after.Substring(0, end);
-    }
-
-    private static string Enc(byte[] b, int s, int e) => Encoding.UTF8.GetString(b, s, e - s);
-    private static bool SliceStartsWith(byte[] b, int at, string s)
-    {
-        byte[] m = Encoding.ASCII.GetBytes(s);
-        if (at + m.Length > b.Length) return false;
-        for (int k = 0; k < m.Length; k++) if (b[at + k] != m[k]) return false;
-        return true;
-    }
-    private static int Utf8CharLen(byte[] b, int i)
-    {
-        byte c = b[i];
-        if (c < 0x80) return 1;
-        if ((c & 0xE0) == 0xC0) return 2;
-        if ((c & 0xF0) == 0xE0) return 3;
-        if ((c & 0xF8) == 0xF0) return 4;
-        return 1;
     }
 }

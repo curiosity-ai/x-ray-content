@@ -81,6 +81,15 @@ public sealed class OutputFormatConverter : JsonConverter<OutputFormat>
 /// <summary>Trimmed, native-only extraction configuration.</summary>
 public sealed class ExtractionConfig
 {
+    /// <summary>Which parts of a notebook's code cells are extracted. Upstream's <c>jupyter_cell_rendering</c>.</summary>
+    public JupyterCellRendering JupyterCellRendering { get; set; } = JupyterCellRendering.Both;
+
+    /// <summary>
+    /// Whether a notebook cell's visibility tags are obeyed: <c>hide-input</c>, <c>hide-output</c>, <c>hide-cell</c> and
+    /// their <c>remove-</c> forms leave that part out, as Jupyter Book does. On, as upstream's <c>apply_notebook_cell_tags</c>.
+    /// </summary>
+    public bool ApplyNotebookCellTags { get; set; } = true;
+
     public ResultFormat ResultFormat { get; set; } = ResultFormat.Unified;
     public OutputFormat OutputFormat { get; set; } = OutputFormat.Plain;
     public bool IncludeDocumentStructure { get; set; }
@@ -181,12 +190,34 @@ public sealed class ExtractionConfig
     public SecurityLimits? SecurityLimits { get; set; }
 
     /// <summary>
+    /// Report a data file that cannot be parsed as an error. Off by default: JSON, YAML, TOML or XML that does
+    /// not parse (a Helm template, for one), or that runs into the entity-length, table-cell or content-size
+    /// limit, is read as plain text with a <c>parse-fallback</c> warning. Limits on archives and nesting
+    /// are errors either way.
+    /// </summary>
+    public bool StrictParse { get; set; }
+
+    /// <summary>
     /// How <c>OutputFormat.Html</c> is rendered. <c>null</c> keeps the markdown-based renderer;
     /// setting it selects <see cref="XRay.Content.Rendering.StyledHtmlRenderer"/>.
     /// </summary>
     [JsonPropertyName("html_output")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public HtmlOutputConfig? HtmlOutput { get; set; }
+
+    /// <summary>
+    /// Which running headers and footers are part of the text. <c>null</c>, the default, leaves those of an office
+    /// document out of the text (they stay among the elements, on their own layer) and keeps the <c>&lt;header&gt;</c>
+    /// and <c>&lt;footer&gt;</c> elements of a page.
+    /// </summary>
+    [JsonPropertyName("content_filter")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ContentFilterConfig? ContentFilter { get; set; }
+
+    /// <summary>How an HTML page is converted. Upstream's <c>html_options</c>, of which this holds the choices below.</summary>
+    [JsonPropertyName("html_options")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public HtmlConversionOptions? Html { get; set; }
 
     /// <summary>
     /// The input's file name, when the caller knows it. Used to fall back to extension-based
@@ -206,6 +237,17 @@ public sealed class ExtractionConfig
     /// </summary>
     [JsonIgnore]
     public XRayOptions Options { get; set; } = XRayOptions.Default;
+}
+
+/// <summary>Which parts of a notebook's code cells are extracted.</summary>
+public enum JupyterCellRendering
+{
+    /// <summary>The source and the saved outputs.</summary>
+    Both,
+    /// <summary>The source alone.</summary>
+    Source,
+    /// <summary>The saved outputs alone.</summary>
+    Outputs,
 }
 
 /// <summary>Kind of extraction input. Serialized as bare snake_case string.</summary>

@@ -7,9 +7,8 @@ using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Xml.Linq;
 using XRay.Content.Internal.MathMarkup;
-using XRay.Content.Types;
-
 using XRay.Content.Core;
+using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Odf;
 
@@ -19,12 +18,15 @@ internal readonly record struct OdfImage(byte[] Data, string Format);
 /// <summary>Native ODF (OpenDocument Text) content parser. Ports the walking logic in odt.rs.</summary>
 internal static class OdfContentParser
 {
+    private const string WarningSource = "odt";
+
     // ── entry point ────────────────────────────────────────────────────────
 
     /// <summary>Build an <see cref="InternalDocument"/> from an ODT archive. Ports `build_internal_document`.</summary>
     public static InternalDocument BuildInternalDocument(ZipPackage archive, SecurityLimits? limits = null)
     {
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
+        EnsureNotEncrypted(archive, limits);
         var imageData = PreExtractImages(archive);
         var formulaData = PreExtractFormulas(archive);
 
@@ -33,25 +35,28 @@ internal static class OdfContentParser
         if (contentXml is null)
             return new InternalDocumentBuilder("odt").Build();
 
-        var doc = Cancel.ParseXml(contentXml, LoadOptions.PreserveWhitespace);
+        var doc = XmlLimits.Parse(contentXml, LoadOptions.PreserveWhitespace, limits);
         var root = doc.Root!;
         var styleMap = OdfStyles.BuildStyleMap(root);
         var listStyleMap = OdfStyles.BuildListStyleMap(root);
         // A named list style ("L1") is commonly declared in styles.xml's shared office:styles
         // rather than content.xml's automatic-styles. Merge those in, without letting them
         // override a same-named style content.xml already defined.
-        if (ReadEntry(archive, "styles.xml") is { } stylesXmlForLists)
+        var builder = new InternalDocumentBuilder("odt");
+        XDocument? stylesDoc = null;
+        if (ReadEntry(archive, "styles.xml") is { } stylesXml)
         {
             try
             {
-                var stylesDoc = Cancel.ParseXml(stylesXmlForLists, LoadOptions.PreserveWhitespace);
-                if (stylesDoc.Root is not null)
-                    foreach (var (name, ordered) in OdfStyles.BuildListStyleMap(stylesDoc.Root))
-                        listStyleMap.TryAdd(name, ordered);
+                stylesDoc = XmlLimits.Parse(stylesXml, LoadOptions.PreserveWhitespace, limits);
+                foreach (var (name, ordered) in OdfStyles.BuildListStyleMap(stylesDoc.Root!))
+                    listStyleMap.TryAdd(name, ordered);
             }
-            catch (System.Xml.XmlException) { }
+            catch (System.Xml.XmlException)
+            {
+                builder.AddWarning(Warning("styles.xml could not be parsed as XML; any headers and footers it defines were not extracted"));
+            }
         }
-        var builder = new InternalDocumentBuilder("odt");
 
         foreach (var bodyChild in root.Elements())
         {
@@ -66,9 +71,26 @@ internal static class OdfContentParser
             }
         }
 
-        if (!budget.Stopped) ExtractHeadersFooters(archive, builder);
-        budget.Cells.Report(builder.Warnings, "odt");
+        if (stylesDoc is not null && !budget.Stopped) ExtractHeadersFooters(stylesDoc.Root!, builder);
+        budget.Cells.Report(builder.Warnings, WarningSource);
         return builder.Build();
+    }
+
+    private static ProcessingWarning Warning(string message) => new() { Source = WarningSource, Message = message };
+
+    /// <summary>Say that a file is encrypted rather than that its XML is malformed. Ports
+    /// `ensure_content_is_not_encrypted`.</summary>
+    internal static void EnsureNotEncrypted(ZipPackage archive, SecurityLimits? limits)
+    {
+        if (ReadEntry(archive, "META-INF/manifest.xml") is not { } manifestXml) return;
+        XDocument manifest;
+        try { manifest = XmlLimits.Parse(manifestXml, LoadOptions.None, limits); }
+        catch (System.Xml.XmlException) { return; }
+
+        if (manifest.Descendants().Any(e => e.Name.LocalName == "file-entry"
+                && OdfStyles.Attr(e, "full-path")?.TrimStart('/') == "content.xml"
+                && e.Descendants().Any(d => d.Name.LocalName == "encryption-data")))
+            throw new InvalidDataException("content.xml is encrypted; encrypted OpenDocument files are not supported");
     }
 
     // ── recursive body walk ────────────────────────────────────────────────
@@ -83,7 +105,7 @@ internal static class OdfContentParser
         Dictionary<string, string> formulaData,
         SecurityBudget budget)
     {
-        uint footnoteCounter = 0;
+        var notes = new NoteCounters();
 
         foreach (var node in parent.Elements())
         {
@@ -91,42 +113,84 @@ internal static class OdfContentParser
             switch (node.Name.LocalName)
             {
                 case "h":
-                {
-                    var (text, _, uris) = CollectAnnotations(node, styleMap);
-                    foreach (var uri in uris)
-                        builder.PushUri(uri);
-                    var trimmed = text.Trim();
-                    if (trimmed.Length > 0)
-                    {
-                        byte level = 1;
-                        var lv = OdfStyles.Attr(node, "outline-level");
-                        if (lv is not null && byte.TryParse(lv, out var parsed))
-                            level = parsed;
-                        builder.PushHeading(level, trimmed, null, null);
-                    }
+                    HandleHeading(node, builder, styleMap, formulaData, budget);
                     break;
-                }
                 case "p":
-                    HandleParagraph(node, builder, styleMap, imageData, formulaData, ref footnoteCounter, budget);
+                    HandleParagraph(node, builder, styleMap, imageData, formulaData, notes, budget);
+                    break;
+                case "frame":
+                    // Anchored to the page: a child of the body rather than of a paragraph.
+                    HandleFrame(node, builder, imageData, formulaData);
+                    foreach (var textBox in node.Elements().Where(e => e.Name.LocalName == "text-box"))
+                        BuildNested(textBox);
                     break;
                 case "table":
                 {
-                    var cells = ExtractTableCells(node);
+                    var (cells, firstRowIsHeader) = ExtractTableRows(node);
                     if (cells.Count > 0)
                     {
-                        cells = budget.Cells.Fit(cells, $"table {builder.TableCount + 1}");
-                        if (cells.Count > 0) builder.PushTableFromCells(cells, null, null);
+                        if (HasRepeatedContent(node))
+                            builder.AddWarning(Warning("A table cell with table:number-columns-repeated and non-empty content was collapsed "
+                                + "to a single cell; the extracted row is narrower than the source table and following columns may be misaligned"));
+                        var fitted = budget.Cells.Fit(cells, $"table {builder.TableCount + 1}");
+                        if (fitted.Count > 0)
+                            builder.PushTableFromCells(
+                                fitted, firstRowIsHeader && ReferenceEquals(fitted, cells) ? new List<string>(cells[0]) : null, null, null);
                     }
                     break;
                 }
                 case "list":
-                    BuildList(node, builder, listStyleMap);
+                    BuildList(node, builder, listStyleMap, imageData, formulaData, budget);
                     break;
                 case "section":
-                    BuildInternalElements(node, builder, styleMap, listStyleMap, imageData, formulaData, budget);
+                    BuildNested(node);
+                    break;
+                case "table-of-content" or "illustration-index" or "table-index" or "object-index" or "user-index"
+                    or "alphabetical-index" or "bibliography":
+                    if (node.Elements().FirstOrDefault(e => e.Name.LocalName == "index-body") is { } indexBody) BuildNested(indexBody);
                     break;
             }
         }
+
+        void BuildNested(XElement container)
+        {
+            budget.Enter();
+            BuildInternalElements(container, builder, styleMap, listStyleMap, imageData, formulaData, budget);
+            budget.Leave();
+        }
+    }
+
+    private sealed class NoteCounters
+    {
+        public uint Notes, Comments;
+    }
+
+    /// <summary>Ports `push_odt_heading`.</summary>
+    private static void HandleHeading(
+        XElement node,
+        InternalDocumentBuilder builder,
+        Dictionary<string, OdtStyleProps> styleMap,
+        Dictionary<string, string> formulaData,
+        SecurityBudget budget)
+    {
+        var line = OwnLine.Of(node);
+        var inlineFormulas = line.HasText ? formulaData : null;
+        var (text, annotations, uris) = CollectAnnotations(node, styleMap, inlineFormulas);
+        foreach (var uri in uris)
+            builder.PushUri(uri);
+        (text, annotations) = AnnotatedText.Trim(text, annotations);
+        if (text.Length > 0)
+        {
+            if (!budget.TryFit(text, out string heading)) return;
+            if (heading.Length < text.Length) annotations = ContentLimit.Clip(annotations, heading);
+            byte level = byte.TryParse(OdfStyles.Attr(node, "outline-level"), out var parsed) ? parsed : (byte)1;
+            uint index = builder.PushHeading(level, heading, null, null);
+            annotations.RemoveAll(a => a.Kind.MathDisplay is null);
+            if (annotations.Count > 0) builder.SetAnnotations(index, annotations);
+        }
+        foreach (var (frame, inLine) in line.Frames)
+            if (!(inLine && InlineFormula(frame, inlineFormulas) is not null) && FrameFormula(frame, formulaData) is { Length: > 0 } latex)
+                builder.PushFormula(latex, null, null);
     }
 
     private static void HandleParagraph(
@@ -135,179 +199,210 @@ internal static class OdfContentParser
         Dictionary<string, OdtStyleProps> styleMap,
         Dictionary<string, OdfImage> imageData,
         Dictionary<string, string> formulaData,
-        ref uint footnoteCounter,
+        NoteCounters counters,
         SecurityBudget budget)
     {
-        var footnoteMarkers = new List<string>();
+        var markers = new List<(string Marker, string Key)>();
 
-        // draw:frame descendants — images or embedded formulas.
-        foreach (var desc in DescendantsAndSelf(node))
+        // Images, and formulas that stand on a line of their own. A formula in the paragraph's
+        // sentence is written there.
+        var line = OwnLine.Of(node);
+        var inlineFormulas = line.HasText ? formulaData : null;
+        var inLine = line.Frames.Where(f => f.InLine).Select(f => f.Frame).ToHashSet();
+        foreach (var frame in node.Descendants().Where(e => e.Name.LocalName == "frame"))
+            if (!inLine.Contains(frame) || InlineFormula(frame, inlineFormulas) is null)
+                HandleFrame(frame, builder, imageData, formulaData);
+
+        foreach (var note in node.Descendants().Where(e => e.Name.LocalName == "note"))
         {
-            if (desc.Name.LocalName != "frame")
-                continue;
-
-            bool isFormula = false;
-            foreach (var frameChild in desc.Elements())
-            {
-                if (frameChild.Name.LocalName != "object")
-                    continue;
-                var objHref = OdfStyles.Attr(frameChild, "href");
-                if (objHref is null)
-                    continue;
-                var normalized = TrimStartStr(objHref, "./");
-                if (formulaData.TryGetValue(normalized, out var formulaText))
-                {
-                    builder.PushFormula(formulaText, null, null);
-                    isFormula = true;
-                    break;
-                }
-            }
-
-            if (isFormula)
-                continue;
-
-            foreach (var frameChild in DescendantsAndSelf(desc))
-            {
-                if (frameChild.Name.LocalName != "image")
-                    continue;
-
-                // A captioned figure nests a frame inside this one, and the inner frame owns its
-                // image. Without this the image is emitted once for the outer frame and again for
-                // the inner one.
-                bool ownedByNestedFrame = false;
-                for (var a = frameChild.Parent; a is not null && a != desc; a = a.Parent)
-                    if (a.Name.LocalName == "frame") { ownedByNestedFrame = true; break; }
-                if (ownedByNestedFrame)
-                    continue;
-
-                var href = OdfStyles.Attr(frameChild, "href");
-
-                // Richer alt text: svg:title/svg:desc/text:p, else frame's svg:title attribute.
-                var description = ExtractFrameDescription(desc) ?? OdfStyles.Attr(desc, "title");
-
-                if (href is not null && imageData.TryGetValue(href, out var img))
-                {
-                    var image = new ExtractedImage
-                    {
-                        Data = img.Data,
-                        Format = img.Format,
-                        ImageIndex = 0,
-                        IsMask = false,
-                        Description = description,
-                        // image_kind::classify is intentionally skipped (ImageKind/KindConfidence null).
-                    };
-                    uint idx = builder.PushImage(description, image, null, null);
-                    builder.SetAttributes(idx, new Dictionary<string, string> { ["src"] = href });
-                }
-                else
-                {
-                    var textVal = description ?? href ?? "";
-                    var elem = InternalElement.TextElement(ElementKind.Image(0), textVal, 0);
-                    uint idx = builder.PushElement(elem);
-                    if (href is not null)
-                        builder.SetAttributes(idx, new Dictionary<string, string> { ["src"] = href });
-                }
-            }
-        }
-
-        // Footnotes: collect citation markers + push definitions on the Footnote layer.
-        foreach (var child in DescendantsAndSelf(node))
-        {
-            if (child.Name.LocalName != "note")
-                continue;
-            var noteId = OdfStyles.Attr(child, "id");
+            var noteId = OdfStyles.Attr(note, "id");
             // The key prefix carries the note class (#118): "fn" for a footnote, "en" for an
             // endnote. Both the ref and the definition are keyed identically, which is the only
-            // thing that tells the two classes apart — no ElementKind distinguishes them.
-            string keyPrefix = OdfStyles.Attr(child, "note-class") == "endnote" ? "en" : "fn";
+            // thing that tells the two classes apart: no ElementKind distinguishes them.
+            string keyPrefix = NoteLabel(note) == "endnote" ? "en" : "fn";
 
-            foreach (var noteChild in child.Elements())
+            foreach (var noteChild in note.Elements())
             {
+                string text = ExtractNodeText(noteChild)?.Trim() ?? "";
+                if (text.Length == 0) continue;
                 if (noteChild.Name.LocalName == "note-citation")
                 {
-                    var citationText = ExtractNodeText(noteChild) ?? "";
-                    var citationTrimmed = citationText.Trim();
-                    if (citationTrimmed.Length > 0)
-                    {
-                        footnoteCounter += 1;
-                        var key = noteId is not null ? keyPrefix + noteId : $"{keyPrefix}{footnoteCounter}";
-                        footnoteMarkers.Add(citationTrimmed);
-                        builder.PushFootnoteRef(citationTrimmed, key, null);
-                    }
+                    counters.Notes++;
+                    markers.Add((text, keyPrefix + (noteId ?? counters.Notes.ToString())));
                 }
-                if (noteChild.Name.LocalName == "note-body")
+                else if (noteChild.Name.LocalName == "note-body")
                 {
-                    var noteText = ExtractNodeText(noteChild);
-                    if (noteText is not null)
-                    {
-                        var trimmed = noteText.Trim();
-                        if (trimmed.Length > 0)
-                        {
-                            string key;
-                            if (noteId is not null)
-                            {
-                                key = keyPrefix + noteId;
-                            }
-                            else
-                            {
-                                if (footnoteCounter == 0)
-                                    footnoteCounter += 1;
-                                key = $"{keyPrefix}{footnoteCounter}";
-                            }
-                            uint defIdx = builder.PushFootnoteDefinition(trimmed, key, null);
-                            builder.SetLayer(defIdx, ContentLayer.Footnote);
-                        }
-                    }
+                    if (noteId is null && counters.Notes == 0) counters.Notes++;
+                    uint definition = builder.PushFootnoteDefinition(text, keyPrefix + (noteId ?? counters.Notes.ToString()), null);
+                    builder.SetLayer(definition, ContentLayer.Footnote);
                 }
             }
         }
 
-        var (paraText, annotations, paraUris) = CollectAnnotations(node, styleMap);
-        var text = new StringBuilder(paraText);
+        foreach (var comment in node.Descendants().Where(e => e.Name.LocalName == "annotation"))
+        {
+            string body = string.Join("\n", comment.Elements().Where(e => e.Name.LocalName == "p")
+                .Select(p => ExtractNodeText(p)?.Trim()).Where(t => !string.IsNullOrEmpty(t)));
+            if (body.Length == 0) continue;
+            counters.Comments++;
+            string key = "cmt" + (OdfStyles.Attr(comment, "name") ?? counters.Comments.ToString());
+            string? creator = comment.Elements().Where(e => e.Name.LocalName == "creator").Select(NodeText).FirstOrDefault()?.Trim();
+            markers.Add((string.IsNullOrEmpty(creator) ? $"comment {counters.Comments}" : creator, key));
+            uint definition = builder.PushFootnoteDefinition(body, key, null);
+            builder.SetLayer(definition, ContentLayer.Footnote);
+        }
+
+        var (paraText, annotations, paraUris) = CollectAnnotations(node, styleMap, inlineFormulas);
+        var paragraph = new StringBuilder(paraText);
         foreach (var uri in paraUris)
             builder.PushUri(uri);
 
         // Caption paragraphs nested in draw:frame > draw:text-box, missed by CollectAnnotations.
-        foreach (var frame in node.Elements())
+        foreach (var caption in node.Elements().Where(e => e.Name.LocalName == "frame")
+                     .Elements().Where(e => e.Name.LocalName == "text-box").Elements().Where(e => e.Name.LocalName == "p"))
         {
-            if (frame.Name.LocalName != "frame")
-                continue;
-            foreach (var textBox in frame.Elements())
+            var (text, _, captionUris) = CollectAnnotations(caption, styleMap, null);
+            foreach (var uri in captionUris)
+                builder.PushUri(uri);
+            text = text.Trim();
+            if (text.Length == 0) continue;
+            if (paragraph.Length > 0) paragraph.Append('\n');
+            paragraph.Append(text);
+        }
+
+        var (trimmed, kept) = AnnotatedText.Trim(paragraph.ToString(), annotations);
+        if (trimmed.Length > 0)
+        {
+            if (!budget.TryFit(trimmed, out string fitted)) return;
+            if (fitted.Length < trimmed.Length) kept = ContentLimit.Clip(kept, fitted);
+            builder.PushParagraph(fitted, kept, null, null);
+        }
+        foreach (var (marker, key) in markers) builder.PushFootnoteRef(marker, key, null);
+    }
+
+    private static string NoteLabel(XElement note) => OdfStyles.Attr(note, "note-class") == "endnote" ? "endnote" : "footnote";
+
+    // ── frames and formulas ────────────────────────────────────────────────
+
+    /// <summary>The LaTeX of the formula object a frame holds, or null when it holds none.</summary>
+    private static string? FrameFormula(XElement frame, Dictionary<string, string> formulaData)
+    {
+        foreach (var child in frame.Elements())
+            if (child.Name.LocalName == "object" && OdfStyles.Attr(child, "href") is { } href
+                && formulaData.TryGetValue(TrimStartStr(href, "./"), out var latex))
+                return latex.Trim();
+        return null;
+    }
+
+    /// <summary>The formula of a frame that sits in its line like a character.</summary>
+    private static string? InlineFormula(XElement node, Dictionary<string, string>? formulaData) =>
+        formulaData is not null && node.Name.LocalName == "frame" && OdfStyles.Attr(node, "anchor-type") == "as-char"
+            ? FrameFormula(node, formulaData)
+            : null;
+
+    /// <summary>
+    /// What stands on a paragraph's own line: whether it has words, or only an equation's number and
+    /// punctuation, in which case its formula is a displayed one. Ports `OwnLine` / `walk_own_line`.
+    /// </summary>
+    private sealed class OwnLine
+    {
+        private readonly StringBuilder _marks = new();
+        private bool _worded;
+
+        public List<(XElement Frame, bool InLine)> Frames { get; } = new();
+
+        public bool HasText
+        {
+            get
             {
-                if (textBox.Name.LocalName != "text-box")
-                    continue;
-                foreach (var nestedP in textBox.Elements())
-                {
-                    if (nestedP.Name.LocalName != "p")
-                        continue;
-                    var (caption, _, captionUris) = CollectAnnotations(nestedP, styleMap);
-                    foreach (var uri in captionUris)
-                        builder.PushUri(uri);
-                    var captionTrimmed = caption.Trim();
-                    if (captionTrimmed.Length > 0)
-                    {
-                        if (text.Length > 0)
-                            text.Append('\n');
-                        text.Append(captionTrimmed);
-                    }
-                }
+                var marks = _marks.ToString().AsSpan().Trim(".,;:");
+                return _worded || !(marks.IsEmpty || IsEquationNumber(marks));
             }
         }
 
-        // Inject inline footnote markers [^N].
-        foreach (var citation in footnoteMarkers)
+        public static OwnLine Of(XElement node)
         {
-            var marker = $"[^{citation}]";
-            if (text.ToString().IndexOf(marker, StringComparison.Ordinal) < 0)
-                text.Append(marker);
+            var line = new OwnLine();
+            line.Walk(node, inLine: true);
+            return line;
         }
 
-        var finalTrimmed = text.ToString().Trim();
-        if (finalTrimmed.Length > 0)
+        private void Walk(XElement node, bool inLine)
         {
-            if (!budget.TryFit(finalTrimmed, out string kept)) return;
-            if (kept.Length < finalTrimmed.Length) annotations = ContentLimit.Clip(annotations, kept);
-            builder.PushParagraph(kept, annotations, null, null);
+            foreach (var child in node.Nodes())
+            {
+                if (child is XText text)
+                {
+                    if (inLine) Read(text.Value);
+                    continue;
+                }
+                if (child is not XElement e || e.Name.LocalName is "note" or "annotation" or "page-number" or "page-count") continue;
+                if (e.Name.LocalName == "frame")
+                {
+                    _worded |= inLine && _marks.ToString().AsSpan().IndexOfAny(",;:") >= 0;
+                    Frames.Add((e, inLine));
+                }
+                Walk(e, inLine && e.Name.LocalName is not ("frame" or "text-box"));
+            }
+        }
+
+        private void Read(string text)
+        {
+            foreach (char c in text)
+            {
+                if (_worded) return;
+                if (char.IsWhiteSpace(c)) continue;
+                if (char.IsAsciiDigit(c) || c is '.' or ',' or ';' or ':' or '(' or ')' or '[' or ']') _marks.Append(c);
+                else _worded = true;
+            }
+        }
+
+        private static bool IsEquationNumber(ReadOnlySpan<char> text) =>
+            text.Length > 2 && (text[0], text[^1]) is ('(', ')') or ('[', ']') && char.IsAsciiDigit(text[1])
+            && text[1..^1].IndexOfAnyExcept("0123456789.") < 0;
+    }
+
+    /// <summary>Emit a frame's formula, or its images. Ports `handle_odt_frame`.</summary>
+    private static void HandleFrame(
+        XElement frame, InternalDocumentBuilder builder, Dictionary<string, OdfImage> imageData, Dictionary<string, string> formulaData)
+    {
+        if (FrameFormula(frame, formulaData) is { } formula)
+        {
+            if (formula.Length > 0) builder.PushFormula(formula, null, null);
+            return;
+        }
+
+        foreach (var imageNode in frame.Descendants())
+        {
+            // A captioned figure nests a frame inside this one, and the inner frame owns its image.
+            if (imageNode.Name.LocalName != "image"
+                || imageNode.Ancestors().First(a => a.Name.LocalName == "frame") != frame) continue;
+
+            var href = OdfStyles.Attr(imageNode, "href");
+            // svg:title, svg:desc or text:p, else the frame's own title attribute.
+            var description = ExtractFrameDescription(frame) ?? OdfStyles.Attr(frame, "title");
+
+            uint index;
+            if (href is not null && imageData.TryGetValue(href, out var img))
+            {
+                index = builder.PushImage(description, new ExtractedImage
+                {
+                    Data = img.Data,
+                    Format = img.Format,
+                    ImageIndex = 0,
+                    IsMask = false,
+                    Description = description,
+                    SourcePath = href,
+                }, null, null);
+            }
+            else
+            {
+                index = builder.PushElement(InternalElement.TextElement(ElementKind.Image(0), description ?? href ?? "", 0));
+                if (href is not null)
+                    builder.AddWarning(Warning($"Image reference '{href}' could not be resolved to embedded image data (expected under "
+                        + "Pictures/); a text placeholder was extracted instead of the image"));
+            }
+            if (href is not null) builder.SetAttributes(index, new Dictionary<string, string> { ["src"] = href });
         }
     }
 
@@ -317,7 +412,8 @@ internal static class OdfContentParser
     /// <remarks>A nested list resolves its own style name rather than inheriting its parent's: a
     /// numbered outline commonly alternates numbered and bulleted levels.</remarks>
     private static void BuildList(
-        XElement listNode, InternalDocumentBuilder builder, Dictionary<string, bool> listStyleMap)
+        XElement listNode, InternalDocumentBuilder builder, Dictionary<string, bool> listStyleMap,
+        Dictionary<string, OdfImage> imageData, Dictionary<string, string> formulaData, SecurityBudget budget)
     {
         string? styleName = OdfStyles.Attr(listNode, "style-name");
         bool ordered = styleName is not null && listStyleMap.TryGetValue(styleName, out bool o) && o;
@@ -341,10 +437,14 @@ internal static class OdfContentParser
                             if (trimmed.Length > 0)
                                 builder.PushListItem(trimmed, ordered, new List<TextAnnotation>(), null, null);
                         }
+                        foreach (var frame in child.Descendants().Where(e => e.Name.LocalName == "frame"))
+                            HandleFrame(frame, builder, imageData, formulaData);
                         break;
                     }
                     case "list":
-                        BuildList(child, builder, listStyleMap);
+                        budget.Enter();
+                        BuildList(child, builder, listStyleMap, imageData, formulaData, budget);
+                        budget.Leave();
                         break;
                 }
             }
@@ -353,26 +453,8 @@ internal static class OdfContentParser
     }
 
     /// <summary>Ports `extract_odt_internal_headers_footers`. Reads styles.xml header/footer paragraphs.</summary>
-    private static void ExtractHeadersFooters(ZipPackage archive, InternalDocumentBuilder builder)
+    private static void ExtractHeadersFooters(XElement root, InternalDocumentBuilder builder)
     {
-        var stylesXml = ReadEntry(archive, "styles.xml");
-        if (stylesXml is null)
-            return;
-
-        XDocument doc;
-        try
-        {
-            doc = Cancel.ParseXml(stylesXml, LoadOptions.PreserveWhitespace);
-        }
-        catch (Exception) when (Cancel.NotCancelling)
-        {
-            return;
-        }
-
-        var root = doc.Root;
-        if (root is null)
-            return;
-
         foreach (var node in DescendantsAndSelf(root))
         {
             if (node.Name.LocalName == "header")
@@ -403,14 +485,15 @@ internal static class OdfContentParser
     /// <summary>Ports `collect_odt_annotations`. Byte offsets are UTF-8 byte lengths (Rust `str::len`).</summary>
     private static (string Text, List<TextAnnotation> Annotations, List<ExtractedUri> Uris) CollectAnnotations(
         XElement node,
-        Dictionary<string, OdtStyleProps> styleMap)
+        Dictionary<string, OdtStyleProps> styleMap,
+        Dictionary<string, string>? inlineFormulas)
     {
         var text = new StringBuilder();
         int byteLen = 0;
         var annotations = new List<TextAnnotation>();
         var uris = new List<ExtractedUri>();
 
-        CollectInlineRun(node, styleMap, text, ref byteLen, annotations, uris);
+        CollectInlineRun(node, styleMap, inlineFormulas, text, ref byteLen, annotations, uris);
 
         // Fallback: no children produced text → use the node's own direct text.
         if (text.Length == 0)
@@ -436,6 +519,7 @@ internal static class OdfContentParser
     private static void CollectInlineRun(
         XElement node,
         Dictionary<string, OdtStyleProps> styleMap,
+        Dictionary<string, string>? inlineFormulas,
         StringBuilder text,
         ref int byteLen,
         List<TextAnnotation> annotations,
@@ -445,12 +529,21 @@ internal static class OdfContentParser
         {
             if (child is XElement el)
             {
+                if (InlineFormula(el, inlineFormulas) is { } latex)
+                {
+                    if (latex.Length == 0) continue;
+                    uint from = (uint)byteLen;
+                    text.Append('$').Append(latex).Append('$');
+                    byteLen += Encoding.UTF8.GetByteCount(latex) + 2;
+                    annotations.Add(new TextAnnotation { Start = from, End = (uint)byteLen, Kind = AnnotationKind.Math(false) });
+                    continue;
+                }
                 switch (el.Name.LocalName)
                 {
                     case "span":
                     {
                         uint start = (uint)byteLen;
-                        CollectInlineRun(el, styleMap, text, ref byteLen, annotations, uris);
+                        CollectInlineRun(el, styleMap, inlineFormulas, text, ref byteLen, annotations, uris);
                         uint end = (uint)byteLen;
                         if (end == start)
                             continue;
@@ -487,6 +580,10 @@ internal static class OdfContentParser
                         text.Append('\t');
                         byteLen += 1;
                         break;
+                    case "s":
+                        text.Append(' ', SpaceRun(el));
+                        byteLen += SpaceRun(el);
+                        break;
                     case "line-break":
                         text.Append('\n');
                         byteLen += 1;
@@ -506,7 +603,7 @@ internal static class OdfContentParser
                     {
                         int charStart = text.Length;
                         uint start = (uint)byteLen;
-                        CollectInlineRun(el, styleMap, text, ref byteLen, annotations, uris);
+                        CollectInlineRun(el, styleMap, inlineFormulas, text, ref byteLen, annotations, uris);
                         uint end = (uint)byteLen;
                         if (end == start)
                             continue;
@@ -531,16 +628,9 @@ internal static class OdfContentParser
                     {
                         // An unknown wrapper (`text:ruby`, `text:meta`, a `draw:frame` holding a
                         // caption) is descended into rather than dropped.
-                        var t = NodeText(el);
-                        if (t is not null)
-                        {
-                            text.Append(t);
-                            byteLen += Encoding.UTF8.GetByteCount(t);
-                        }
-                        else
-                        {
-                            CollectInlineRun(el, styleMap, text, ref byteLen, annotations, uris);
-                        }
+                        // A formula in a drawing is its own element.
+                        CollectInlineRun(el, styleMap, el.Name.LocalName is "frame" or "text-box" ? null : inlineFormulas,
+                            text, ref byteLen, annotations, uris);
                         break;
                     }
                 }
@@ -553,58 +643,85 @@ internal static class OdfContentParser
         }
     }
 
-    /// <summary>Ports `extract_node_text`: concatenates span/tab/line-break/direct-text of the node's children.</summary>
+    /// <summary>The spaces a <c>text:s</c> stands for: XML collapses a run of them.</summary>
+    private static int SpaceRun(XElement s) =>
+        Math.Clamp(int.TryParse(OdfStyles.Attr(s, "c"), out int count) ? count : 1, 1, 256);
+
+    /// <summary>
+    /// The text of a node and everything below it. Blocks inside it (a cell's paragraphs, a nested
+    /// list or table) are separated by line breaks. Ports `extract_node_text`.
+    /// </summary>
     internal static string? ExtractNodeText(XElement node)
     {
-        var parts = new List<string>();
-        foreach (var child in node.Nodes())
+        var sb = new StringBuilder();
+        bool any = false;
+        void Block(string? text)
         {
-            if (child is XElement el)
-            {
-                switch (el.Name.LocalName)
-                {
-                    case "span":
-                    {
-                        var t = NodeText(el);
-                        if (t is not null)
-                            parts.Add(t);
-                        break;
-                    }
-                    case "tab":
-                        parts.Add("\t");
-                        break;
-                    case "line-break":
-                        parts.Add("\n");
-                        break;
-                    // A comment's body is not part of the text it annotates.
-                    case "annotation":
-                    case "annotation-end":
-                        break;
-                    // A field carries its last-rendered value as text — a slide master's page
-                    // number placeholder reads "<number>". That is the application's cache of
-                    // what the field showed, not something anyone wrote, and emitting it puts a
-                    // literal "<number>" in the extracted text of every presentation.
-                    case "page-number":
-                    case "page-count":
-                        break;
-                    default:
-                    {
-                        var t = NodeText(el);
-                        if (t is not null)
-                            parts.Add(t);
-                        break;
-                    }
-                }
-            }
-            else if (child is XText xt)
-            {
-                parts.Add(xt.Value);
-            }
+            text = text?.Trim();
+            if (string.IsNullOrEmpty(text)) return;
+            if (any) sb.Append('\n');
+            sb.Append(text);
+            any = true;
         }
 
-        if (parts.Count == 0)
-            return NodeText(node);
-        return string.Concat(parts);
+        foreach (var child in node.Nodes())
+        {
+            Cancel.ThrowIfRequested();
+            if (child is XText xt)
+            {
+                sb.Append(xt.Value);
+                any = true;
+                continue;
+            }
+            if (child is not XElement el) continue;
+            switch (el.Name.LocalName)
+            {
+                case "tab" or "s" or "line-break":
+                    if (el.Name.LocalName == "s") sb.Append(' ', SpaceRun(el));
+                    else sb.Append(el.Name.LocalName == "tab" ? '\t' : '\n');
+                    any = true;
+                    break;
+                // A comment's body is not part of the text it annotates. A pagination field carries
+                // its last-rendered value as text (a slide master's page number placeholder reads
+                // "<number>"), which is not something anyone wrote.
+                case "annotation" or "annotation-end" or "page-number" or "page-count":
+                    break;
+                case "note":
+                    Block(NoteInline(el));
+                    break;
+                case "p" or "h" or "list" or "list-item":
+                    Block(ExtractNodeText(el));
+                    break;
+                case "table":
+                    Block(string.Join("\n", ExtractTableCells(el).Select(row => string.Join(" | ", row))));
+                    break;
+                default:
+                    if (ExtractNodeText(el) is { } text)
+                    {
+                        sb.Append(text);
+                        any = true;
+                    }
+                    break;
+            }
+        }
+        return any ? sb.ToString() : null;
+    }
+
+    /// <summary>A note where notes cannot be elements of their own: <c>[footnote 1: text]</c>. Ports
+    /// `extract_note_inline`.</summary>
+    private static string? NoteInline(XElement note)
+    {
+        string? Part(string name) =>
+            note.Elements().FirstOrDefault(e => e.Name.LocalName == name) is { } part && ExtractNodeText(part)?.Trim() is { Length: > 0 } text ? text : null;
+
+        string label = NoteLabel(note);
+        return (Part("note-citation"), Part("note-body")) switch
+        {
+            ({ } citation, { } body) => $"[{label} {citation}: {body}]",
+            (null, { } body) => $"[{label}: {body}]",
+            ({ } citation, null) => $"[{label} {citation}]",
+            _ => null,
+        };
     }
 
     /// <summary>Ports `extract_frame_description`: svg:title, then svg:desc, then text:p children.</summary>
@@ -643,36 +760,36 @@ internal static class OdfContentParser
     // ── tables ─────────────────────────────────────────────────────────────
 
     /// <summary>Ports `extract_table_cells`. Handles direct rows and table-header-rows containers.</summary>
-    internal static List<List<string>> ExtractTableCells(XElement tableNode)
+    internal static List<List<string>> ExtractTableCells(XElement tableNode) => ExtractTableRows(tableNode).Rows;
+
+    private static (List<List<string>> Rows, bool FirstRowIsHeader) ExtractTableRows(XElement tableNode)
     {
         var rows = new List<List<string>>();
+        bool firstRowIsHeader = false;
+        foreach (var (rowNode, inHeader) in RowsOf(tableNode))
+        {
+            if (ExtractRowCells(rowNode) is not { } row) continue;
+            firstRowIsHeader |= inHeader && rows.Count == 0;
+            rows.Add(row);
+        }
+        return (rows, firstRowIsHeader);
+    }
+
+    private static IEnumerable<(XElement Row, bool InHeader)> RowsOf(XElement tableNode)
+    {
         foreach (var child in tableNode.Elements())
         {
-            switch (child.Name.LocalName)
-            {
-                case "table-row":
-                {
-                    var row = ExtractRowCells(child);
-                    if (row is not null)
-                        rows.Add(row);
-                    break;
-                }
-                case "table-header-rows":
-                {
-                    foreach (var rowNode in child.Elements())
-                    {
-                        if (rowNode.Name.LocalName != "table-row")
-                            continue;
-                        var row = ExtractRowCells(rowNode);
-                        if (row is not null)
-                            rows.Add(row);
-                    }
-                    break;
-                }
-            }
+            if (child.Name.LocalName == "table-row") yield return (child, false);
+            else if (child.Name.LocalName == "table-header-rows")
+                foreach (var row in child.Elements().Where(e => e.Name.LocalName == "table-row")) yield return (row, true);
         }
-        return rows;
     }
+
+    /// <summary>Whether a cell with text stands for several columns, which the grid shows once.</summary>
+    private static bool HasRepeatedContent(XElement tableNode) =>
+        RowsOf(tableNode).SelectMany(r => r.Row.Elements()).Any(cell => cell.Name.LocalName == "table-cell"
+            && uint.TryParse(OdfStyles.Attr(cell, "number-columns-repeated"), out uint repeated) && repeated > 1
+            && !string.IsNullOrWhiteSpace(ExtractNodeText(cell)));
 
     private static List<string>? ExtractRowCells(XElement rowNode)
     {

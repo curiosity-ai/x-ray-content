@@ -187,7 +187,7 @@ public class SheetContentTests
             + $"<xdr:grpSp><xdr:grpSp>{Shape("Nested")}</xdr:grpSp></xdr:grpSp>"
             + $"<mc:AlternateContent><mc:Choice Requires=\"a14\">{Shape("Chosen")}</mc:Choice><mc:Fallback>{Shape("Not supported")}</mc:Fallback></mc:AlternateContent>"
             + Shape("cell", "textlink=\"Data!$A$1\"")
-            + Shape("Elsewhere", "textlink=\"[1]Data!$A$1\"")), XlsxMime, "a.xlsx");
+            + Shape("Elsewhere", "textlink=\"[1]Data!$A$1\"")), XlsxMime, "a.xlsx", markdown: true);
         Assert.Equal(new[] { "Box one\nsecond line", "Nested", "Chosen", "Elsewhere" },
             doc.Pages![0].Content.Split("\n\n").Where(b => !b.StartsWith('|') && !b.StartsWith('#')));
         Assert.Contains("Nested", doc.Content);
@@ -273,7 +273,7 @@ public class SheetContentTests
         Assert.Equal("1.01", Internal.Excel.ExcelNumberFormat.Apply("0.00", 1.005));
         Assert.Equal("10.00", Internal.Excel.ExcelNumberFormat.Apply("0.00", 9.999));
         Assert.Equal("0.3", Internal.Excel.ExcelNumberFormat.General(0.1 + 0.2));
-        Assert.Equal("1.7976931348623157E+308", Internal.Excel.ExcelNumberFormat.General(double.MaxValue));
+        Assert.Equal("17976931348623157" + new string('0', 292), Internal.Excel.ExcelNumberFormat.General(double.MaxValue));
     }
 
     /// <summary>

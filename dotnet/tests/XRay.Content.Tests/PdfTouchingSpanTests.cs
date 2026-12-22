@@ -35,7 +35,7 @@ public sealed class PdfTouchingSpanTests
         prev.IsBold = false;
         next.IsBold = true;
 
-        Assert.True(PdfStructure.SegmentsAreTouching(prev, "pri", next, "js"));
+        Assert.True(PdfSegmentSpacing.SegmentsAreTouching(prev, "pri", next, "js"));
     }
 
     /// <summary>
@@ -50,7 +50,7 @@ public sealed class PdfTouchingSpanTests
         var next = Seg("beta", 40f, 20f, 9f, 100f);
         next.IsBold = true;
 
-        Assert.False(PdfStructure.SegmentsAreTouching(prev, "alpha", next, "beta"));
+        Assert.False(PdfSegmentSpacing.SegmentsAreTouching(prev, "alpha", next, "beta"));
     }
 
     /// <summary>
@@ -68,7 +68,7 @@ public sealed class PdfTouchingSpanTests
         var next = Seg("bold", 10f + 20f + gap, 20f, fontSize, 100f);
         next.IsBold = true;
 
-        Assert.False(PdfStructure.SegmentsAreTouching(prev, "plain", next, "bold"));
+        Assert.False(PdfSegmentSpacing.SegmentsAreTouching(prev, "plain", next, "bold"));
     }
 
     /// <summary>A different baseline is a different line, whatever the horizontal gap says.</summary>
@@ -78,7 +78,7 @@ public sealed class PdfTouchingSpanTests
         var prev = Seg("pri", 100f, 15f, 9f, 100f);
         var next = Seg("js", 115f, 10f, 9f, 88f);
 
-        Assert.False(PdfStructure.SegmentsAreTouching(prev, "pri", next, "js"));
+        Assert.False(PdfSegmentSpacing.SegmentsAreTouching(prev, "pri", next, "js"));
     }
 
     /// <summary>A non-word character on either side of the boundary is a real separator.</summary>
@@ -88,7 +88,7 @@ public sealed class PdfTouchingSpanTests
         var prev = Seg("total:", 100f, 20f, 9f, 100f);
         var next = Seg("42", 120f, 10f, 9f, 100f);
 
-        Assert.False(PdfStructure.SegmentsAreTouching(prev, "total:", next, "42"));
+        Assert.False(PdfSegmentSpacing.SegmentsAreTouching(prev, "total:", next, "42"));
     }
 
     /// <summary>

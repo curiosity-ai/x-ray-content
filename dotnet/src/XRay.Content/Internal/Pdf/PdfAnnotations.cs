@@ -159,6 +159,20 @@ internal static class PdfAnnotations
                 annotation.Content = contents;
             }
 
+            if (type is PdfAnnotationType.Line or PdfAnnotationType.Polygon or PdfAnnotationType.PolyLine)
+            {
+                var points = Points(Numbers(pdf, dict.Get(type == PdfAnnotationType.Line ? "L" : "Vertices")));
+                if (points.Count > 0 && (type != PdfAnnotationType.Line || points.Count == 2)) annotation.Vertices = points;
+            }
+            if (type == PdfAnnotationType.Ink && pdf.Resolve(dict.Get("InkList")).AsArray() is { } ink)
+            {
+                var strokes = new List<List<AnnotationPoint>>();
+                foreach (var stroke in ink.Items)
+                    if (Points(Numbers(pdf, stroke)) is { Count: > 0 } points) strokes.Add(points);
+                if (strokes.Count > 0) annotation.InkList = strokes;
+            }
+            annotation.Measure = Measure(pdf, dict.Get("Measure"));
+
             if (IsTextMarkup(type))
             {
                 var quads = QuadBoxes(Numbers(pdf, dict.Get("QuadPoints")));
@@ -262,6 +276,80 @@ internal static class PdfAnnotations
             ? new BoundingBox { X0 = Math.Min(r[0], r[2]), Y0 = Math.Min(r[1], r[3]), X1 = Math.Max(r[0], r[2]), Y1 = Math.Max(r[1], r[3]) }
             : null;
 
+    /// <summary>A flat coordinate array as points; an odd last number is dropped.</summary>
+    private static List<AnnotationPoint> Points(List<double>? numbers)
+    {
+        var points = new List<AnnotationPoint>();
+        for (int i = 0; numbers is not null && i + 1 < numbers.Count; i += 2) points.Add(new(numbers[i], numbers[i + 1]));
+        return points;
+    }
+
+    // Ported from xberg-native-pdf `annotations/geometry.rs`.
+    private static MeasureData? Measure(PdfDocument pdf, PdfObject? measure)
+    {
+        if (pdf.Resolve(measure).AsDict() is not { } dict) return null;
+        List<double>? Leaves(string key)
+        {
+            var numbers = new List<double>();
+            Flatten(pdf, dict.Get(key), numbers, 0);
+            return numbers.Count == 0 ? null : numbers;
+        }
+        return new MeasureData
+        {
+            Subtype = pdf.Resolve(dict.Get("Subtype")).AsName(),
+            ScaleRatio = Text(pdf, dict, "R"),
+            X = Leaves("X"),
+            Y = Leaves("Y"),
+            Distance = Leaves("D"),
+            Area = Leaves("A"),
+            Angle = Leaves("T"),
+            Slope = Leaves("S"),
+            Origin = pdf.Resolve(dict.Get("O")).AsName(),
+        };
+    }
+
+    /// <summary>The numbers of a number format array, whose entries may themselves be arrays.</summary>
+    private static void Flatten(PdfDocument pdf, PdfObject? value, List<double> numbers, int depth)
+    {
+        var resolved = pdf.Resolve(value);
+        if (numbers.Count >= 1024) return;
+        if (resolved.AsNumber() is { } number) numbers.Add(number);
+        else if (depth < 4 && resolved.AsArray() is { } array)
+            foreach (var item in array.Items)
+            {
+                if (numbers.Count >= 1024) return;
+                Flatten(pdf, item, numbers, depth + 1);
+            }
+    }
+
+    /// <summary>The viewports of every page that defines any, by 1-based page number; null when no page does.</summary>
+    public static Dictionary<uint, List<PageViewport>>? Viewports(PdfDocument pdf)
+    {
+        Dictionary<uint, List<PageViewport>>? result = null;
+        for (int page = 0; page < pdf.PageCount; page++)
+        {
+            Cancel.Every(page, 0x3F);
+            if (pdf.Resolve(pdf.Pages[page].Get("VP")).AsArray() is not { } entries) continue;
+            var viewports = new List<PageViewport>();
+            foreach (var entry in entries.Items.Take(MaxAnnotationsPerPage))
+            {
+                if (pdf.Resolve(entry).AsDict() is not { } dict) continue;
+                if (Numbers(pdf, dict.Get("BBox")) is not { Count: 4 } box) continue;
+                viewports.Add(new PageViewport
+                {
+                    BoundingBox = new BoundingBox { X0 = box[0], Y0 = box[1], X1 = box[2], Y1 = box[3] },
+                    Name = NameOrText(pdf, dict, "Name") ?? NameOrText(pdf, dict, "NM") ?? NameOrText(pdf, dict, "T"),
+                    Measure = Measure(pdf, dict.Get("Measure")),
+                });
+            }
+            if (viewports.Count > 0) (result ??= new())[(uint)page + 1] = viewports;
+        }
+        return result;
+    }
+
+    private static string? NameOrText(PdfDocument pdf, PdfDict dict, string key) =>
+        pdf.Resolve(dict.Get(key)).AsName() ?? Text(pdf, dict, key);
+
     /// <summary>
     /// Reduce each <c>/QuadPoints</c> quad to its axis-aligned box. The spec does not fix the
     /// winding order of the four points, so the min and max of each axis are taken.
@@ -295,7 +383,7 @@ internal static class PdfAnnotations
             {
                 if (w.Text.Length == 0) continue;
                 if (!Covers(quad, w.Bbox)) continue;
-                hit.Add((w.Bbox.Left, w.Text));
+                hit.Add((w.Bbox.Left, w.Text.Trim()));
             }
             if (hit.Count == 0) continue;
             // Words arrive in reading order already; a stable sort by x keeps a line left to right

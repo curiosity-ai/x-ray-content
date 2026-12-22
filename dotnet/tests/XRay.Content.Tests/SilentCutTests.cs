@@ -362,7 +362,7 @@ public class SilentCutTests
     }
 
     [Fact]
-    public void TextBoxesNestedTooDeepInACellAreReported()
+    public void TextBoxesNestedInACellAreAllRead()
     {
         const string ns = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
         string content = "<w:p><w:r><w:t>box10</w:t></w:r></w:p>";
@@ -370,8 +370,7 @@ public class SilentCutTests
             content = $"<w:p><w:r><w:t>box{i}</w:t></w:r><w:r><w:pict><w:txbxContent>{content}</w:txbxContent></w:pict></w:r></w:p>";
         var doc = Extract(Zip(("word/document.xml", Utf8($"<w:document {ns}><w:body><w:tbl><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl></w:body></w:document>"))),
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
-        Assert.Contains("box8", doc.Content);
-        Assert.DoesNotContain("box9", doc.Content);
-        Warned(doc, "Text boxes nested more than 8");
+        for (int i = 0; i <= 10; i++) Assert.Contains($"box{i}", doc.Content);
+        Assert.Empty(doc.ProcessingWarnings);
     }
 }

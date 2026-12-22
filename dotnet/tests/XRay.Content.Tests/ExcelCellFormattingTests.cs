@@ -92,7 +92,7 @@ public sealed class ExcelCellFormattingTests
     public void ACellComesOutTheWayTheSheetShowsIt()
     {
         var cells = FirstRow(Workbook(
-            new[] { ("0.032280358222708555", 0), ("31200", 1) },
+            new[] { ("0.0322803582227086", 0), ("31200", 1) },
             "0.0%", "_(&quot;$&quot;* #,##0_);_(&quot;$&quot;* \\(#,##0\\);_(&quot;$&quot;* &quot;-&quot;??_);_(@_)"));
 
         Assert.Equal(new[] { "3.2%", "$31,200" }, cells);
@@ -130,7 +130,7 @@ public sealed class ExcelCellFormattingTests
     [Fact]
     public void TheSwitchRestoresTheUpstreamRendering()
     {
-        var workbook = Workbook(new[] { ("0.032280358222708555", 0), ("31200", 1) }, "0.0%", "$#,##0");
+        var workbook = Workbook(new[] { ("0.0322803582227086", 0), ("31200", 1) }, "0.0%", "$#,##0");
 
         Assert.Equal(new[] { "3.2%", "$31,200" }, FirstRow(workbook));
         Assert.Equal(
@@ -147,7 +147,7 @@ public sealed class ExcelCellFormattingTests
     public void TheFormattedTextReachesTheRenderedTable()
     {
         var doc = new XlsxExtractor().Extract(
-            Workbook(new[] { ("0.032280358222708555", 0) }, "0.0%"), XlsxMime, new ExtractionConfig());
+            Workbook(new[] { ("0.0322803582227086", 0) }, "0.0%"), XlsxMime, new ExtractionConfig());
 
         string markdown = Derive.DeriveExtractionResult(
             doc, includeDocumentStructure: false, OutputFormat.Markdown).Content;
@@ -174,7 +174,7 @@ public sealed class ExcelCellFormattingTests
 
         Assert.Contains("$31,200", flat);
         Assert.Contains("3.2%", flat);
-        Assert.DoesNotContain("0.032280358222708555", flat);
+        Assert.DoesNotContain("0.0322803582227086", flat);
 
         // And with the switch off, the stored number to the fifteen digits Excel keeps, as upstream.
         var bare = Assert.Single(BiffReader.ReadSheets(comp, numberFormats: false)).Cells!;

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using XRay.Content.Core;
+using XRay.Content.Internal.Excel;
 using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Tables;
@@ -278,6 +279,7 @@ internal sealed class SheetCells
     private readonly List<PlacedCell> _cells = new();
     private int _firstRow = int.MaxValue, _lastRow = -1, _firstCol = int.MaxValue, _lastCol = -1;
     private bool _ordered = true;
+    private int _formulasWithoutResult;
 
     /// <summary>The text limit stopped the sheet and not the cell limit; it has a warning of its own.</summary>
     private bool _outOfText;
@@ -294,6 +296,12 @@ internal sealed class SheetCells
 
     /// <summary>Whether the sheet holds cells and the limit let none of them in.</summary>
     public bool LeftOut => Truncated && _cells.Count == 0;
+
+    /// <summary>When set, <see cref="ToGrid"/> leaves out what the sheet hides.</summary>
+    public SheetVisibility? Visibility { get; init; }
+
+    /// <summary>The first cell of the used range.</summary>
+    public (int Row, int Col) Origin => (_firstRow, _firstCol);
 
     /// <summary>The kept cells, in the order they were read.</summary>
     public IReadOnlyList<PlacedCell> Cells => _cells;
@@ -336,9 +344,37 @@ internal sealed class SheetCells
         return true;
     }
 
-    /// <summary>The sheet's table, or null when it has no cells to show.</summary>
-    public List<List<string>>? ToGrid()
+    /// <summary>
+    /// Record a formula cell that holds no saved result. It is written as the formula, since nothing
+    /// here evaluates one. False means the limit is reached, as for <see cref="Add"/>.
+    /// </summary>
+    public bool AddFormulaWithoutResult(int row, int col, string formula)
     {
+        if (formula.Length == 0) return !Truncated;
+        // ODS writes a formula behind the name of its language: `of:=SUM([.A1])`.
+        int assign = formula.IndexOf(":=", StringComparison.Ordinal);
+        if (assign > 0 && formula.AsSpan(0, assign).IndexOfAnyExcept(AsciiLettersAndDigits) < 0) formula = formula[(assign + 2)..];
+        else if (formula[0] == '=') formula = formula[1..];
+        if (!Add(row, col, "=" + formula)) return false;
+        _formulasWithoutResult++;
+        return true;
+    }
+
+    private static readonly System.Buffers.SearchValues<char> AsciiLettersAndDigits =
+        System.Buffers.SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+
+    /// <summary>The sheet's table, or null when it has no cells to show.</summary>
+    /// <param name="warnings">Where to say that cells show their formula instead of a result.</param>
+    public List<List<string>>? ToGrid(List<ProcessingWarning> warnings)
+    {
+        if (_formulasWithoutResult > 0)
+            warnings.Add(new ProcessingWarning
+            {
+                Source = "excel",
+                Message = $"{char.ToUpperInvariant(_what[0])}{_what[1..]} has {_formulasWithoutResult} formula "
+                    + $"{(_formulasWithoutResult == 1 ? "cell" : "cells")} with no saved result; shown as the formula text "
+                    + "prefixed with '=' (formulas are not evaluated)",
+            });
         if (LeftOut)
         {
             if (!_outOfText) _allowance.NoteLeftOut(_what);
@@ -352,7 +388,13 @@ internal sealed class SheetCells
             var last = _cells[^1];
             _allowance.NoteCut($"{_what} (after cell {CellReference.Format(last.Row, last.Col)})");
         }
-        return _allowance.LayOut(_cells, new GridBox(_firstRow, _lastRow, _firstCol, _lastCol), _what);
+        var box = new GridBox(_firstRow, _lastRow, _firstCol, _lastCol);
+        if (Visibility is not null)
+        {
+            if (Visibility.RemoveHidden(_cells, box, _budget) is not { } shown) return null;
+            box = shown;
+        }
+        return _allowance.LayOut(_cells, box, _what);
     }
 
     /// <summary>Restore reading order; where a position was written twice, the later cell stands.</summary>

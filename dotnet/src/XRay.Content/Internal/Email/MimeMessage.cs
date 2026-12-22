@@ -54,9 +54,14 @@ internal sealed class MimePart
     /// <summary>The best attachment filename: Content-Disposition filename, then Content-Type name.</summary>
     public string? AttachmentName => DispositionFilename ?? ContentTypeName;
 
-    /// <summary>Transfer-decoded raw bytes of this leaf part (raw when the decode gave up).</summary>
+    /// <summary>
+    /// Transfer-decoded bytes of this leaf part. Where the decode gave up, base64 is read as far as it goes and
+    /// anything else stays raw.
+    /// </summary>
     public byte[] DecodedBytes() =>
-        ContentTransferDecoder.Decode(IsEncodingProblem ? null : TransferEncoding, BodyLatin1);
+        !IsEncodingProblem ? ContentTransferDecoder.Decode(TransferEncoding, BodyLatin1)
+        : string.Equals(TransferEncoding?.Trim(), "base64", StringComparison.OrdinalIgnoreCase) ? ContentTransferDecoder.RecoverBase64(BodyLatin1)
+        : ContentTransferDecoder.Latin1Bytes(BodyLatin1);
 
     /// <summary>Transfer- + charset-decoded text of this leaf part.</summary>
     public string DecodedText()

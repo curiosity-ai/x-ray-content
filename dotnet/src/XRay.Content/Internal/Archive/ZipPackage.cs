@@ -120,6 +120,9 @@ internal sealed class ZipPackage : IDisposable
 
         public string FullName => entry.FullName;
 
+        /// <summary>The name without its folder.</summary>
+        public string Name => entry.Name;
+
         /// <summary>The unpacked size, as the directory declares it.</summary>
         public long Length => entry.Length;
 

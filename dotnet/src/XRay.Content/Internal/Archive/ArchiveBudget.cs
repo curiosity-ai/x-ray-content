@@ -34,13 +34,16 @@ internal sealed class ArchiveBudget
     private readonly long _maxBytes, _maxFiles, _maxRatio, _maxText;
     private long _bytes, _files, _text;
 
-    private ArchiveBudget(SecurityLimits limits)
+    public ArchiveBudget(SecurityLimits limits)
     {
+        Limits = limits;
         _maxBytes = limits.MaxArchiveSize;
         _maxFiles = limits.MaxFilesInArchive;
         _maxRatio = limits.MaxCompressionRatio;
         _maxText = Math.Max(MinTextAllowance, Math.Min(limits.MaxContentSize, long.MaxValue / 5) * 5);
     }
+
+    public SecurityLimits Limits { get; }
 
     /// <summary>The allowance for one archive: the enclosing archive's, or a new one.</summary>
     public static Scope Enter(SecurityLimits? limits)
@@ -90,7 +93,7 @@ internal sealed class ArchiveBudget
     {
         // As in ZipBombValidator: a small entry is harmless at any ratio, and one that claims to
         // unpack from nothing is not.
-        if (unpacked == 0 || (packed > 0 && (unpacked < ZipBombValidator.MemberRatioFloor
+        if (unpacked == 0 || (packed > 0 && (unpacked < ZipBombValidator.RatioFloor
             || unpacked <= (double)_maxRatio * packed))) return false;
         LimitWarnings.NoteItem("max_compression_ratio", Source,
             $"Entries that compress better than {LimitWarnings.Number(_maxRatio)}:1 (max_compression_ratio) "

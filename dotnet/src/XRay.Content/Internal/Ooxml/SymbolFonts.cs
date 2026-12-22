@@ -10,6 +10,9 @@ namespace XRay.Content.Internal.Ooxml;
 /// </remarks>
 internal static class SymbolFonts
 {
+    /// <summary>What <see cref="Decode"/> gives for a code that is no character.</summary>
+    public const string Unknown = "\uFFFD";
+
     /// <summary>Adobe's Symbol encoding from 0x20 to 0xFE; a space stands for a code with no character.</summary>
     private const string SymbolLow =
         " !∀#∃%&∋()∗+,−./0123456789:;<=>?" +
@@ -46,9 +49,10 @@ internal static class SymbolFonts
     /// </summary>
     public static string Decode(string? font, string? hexCode)
     {
+        if (hexCode?.StartsWith("0x", StringComparison.OrdinalIgnoreCase) == true) hexCode = hexCode[2..];
         if (!int.TryParse(hexCode, System.Globalization.NumberStyles.AllowHexSpecifier, null, out int code)
             || code is <= 0 or > 0xFFFF || char.IsSurrogate((char)code) || (code < 0x20 && code != '\t'))
-            return "\uFFFD";
+            return Unknown;
 
         int index = code is >= 0xF000 and <= 0xF0FF ? code - 0xF000 : code;
         char? mapped = font?.Trim().ToLowerInvariant() switch

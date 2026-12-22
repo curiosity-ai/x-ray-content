@@ -21,10 +21,11 @@ namespace XRay.Content.Internal.Odf;
 /// rule, so the line breaks and indentation of a pretty-printed <c>content.xml</c> are not text. A
 /// formula error reads as the error the cell shows (<c>#DIV/0!</c>), not as nothing. A cell's
 /// annotation and the shapes anchored to it are kept apart from its value: calamine drops the
-/// first and mixes the second into the text of string cells only.
+/// first and mixes the second into the text of string cells only. A formula saved without a result
+/// reads as the formula.
 /// </para>
 /// <para>
-/// A cell or row may say it repeats, up to the size of a sheet. Repeats of a blank only move the
+/// A cell or row may say it repeats, and a count larger than a sheet is read as one that fills it. Repeats of a blank only move the
 /// position on; repeats of a value are written out, each one charged to the table-cell limit.
 /// </para>
 /// </remarks>
@@ -36,13 +37,19 @@ internal static class OdsReader
     /// <summary>The largest embedded object that is read, whose tree is held whole.</summary>
     private const long MaxObjectBytes = 64L << 20;
 
-    public static List<ExcelSheet> Read(byte[] bytes, SecurityLimits? limits, SecurityBudget budget, List<ProcessingWarning> warnings)
+    private const int MaxRows = 1_048_576, MaxColumns = 16_384;
+
+    public static ExcelWorkbook Read(byte[] bytes, SecurityLimits? limits, SecurityBudget budget)
     {
         using var archive = new ZipPackage(bytes, limits);
         var entry = archive.GetEntry("content.xml")
             ?? throw new InvalidDataException("ODS archive missing content.xml");
 
-        var sheets = new List<ExcelSheet>();
+        var workbook = new ExcelWorkbook();
+        var sheets = workbook.Sheets;
+        // Whether a sheet is shown is a property of its style, and the styles come before the sheets.
+        var hiddenStyles = new HashSet<string>(StringComparer.Ordinal);
+        string? style = null;
         // The settings XDocument.Load uses.
         using var xml = XmlReader.Create(entry.Open(), new XmlReaderSettings
         {
@@ -55,16 +62,20 @@ internal static class OdsReader
         {
             while (xml.Read())
             {
-                if (xml.NodeType != XmlNodeType.Element || xml.LocalName != "table"
-                    || !xml.NamespaceURI.Contains("table", StringComparison.Ordinal)) continue;
+                if (xml.NodeType != XmlNodeType.Element) continue;
+                if (xml.LocalName == "style") style = Attribute(xml, "name");
+                else if (xml.LocalName == "table-properties" && style is not null && Attribute(xml, "display") == "false")
+                    hiddenStyles.Add(style);
+                if (xml.LocalName != "table" || !xml.NamespaceURI.Contains("table", StringComparison.Ordinal)) continue;
+                bool hidden = Attribute(xml, "style-name") is { } own && hiddenStyles.Contains(own);
                 var table = new SheetReader(archive, Attribute(xml, "name") ?? "", budget);
                 try { table.Read(xml); }
-                finally { sheets.Add(table.Finish()); }
+                finally { sheets.Add(table.Finish(hidden, workbook.Warnings)); }
             }
         }
         catch (XmlException e) when (sheets.Any(s => s.TableCells is { Count: > 0 }))
         {
-            warnings.Add(new ProcessingWarning
+            workbook.Warnings.Add(new ProcessingWarning
             {
                 Source = "excel",
                 Message = $"content.xml is not well-formed; the cells before the error were kept: {e.Message}",
@@ -72,10 +83,11 @@ internal static class OdsReader
         }
         // Over the unpacked size the cells before it are kept too; the warning is recorded already.
         catch (SecurityException) when (sheets.Any(s => s.TableCells is { Count: > 0 })) { }
-        return sheets;
+        return workbook;
     }
 
-    private readonly record struct Run(string? Text, int Count);
+    /// <summary>Equal cells side by side: their value, or the formula of cells saved without one.</summary>
+    private readonly record struct Run(string? Text, string? Formula, int Count);
 
     private sealed class SheetReader(ZipPackage archive, string name, SecurityBudget budget)
     {
@@ -104,20 +116,17 @@ internal static class OdsReader
             }
         }
 
-        public ExcelSheet Finish()
+        public ExcelSheet Finish(bool hidden, List<ProcessingWarning> warnings)
         {
-            var sheet = new ExcelSheet { Name = name, LeftOut = _cells.LeftOut };
+            var sheet = new ExcelSheet { Name = name, Hidden = hidden, LeftOut = _cells.LeftOut };
             if (!_cells.LeftOut) sheet.Extras = _extras;
-            sheet.TableCells = _cells.ToGrid();
-            sheet.Markdown = sheet.TableCells is { Count: > 0 } grid
-                ? XlsxReader.GenerateMarkdown(name, grid)
-                : $"## {name}\n\n*Empty sheet*";
+            sheet.TableCells = _cells.ToGrid(warnings);
             return sheet;
         }
 
         private void ReadRow(XmlReader xml, ref long row)
         {
-            long repeat = Repeat(Attribute(xml, "number-rows-repeated"));
+            long repeat = Repeat(Attribute(xml, "number-rows-repeated"), MaxRows);
             var runs = new List<Run>();
             if (!xml.IsEmptyElement)
             {
@@ -133,17 +142,17 @@ internal static class OdsReader
                         if (!xml.Read()) break;
                         continue;
                     }
-                    int count = (int)Math.Min(Repeat(Attribute(xml, "number-columns-repeated")), int.MaxValue);
-                    string? text = null;
+                    int count = Repeat(Attribute(xml, "number-columns-repeated"), MaxColumns);
+                    string? text = null, formula = null;
                     if (xml.IsEmptyElement && !xml.HasAttributes) xml.Read();
                     else if (XNode.ReadFrom(xml) is XElement cell)
-                        text = ReadCell(cell, (int)Math.Min(row, int.MaxValue), (int)Math.Min(col, int.MaxValue));
-                    runs.Add(new Run(text, count));
+                        text = ReadCell(cell, (int)Math.Min(row, int.MaxValue), (int)Math.Min(col, int.MaxValue), out formula);
+                    runs.Add(new Run(text, formula, count));
                     col += count;
                 }
             }
 
-            if (runs.Any(r => r.Text is not null))
+            if (runs.Any(r => r.Text is not null || r.Formula is not null))
                 for (long r = 0; r < repeat && row + r < int.MaxValue; r++)
                     if (!Place((int)(row + r), runs)) return;
             row = Math.Min(row + repeat, int.MaxValue);
@@ -166,6 +175,11 @@ internal static class OdsReader
                     for (long c = 0; c < run.Count && col + c < int.MaxValue; c++)
                         if (!_cells.Add(row, (int)(col + c), text)) return false;
                 }
+                else if (run.Formula is { } formula)
+                {
+                    for (long c = 0; c < run.Count && col + c < int.MaxValue; c++)
+                        if (!_cells.AddFormulaWithoutResult(row, (int)(col + c), formula)) return false;
+                }
                 col += run.Count;
             }
             return true;
@@ -175,9 +189,10 @@ internal static class OdsReader
 
         /// <summary>
         /// A cell's value, null when it has none (calamine's <c>Data::Empty</c>). Its annotation,
-        /// links and shapes go to the sheet.
+        /// links and shapes go to the sheet. <paramref name="unsaved"/> is the formula of a cell that
+        /// holds no result.
         /// </summary>
-        private string? ReadCell(XElement cell, int row, int col)
+        private string? ReadCell(XElement cell, int row, int col, out string? unsaved)
         {
             string? value = null, type = null, formula = null;
             bool error = false;
@@ -214,7 +229,8 @@ internal static class OdsReader
             string shown = cell.HasElements ? CellText(cell, row, col, links) : "";
             if (value is null && type == "string") value = shown;
             // LibreOffice writes a failed formula as an empty string whose paragraph is the error.
-            else if (shown.Length > 0 && (error || value is { Length: 0 })) value = shown;
+            else if (shown.Length > 0 && (error || value is { Length: 0 } || (value is null && formula is not null))) value = shown;
+            unsaved = value is null && formula is { Length: > 0 } ? formula : null;
 
             string at = CellReference.Format(row, col);
             foreach (var (url, text) in links) _extras.Links.Add(SheetLinks.Create(url, text, at));
@@ -328,8 +344,8 @@ internal static class OdsReader
         }
     }
 
-    private static long Repeat(string? value) =>
-        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n > 0 ? n : 1;
+    private static int Repeat(string? value, int max) =>
+        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n > 0 ? (int)Math.Min(n, max) : 1;
 
     private static string? Attribute(XmlReader xml, string localName)
     {
@@ -400,7 +416,7 @@ internal static class OdsText
                 {
                     string? count = e.Attributes().FirstOrDefault(a => a.Name.LocalName == "c")?.Value;
                     sb.Append(' ', int.TryParse(count, NumberStyles.None, CultureInfo.InvariantCulture, out int n)
-                        ? Math.Clamp(n, 1, 1000) : 1);
+                        ? Math.Clamp(n, 0, 4096) : 1);
                     afterSpace = false;
                     break;
                 }

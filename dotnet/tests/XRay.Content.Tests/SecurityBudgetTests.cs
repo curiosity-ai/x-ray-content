@@ -93,13 +93,13 @@ public class SecurityBudgetTests
 
     /// <summary>
     /// A zip entry whose declared sizes exceed the compression-ratio cap is skipped from the central
-    /// directory alone, before it is decompressed. Upstream refuses the archive. See
-    /// <see cref="ArchiveLimitTests"/>.
+    /// directory alone, before it is decompressed. Upstream refuses the archive. The cap applies from
+    /// 32 MiB on. See <see cref="ArchiveLimitTests"/>.
     /// </summary>
     [Fact]
     public void AZipBombIsSkippedOnItsDeclaredSizes()
     {
-        byte[] zip = ZipOf(("bomb.txt", new string('A', 2_000_000)));
+        byte[] zip = ZipOf(("bomb.txt", new string('A', 40_000_000)));
         var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxCompressionRatio = 2) };
 
         var result = new Extractor().Extract(
@@ -148,10 +148,15 @@ public class SecurityBudgetTests
     {
         var text = new StringBuilder();
         for (int row = 0; row < 40; row++) text.Append(string.Join(',', Enumerable.Repeat("x", 40))).Append('\n');
-        var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxTableCells = 100) };
+        var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxTableCells = 100), StrictParse = true };
+        var input = ExtractInput.FromBytes(Encoding.UTF8.GetBytes(text.ToString()), "text/csv", "wide.csv");
 
-        var result = new Extractor().Extract(
-            ExtractInput.FromBytes(Encoding.UTF8.GetBytes(text.ToString()), "text/csv", "wide.csv"), config);
+        // By default the content is read as plain text instead, which builds no table.
+        config.StrictParse = false;
+        Assert.Contains("table cells", Assert.Single(Assert.Single(new Extractor().Extract(input, config).Results).ProcessingWarnings).Message);
+
+        config.StrictParse = true;
+        var result = new Extractor().Extract(input, config);
 
         Assert.Empty(result.Errors);
         var doc = Assert.Single(result.Results);

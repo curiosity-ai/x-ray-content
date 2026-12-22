@@ -20,11 +20,12 @@ public sealed class RtfExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Rust uses String::from_utf8_lossy; UTF8.GetString applies replacement fallback.
-        string rtfContent = Encoding.UTF8.GetString(content);
-        const bool plain = true; // InternalDocument doesn't need markdown formatting
+        if (content.StartsWith("\uFEFF"u8)) content = content[3..];
 
-        var textResult = RtfParser.ExtractTextFromRtf(rtfContent, plain);
+        byte[]? expanded = RtfParser.ExpandBinaryPayloads(content);
+        // Rust uses String::from_utf8_lossy; UTF8.GetString applies replacement fallback.
+        string rtfContent = Encoding.UTF8.GetString(expanded ?? content);
+        var textResult = RtfTextPass.Read(rtfContent);
         var metadataMap = RtfMetadata.ExtractRtfMetadata(rtfContent, textResult.Text);
 
         string? title = TakeStr(metadataMap, "title");
@@ -35,8 +36,11 @@ public sealed class RtfExtractor : IExtractor
         string? createdAt = TakeStr(metadataMap, "created_at");
         string? modifiedAt = TakeStr(metadataMap, "modified_at");
 
-        var doc = BuildInternalDocument(rtfContent, plain);
+        var doc = BuildInternalDocument(rtfContent, textResult);
 
+        // Upstream charges the size of the file against `max_content_size` and refuses one over it.
+        // Most of a large one is pictures, so it is the text that is charged here, and cut.
+        ContentLimit.Apply(doc, config.SecurityLimits);
         doc.MimeType = mimeType;
         doc.Metadata = new Metadata
         {
@@ -49,25 +53,23 @@ public sealed class RtfExtractor : IExtractor
             ModifiedAt = modifiedAt,
             Additional = ToAdditional(metadataMap),
         };
-        // Upstream charges the size of the file against `max_content_size` and refuses one over it.
-        // Most of a large one is pictures, so it is the text that is charged here, and cut.
-        ContentLimit.Apply(doc, config.SecurityLimits);
+        // Writers often put raw 8-bit characters in the file instead of escapes.
+        if (!System.Text.Unicode.Utf8.IsValid(expanded ?? content))
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "rtf",
+                Message = "RTF source contained bytes that are not valid UTF-8; they were replaced with U+FFFD",
+            });
         return doc;
     }
 
-    private static InternalDocument BuildInternalDocument(string rtfContent, bool plain)
+    private static InternalDocument BuildInternalDocument(string rtfContent, RtfTextResult tr)
     {
-        var tr = RtfParser.ExtractTextFromRtf(rtfContent, plain);
         string extractedText = tr.Text;
         var tables = tr.Tables;
         var rtfImages = tr.Images;
         var paraMetas = tr.ParaMetas;
         var formatting = tr.Formatting;
-
-        // Headers/footers come from the separate formatting pass.
-        var legacyFormatting = RtfParser.ExtractRtfFormatting(rtfContent);
-        formatting.HeaderText = legacyFormatting.HeaderText;
-        formatting.FooterText = legacyFormatting.FooterText;
 
         var builder = new InternalDocumentBuilder("rtf");
 
@@ -90,6 +92,21 @@ public sealed class RtfExtractor : IExtractor
         ushort? listId = null;
         byte listDepth = 0;
 
+        // A reference attaches to the block it follows, so it is written before the first block that starts after it.
+        var noteRefs = formatting.Footnotes.Select((note, i) => (note.Offset, Index: i))
+            .Where(n => n.Offset is not null).OrderBy(n => n.Offset).ToList();
+        int nextRef = 0;
+        void PushNoteRefsBefore(int limit)
+        {
+            for (; nextRef < noteRefs.Count && noteRefs[nextRef].Offset < limit; nextRef++)
+                builder.PushFootnoteRef((noteRefs[nextRef].Index + 1).ToString(), NoteKey(noteRefs[nextRef].Index), null);
+        }
+
+        void PushNextTable()
+        {
+            if (tableIdx < tables.Count) builder.PushTableFromCells(tables[tableIdx++].Cells, null, null);
+        }
+
         void CloseList()
         {
             if (!inList) return;
@@ -101,6 +118,8 @@ public sealed class RtfExtractor : IExtractor
 
         foreach (var paragraph in SplitDoubleNewline(extractedText))
         {
+            Cancel.ThrowIfRequested();
+            if (!inTableRows) PushNoteRefsBefore(byteOffset);
             int paraLen = ByteLen(paragraph);
             string trimmed = paragraph.Trim();
             if (trimmed.Length == 0)
@@ -124,11 +143,8 @@ public sealed class RtfExtractor : IExtractor
             if (inTableRows)
             {
                 inTableRows = false;
-                if (tableIdx < tables.Count)
-                {
-                    builder.PushTableFromCells(tables[tableIdx].Cells, null, null);
-                    tableIdx += 1;
-                }
+                PushNextTable();
+                PushNoteRefsBefore(byteOffset);
             }
 
             var lines = trimmed.Split('\n');
@@ -136,8 +152,7 @@ public sealed class RtfExtractor : IExtractor
             if (isTableLike && tableIdx < tables.Count)
             {
                 CloseList();
-                builder.PushTableFromCells(tables[tableIdx].Cells, null, null);
-                tableIdx += 1;
+                PushNextTable();
                 byteOffset += paraLen + 2;
                 continue;
             }
@@ -189,19 +204,14 @@ public sealed class RtfExtractor : IExtractor
             byteOffset += paraLen + 2;
         }
 
+        // With a table still to come, the references past the last paragraph follow it.
+        if (!inTableRows && tableIdx >= tables.Count) PushNoteRefsBefore(int.MaxValue);
         CloseList();
+        while (tableIdx < tables.Count) PushNextTable();
+        PushNoteRefsBefore(int.MaxValue);
 
-        if (inTableRows && tableIdx < tables.Count)
-        {
-            builder.PushTableFromCells(tables[tableIdx].Cells, null, null);
-            tableIdx += 1;
-        }
-
-        while (tableIdx < tables.Count)
-        {
-            builder.PushTableFromCells(tables[tableIdx].Cells, null, null);
-            tableIdx += 1;
-        }
+        for (int i = 0; i < formatting.Footnotes.Count; i++)
+            builder.PushFootnoteDefinition(formatting.Footnotes[i].Text, NoteKey(i), null);
 
         for (int i = 0; i < rtfImages.Count; i++)
         {
@@ -218,12 +228,13 @@ public sealed class RtfExtractor : IExtractor
             builder.PushImage(null, image, null, null);
         }
 
-        if (formatting.HeaderText is string header)
+        var (headers, footers) = RtfFurniture.Read(rtfContent);
+        foreach (string header in headers)
         {
             uint idx = builder.PushParagraph(header, new(), null, null);
             builder.SetLayer(idx, ContentLayer.Header);
         }
-        if (formatting.FooterText is string footer)
+        foreach (string footer in footers)
         {
             uint idx = builder.PushParagraph(footer, new(), null, null);
             builder.SetLayer(idx, ContentLayer.Footer);
@@ -270,6 +281,8 @@ public sealed class RtfExtractor : IExtractor
         }
         return additional;
     }
+
+    private static string NoteKey(int index) => $"rtf-footnote-{index + 1}";
 
     // --- text helpers ---
 

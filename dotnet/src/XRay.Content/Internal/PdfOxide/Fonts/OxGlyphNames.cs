@@ -160,35 +160,53 @@ internal static class OxGlyphNames
     }
 
     /// <summary>
+    /// <c>font_dict::glyph_name_components_to_string</c> — the letters of a glyph name that names
+    /// several (AGL specification §2): <c>f_i.alt</c>, <c>T_h</c>, <c>uni00660069</c>. Everything from
+    /// the first period on is a variant tag, and a component nothing maps contributes nothing. Null
+    /// for a name with a single component.
+    /// </summary>
+    internal static string? GlyphNameComponentsToString(string glyphName)
+    {
+        int dot = glyphName.IndexOf('.');
+        string baseName = dot < 0 ? glyphName : glyphName[..dot];
+        bool severalCodePoints = baseName.StartsWith("uni", StringComparison.Ordinal) && baseName.Length > 7;
+        if (!severalCodePoints && !glyphName.Contains('_')) return null;
+
+        var letters = new StringBuilder();
+        foreach (string component in baseName.Split('_', StringSplitOptions.RemoveEmptyEntries))
+        {
+            letters.Append(UniSequence(component) ?? GlyphNameToUnicode(component)?.ToString());
+        }
+        return letters.Length > 0 ? letters.ToString() : null;
+    }
+
+    /// <summary><c>uni</c> followed by groups of four hex digits, one code point each.</summary>
+    private static string? UniSequence(string component)
+    {
+        if (!component.StartsWith("uni", StringComparison.Ordinal)) return null;
+        ReadOnlySpan<char> hex = component.AsSpan(3);
+        if (hex.Length == 0 || hex.Length % 4 != 0) return null;
+        var sb = new StringBuilder(hex.Length / 4);
+        for (int i = 0; i < hex.Length; i += 4)
+        {
+            if (!TryParseHexScalar(hex.Slice(i, 4), out Rune rune)) return null;
+            sb.Append(rune.ToString());
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// <c>font_dict::glyph_name_to_unicode_string</c> — like <see cref="GlyphNameToUnicode"/>
     /// but expands underscore compounds in full ("f_f" → "ff", "f_f_i" → "ffi").
     /// </summary>
     internal static string? GlyphNameToUnicodeString(string glyphName)
     {
+        if (GlyphNameComponentsToString(glyphName) is { } letters) return letters;
+
         Rune? single = GlyphNameToUnicode(glyphName);
         if (single is not null)
         {
             return single.Value.ToString();
-        }
-
-        if (glyphName.Contains('_'))
-        {
-            var sb = new StringBuilder();
-            foreach (string part in glyphName.Split('_'))
-            {
-                // A single unknown component fails the whole compound outright: a partial
-                // expansion would silently drop glyphs from the extracted text.
-                Rune? ch = GlyphNameToUnicode(part);
-                if (ch is null)
-                {
-                    return null;
-                }
-                sb.Append(ch.Value.ToString());
-            }
-            if (sb.Length > 0)
-            {
-                return sb.ToString();
-            }
         }
 
         // Final fallback: the unified chain's full string surface (multi-scalar AGL entries

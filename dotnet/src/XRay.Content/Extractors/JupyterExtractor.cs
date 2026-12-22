@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using XRay.Content.Internal;
 using XRay.Content.Core;
 using XRay.Content.Internal.Markup;
 using XRay.Content.Internal.MathMarkup;
@@ -10,8 +11,8 @@ namespace XRay.Content.Extractors;
 
 /// <summary>
 /// Jupyter Notebook (.ipynb) extractor. Ported from Rust `extractors/jupyter.rs`. Markdown cells
-/// become headings/paragraphs, code cells become code blocks with output markers. Image decoding
-/// (an OCR-adjacent concern) is omitted; images do not affect plain/json/meta/tables parity.
+/// become headings/paragraphs, code cells become code blocks with their outputs after them. Output images and
+/// attachments keep their bytes, like every image embedded in a document.
 /// </summary>
 public sealed class JupyterExtractor : IExtractor
 {
@@ -20,8 +21,40 @@ public sealed class JupyterExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        var node = JsonNode.Parse(content.ToArray()) ?? throw new JsonException("invalid notebook");
-        var notebook = node.AsObject();
+        var node = JsonNode.Parse(SourceText.Decode(content).Text) ?? throw new JsonException("invalid notebook");
+        return Render(node as JsonObject ?? new JsonObject(), mimeType, config, SecurityBudget.FromConfig(config));
+    }
+
+    /// <summary>
+    /// A Markdown file that <see cref="MystMarkdown.ParseNotebook"/> read as a notebook. Its front matter is the
+    /// document's metadata, beside what a notebook reports.
+    /// </summary>
+    internal static InternalDocument RenderTextNotebook(JsonObject notebook, string mimeType, ExtractionConfig config, SecurityBudget budget)
+    {
+        var all = (JsonObject)notebook["metadata"]!;
+        var kept = new JsonObject();
+        foreach (var key in new[] { "kernelspec", "language_info" })
+            if (all[key] is { } value) kept[key] = value.DeepClone();
+        notebook["metadata"] = kept;
+        var doc = Render(notebook, mimeType, config, budget);
+        foreach (var (key, value) in all) doc.Metadata.Additional[key] = JsonSerializer.SerializeToElement(value, Json.Options);
+        return doc;
+    }
+
+    private static InternalDocument Render(JsonObject notebook, string mimeType, ExtractionConfig config, SecurityBudget budget)
+    {
+        // Plain output takes an output's text/plain repr and nothing else. The richer representations are markup, and
+        // rendering them into a plain document would put HTML tags in it.
+        bool plain = config.OutputFormat.Which is OutputFormat.Kind.Plain or OutputFormat.Kind.Structured;
+        foreach (var cell in notebook["cells"] as JsonArray ?? [])
+        {
+            Cancel.ThrowIfRequested();
+            if (cell is not JsonObject c) continue;
+            // Every cell, also past a limit: a tag hides what the reader is not to see.
+            if (config.ApplyNotebookCellTags) ApplyVisibilityTags(c);
+            if (!budget.Stopped && Text(c["cell_type"]) == "markdown" && ExtractSource(c["source"]) is { Length: > 0 } source)
+                c["source"] = MystMarkdown.Preprocess(ResolveSavedExpressions(c, source, plain, budget), budget);
+        }
 
         var additional = new Dictionary<string, JsonNode?>();
         string? languageName = null;
@@ -63,6 +96,9 @@ public sealed class JupyterExtractor : IExtractor
                 var tags = (cell?["metadata"] as JsonObject)?["tags"] as JsonArray;
                 if (tags is not null && tags.Count > 0)
                     entry["tags"] = tags.DeepClone();
+                if ((cell?["metadata"] as JsonObject)?["user_expressions"] is JsonArray { Count: > 0 } expressions)
+                    entry["user_expressions"] = expressions.DeepClone();
+                if (CellLanguage(cell) is { } language) entry["language"] = language;
                 if (cell?["outputs"] as JsonArray is { Count: > 0 } cellOutputs)
                 {
                     var outputsMeta = new JsonArray();
@@ -75,11 +111,7 @@ public sealed class JupyterExtractor : IExtractor
             additional["cells"] = cellsMeta;
         }
 
-        // Plain and structured output take an output's text/plain repr and nothing else. The
-        // richer representations are markup, and rendering them into a plain document would put
-        // HTML tags in it.
-        bool plain = config.OutputFormat.Which is OutputFormat.Kind.Plain or OutputFormat.Kind.Structured;
-        var doc = BuildInternalDocument(notebook, plain);
+        var doc = BuildInternalDocument(notebook, plain, config, new SecurityBudget(budget.Limits));
         doc.MimeType = mimeType;
         doc.Metadata = new Metadata { Language = languageName };
         foreach (var (k, v) in additional)
@@ -90,7 +122,7 @@ public sealed class JupyterExtractor : IExtractor
         return doc;
     }
 
-    private static InternalDocument BuildInternalDocument(JsonObject notebook, bool plain)
+    private static InternalDocument BuildInternalDocument(JsonObject notebook, bool plain, ExtractionConfig config, SecurityBudget budget)
     {
         var builder = new InternalDocumentBuilder("jupyter");
         var cells = notebook["cells"] as JsonArray;
@@ -100,11 +132,13 @@ public sealed class JupyterExtractor : IExtractor
             (((notebook["metadata"] as JsonObject)?["kernelspec"] as JsonObject)?["language"] as JsonValue)?.ToString()
             ?? (((notebook["metadata"] as JsonObject)?["language_info"] as JsonObject)?["name"] as JsonValue)?.ToString();
 
-        foreach (var cellNode in cells)
+        bool withSource = config.JupyterCellRendering != JupyterCellRendering.Outputs;
+        bool withOutputs = config.JupyterCellRendering != JupyterCellRendering.Source;
+        for (int cellIndex = 0; cellIndex < cells.Count; cellIndex++)
         {
-            Cancel.ThrowIfRequested();
-            var cell = cellNode as JsonObject;
-            if (cell is null) continue;
+            if (!budget.Continue()) break;
+            if (cells[cellIndex] is not JsonObject cell) continue;
+            var images = new CellImages(cellIndex, builder, budget);
             string cellType = (cell["cell_type"] as JsonValue)?.ToString() ?? "unknown";
             string sourceText = ExtractSource(cell["source"]);
             string trimmed = sourceText.Trim();
@@ -128,8 +162,9 @@ public sealed class JupyterExtractor : IExtractor
                     // Parsed by the markdown parser proper, not an ad-hoc line scan: a cell is
                     // markdown, so it gets the same treatment a .md file would — smart
                     // punctuation, emphasis, lists and all.
-                    var cellEvents = Internal.Commonmark.MarkdownParser.Parse(trimmed);
-                    builder.AppendDocument(MarkdownExtractor.BuildInternalDocument(cellEvents, null, "jupyter"));
+                    var cellDocument = MarkdownExtractor.BuildInternalDocument(Internal.Commonmark.MarkdownParser.Parse(trimmed), null);
+                    AttachImages(cellDocument, images.Attachments(cell["attachments"] as JsonObject));
+                    builder.AppendDocument(cellDocument);
                     break;
                 }
                 case "code":
@@ -138,10 +173,12 @@ public sealed class JupyterExtractor : IExtractor
                     // element for it leaves a blank block between the cell before it and that
                     // output. The outputs still belong to the document, so this guards the code
                     // element alone rather than the whole cell.
-                    if (trimmed.Length != 0)
+                    if (withSource && trimmed.Length != 0)
                     {
-                        uint idx = builder.PushCode(trimmed, kernelLang, null, null);
+                        string? language = CellLanguage(cell) ?? kernelLang;
+                        uint idx = builder.PushCode(trimmed, language, null, null);
                         var attrs = new Dictionary<string, string>();
+                        if (language is not null) attrs["language"] = language;
                         if (cell.TryGetPropertyValue("execution_count", out var ec))
                         {
                             if (ec is JsonValue ecv && ecv.GetValueKind() == JsonValueKind.Number) attrs["execution_count"] = ecv.ToJsonString();
@@ -157,23 +194,185 @@ public sealed class JupyterExtractor : IExtractor
 
                     // Each output contributes the richest representation it carries.
                     var outputs = cell["outputs"] as JsonArray;
-                    if (outputs is not null)
+                    if (outputs is not null && withOutputs)
                     {
                         foreach (var outNode in outputs)
                         {
-                            if (outNode is not JsonObject output) continue;
-                            PushOutputElement(builder, output, plain);
+                            if (!budget.Continue()) break;
+                            if (outNode is JsonObject output) PushOutputElement(builder, output, plain, budget);
                         }
+                        foreach (var outNode in outputs)
+                            foreach (var image in images.Output(outNode as JsonObject))
+                                builder.PushImage(image.Description, image, image.PageNumber, null);
                     }
                     break;
                 }
                 default:
-                    builder.PushParagraph(trimmed, new(), null, null);
+                    if (trimmed.Length != 0) builder.PushParagraph(trimmed, new(), null, null);
+                    if (cellType == "raw") images.Attachments(cell["attachments"] as JsonObject);
                     break;
             }
         }
 
-        return builder.Build();
+        var doc = builder.Build();
+        for (int i = 0; i < doc.Images.Count; i++) doc.Images[i].ImageIndex = (uint)i;
+        return doc;
+    }
+
+    private static string? Text(JsonNode? node) => node is JsonValue v && v.TryGetValue(out string? s) ? s : null;
+
+    private static string? CellLanguage(JsonObject? cell) => Text((cell?["metadata"] as JsonObject)?["language"]);
+
+    /// <summary>
+    /// What a cell's tags hide, as Jupyter Book and MyST-NB read them (<c>hide-input</c>, <c>remove-cell</c>, ...).
+    /// </summary>
+    private static void ApplyVisibilityTags(JsonObject cell)
+    {
+        bool hideInput = false, hideOutput = false;
+        foreach (var tag in (cell["metadata"] as JsonObject)?["tags"] as JsonArray ?? [])
+        {
+            switch (Text(tag)?.Replace('_', '-'))
+            {
+                case "remove-cell" or "hide-cell": hideInput = hideOutput = true; break;
+                case "remove-input" or "hide-input": hideInput = true; break;
+                case "remove-output" or "hide-output": hideOutput = true; break;
+            }
+        }
+        if (!hideInput && !hideOutput) return;
+
+        if (hideInput)
+        {
+            cell["source"] = new JsonArray();
+            cell.Remove("attachments");
+        }
+        if (hideOutput) cell["outputs"] = new JsonArray();
+
+        // The saved values of a hidden cell are hidden with it.
+        if ((cell["metadata"] as JsonObject)?["user_expressions"] is not JsonArray expressions) return;
+        for (int i = 0; i < expressions.Count; i++)
+        {
+            var redacted = new JsonObject();
+            var expression = expressions[i] as JsonObject;
+            if (!hideInput && expression?["expression"] is { } name) redacted["expression"] = name.DeepClone();
+            if ((expression?["result"] as JsonObject)?["status"] is { } status) redacted["result"] = new JsonObject { ["status"] = status.DeepClone() };
+            expressions[i] = redacted;
+        }
+    }
+
+    /// <summary>Replaces <c>{eval}`name`</c> by the value the notebook saved for that expression.</summary>
+    private static string ResolveSavedExpressions(JsonObject cell, string source, bool plain, SecurityBudget budget)
+    {
+        const string prefix = "{eval}`";
+        if (!source.Contains(prefix, StringComparison.Ordinal)
+            || (cell["metadata"] as JsonObject)?["user_expressions"] is not JsonArray expressions) return source;
+
+        var saved = new Dictionary<string, string>();
+        foreach (var node in expressions)
+            if (node is JsonObject expression && Text(expression["expression"]) is { } name
+                && SavedValue(expression["result"] as JsonObject, plain) is { Length: > 0 } value) saved[name] = value;
+
+        var output = new StringBuilder(source.Length);
+        int at = 0;
+        while (source.IndexOf(prefix, at, StringComparison.Ordinal) is >= 0 and var start
+            && source.IndexOf('`', start + prefix.Length) is >= 0 and var end)
+        {
+            output.Append(source, at, start - at);
+            string text = saved.GetValueOrDefault(source[(start + prefix.Length)..end]) ?? source[start..(end + 1)];
+            output.Append(budget.Fit(text));
+            at = end + 1;
+        }
+        return output.Append(source, at, source.Length - at).ToString();
+    }
+
+    private static string? SavedValue(JsonObject? result, bool plain)
+    {
+        if (Text(result?["status"]) is not (null or "ok") || result?["data"] is not JsonObject data) return null;
+        if (!plain)
+            foreach (var mime in new[] { "text/markdown", "text/latex" })
+                if (ExtractSource(data[mime]) is { Length: > 0 } text) return text;
+        return TerminalText.Render(ExtractSource(data["text/plain"]));
+    }
+
+    /// <summary>
+    /// Puts a Markdown cell's attachments where its text refers to them (<c>![x](attachment:name)</c>), and the rest after it.
+    /// </summary>
+    private static void AttachImages(InternalDocument doc, List<(string Name, ExtractedImage Image)> attachments)
+    {
+        if (attachments.Count == 0) return;
+        var labels = new Dictionary<string, string?>();
+        foreach (var uri in doc.Uris)
+            if (uri.Kind == UriKind.Image) labels.TryAdd(uri.Url, uri.Label);
+        var paragraphs = new Dictionary<string, InternalElement>();
+        foreach (var element in doc.Elements)
+            if (element.Kind.Tag == ElementKindTag.Paragraph) paragraphs.TryAdd(element.Text, element);
+
+        foreach (var (name, image) in attachments)
+        {
+            string url = "attachment:" + name;
+            uint index = doc.PushImage(image);
+            if (labels.TryGetValue(url, out var label)
+                && paragraphs.Remove(label is null ? $"[Image: {url}]" : $"[Image: {label} ({url})]", out var placeholder))
+            {
+                placeholder.Kind = ElementKind.Image(index);
+                placeholder.Text = image.Description!;
+            }
+            else doc.PushElement(InternalElement.TextElement(ElementKind.Image(index), image.Description!, 0));
+        }
+    }
+
+    /// <summary>The images one cell carries, in its outputs and as attachments.</summary>
+    private sealed class CellImages(int cell, InternalDocumentBuilder builder, SecurityBudget budget)
+    {
+        private static readonly string[] Types = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"];
+
+        public List<(string Name, ExtractedImage Image)> Attachments(JsonObject? attachments)
+        {
+            var images = new List<(string, ExtractedImage)>();
+            foreach (var (name, value) in attachments ?? [])
+            {
+                if (!budget.Continue()) break;
+                if (value is not JsonObject byType) continue;
+                string? type = Types.FirstOrDefault(byType.ContainsKey);
+                if (type is null) Warn(name, "has no supported image MIME type");
+                else if (Decode(ExtractSource(byType[type])) is { } data) images.Add((name, Image(type, data, $"attachment: {name}")));
+                else Warn(name, "could not be base64-decoded");
+            }
+            return images;
+        }
+
+        public IEnumerable<ExtractedImage> Output(JsonObject? output)
+        {
+            if (Text(output?["output_type"]) is not ("execute_result" or "display_data" or "update_display_data")
+                || output!["data"] is not JsonObject byType) yield break;
+            foreach (string type in Types)
+            {
+                string source = ExtractSource(byType[type]);
+                if (source.Length == 0) continue;
+                // An SVG output is stored as its markup.
+                var data = type == "image/svg+xml" ? Encoding.UTF8.GetBytes(source) : Decode(source);
+                if (data is not null) yield return Image(type, data, "output");
+            }
+        }
+
+        private byte[]? Decode(string base64)
+        {
+            try { return Base64Text.Decode(base64); }
+            catch (FormatException) { return null; }
+        }
+
+        private ExtractedImage Image(string type, byte[] data, string what) => new()
+        {
+            Data = data,
+            Format = type == "image/svg+xml" ? "svg" : type["image/".Length..],
+            PageNumber = (uint)cell + 1,
+            Description = $"Notebook cell {cell} {what}",
+        };
+
+        private void Warn(string name, string problem) => builder.AddWarning(new ProcessingWarning
+        {
+            Source = "jupyter",
+            Message = $"Cell {cell} attachment '{name}' {problem}; skipped",
+        });
     }
 
     /// <summary>What an output records about itself, as distinct from the text it carries.</summary>
@@ -216,20 +415,15 @@ public sealed class JupyterExtractor : IExtractor
     /// An output ships the same result under several MIME types, and the text/plain one is often
     /// a placeholder for an object — "&lt;IPython.core.display.HTML object&gt;" — where the
     /// text/html one is the output as its author meant it to be seen.
-    /// <para>
-    /// text/latex is deliberately not preferred. Upstream's current source takes it as a formula,
-    /// but the reference outputs this port is validated against predate that and keep the
-    /// text/plain repr — <c>z₀</c> rather than <c>$$z_{0}$$</c> — for every output carrying both.
-    /// </para>
     /// </remarks>
-    private static void PushOutputElement(InternalDocumentBuilder builder, JsonObject output, bool plain)
+    private static void PushOutputElement(InternalDocumentBuilder builder, JsonObject output, bool plain, SecurityBudget budget)
     {
         string outputType = (output["output_type"] as JsonValue)?.ToString() ?? "";
         switch (outputType)
         {
             case "stream":
             {
-                string text = output.TryGetPropertyValue("text", out var t) ? ExtractSource(t).Trim() : "";
+                string text = TerminalText.Render(ExtractSource(output["text"])).Trim();
                 if (text.Length != 0) builder.PushParagraph(text, new(), null, null);
                 break;
             }
@@ -267,132 +461,33 @@ public sealed class JupyterExtractor : IExtractor
                 }
                 if (data.TryGetPropertyValue("text/plain", out var p))
                 {
-                    string text = ExtractSource(p).Trim();
+                    string text = TerminalText.Render(ExtractSource(p)).Trim();
                     if (text.Length != 0) builder.PushParagraph(text, new(), null, null);
                 }
                 break;
             }
             case "error":
             {
-                string text = CollectOutputText(output).Trim();
+                string text = ErrorText(output, budget).Trim();
                 if (text.Length != 0) builder.PushParagraph(text, new(), null, null);
                 break;
             }
         }
     }
 
-    private static string CollectOutputText(JsonObject output)
+    /// <summary>The traceback is the useful part of an error and belongs with it.</summary>
+    private static string ErrorText(JsonObject output, SecurityBudget budget)
     {
-        string outputType = (output["output_type"] as JsonValue)?.ToString() ?? "";
-        switch (outputType)
+        var text = new StringBuilder($"Error ({Text(output["ename"]) ?? "Unknown"}): {TerminalText.Render(Text(output["evalue"]) ?? "")}");
+        if (output["traceback"] is JsonArray traceback)
         {
-            case "stream":
-                return output.TryGetPropertyValue("text", out var t) ? ExtractSource(t) : "";
-            case "execute_result":
-            case "display_data":
-            case "update_display_data":
-                if (output["data"] as JsonObject is JsonObject data && data.TryGetPropertyValue("text/plain", out var p))
-                    return ExtractSource(p);
-                return "";
-            case "error":
+            text.Append("\nTraceback:");
+            foreach (var line in traceback)
             {
-                // The traceback is the useful part of an error and belongs with it.
-                string ename = (output["ename"] as JsonValue)?.ToString() ?? "Unknown";
-                string evalue = (output["evalue"] as JsonValue)?.ToString() ?? "";
-                var text = new StringBuilder($"Error ({ename}): {evalue}");
-                if (output["traceback"] is JsonArray traceback)
-                {
-                    text.Append("\nTraceback:");
-                    foreach (var line in traceback)
-                        if (line is JsonValue lv && lv.TryGetValue(out string? ls) && ls is not null)
-                            text.Append('\n').Append(ls);
-                }
-                return text.ToString();
+                if (!budget.Continue()) break;
+                if (Text(line) is { } s) text.Append('\n').Append(TerminalText.Render(s));
             }
-            default:
-                return "";
         }
-    }
-
-    private static (byte level, string text)? ParseHeadingLine(string line)
-    {
-        string trimmed = line.TrimStart();
-        int hashes = 0;
-        while (hashes < trimmed.Length && trimmed[hashes] == '#') hashes++;
-        if (hashes == 0 || hashes > 6) return null;
-        string rest = trimmed.Substring(hashes);
-        if (rest.Length != 0 && !rest.StartsWith(' ')) return null;
-        return ((byte)hashes, rest.Trim());
-    }
-
-    // ── inline markdown scan (byte-based, mirrors the Rust byte-as-char behaviour) ──
-
-    private static (string, List<TextAnnotation>) ScanMarkdownInline(string text)
-    {
-        byte[] b = Encoding.UTF8.GetBytes(text);
-        int len = b.Length;
-        var outBuf = new Utf8Buf();
-        var anns = new List<TextAnnotation>();
-        int i = 0;
-
-        string Slice(int s, int e) => Encoding.UTF8.GetString(b, s, e - s);
-
-        while (i < len)
-        {
-            if (i + 1 < len && b[i] == (byte)'*' && b[i + 1] == (byte)'*')
-            {
-                int end = FindClosing2(b, i + 2, (byte)'*', (byte)'*');
-                if (end >= 0)
-                {
-                    uint start = outBuf.Len; outBuf.Append(Slice(i + 2, end)); uint e2 = outBuf.Len;
-                    anns.Add(MarkupHelpers.Annotation(start, e2, MarkupHelpers.Bold));
-                    i = end + 2; continue;
-                }
-            }
-            if (b[i] == (byte)'*' && (i == 0 || b[i - 1] != (byte)'*'))
-            {
-                if (i + 1 < len && b[i + 1] != (byte)'*')
-                {
-                    int end = FindClosingSingleStar(b, i + 1);
-                    if (end >= 0)
-                    {
-                        uint start = outBuf.Len; outBuf.Append(Slice(i + 1, end)); uint e2 = outBuf.Len;
-                        anns.Add(MarkupHelpers.Annotation(start, e2, MarkupHelpers.Italic));
-                        i = end + 1; continue;
-                    }
-                }
-            }
-            if (b[i] == (byte)'`' && (i + 1 >= len || b[i + 1] != (byte)'`'))
-            {
-                int end = FindClosingByte(b, i + 1, (byte)'`');
-                if (end >= 0)
-                {
-                    uint start = outBuf.Len; outBuf.Append(Slice(i + 1, end)); uint e2 = outBuf.Len;
-                    anns.Add(MarkupHelpers.Annotation(start, e2, MarkupHelpers.Code));
-                    i = end + 1; continue;
-                }
-            }
-            outBuf.AppendChar((char)b[i]);
-            i++;
-        }
-        return (outBuf.ToString(), anns);
-    }
-
-    private static int FindClosing2(byte[] b, int start, byte d0, byte d1)
-    {
-        int i = start;
-        while (i + 1 < b.Length) { if (b[i] == d0 && b[i + 1] == d1) return i; i++; }
-        return -1;
-    }
-    private static int FindClosingSingleStar(byte[] b, int start)
-    {
-        int i = start;
-        while (i < b.Length) { if (b[i] == (byte)'*' && (i + 1 >= b.Length || b[i + 1] != (byte)'*')) return i; i++; }
-        return -1;
-    }
-    private static int FindClosingByte(byte[] b, int start, byte delim)
-    {
-        for (int i = start; i < b.Length; i++) if (b[i] == delim) return i;
-        return -1;
+        return text.ToString();
     }
 }

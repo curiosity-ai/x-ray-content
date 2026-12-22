@@ -117,7 +117,9 @@ public sealed class StyledHtmlRenderer
         foreach (var elem in doc.Elements)
         {
             Cancel.Every(elementIndex++, 0x3FF);
-            if (elem.Layer != ContentLayer.Body) continue;
+            // A definition on the footnote layer is written once, where it was pushed, like one in the body.
+            if (elem.Layer != ContentLayer.Body
+                && !(elem.Kind.Tag == ElementKindTag.FootnoteDefinition && elem.Layer == ContentLayer.Footnote)) continue;
 
             switch (elem.Kind.Tag)
             {
@@ -128,12 +130,26 @@ public sealed class StyledHtmlRenderer
                 case ElementKindTag.Heading:
                 {
                     int lvl = Math.Clamp(elem.Kind.Level, (byte)1, (byte)6);
-                    buf.Append($"<h{lvl} class=\"{p}h {p}h{lvl}\">{RenderInline(elem, p)}</h{lvl}>");
+                    string marker = elem.ListItemSourceLabel is { Length: > 0 } label
+                        ? $"<span class=\"{p}list-marker\">{Esc(label)}</span> "
+                        : "";
+                    var values = doc.SourceFormat == "xml" && elem.Attributes is not null
+                        ? RenderCommon.ReadableXmlAttributeValues(elem.Attributes)
+                        : [];
+                    string attributes = values.Count == 0 ? "" : " " + Esc(string.Join(' ', values));
+                    buf.Append($"<h{lvl} class=\"{p}h {p}h{lvl}\">{marker}{RenderInline(elem, p)}{attributes}</h{lvl}>");
                     break;
                 }
 
                 case ElementKindTag.Paragraph:
                 case ElementKindTag.OcrText:
+                    if (elem.Kind.Tag == ElementKindTag.Paragraph && elem.Annotations.Count == 0
+                        && Attr(elem, InternalElement.MarkdownRowLinesAttribute) is not null)
+                    {
+                        foreach (string line in RenderCommon.SplitLines(elem.Text))
+                            if (line.Trim() is { Length: > 0 } row) buf.Append($"<p class=\"{p}p\">{Esc(row)}</p>");
+                        break;
+                    }
                     buf.Append($"<p class=\"{p}p\">{RenderInline(elem, p)}</p>");
                     break;
 
@@ -240,7 +256,12 @@ public sealed class StyledHtmlRenderer
                 case ElementKindTag.Admonition:
                 {
                     string kind = Attr(elem, "kind") ?? Attr(elem, "type") ?? "note";
-                    buf.Append($"<aside class=\"{p}admonition {p}admonition-{Esc(kind)}\">"
+                    // The title stands apart when the text is the body or absent; otherwise the text is the title.
+                    bool hasBody = Attr(elem, InternalElement.AdmonitionBodyAttribute) is not null || elem.Text.Length == 0;
+                    string title = hasBody && Attr(elem, "title") is { } shown
+                        ? $"<p class=\"{p}admonition-title\">{Esc(shown)}</p>"
+                        : "";
+                    buf.Append($"<aside class=\"{p}admonition {p}admonition-{Esc(kind)}\">{title}"
                                + $"{RenderInline(elem, p)}</aside>");
                     break;
                 }
@@ -300,21 +321,36 @@ public sealed class StyledHtmlRenderer
     {
         if (elem.Annotations.Count == 0) return Esc(elem.Text);
 
+        if (NestedInline.HasMath(elem.Text, elem.Annotations))
+        {
+            return NestedInline.Render(
+                elem.Text,
+                elem.Annotations,
+                (span, kind) => TexText.AnnotatedMath(span, kind) is { } math
+                    ? $"<span class=\"{p}math\" data-math-style=\"{(math.Display ? "display" : "inline")}\">{Esc(span)}</span>"
+                    : kind.Which == AnnotationKind.Tag.Code ? Esc(span) : null,
+                (span, kind) => Wrap(span, kind, p),
+                Esc);
+        }
         return RenderCommon.RenderAnnotatedTextWithPlain(
-            elem.Text,
-            elem.Annotations,
-            (span, kind) => kind.Which switch
-            {
-                AnnotationKind.Tag.Bold => $"<strong>{Esc(span)}</strong>",
-                AnnotationKind.Tag.Italic => $"<em>{Esc(span)}</em>",
-                AnnotationKind.Tag.Strikethrough => $"<del>{Esc(span)}</del>",
-                AnnotationKind.Tag.Link => $"<a class=\"{p}link\" href=\"{Esc(kind.Url ?? "")}\">{Esc(span)}</a>",
-                _ when kind.NoteLabelIn(span) is { } label =>
-                    $"<sup class=\"{p}footnote-ref\"><a href=\"#fn-fn{Esc(label)}\">{Esc(label)}</a></sup>",
-                _ => Esc(span),
-            },
-            Esc);
+            elem.Text, elem.Annotations, (span, kind) => Wrap(Esc(span), kind, p), Esc);
     }
+
+    private static string Wrap(string span, AnnotationKind kind, string p) => kind.Which switch
+    {
+        AnnotationKind.Tag.Bold => $"<strong>{span}</strong>",
+        AnnotationKind.Tag.Italic => $"<em>{span}</em>",
+        AnnotationKind.Tag.Strikethrough => $"<del>{span}</del>",
+        AnnotationKind.Tag.Link when LinkUrl.IsSafeLink(kind.Url ?? "") =>
+            $"<a class=\"{p}link\" href=\"{Esc(kind.Url ?? "")}\">{span}</a>",
+        _ when kind.NoteLabelIn(span) is { } label =>
+            $"<sup class=\"{p}footnote-ref\"><a href=\"#fn-fn{Esc(label)}\">{Esc(label)}</a></sup>",
+        _ => span,
+    };
+
+    /// <summary>A table cell, with each of its line breaks as <c>&lt;br&gt;</c>.</summary>
+    private static string EscCell(string text) =>
+        Esc(text).Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "<br>");
 
     private static void RenderTable(Table table, string p, StringBuilder buf)
     {
@@ -325,7 +361,7 @@ public sealed class StyledHtmlRenderer
         if (table.Cells.Count > 0)
         {
             buf.Append($"<thead class=\"{p}thead\"><tr class=\"{p}tr\">");
-            foreach (var cell in table.Cells[0]) buf.Append($"<th class=\"{p}th\">{Esc(cell)}</th>");
+            foreach (var cell in table.Cells[0]) buf.Append($"<th class=\"{p}th\">{EscCell(cell)}</th>");
             buf.Append("</tr></thead>");
         }
 
@@ -335,7 +371,7 @@ public sealed class StyledHtmlRenderer
             for (int r = 1; r < table.Cells.Count; r++)
             {
                 buf.Append($"<tr class=\"{p}tr\">");
-                foreach (var cell in table.Cells[r]) buf.Append($"<td class=\"{p}td\">{Esc(cell)}</td>");
+                foreach (var cell in table.Cells[r]) buf.Append($"<td class=\"{p}td\">{EscCell(cell)}</td>");
                 buf.Append("</tr>");
             }
             buf.Append("</tbody>");

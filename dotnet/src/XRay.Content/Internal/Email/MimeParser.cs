@@ -3,7 +3,6 @@
 // `maybe_transcode_utf16`, and the `mail_parser` body/attachment classification.
 // Native MIME parser (System.Net.Mail cannot parse raw MIME faithfully).
 using System.Text;
-using System.Text.RegularExpressions;
 using XRay.Content.Core;
 
 namespace XRay.Content.Internal.Email;
@@ -20,7 +19,7 @@ internal static class MimeParser
 
         string latin1 = Encoding.Latin1.GetString(data);
         MimePart root = ParsePart(latin1, unterminated: false, depth: 0);
-        DecodeRawHeaders(root);
+        string headerText = ReadHeadersInMessageCharset(root, data);
 
         string? subject = DecodeHeaderOpt(root.GetHeader("Subject"));
 
@@ -40,7 +39,7 @@ internal static class MimeParser
         var bccEmails = bcc.Addresses();
 
         // Date: raw header text preferred (preserves original format).
-        string? date = ExtractRawDateHeader(data);
+        string? date = ExtractRawDateHeader(headerText);
 
         string? messageId = root.GetHeader("Message-ID") is { } mid
             ? EmptyToNull(HeaderDecoder.StripAngleBrackets(mid))
@@ -51,7 +50,7 @@ internal static class MimeParser
         var inReplyTo = TextList(root.GetHeader("In-Reply-To"));
         var references = TextList(root.GetHeader("References"));
 
-        var rawHeaders = ExtractRawHeaders(data);
+        var rawHeaders = ExtractRawHeaders(headerText);
 
         // Classify parts.
         List<MimePart>? textBody = new(), htmlBody = new();
@@ -84,6 +83,7 @@ internal static class MimeParser
         var attachments = new List<EmailAttachment>();
         foreach (var part in attachmentParts)
         {
+            Cancel.ThrowIfRequested();
             string? filename = part.AttachmentName;
             string mimeType = ParseContentType($"{part.ContentTypeMain}/{NonEmptyOr(part.ContentSubtype, "octet-stream")}");
             byte[] bytes = part.DecodedBytes();
@@ -156,6 +156,7 @@ internal static class MimeParser
         int htmlLength = html?.Count ?? -1;
         for (int i = 0; i < multipart.Children.Count; i++)
         {
+            Cancel.ThrowIfRequested();
             var child = multipart.Children[i];
             if (child.IsMultipart)
             {
@@ -226,40 +227,12 @@ internal static class MimeParser
         return sb.ToString();
     }
 
-    /// <summary>
-    /// Decode the header values that hold raw 8-bit text. Port of Rust <c>headers_in_message_charset</c>: UTF-8
-    /// (RFC 6532) when the bytes are, otherwise the charset the message's parts declare, bodies
-    /// first, for the mailers that write a subject as they write the body.
-    /// </summary>
-    private static void DecodeRawHeaders(MimePart root)
-    {
-        if (!root.Headers.Exists(h => h.Value.AsSpan().ContainsAnyInRange('\u0080', '\u00FF'))) return;
-
-        Encoding? declared = null;
-        var pending = new Stack<MimePart>();
-        pending.Push(root);
-        while (pending.Count > 0 && declared is null)
-        {
-            var part = pending.Pop();
-            if (part.Charset is { } label && !CharsetDecoder.IsAsciiLabel(label)
-                && CharsetDecoder.ResolveEncoding(label) is { CodePage: not (65001 or 1200 or 1201 or 1252) } encoding)
-                declared = encoding;
-            for (int i = part.Children.Count - 1; i >= 0; i--) pending.Push(part.Children[i]);
-        }
-
-        for (int i = 0; i < root.Headers.Count; i++)
-        {
-            var (name, value) = root.Headers[i];
-            if (value.AsSpan().ContainsAnyInRange('\u0080', '\u00FF'))
-                root.Headers[i] = (name, CharsetDecoder.DecodeUndeclared(Encoding.Latin1.GetBytes(value), declared));
-        }
-    }
-
     /// <summary>How deeply multiparts may nest; what is deeper is read as one undivided part.</summary>
     private const int MaxPartDepth = 64;
 
     private static MimePart ParsePart(string latin1, bool unterminated, int depth)
     {
+        Cancel.ThrowIfRequested();
         var part = new MimePart();
 
         int sepIdx = latin1.IndexOf("\r\n\r\n", StringComparison.Ordinal);
@@ -290,16 +263,13 @@ internal static class MimeParser
                         $"Message parts nested more than {MaxPartDepth} levels deep were not taken apart, so their text may be missing.");
             }
             if (ps.TryGetValue("charset", out var cs)) part.Charset = cs;
-            if (ps.TryGetValue("name", out var nm)) part.ContentTypeName = ParameterText(nm, part.Charset);
         }
 
         part.TransferEncoding = part.GetHeader("Content-Transfer-Encoding")?.Trim();
 
         if (part.GetHeader("Content-Disposition") is { } cdRaw)
         {
-            var (disp, ps) = HeaderDecoder.ParseParameterized(cdRaw);
-            part.Disposition = disp;
-            if (ps.TryGetValue("filename", out var fn)) part.DispositionFilename = ParameterText(fn, part.Charset);
+            part.Disposition = HeaderDecoder.ParseParameterized(cdRaw).Value;
         }
 
         if (part.IsMultipart)
@@ -317,17 +287,90 @@ internal static class MimeParser
     }
 
     /// <summary>
-    /// A file name parameter as text. An RFC 2231 value is decoded already, and has characters a
-    /// Latin-1 reading of the header cannot; the others may hold encoded words or raw 8-bit text.
+    /// Read the headers of the message and the attachment names of its parts from the bytes they were
+    /// written as, and answer the message's header section. RFC 2047 asks for encoded-words, but legacy
+    /// clients write raw bytes in the charset of the body: a line that is UTF-8 is read as it, any other
+    /// in the charset the message declares. Port of <c>headers_in_message_charset</c>.
     /// </summary>
-    private static string ParameterText(string value, string? charset)
+    private static string ReadHeadersInMessageCharset(MimePart root, byte[] data)
     {
-        if (value.AsSpan().ContainsAnyInRange('\u0080', '\u00FF') && !value.AsSpan().ContainsAnyExceptInRange('\0', '\u00FF'))
+        var parts = new List<MimePart>();
+        void Flatten(MimePart part)
         {
-            Encoding? declared = charset is null || CharsetDecoder.IsAsciiLabel(charset) ? null : CharsetDecoder.ResolveEncoding(charset);
-            value = CharsetDecoder.DecodeUndeclared(Encoding.Latin1.GetBytes(value), declared);
+            parts.Add(part);
+            foreach (var child in part.Children) Flatten(child);
         }
-        return HeaderDecoder.DecodeEncodedWords(value);
+        Flatten(root);
+
+        int end = HeaderSectionEnd(data);
+        string section = Encoding.Latin1.GetString(data, 0, end);
+        var legacy = new List<byte[]>();
+        void Note(string latin1)
+        {
+            byte[] bytes = Encoding.Latin1.GetBytes(latin1);
+            if (!System.Text.Unicode.Utf8.IsValid(bytes)) legacy.Add(bytes);
+        }
+        foreach (string line in section.Split('\n')) Note(line);
+        foreach (var part in parts.Skip(1))
+            foreach (var (_, value) in part.Headers) Note(value);
+        var charset = legacy.Count == 0 ? null : HeaderCharset(root, parts, legacy);
+
+        string Read(string latin1)
+        {
+            byte[] bytes = Encoding.Latin1.GetBytes(latin1);
+            return System.Text.Unicode.Utf8.IsValid(bytes)
+                ? Encoding.UTF8.GetString(bytes)
+                : SourceText.DecodeWith(charset!, bytes).Text;
+        }
+
+        string text = string.Join('\n', section.Split('\n').Select(Read));
+        root.Headers.Clear();
+        ParseHeaders(text, root);
+        foreach (var part in parts)
+        {
+            Cancel.ThrowIfRequested();
+            if (part != root)
+                for (int i = 0; i < part.Headers.Count; i++)
+                    part.Headers[i] = (part.Headers[i].Name, Read(part.Headers[i].Value));
+            if (part.GetHeader("Content-Type") is { } type
+                && HeaderDecoder.ParseParameterized(type).Params.TryGetValue("name", out var name))
+                part.ContentTypeName = HeaderDecoder.DecodeEncodedWords(name);
+            if (part.GetHeader("Content-Disposition") is { } disposition
+                && HeaderDecoder.ParseParameterized(disposition).Params.TryGetValue("filename", out var filename))
+                part.DispositionFilename = HeaderDecoder.DecodeEncodedWords(filename);
+        }
+        return text;
+    }
+
+    /// <summary>
+    /// The charset for raw 8-bit header lines: of those the parts declare, body parts first, the first
+    /// that decodes every line without loss, windows-1252 (which decodes any byte) last. A message that
+    /// declares none is read in the encoding its bytes look like.
+    /// </summary>
+    private static Encoding HeaderCharset(MimePart root, List<MimePart> parts, List<byte[]> legacy)
+    {
+        List<MimePart>? text = new(), html = new();
+        if (root.IsMultipart) CollectChildren(root, false, ref text, ref html, new List<MimePart>());
+        var declared = text!.Concat(html!).Concat(parts)
+            .Select(part => part.Charset is { } label ? SourceText.EncodingForLabel(label) : null)
+            .OfType<Encoding>().Distinct().ToList();
+        if (declared.Count == 0) return SourceText.DetectEncoding(legacy.SelectMany(line => line).ToArray());
+        return declared.OrderBy(encoding => encoding.CodePage == 1252 ? 1 : 0)
+            .FirstOrDefault(encoding => legacy.All(line => !SourceText.DecodeWith(encoding, line).Lossy)) ?? declared[0];
+    }
+
+    /// <summary>The length of the header lines up to the first empty one (CRLF or LF).</summary>
+    private static int HeaderSectionEnd(byte[] data)
+    {
+        int start = 0;
+        while (start < data.Length)
+        {
+            int newline = Array.IndexOf(data, (byte)'\n', start);
+            if (newline < 0) return data.Length;
+            if (newline == start || (newline == start + 1 && data[start] == '\r')) return start;
+            start = newline + 1;
+        }
+        return data.Length;
     }
 
     private static void ParseHeaders(string headerStr, MimePart part)
@@ -454,10 +497,9 @@ internal static class MimeParser
         ("list-unsubscribe:", "list_unsubscribe"),
     };
 
-    internal static Dictionary<string, string> ExtractRawHeaders(byte[] data)
+    private static Dictionary<string, string> ExtractRawHeaders(string section)
     {
         var headers = new Dictionary<string, string>(StringComparer.Ordinal);
-        string section = HeaderSection(data, 16384);
 
         string? curKey = null;
         var curVal = new StringBuilder();
@@ -500,10 +542,8 @@ internal static class MimeParser
         return headers;
     }
 
-    internal static string? ExtractRawDateHeader(byte[] data)
+    private static string? ExtractRawDateHeader(string headers)
     {
-        string headers = HeaderSection(data, 8192);
-
         string? dateValue = null;
         foreach (string line in Lines(headers))
         {
@@ -523,18 +563,6 @@ internal static class MimeParser
         }
 
         return EmptyToNull(dateValue);
-    }
-
-    /// <summary>
-    /// The header lines as text. Only they are decoded: a body in another charset must not cost the
-    /// message its date, which reading the whole message as UTF-8 did.
-    /// </summary>
-    private static string HeaderSection(byte[] data, int cap)
-    {
-        int end = data.AsSpan().IndexOf("\r\n\r\n"u8);
-        if (end < 0) end = data.AsSpan().IndexOf("\n\n"u8);
-        if (end < 0) end = Math.Min(data.Length, cap);
-        return CharsetDecoder.DecodeUndeclared(data[..end]);
     }
 
     /// <summary>The unfolded value of a header in a block of raw header text, or null.</summary>
@@ -594,28 +622,56 @@ internal static class MimeParser
         return first.ToLowerInvariant();
     }
 
-    private static readonly Regex ScriptRe = new("<script[^>]*>.*?</script>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex StyleRe = new("<style[^>]*>.*?</style>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex BlockTagRe = new(@"</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|title|tr|ul)\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex TagRe = new("<[^>]+>", RegexOptions.Compiled);
-    private static readonly Regex WsRe = new(@"\s+", RegexOptions.Compiled);
-
     /// <summary>
-    /// Regex-based HTML stripping (the `html` feature's html-to-markdown path is not ported;
-    /// this matches the Rust fallback). Only feeds the internal `content` field, which
-    /// build_internal_document ignores whenever html_content is present.
+    /// The words of an HTML body, read without parsing it: scripts and styles go, and a tag separates the
+    /// words on its two sides. Character references are decoded. One forward pass.
     /// </summary>
     internal static string CleanHtmlContent(string html)
     {
-        if (html.Length == 0) return "";
-        string cleaned = ScriptRe.Replace(html, "");
-        cleaned = StyleRe.Replace(cleaned, "");
-        // A block's edge separates words even where the markup has no blank there.
-        cleaned = BlockTagRe.Replace(cleaned, " ");
-        cleaned = TagRe.Replace(cleaned, "");
-        cleaned = System.Net.WebUtility.HtmlDecode(cleaned);
-        cleaned = WsRe.Replace(cleaned, " ");
-        return cleaned.Trim();
+        html = WithoutElements(WithoutElements(html, "script"), "style");
+        var text = new StringBuilder(html.Length);
+        int at = 0;
+        while (at < html.Length)
+        {
+            int open = html.IndexOf('<', at);
+            int close = open < 0 ? -1 : html.IndexOf('>', open);
+            if (close < 0) break;
+            text.Append(html, at, open - at).Append(close == open + 1 ? "<>" : " ");
+            at = close + 1;
+        }
+        text.Append(html, at, html.Length - at);
+        return string.Join(' ', System.Net.WebUtility.HtmlDecode(text.ToString()).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static string WithoutElements(string html, string tag)
+    {
+        var kept = new StringBuilder(html.Length);
+        int copied = 0;
+        foreach (var (start, _, end) in Html.HtmlMath.Elements(html, tag))
+        {
+            kept.Append(html, copied, start - copied);
+            copied = end;
+        }
+        return copied == 0 ? html : kept.Append(html, copied, html.Length - copied).ToString();
+    }
+
+    /// <summary>
+    /// The HTML body to read as a page, or null when the message has none or it holds more tags than
+    /// <see cref="Core.SecurityLimits.MaxHtmlElements"/>, whose <see cref="EmailExtractionResult.Content"/> is
+    /// read instead (<c>extraction/email/mod.rs::clean_html_content_within</c>).
+    /// </summary>
+    internal static string? HtmlBodyWithin(EmailExtractionResult message, Core.SecurityLimits? limits, List<Types.ProcessingWarning> warnings)
+    {
+        if (message.HtmlContent is not { } html || Html.HtmlElementCap.Allows(html, limits)) return message.HtmlContent;
+        long max = (limits ?? new Core.SecurityLimits()).MaxHtmlElements;
+        warnings.Add(new Types.ProcessingWarning
+        {
+            Source = "email",
+            Message = "HTML body was not converted: "
+                + Core.SecurityException.TooManyHtmlElements(Html.HtmlElementCap.CountTags(html), max).Message
+                + "; its tags were stripped instead",
+        });
+        return null;
     }
 
     // -----------------------------------------------------------------------

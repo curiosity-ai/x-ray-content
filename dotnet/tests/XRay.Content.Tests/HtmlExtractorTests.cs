@@ -20,7 +20,7 @@ public class HtmlExtractorTests
     {
         // The HTML5 tree builder ignores whitespace before the first content, so the text that
         // follows an opening comment starts at its first non-whitespace character.
-        Assert.Equal("## Heading\n\nbody\n", HtmlToMarkdown.Convert("<!-- image -->\n\n## Heading\n\nbody\n"));
+        Assert.Equal("\\## Heading\n\nbody\n", HtmlToMarkdown.Convert("<!-- image -->\n\n## Heading\n\nbody\n"));
         Assert.Equal("AA\n", HtmlToMarkdown.Convert("\n\n<!-- c -->\n\nAA\n"));
         Assert.Equal("AA\n", HtmlToMarkdown.Convert("  <!-- c -->  AA\n"));
     }
@@ -60,11 +60,10 @@ public class HtmlExtractorTests
     }
 
     [Fact]
-    public void Html_ProcessingInstructionIsCharacterDataNotMarkup()
+    public void Html_AProcessingInstructionIsAComment()
     {
-        // `parse_tag` steps over the `<`, finds no identifier after it and gives up, leaving the
-        // rest of the instruction to be read as text rather than skipped to the next `>`.
-        Assert.Equal("?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\nHello\n",
+        // An XML declaration is no text of the page (`strip_bogus_comments`).
+        Assert.Equal("Hello\n",
             HtmlToMarkdown.Convert("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<html><body><p>Hello</p></body></html>"));
     }
@@ -317,11 +316,11 @@ public class HtmlExtractorTests
 
     /// <summary>The fallback is only that: a document with real structure is left alone.</summary>
     [Fact]
-    public void TheFallbackDoesNotFireWhenTheDocumentHasStructure()
+    public void TextOutsideAParagraphIsAParagraph()
     {
         var doc = Html("<div>loose</div><p>real</p>");
         var paragraphs = doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.Paragraph).ToList();
-        Assert.Equal(new[] { "real" }, paragraphs.Select(p => p.Text));
+        Assert.Equal(new[] { "loose", "real" }, paragraphs.Select(p => p.Text));
     }
 
     /// <summary>
@@ -430,28 +429,15 @@ public class HtmlExtractorTests
         Assert.DoesNotContain(texts, t => t.Contains("<h3>"));
     }
 
-    /// <summary>
-    /// A document that reaches the walk through the html5ever repair arrives with its character
-    /// references already resolved, and that applies to head metadata too: a `<title>`'s text and
-    /// a `<meta content>`'s value read as the resolved character. Off the repair path both keep
-    /// the reference as written. `<div>` inside `<span>` is what puts this document on the repair
-    /// path — a block element under an inline ancestor.
-    /// </summary>
+    /// <summary>The head's title and values read as the characters their references stand for.</summary>
     [Fact]
-    public void HeadMetadataResolvesItsReferencesOnTheRepairPath()
+    public void HeadMetadataResolvesItsReferences()
     {
-        const string Head = "<title>x &deg; y</title>"
-                          + "<meta name=\"description\" content=\"a &reg; b\">"
-                          + "<meta name=\"keywords\" content=\"p &reg; q\">";
-
-        var repaired = Meta($"<html><head>{Head}</head><body><span><div>z</div></span></body></html>");
-        Assert.Equal("x \u00b0 y", repaired.Title);
-        Assert.Equal("a \u00ae b", repaired.Description);
-        Assert.Equal(new[] { "p \u00ae q" }, repaired.Keywords.ToArray());
-
-        var plain = Meta($"<html><head>{Head}</head><body><p>z</p></body></html>");
-        Assert.Equal("x &deg; y", plain.Title);
-        Assert.Equal("a &reg; b", plain.Description);
+        var m = Meta("<html><head><title>x &deg; y</title><meta name=\"description\" content=\"a &reg; b\">"
+                     + "<meta name=\"keywords\" content=\"p &reg; q\"></head><body><p>z</p></body></html>");
+        Assert.Equal("x \u00b0 y", m.Title);
+        Assert.Equal("a \u00ae b", m.Description);
+        Assert.Equal(new[] { "p \u00ae q" }, m.Keywords.ToArray());
     }
 
     /// <summary>
@@ -493,41 +479,29 @@ public class HtmlExtractorTests
         Assert.Contains($"x{expected}y", string.Join("\n", doc.Elements.Select(e => e.Text)));
     }
 
-    /// <summary>Without the repair, the same reference keeps its C1 code point.</summary>
+    /// <summary>The same reference names the same character without the repair.</summary>
     [Fact]
-    public void TheSameReferenceKeepsItsCodePointOffTheRepairPath()
+    public void AC1ReferenceResolvesOffTheRepairPathToo()
     {
         var doc = Html("<html><body><p>x&#146;y</p></body></html>");
-        Assert.Contains("x\u0092y", string.Join("\n", doc.Elements.Select(e => e.Text)));
+        Assert.Contains("x\u2019y", string.Join("\n", doc.Elements.Select(e => e.Text)));
     }
 
-    /// <summary>
-    /// Upstream's converter ends a comment early when it reads like a self-closing tag: for a
-    /// comment opening with whitespace or a slash, it scans quote-aware to the first `>` and
-    /// stops there if that `>` is preceded by `/`. The rest of the comment then leaks into the
-    /// document as text. Neither html5ever nor `tl` does this — both were probed directly — but
-    /// the goldens record it, so the port reproduces it. The expectations below were measured
-    /// against the real converter.
-    /// </summary>
+    /// <summary>A comment runs to its first <c>--&gt;</c>, whatever markup it holds; none of it is text.</summary>
     [Theory]
-    // Opens with whitespace and the first unquoted `>` closes a self-closing tag: ends there.
-    [InlineData("<!-- x <br /> y -->", " y -->")]
-    [InlineData("<!-- /> y -->", " y -->")]
-    [InlineData("<!--/>-->", "-->")]
-    // Opens with a non-space, so the rule never applies and the comment runs to `-->`.
-    [InlineData("<!--x <br /> y-->", "")]
-    [InlineData("<!--<br />y-->", "")]
-    // The first unquoted `>` is a plain tag close, which ends the scan without truncating.
-    [InlineData("<!-- <a href=\"q/>r\">z</a> -->", "")]
-    [InlineData("<!-- <a href=\"i\"><img src=\"i\" /></a> -->", "")]
-    // A conditional comment opens with `[`.
-    [InlineData("<!--[if IE]><br /><![endif]-->", "")]
-    // No `>` at all before the close.
-    [InlineData("<!-- plain -->", "")]
-    public void ACommentReadingAsASelfClosingTagEndsEarly(string comment, string leaked)
+    [InlineData("<!-- x <br /> y -->")]
+    [InlineData("<!-- /> y -->")]
+    [InlineData("<!--/>-->")]
+    [InlineData("<!--x <br /> y-->")]
+    [InlineData("<!-- <a href=\"q/>r\">z</a> -->")]
+    [InlineData("<!--[if IE]><br /><![endif]-->")]
+    [InlineData("<!-->")]
+    [InlineData("<!--->")]
+    [InlineData("<!-- plain -->")]
+    public void ACommentRunsToItsEndMark(string comment)
     {
-        int end = HtmlWalker.CommentEnd(comment, 0);
-        Assert.Equal(leaked, comment[end..]);
+        Assert.Equal(comment.Length, HtmlWalker.CommentEnd(comment + " after", 0));
+        Assert.Equal("a\n\nb\n", HtmlToMarkdown.Convert($"<p>a</p>{comment}<p>b</p>"));
     }
 
     /// <summary>
@@ -591,8 +565,8 @@ public class HtmlExtractorTests
     }
 
     /// <summary>
-    /// An image records its size only when the element states both halves of it, keeps the source
-    /// as written, and treats a protocol-relative URL as relative — it inherits the page's scheme
+    /// An image records its size only when the element states both halves of it, resolves the references
+    /// of its source, and treats a protocol-relative URL as relative — it inherits the page's scheme
     /// rather than naming one.
     /// </summary>
     [Fact]
@@ -608,58 +582,38 @@ public class HtmlExtractorTests
             PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower,
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         });
-        Assert.Contains("\"src\":\"//cdn.example/a.png?x=1&amp;y=2\"", json);
-        Assert.Contains("\"dimensions\":[20,10]", json);
+        Assert.Contains("\"src\":\"//cdn.example/a.png?x=1&y=2\"", json);
+        Assert.Contains("\"dimensions\":{\"width\":20,\"height\":10}", json);
         Assert.Contains("\"image_type\":\"relative\"", json);
         // The second image states only a width, and its alt is empty: neither is recorded.
         Assert.DoesNotContain("\"alt\":\"\"", json);
         Assert.Equal(2, m.Images.Count);
     }
 
-    /// <summary>
-    /// Head metadata is read from the children of `<head>`. A `<title>` written before the head
-    /// — as some Federal Register pages are — is not one of them.
-    /// </summary>
+    /// <summary>The head's title names the page; without one, the first title elsewhere does.</summary>
     [Fact]
-    public void OnlyTheHeadsOwnTitleCounts()
+    public void ATitleOutsideTheHeadCountsWhenTheHeadHasNone()
     {
-        Assert.Null(Meta("<HTML>\n<TITLE>Stray</TITLE>\n<HEAD></HEAD>\n<BODY>x</BODY></HTML>").Title);
-        Assert.Equal("Real", Meta("<html><head><title>Real</title></head><body>x</body></html>").Title);
+        Assert.Equal("Stray", Meta("<HTML>\n<TITLE>Stray</TITLE>\n<HEAD></HEAD>\n<BODY>x</BODY></HTML>").Title);
+        Assert.Equal("Real", Meta("<html><head><title>Real</title></head><body><title>Stray</title>x</body></html>").Title);
+        Assert.Null(Meta("<body><svg><title>Drawing</title></svg></body>").Title);
     }
 
-    /// <summary>
-    /// A title is trimmed but not collapsed: one written with two spaces between its halves
-    /// keeps them. Its references are read as written — only a document that reaches the walk
-    /// through the html5ever repair arrives with them resolved, and there the serializer's own
-    /// spelling is what is recorded, so `&amp;mdash;` becomes an em dash while `&amp;nbsp;`
-    /// stays as it was written.
-    /// </summary>
+    /// <summary>A title is trimmed but not collapsed, and its references are resolved.</summary>
     [Fact]
-    public void ATitleKeepsItsInternalSpacingAndItsReferencesAsWritten()
-    {
-        Assert.Equal(
-            "Understanding Output &mdash; aequitas  documentation",
+    public void ATitleKeepsItsInternalSpacing()
+        => Assert.Equal(
+            "Understanding Output \u2014 aequitas  documentation",
             Meta("<html><head><title>\n  Understanding Output &mdash; aequitas  documentation\n</title></head></html>").Title);
 
-        // A block misnested under an inline ancestor is one of the conditions that sends a
-        // document through the repair.
-        Assert.Equal(
-            "A\u00b0B \u2014 C&nbsp;D",
-            Meta("<html><head><title>A&deg;B &mdash; C&nbsp;D</title></head>"
-                 + "<body><p><em><div>b</div></em></p></body></html>").Title);
-    }
-
-    /// <summary>
-    /// A `<pre>` block is emitted as raw text, so nothing inside it is visited as an element —
-    /// a link written inside preformatted text is not one of the document's links.
-    /// </summary>
+    /// <summary>A link in a <c>pre</c> cannot be written there, but the page still has it.</summary>
     [Fact]
-    public void PreformattedTextContributesNoLinks()
+    public void ALinkInPreformattedTextIsRecorded()
     {
         var m = Meta("<html><body><pre>see <a href=\"http://example.com\">here</a></pre>" +
                      "<p><a href=\"/real\">real</a></p></body></html>");
 
-        Assert.Single(m.Links);
+        Assert.Equal(2, m.Links.Count);
     }
 
     /// <summary>
@@ -703,12 +657,10 @@ public class HtmlExtractorTests
     }
 
     /// <summary>
-    /// A heading's recorded text is the markdown its children convert to, so a permalink anchor
-    /// inside one is `[label](href "title")` and emphasis keeps its markers. An anchor with no
-    /// href is a link target, not a link, and contributes only its text.
+    /// A heading's recorded text is what it says, without markup.
     /// </summary>
     [Fact]
-    public void AHeadingRecordsTheMarkdownOfItsChildren()
+    public void AHeadingRecordsItsPlainText()
     {
         var m = Meta("<html><body>" +
                      "<h1>Understanding Output<a href=\"#out\" title=\"Permalink\">\u00b6</a></h1>" +
@@ -722,23 +674,23 @@ public class HtmlExtractorTests
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         });
 
-        Assert.Contains("Understanding Output[\u00b6](#out \\\"Permalink\\\")", json);
+        Assert.Contains("\"text\":\"Understanding Output\u00b6\"", json);
         Assert.Contains("\"text\":\"Functions\"", json);
-        Assert.Contains("The *quick* fox", json);
+        Assert.Contains("The quick fox", json);
     }
 
     // \u2500\u2500 conversion rules ported from html-to-markdown-rs \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
 
     /// <summary>
-    /// A `&lt;pre&gt;` is dedented unconditionally, and a whitespace-only line keeps its spaces:
-    /// the markdown has its line ends trimmed globally afterwards, but the Code element does not.
+    /// The Code element holds the lines of a `&lt;pre&gt;` as they are written, indentation and trailing spaces
+    /// included; only the line break after the tag is the markup's.
     /// </summary>
     [Fact]
-    public void PreDedentsAlwaysAndKeepsBlankLineWhitespace()
+    public void PreKeepsItsIndentationAndBlankLineWhitespace()
     {
         var doc = Html("<html><body><pre><code>\n            aaa\n            bbb\n        </code></pre></body></html>");
         var code = Assert.Single(doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.Code));
-        Assert.Equal("aaa\nbbb\n        ", code.Text);
+        Assert.Equal("            aaa\n            bbb\n        ", code.Text);
     }
 
     /// <summary>
@@ -770,16 +722,16 @@ public class HtmlExtractorTests
             HtmlToMarkdown.Convert("<html><body><button type=\"button\">Close</button><p>after</p></body></html>"));
     }
 
-    /// <summary>A `&lt;legend&gt;` is bold; a selected `&lt;option&gt;` is bulleted.</summary>
+    /// <summary>A `&lt;legend&gt;` is bold; the options of a list are the words of one line.</summary>
     [Fact]
-    public void FieldsetLegendIsBoldAndSelectedOptionIsBulleted()
+    public void AFieldsetLegendIsBoldAndItsOptionsAreOneLine()
     {
         string md = HtmlToMarkdown.Convert(
             "<html><body><fieldset><legend>Colours</legend>" +
             "<select><option>red</option><option selected>green</option></select>" +
             "</fieldset></body></html>");
         Assert.Contains("**Colours**", md);
-        Assert.Contains("* green", md);
+        Assert.Contains("\n\nred green\n", md);
     }
 
     /// <summary>
@@ -792,7 +744,7 @@ public class HtmlExtractorTests
         string md = HtmlToMarkdown.Convert(
             "<html><body><video controls=\"controls\"><source src=\"/v.mp4\" type=\"video/mp4\"/>" +
             "<p>no video</p></video></body></html>");
-        Assert.Contains("[/v.mp4](/v.mp4)", md);
+        Assert.Contains("[video](/v.mp4)", md);
         Assert.Contains("no video", md);
 
         Assert.Equal("![logo](/l.svg)\n",
@@ -809,7 +761,7 @@ public class HtmlExtractorTests
     {
         string md = HtmlToMarkdown.Convert(
             "<html><body><svg width=\"10\" viewBox=\"0 0 1 1\" height=\"10\"><path d=\"M 0 0\"/></svg></body></html>");
-        Assert.StartsWith("![SVG Image](data:image/svg+xml;base64,", md);
+        Assert.StartsWith("![](data:image/svg+xml;base64,", md);
         int start = md.IndexOf("base64,", StringComparison.Ordinal) + "base64,".Length;
         int end = md.IndexOf(')', start);
         string svg = Encoding.UTF8.GetString(Convert.FromBase64String(md[start..end]));
@@ -862,7 +814,7 @@ public class HtmlExtractorTests
     /// what reaches the document when the page yields no structured blocks at all.
     /// </summary>
     [Fact]
-    public void PlainOutputFallsBackToThePlainTextWalker()
+    public void ALinkAroundABlockIsAParagraphWithALink()
     {
         const string html = "<html><body><a href=\"/start.html\"><div>This is some text.</div></a></body></html>";
         var plain = new HtmlExtractor().Extract(
@@ -870,8 +822,10 @@ public class HtmlExtractorTests
         var markdown = new HtmlExtractor().Extract(
             Encoding.UTF8.GetBytes(html), "text/html", new ExtractionConfig { OutputFormat = OutputFormat.Markdown });
 
-        Assert.Equal("This is some text.\n", Assert.Single(plain.Elements).Text);
-        Assert.Equal("[This is some text.](/start.html)\n", Assert.Single(markdown.Elements).Text);
+        Assert.Equal("This is some text.", Assert.Single(plain.Elements).Text);
+        var paragraph = Assert.Single(markdown.Elements);
+        Assert.Equal("This is some text.", paragraph.Text);
+        Assert.Equal("/start.html", Assert.Single(paragraph.Annotations).Kind!.Url);
     }
     /// <summary>The recorded links, serialized the way the harness compares them.</summary>
     private static string LinksJson(HtmlMetadata m) =>
@@ -896,11 +850,11 @@ public class HtmlExtractorTests
     }
 
     /// <summary>
-    /// A `<title>` written in the body is content, not head metadata, and renders as its text.
+    /// A `<title>` names the document wherever it stands, so it writes nothing.
     /// </summary>
     [Fact]
-    public void ATitleOutsideTheHeadIsRendered()
-        => Assert.Equal("a\n\nStray\n\nb\n", HtmlToMarkdown.Convert("<body><p>a</p><title>Stray</title><p>b</p></body>"));
+    public void ATitleOutsideTheHeadNamesTheDocumentAndIsNotItsText()
+        => Assert.Equal("---\ntitle: Stray\n---\n\na\n\nb\n", HtmlToMarkdown.Convert("<body><p>a</p><title>Stray</title><p>b</p></body>"));
 
     /// <summary>
     /// `strip_hidden_elements` walks name=value pairs rather than scanning the tag's text for
@@ -953,10 +907,10 @@ public class HtmlExtractorTests
     /// break is trimmed rather than leaked.
     /// </summary>
     [Fact]
-    public void ABrInATableCellCollapsesToASpace()
+    public void ABrInATableCellIsALineBreakInPlainText()
     {
         var doc = Html("<table><tr><td><span>A</span><br /><span>B</span></td></tr></table>");
-        Assert.Equal(new List<string> { "A B" }, Assert.Single(doc.Tables).Cells[0]);
+        Assert.Equal(new List<string> { "A\nB" }, Assert.Single(doc.Tables).Cells[0]);
     }
 
     /// <summary>
@@ -969,18 +923,18 @@ public class HtmlExtractorTests
     {
         const string link = "<a href=\"/w\" title=\"Finsch&#39;s &amp;C\">dk</a> <a href=\"/x\" title='\"Q!\"'>q</a>";
 
-        Assert.Equal("[dk](/w \"Finsch&#39;s &amp;C\") [q](/x \"\\\"Q!\\\"\")\n",
+        Assert.Equal("[dk](/w \"Finsch's &C\") [q](/x \"\\\"Q!\\\"\")\n",
             HtmlToMarkdown.Convert("<p>" + link + "</p>"));
-        Assert.Equal("[dk](/w \"Finsch's &amp;C\") [q](/x \"&quot;Q!&quot;\")\n\nblock\n",
+        Assert.Equal("[dk](/w \"Finsch's &C\") [q](/x \"\\\"Q!\\\"\")\n\nblock\n",
             HtmlToMarkdown.Convert("<p>" + link + "</p><span><div>block</div></span>"));
-        Assert.Equal("[dk](/w \"Finsch's &amp;C\") [q](/x \"&quot;Q!&quot;\")\n\nx\n",
+        Assert.Equal("[dk](/w \"Finsch's &C\") [q](/x \"\\\"Q!\\\"\")\n\nx\n",
             HtmlToMarkdown.Convert("<p>" + link + "</p><my-el>x</my-el>"));
     }
 
-    /// <summary>A table ends with a single newline, not a blank line (`block/table/mod.rs`).</summary>
+    /// <summary>Text after a table is no row of it.</summary>
     [Fact]
-    public void ATableEndsWithOneNewline()
-        => Assert.Equal("| a |\n| --- |\n| b |\nafter\n",
+    public void ABlankLineEndsATable()
+        => Assert.Equal("| a |\n| --- |\n| b |\n\nafter\n",
             HtmlToMarkdown.Convert("<table><tr><th>a</th></tr><tr><td>b</td></tr></table>after"));
 
     /// <summary>
@@ -996,8 +950,8 @@ public class HtmlExtractorTests
 
     /// <summary>
     /// A link's recorded text is the markdown its children produce: an abbreviation expands to
-    /// `text (title)`, a `<br>` collapses to a space, and an anchor that renders to nothing
-    /// falls back to its own href.
+    /// `text (title)`, a `<br>` is a hard break, and an anchor that renders to nothing
+    /// has no text of its own.
     /// </summary>
     [Fact]
     public void ALinkRecordsTheMarkdownItsChildrenProduce()
@@ -1011,8 +965,8 @@ public class HtmlExtractorTests
 
         string json = LinksJson(m);
         Assert.Contains("\"text\":\"v (View this template)\"", json);
-        Assert.Contains("\"text\":\"The Tortured Poets Department\"", json);
-        Assert.Contains("\"text\":\"#\"", json);
+        Assert.Contains("\"text\":\"The Tortured Poets\\\\\\nDepartment\"", json);
+        Assert.Contains("\"text\":\"\"", json);
         // The `name`-only anchor is a link target, not a link.
         Assert.Equal(3, m.Links.Count);
     }
@@ -1055,13 +1009,12 @@ public class HtmlExtractorTests
 
     // ── tag-open state and attribute recovery ───────────────────────────────
     /// <summary>
-    /// `&lt;/` and `&lt;!` still need a name after them. A page cut mid-tag writes `&lt;/=` and
-    /// the text has to survive: read as markup it swallows everything up to the next `&gt;`.
+    /// An end tag without a name is a comment up to its `&gt;`, as a browser reads it; an escaped one is text.
     /// </summary>
     [Fact]
-    public void Html_AnEndTagWithNoNameIsCharacterData()
+    public void Html_AnEndTagWithNoNameIsAComment()
     {
-        Assert.Equal("B</=\no:p>\n", HtmlToMarkdown.Convert("<p>B<o:p></=\no:p></p>"));
+        Assert.Equal("B\n", HtmlToMarkdown.Convert("<p>B<o:p></=\no:p></p>"));
         Assert.Equal("a <! b\n", HtmlToMarkdown.Convert("<p>a &lt;! b</p>"));
     }
 
@@ -1076,15 +1029,12 @@ public class HtmlExtractorTests
         Assert.Equal("[x](y)\n", HtmlToMarkdown.Convert("<p><a href=\"y\">x</a></p>"));
     }
 
-    /// <summary>
-    /// The serialized MathML in the comment carries resolved character references, but the four
-    /// characters that would change the markup's own shape go back out as references.
-    /// </summary>
+    /// <summary>An equation is written as TeX where it stands, with no copy of its markup beside it.</summary>
     [Fact]
-    public void Html_SerializedMathReEscapesTheStructuralCharacters()
+    public void Html_AnEquationIsTexInTheMarkdown()
     {
         string md = HtmlToMarkdown.Convert(
             "<p><math><mo>&#x3E;</mo><mo>&amp;</mo><mo>&#x222B;</mo></math></p>");
-        Assert.Contains("<mo>&gt;</mo><mo>&amp;</mo><mo>∫</mo>", md);
+        Assert.Equal("$>\\\\&\\int$\n", md);
     }
 }

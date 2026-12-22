@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using XRay.Content.Core;
 using XRay.Content.Internal.Html;
+using XRay.Content.Internal.Markup;
 using XRay.Content.Internal.MathMarkup;
 using XRay.Content.Types;
 
@@ -26,7 +27,9 @@ public sealed class HtmlExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string html = XmlPullReader.Decode(content);
+        var decoded = SourceText.DecodeHtml(content);
+        string html = decoded.Text;
+        Cancel.ThrowIfRequested();
 
         // The document is built from the structure the markdown converter reports, not from a
         // second walk: upstream's HTML extractor maps the converter's own document structure, and
@@ -36,15 +39,25 @@ public sealed class HtmlExtractor : IExtractor
         // `extraction/html/converter.rs::map_output_format` sends Plain to the conversion
         // library's own plain-text mode and everything else to Markdown; the structure the
         // walk collects is the same either way, so only the fallback text changes.
-        bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
-        string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure);
-        var doc = MapStructure(structure, contentText, config.SecurityLimits, out bool cut, out bool textCut);
+        html = new HtmlElementCap(config.SecurityLimits).Fit(html);
 
-        // Upstream normalizes the input once, before anything reads it, so the metadata collector
-        // — which runs inside its conversion — never sees a carriage return. This port collects
-        // metadata in a separate pass, so it has to do the same normalization here or a title
-        // spanning two source lines keeps its CRLF where the golden has a bare newline.
-        var htmlMeta = HtmlMeta.Extract(HtmlToMarkdown.NormalizeInput(html));
+        // Markdown keeps its equations where they stand; the other formats get them as elements below.
+        string converted = html;
+        var math = config.OutputFormat.Which == OutputFormat.Kind.Markdown ? HtmlMath.Mask(ref converted) : null;
+
+        Cancel.ThrowIfRequested();
+        bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
+        string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure, config.Html, config.ContentFilter);
+        var doc = MapStructure(structure, ScriptMarks.Drop(contentText), config.SecurityLimits, out bool cut, out bool textCut);
+        if (structure.DepthLimitReached)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "html",
+                Message = $"HTML conversion: DOM traversal reached the effective depth limit of {HtmlToMarkdown.MaxDepth} elements, {HtmlToMarkdown.MaxContainers} lists or {HtmlToMarkdown.MaxContainers / 5} tables; "
+                    + "the structure below it was flattened.",
+            });
+
+        var htmlMeta = structure.Metadata;
         var metadata = new Metadata();
         if (!IsEmpty(htmlMeta))
         {
@@ -64,7 +77,12 @@ public sealed class HtmlExtractor : IExtractor
             metadata.OutputFormat = "markdown";
             // The conversion holds everything. Where a limit cut a table or the text, the markdown is
             // rendered from the document instead, so both say the same.
-            if (!cut) doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(contentText);
+            if (!cut)
+            {
+                string markdown = math is null ? contentText : HtmlToMarkdown.ConvertWithStructure(converted, false, out _, config.Html, config.ContentFilter);
+                markdown = HtmlToMarkdown.WithoutMathmlComments(ScriptMarks.ToTags(markdown));
+                doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(math?.Write(markdown) ?? markdown);
+            }
         }
 
         doc.Metadata = metadata;
@@ -72,20 +90,16 @@ public sealed class HtmlExtractor : IExtractor
         // Formulas go at the end, which a document that ran out of text does not reach.
         if (!textCut) RecoverMathmlFormulas(html, doc);
         RecoverTableCaptions(html, doc);
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "html", "HTML source");
         return doc;
     }
 
-    /// <summary>A <c>&lt;math&gt;</c> element and its subtree.</summary>
-    private static readonly Regex MathTagRe = new(
-        @"<math\b[^>]*>.*?</math>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-
     /// <summary>
-    /// A <c>&lt;script type="math/tex"&gt;</c> block, which MathJax v2 pages use to carry the
-    /// LaTeX source. <c>math/tex; mode=display</c> marks display math.
+    /// The type of a script MathJax v2 pages use to carry the LaTeX source. <c>math/tex; mode=display</c>
+    /// marks display math.
     /// </summary>
-    private static readonly Regex MathScriptRe = new(
-        @"<script[^>]*\btype\s*=\s*[""']?math/tex[^""'>]*[""']?[^>]*>(.*?)</script>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline);
+    private static readonly Regex MathScriptTypeRe = new(
+        @"\btype\s*=\s*[""']?math/tex", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>An image whose class marks it as a rendered equation, the shape legacy MathJax
     /// and MediaWiki pages use.</summary>
@@ -96,15 +110,6 @@ public sealed class HtmlExtractor : IExtractor
     /// <summary>An <c>alt</c> attribute's value.</summary>
     private static readonly Regex AltAttrRe = new(
         @"\balt\s*=\s*[""']([^""']*)[""']", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-
-    /// <summary>
-    /// The <c>&lt;!-- MathML: ... --&gt;</c> comment the markdown conversion emits inline for
-    /// every <c>&lt;math&gt;</c> element it converts. It serializes the raw MathML XML and leaks
-    /// straight into the pre-rendered content; it carries no value once the equation has been
-    /// recovered as LaTeX below, so it is stripped.
-    /// </summary>
-    private static readonly Regex MathmlCommentRe = new(
-        @"<!--\s*MathML:.*?-->\s*", RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
     /// <summary>
     /// Recover MathML equations as LaTeX <c>Formula</c> elements
@@ -120,13 +125,10 @@ public sealed class HtmlExtractor : IExtractor
     /// </remarks>
     private static void RecoverMathmlFormulas(string html, InternalDocument doc)
     {
-        if (doc.PreRenderedContent is { } content)
-            doc.PreRenderedContent = MathmlCommentRe.Replace(content, "");
-
         void PushFormula(string latex)
         {
             string trimmed = latex.Trim();
-            if (trimmed.Length == 0) return;
+            if (Rendering.TexText.JoinLines(trimmed).Length == 0) return;
             doc.Elements.Add(InternalElement.TextElement(ElementKind.Formula, trimmed, 0));
         }
 
@@ -136,18 +138,21 @@ public sealed class HtmlExtractor : IExtractor
         // that already has MathML would report every equation twice. A page repeats a short
         // formula legitimately, so the test is which carriers the page uses, not whether two
         // formulas share their text.
-        bool hasMathml = MathTagRe.IsMatch(html);
-
-        foreach (Match m in MathTagRe.Matches(html))
-            PushFormula(MathMl.ConvertMathmlStrToLatex(m.Value));
+        bool hasMathml = false;
+        foreach (var (start, _, end) in HtmlMath.Elements(html, "math"))
+        {
+            hasMathml = true;
+            PushFormula(HtmlMath.Latex(html[start..end]));
+        }
 
         if (hasMathml) return;
 
         // A `math/tex` script holds the LaTeX source itself, so it needs no conversion; only its
         // delimiters and entities come off.
-        foreach (Match m in MathScriptRe.Matches(html))
+        foreach (var (start, body, end) in HtmlMath.Elements(html, "script"))
         {
-            string raw = HtmlWalker.DecodeEntitiesFull(m.Groups[1].Value);
+            if (!MathScriptTypeRe.IsMatch(html[start..body])) continue;
+            string raw = HtmlWalker.DecodeEntitiesFull(html[body..html.LastIndexOf('<', end - 1)]);
             PushFormula(MathMl.StripStyleWrapper(MathMl.StripMathDelimiters(raw.Trim())));
         }
 
@@ -161,10 +166,6 @@ public sealed class HtmlExtractor : IExtractor
             PushFormula(MathMl.StripStyleWrapper(MathMl.StripMathDelimiters(raw.Trim())));
         }
     }
-
-    /// <summary>Inner content of a <c>&lt;caption&gt;</c>, wherever it appears in the raw HTML.</summary>
-    private static readonly Regex TableCaptionRe = new(
-        @"<caption\b[^>]*>(.*?)</caption>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
     /// <summary>Any tag, used to strip inline markup out of a captured caption body.</summary>
     private static readonly Regex AnyTagRe = new(
@@ -183,9 +184,9 @@ public sealed class HtmlExtractor : IExtractor
     private static void RecoverTableCaptions(string html, InternalDocument doc)
     {
         var captions = new List<string>();
-        foreach (Match m in TableCaptionRe.Matches(html))
+        foreach (var (_, body, end) in HtmlMath.Elements(html, "caption"))
         {
-            string inner = AnyTagRe.Replace(m.Groups[1].Value, "").Trim();
+            string inner = AnyTagRe.Replace(html[body..html.LastIndexOf('<', end - 1)], "").Trim();
             if (inner.Length > 0) captions.Add(inner);
         }
         if (captions.Count == 0) return;
@@ -196,8 +197,14 @@ public sealed class HtmlExtractor : IExtractor
 
         // Inserted back-to-front so an earlier insertion does not shift a later position.
         for (int i = Math.Min(tablePositions.Count, captions.Count) - 1; i >= 0; i--)
-            doc.Elements.Insert(tablePositions[i], InternalElement.TextElement(ElementKind.Paragraph, captions[i], 0));
+            if (!HasAdjacentText(doc.Elements, tablePositions[i], captions[i]))
+                doc.Elements.Insert(tablePositions[i], InternalElement.TextElement(ElementKind.Paragraph, captions[i], 0));
     }
+
+    /// <summary>Whether the element before or after the table already holds the caption's text.</summary>
+    private static bool HasAdjacentText(List<InternalElement> elements, int table, string caption) =>
+        (table > 0 && elements[table - 1].Text.Trim() == caption)
+        || (table + 1 < elements.Count && elements[table + 1].Text.Trim() == caption);
 
     /// <summary>
     /// Build the document from the converter's structure, falling back to the whole markdown as
@@ -247,12 +254,17 @@ public sealed class HtmlExtractor : IExtractor
                     budget.Leave();
                     break;
                 case StructureKind.Heading:
-                    if (!budget.TryFit(node.Text, out string heading)) return;
-                    b.PushHeading(node.Level, heading, null, null);
+                {
+                    if (!Fit(node, budget, out string heading, out var headingMarks)) return;
+                    uint index = b.PushHeading(node.Level, heading, null, null);
+                    PushLinks(node, b);
+                    if (headingMarks.Count > 0) b.SetAnnotations(index, headingMarks);
                     break;
+                }
                 case StructureKind.Paragraph:
-                    if (!budget.TryFit(node.Text, out string paragraph)) return;
-                    b.PushParagraph(paragraph, new(), null, null);
+                    if (!Fit(node, budget, out string paragraph, out var marks)) return;
+                    PushLinks(node, b);
+                    b.PushParagraph(paragraph, marks, null, null);
                     break;
                 case StructureKind.List:
                     budget.Enter();
@@ -265,16 +277,16 @@ public sealed class HtmlExtractor : IExtractor
                 {
                     bool ordered = node.Parent >= 0
                         && s.Nodes[node.Parent] is { Kind: StructureKind.List, Ordered: true };
-                    if (!budget.TryFit(node.Text, out string item)) return;
-                    b.PushListItem(item, ordered, new(), null, null);
+                    if (!Fit(node, budget, out string item, out var itemMarks)) return;
+                    PushLinks(node, b);
+                    b.PushListItem(item, ordered, itemMarks, null, null);
                     WalkStructure(s, node.Children, b, budget);
                     break;
                 }
                 case StructureKind.Table:
-                    if (node.Cells is { Count: > 0 })
+                    if (node.Table is { Cells.Count: > 0 } table)
                     {
-                        var cells = budget.Cells.Fit(node.Cells, $"table {b.TableCount + 1}");
-                        if (cells.Count > 0) b.PushTableFromCells(cells, null, null);
+                        table.Push(b, budget);
                     }
                     break;
                 case StructureKind.Image:
@@ -297,6 +309,28 @@ public sealed class HtmlExtractor : IExtractor
                     b.PushCode(node.Text, node.Language, null, null);
                     break;
             }
+        }
+    }
+
+    /// <summary>A node's text and marks, or as much of them as the text limit leaves; false when it leaves nothing.</summary>
+    private static bool Fit(StructureNode node, SecurityBudget budget, out string text, out List<TextAnnotation> marks)
+    {
+        marks = node.Annotations;
+        if (!budget.TryFit(node.Text, out text)) return false;
+        if (text.Length < node.Text.Length) marks = ContentLimit.Clip(marks, text);
+        return true;
+    }
+
+    /// <summary>Reports the targets of a node's links (<c>push_link_uris_from_annotations</c>).</summary>
+    private static void PushLinks(StructureNode node, InternalDocumentBuilder b)
+    {
+        byte[]? bytes = null;
+        foreach (var annotation in node.Annotations)
+        {
+            if (annotation.Kind is not { Which: AnnotationKind.Tag.Link, Url: { Length: > 0 } url }) continue;
+            bytes ??= Encoding.UTF8.GetBytes(node.Text);
+            string label = Encoding.UTF8.GetString(bytes, (int)annotation.Start, (int)(annotation.End - annotation.Start));
+            b.PushUri(MarkupHelpers.Hyperlink(url, label.Length == 0 ? null : label));
         }
     }
 

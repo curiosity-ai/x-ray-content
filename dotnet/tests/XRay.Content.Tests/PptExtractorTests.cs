@@ -224,7 +224,8 @@ public class PptExtractorTests
         var doc = Read(file);
 
         Assert.Equal(new[] { "Slide one" }, TextOf(doc, 1));
-        Assert.Equal(new[] { "Slide two", "Notes:", "Say this aloud" }, TextOf(doc, 2));
+        Assert.Equal(new[] { "Slide two", "Say this aloud" }, TextOf(doc, 2));
+        Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.FootnoteDefinition && e.Text == "Say this aloud");
         Assert.DoesNotContain(doc.Elements, e => e.Text.StartsWith("Click to edit"));
     }
 

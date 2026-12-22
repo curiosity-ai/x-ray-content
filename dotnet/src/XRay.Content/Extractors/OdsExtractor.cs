@@ -25,14 +25,12 @@ public sealed class OdsExtractor : IExtractor
     {
         byte[] bytes = content.ToArray();
         var budget = SecurityBudget.FromConfig(config);
-        var warnings = new List<ProcessingWarning>();
-        var sheets = OdsReader.Read(bytes, config.SecurityLimits, budget, warnings);
+        var workbook = OdsReader.Read(bytes, config.SecurityLimits, budget);
+        var sheets = workbook.Sheets;
 
         var props = ReadOfficeProperties(bytes, config.SecurityLimits);
 
-        var doc = SheetDocument.Build(sheets, NoHiddenSheets, budget);
-        doc.ProcessingWarnings.AddRange(warnings);
-        budget.Cells.Report(doc.ProcessingWarnings, "excel");
+        var doc = SheetDocument.Build(workbook, config.OutputFormat, budget);
         doc.MimeType = mimeType;
 
         var sheetNames = sheets.Select(s => s.Name).ToList();
@@ -55,6 +53,9 @@ public sealed class OdsExtractor : IExtractor
             ["sheet_count"] = JsonSerializer.SerializeToElement(sheets.Count.ToString(CultureInfo.InvariantCulture)),
             ["sheet_names"] = JsonSerializer.SerializeToElement(namesStr),
         };
+
+        if (sheets.Any(s => s.Hidden))
+            additional["hidden_sheets"] = JsonSerializer.SerializeToElement(string.Join(", ", sheets.Where(s => s.Hidden).Select(s => s.Name)));
 
         foreach (var sheet in sheets)
             if (SheetLinks.Describe(sheet.Extras.Links) is { } links)
@@ -103,6 +104,4 @@ public sealed class OdsExtractor : IExtractor
             return null;
         }
     }
-
-    private static readonly HashSet<string> NoHiddenSheets = new();
 }

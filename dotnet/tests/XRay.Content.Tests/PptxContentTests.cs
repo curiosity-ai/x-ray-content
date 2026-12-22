@@ -77,7 +77,7 @@ public class PptxContentTests
         return Derive.DeriveExtractionResult(doc, includeDocumentStructure: false, format);
     }
 
-    private static string[] Lines(string text) => text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    private static string[] Lines(string text) => text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     [Fact]
     public void SlidesFollowThePresentationNotTheirPartNumbers()
@@ -96,18 +96,22 @@ public class PptxContentTests
             ("ppt/notesSlides/notesSlide2.xml", NotesPage(Para("About one"))),
             ("ppt/notesSlides/notesSlide7.xml", NotesPage(Para("About two") + Para("More"))));
 
-        Assert.Equal(new[] { "One", "Notes:", "About one", "Two", "Notes:", "About two", "More" },
-            Lines(Extract(pptx, OutputFormat.Plain).Content));
+        var document = Extract(pptx, OutputFormat.Plain);
+
+        Assert.Equal(new[] { "About one", "About two\nMore" }, document.Pages!.Select(page => page.SpeakerNotes));
+        Assert.Equal(new[] { "One", "Two" }, Lines(document.Content));
     }
 
     [Fact]
-    public void NotesAreInMarkdownAsInPlainText()
+    public void NotesAreOnTheirPageInEveryFormat()
     {
         var pptx = OneSlide(Shape(Para("Title"), "title") + Shape(Para("Body")),
             ("ppt/slides/_rels/slide1.xml.rels", Rels(("rId9", "notesSlide", "../notesSlides/notesSlide1.xml"))),
             ("ppt/notesSlides/notesSlide1.xml", NotesPage(Para("Speak up"))));
 
-        Assert.Equal("## Title\n\nBody\n\nNotes:\n\nSpeak up", Extract(pptx, OutputFormat.Markdown).Content.Trim());
+        foreach (var format in new[] { OutputFormat.Plain, OutputFormat.Markdown })
+            Assert.Equal("Speak up", Assert.Single(Extract(pptx, format).Pages!).SpeakerNotes);
+        Assert.Equal("## Title\n\nBody", Extract(pptx, OutputFormat.Markdown).Content.Trim());
     }
 
     [Theory]
@@ -139,7 +143,7 @@ public class PptxContentTests
     }
 
     [Fact]
-    public void FormattingMarkersStayOnTheirLineAndUnderlineIsNotMarkup()
+    public void FormattingMarkersStayOnTheirLineAndUnderlineIsNotEscaped()
     {
         var pptx = OneSlide(Shape(Para("Title"), "title") +
             Shape("<a:p>" + Run("Bold ", "b=\"1\"") + Run("still", "b=\"1\"") + Run(" plain") + "</a:p>" +
@@ -148,9 +152,16 @@ public class PptxContentTests
         string text = Extract(pptx, OutputFormat.Markdown).Content;
 
         Assert.Contains("**Bold still** plain\n", text);
-        Assert.DoesNotContain("<u", text);
         Assert.DoesNotContain("\\<", text);
-        Assert.Contains("__Ünder__ line", text);
+        Assert.Contains("<u>Ünder</u> line", text);
+    }
+
+    [Fact]
+    public void BoldLinesStayLines()
+    {
+        var pptx = OneSlide(Shape(Para("T"), "title") + Shape("<a:p>" + Run("One", "b=\"1\"") + "</a:p>") + Shape("<a:p>" + Run("Two", "b=\"1\"") + "</a:p>"));
+
+        Assert.Equal("## T\n\n**One**\n\n**Two**", Extract(pptx, OutputFormat.Markdown).Content.Trim());
     }
 
     [Fact]
@@ -165,6 +176,21 @@ public class PptxContentTests
         var tables = Extract(pptx, OutputFormat.Markdown).Tables!;
 
         Assert.Equal(new[] { "**Unit** (m)", "a|b --- c" }, tables[0].Cells[0]);
+    }
+
+    [Fact]
+    public void ATableOverTheCellLimitKeepsWhatFits()
+    {
+        string row = $"<a:tr><a:tc><a:txBody>{Para("a")}</a:txBody></a:tc><a:tc><a:txBody>{Para("b")}</a:txBody></a:tc></a:tr>";
+        var pptx = OneSlide(
+            "<p:graphicFrame><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl>" +
+            row + row + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>" + Shape(Para("After")));
+
+        var doc = new PptxExtractor().Extract(pptx, PptxMime, new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxTableCells = 2 } });
+
+        Assert.Equal(new[] { "a", "b" }, Assert.Single(Assert.Single(doc.Tables).Cells));
+        Assert.Contains(doc.Elements, e => e.Text == "After");
+        Assert.Contains(doc.ProcessingWarnings, w => w.Message.Contains("max_table_cells"));
     }
 
     [Fact]
@@ -200,6 +226,6 @@ public class PptxContentTests
             Shape("<a:p>" + Run("Area ") + "<a14:m><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath></a14:m>" + Run(" here") + "</a:p>") +
             "</mc:Choice><mc:Fallback>" + Shape(Para("stand-in")) + "</mc:Fallback></mc:AlternateContent>");
 
-        Assert.Equal("Area $x+1$ here", Extract(pptx, OutputFormat.Plain).Content.Trim());
+        Assert.Equal("Area x+1 here", Extract(pptx, OutputFormat.Plain).Content.Trim());
     }
 }

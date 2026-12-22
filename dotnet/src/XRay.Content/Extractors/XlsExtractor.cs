@@ -34,19 +34,18 @@ public sealed class XlsExtractor : IExtractor
 
         var comp = CompoundFile.Open(content);
         var budget = SecurityBudget.FromConfig(config);
-        var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats, budget);
-
-        var doc = SheetDocument.Build(
-            sheets.Select(sheet => new ExcelSheet
-            {
-                Name = sheet.Name,
-                TableCells = sheet.Cells,
-                Markdown = sheet.Cells is { } cells ? InternalDocumentBuilder.CellsToMarkdown(cells) : "",
-                Extras = sheet.Extras,
-                LeftOut = sheet.LeftOut,
-            }).ToList(),
-            NoHiddenSheets, budget);
-        budget.Cells.Report(doc.ProcessingWarnings, "excel");
+        bool visibleOnly = config.Options.ExcelVisibleCellsOnly;
+        var workbook = new ExcelWorkbook();
+        var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats, budget, workbook.Warnings, visibleOnly);
+        workbook.Sheets.AddRange(sheets.Where(s => !s.Hidden || !visibleOnly).Select(s => new ExcelSheet
+        {
+            Name = s.Name,
+            TableCells = s.Cells,
+            Extras = s.Extras,
+            LeftOut = s.LeftOut,
+            Hidden = s.Hidden,
+        }));
+        var doc = SheetDocument.Build(workbook, config.OutputFormat, budget);
 
         var sheetNames = sheets.Select(s => s.Name).ToList();
         var excelMeta = new ExcelMetadata
@@ -62,6 +61,9 @@ public sealed class XlsExtractor : IExtractor
             ["sheet_count"] = JsonStr(sheets.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             ["sheet_names"] = JsonStr(FormatSheetNames(sheetNames)),
         };
+
+        if (sheets.Any(s => s.Hidden))
+            additional["hidden_sheets"] = JsonStr(string.Join(", ", sheets.Where(s => s.Hidden).Select(s => s.Name)));
 
         foreach (var sheet in sheets)
         {
@@ -94,8 +96,6 @@ public sealed class XlsExtractor : IExtractor
         }
         catch (InvalidDataException) { return null; }
     }
-
-    private static readonly HashSet<string> NoHiddenSheets = new();
 
     private static string FormatSheetNames(List<string> names)
     {

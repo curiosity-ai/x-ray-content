@@ -41,7 +41,8 @@ internal static class OxSpaceDecisionRules
         OxRect? prevBbox,
         OxRect? nextBbox,
         float prevFontSize,
-        float nextFontSize)
+        float nextFontSize,
+        bool expandedLigatureEdge = false)
     {
         Rune? prevLast = LastRune(precedingText);
         Rune? nextFirst = FirstRune(followingText);
@@ -161,7 +162,7 @@ internal static class OxSpaceDecisionRules
         // Rule 2.5: AGL ligature boundary. pdfTeX emits U+FB00..U+FB06 as its own cluster
         // inside a word ("di" + ligature + "cult"), and the kerning that surrounds it is an
         // emission artefact, not a word gap; 1.5x the threshold suppresses "di ff cult".
-        bool ligatureBoundary = OxTextHelpers.StartsWithAglLigature(followingText)
+        bool ligatureBoundary = expandedLigatureEdge || OxTextHelpers.StartsWithAglLigature(followingText)
             || (prevLast is Rune pcLig && pcLig.Value >= 0xFB00 && pcLig.Value <= 0xFB06);
         if (ligatureBoundary)
         {

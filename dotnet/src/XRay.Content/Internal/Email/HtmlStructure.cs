@@ -2,6 +2,8 @@
 // HtmlWalker) and crates/xberg/src/types/builder.rs (DocumentStructureBuilder). Used by the
 // email extractor's HTML-body path (email.rs build_internal_document).
 using System.Text;
+using XRay.Content.Core;
+using XRay.Content.Internal.MathMarkup;
 using XRay.Content.Internal.Tables;
 using XRay.Content.Types;
 
@@ -30,6 +32,7 @@ internal sealed class DocStructBuilder
     private readonly DocumentStructure _doc = new();
     private readonly List<(byte Level, uint Idx)> _sectionStack = new();
     private readonly List<uint> _containerStack = new();
+    private const int MaxQuoteDepth = 100;
 
     internal void SourceFormat(string fmt) => _doc.SourceFormat = fmt;
 
@@ -123,6 +126,8 @@ internal sealed class DocStructBuilder
 
     internal uint PushQuote()
     {
+        // A quote past the cap opens nothing new, but its end tag still has something to close.
+        if (_containerStack.Count >= MaxQuoteDepth) { _containerStack.Add(_containerStack[^1]); return _containerStack[^1]; }
         uint idx = PushBodyNode(NodeContent.Quote(), null);
         _containerStack.Add(idx);
         return idx;
@@ -141,6 +146,9 @@ internal sealed class DocStructBuilder
         AddChild(list, idx);
         return idx;
     }
+
+    internal uint PushFormula(string text) =>
+        PushBodyNode(new NodeContent { Which = NodeContent.Tag.Formula, Text = text }, null);
 
     internal uint PushRawBlock(string format, string content) =>
         PushBodyNode(new NodeContent { Which = NodeContent.Tag.RawBlock, Format = format, RawContent = content }, null);
@@ -261,11 +269,42 @@ internal sealed class HtmlWalker
         public StringBuilder? Caption; public bool InCaption;
     }
 
+    /// <summary>Text with its UTF-8 length, which annotations are measured in.</summary>
+    private sealed class TextBuffer
+    {
+        private readonly StringBuilder _text = new();
+        internal uint Bytes { get; private set; }
+        internal int Length => _text.Length;
+
+        internal void Append(string text)
+        {
+            _text.Append(text);
+            Bytes += (uint)Encoding.UTF8.GetByteCount(text);
+        }
+
+        internal void Clear()
+        {
+            _text.Clear();
+            Bytes = 0;
+        }
+
+        public override string ToString() => _text.ToString();
+    }
+
     private readonly string _src;
     private int _pos;
+
+    /// <summary>
+    /// How far each tag's closing tag is known not to occur after the walker's position. The walker only moves
+    /// forward, so a search up to there is not made again.
+    /// </summary>
+    private readonly Dictionary<string, int> _missingCloseTags = new(StringComparer.Ordinal);
+
+    /// <summary>Where the current head ends: at its closing tag, or at the body that ends it without one.</summary>
+    private int _headEnd = -1;
     private readonly DocStructBuilder _builder;
 
-    private readonly StringBuilder _textBuf = new();
+    private readonly TextBuffer _textBuf = new();
     private readonly List<InlineSpan> _inlineStack = new();
     private List<TextAnnotation> _annotations = new();
 
@@ -280,7 +319,7 @@ internal sealed class HtmlWalker
     /// flattened into the enclosing cell instead of replacing the enclosing table.
     /// </summary>
     private int _nestedTableDepth;
-    private readonly StringBuilder _listItemText = new();
+    private readonly TextBuffer _listItemText = new();
     private DefListContext? _defList;
     private bool _inDt;
     private bool _inDd;
@@ -350,32 +389,10 @@ internal sealed class HtmlWalker
         string tag = tagName.ToLowerInvariant();
 
         if (isClosing) HandleCloseTag(tag);
-        else HandleOpenTag(tag, attrs);
+        else HandleOpenTag(tag, attrs, tagContent.EndsWith('/'));
     }
 
-    private readonly HashSet<string> _missingCloseTags = new(StringComparer.Ordinal);
-
-    /// <summary>
-    /// Port of Rust `find_close_tag`: where the closing tag of the element just opened starts and
-    /// ends, in any case and with blanks before its bracket. One that is missing is remembered, so a
-    /// run of unclosed openers takes linear time.
-    /// </summary>
-    private (int Start, int End)? FindCloseTag(string tag)
-    {
-        if (_missingCloseTags.Contains(tag)) return null;
-        string open = "</" + tag;
-        for (int i = _pos; (i = _src.IndexOf(open, i, StringComparison.OrdinalIgnoreCase)) >= 0; i += open.Length)
-        {
-            int after = i + open.Length;
-            if (after < _src.Length && _src[after] != '>' && _src[after] != '/' && !char.IsWhiteSpace(_src[after])) continue;
-            int end = _src.IndexOf('>', after);
-            if (end >= 0) return (i, end + 1);
-        }
-        _missingCloseTags.Add(tag);
-        return null;
-    }
-
-    private void HandleOpenTag(string tag, string attrs)
+    private void HandleOpenTag(string tag, string attrs, bool selfClosing)
     {
         switch (tag)
         {
@@ -391,8 +408,8 @@ internal sealed class HtmlWalker
                 break;
             case "br":
                 if (_inPre || _preBlock is not null) { _preBlock?.Text.Append('\n'); }
-                else if (_inListItem) { _listItemText.Append('\n'); }
-                else { _textBuf.Append('\x01'); }
+                else if (_inListItem) { _listItemText.Append("\n"); }
+                else { _textBuf.Append("\x01"); }
                 break;
             case "strong": case "b": PushInline(InlineKindTag.Bold); break;
             case "em": case "i": PushInline(InlineKindTag.Italic); break;
@@ -551,6 +568,12 @@ internal sealed class HtmlWalker
             case "head":
                 _inHead = true;
                 _metaEntries = new();
+                if (_headEnd < _pos) _headEnd = FindHeadEnd(_pos);
+                break;
+            // The head's title names the document, in a browser tab, and is not part of its text. The title of an
+            // inline SVG is its accessible name and stays.
+            case "title" when _inHead:
+                if (_headEnd > _pos && FindCloseTag("title", _headEnd) is { End: > 0 } headTitle) _pos = headTitle.End;
                 break;
             case "meta":
                 if (_inHead)
@@ -560,26 +583,25 @@ internal sealed class HtmlWalker
                     if (name is not null && contentVal is not null) _metaEntries.Add((name, contentVal));
                 }
                 break;
-            case "title":
-                // The title names the document in a browser's tab; it is not in the text. One that
-                // is not closed within the head cannot be told from the body, and is left.
-                if (_inHead && FindCloseTag(tag) is { } close)
-                {
-                    string text = _src.Substring(_pos, Math.Min(close.Start - _pos, 4096));
-                    if (!text.Contains("<body", StringComparison.OrdinalIgnoreCase)
-                        && !text.Contains("</head", StringComparison.OrdinalIgnoreCase)) _pos = close.End;
-                }
-                break;
             case "script": case "style":
-                if (FindCloseTag(tag) is { } raw)
+                if (FindCloseTag(tag, _src.Length) is { End: > 0 } raw)
                 {
-                    string block = _src.Substring(_pos, raw.Start - _pos).Trim();
+                    string block = _src[_pos..raw.Start].Trim();
                     _pos = raw.End;
                     if (block.Length > 0) _builder.PushRawBlock(tag, block);
                 }
                 break;
             case "video": case "audio":
-                if (FindCloseTag(tag) is { } media) _pos = media.End;
+                if (FindCloseTag(tag, _src.Length) is { End: > 0 } media) _pos = media.End;
+                break;
+            case "math":
+                FlushParagraph();
+                if (!selfClosing && FindCloseTag(tag, _src.Length) is { End: > 0 } math)
+                {
+                    string xml = $"<math {attrs}>{_src[_pos..math.Start]}</math>";
+                    _pos = math.End;
+                    if (MathToLatex(xml) is { } latex) _builder.PushFormula(latex);
+                }
                 break;
             case "hr":
                 FlushParagraph();
@@ -588,10 +610,82 @@ internal sealed class HtmlWalker
             case "header": case "footer": case "nav": case "details": case "summary":
                 FlushParagraph();
                 break;
-            // "span" | "html" | "body" | "link" and unknown: pass through.
+            // "span" | "html" | "body" | "title" outside the head | "link" and unknown: pass through.
             default:
                 break;
         }
+    }
+
+    private static string? MathToLatex(string xml)
+    {
+        try
+        {
+            string latex = MathMl.ConvertMathmlStrToLatex(xml);
+            return string.IsNullOrWhiteSpace(latex) ? null : latex;
+        }
+        catch (Exception) when (Cancel.NotCancelling)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The closing tag of an element, when it ends by <paramref name="limit"/>; an end of 0 when it is missing.</summary>
+    private (int Start, int End) FindCloseTag(string tag, int limit)
+    {
+        if (_missingCloseTags.TryGetValue(tag, out int missingUntil) && missingUntil >= limit) return default;
+        var found = FindClosingTag(_src, _pos, limit, tag);
+        if (found.End == 0) _missingCloseTags[tag] = limit;
+        return found;
+    }
+
+    /// <summary>
+    /// As in HTML, the name matches in any case and what follows it up to the angle bracket is ignored
+    /// (`&lt;/TITLE &gt;`). Each candidate is looked at once.
+    /// </summary>
+    private static (int Start, int End) FindClosingTag(string html, int from, int limit, string tag)
+    {
+        while (from < limit)
+        {
+            int offset = html.AsSpan(from, limit - from).IndexOf("</");
+            if (offset < 0) break;
+            int start = from + offset, nameEnd = start + 2 + tag.Length;
+            if (nameEnd < limit && (html[nameEnd] is ' ' or '\t' or '\n' or '\r' or '\f' or '/' or '>')
+                && html.AsSpan(start + 2, tag.Length).Equals(tag, StringComparison.OrdinalIgnoreCase))
+            {
+                int close = html.AsSpan(nameEnd, limit - nameEnd).IndexOf('>');
+                return close < 0 ? default : (start, nameEnd + close + 1);
+            }
+            from = start + 2;
+        }
+        return default;
+    }
+
+    private int FindHeadEnd(int from)
+    {
+        bool noScriptEnd = false, noStyleEnd = false;
+        while (_src.IndexOf('<', from) is >= 0 and var start)
+        {
+            if (StartsWithAt(start, "<!--"))
+            {
+                int comment = _src.IndexOf("-->", start, StringComparison.Ordinal);
+                if (comment < 0) return _src.Length;
+                from = comment + 3;
+                continue;
+            }
+            int end = _src.IndexOf('>', start);
+            if (end < 0) return _src.Length;
+            bool closing = _src[start + 1] == '/';
+            string name = SplitTagName(_src[(start + (closing ? 2 : 1))..end].TrimEnd('/').Trim()).Item1.ToLowerInvariant();
+            if (name == (closing ? "head" : "body")) return start;
+            from = end + 1;
+            if (closing || name is not ("script" or "style")) continue;
+            ref bool missing = ref name == "script" ? ref noScriptEnd : ref noStyleEnd;
+            if (missing) continue;
+            int rawEnd = FindClosingTag(_src, from, _src.Length, name).End;
+            if (rawEnd == 0) missing = true;
+            else from = rawEnd;
+        }
+        return _src.Length;
     }
 
     private void HandleCloseTag(string tag)
@@ -690,8 +784,7 @@ internal sealed class HtmlWalker
                 if (_figure is { } fig)
                 {
                     _figure = null;
-                    string? desc = fig.Caption?.ToString().Trim();
-                    if (string.IsNullOrEmpty(desc)) desc = fig.ImgAlt;
+                    string? desc = Markup.MarkupHelpers.FigureText(fig.ImgAlt, fig.Caption?.ToString());
                     uint idx = _builder.PushImageWithSrc(desc, fig.ImgSrc);
                     if (fig.ImgWidth is not null || fig.ImgHeight is not null)
                     {
@@ -726,7 +819,6 @@ internal sealed class HtmlWalker
     private void EmitTableWithSpans(List<List<CellMeta>> rows)
     {
         uint numRows = (uint)rows.Count;
-        uint numCols = rows.Count == 0 ? 0 : (uint)rows.Max(r => r.Sum(c => (int)c.ColSpan));
         bool hasSpans = rows.Any(r => r.Any(c => c.ColSpan > 1 || c.RowSpan > 1));
 
         if (!hasSpans)
@@ -736,33 +828,23 @@ internal sealed class HtmlWalker
             return;
         }
 
-        var grid = new TableGrid { Rows = numRows, Cols = numCols };
-        for (int r = 0; r < rows.Count; r++)
-        {
-            uint colOffset = 0;
-            foreach (var cell in rows[r])
+        var cells = new List<GridCell>();
+        int cols = GridFlatten.ResolveSpanGrid(rows, c => (int)c.ColSpan, c => (int)c.RowSpan, (row, col, cell) =>
+            cells.Add(new GridCell
             {
-                grid.Cells.Add(new GridCell
-                {
-                    Content = cell.Text,
-                    Row = (uint)r,
-                    Col = colOffset,
-                    RowSpan = cell.RowSpan,
-                    ColSpan = cell.ColSpan,
-                    IsHeader = cell.IsHeader,
-                });
-                colOffset += cell.ColSpan;
-            }
-        }
-        _builder.PushTable(grid);
+                Content = cell.Text,
+                Row = (uint)row,
+                Col = (uint)col,
+                RowSpan = cell.RowSpan,
+                ColSpan = cell.ColSpan,
+                IsHeader = cell.IsHeader,
+            }));
+        _builder.PushTable(new TableGrid { Rows = numRows, Cols = (uint)cols, Cells = cells });
     }
 
     // --- inline helpers ---
 
-    private uint CurrentInlineOffset() =>
-        _inListItem
-            ? (uint)Encoding.UTF8.GetByteCount(_listItemText.ToString())
-            : (uint)Encoding.UTF8.GetByteCount(_textBuf.ToString());
+    private uint CurrentInlineOffset() => _inListItem ? _listItemText.Bytes : _textBuf.Bytes;
 
     private void PushInline(InlineKindTag kind) =>
         _inlineStack.Add(new InlineSpan(kind, CurrentInlineOffset(), null, null));
@@ -831,6 +913,9 @@ internal sealed class HtmlWalker
         _inlineStack.Clear();
     }
 
+    /// <summary>How deep lists nest; the readers of the structure recurse over it.</summary>
+    private const int MaxListDepth = 100;
+
     /// <summary>
     /// Create the <c>List</c> node for a <c>&lt;ul&gt;</c>/<c>&lt;ol&gt;</c> start tag, parented at
     /// the level the markup actually nests it at.
@@ -851,6 +936,8 @@ internal sealed class HtmlWalker
     private uint PushListNode(bool ordered)
     {
         if (_listStack.Count == 0) return _builder.PushList(ordered);
+        // Past the cap the sublist goes on at the deepest level kept, so its text is not lost.
+        if (_listStack.Count >= MaxListDepth) return _builder.PushNestedList(_listStack[MaxListDepth - 1].NodeIdx, ordered);
         var ctx = _listStack[^1];
         uint parent = ctx.ItemOpen ? ctx.LastItemIdx ?? ctx.NodeIdx : ctx.NodeIdx;
         return _builder.PushNestedList(parent, ordered);

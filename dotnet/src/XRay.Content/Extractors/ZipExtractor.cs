@@ -20,8 +20,6 @@ public sealed class ZipExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var scope = ArchiveBudget.Enter(config.SecurityLimits);
-        var read = ZipReader.Read(content.ToArray(), scope.Budget, config.SecurityLimits);
-        return ArchiveDocument.Build(read, scope.Budget, mimeType, config);
+        return ArchiveDocument.Extract(content, mimeType, config, ZipReader.Read);
     }
 }

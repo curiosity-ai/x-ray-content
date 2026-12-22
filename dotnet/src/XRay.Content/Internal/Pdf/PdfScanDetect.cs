@@ -27,6 +27,8 @@ internal sealed class PageScanSignals
     public double InvisibleTextRatio;
     /// <summary>Number of glyphs in the native text layer.</summary>
     public int GlyphCount;
+    /// <summary>Fraction of the page the native text's boxes cover, in [0, 1].</summary>
+    public double TextAreaRatio;
     public ImageCodecClass Codec;
     public ProducerPrior ProducerPrior;
 }
@@ -59,8 +61,14 @@ internal sealed class ScanDetection
 /// </summary>
 internal static class PdfScanDetect
 {
-    /// <summary>Below this raster coverage a page is text with a figure, never a scan.</summary>
-    private const double ImageCoverageMin = 0.80;
+    /// <summary>Below this raster coverage no image on the page can carry its content.</summary>
+    private const double ImageCoverageMin = 0.15;
+
+    /// <summary>From this raster coverage on, the image spans the page and is a scan's raster on its own.</summary>
+    private const double ImageCoverageFull = 0.80;
+
+    /// <summary>Native text covering no more of the page than this is a label or a header over the picture.</summary>
+    private const double TextAreaHeaderMax = 0.02;
 
     /// <summary>Fraction of glyphs in render mode 3 (invisible) that marks an OCR sidecar.</summary>
     private const double InvisibleTextMin = 0.50;
@@ -100,9 +108,14 @@ internal static class PdfScanDetect
     {
         if (s.ImageCoverage < ImageCoverageMin) return 0.0;
 
+        // Under a full-page raster, only a page without real native text can be a scan: body text beside an image is
+        // text with a figure.
+        bool headerSizedText = s.GlyphCount == 0 || s.TextAreaRatio <= TextAreaHeaderMax;
+        if (s.ImageCoverage < ImageCoverageFull && !headerSizedText) return 0.0;
+
         float score = (float)ScoreFullPageRaster;
 
-        if (s.GlyphCount == 0 || s.InvisibleTextRatio >= InvisibleTextMin)
+        if (headerSizedText || s.InvisibleTextRatio >= InvisibleTextMin)
             score += (float)ScoreNoVisibleText;
 
         if (s.Codec is ImageCodecClass.Ccitt or ImageCodecClass.Jbig2)
@@ -172,11 +185,14 @@ internal static class PdfScanDetect
         double coverage = Math.Clamp(covered / pageArea, 0.0, 1.0);
         if (coverage < ImageCoverageMin) return null;
 
+        // A page nobody read keeps the walk's count, and its text counts as real.
+        var (glyphs, areaRatio) = doc.NativeText.TryGetValue(pageIndex, out var read) ? read : (walk.TextBytes, 1.0f);
         return new PageScanSignals
         {
+            TextAreaRatio = areaRatio,
             ImageCoverage = coverage,
             InvisibleTextRatio = walk.TextBytes == 0 ? 0.0 : (double)walk.InvisibleBytes / walk.TextBytes,
-            GlyphCount = walk.TextBytes,
+            GlyphCount = glyphs,
             Codec = walk.Codec,
             ProducerPrior = prior,
         };

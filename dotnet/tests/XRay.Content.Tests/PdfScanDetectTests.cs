@@ -13,11 +13,12 @@ public class PdfScanDetectTests
     private static PageScanSignals Signals(
         double coverage, int glyphs = 100, double invisible = 0.0,
         ImageCodecClass codec = ImageCodecClass.Other,
-        ProducerPrior prior = ProducerPrior.Unknown) =>
+        ProducerPrior prior = ProducerPrior.Unknown, double textArea = 0.3) =>
         new()
         {
             ImageCoverage = coverage,
             GlyphCount = glyphs,
+            TextAreaRatio = textArea,
             InvisibleTextRatio = invisible,
             Codec = codec,
             ProducerPrior = prior,
@@ -37,8 +38,20 @@ public class PdfScanDetectTests
         // A page with a figure is text with a figure, never a scan — no other signal can
         // lift it, so the codec and producer are deliberately the most incriminating ones.
         AssertScore(0.0, PdfScanDetect.ScorePage(
-            Signals(0.79, glyphs: 0, codec: ImageCodecClass.Ccitt, prior: ProducerPrior.Scanner)));
+            Signals(0.14, glyphs: 0, codec: ImageCodecClass.Ccitt, prior: ProducerPrior.Scanner)));
     }
+
+    [Fact]
+    public void PartialRaster_IsAScanOnlyUnderHeaderSizedText()
+    {
+        AssertScore(0.0, PdfScanDetect.ScorePage(Signals(0.5, codec: ImageCodecClass.Ccitt)));
+        AssertScore(0.85, PdfScanDetect.ScorePage(Signals(0.22, glyphs: 60, textArea: 0.01)));
+        AssertScore(0.85, PdfScanDetect.ScorePage(Signals(0.22, glyphs: 0)));
+    }
+
+    [Fact]
+    public void FullPageRasterUnderAStampedLabel_IsAScan() =>
+        AssertScore(0.85, PdfScanDetect.ScorePage(Signals(1.0, glyphs: 60, textArea: 0.02)));
 
     [Fact]
     public void FullPageRasterWithVisibleText_ScoresExactlyTheRasterFloor()
@@ -126,21 +139,20 @@ public class PdfTextRepairTests
 {
     [Fact]
     public void LigatureGlyphs_ExpandToAscii() =>
-        Assert.Equal("efficient offline", PdfTextRepair.ExpandLigaturesWithSpaceAbsorption("eﬃcient oﬀline"));
+        Assert.Equal("efficient offline", PdfTextRepair.ExpandLigatures("eﬃcient oﬀline"));
 
     [Fact]
-    public void ASpuriousSpaceAfterALigature_IsAbsorbed()
+    public void ASpaceAfterALigature_IsKept()
     {
-        Assert.Equal("the first floor", PdfTextRepair.ExpandLigaturesWithSpaceAbsorption("the ﬁ rst ﬂ oor"));
-        // Only when a word actually continues: a real space before punctuation stays.
-        Assert.Equal("fi .", PdfTextRepair.ExpandLigaturesWithSpaceAbsorption("ﬁ ."));
+        Assert.Equal("staff only", PdfTextRepair.ExpandLigatures("staﬀ only"));
+        Assert.Equal("fi .", PdfTextRepair.ExpandLigatures("ﬁ ."));
     }
 
     [Fact]
     public void TextWithoutLigatures_IsReturnedUnchanged()
     {
         const string s = "nothing to do here";
-        Assert.Same(s, PdfTextRepair.ExpandLigaturesWithSpaceAbsorption(s));
+        Assert.Same(s, PdfTextRepair.ExpandLigatures(s));
     }
 
     [Fact]
@@ -290,21 +302,56 @@ public class PdfRotationRepairTests
     }
 
     [Fact]
-    public void UprightRunsInARepairedPage_KeepTheirLineBreaks()
+    public void AnUprightTextOfSeveralRows_KeepsThePageAssembly() => Assert.Null(PdfRotationRepair.RepairRotatedPageText(
+    [
+        UprightWord("Trained as an", 522, 766, 47), UprightWord("illustrator but", 522, 755, 49),
+        RotatedWord("Usage is obtained by payment of licensing fees.", 100, 200),
+    ]));
+
+    /// <summary>A span of a turned run, <paramref name="advance"/> along its reading direction and <paramref name="cross"/> up its frame.</summary>
+    private static TextSpan At(string text, double rotation, double advance, double cross, double width = 30)
     {
-        // The repair replaces the whole page, so an upright run inside it must still come out
-        // with the separators the page assembler would have given it — concatenating verbatim
-        // welds every line of a narrow column to the next.
-        var spans = new List<TextSpan>
+        var (x, y) = rotation switch { 90 => (-cross, advance), 180 => (-advance, -cross), _ => (cross, -advance) };
+        return new() { Text = text, X = x, Y = y, Width = width, Height = 10, FontSize = 10, RotationDegrees = rotation };
+    }
+
+    [Theory]
+    [InlineData(90)]
+    [InlineData(180)]
+    [InlineData(270)]
+    public void ATurnedTableReadsRowByRowWhateverOrderItIsDrawnIn(double turn)
+    {
+        TextSpan[] table =
+        [
+            At("a", turn, 0, 100), At("b", turn, 60, 100), At("c", turn, 0, 76), At("d", turn, 60, 76), At("e", turn, 0, 52), At("f", turn, 60, 52),
+        ];
+        foreach (int[] order in new[] { new[] { 0, 1, 2, 3, 4, 5 }, [5, 4, 3, 2, 1, 0], [1, 3, 5, 0, 2, 4], [4, 0, 3, 5, 2, 1] })
+            Assert.Equal("a b\nc d\ne f", PdfRotationRepair.RepairRotatedPageText(order.Select(i => table[i]).ToList()));
+    }
+
+    [Fact]
+    public void TurnedColumnsOfProseReadOneAfterTheOtherBetweenTitleAndFooter()
+    {
+        List<TextSpan> page = [At("Title", 90, 0, 140, 430), At("Footer", 90, 0, 20, 430)];
+        for (int row = 1; row <= 3; row++)
         {
-            UprightWord("Trained as an", 522, 766, 47),
-            UprightWord("illustrator but", 522, 755, 49),
-            UprightWord("working as an art", 522, 744, 61),
-            RotatedWord("Usage is obtained by payment of licensing fees.", 100, 200),
-        };
-        Assert.Equal(
-            "Trained as an\nillustrator but\nworking as an art Usage is obtained by payment of licensing fees.",
-            PdfRotationRepair.RepairRotatedPageText(spans));
+            page.Add(At($"A{row}", 90, 0, 120 - 20 * row, 200));
+            page.Add(At($"B{row}", 90, 230, 120 - 20 * row, 200));
+        }
+        Assert.Equal("Title\nA1\nA2\nA3\nB1\nB2\nB3\nFooter", PdfRotationRepair.RepairRotatedPageText(page));
+    }
+
+    [Fact]
+    public void AScriptDrawnIntoATurnedRunIsItsOwnWord() => Assert.Equal(
+        "area 2", PdfRotationRepair.RepairRotatedPageText([At("area", 90, 0, 100), At("2", 90, 25, 103, 4)]));
+
+    [Fact]
+    public void ALongTurnedPageIsOrderedInBoundedTime()
+    {
+        var page = Enumerable.Range(0, 30_000).Select(i => At("w", 90, i * 14 % 9_000, -i * 12, 9)).ToList();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.NotNull(PdfRotationRepair.RepairRotatedPageText(page));
+        Assert.InRange(clock.ElapsedMilliseconds, 0, 10_000);
     }
 
     [Fact]
@@ -318,19 +365,6 @@ public class PdfRotationRepairTests
             RotatedWord("Usage is obtained by payment of licensing fees.", 100, 200),
         };
         Assert.StartsWith("MICHAEL TRINSEY", PdfRotationRepair.RepairRotatedPageText(spans));
-    }
-
-    [Fact]
-    public void UprightSpansAcrossAParagraphGap_AreSeparatedByABlankLine()
-    {
-        var spans = new List<TextSpan>
-        {
-            UprightWord("Heading of the section", 40, 700, 100),
-            UprightWord("Body text well below it", 40, 640, 100),
-            RotatedWord("Usage is obtained by payment of licensing fees.", 100, 200),
-        };
-        Assert.StartsWith("Heading of the section\n\nBody text well below it",
-            PdfRotationRepair.RepairRotatedPageText(spans));
     }
 }
 

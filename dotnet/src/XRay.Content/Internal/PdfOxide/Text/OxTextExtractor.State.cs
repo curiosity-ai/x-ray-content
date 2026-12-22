@@ -16,7 +16,7 @@ namespace XRay.Content.Internal.PdfOxide.Text;
 /// NOTE 6 a text string should be as long as possible, so showing operators are folded
 /// together until a positioning command or state change forces the run to end.
 /// </summary>
-internal sealed class OxTjBuffer
+internal sealed partial class OxTjBuffer
 {
     internal System.Text.StringBuilder Unicode = new();
     internal OxMatrix StartMatrix = OxMatrix.Identity;
@@ -192,12 +192,11 @@ internal sealed partial class OxTextExtractor
 
         /// <summary>A font the page never declared counts as reliable, as upstream's
         /// `map(..).unwrap_or(true)` does.</summary>
-        // Upstream asks for explicit widths only. The metrics of a standard font are as real, and
-        // correcting them for a too wide fallback turned the rounding of a producer that places
-        // every glyph (a gap of -0.00001) into a word space: "Suppl i er", "S .E .C .".
         public bool HasExplicitWidths(string fontName) =>
-            !_owner.Fonts.TryGetValue(fontName, out var font)
-            || font.HasExplicitWidths() || font.HasStandardFontMetrics();
+            !_owner.Fonts.TryGetValue(fontName, out var font) || font.HasExplicitWidths();
+
+        public bool HasStandardFontMetrics(string fontName) =>
+            _owner.Fonts.TryGetValue(fontName, out var font) && font.HasStandardFontMetrics();
 
         public bool SawReversedChars => _owner.SawReversedChars;
     }

@@ -1,5 +1,4 @@
 using System.Text;
-using System.Text.RegularExpressions;
 using XRay.Content.Internal.Commonmark;
 using XRay.Content.Types;
 
@@ -15,68 +14,15 @@ namespace XRay.Content.Rendering;
 /// </summary>
 public static class MarkdownRenderer
 {
-    private static readonly char[] UnescapeTargets = { '_', '[', ']', '(', ')', '*', '=' };
-
-    private static readonly Regex ArxivWatermarkRegex = new(
-        @"(?:\s+\S+(?:\s+\S+){0,8})?\s*arXiv:\d{4}\.\d{4,5}(?:v\d+)?(?:\s*\[[\w.-]+\])?\s*(?:\d{1,2}\s+\w+\s+\d{4})?",
-        RegexOptions.Compiled);
+    private static readonly char[] UnescapeTargets = { '_', '[', ']', '*', '=' };
 
     public static string Render(InternalDocument doc)
     {
         var root = ComrakBridge.Build(doc);
+        MarkdownPrepare.Prepare(root);
 
-        // Guard: empty AST (comrak panics on this; we return empty) — except that a document whose
-        // only content is an annotation (a highlight on a scanned page) still renders that.
-        if (root.FirstChild is null)
-        {
-            string only = doc.Annotations is { Count: > 0 } a ? RenderCommon.RenderAnnotationsMarkdown(a) : "";
-            int onlyLen = RenderCommon.TrimEndLen(only);
-            return onlyLen == 0 ? "" : only.Substring(0, onlyLen) + "\n";
-        }
-
-        string output = CommonMarkFormatter.Format(root);
-
-        // Strip comrak-generated HTML comments (e.g. `<!-- end list -->`).
-        if (output.Contains("<!--"))
-        {
-            var kept = new List<string>();
-            foreach (var line in RenderCommon.SplitLines(output))
-            {
-                string trimmed = line.Trim();
-                if (!(trimmed.StartsWith("<!--", StringComparison.Ordinal) && trimmed.EndsWith("-->", StringComparison.Ordinal)))
-                    kept.Add(line);
-            }
-            output = string.Join("\n", kept);
-        }
-
-        // Decode leftover HTML entities: `&#10;` -> space, `&#2;` -> removed.
-        output = ReplaceHtmlEntities(output);
-
-        // Un-escape underscores, brackets, parens, stars, equals in one pass.
-        output = UnescapeBackslashSequences(output, UnescapeTargets);
-
-        // Un-escape `\*` and `\#` at the START of lines only.
-        if (output.Contains("\\*") || output.Contains("\\#"))
-        {
-            var mapped = new List<string>();
-            foreach (var line in RenderCommon.SplitLines(output))
-            {
-                string trimmed = line.TrimStart();
-                if (trimmed.StartsWith("\\* ", StringComparison.Ordinal)
-                    || trimmed.StartsWith("\\#.", StringComparison.Ordinal)
-                    || trimmed.StartsWith("\\#\\.", StringComparison.Ordinal))
-                    mapped.Add(ReplaceFirst(ReplaceFirst(line, "\\*", "*"), "\\#", "#"));
-                else
-                    mapped.Add(line);
-            }
-            output = string.Join("\n", mapped);
-        }
-
-        // Collapse runs of 3+ newlines into exactly 2.
-        output = CollapseExcessNewlines(output);
-
-        // Strip arXiv watermark noise.
-        output = StripArxivWatermarkNoise(output);
+        // A document whose only content is an annotation (a highlight on a scanned page) still renders that.
+        string output = root.FirstChild is null ? "" : Finish(CommonMarkFormatter.Format(root));
 
         // Document-level PDF annotations, appended as their own section.
         if (doc.Annotations is { Count: > 0 } annotations)
@@ -91,25 +37,79 @@ public static class MarkdownRenderer
 
         // Trim trailing whitespace but keep a single trailing newline.
         int trimmedLen = RenderCommon.TrimEndLen(output);
-        if (trimmedLen == 0) return "";
-        return output.Substring(0, trimmedLen) + "\n";
+        return trimmedLen == 0 ? "" : output[..trimmedLen] + "\n";
     }
 
-    private static string StripArxivWatermarkNoise(string text)
+    /// <summary>
+    /// The passes that rewrite the written text (<c>finish_markdown</c>). Block math and code are masked
+    /// while they run, so what they hold is never changed.
+    /// </summary>
+    private static string Finish(string output)
     {
-        int searchLimit = Math.Min(text.Length, 6000);
-        if (searchLimit > 0 && searchLimit < text.Length && char.IsLowSurrogate(text[searchLimit])) searchLimit--;
-        string searchArea = text.Substring(0, searchLimit);
+        (output, var spans) = LiteralSpan.Mask(output);
 
-        var m = ArxivWatermarkRegex.Match(searchArea);
-        if (!m.Success || m.Length == 0) return text;
+        // Comments are the writer's own separators; only the one that keeps two lists apart is kept.
+        if (output.Contains("<!--"))
+        {
+            output = string.Join("\n", RenderCommon.SplitLines(output).Where(line =>
+            {
+                var trimmed = line.AsSpan().Trim();
+                return !trimmed.StartsWith("<!--") || !trimmed.EndsWith("-->") || trimmed.SequenceEqual("<!-- end list -->");
+            }));
+        }
 
-        string after = searchArea.Substring(m.Index + m.Length);
-        char? beforeChar = m.Index > 0 ? searchArea[m.Index - 1] : null;
-        bool atBoundary = beforeChar == '.' || after.StartsWith("\n", StringComparison.Ordinal);
-        if (!atBoundary) return text;
+        output = UnescapeBackslashSequences(output, UnescapeTargets);
+        if (output.Contains("\\-")) output = UnescapeTableRowDashes(output);
 
-        return text.Remove(m.Index, m.Length);
+        // Un-escape `\*` and `\#` at the START of lines only.
+        if (output.Contains("\\*") || output.Contains("\\#"))
+        {
+            output = string.Join("\n", RenderCommon.SplitLines(output).Select(line =>
+            {
+                var trimmed = line.AsSpan().TrimStart();
+                return trimmed.StartsWith("\\* ") || trimmed.StartsWith("\\#.") || trimmed.StartsWith("\\#\\.")
+                    ? ReplaceFirst(ReplaceFirst(line, "\\*", "*"), "\\#", "#")
+                    : line;
+            }));
+        }
+
+        output = CollapseExcessNewlines(output);
+        output = TableItemMarker.Join(output);
+        return LiteralSpan.Restore(output, spans);
+    }
+
+    /// <summary>
+    /// The writer escapes a dash that starts a text, which inside a table row can open neither a list nor a
+    /// break. An escaped backslash before the dash is kept.
+    /// </summary>
+    private static string UnescapeTableRowDashes(string output)
+    {
+        var sb = new StringBuilder(output.Length);
+        bool first = true;
+        foreach (string line in output.Split('\n'))
+        {
+            if (!first) sb.Append('\n');
+            first = false;
+            if (!line.AsSpan().TrimStart().StartsWith("|"))
+            {
+                sb.Append(line);
+                continue;
+            }
+            for (int i = 0; i < line.Length; i++)
+            {
+                char next = i + 1 < line.Length ? line[i + 1] : '\0';
+                if (line[i] == '\\' && next == '\\')
+                {
+                    sb.Append("\\\\");
+                    i++;
+                }
+                else if (line[i] != '\\' || next != '-')
+                {
+                    sb.Append(line[i]);
+                }
+            }
+        }
+        return sb.ToString();
     }
 
     private static string ReplaceFirst(string input, string oldValue, string newValue)

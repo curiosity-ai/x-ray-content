@@ -127,7 +127,8 @@ public sealed class EmailExtractor : IExtractor
         if (headerEntries.Count > 0) builder.PushMetadataBlock(headerEntries, null);
 
         // Body: walk HTML structure if available, else split plain content into paragraphs.
-        if (result.HtmlContent is { } html)
+        var warnings = new List<ProcessingWarning>();
+        if (MimeParser.HtmlBodyWithin(result, config.SecurityLimits, warnings) is { } html)
         {
             DocumentStructure htmlDoc = HtmlStructure.Build(html);
             for (int idx = 0; idx < htmlDoc.Nodes.Count; idx++)
@@ -163,7 +164,9 @@ public sealed class EmailExtractor : IExtractor
 
         AttachmentInlining.Append(builder, result.Attachments, config);
 
-        return builder.Build();
+        var doc = builder.Build();
+        doc.ProcessingWarnings.AddRange(warnings);
+        return doc;
     }
 
     /// <summary>
@@ -245,10 +248,9 @@ public sealed class EmailExtractor : IExtractor
             case NodeContent.Tag.Formula:
                 builder.PushFormula(c.Text ?? "", null, null);
                 break;
-            // The <meta> tags of the part's head describe the HTML document, and its <script> and
-            // <style> blocks are code: none of it is message text, and no mail client shows it.
-            case NodeContent.Tag.MetadataBlock:
-            case NodeContent.Tag.RawBlock:
+            // The head's `<meta>` tags describe the HTML document, and `<script>` and `<style>` blocks are code: none
+            // of it is message text, and no mail client shows it.
+            case NodeContent.Tag.MetadataBlock or NodeContent.Tag.RawBlock:
                 break;
             case NodeContent.Tag.Quote:
                 builder.PushQuoteStart();

@@ -7,12 +7,15 @@ namespace XRay.Content.Internal.Ooxml;
 /// <summary>
 /// Thin wrapper over a ZIP-based Office Open XML package. Provides case-sensitive
 /// part lookup (matching Rust <c>zip</c>/<c>ZipArchive::by_name</c>) plus helpers to read
-/// a part as bytes / UTF-8 string / parsed <see cref="XDocument"/>.
+/// a part as bytes / UTF-8 string / parsed <see cref="XDocument"/>, a Strict document's namespaces
+/// read as the Transitional ones.
 /// </summary>
 public sealed class OoxmlPackage : IDisposable
 {
     private readonly ZipPackage _archive;
     private readonly Dictionary<string, ZipPackage.ZipPart> _entries = new(StringComparer.Ordinal);
+
+    private readonly SecurityLimits _limits;
 
     public OoxmlPackage(ReadOnlySpan<byte> content) : this(content, null) { }
 
@@ -22,6 +25,7 @@ public sealed class OoxmlPackage : IDisposable
     /// </summary>
     public OoxmlPackage(ReadOnlySpan<byte> content, SecurityLimits? limits)
     {
+        _limits = limits ?? new SecurityLimits();
         _archive = new ZipPackage(content.ToArray(), limits);
         foreach (var e in _archive.Entries)
             _entries[e.FullName] = e; // later duplicates win, like a dict insert
@@ -50,11 +54,11 @@ public sealed class OoxmlPackage : IDisposable
     /// <exception cref="SecurityException">The part is over a limit.</exception>
     internal XDocument? ReadMainXml(string partName) => Parse(ReadMainBytes(partName));
 
-    private static XDocument? Parse(byte[]? bytes)
+    private XDocument? Parse(byte[]? bytes)
     {
         if (bytes is null) return null;
-        try { return Cancel.ParseXml(DecodeXmlText(bytes), LoadOptions.PreserveWhitespace); }
-        catch (Exception) when (Cancel.NotCancelling) { return null; }
+        try { return XmlLimits.Parse(StrictNamespaces.ToTransitional(DecodeXmlText(bytes)), LoadOptions.PreserveWhitespace, _limits); }
+        catch (Exception e) when (e is not SecurityException && Cancel.NotCancelling) { return null; }
     }
 
     /// <summary>
@@ -106,9 +110,11 @@ public sealed class OoxmlPackage : IDisposable
                     entry.FullName);
                 return null;
             }
-            return Cancel.ParseXml(DecodeXmlText(ms.ToArray()), LoadOptions.PreserveWhitespace);
+            return Parse(ms.ToArray());
         }
-        catch (Exception) when (Cancel.NotCancelling) { return null; }
+        catch (InvalidDataException) { return null; }
+        // The part is past what the package may unpack to, which is recorded.
+        catch (SecurityException e) when (e.Violation != SecurityViolation.XmlDepthExceeded) { return null; }
     }
 
     /// <summary>The relationships of a part, by id. Internal targets are resolved to part names.</summary>

@@ -226,7 +226,7 @@ public class DocxContentTests
             Docx("<w:tbl><w:tr><w:tc>" + Para("Left") + "</w:tc><w:tc><w:p>" + Run("Cell") + drawing + "</w:p></w:tc></w:tr></w:tbl>"),
             DocxMime, new ExtractionConfig());
 
-        Assert.Equal(new[] { "Left", "Cell Boxed" }, doc.Tables[0].Cells[0]);
+        Assert.Equal(new[] { "Left", "Cell\nBoxed" }, doc.Tables[0].Cells[0]);
         Assert.DoesNotContain(doc.Elements, e => e.Text.Contains("Boxed"));
     }
 
@@ -278,6 +278,6 @@ public class DocxContentTests
         string body = Para("Before") +
             "<w:p><m:oMathPara><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath></m:oMathPara></w:p>";
 
-        Assert.Equal("Before\n\n$$x+1$$", Markdown(body));
+        Assert.Equal("Before\n\n$$\nx+1\n$$", Markdown(body));
     }
 }

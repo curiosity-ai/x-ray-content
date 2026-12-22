@@ -14,8 +14,6 @@ the same.
 - **One folder per format**: `docx/`, `pdf/`, `xlsx/`, `email/`, `images/`, ... and `psd/`.
 - **Binaries are committed in git.** Upstream keeps its binaries in a bucket listed in
   `corpus.lock.json` and fetched by `scripts/fetch_corpus.py`; the fork does not need that step.
-  The fetch commands still in `CLAUDE.md` and in `CorpusPresenceTests`' message apply only while
-  the submodule points at upstream.
 - **Third-party sets carry their licence** next to the files: a `LICENSE` (or `NOTICE`), and a
   `README.md` saying where they came from (`psd/psd-tools/LICENSE` is one).
 
@@ -25,11 +23,10 @@ The corpus is the `test_documents` submodule at the repository root:
 
 ```sh
 git submodule update --init --depth 1 test_documents
-git -C test_documents remote -v      # curiosity-ai/test_documents once repointed; xberg-io/... before
 ```
 
 - Unit tests resolve fixtures relative to the test assembly,
-  `../../../../../../test_documents/<relative>` from `bin/<cfg>/net10.0/`
+  `../../../../../../test_documents/<relative>` from `bin/<cfg>/net11.0/`
   (`CorpusPresenceTests.CorpusRoot`). Most fixture-backed tests **return early when the file is
   missing**, so a corpus-less run reports green while asserting nothing;
   `CorpusPresenceTests.TheFixtureCorpusIsPresent` is the one loud failure for that. Read it before

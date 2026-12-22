@@ -60,10 +60,8 @@ public sealed class XlsxExtractor : IExtractor
         bool officeMetadata = extension is ".xlsx" or ".xlsm" or ".xlam" or ".xltm";
         var workbook = extension == ".xlsb"
             ? XlsbReader.Read(content, config.Options.ExcelNumberFormats, budget)
-            : XlsxReader.Read(content, officeMetadata, config.Options.ExcelNumberFormats, budget);
-        var doc = WorkbookToInternalDocument(workbook, budget);
-        doc.ProcessingWarnings.AddRange(workbook.Warnings);
-        budget.Cells.Report(doc.ProcessingWarnings, "excel");
+            : XlsxReader.Read(content, officeMetadata, config.Options.ExcelNumberFormats, budget, config.Options.ExcelVisibleCellsOnly);
+        var doc = WorkbookToInternalDocument(workbook, config.OutputFormat, budget);
         doc.MimeType = mimeType;
         // A workbook's pictures are not cells, so nothing above records them; the OCR pass reads
         // them off the document. `xl/media/` is the OOXML store, `Pictures/` the ODF one.
@@ -71,9 +69,9 @@ public sealed class XlsxExtractor : IExtractor
         return doc;
     }
 
-    private static InternalDocument WorkbookToInternalDocument(ExcelWorkbook workbook, SecurityBudget budget)
+    private static InternalDocument WorkbookToInternalDocument(ExcelWorkbook workbook, OutputFormat format, SecurityBudget budget)
     {
-        var doc = SheetDocument.Build(workbook.Sheets, HiddenSheetNames(workbook), budget);
+        var doc = SheetDocument.Build(workbook, format, budget);
 
         var excelMeta = new ExcelMetadata
         {
@@ -117,19 +115,6 @@ public sealed class XlsxExtractor : IExtractor
         };
         return doc;
     }
-
-    /// <summary>
-    /// The sheets the workbook hides.
-    /// </summary>
-    /// <remarks>
-    /// A sheet's own content carries no visibility flag; only the workbook's sheet list says
-    /// which are hidden, and the reader records that as metadata. A hidden sheet's heading says so,
-    /// which keeps hidden content distinguishable from visible content in the extracted text.
-    /// </remarks>
-    private static HashSet<string> HiddenSheetNames(ExcelWorkbook workbook) =>
-        workbook.Metadata.TryGetValue("hidden_sheets", out string? names)
-            ? new HashSet<string>(names.Split(", "), StringComparer.Ordinal)
-            : new HashSet<string>(StringComparer.Ordinal);
 
     private static JsonElement JsonString(string s) =>
         JsonDocument.Parse(JsonSerializer.Serialize(s)).RootElement.Clone();

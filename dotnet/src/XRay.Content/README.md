@@ -24,7 +24,7 @@ dotnet add package X-Ray.Content
 The package id is hyphenated; the API lives under the `XRay.Content` namespace, since a hyphen is not
 valid in a C# identifier.
 
-Targets `net10.0`.
+Targets `net11.0`.
 
 ## Extract a document
 
@@ -115,7 +115,8 @@ var config = new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxTab
 | `MaxTableCells` | 1,000,000 filled cells | the rest of the cells are left out |
 | `MaxArchiveSize` | 2 GiB unpacked | entries that do not fit are left out; a gzip keeps its start |
 | `MaxFilesInArchive` | 100,000 entries | the rest are left out |
-| `MaxCompressionRatio` | 100:1, for entries of 1 MiB or more | the entry is skipped |
+| `MaxCompressionRatio` | 100:1, for entries of 32 MiB or more | the entry is skipped |
+| `MaxHtmlElements` | 1,000,000 tags | the rest of the page is left out; an e-mail's HTML body is read as text |
 
 The archive limits count the bytes really unpacked and include archives nested in the archive. They also hold for the
 formats that are ZIP files inside (Office, OpenDocument, EPUB, HWPX, iWork), where a part may compress to 500:1, or

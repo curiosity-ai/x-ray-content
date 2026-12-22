@@ -19,8 +19,6 @@ public sealed class SevenZipExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var scope = ArchiveBudget.Enter(config.SecurityLimits);
-        var read = SevenZipReader.Read(content.ToArray(), scope.Budget, config.SecurityLimits);
-        return ArchiveDocument.Build(read, scope.Budget, mimeType, config);
+        return ArchiveDocument.Extract(content, mimeType, config, SevenZipReader.Read);
     }
 }

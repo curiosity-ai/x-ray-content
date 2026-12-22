@@ -11,11 +11,8 @@ internal static class HeaderDecoder
     /// <summary>
     /// Decode an RFC 2047 header value (<c>=?charset?B|Q?text?=</c>). Runs of adjacent
     /// encoded-words separated only by whitespace are concatenated with the whitespace
-    /// dropped (per RFC 2047 §6.2). Non-encoded text is passed through unchanged.
-    /// <para>
-    /// A run in one charset is joined as bytes and decoded once: many mailers cut a long subject
-    /// every so many bytes, and the character at the cut is whole only when both words are.
-    /// </para>
+    /// dropped (per RFC 2047 §6.2). Non-encoded text is passed through unchanged. Words of one character set are
+    /// decoded together: many mail programs cut a header between the bytes of a character.
     /// </summary>
     internal static string DecodeEncodedWords(string input)
     {
@@ -23,48 +20,51 @@ internal static class HeaderDecoder
             return input;
 
         var sb = new StringBuilder(input.Length);
-        var run = new List<byte>();
-        string? runCharset = null;
         int i = 0;
         int n = input.Length;
+        bool prevWasEncoded = false;
+        var pending = new List<byte>();
+        string pendingCharset = "";
 
-        void EndRun()
+        void Flush()
         {
-            if (runCharset is not null) sb.Append(CharsetDecoder.Decode(runCharset, run.ToArray()));
-            run.Clear();
-            runCharset = null;
+            if (pending.Count > 0) sb.Append(CharsetDecoder.Decode(pendingCharset, pending.ToArray()));
+            pending.Clear();
         }
 
         while (i < n)
         {
             int start = input.IndexOf("=?", i, StringComparison.Ordinal);
-            if (start < 0) break;
-
-            // Emit the literal gap before this token.
-            ReadOnlySpan<char> gap = input.AsSpan(i, start - i);
-            if (runCharset is null || !gap.IsWhiteSpace())
+            if (start < 0)
             {
-                EndRun();
-                sb.Append(gap);
+                Flush();
+                sb.Append(input, i, n - i);
+                break;
             }
 
-            if (TryDecodeOneWord(input, start, out string charset, out byte[] bytes, out int end))
+            // Emit the literal gap before this token.
+            string gap = input.Substring(i, start - i);
+            bool word = TryDecodeOneWord(input, start, out string charset, out byte[] bytes, out int end);
+            if (!word || gap.Trim().Length > 0 || !charset.Equals(pendingCharset, StringComparison.OrdinalIgnoreCase)) Flush();
+            if (!(word && prevWasEncoded && gap.Trim().Length == 0))
+                sb.Append(gap);
+
+            if (word)
             {
-                if (runCharset is not null && !runCharset.Equals(charset, StringComparison.OrdinalIgnoreCase)) EndRun();
-                runCharset = charset;
-                run.AddRange(bytes);
+                pendingCharset = charset;
+                pending.AddRange(bytes);
                 i = end;
+                prevWasEncoded = true;
             }
             else
             {
-                if (runCharset is not null) { EndRun(); sb.Append(gap); }
                 sb.Append("=?");
                 i = start + 2;
+                prevWasEncoded = false;
             }
         }
 
-        EndRun();
-        sb.Append(input, i, n - i);
+        Flush();
         return sb.ToString();
     }
 
@@ -198,7 +198,6 @@ internal static class HeaderDecoder
 
     private static string JoinSections(IEnumerable<(string Text, bool Encoded)> sections)
     {
-        // The text is Latin-1, a character for each byte of the header.
         var bytes = new List<byte>();
         string? charset = null;
         bool first = true;
@@ -225,7 +224,14 @@ internal static class HeaderDecoder
                     bytes.Add((byte)((hi << 4) | lo));
                     i += 2;
                 }
-                else bytes.Add((byte)text[i]);
+                else if (text[i] <= '\u007F') bytes.Add((byte)text[i]);
+                else
+                {
+                    // A raw character of a header that was read in the message's charset already.
+                    int length = char.IsHighSurrogate(text[i]) && i + 1 < text.Length ? 2 : 1;
+                    bytes.AddRange(CharsetDecoder.ResolveEncoding(charset).GetBytes(text.Substring(i, length)));
+                    i += length - 1;
+                }
             }
         }
         return CharsetDecoder.Decode(charset, bytes.ToArray());

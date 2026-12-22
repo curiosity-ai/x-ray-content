@@ -164,9 +164,13 @@ public class MarkdownInlineRuleTests
     [Fact]
     public void AWikilinkShowsItsNameAndSwallowsNoTrailingParentheses()
     {
-        // `[[1]](#cite_note-1)` is a wikilink to "1" followed by literal text: popping the
-        // wikilink stack disables every enclosing link, so the parentheses never attach.
-        Assert.Equal("A duckling 1(#cite_note-1) or baby duck", PlainText("A duckling [[1]](#cite_note-1) or baby duck"));
+        Assert.Equal("A duckling 1 (#cite_note-1) or baby duck", PlainText("A duckling [[1]] (#cite_note-1) or baby duck"));
+    }
+
+    [Fact]
+    public void AnOrdinaryLinkWhoseLabelHasBracketsIsNoWikilink()
+    {
+        Assert.Equal("A duckling [1] or baby duck", PlainText("A duckling [[1]](#cite_note-1) or baby duck"));
     }
 
     [Fact]

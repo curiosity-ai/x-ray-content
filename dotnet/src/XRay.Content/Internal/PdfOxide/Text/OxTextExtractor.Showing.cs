@@ -140,6 +140,7 @@ internal sealed partial class OxTextExtractor
         string fontNameSpan = buffer.FontName ?? "Unknown";
         buffer.FontName = null;
 
+        bool ligatureGlyph = buffer.IsLoneLigature;
         string text = buffer.Unicode.ToString();
         buffer.Unicode = new StringBuilder();
 
@@ -166,11 +167,18 @@ internal sealed partial class OxTextExtractor
                     }
                 }
 
-                text = ApplyRtlVerdict(
+                string ordered = ApplyRtlVerdict(
                     text,
                     charsWithX,
                     buffer.AccumulatedWidth > 0.0f,
                     buffer.RenderMode is 3 or 7);
+                if (ordered != text)
+                {
+                    // The widths and the inferred spaces are in drawing order; after a reversal they name other letters.
+                    text = ordered;
+                    buffer.CharWidths.Clear();
+                    buffer.InferredSpaceOffsets.Clear();
+                }
             }
         }
 
@@ -208,29 +216,41 @@ internal sealed partial class OxTextExtractor
             Wmode = buffer.Wmode,
             TextRise = buffer.TextRise,
             RtlDrawLogical = false,
+            LigatureGlyph = ligatureGlyph,
+            ContinuesPen = buffer.PenContinuation,
+            InferredSpaceOffsets = buffer.InferredSpaceOffsets,
+            Sheared = buffer.Sheared,
+            Mirrored = buffer.Mirrored,
         };
+        span.InkXRange = buffer.UserInkRange();
         SpanSequenceCounter += 1;
 
-        if (!ShowingContext.IsContentSuppressed())
-        {
-            Spans.Add(span);
-        }
+        PushSpan(span, buffer.Invisible, buffer.RenderMode);
     }
 
     // ---- process_tj_array (text.rs:7536) -----------------------------------------
 
     /// <summary>Dispatch a TJ array to the configured word-boundary mode.</summary>
-    internal void ProcessTjArray(IReadOnlyList<OxTextElement> array)
+    /// <param name="continuesPen">The array starts where the one before it left the pen.</param>
+    /// <returns>Whether an offset of the array was a word gap.</returns>
+    internal bool ProcessTjArray(IReadOnlyList<OxTextElement> array, bool continuesPen = false)
     {
-        switch (WordBoundaryMode)
+        if (WordBoundaryMode == WordBoundaryMode.Primary)
         {
-            case WordBoundaryMode.Tiebreaker:
-                ProcessTjArrayTiebreaker(array);
-                break;
-            case WordBoundaryMode.Primary:
-                ProcessTjArrayPrimary(array);
-                break;
+            FlushTjSpanBuffer();
+            ProcessTjArrayPrimary(array);
+            return false;
         }
+
+        // A run that ends in a ligature stays open: the array may move the pen back over it to show a space.
+        OxTjBuffer? carried = null;
+        if (TjSpanBuffer is { LigatureTail: true, IsEmpty: false } open && open.ContinuesUnder(StateStack.Current))
+        {
+            (carried, TjSpanBuffer) = (open, null);
+        }
+        PrepareTjLead(array);
+        FlushTjSpanBuffer();
+        return ProcessTjArrayTiebreaker(array, carried, continuesPen);
     }
 
     // ---- process_tj_array_tiebreaker (text.rs:7559) -------------------------------
@@ -240,7 +260,8 @@ internal sealed partial class OxTextExtractor
     /// so consecutive strings accumulate into one buffer and only a TJ offset past the
     /// word-gap threshold ends it; word boundaries are a tiebreaker, not the primary signal.
     /// </summary>
-    internal void ProcessTjArrayTiebreaker(IReadOnlyList<OxTextElement> array)
+    private bool ProcessTjArrayTiebreaker(
+        IReadOnlyList<OxTextElement> array, OxTjBuffer? carried = null, bool continuesPen = false)
     {
         // The per-character record feeding word-boundary detection; rebuilt per TJ array.
         TjCharacterArray.Clear();
@@ -251,15 +272,20 @@ internal sealed partial class OxTextExtractor
         string? fontName = StateStack.Current.FontName;
         float charSpace = StateStack.Current.CharSpace;
         float wordSpace = StateStack.Current.WordSpace;
+        TjPull pull = TjCompensatedPull(array);
+        bool wordGapSeen = false;
+        bool glyphBefore = false;   // the last element that shows or moves anything shows a glyph
 
-        OxTjBuffer buffer = OxTextDecoding.NewTjBuffer(StateStack.Current, CurrentMcid, CachedCurrentFont);
+        OxTjBuffer buffer = carried ?? OxTextDecoding.NewTjBuffer(StateStack.Current, CurrentMcid, CachedCurrentFont);
+        buffer.PenContinuation = continuesPen;
 
         for (int idx = 0; idx < array.Count; idx++)
         {
             OxTextElement element = array[idx];
             if (element is OxTextElement.Str str)
             {
-                if (fontName is not null && Fonts.TryGetValue(fontName, out OxFontInfo? font))
+                if (WordBoundaryMode == WordBoundaryMode.Primary
+                    && fontName is not null && Fonts.TryGetValue(fontName, out OxFontInfo? font))
                 {
                     foreach (byte b in str.Bytes)
                     {
@@ -292,7 +318,8 @@ internal sealed partial class OxTextExtractor
                     }
                 }
 
-                AppendAdvanceBuffer(buffer, str.Bytes);
+                AppendTjString(buffer, str.Bytes);
+                if (str.Bytes.Length > 0) glyphBefore = true;
             }
             else if (element is OxTextElement.Offset off)
             {
@@ -316,15 +343,22 @@ internal sealed partial class OxTextExtractor
                     TjCharacterArray[^1].TjOffset = (int)offset;
                 }
 
-                float threshold = ShowingContext.CalculateAdaptiveTjThreshold();
-                if (offset < threshold)
+                float threshold = idx == 0 && _leadThreshold is { } leadThreshold
+                    ? leadThreshold
+                    : ShowingContext.CalculateAdaptiveTjThreshold();
+                _leadThreshold = null;
+                float gap = TjOffsetGlyphGap(idx, offset, glyphBefore, pull);
+                if (offset != 0.0f) glyphBefore = false;
+                if (gap < threshold && !IsMonospaceLetterSpacing(array, idx, gap))
                 {
+                    wordGapSeen = true;
                     // Split words ("diffe rent", "cha nge") are handled at merge time by the
                     // intra-word kerning guard in the space decision, which has the full
                     // bbox; an earlier guard here misclassified the genuinely narrow
                     // inter-word gaps of tightly justified LaTeX output.
-                    bool bufferEndsWithSpace = buffer.Unicode.Length > 0
-                        && char.IsWhiteSpace(buffer.Unicode[buffer.Unicode.Length - 1]);
+                    float? setBackDepth = PenSetBackDepth();
+                    bool bufferEndsWithSpace = buffer.EndsWithWhitespace;
+                    bool closesLtrRun = ClosesLtrRun(buffer.Unicode);
 
                     FlushTjBuffer(buffer);
 
@@ -338,7 +372,8 @@ internal sealed partial class OxTextExtractor
 
                     if (!bufferEndsWithSpace && !nextElementStartsWithSpace)
                     {
-                        InsertSpaceAsSpan();
+                        if (setBackDepth is { } depth) InsertSpacePastDrawnRun(offset, depth, closesLtrRun);
+                        else InsertSpaceAsSpan(closesLtrRun);
                     }
 
                     // Applied before the new buffer is created so its user_pos_x is the
@@ -350,7 +385,14 @@ internal sealed partial class OxTextExtractor
                 }
                 else
                 {
+                    // A small move before anything is drawn is still the positioning, not the drawing.
+                    bool atPositionedPen = _positionedPen == StateStack.Current.TextMatrix;
                     AdvancePositionForOffset(offset);
+                    OxMatrix pen = StateStack.Current.TextMatrix;
+                    if (atPositionedPen && (_drawnEnd is not { } drawnEnd || BaselineReach(pen, drawnEnd).Along >= 0.0f))
+                    {
+                        _positionedPen = pen;
+                    }
                     // The matrix moved, so the buffer's advance record has to move with it.
                     // Historically only the matrix did, which left the reconstructed glyph
                     // positions of justified body text drifting points behind the render.
@@ -363,6 +405,16 @@ internal sealed partial class OxTextExtractor
         {
             FlushTjBuffer(buffer);
         }
+        return wordGapSeen;
+    }
+
+    private static bool ClosesLtrRun(StringBuilder text)
+    {
+        for (int i = text.Length - 1; i >= 0; i--)
+        {
+            if (!char.IsWhiteSpace(text[i])) return !ScriptSignals.IsRtlText(text[i]);
+        }
+        return false;
     }
 
     // ---- process_tj_array_primary (text.rs:7760) ----------------------------------
@@ -585,6 +637,7 @@ internal sealed partial class OxTextExtractor
             // A ratio of font size, so it stays comparable regardless of text/CTM scale.
             TextRise = state.FontSize > 0.0f ? state.TextRise / state.FontSize : 0.0f,
             RtlDrawLogical = false,
+            InPlacedPdf = InsidePlacedPdf,
         };
 
         SpanSequenceCounter += 1;
@@ -741,14 +794,14 @@ internal sealed partial class OxTextExtractor
             else if (wmode == 0)
             {
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w = font.GetGlyphWidth(cid) * fsFactor * hsFactor;
+                    float w = font.GetGlyphWidth(font.CodeToCid(code)) * fsFactor * hsFactor;
                     w += csHs;
                     // §9.3.3: Tw applies to the single-byte code 32 only, never to a byte 32
                     // inside a multi-byte code — a 2-byte CID 0x0020 in an Identity-H font
                     // taking Tw would over-advance and mis-position the whole run.
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wsHs;
                     }
@@ -761,12 +814,12 @@ internal sealed partial class OxTextExtractor
                 // Vertical: ty = w1y * Tfs + Tc + Tw, with no Th — Tz stretches glyphs on
                 // the horizontal axis only (§9.3.4).
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w1y = font.GetVerticalMetrics(cid).W1y;
+                    float w1y = font.GetVerticalMetrics(font.CodeToCid(code)).W1y;
                     float w = w1y * fsFactor;
                     w += charSpace;
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wordSpace;
                     }
@@ -838,55 +891,49 @@ internal sealed partial class OxTextExtractor
                 char[] charTable = font.GetByteToCharTable();
                 float[] widthTable = font.GetByteToWidthTable();
                 float wSum = 0.0f;
+                int runStart = buffer.Unicode.Length;
                 foreach (byte b in text)
                 {
-                    int bytesAdded = AppendByte(buffer.Unicode, charTable, font, b);
-
-                    float w = widthTable[b] * fsFactor * hsFactor;
-                    w += csHs;
+                    float glyphW = widthTable[b] * fsFactor * hsFactor;
+                    float w = glyphW + csHs;
                     if (b == 0x20)
                     {
                         w += wsHs;
                     }
+                    int lengthBefore = buffer.Unicode.Length;
+                    int letters = AppendByte(buffer, charTable, font, b);
+                    if (ShowsInk(buffer.Unicode, lengthBefore))
+                    {
+                        buffer.NoteInk(buffer.AccumulatedWidth + wSum, glyphW);
+                    }
                     wSum += w;
-
-                    PushCharWidths(buffer.CharWidths, w, bytesAdded);
+                    buffer.LigatureTail = letters > 1;
+                    buffer.PushLetterWidths(letters, w);
                 }
+                buffer.RecordDecode(runStart, text.Length == 1);
                 totalWidth = wSum;
             }
             else if (wmode == 0)
             {
-                buffer.Append(text);
-                float wSum = 0.0f;
-                foreach ((ushort charCode, _) in new OxTextCharIter(text, font))
-                {
-                    float w = font.GetGlyphWidth(charCode) * fsFactor * hsFactor;
-                    w += csHs;
-                    if (charCode == 32)
-                    {
-                        w += wsHs;
-                    }
-                    wSum += w;
-                    buffer.CharWidths.Add(w);
-                }
-                totalWidth = wSum;
+                totalWidth = AppendType0(buffer, text, font, fsFactor, hsFactor, csHs, wsHs, absorbSpaces: false);
             }
             else
             {
                 buffer.Append(text);
                 float wSum = 0.0f;
-                foreach ((ushort charCode, _) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w1y = font.GetVerticalMetrics(charCode).W1y;
+                    float w1y = font.GetVerticalMetrics(font.CodeToCid(code)).W1y;
                     float w = w1y * fsFactor;
                     w += charSpace;
-                    if (charCode == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wordSpace;
                     }
                     wSum += w;
-                    buffer.CharWidths.Add(w);
+                    buffer.PushLetterWidths(LetterCount(font.CharToUnicode(code)), w);
                 }
+                if (text.Length > 0) buffer.InkUnknown();
                 totalWidth = wSum;
             }
         }
@@ -902,10 +949,11 @@ internal sealed partial class OxTextExtractor
                 wSum += w;
                 buffer.CharWidths.Add(w);
             }
+            if (text.Length > 0) buffer.InkUnknown();
             totalWidth = wSum;
         }
 
-        buffer.AccumulatedWidth += totalWidth;
+        buffer.AddWidth(totalWidth);
 
         StateStack.Current.AdvanceTextMatrix(totalWidth);
     }
@@ -941,7 +989,7 @@ internal sealed partial class OxTextExtractor
             {
                 if (TryUtf8Repair(buffer, text, font, fsFactor, hsFactor, csHs, wsHs, out float utf8Width))
                 {
-                    buffer.AccumulatedWidth += utf8Width;
+                    buffer.AddWidth(utf8Width);
                     StateStack.Current.AdvanceTextMatrix(utf8Width);
                     return;
                 }
@@ -949,58 +997,56 @@ internal sealed partial class OxTextExtractor
                 char[] charTable = font.GetByteToCharTable();
                 float[] widthTable = font.GetByteToWidthTable();
                 float wSum = 0.0f;
+                int runStart = buffer.Unicode.Length;
                 foreach (byte b in text)
                 {
-                    int bytesAdded = AppendByte(buffer.Unicode, charTable, font, b);
-
-                    float w = widthTable[b] * fsFactor * hsFactor;
-                    w += csHs;
+                    float glyphW = widthTable[b] * fsFactor * hsFactor;
+                    float w = glyphW + csHs;
                     if (b == 0x20)
                     {
                         w += wsHs;
                     }
-                    wSum += w;
+                    if (charTable[b] == ' ' && buffer.AbsorbRoomlessSpace(w))
+                    {
+                        wSum += w;
+                        continue;
+                    }
+                    buffer.Pullback = 0.0f;
 
-                    PushCharWidths(buffer.CharWidths, w, bytesAdded);
+                    int lengthBefore = buffer.Unicode.Length;
+                    int letters = AppendByte(buffer, charTable, font, b);
+                    if (ShowsInk(buffer.Unicode, lengthBefore))
+                    {
+                        buffer.NoteInk(buffer.AccumulatedWidth + wSum, glyphW);
+                    }
+                    wSum += w;
+                    buffer.LigatureTail = letters > 1;
+                    buffer.PushLetterWidths(letters, w);
                 }
+                buffer.RecordDecode(runStart, text.Length == 1);
                 totalWidth = wSum;
             }
             else if (wmode == 0)
             {
-                buffer.Append(text);
-                // The byte width comes from the CMap codespace, not a hardcoded 2, so a CJK
-                // font whose encoding name matches none of the Identity-H/EUC patterns but
-                // whose /ToUnicode declares a 2-byte range still measures correctly (§9.7.5).
-                float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
-                {
-                    float w = font.GetGlyphWidth(cid) * fsFactor * hsFactor;
-                    w += csHs;
-                    if (nbytes == 1 && cid == 32)
-                    {
-                        w += wsHs;
-                    }
-                    wSum += w;
-                    buffer.CharWidths.Add(w);
-                }
-                totalWidth = wSum;
+                totalWidth = AppendType0(buffer, text, font, fsFactor, hsFactor, csHs, wsHs, absorbSpaces: true);
             }
             else
             {
                 buffer.Append(text);
                 float wSum = 0.0f;
-                foreach ((ushort cid, int nbytes) in new OxTextCharIter(text, font))
+                foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
                 {
-                    float w1y = font.GetVerticalMetrics(cid).W1y;
+                    float w1y = font.GetVerticalMetrics(font.CodeToCid(code)).W1y;
                     float w = w1y * fsFactor;
                     w += charSpace;
-                    if (nbytes == 1 && cid == 32)
+                    if (nbytes == 1 && code == 32)
                     {
                         w += wordSpace;
                     }
                     wSum += w;
-                    buffer.CharWidths.Add(w);
+                    buffer.PushLetterWidths(LetterCount(font.CharToUnicode(code)), w);
                 }
+                if (text.Length > 0) buffer.InkUnknown();
                 totalWidth = wSum;
             }
         }
@@ -1016,10 +1062,11 @@ internal sealed partial class OxTextExtractor
                 wSum += w;
                 buffer.CharWidths.Add(w);
             }
+            if (text.Length > 0) buffer.InkUnknown();
             totalWidth = wSum;
         }
 
-        buffer.AccumulatedWidth += totalWidth;
+        buffer.AddWidth(totalWidth);
 
         StateStack.Current.AdvanceTextMatrix(totalWidth);
     }
@@ -1031,16 +1078,15 @@ internal sealed partial class OxTextExtractor
     /// <c>OffsetSemantic</c> so the merger knows the space came from an offset and not from
     /// a drawn glyph.
     /// </summary>
-    internal void InsertSpaceAsSpan()
+    /// <param name="closesLtrRun">The text before it is left to right; the space then keeps its weight.</param>
+    internal void InsertSpaceAsSpan(bool closesLtrRun = false)
     {
         OxMcidScope mcidScope = ShowingContext.CurrentMcidScope();
         OxGraphicsState state = StateStack.Current;
         float fontSize = state.FontSize;
         OxMatrix textMatrix = state.TextMatrix;
         OxMatrix ctm = state.Ctm;
-        OxMatrix combined = ctm.Multiply(textMatrix);
-        float effectiveFontSize =
-            fontSize * MathF.Sqrt(combined.D * combined.D + combined.B * combined.B);
+        float effectiveFontSize = fontSize * OxMatrix.TextScales(textMatrix, ctm).Cross;
         float wordSpace = state.WordSpace;
         float horizontalScaling = state.HorizontalScaling;
         byte wmode = state.TextWMode;
@@ -1062,9 +1108,11 @@ internal sealed partial class OxTextExtractor
 
         string fontNameSpace = state.FontName ?? "Unknown";
         bool isItalicSpace = false;
+        bool isBoldSpace = false;
         if (state.FontName is string spaceFontName && Fonts.TryGetValue(spaceFontName, out OxFontInfo? spaceFont))
         {
             isItalicSpace = spaceFont.IsItalic();
+            isBoldSpace = closesLtrRun && spaceFont.IsBold();
         }
 
         // Geometry follows the writing axis, because column detection and line breaking read
@@ -1079,7 +1127,7 @@ internal sealed partial class OxTextExtractor
             Bbox = RawRect(userPos.X, userPos.Y, spaceWidth, spaceHeight),
             FontName = fontNameSpace,
             FontSize = effectiveFontSize,
-            FontWeight = OxFontWeight.Normal,
+            FontWeight = isBoldSpace ? OxFontWeight.Bold : OxFontWeight.Normal,
             Color = new OxColor(state.FillColorRgb.R, state.FillColorRgb.G, state.FillColorRgb.B),
             Mcid = CurrentMcid,
             McidScope = mcidScope,
@@ -1102,13 +1150,12 @@ internal sealed partial class OxTextExtractor
             Wmode = state.TextWMode,
             TextRise = state.FontSize > 0.0f ? state.TextRise / state.FontSize : 0.0f,
             RtlDrawLogical = false,
+            InferredSpaceOffsets = new List<int> { 0 },
+            Mirrored = OxTextDecoding.RunIsMirrored(state.Ctm.Multiply(state.TextMatrix)),
         };
         SpanSequenceCounter += 1;
 
-        if (!ShowingContext.IsContentSuppressed())
-        {
-            Spans.Add(span);
-        }
+        PushSpan(span, PaintsInvisibleText(state), state.RenderMode);
 
         // The matrix is deliberately not advanced here: the caller applies the actual TJ
         // offset immediately after, and advancing by the synthetic width on top of it would
@@ -1122,19 +1169,8 @@ internal sealed partial class OxTextExtractor
     /// horizontally <c>tx = -offset / 1000 * Tfs * Th</c>, vertically the same without Th,
     /// since Tz is the horizontal glyph-stretching axis (§9.3.4).
     /// </summary>
-    internal void AdvancePositionForOffset(float offset)
-    {
-        OxGraphicsState state = StateStack.Current;
-        float fontSize = state.FontSize;
-        float horizontalScaling = state.HorizontalScaling;
-        byte wmode = state.TextWMode;
-
-        float tx = wmode == 0
-            ? -offset / 1000.0f * fontSize * horizontalScaling / 100.0f
-            : -offset / 1000.0f * fontSize;
-
-        StateStack.Current.AdvanceTextMatrix(tx);
-    }
+    internal void AdvancePositionForOffset(float offset) =>
+        StateStack.Current.AdvanceTextMatrix(TjOffsetAdvance(offset));
 
     // ---- fold_offset_into_buffer (text.rs:8833) -----------------------------------
 
@@ -1153,13 +1189,11 @@ internal sealed partial class OxTextExtractor
             return;
         }
 
-        OxGraphicsState state = StateStack.Current;
-        float adv = state.TextWMode == 0
-            ? -offset / 1000.0f * state.FontSize * state.HorizontalScaling / 100.0f
-            : -offset / 1000.0f * state.FontSize;
+        float adv = TjOffsetAdvance(offset);
 
         buffer.CharWidths[^1] += adv;
-        buffer.AccumulatedWidth += adv;
+        buffer.AddWidth(adv);
+        buffer.Pullback = MathF.Max(buffer.Pullback - adv, 0.0f);
     }
 
     // ---- flush_tj_span_buffer (text.rs:8851) --------------------------------------
@@ -1178,7 +1212,8 @@ internal sealed partial class OxTextExtractor
             return;
         }
 
-        float totalWidth = buffer.AccumulatedWidth * buffer.UserHScale;
+        float totalWidth = (buffer.EndsAtContinuingTm() ?? buffer.AccumulatedWidth) * buffer.UserHScale;
+        buffer.DropRedrawnDraws();
 
         float effectiveFontSize = buffer.EffectiveFontSize;
         OxFontWeight fontWeight = buffer.FontWeight;
@@ -1187,6 +1222,7 @@ internal sealed partial class OxTextExtractor
         string fontNameBuf = buffer.FontName ?? "Unknown";
         buffer.FontName = null;
 
+        bool ligatureGlyph = buffer.IsLoneLigature;
         string text = buffer.Unicode.ToString();
         buffer.Unicode = new StringBuilder();
 
@@ -1211,11 +1247,18 @@ internal sealed partial class OxTextExtractor
                     }
                 }
 
-                text = ApplyRtlVerdict(
+                string ordered = ApplyRtlVerdict(
                     text,
                     charsWithX,
                     buffer.AccumulatedWidth > 0.0f,
                     buffer.RenderMode is 3 or 7);
+                if (ordered != text)
+                {
+                    // The widths and the inferred spaces are in drawing order; after a reversal they name other letters.
+                    text = ordered;
+                    buffer.CharWidths.Clear();
+                    buffer.InferredSpaceOffsets.Clear();
+                }
             }
         }
 
@@ -1253,13 +1296,16 @@ internal sealed partial class OxTextExtractor
             Wmode = buffer.Wmode,
             TextRise = buffer.TextRise,
             RtlDrawLogical = false,
+            LigatureGlyph = ligatureGlyph,
+            ContinuesPen = buffer.PenContinuation,
+            InferredSpaceOffsets = buffer.InferredSpaceOffsets,
+            Sheared = buffer.Sheared,
+            Mirrored = buffer.Mirrored,
         };
+        span.InkXRange = buffer.UserInkRange();
         SpanSequenceCounter += 1;
 
-        if (!ShowingContext.IsContentSuppressed())
-        {
-            Spans.Add(span);
-        }
+        PushSpan(span, buffer.Invisible, buffer.RenderMode);
     }
 
     // ---- show_text (text.rs:8975) -------------------------------------------------
@@ -1285,7 +1331,7 @@ internal sealed partial class OxTextExtractor
 
         OxFontInfo? font = CachedCurrentFont;
 
-        foreach ((ushort charCode, _) in new OxTextCharIter(text, font))
+        foreach ((uint charCode, int nbytes) in OxTextCharIter.Codes(text, font))
         {
             // Re-read each glyph: earlier characters of this same string moved the matrix.
             OxMatrix textMatrix = StateStack.Current.TextMatrix;
@@ -1307,11 +1353,10 @@ internal sealed partial class OxTextExtractor
             OxPoint textPos = textMatrix.TransformPoint(0.0f, 0.0f);
             OxPoint pos = ctm.TransformPoint(textPos.X, textPos.Y);
 
-            OxMatrix combinedChar = ctm.Multiply(textMatrix);
-            float effectiveFontSize = fontSize
-                * MathF.Sqrt(combinedChar.D * combinedChar.D + combinedChar.B * combinedChar.B);
+            (float advanceScale, float acrossScale) = OxMatrix.TextScales(textMatrix, ctm);
+            float effectiveFontSize = fontSize * acrossScale;
 
-            float glyphWidthFontUnits = font is not null ? font.GetGlyphWidth(charCode) : 500.0f;
+            float glyphWidthFontUnits = font is not null ? font.GetGlyphWidth(font.CodeToCidIfType0(charCode)) : 500.0f;
 
             float fontMatrixA = font?.FontMatrixA ?? 0.001f;
             float fsFactor = fontSize * fontMatrixA;
@@ -1325,18 +1370,18 @@ internal sealed partial class OxTextExtractor
             {
                 tx = glyphWidthUserSpace
                     + charSpace * hsFactor
-                    + (charCode == 32 ? wordSpace * hsFactor : 0.0f);
+                    + (nbytes == 1 && charCode == 32 ? wordSpace * hsFactor : 0.0f);
             }
             else
             {
                 float w1y = font is not null
-                    ? font.GetVerticalMetrics(charCode).W1y
+                    ? font.GetVerticalMetrics(font.CodeToCidIfType0(charCode)).W1y
                     : OxVerticalMetrics.SpecDefault.W1y;
-                tx = w1y * fsFactor + charSpace + (charCode == 32 ? wordSpace : 0.0f);
+                tx = w1y * fsFactor + charSpace + (nbytes == 1 && charCode == 32 ? wordSpace : 0.0f);
             }
 
-            float glyphWidthDeviceSpace = glyphWidthUserSpace * MathF.Abs(combinedChar.A);
-            float txDeviceSpace = tx * MathF.Abs(combinedChar.A);
+            float glyphWidthDeviceSpace = glyphWidthUserSpace * advanceScale;
+            float txDeviceSpace = tx * advanceScale;
             float heightDeviceSpace = effectiveFontSize;
 
             OxFontWeight fontWeight = font is not null && font.IsBold() ? OxFontWeight.Bold : OxFontWeight.Normal;
@@ -1386,6 +1431,7 @@ internal sealed partial class OxTextExtractor
 
                 var textChar = new OxTextChar
                 {
+                    PaintsWhite = PaintsInvisibleText(StateStack.Current),
                     // OxTextChar carries a UTF-16 char; a supplementary glyph is recorded by
                     // its lead surrogate, which is what the char-level consumers index by.
                     Char = unicodeChar.IsBmp ? (char)unicodeChar.Value : unicodeChar.ToString()[0],
@@ -1509,59 +1555,101 @@ internal sealed partial class OxTextExtractor
             }
         }
 
+        buffer.LigatureTail = false;
+        buffer.InkUnknown();
         width = wSum;
         return true;
     }
 
     /// <summary>
-    /// The simple-font decode of one byte, reporting the UTF-8 bytes appended — the quantity
-    /// upstream reads off the buffer's length to split one advance across a multi-character
-    /// mapping.
+    /// Decode and measure a string of a horizontal Type0 font. The width of a code comes from the CMap's codespace, not
+    /// from an assumed two bytes, so a CJK font with a custom CMap measures right (§9.7.5).
     /// </summary>
-    private static int AppendByte(StringBuilder sink, char[] charTable, OxFontInfo font, byte b)
+    /// <param name="absorbSpaces">Drop a space shown on top of the ligature before it, see <see cref="OxTjBuffer.AbsorbRoomlessSpace"/>.</param>
+    private static float AppendType0(
+        OxTjBuffer buffer, ReadOnlySpan<byte> text, OxFontInfo font,
+        float fsFactor, float hsFactor, float csHs, float wsHs, bool absorbSpaces)
+    {
+        float wSum = 0.0f;
+        int keptFrom = 0;
+        int offset = 0;
+        foreach ((uint code, int nbytes) in OxTextCharIter.Codes(text, font))
+        {
+            float glyphW = font.GetGlyphWidth(font.CodeToCid(code)) * fsFactor * hsFactor;
+            float w = glyphW + csHs;
+            if (nbytes == 1 && code == 32) w += wsHs;
+
+            string? letters = font.CharToUnicode(code);
+            if (absorbSpaces && letters == " " && buffer.AbsorbRoomlessSpace(w))
+            {
+                buffer.Append(text[keptFrom..offset]);
+                offset += nbytes;
+                keptFrom = offset;
+                wSum += w;
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(letters) ? letters is null : !string.IsNullOrWhiteSpace(letters))
+            {
+                buffer.NoteInk(buffer.AccumulatedWidth + wSum, glyphW);
+            }
+            if (absorbSpaces) buffer.Pullback = 0.0f;
+            int count = LetterCount(letters);
+            buffer.LigatureTail = count > 1;
+            buffer.PushLetterWidths(count, w);
+            offset += nbytes;
+            wSum += w;
+        }
+        buffer.Append(text[keptFrom..]);
+        return wSum;
+    }
+
+    /// <summary>The widths a code takes: one per letter it decodes to, and one when it decodes to nothing.</summary>
+    private static int LetterCount(string? letters)
+    {
+        if (letters is null || letters.Length <= 1) return 1;
+        int count = 0;
+        foreach (Rune _ in letters.EnumerateRunes()) count++;
+        return count;
+    }
+
+    private static bool ShowsInk(StringBuilder text, int from)
+    {
+        for (int i = from; i < text.Length; i++)
+        {
+            if (!char.IsWhiteSpace(text[i])) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The simple-font decode of one byte; returns the number of characters appended.</summary>
+    private static int AppendByte(OxTjBuffer buffer, char[] charTable, OxFontInfo font, byte b)
     {
         char c = charTable[b];
         if (c != '\0')
         {
-            sink.Append(c);
-            return Utf8ByteLen(c);
+            buffer.Unicode.Append(c);
+            return 1;
         }
 
         // '\0' in the table means a multi-character mapping, U+FFFD, or an unmapped byte.
-        string? mapped = font.CharToUnicode(b);
-        string s = mapped ?? OxTextDecoding.FallbackCharToUnicode(b);
-        if (s == "�" && !OxTextDecoding.PreserveUnmappedGlyphs)
+        string s = font.CharToUnicode(b)
+            ?? (buffer.UnmappedType3 ? "?" : OxTextDecoding.FallbackCharToUnicode(b));
+        if (s == "\uFFFD" && !OxTextDecoding.PreserveUnmappedGlyphs)
         {
             return 0;
         }
 
-        int bytes = 0;
+        int letters = 0;
         foreach (Rune r in s.EnumerateRunes())
         {
             if (r.Value >= 0x20 || r.Value == '\t' || r.Value == '\n' || r.Value == '\r')
             {
-                sink.Append(r.ToString());
-                bytes += r.Utf8SequenceLength;
+                buffer.Unicode.Append(r.ToString());
+                letters++;
             }
         }
-        return bytes;
-    }
-
-    /// <summary>Record the byte's advance, split evenly when it produced several characters.</summary>
-    private static void PushCharWidths(List<float> charWidths, float w, int charsAdded)
-    {
-        if (charsAdded == 1)
-        {
-            charWidths.Add(w);
-        }
-        else if (charsAdded > 1)
-        {
-            float perChar = w / charsAdded;
-            for (int k = 0; k < charsAdded; k++)
-            {
-                charWidths.Add(perChar);
-            }
-        }
+        return letters;
     }
 
     // ---- seam defaults and small helpers ------------------------------------------

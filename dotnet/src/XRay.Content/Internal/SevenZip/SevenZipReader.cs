@@ -42,11 +42,11 @@ internal static class SevenZipReader
     /// whole, or up to the size limit when it is larger: the files in that part are kept. The ratio limit
     /// is not applied, since a folder's ratio says nothing about any one file in it.
     /// </remarks>
-    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget, SecurityLimits? limits)
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
         var (files, streams) = Parse(bytes, budget);
 
-        var result = new ArchiveReadResult { Text = new SecurityBudget(limits ?? new SecurityLimits()) };
+        var result = new ArchiveReadResult { Text = new SecurityBudget(budget.Limits) };
         result.Info.Format = "7Z";
         foreach (var f in files)
             if (!f.IsDir) result.Info.TotalSize += f.Size;
@@ -63,8 +63,9 @@ internal static class SevenZipReader
     private static IEnumerable<KeyValuePair<string, byte[]>> ReadEntries(
         byte[] bytes, List<FileEntry> files, StreamsInfo streams, ArchiveReadResult result, ArchiveBudget budget)
     {
-        var strictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
         int listed = result.Info.FileList.Count;
+        Exception? failure = null;
+        bool decoded = false;
         int at = 0; // the next file with a stream; those take the substreams in order
         for (int f = 0; f < streams.Folders.Count; f++)
         {
@@ -72,7 +73,15 @@ internal static class SevenZipReader
             while (at < listed && !files[at].HasStream) at++;
             if (at >= listed) yield break;
 
-            byte[] data = DecodeFolder(bytes, streams, f, budget.BytesLeft, out long kept);
+            // A folder that cannot be decoded costs its own files, which a warning names.
+            byte[]? data = null;
+            long kept = 0;
+            try
+            {
+                data = DecodeFolder(bytes, streams, f, budget.BytesLeft, out kept);
+                decoded = true;
+            }
+            catch (Exception e) when (Cancel.NotCancelling) { failure = e; }
             budget.Charge(kept);
             long offset = 0;
             foreach (long size in streams.SubStreamSizes[f])
@@ -81,8 +90,12 @@ internal static class SevenZipReader
                 while (at < listed && !files[at].HasStream) at++;
                 if (at >= listed) yield break;
                 string name = files[at++].Name;
-                if (size < 0 || size > streams.Folders[f].UnpackSize - offset)
-                    throw new SevenZipException("7z file size out of range");
+                if (data is null || size < 0 || size > streams.Folders[f].UnpackSize - offset)
+                {
+                    result.Unreadable.Add(name);
+                    if (size > 0) offset += Math.Min(size, long.MaxValue - offset);
+                    continue;
+                }
                 if (offset + size > kept)
                 {
                     budget.NoteTooLarge(name);
@@ -92,14 +105,11 @@ internal static class SevenZipReader
 
                 byte[] piece = size == data.Length ? data : data.AsSpan((int)offset, (int)size).ToArray();
                 offset += size;
-                if (ArchiveConstants.IsTextFile(name) && !result.Text.Stopped)
-                {
-                    try { result.AddText(name, strictUtf8.GetString(piece)); }
-                    catch (DecoderFallbackException) { /* non-UTF-8 text file: excluded, mirrors Rust */ }
-                }
+                result.AddText(name, piece);
                 yield return new(name, piece);
             }
         }
+        if (failure is not null && !decoded) throw new SevenZipException(failure.Message);
     }
 
     private sealed record FileEntry(string Name, ulong Size, bool IsDir, bool HasStream);

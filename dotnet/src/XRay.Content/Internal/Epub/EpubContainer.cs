@@ -1,7 +1,9 @@
 // Ported from crates/xberg/src/extractors/epub/parsing.rs
 // EPUB ZIP archive and container.xml / href-resolution utilities.
 
+using XRay.Content.Core;
 using XRay.Content.Internal.Archive;
+using XRay.Content.Types;
 using System.Text;
 using System.Xml.Linq;
 
@@ -29,12 +31,12 @@ public readonly struct CanonicalHref
 internal static class EpubContainer
 {
     /// <summary>Parse container.xml to find the OPF (rootfile full-path). Mirrors `parse_container_xml`.</summary>
-    public static string ParseContainerXml(string xml)
+    public static string ParseContainerXml(string xml, SecurityLimits? limits = null)
     {
         XDocument doc;
         try
         {
-            doc = Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace);
+            doc = XmlLimits.Parse(xml, LoadOptions.PreserveWhitespace, limits);
         }
         catch (Exception e) when (Cancel.NotCancelling)
         {
@@ -54,30 +56,68 @@ internal static class EpubContainer
         throw new EpubParseException("No rootfile found in container.xml");
     }
 
-    /// <summary>Read a UTF-8 text entry from the ZIP. Throws when the entry is missing. Mirrors `read_file_from_zip`.</summary>
+    /// <summary>
+    /// A member by its path. A manifest writes its hrefs as URLs, so the path arrives decoded; a package whose
+    /// entry name holds a literal <c>%</c> needs the name as written.
+    /// </summary>
+    private static ZipPackage.ZipPart? Find(ZipPackage archive, string path) =>
+        archive.GetEntry(path) ?? archive.GetEntry(Uri.EscapeDataString(path).Replace("%2F", "/"));
+
+    /// <summary>
+    /// Read a text member in the encoding it declares. Throws when it is missing or is not text: an encrypted or
+    /// binary member must not read as replacement characters. Mirrors `read_file_from_zip`, without its ceiling of
+    /// 16 MiB a member: the limits of the package are what bounds one, by a <see cref="SecurityException"/>.
+    /// </summary>
     public static string ReadFileFromZip(ZipPackage archive, string path)
     {
-        var entry = archive.GetEntry(path);
-        if (entry is null)
-            throw new EpubParseException($"File not found in EPUB: {path}");
+        var entry = Find(archive, path) ?? throw new EpubParseException($"File not found in EPUB: {path}");
+        byte[] bytes;
+        try { bytes = entry.ReadAll(); }
+        catch (Exception e) when (e is not SecurityException && Cancel.NotCancelling) { throw new EpubParseException($"Failed to read file from EPUB: {e.Message}"); }
 
-        return entry.ReadText();
+        var decoded = SourceText.DecodeXml(bytes);
+        return decoded.Lossy
+            ? throw new EpubParseException("Failed to decode file from EPUB: the bytes are not valid text in the declared encoding")
+            : decoded.Text;
     }
 
     /// <summary>Read a binary entry from the ZIP, or an empty array if missing/unreadable.</summary>
     public static byte[] ReadBytesFromZip(ZipPackage archive, string path)
     {
-        var entry = archive.GetEntry(path);
-        if (entry is null)
-            return Array.Empty<byte>();
-        try
+        if (Find(archive, path) is not { } entry) return [];
+        try { return entry.ReadAll(); }
+        catch (Exception) when (Cancel.NotCancelling) { return []; }
+    }
+
+    /// <summary>
+    /// The members <c>META-INF/encryption.xml</c> encrypts. Font obfuscation is no encryption: a package that
+    /// lists only that reads like any other. Mirrors `parse_encrypted_members`.
+    /// </summary>
+    public static HashSet<string> EncryptedMembers(ZipPackage archive, SecurityLimits? limits, List<ProcessingWarning> warnings)
+    {
+        var encrypted = new HashSet<string>(StringComparer.Ordinal);
+        const string listing = "META-INF/encryption.xml";
+        if (archive.GetEntry(listing) is null) return encrypted;
+        XDocument doc;
+        try { doc = XmlLimits.Parse(EpubContent.NormalizeXhtml(ReadFileFromZip(archive, listing)), LoadOptions.None, limits); }
+        catch (Exception e) when (Cancel.NotCancelling)
         {
-            return entry.ReadAll();
+            warnings.Add(new ProcessingWarning
+            {
+                Source = "epub",
+                Message = $"{listing} could not be read ({e.Message}); encrypted members are not detected",
+            });
+            return encrypted;
         }
-        catch (Exception) when (Cancel.NotCancelling)
+
+        foreach (var data in doc.Descendants().Where(n => n.Name.LocalName == "EncryptedData"))
         {
-            return Array.Empty<byte>();
+            string? algorithm = data.Descendants().FirstOrDefault(n => n.Name.LocalName == "EncryptionMethod")?.Attribute("Algorithm")?.Value;
+            if (algorithm is "http://www.idpf.org/2008/embedding" or "http://ns.adobe.com/pdf/enc#RC") continue;
+            foreach (var reference in data.Descendants().Where(n => n.Name.LocalName == "CipherReference"))
+                if (reference.Attribute("URI")?.Value is { } uri && TryResolvePath("", uri, out var member, out _)) encrypted.Add(member.Path);
         }
+        return encrypted;
     }
 
     private static (string Path, string? Fragment) SplitHref(string href)
@@ -96,6 +136,8 @@ internal static class EpubContainer
         result = default;
         error = "";
         var (relativePath, fragment) = SplitHref(href);
+        // An href is a URL and an entry name is not: a colon is written `%3A`. Decoded before the path is resolved.
+        relativePath = Uri.UnescapeDataString(relativePath).Replace('\\', '/');
 
         string combined;
         if (relativePath.StartsWith('/'))

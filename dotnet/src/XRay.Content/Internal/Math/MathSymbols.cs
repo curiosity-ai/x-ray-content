@@ -81,34 +81,20 @@ internal static class MathSymbols
     /// </summary>
     private static void WrapTrailingAtom(string cmd, StringBuilder output)
     {
-        string all = output.ToString();
-        int trimmedLen = all.TrimEnd().Length;
-        string trailingWs = all[trimmedLen..];
-        string body = all[..trimmedLen];
+        int end = output.Length;
+        while (end > 0 && char.IsWhiteSpace(output[end - 1])) end--;
+        if (end == 0) return;
 
-        int atomStart;
-        int backslash = body.LastIndexOf('\\');
-        if (backslash >= 0 && backslash + 1 < body.Length && AllAsciiLetters(body, backslash + 1))
-        {
-            atomStart = backslash;
-        }
-        else if (body.Length == 0)
-        {
-            return;
-        }
-        else
-        {
-            atomStart = body.Length - 1;
-            if (char.IsLowSurrogate(body[atomStart]) && atomStart > 0) atomStart--;
-        }
+        int start = end;
+        while (start > 0 && char.IsAsciiLetter(output[start - 1])) start--;
+        if (start < end && start > 0 && output[start - 1] == '\\') start--;
+        else start = end - (end > 1 && char.IsLowSurrogate(output[end - 1]) ? 2 : 1);
 
         // Never wrap a structural character: losing the accent is better than producing an
         // unbalanced group.
-        string atom = body[atomStart..];
-        if (atom is "{" or "}" or "\\" or "^" or "_" or "&") return;
+        if (end - start == 1 && output[start] is ('{' or '}' or '\\' or '^' or '_' or '&')) return;
 
-        output.Clear();
-        output.Append(body, 0, atomStart).Append(cmd).Append('{').Append(atom).Append('}').Append(trailingWs);
+        output.Insert(end, '}').Insert(start, cmd + "{");
     }
 
     private static bool AllAsciiLetters(string s, int from)
@@ -129,6 +115,9 @@ internal static class MathSymbols
         '$' => "\\$",
         '_' => "\\_",
         '\\' => "\\backslash ",
+        // Math mode has no escape for these: raw they start a superscript or set a space.
+        '^' => "\\hat{}",
+        '~' => "\\sim ",
         _ => null,
     };
 
@@ -244,4 +233,77 @@ internal static class MathSymbols
         0x22C3 => "\\bigcup ",
         _ => null,
     };
+
+    /// <summary>
+    /// The LaTeX command of a named operator (<c>sin</c>, <c>lim</c>, <c>det</c>), and whether it takes
+    /// its under and over scripts as limits (<c>\lim_{n}</c>). Whitespace is ignored, since producers
+    /// write <c>\liminf</c> as <c>lim inf</c>.
+    /// </summary>
+    public static (string Latex, bool TakesLimits)? OperatorNameToLatex(string name)
+    {
+        if (name.Any(char.IsWhiteSpace)) name = string.Concat(name.Where(c => !char.IsWhiteSpace(c)));
+        return name switch
+        {
+            "lim" => ("\\lim", true),
+            "liminf" => ("\\liminf", true),
+            "limsup" => ("\\limsup", true),
+            "max" => ("\\max", true),
+            "min" => ("\\min", true),
+            "sup" => ("\\sup", true),
+            "inf" => ("\\inf", true),
+            "det" => ("\\det", true),
+            "gcd" => ("\\gcd", true),
+            "Pr" => ("\\Pr", true),
+            "sin" => ("\\sin", false),
+            "cos" => ("\\cos", false),
+            "tan" => ("\\tan", false),
+            "cot" => ("\\cot", false),
+            "sec" => ("\\sec", false),
+            "csc" => ("\\csc", false),
+            "arcsin" => ("\\arcsin", false),
+            "arccos" => ("\\arccos", false),
+            "arctan" => ("\\arctan", false),
+            "sinh" => ("\\sinh", false),
+            "cosh" => ("\\cosh", false),
+            "tanh" => ("\\tanh", false),
+            "coth" => ("\\coth", false),
+            "exp" => ("\\exp", false),
+            "ln" => ("\\ln", false),
+            "lg" => ("\\lg", false),
+            "log" => ("\\log", false),
+            "deg" => ("\\deg", false),
+            "dim" => ("\\dim", false),
+            "hom" => ("\\hom", false),
+            "ker" => ("\\ker", false),
+            "arg" => ("\\arg", false),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// The LaTeX of an operator whose under and over scripts are its limits: a big operator (a sum, an
+    /// integral) or a name that takes limits. TeX sets the limits of <c>\int</c> to the side, so the
+    /// integral family carries <c>\limits</c>.
+    /// </summary>
+    public static string? LimitsOperatorToLatex(string text)
+    {
+        if (OperatorNameToLatex(text) is { TakesLimits: true } named) return named.Latex;
+        if (!Rune.TryGetRuneAt(text.Length == 0 ? " " : text, 0, out var rune) || rune.Utf16SequenceLength != text.Length) return null;
+        string? latex = BigOperatorToLatex(rune)?.TrimEnd();
+        return rune.Value is >= 0x222B and <= 0x222E ? latex + "\\limits" : latex;
+    }
+
+    /// <summary>N-ary big operators (sums, products, integrals, and their logic and set variants).</summary>
+    public static string? BigOperatorToLatex(Rune rune) =>
+        rune.Value is 0x2211 or 0x220F or 0x2210 or (>= 0x222B and <= 0x222E) or (>= 0x22C0 and <= 0x22C3)
+            ? UnicodeToLatex(rune) : null;
+
+    /// <summary>Whether <paramref name="next"/> needs a space after <paramref name="latex"/>: a letter
+    /// right after a trailing control word would read as one longer command.</summary>
+    public static bool NeedsSpaceAfterLatex(string latex, string next)
+    {
+        int slash = latex.LastIndexOf('\\');
+        return slash >= 0 && slash + 1 < latex.Length && AllAsciiLetters(latex, slash + 1)
+            && Rune.TryGetRuneAt(next, 0, out var first) && Rune.IsLetter(first);
+    }
 }

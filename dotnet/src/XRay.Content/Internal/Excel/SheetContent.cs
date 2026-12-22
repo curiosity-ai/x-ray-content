@@ -112,6 +112,15 @@ internal sealed class SheetExtras
     /// <summary>Whether the sheet shows anything that is not a cell.</summary>
     public bool HasText =>
         Shapes.Count > 0 || Comments.Count > 0 || Charts.Any(c => c.Describe() is not null || c.DataTable() is not null);
+
+    /// <summary>Take out the comments and links of cells that <paramref name="visibility"/> hides.</summary>
+    public void RemoveHidden(SheetVisibility visibility)
+    {
+        bool Hides(string? cell) =>
+            cell is not null && CellReference.TryParse(cell, out int row, out int col) && visibility.Hides(row, col);
+        Comments.RemoveAll(c => Hides(c.Cell));
+        Links.RemoveAll(l => Hides(l.Cell));
+    }
 }
 
 /// <summary>
@@ -120,7 +129,8 @@ internal sealed class SheetExtras
 /// </summary>
 /// <remarks>
 /// <para>
-/// The heading and table are upstream's (<c>extractors/excel.rs</c>). The rest is this library's:
+/// The heading and table are upstream's (<c>ExcelExtractor::build_internal_document</c> in
+/// <c>extractors/excel.rs</c>). The rest is this library's:
 /// upstream puts hyperlinks and comments into a metadata string and does not read drawings, which
 /// leaves a note, a text box or a chart title out of the extracted text altogether.
 /// </para>
@@ -132,9 +142,10 @@ internal sealed class SheetExtras
 /// </remarks>
 internal static class SheetDocument
 {
-    public static InternalDocument Build(
-        IReadOnlyList<ExcelSheet> sheets, IReadOnlySet<string> hiddenSheets, SecurityBudget budget)
+    public static InternalDocument Build(ExcelWorkbook workbook, OutputFormat format, SecurityBudget budget)
     {
+        var sheets = workbook.Sheets;
+        bool plain = format.Which == OutputFormat.Kind.Plain;
         var builder = new InternalDocumentBuilder("excel");
         var pages = new List<PageContent>(sheets.Count);
         var comments = new List<(string Text, uint Page)>();
@@ -148,21 +159,22 @@ internal static class SheetDocument
             var extras = sheet.Extras;
             bool hasTable = sheet.TableCells is { Count: > 0 };
 
-            if (named && (hasTable || extras.HasText))
-                builder.PushHeading(2, sheet.Name + (hiddenSheets.Contains(sheet.Name) ? " (hidden)" : ""), null, null);
+            string mark = sheet.Hidden ? " (hidden)" : "";
+
+            if (named && (hasTable || extras.HasText)) builder.PushHeading(2, sheet.Name + mark, page, null);
 
             var content = new StringBuilder();
-            if (named) content.Append("## ").Append(EscapeSheetName(sheet.Name)).Append("\n\n");
+            if (named) content.Append("## ").Append(EscapeSheetName(sheet.Name)).Append(mark).Append("\n\n");
             var tables = new List<Table>();
 
             if (hasTable)
             {
                 var cells = sheet.TableCells!;
-                PushTable(builder, cells, page);
-                content.Append(sheet.Markdown);
-                // The page shares the document's rows, as the pages of every other format share
-                // its tables; a second copy of a million cells is only memory.
-                tables.Add(new Table { Cells = cells, Markdown = sheet.Markdown, PageNumber = page });
+                // The page shares the document's table, as the pages of every other format do; a
+                // second copy of a million cells is only memory.
+                tables.Add(PushTable(builder, cells, page, sheet.FirstRowIsHeader));
+                // The plain text of a page is rendered with the document's.
+                if (!plain) XlsxReader.AppendMarkdownTable(content, cells);
             }
 
             foreach (string shape in extras.Shapes)
@@ -213,7 +225,9 @@ internal static class SheetDocument
             pages.Add(new PageContent
             {
                 PageNumber = page,
-                Content = content.ToString(),
+                // Left empty, a plain page is rendered from its elements, and a sheet without any
+                // still has its name.
+                Content = !plain ? content.ToString() : hasTable || extras.HasText ? "" : sheet.Name + mark,
                 Tables = tables,
                 // A sheet the cell limit kept out is not blank; the warning says where it went.
                 IsBlank = !hasTable && !extras.HasText && !sheet.LeftOut,
@@ -229,16 +243,49 @@ internal static class SheetDocument
 
         var doc = builder.Build();
         doc.PrebuiltPages = pages;
+        doc.RenderPrebuiltPages = true;
+        doc.ProcessingWarnings.AddRange(workbook.Warnings);
+        doc.ProcessingWarnings.AddRange(ExternalFormulaWarnings(workbook));
+        budget.Cells.Report(doc.ProcessingWarnings, "excel");
         return doc;
     }
 
-    private static Table PushTable(InternalDocumentBuilder builder, List<List<string>> cells, uint page)
+    /// <summary>Name the cells that show a formula reaching outside the workbook, which is what one without
+    /// a saved result looks like. Rust: <c>scan_for_dde_warnings</c>.</summary>
+    private static IEnumerable<ProcessingWarning> ExternalFormulaWarnings(ExcelWorkbook workbook)
+    {
+        const int MaxWarnings = 100;
+        return workbook.Sheets
+            .Where(sheet => sheet.TableCells is not null)
+            .SelectMany(sheet => sheet.TableCells!.SelectMany((row, r) => row
+                .Select((cell, c) => (Kind: ExternalFormulaKind(cell), Column: c))
+                .Where(cell => cell.Kind is not null)
+                .Select(cell => new ProcessingWarning
+                {
+                    Source = "excel_dde_scan",
+                    Message = $"Cell [{sheet.Name}!R{r + 1}C{cell.Column + 1}] contains a {cell.Kind} formula that may reference external resources",
+                })))
+            .Take(MaxWarnings);
+    }
+
+    private static string? ExternalFormulaKind(string cell)
+    {
+        if (cell.Length == 0 || cell[0] != '=') return null;
+        if (cell.StartsWith("=DDE(", StringComparison.OrdinalIgnoreCase)) return "DDE";
+        if (cell.StartsWith("=WEBSERVICE(", StringComparison.OrdinalIgnoreCase)) return "WEBSERVICE";
+        if (cell.StartsWith("=HYPERLINK(", StringComparison.OrdinalIgnoreCase)) return "HYPERLINK";
+        return cell.StartsWith("=cmd|", StringComparison.OrdinalIgnoreCase) ? "ExternalCall" : null;
+    }
+
+    private static Table PushTable(
+        InternalDocumentBuilder builder, List<List<string>> cells, uint page, bool firstRowIsHeader = false)
     {
         var table = new Table
         {
             Cells = cells,
             Markdown = InternalDocumentBuilder.CellsToMarkdown(cells),
             PageNumber = page,
+            Columns = firstRowIsHeader ? new List<string>(cells[0]) : null,
         };
         builder.PushTable(table, page, null);
         return table;

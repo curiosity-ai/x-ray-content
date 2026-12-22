@@ -17,14 +17,14 @@ internal static class GzipReader
     /// The ratio limit is not applied: a gzip holds one file, and a log of a few megabytes compresses
     /// better than that limit allows.
     /// </remarks>
-    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget, SecurityLimits? limits)
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
         string filename = ReadGzipFilename(bytes) ?? "compressed_content";
         byte[] decompressed = Decompress(bytes, filename, budget, out bool cut);
 
         if (TarReader.IsTarArchive(decompressed))
         {
-            var tar = TarReader.Read(decompressed, budget, limits);
+            var tar = TarReader.Read(decompressed, budget);
             tar.Info.Format = "GZIP";
             return tar;
         }
@@ -40,7 +40,7 @@ internal static class GzipReader
                 FileCount = 1,
                 TotalSize = size,
             },
-            Text = new SecurityBudget(limits ?? new SecurityLimits()),
+            Text = new SecurityBudget(budget.Limits),
         };
         result.FileBytes = new[] { new KeyValuePair<string, byte[]>(filename, decompressed) };
 

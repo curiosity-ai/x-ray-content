@@ -119,6 +119,41 @@ public readonly record struct OxMatrix
         E * other.A + F * other.C + other.E,
         E * other.B + F * other.D + other.F);
 
+    /// <summary>Relative skew below which a baseline counts as horizontal (graphics_state.rs, <c>TURN_EPSILON</c>).</summary>
+    private const float TurnEpsilon = 1e-4f;
+
+    /// <summary>The length a unit step along the baseline takes under this matrix.</summary>
+    internal float AdvanceScale() => Hypot(A, B);
+
+    /// <summary>The scale across the baseline: the area scale over the advance scale.</summary>
+    internal float CrossScale()
+    {
+        float advance = AdvanceScale();
+        return advance > 0.0f ? MathF.Abs(Determinant) / advance : Hypot(C, D);
+    }
+
+    /// <summary>
+    /// How far a unit advance and a unit of font size reach on the page, from the text rendering matrix
+    /// <c>Tm × CTM</c> (§9.4.4). Ported from xberg-native-pdf <c>content/graphics_state.rs</c> (<c>Matrix::text_scales</c>).
+    /// </summary>
+    internal static (float Advance, float Cross) TextScales(in OxMatrix textMatrix, in OxMatrix ctm)
+    {
+        OxMatrix rendering = textMatrix.Multiply(ctm);
+        return (rendering.AdvanceScale(), rendering.CrossScale());
+    }
+
+    /// <summary>Whether the run keeps a horizontal baseline and slants its glyphs (synthetic italics).</summary>
+    internal static bool ShearsUprightRun(in OxMatrix textMatrix, in OxMatrix ctm)
+    {
+        if (textMatrix.TurnsBaseline() || ctm.TurnsBaseline()) return false;
+        OxMatrix rendering = textMatrix.Multiply(ctm);
+        return MathF.Abs(rendering.C) > TurnEpsilon * rendering.AdvanceScale();
+    }
+
+    private bool TurnsBaseline() => MathF.Abs(B) > TurnEpsilon * AdvanceScale();
+
+    internal static float Hypot(float x, float y) => (float)Math.Sqrt((double)x * x + (double)y * y);
+
     public OxPoint TransformPoint(float x, float y) => new(A * x + C * y + E, B * x + D * y + F);
 
     public override string ToString() => $"[{A} {B} {C} {D} {E} {F}]";

@@ -1,3 +1,4 @@
+using XRay.Content.Internal.Commonmark;
 using System.Text;
 using XRay.Content.Types;
 
@@ -151,7 +152,74 @@ public static class RenderCommon
             ? ""
             : "<h2>Annotations</h2>\n<ul>\n" + AnnotationLines(annotations, "<li><strong>", "</strong>", true) + "</ul>\n";
 
-    public static bool IsBodyElement(InternalElement elem) => elem.Layer == ContentLayer.Body;
+    public static bool IsBodyElement(InternalElement elem) =>
+        elem.Layer == ContentLayer.Body
+        || (elem.Layer is ContentLayer.Header or ContentLayer.Footer
+            && elem.Attribute(InternalElement.RetainedFurnitureAttribute) == "true");
+
+    /// <summary>
+    /// The recognised text of the picture an image element shows, unless whole-page recognition
+    /// already covers it. Port of <c>image_ocr_text</c>.
+    /// </summary>
+    internal static string? ImageOcrText(InternalDocument doc, InternalElement elem)
+    {
+        int index = (int)elem.Kind.ImageIndex;
+        if (elem.Attribute(InternalElement.SuppressImageOcrAttribute) == "true") return null;
+        return index >= 0 && index < doc.Images.Count && doc.Images[index].OcrResult?.Content is { Length: > 0 } text ? text : null;
+    }
+
+    /// <summary>
+    /// Whether an XML or SVG attribute value reads as prose rather than geometry, an identifier or a
+    /// style value: at least two alphabetic words, nothing but words and numbers, no more numbers than
+    /// words. Port of <c>is_readable_xml_attribute_value</c>.
+    /// </summary>
+    internal static bool IsReadableXmlAttributeValue(string value)
+    {
+        int words = 0, numbers = 0;
+        foreach (string token in value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token.EnumerateRunes().All(Rune.IsLetter)) words++;
+            else if (token.EnumerateRunes().All(Rune.IsNumber)) numbers++;
+            else return false;
+        }
+        return words >= 2 && numbers <= words;
+    }
+
+    /// <summary>
+    /// The text a structured renderer writes for a heading: its source label, its text and, for XML, the
+    /// attribute values that read as prose. Port of <c>heading_text_with_readable_xml_attributes</c>.
+    /// </summary>
+    internal static string HeadingText(string sourceFormat, InternalElement elem)
+    {
+        string text = elem.TextWithSourceLabel;
+        if (sourceFormat != "xml" || elem.Attributes is null) return text;
+        foreach (string value in ReadableXmlAttributeValues(elem.Attributes))
+            text += text.Length > 0 && !text.EndsWith(' ') ? " " + value : value;
+        return text;
+    }
+
+    /// <summary>The attribute values of an XML heading that read as prose, each once, by attribute name.
+    /// Port of <c>readable_xml_attribute_values</c>.</summary>
+    internal static List<string> ReadableXmlAttributeValues(Dictionary<string, string> attributes)
+    {
+        var values = new List<string>();
+        foreach (var (_, value) in attributes
+            .Where(kv => !kv.Key.StartsWith(InternalElement.InternalAttributePrefix, StringComparison.Ordinal)
+                && !IsStructuralHeadingAttribute(kv.Key))
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            if (!IsReadableXmlAttributeValue(value)) continue;
+            string normalized = string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (!values.Contains(normalized)) values.Add(normalized);
+        }
+        return values;
+    }
+
+    /// <summary>An attribute that describes the heading rather than carrying source content.</summary>
+    internal static bool IsStructuralHeadingAttribute(string key) =>
+        key.StartsWith("xmlns", StringComparison.Ordinal)
+        || key is InternalElement.StyleNameAttribute or InternalElement.ListItemSourceLabelAttribute
+            or InternalElement.SourceHeadingLevelAttribute;
 
     public static bool IsContainerEnd(InternalElement elem) => elem.Kind.IsContainerEnd;
 
@@ -197,51 +265,67 @@ public static class RenderCommon
     }
 
     /// <summary>Render a table (Table.cells) as a GFM pipe table. Matches Rust `render_table_markdown`.</summary>
-    public static string RenderTableMarkdown(IReadOnlyList<List<string>> cells)
+    public static string RenderTableMarkdown(IReadOnlyList<List<string>> cells) => RenderTableMarkdown(cells, true);
+
+    /// <summary>
+    /// Render a table as a GFM pipe table. Without a header row an empty one is written ahead of the
+    /// data, since GFM has no headerless table. Matches Rust `render_cells_markdown`.
+    /// </summary>
+    public static string RenderTableMarkdown(IReadOnlyList<List<string>> cells, bool hasHeader)
     {
         if (cells.Count == 0) return "";
         int numCols = cells.Max(r => r.Count);
         if (numCols == 0) return "";
 
         var sb = new StringBuilder();
-        var header = cells[0];
-        sb.Append('|');
-        for (int col = 0; col < numCols; col++)
-        {
-            sb.Append(' ');
-            PushEscapedPipe(sb, col < header.Count ? header[col] : "");
-            sb.Append(" |");
-        }
-        sb.Append('\n');
+        AppendRow(hasHeader ? cells[0] : new List<string>());
         sb.Append('|');
         for (int i = 0; i < numCols; i++) sb.Append(" --- |");
         sb.Append('\n');
+        for (int r = hasHeader ? 1 : 0; r < cells.Count; r++) AppendRow(cells[r]);
+        return sb.ToString();
 
-        for (int r = 1; r < cells.Count; r++)
+        void AppendRow(List<string> row)
         {
-            var row = cells[r];
             sb.Append('|');
             for (int col = 0; col < numCols; col++)
             {
                 sb.Append(' ');
-                PushEscapedPipe(sb, col < row.Count ? row[col] : "");
+                PushEscapedCell(sb, col < row.Count ? row[col] : "");
                 sb.Append(" |");
             }
             sb.Append('\n');
         }
-        return sb.ToString();
     }
 
-    private static void PushEscapedPipe(StringBuilder sb, string content)
+    /// <summary>
+    /// A table as Markdown, with its declared header row and its cell annotations. Port of
+    /// <c>table_to_markdown</c> (<c>types/tables.rs</c>).
+    /// </summary>
+    internal static string TableToMarkdown(Table table) =>
+        table.CellAnnotations is { Count: > 0 }
+            ? ComrakBridge.RenderAnnotatedTable(table)
+            : RenderTableMarkdown(table.Cells, table.HasHeader);
+
+    /// <summary>Append a cell, escaping what would end it: a pipe, and a line break, which becomes
+    /// <c>&lt;br&gt;</c>.</summary>
+    internal static void PushEscapedCell(StringBuilder sb, string content)
     {
-        if (!content.Contains('|'))
+        if (content.AsSpan().IndexOfAny('|', '\n', '\r') < 0)
         {
             sb.Append(content);
             return;
         }
-        foreach (var ch in content)
+        for (int i = 0; i < content.Length; i++)
         {
+            char ch = content[i];
             if (ch == '|') sb.Append("\\|");
+            else if (ch == '\n') sb.Append("<br>");
+            else if (ch == '\r')
+            {
+                if (i + 1 < content.Length && content[i + 1] == '\n') i++;
+                sb.Append("<br>");
+            }
             else sb.Append(ch);
         }
     }
@@ -258,7 +342,29 @@ public static class RenderCommon
         return sb.ToString();
     }
 
-    public static string RenderTableDjot(IReadOnlyList<List<string>> cells) => RenderTableMarkdown(cells);
+    /// <summary>
+    /// Render a table as a Djot pipe table: GFM's syntax, except that Djot has no line break inside a
+    /// cell and <c>&lt;br&gt;</c> would print literally, so a cell's line break becomes a space.
+    /// </summary>
+    public static string RenderTableDjot(IReadOnlyList<List<string>> cells) =>
+        RenderTableMarkdown(cells.Select(row => row.Select(FlattenLineBreaks).ToList()).ToList());
+
+    private static string FlattenLineBreaks(string cell) =>
+        cell.AsSpan().IndexOfAny('\r', '\n') < 0
+            ? cell
+            : cell.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
+
+    /// <summary>
+    /// The number of a source label that CommonMark and Djot can write as their own marker: <c>N.</c> with
+    /// up to nine digits and no leading zero. Any other label is kept as text. Port of <c>decimal_ordinal</c>.
+    /// </summary>
+    internal static int? DecimalOrdinal(string label)
+    {
+        if (label.Length is < 2 or > 10 || label[^1] != '.') return null;
+        var digits = label.AsSpan(0, label.Length - 1);
+        if (digits.IndexOfAnyExceptInRange('0', '9') >= 0 || (digits.Length > 1 && digits[0] == '0')) return null;
+        return int.Parse(digits, System.Globalization.CultureInfo.InvariantCulture);
+    }
 
     public static string NormalizeInlineText(string text)
     {
@@ -412,6 +518,7 @@ public sealed class FootnoteEntry
 {
     public string Text = "";
     public uint Number;
+    internal List<TextAnnotation> Annotations = new();
 }
 
 /// <summary>Pre-scans elements and relationships to build sequential footnote numbering.</summary>
@@ -419,15 +526,16 @@ public sealed class FootnoteCollector
 {
     private readonly Dictionary<uint, uint> _refNumbers = new();
     private readonly List<FootnoteEntry> _definitions = new();
+    private readonly Dictionary<string, uint> _anchorNumbers = new();
 
     public FootnoteCollector(InternalDocument doc)
     {
-        var defByAnchor = new Dictionary<string, (uint Idx, string Text)>();
+        var defByAnchor = new Dictionary<string, InternalElement>();
         for (int i = 0; i < doc.Elements.Count; i++)
         {
             var elem = doc.Elements[i];
             if (elem.Kind.Tag == ElementKindTag.FootnoteDefinition && elem.Anchor is not null)
-                defByAnchor[elem.Anchor] = ((uint)i, elem.Text);
+                defByAnchor[elem.Anchor] = elem;
         }
 
         var refToDefAnchor = new Dictionary<uint, string>();
@@ -473,13 +581,16 @@ public sealed class FootnoteCollector
                     {
                         number = nextNumber++;
                         anchorToNumber[anchor] = number;
-                        string text = defByAnchor.TryGetValue(anchor, out var d) ? d.Text : "";
-                        _definitions.Add(new FootnoteEntry { Text = text, Number = number });
+                        _definitions.Add(defByAnchor.TryGetValue(anchor, out var d)
+                            ? new FootnoteEntry { Text = d.Text, Annotations = d.Annotations, Number = number }
+                            : new FootnoteEntry { Number = number });
                     }
                     _refNumbers[idx] = number;
                 }
             }
         }
+
+        foreach (var (anchor, number) in anchorToNumber) _anchorNumbers[anchor] = number;
 
         // A definition that no reference points at is still authored content. `_definitions` is
         // populated only from inside the FootnoteRef loop above, so an unreferenced definition
@@ -492,11 +603,14 @@ public sealed class FootnoteCollector
             if (anchorToNumber.ContainsKey(anchor)) continue;
             uint number = nextNumber++;
             anchorToNumber[anchor] = number;
-            _definitions.Add(new FootnoteEntry { Text = elem.Text, Number = number });
+            _definitions.Add(new FootnoteEntry { Text = elem.Text, Annotations = elem.Annotations, Number = number });
         }
     }
 
     public uint? RefNumber(uint elemIndex) => _refNumbers.TryGetValue(elemIndex, out var n) ? n : null;
+
+    /// <summary>The number of the definition with this anchor, when a reference points at it.</summary>
+    internal uint? AnchorNumber(string anchor) => _anchorNumbers.TryGetValue(anchor, out var n) ? n : null;
 
     public IReadOnlyList<FootnoteEntry> Definitions => _definitions;
 }

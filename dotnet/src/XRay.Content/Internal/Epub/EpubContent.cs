@@ -3,9 +3,10 @@
 // The budget-gated text walk lives in EpubExtractor, which charges each spine document before
 // handing it here; these helpers stay budget-free so both callers share one implementation.
 
-using XRay.Content.Core;
 using XRay.Content.Internal.Archive;
 using System.Text;
+using System.Text.RegularExpressions;
+using XRay.Content.Core;
 using System.Xml.Linq;
 using XRay.Content.Internal.MathMarkup;
 using XRay.Content.Types;
@@ -19,7 +20,7 @@ internal sealed class EpubSpineDocument
     public string Xhtml { get; set; } = "";
 }
 
-internal static class EpubContent
+internal static partial class EpubContent
 {
     // Block-level elements that produce newlines before/after their content.
     private static readonly HashSet<string> BlockElements = new(StringComparer.Ordinal)
@@ -41,10 +42,15 @@ internal static class EpubContent
 
     /// <summary>Read all body documents in spine order, downgrading per-item I/O failures to warnings.</summary>
     public static (List<EpubSpineDocument> Documents, List<ProcessingWarning> Warnings) ReadBodyDocuments(
-        ZipPackage archive, EpubPackageDocument package)
+        ZipPackage archive, EpubPackageDocument package, HashSet<string> encryptedMembers, SecurityLimits? securityLimits)
     {
+        var limits = securityLimits ?? new SecurityLimits();
+        long depthLimit = Math.Min(limits.MaxXmlDepth, limits.MaxNestingDepth);
+        // One total for the whole spine: a small archive can hold far more markup than its size suggests.
+        var htmlCap = new Html.HtmlElementCap(limits);
         var documents = new List<EpubSpineDocument>();
         var warnings = new List<ProcessingWarning>();
+        int encrypted = 0;
 
         foreach (var spineItem in package.SpineItems)
         {
@@ -85,6 +91,7 @@ internal static class EpubContent
                 continue;
             }
             string filePath = resolvedPath;
+            if (encryptedMembers.Contains(filePath)) { encrypted++; continue; }
 
             // The package names its navigation documents: properties="nav" in EPUB 3,
             // <guide><reference type="toc"> in EPUB 2. Only those items are checked against the
@@ -118,6 +125,26 @@ internal static class EpubContent
             }
 
             string normalizedXhtml = NormalizeXhtml(rawXhtml);
+            // Before any parse of the member, and for one dropped below as well: each builds a tree too.
+            normalizedXhtml = htmlCap.Fit(normalizedXhtml);
+            if (normalizedXhtml.Length == 0 && htmlCap.Reached) break;
+            if (NestingDepthExceeds(normalizedXhtml, depthLimit))
+            {
+                warnings.Add(new ProcessingWarning
+                {
+                    Source = "epub",
+                    Message = $"Spine item '{filePath}' is nested deeper than {depthLimit} elements; only its plain text was kept",
+                });
+                int body = normalizedXhtml.IndexOf("<body", StringComparison.OrdinalIgnoreCase);
+                string text = StripHtmlTags(body < 0 ? normalizedXhtml : normalizedXhtml[body..]);
+                if (text.Length > 0)
+                    documents.Add(new EpubSpineDocument
+                    {
+                        FilePath = filePath,
+                        Xhtml = $"<html><body><p>{System.Security.SecurityElement.Escape(text)}</p></body></html>",
+                    });
+                continue;
+            }
             string renderXhtml = StripEmbeddedMediaElements(
                 StripSpecializedNavigationSections(StripDocumentHead(normalizedXhtml)));
 
@@ -126,13 +153,74 @@ internal static class EpubContent
 
             // A page with no text but with image markup is kept, so covers, plates and
             // fixed-layout pages reach the image pipeline instead of being dropped.
-            if (ExtractTextFromXhtml(renderXhtml).Length == 0 && !HasImageMarkup(renderXhtml))
+            string chapter = ExtractTextFromXhtml(renderXhtml, out string? parseError);
+            if (parseError is not null)
+                warnings.Add(new ProcessingWarning
+                {
+                    Source = "epub",
+                    Message = $"Spine item '{filePath}' is not well-formed XML ({parseError}); its text was recovered by stripping tags",
+                });
+            if (chapter.Length == 0 && !HasImageMarkup(renderXhtml))
                 continue;
 
             documents.Add(new EpubSpineDocument { FilePath = filePath, Xhtml = renderXhtml });
         }
 
+        if (encrypted > 0)
+            warnings.Add(new ProcessingWarning
+            {
+                Source = "epub",
+                Message = $"The EPUB is encrypted (DRM): {encrypted} of {package.SpineItems.Count} spine items are listed in META-INF/encryption.xml and were skipped",
+            });
         return (documents, warnings);
+    }
+
+    /// <summary>
+    /// Whether the elements of a well-formed document nest deeper than <paramref name="limit"/>, read off its
+    /// tags without building a tree. A document whose tags do not match is not XML and is read by stripping them.
+    /// </summary>
+    private static bool NestingDepthExceeds(string xml, long limit)
+    {
+        var open = new Stack<string>();
+        int at = 0;
+        while ((at = xml.IndexOf('<', at)) >= 0)
+        {
+            string? skipTo = string.CompareOrdinal(xml, at, "<!--", 0, 4) == 0 ? "-->"
+                : string.CompareOrdinal(xml, at, "<![CDATA[", 0, 9) == 0 ? "]]>"
+                : at + 1 < xml.Length && xml[at + 1] is '!' or '?' ? ">"
+                : null;
+            if (skipTo is not null)
+            {
+                at = xml.IndexOf(skipTo, at + 2, StringComparison.Ordinal);
+                if (at < 0) return false;
+                continue;
+            }
+
+            int end = at + 1;
+            char quote = '\0';
+            for (; end < xml.Length; end++)
+            {
+                char c = xml[end];
+                if (quote != '\0') { if (c == quote) quote = '\0'; }
+                else if (c is '"' or '\'') quote = c;
+                else if (c == '>') break;
+            }
+            if (end >= xml.Length) return false;
+
+            var tag = xml.AsSpan(at + 1, end - at - 1);
+            at = end + 1;
+            if (tag.StartsWith("/"))
+            {
+                if (!open.TryPop(out string? name) || !tag[1..].Trim().SequenceEqual(name)) return false;
+            }
+            else if (!tag.EndsWith("/"))
+            {
+                int nameEnd = tag.IndexOfAny(" \t\r\n");
+                open.Push((nameEnd < 0 ? tag : tag[..nameEnd]).ToString());
+                if (open.Count > limit) return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Follow the manifest fallback chain to the first renderable body document. Mirrors Rust.</summary>
@@ -184,10 +272,42 @@ internal static class EpubContent
     // XHTML sanitisation
     // -----------------------------------------------------------------------
 
-    /// <summary>Strip XML declaration + DOCTYPE prelude. Mirrors `normalize_xhtml`/`strip_xml_prelude`.</summary>
+    /// <summary>
+    /// A chapter as XML can read it: without its declaration and DOCTYPE, without the comments that hold a serialized
+    /// copy of an equation, and with HTML's named characters written out, which XML does not define.
+    /// Mirrors `normalize_xhtml`.
+    /// </summary>
     public static string NormalizeXhtml(string xml)
     {
-        string rest = xml.TrimStart();
+        string text = StripMathMlComments(StripXmlPrelude(xml));
+        return !text.Contains('&') ? text : NamedReference().Replace(text, static reference =>
+        {
+            if (reference.Value.ToLowerInvariant() is "&amp;" or "&lt;" or "&gt;" or "&quot;" or "&apos;") return reference.Value;
+            string decoded = System.Net.WebUtility.HtmlDecode(reference.Value);
+            return decoded == reference.Value ? decoded : decoded.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        });
+    }
+
+    [GeneratedRegex("&[A-Za-z0-9]{1,32};")] private static partial Regex NamedReference();
+
+    private static string StripMathMlComments(string xhtml)
+    {
+        if (!xhtml.Contains("mathml:", StringComparison.OrdinalIgnoreCase)) return xhtml;
+        var output = new StringBuilder(xhtml.Length);
+        int at = 0;
+        while (xhtml.IndexOf("<!--", at, StringComparison.Ordinal) is >= 0 and var start
+            && xhtml.IndexOf("-->", start + 4, StringComparison.Ordinal) is >= 0 and var end)
+        {
+            bool serialized = xhtml.AsSpan(start + 4, end - start - 4).TrimStart().StartsWith("mathml:", StringComparison.OrdinalIgnoreCase);
+            output.Append(xhtml, at, (serialized ? start : end + 3) - at);
+            at = end + 3;
+        }
+        return output.Append(xhtml, at, xhtml.Length - at).ToString();
+    }
+
+    private static string StripXmlPrelude(string xml)
+    {
+        string rest = xml.TrimStart('\uFEFF').TrimStart();
 
         while (true)
         {
@@ -633,23 +753,27 @@ internal static class EpubContent
     // -----------------------------------------------------------------------
 
     /// <summary>Extract plain text via XML tree traversal, falling back to tag stripping. Mirrors Rust.</summary>
-    public static string ExtractTextFromXhtml(string xhtml)
+    public static string ExtractTextFromXhtml(string xhtml) => ExtractTextFromXhtml(xhtml, out _);
+
+    /// <summary>The text, and why the chapter did not parse when it did not.</summary>
+    private static string ExtractTextFromXhtml(string xhtml, out string? parseError)
     {
+        parseError = null;
         string sanitized = NormalizeXhtml(xhtml);
         try
         {
-            var doc = Cancel.ParseXml(sanitized, LoadOptions.PreserveWhitespace);
+            var doc = XmlLimits.Parse(sanitized, LoadOptions.PreserveWhitespace, null);
             var output = new StringBuilder(xhtml.Length / 2);
             VisitNode(doc, output);
             string result = CollapseBlankLines(output.ToString()).Trim();
             if (result.Length > 0) return result;
         }
-        catch (Exception) when (Cancel.NotCancelling)
+        catch (Exception e) when (Cancel.NotCancelling)
         {
-            // fall through to tag stripping
+            parseError = e.Message;
         }
 
-        return StripHtmlTags(NormalizeXhtml(xhtml));
+        return StripHtmlTags(sanitized);
     }
 
     private static void VisitNode(XNode node, StringBuilder output)

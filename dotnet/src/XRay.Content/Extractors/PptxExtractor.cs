@@ -12,8 +12,8 @@ namespace XRay.Content.Extractors;
 /// </summary>
 /// <remarks>
 /// Upstream writes the slides into one Markdown (or plain) string and parses that string back into elements. This
-/// builds the elements from the slides: the round trip lost the speaker notes in Markdown, could not tell which
-/// slide a line belonged to unless the slide had a title, and took a line of text beginning "1. " for a list.
+/// builds the elements from the slides: the round trip took a line of text beginning "1. " for a list,
+/// flattened nested lists and wrote formatting as markers inside the text.
 /// </remarks>
 public sealed class PptxExtractor : IExtractor
 {
@@ -36,7 +36,7 @@ public sealed class PptxExtractor : IExtractor
     {
         bool plain = config.OutputFormat.Equals(OutputFormat.Plain);
         var result = PptxReader.Read(content, config.SecurityLimits);
-        var doc = BuildDocumentFromResult(result, mimeType, plain, config.SecurityLimits);
+        var doc = BuildDocumentFromResult(result, mimeType, plain, SecurityBudget.FromConfig(config));
         // A slide's pictures are not part of what the reader emits, so the OCR pass would find
         // nothing to read in a deck of screenshots without this.
         OcrImageSource.AddPicturesFromZip(doc, content, config, "ppt/media/");
@@ -44,9 +44,9 @@ public sealed class PptxExtractor : IExtractor
     }
 
     private static InternalDocument BuildDocumentFromResult(
-        PptxResult result, string mimeType, bool plain, SecurityLimits? limits)
+        PptxResult result, string mimeType, bool plain, SecurityBudget budget)
     {
-        var doc = BuildInternalDocument(result.Slides, plain, limits);
+        var doc = BuildInternalDocument(result, plain, budget);
         doc.MimeType = mimeType;
 
         var office = result.OfficeMetadata;
@@ -88,31 +88,67 @@ public sealed class PptxExtractor : IExtractor
             Format = new FormatMetadata { FormatType = "pptx", Payload = pptxMeta },
             Additional = additional,
         };
+        foreach (var link in result.Hyperlinks) doc.PushUri(link);
+        doc.ProcessingWarnings.AddRange(result.Warnings);
         return doc;
     }
 
-    /// <summary>The line that sets a slide's speaker notes apart from its text.</summary>
-    private const string NotesLabel = "Notes:";
-
-    /// <summary>
-    /// The slides as elements, each carrying its slide's number as its page. For plain output everything is a
-    /// paragraph, a table row included, its cells separated by tabs.
-    /// </summary>
-    private static InternalDocument BuildInternalDocument(List<PptxSlide> slides, bool plain, SecurityLimits? limits)
+    /// <summary>The slides as elements, each carrying its slide's number as its page.</summary>
+    private static InternalDocument BuildInternalDocument(PptxResult result, bool plain, SecurityBudget budget)
     {
-        var budget = new SecurityBudget(limits ?? new SecurityLimits());
+        var slides = result.Slides;
         var builder = new InternalDocumentBuilder("pptx");
         var doc = builder.Build();
+        var pages = new List<PageContent>(slides.Count);
         for (int i = 0; i < slides.Count; i++)
         {
+            Cancel.ThrowIfRequested();
             uint number = (uint)i + 1;
             int first = doc.Elements.Count;
             PushSlide(builder, slides[i], number, plain, budget);
             // The start and end of a list belong to the slide as well.
             for (int e = first; e < doc.Elements.Count; e++) doc.Elements[e].Page = number;
+            pages.Add(Page(doc, first, slides[i], number, budget));
         }
+        // A deck with no title at all is marked as slides once.
+        if (slides.Count > 0 && slides.TrueForAll(slide => slide.Title is null)) builder.PushSlide(1, null, 1);
         doc.PageCount = (uint)slides.Count;
+        doc.PrebuiltPages = pages.Count > 0 ? pages : null;
+        doc.RenderPrebuiltPages = true;
+        budget.Cells.Report(doc.ProcessingWarnings, "pptx");
         return doc;
+    }
+
+    /// <summary>
+    /// A slide is a page. Its speaker notes are on the page, not in the text of the slide, as upstream has it.
+    /// </summary>
+    private static PageContent Page(InternalDocument doc, int firstElement, PptxSlide slide, uint number, SecurityBudget budget)
+    {
+        var texts = new List<string>();
+        var tables = new List<Table>();
+        for (int e = firstElement; e < doc.Elements.Count; e++)
+        {
+            var element = doc.Elements[e];
+            if (element.Kind.Tag == ElementKindTag.Table)
+            {
+                var table = doc.Tables[(int)element.Kind.TableIndex];
+                tables.Add(table);
+                texts.Add(string.Join('\n', table.Cells.Select(row => string.Join('\t', row))));
+            }
+            else if (element.Text.Length > 0) texts.Add(element.Text);
+        }
+        string content = string.Join("\n\n", texts);
+        string notes = budget.Fit(string.Join('\n', slide.Notes.Select(line => line.Plain.Trim())));
+        return new PageContent
+        {
+            PageNumber = number,
+            Content = content,
+            Tables = tables,
+            IsBlank = content.Where(c => !char.IsWhiteSpace(c)).Take(3).Count() < 3
+                && !slide.Blocks.Exists(block => block.Kind == PptxBlockKind.Image),
+            SpeakerNotes = notes.Length > 0 ? notes : null,
+            SectionName = slide.Section,
+        };
     }
 
     private static void PushSlide(
@@ -139,17 +175,41 @@ public sealed class PptxExtractor : IExtractor
             return (kept, kept.Length == text.Length ? annotations : ContentLimit.Clip(annotations, kept));
         }
 
+        // An equation is an element of its own, ahead of the line it stood in, as upstream has it. In plain text,
+        // where nothing would mark it, one among words stays among them.
+        PptxText PushFormulas(PptxText line)
+        {
+            if (!line.Runs.Exists(run => run.IsMath)) return line;
+            if (plain && line.Runs.Count(run => run.Text.Trim().Length > 0) > 1) return line;
+            var rest = new PptxText();
+            foreach (var run in line.Runs)
+            {
+                if (run.IsMath)
+                {
+                    // An equation cut short is no equation.
+                    if (budget.Fit(run.Text).Length == run.Text.Length) builder.PushFormula(run.Text, number, null);
+                }
+                else if (rest.Runs.Count > 0 && rest.Runs[^1].Text is [.., var last] && char.IsWhiteSpace(last))
+                    rest.Runs.Add(run.With(run.Text.TrimStart()));
+                else rest.Runs.Add(run);
+            }
+            return rest;
+        }
+
         void PushLine(PptxText line)
         {
             CloseLists(0);
-            if (Fit(line) is not var (text, annotations)) return;
-            builder.PushParagraph(text, annotations, number, null);
+            line = PushFormulas(line);
+            if (line.IsBlank || Fit(line) is not var (text, annotations)) return;
+            uint index = builder.PushParagraph(text, annotations, number, null);
+            // Markdown would join bold lines in a row, taking them for one paragraph cut up. These are lines of a slide.
+            builder.SetAttribute(index, InternalElement.HardLineBreaksAttribute, "1");
         }
 
         if (slide.Title is { } title)
         {
-            if (plain) PushLine(title);
-            else if (Fit(title) is var (text, annotations))
+            title = PushFormulas(title);
+            if (!title.IsBlank && Fit(title) is var (text, annotations))
             {
                 uint heading = builder.PushHeading(2, text, number, null);
                 if (annotations.Count > 0) builder.SetAnnotations(heading, annotations);
@@ -169,7 +229,8 @@ public sealed class PptxExtractor : IExtractor
                     break;
                 case PptxBlockKind.ListItem:
                 {
-                    if (Fit(PptxReader.OneLine([block.Text])) is not var (text, annotations)) break;
+                    var item = PushFormulas(PptxReader.OneLine([block.Text]));
+                    if (item.IsBlank || Fit(item) is not var (text, annotations)) break;
                     // One list inside another for each deeper level, however many levels it skips.
                     CloseLists(block.Level);
                     if (lists.TryPeek(out uint open) && open == block.Level && ordered != block.Ordered) CloseLists(block.Level - 1);
@@ -182,17 +243,16 @@ public sealed class PptxExtractor : IExtractor
                     builder.PushListItem(text, block.Ordered, annotations, number, null);
                     break;
                 }
-                case PptxBlockKind.Table when plain:
-                    foreach (var row in block.Rows)
-                    {
-                        string text = string.Join('\t', row.Select(cell => cell.Plain.Trim())).Trim();
-                        if (text.Length > 0) PushLine(new PptxText { Runs = { new PptxRun { Text = text } } });
-                    }
-                    break;
                 case PptxBlockKind.Table:
+                {
                     CloseLists(0);
-                    builder.PushTableFromCells(block.Rows.Select(r => r.Select(ToMarkdown).ToList()).ToList(), number, null);
+                    var cells = block.Rows
+                        .Select(row => row.Select(cell => budget.Fit(plain ? cell.Plain.Trim() : ToMarkdown(cell))).ToList()).ToList();
+                    cells = budget.Cells.Fit(cells, $"a table on slide {number}");
+                    if (cells.Count == 0) break;
+                    builder.PushTableFromCells(cells, block.FirstRowIsHeader ? new List<string>(cells[0]) : null, number, null);
                     break;
+                }
                 case PptxBlockKind.Image when !plain:
                 {
                     string alt = (block.ImageDescription ?? "").Replace("\r", "").Replace('\n', ' ').Trim();
@@ -202,11 +262,6 @@ public sealed class PptxExtractor : IExtractor
             }
         }
 
-        if (slide.Notes.Count > 0)
-        {
-            PushLine(new PptxText { Runs = { new PptxRun { Text = NotesLabel } } });
-            foreach (var line in slide.Notes) PushLine(line);
-        }
         CloseLists(0);
     }
 
@@ -246,7 +301,6 @@ public sealed class PptxExtractor : IExtractor
         foreach (var run in Trim(line))
         {
             UpdateAll(run);
-            if (run.IsMath) spans.Add((sb.Length, sb.Length + run.Text.Length, AnnotationKind.InlineMath));
             sb.Append(run.Text);
         }
         UpdateAll(null);
@@ -291,7 +345,14 @@ public sealed class PptxExtractor : IExtractor
         {
             var run = runs[i];
             var text = new StringBuilder();
-            for (; i < runs.Count && (runs[i].Bold, runs[i].Italic, runs[i].Strike) == (run.Bold, run.Italic, run.Strike); i++)
+            if (run.IsMath)
+            {
+                string delimiter = run.IsDisplayMath ? "$$" : "$";
+                sb.Append(delimiter).Append(run.Text).Append(delimiter);
+                i++;
+                continue;
+            }
+            for (; i < runs.Count && !runs[i].IsMath && (runs[i].Bold, runs[i].Italic, runs[i].Strike) == (run.Bold, run.Italic, run.Strike); i++)
                 text.Append(runs[i].Text);
             string span = text.ToString(), core = span.Trim();
             string marker = (run.Strike ? "~~" : "") + (run.Italic ? "*" : "") + (run.Bold ? "**" : "");

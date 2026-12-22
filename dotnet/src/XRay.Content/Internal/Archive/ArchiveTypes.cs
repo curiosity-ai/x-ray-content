@@ -34,6 +34,9 @@ internal sealed class ArchiveReadResult
     public List<KeyValuePair<string, string>> TextContents { get; set; } = new();
     public IEnumerable<KeyValuePair<string, byte[]>> FileBytes { get; set; } = Array.Empty<KeyValuePair<string, byte[]>>();
 
+    /// <summary>Entries the listing names whose content could not be read. Complete after the walk as well.</summary>
+    public List<string> Unreadable { get; } = new();
+
     /// <summary>Bounds <see cref="TextContents"/>, which goes into the archive's own text.</summary>
     public SecurityBudget Text { get; init; } = new(new SecurityLimits());
 
@@ -52,9 +55,15 @@ internal sealed class ArchiveReadResult
 
 internal static class ArchiveConstants
 {
-    /// <summary>Common text file extensions that are extracted from archives.</summary>
+    /// <summary>The extensions of the members whose text the archive's own document carries (<c>TEXT_EXTENSIONS</c>).</summary>
     public static readonly string[] TextExtensions =
-        { ".txt", ".md", ".json", ".xml", ".html", ".csv", ".log", ".yaml", ".toml" };
+    {
+        ".txt", ".md", ".markdown", ".json", ".jsonl", ".ndjson", ".xml", ".html", ".htm", ".csv", ".tsv", ".log",
+        ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".env", ".rst", ".adoc", ".tex", ".sql",
+        ".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".java", ".kt", ".rb", ".php", ".c", ".h",
+        ".cpp", ".cc", ".hpp", ".cs", ".swift", ".sh", ".bash", ".zsh", ".ps1", ".css", ".scss", ".less", ".svg",
+        ".gitignore",
+    };
 
     public static bool IsTextFile(string path)
     {

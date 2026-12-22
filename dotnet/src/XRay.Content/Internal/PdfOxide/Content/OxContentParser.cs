@@ -18,7 +18,7 @@ using System.Globalization;
 
 namespace XRay.Content.Internal.PdfOxide.Content;
 
-internal static class OxContentParser
+internal static partial class OxContentParser
 {
     /// <summary>
     /// Default cap on operators parsed from one content stream. Bounds the cost
@@ -110,7 +110,7 @@ internal static class OxContentParser
         while (i < data.Length)
         {
             Cancel.Every(cancelTick++, 0xFF);
-            i = SkipMultispace(data, i);
+            i = SkipWhitespaceAndComments(data, i);
             if (i >= data.Length)
             {
                 break;
@@ -141,7 +141,7 @@ internal static class OxContentParser
                 // yielding their remaining good operators instead of aborting.
                 if (data.Length - i > 1)
                 {
-                    i++;
+                    i = Resync(data, i);
                 }
                 else
                 {
@@ -399,7 +399,7 @@ internal static class OxContentParser
                     }
                     else
                     {
-                        i++;
+                        i = operandStart = Resync(data, i);
                         consecutiveErrors++;
                     }
 
@@ -423,7 +423,7 @@ internal static class OxContentParser
                         }
                         else
                         {
-                            i++;
+                            i = operandStart = Resync(data, i);
                             consecutiveErrors++;
                         }
                     }
@@ -438,6 +438,12 @@ internal static class OxContentParser
                     while (i < len && depth > 0)
                     {
                         byte b = data[i];
+                        if (b == (byte)'%')
+                        {
+                            i = SkipComment(data, i);
+                            continue;
+                        }
+
                         if (b == (byte)'[')
                         {
                             depth++;
@@ -508,7 +514,7 @@ internal static class OxContentParser
         while (i < data.Length)
         {
             Cancel.Every(cancelTick++, 0xFF);
-            i = SkipMultispace(data, i);
+            i = SkipWhitespaceAndComments(data, i);
             if (i >= data.Length)
             {
                 break;
@@ -542,7 +548,7 @@ internal static class OxContentParser
 
                     if (data.Length - i > 1)
                     {
-                        i++;
+                        i = Resync(data, i);
                     }
                     else
                     {
@@ -597,7 +603,7 @@ internal static class OxContentParser
                         }
                         else if (data.Length - remaining > 1)
                         {
-                            remaining++;
+                            remaining = Resync(data, remaining);
                         }
                         else
                         {
@@ -629,66 +635,36 @@ internal static class OxContentParser
     /// tens of megabytes on graphics-heavy pages). Returning false from the
     /// handler stops parsing, mirroring the Rust handler's error return.
     /// </summary>
-    internal static void ParseAndExecuteTextOnly(byte[] data, Func<OxOperator, bool> handler)
+    /// <param name="gsSelectsFont">Whether the named ExtGState of the stream's resources sets a font.</param>
+    internal static void ParseAndExecuteTextOnly(
+        byte[] data, Func<OxOperator, bool> handler, Func<string, bool>? gsSelectsFont = null)
     {
         using var scans = FailedScans.Begin();
         // Above 256 KB the prescan locates the text-bearing regions instead of
         // walking megabytes of path/colour operators byte by byte.
-        if (data.Length > 256 * 1024)
+        if (data.Length > 256 * 1024 && PrescanTextRegions(data, gsSelectsFont) is { } prescan)
         {
-            PrescanResult? prescan = PrescanTextRegions(data);
-            if (prescan is not null)
+            for (int r = 0; r < prescan.Regions.Count; r++)
             {
-                if (prescan.Regions.Count == 0)
+                (int start, int end) = prescan.Regions[r];
+                byte[] region = Slice(data, start, end);
+                if (prescan.RegionStates is null)
                 {
-                    return;
+                    if (prescan.RegionFonts?[r] is { } font && !handler(font)) return;
+                    if (!RunTextOnly(region, handler, EffectiveMaxOperators)) return;
+                    continue;
                 }
 
-                for (int r = 0; r < prescan.Regions.Count; r++)
-                {
-                    (int start, int end) = prescan.Regions[r];
-                    if (prescan.RegionStates is null)
-                    {
-                        if (!ParseRegionTextOnly(Slice(data, start, end), handler))
-                        {
-                            return;
-                        }
-
-                        continue;
-                    }
-
-                    // Inject the graphics state the forward scan recorded, wrapped in
-                    // q/Q so one region's state cannot leak into the next.
-                    PrescanState state = prescan.RegionStates[r];
-                    if (!handler(OxOperator.SaveState.Instance))
-                    {
-                        return;
-                    }
-
-                    if (!handler(new OxOperator.Cm(state.A, state.B, state.C, state.D, state.E, state.F)))
-                    {
-                        return;
-                    }
-
-                    // BT blocks that inherit Tf from an earlier scope need it re-issued.
-                    if (state.FontName is not null && !handler(new OxOperator.Tf(state.FontName, state.FontSize)))
-                    {
-                        return;
-                    }
-
-                    if (!ParseRegionTextOnly(Slice(data, start, end), handler))
-                    {
-                        return;
-                    }
-
-                    if (!handler(OxOperator.RestoreState.Instance))
-                    {
-                        return;
-                    }
-                }
-
-                return;
+                // The state the forward scan recorded, in a q/Q pair so that one region's
+                // state cannot leak into the next.
+                if (!handler(OxOperator.SaveState.Instance)) return;
+                foreach (OxOperator op in prescan.RegionStates[r].Operators())
+                    if (!handler(op)) return;
+                if (!RunBracketed(region, handler)) return;
+                if (!handler(OxOperator.RestoreState.Instance)) return;
             }
+
+            return;
         }
 
         RunTextOnly(data, handler, EffectiveMaxOperators);
@@ -711,7 +687,7 @@ internal static class OxContentParser
         while (i < data.Length)
         {
             Cancel.Every(cancelTick++, 0xFF);
-            i = SkipMultispace(data, i);
+            i = SkipWhitespaceAndComments(data, i);
             if (i >= data.Length)
             {
                 break;
@@ -785,7 +761,7 @@ internal static class OxContentParser
                         }
                         else if (data.Length - remaining > 1)
                         {
-                            remaining++;
+                            remaining = Resync(data, remaining);
                         }
                         else
                         {
@@ -826,11 +802,7 @@ internal static class OxContentParser
         while (i < data.Length)
         {
             Cancel.Every(cancelTick3++, 0xFF);
-            while (i < data.Length && IsAsciiWhitespace(data[i]))
-            {
-                i++;
-            }
-
+            i = SkipWhitespaceAndComments(data, i);
             if (i >= data.Length)
             {
                 break;
@@ -887,7 +859,7 @@ internal static class OxContentParser
 
                     if (data.Length - i > 1)
                     {
-                        i++;
+                        i = Resync(data, i);
                     }
                     else
                     {
@@ -954,7 +926,7 @@ internal static class OxContentParser
                         }
                         else if (data.Length - remaining > 1)
                         {
-                            remaining++;
+                            remaining = Resync(data, remaining);
                         }
                         else
                         {
@@ -986,560 +958,33 @@ internal static class OxContentParser
         return true;
     }
 
-    /// <summary>Parse one prescan-identified text region.</summary>
-    private static bool ParseRegionTextOnly(byte[] region, Func<OxOperator, bool> handler) =>
-        RunTextOnly(region, handler, EffectiveMaxOperators);
-
-    // ══ Prescan ════════════════════════════════════════════════════════════
-
-    /// <summary>Graphics state captured at a BT/Do position by the forward scan.</summary>
-    private sealed class PrescanState
-    {
-        internal float A, B, C, D, E, F;
-        internal string? FontName;
-        internal float FontSize;
-    }
-
-    private sealed class PrescanResult
-    {
-        internal List<(int Start, int End)> Regions = new();
-
-        /// <summary>Null when the backward scan alone supplied full CTM context.</summary>
-        internal List<PrescanState>? RegionStates;
-    }
-
     /// <summary>
-    /// Locate text-bearing regions. When the backward scan can capture every
-    /// enclosing q/cm within 4 KB the regions stand on their own; otherwise a
-    /// forward CTM scan supplies the graphics state per region. Returns null to
-    /// tell the caller to fall back to a full scan.
+    /// Read a region between an injected q and Q: a Q of its own that would undo the injected state
+    /// ends it, and a q it leaves open is closed. False when the handler asked to stop.
     /// </summary>
-    private static PrescanResult? PrescanTextRegions(byte[] data)
+    private static bool RunBracketed(byte[] region, Func<OxOperator, bool> handler)
     {
-        int len = data.Length;
-        var textPositions = new List<int>();
-
-        for (int pos = 0; pos + 1 < len; pos++)
+        int depth = 0;
+        bool ended = false;
+        bool completed = RunTextOnly(region, op =>
         {
-            byte b = data[pos];
-            if (b != (byte)'B' && b != (byte)'D')
+            if (op is OxOperator.SaveState)
             {
-                continue;
+                depth++;
+            }
+            else if (op is OxOperator.RestoreState && depth-- == 0)
+            {
+                depth = 0;
+                ended = true;
+                return false;
             }
 
-            bool isBt = b == (byte)'B' && data[pos + 1] == (byte)'T';
-            bool isDo = b == (byte)'D' && data[pos + 1] == (byte)'o';
-            if (!isBt && !isDo)
-            {
-                continue;
-            }
-
-            bool beforeOk = pos == 0 || IsPrescanBoundary(data[pos - 1]);
-            bool afterOk = pos + 2 >= len || IsPrescanBoundary(data[pos + 2]);
-            if (beforeOk && afterOk)
-            {
-                textPositions.Add(pos);
-            }
-        }
-
-        if (textPositions.Count == 0)
-        {
-            return new PrescanResult();
-        }
-
-        // Chart/figure streams where Do dominates BT would merge regions across
-        // the whole stream, so drop the Do positions in that case.
-        int btCount = textPositions.Count(p => p + 1 < len && data[p] == (byte)'B');
-        int doCount = textPositions.Count - btCount;
-        if (doCount > 50 && doCount > btCount * 10)
-        {
-            textPositions.RemoveAll(p => !(p + 1 < len && data[p] == (byte)'B'));
-            if (textPositions.Count == 0)
-            {
-                return new PrescanResult();
-            }
-        }
-
-        var regions = new List<(int Start, int End)>();
-        bool needsForwardCtm = false;
-
-        foreach (int tp in textPositions)
-        {
-            (int regionStart, bool hitLimit) = FindRegionStart(data, tp);
-            if (hitLimit)
-            {
-                needsForwardCtm = true;
-            }
-
-            int regionEnd;
-            if (data[tp] == (byte)'B')
-            {
-                int et = FindMatchingEt(data, tp + 2);
-                regionEnd = et < 0 ? len : et;
-            }
-            else
-            {
-                regionEnd = tp + 2;
-            }
-
-            regions.Add((regionStart, Math.Min(regionEnd, len)));
-        }
-
-        if (regions.Count == 0)
-        {
-            return new PrescanResult();
-        }
-
-        if (needsForwardCtm)
-        {
-            // Some BT sat too far from the stream start for the backward scan to
-            // capture the enclosing CTM; the forward scan gets the whole state.
-            List<PrescanState>? states = ForwardScanCtm(data, textPositions);
-            if (states is null)
-            {
-                return null;
-            }
-
-            // Regions start at the BT/Do itself (not the backward-scanned q) to
-            // avoid q/Q nesting issues with the injected save/restore, but are
-            // extended over any preceding BDC/BMC and following EMC so marked
-            // content survives in tagged PDFs.
-            var indexed = new List<((int Start, int End) Region, PrescanState State)>();
-            for (int idx = 0; idx < textPositions.Count; idx++)
-            {
-                int tp = textPositions[idx];
-                int regionStart = FindPrecedingMarkedContent(data, tp);
-                int regionEnd;
-                if (data[tp] == (byte)'B')
-                {
-                    int et = FindMatchingEt(data, tp + 2);
-                    regionEnd = FindFollowingEmc(data, et < 0 ? len : et);
-                }
-                else
-                {
-                    regionEnd = tp + 2;
-                }
-
-                indexed.Add(((regionStart, Math.Min(regionEnd, len)), states[idx]));
-            }
-
-            indexed.Sort((x, y) => x.Region.Start.CompareTo(y.Region.Start));
-
-            var mergedCtm = new PrescanResult { RegionStates = new List<PrescanState>() };
-            foreach (var entry in indexed)
-            {
-                if (mergedCtm.Regions.Count > 0)
-                {
-                    (int lastStart, int lastEnd) = mergedCtm.Regions[^1];
-                    if (entry.Region.Start <= lastEnd)
-                    {
-                        // Merged — the first region's state stays authoritative.
-                        mergedCtm.Regions[^1] = (lastStart, Math.Max(lastEnd, entry.Region.End));
-                        continue;
-                    }
-                }
-
-                mergedCtm.Regions.Add(entry.Region);
-                mergedCtm.RegionStates!.Add(entry.State);
-            }
-
-            return mergedCtm;
-        }
-
-        regions.Sort((x, y) => x.Start.CompareTo(y.Start));
-        var merged = new PrescanResult();
-        foreach (var r in regions)
-        {
-            if (merged.Regions.Count > 0)
-            {
-                (int lastStart, int lastEnd) = merged.Regions[^1];
-                if (r.Start <= lastEnd)
-                {
-                    merged.Regions[^1] = (lastStart, Math.Max(lastEnd, r.End));
-                    continue;
-                }
-            }
-
-            merged.Regions.Add(r);
-        }
-
-        return merged;
-    }
-
-    /// <summary>
-    /// Track q/Q/cm/Tf across the whole stream and record the accumulated state
-    /// at each position in <paramref name="textPositions"/>. Far cheaper than a
-    /// full parse; numeric operands ride a rolling buffer so cm always has its
-    /// six floats available.
-    /// </summary>
-    private static List<PrescanState>? ForwardScanCtm(byte[] data, List<int> textPositions)
-    {
-        var results = new List<PrescanState>(textPositions.Count);
-        if (textPositions.Count == 0)
-        {
-            return results;
-        }
-
-        for (int k = 0; k < textPositions.Count; k++)
-        {
-            results.Add(new PrescanState());
-        }
-
-        // Font table indexed from the CTM stack so q/Q never clones a string.
-        var fontTable = new List<(string Name, float Size)>();
-        int? currentFontIdx = null;
-        var ctmStack = new List<(OxMatrix Ctm, int? FontIdx)>();
-        OxMatrix ctm = OxMatrix.Identity;
-
-        float[] numBuf = new float[6];
-        int numCount = 0;
-        string? lastName = null;
-
-        var sorted = new List<(int OrigIdx, int Pos)>(textPositions.Count);
-        for (int k = 0; k < textPositions.Count; k++)
-        {
-            sorted.Add((k, textPositions[k]));
-        }
-
-        sorted.Sort((x, y) => x.Pos.CompareTo(y.Pos));
-        int nextTp = 0;
-
-        int len = data.Length;
-        int i = 0;
-
-        void Record(int origIdx)
-        {
-            var state = new PrescanState { A = ctm.A, B = ctm.B, C = ctm.C, D = ctm.D, E = ctm.E, F = ctm.F };
-            if (currentFontIdx is int fi)
-            {
-                state.FontName = fontTable[fi].Name;
-                state.FontSize = fontTable[fi].Size;
-            }
-
-            results[origIdx] = state;
-        }
-
-        int cancelTick2 = 0;
-        while (i < len)
-        {
-            Cancel.Every(cancelTick2++, 0xFF);
-            while (nextTp < sorted.Count && sorted[nextTp].Pos <= i)
-            {
-                Record(sorted[nextTp].OrigIdx);
-                nextTp++;
-            }
-
-            if (nextTp >= sorted.Count)
-            {
-                break;
-            }
-
-            byte b = data[i];
-
-            if (IsAsciiWhitespace(b))
-            {
-                i++;
-                continue;
-            }
-
-            if (IsAsciiDigit(b) || b == (byte)'-' || b == (byte)'+'
-                || (b == (byte)'.' && i + 1 < len && IsAsciiDigit(data[i + 1])))
-            {
-                int start = i;
-                i++;
-                while (i < len && (IsAsciiDigit(data[i]) || data[i] == (byte)'.'))
-                {
-                    i++;
-                }
-
-                if (TryParseFloatToken(data, start, i, out float val))
-                {
-                    if (numCount < 6)
-                    {
-                        numBuf[numCount] = val;
-                        numCount++;
-                    }
-                    else
-                    {
-                        Array.Copy(numBuf, 1, numBuf, 0, 5);
-                        numBuf[5] = val;
-                    }
-                }
-
-                continue;
-            }
-
-            if (IsAsciiAlpha(b))
-            {
-                int opStart = i;
-                i++;
-                while (i < len && (IsAsciiAlpha(data[i]) || data[i] == (byte)'*' || data[i] == (byte)'\'' || data[i] == (byte)'"'))
-                {
-                    i++;
-                }
-
-                if (Matches(data, opStart, i, "BI"))
-                {
-                    // Inline-image binary data can contain q/Q/cm-shaped ASCII
-                    // that would corrupt the CTM stack, so skip the whole block
-                    // to the first whitespace-bounded EI (§8.9.7).
-                    numCount = 0;
-                    int j = i;
-                    while (j + 1 < len)
-                    {
-                        if (data[j] == (byte)'E' && data[j + 1] == (byte)'I')
-                        {
-                            bool beforeOk = j == 0 || IsAsciiWhitespace(data[j - 1]);
-                            bool afterOk = j + 2 >= len || IsAsciiWhitespace(data[j + 2])
-                                || data[j + 2] is (byte)'(' or (byte)'<' or (byte)'[' or (byte)'/' or (byte)'%';
-                            if (beforeOk && afterOk)
-                            {
-                                j += 2;
-                                break;
-                            }
-                        }
-
-                        j++;
-                    }
-
-                    i = j;
-                    continue;
-                }
-
-                if (Matches(data, opStart, i, "q"))
-                {
-                    ctmStack.Add((ctm, currentFontIdx));
-                    numCount = 0;
-                }
-                else if (Matches(data, opStart, i, "Q"))
-                {
-                    if (ctmStack.Count > 0)
-                    {
-                        (ctm, currentFontIdx) = ctmStack[^1];
-                        ctmStack.RemoveAt(ctmStack.Count - 1);
-                    }
-
-                    numCount = 0;
-                }
-                else if (Matches(data, opStart, i, "cm"))
-                {
-                    if (numCount >= 6)
-                    {
-                        int b0 = numCount - 6;
-                        var newCtm = new OxMatrix(numBuf[b0], numBuf[b0 + 1], numBuf[b0 + 2], numBuf[b0 + 3], numBuf[b0 + 4], numBuf[b0 + 5]);
-                        ctm = newCtm.Multiply(ctm);
-                    }
-
-                    numCount = 0;
-                }
-                else if (Matches(data, opStart, i, "Tf"))
-                {
-                    if (numCount >= 1 && lastName is not null)
-                    {
-                        fontTable.Add((lastName, numBuf[numCount - 1]));
-                        currentFontIdx = fontTable.Count - 1;
-                    }
-
-                    numCount = 0;
-                    lastName = null;
-                }
-                else
-                {
-                    numCount = 0;
-                }
-
-                continue;
-            }
-
-            if (b == (byte)'(')
-            {
-                i++;
-                uint depth = 1;
-                while (i < len && depth > 0)
-                {
-                    byte c = data[i];
-                    if (c == (byte)'\\')
-                    {
-                        i++;
-                    }
-                    else if (c == (byte)'(')
-                    {
-                        depth++;
-                    }
-                    else if (c == (byte)')')
-                    {
-                        depth--;
-                    }
-
-                    i++;
-                }
-
-                numCount = 0;
-                continue;
-            }
-
-            if (b == (byte)'<')
-            {
-                if (i + 1 < len && data[i + 1] == (byte)'<')
-                {
-                    i += 2;
-                    uint depth = 1;
-                    while (i + 1 < len && depth > 0)
-                    {
-                        if (data[i] == (byte)'<' && data[i + 1] == (byte)'<')
-                        {
-                            depth++;
-                            i += 2;
-                        }
-                        else if (data[i] == (byte)'>' && data[i + 1] == (byte)'>')
-                        {
-                            depth--;
-                            i += 2;
-                        }
-                        else
-                        {
-                            i++;
-                        }
-                    }
-                }
-                else
-                {
-                    i++;
-                    while (i < len && data[i] != (byte)'>')
-                    {
-                        i++;
-                    }
-
-                    if (i < len)
-                    {
-                        i++;
-                    }
-                }
-
-                numCount = 0;
-                continue;
-            }
-
-            if (b == (byte)'/')
-            {
-                int nameStart = i + 1;
-                i++;
-                while (i < len && !IsAsciiWhitespace(data[i]) && !IsNameDelimiter(data[i]))
-                {
-                    i++;
-                }
-
-                lastName = AsciiString(data, nameStart, i);
-                numCount = 0;
-                continue;
-            }
-
-            if (b == (byte)'%')
-            {
-                while (i < len && data[i] != (byte)'\n' && data[i] != (byte)'\r')
-                {
-                    i++;
-                }
-
-                continue;
-            }
-
-            i++;
-        }
-
-        while (nextTp < sorted.Count)
-        {
-            Record(sorted[nextTp].OrigIdx);
-            nextTp++;
-        }
-
-        return results;
-    }
-
-    /// <summary>
-    /// Scan backwards for the nearest unmatched q within a 4 KB window.
-    /// Returns the region start and whether the window stopped short of the
-    /// stream start — in which case enclosing q/cm operators may be missing.
-    /// </summary>
-    private static (int Start, bool HitLimit) FindRegionStart(byte[] data, int pos)
-    {
-        int scanStart = Math.Max(0, pos - 4096);
-        int qDepth = 0;
-        int bestQPos = pos;
-
-        for (int i = pos - 1; i >= scanStart; i--)
-        {
-            byte b = data[i];
-            if (b != (byte)'q' && b != (byte)'Q')
-            {
-                continue;
-            }
-
-            bool beforeOk = i == scanStart || IsAsciiWhitespace(data[i - 1])
-                || data[i - 1] is (byte)')' or (byte)'>' or (byte)']';
-            bool afterOk = i + 1 >= pos || IsAsciiWhitespace(data[i + 1])
-                || data[i + 1] is (byte)'(' or (byte)'<' or (byte)'[' or (byte)'/' or (byte)'%'
-                || IsAsciiDigit(data[i + 1]) || data[i + 1] == (byte)'-' || data[i + 1] == (byte)'.';
-
-            if (!beforeOk || !afterOk)
-            {
-                continue;
-            }
-
-            if (b == (byte)'Q')
-            {
-                qDepth++;
-            }
-            else if (qDepth > 0)
-            {
-                qDepth--;
-            }
-            else
-            {
-                bestQPos = i;
-                break;
-            }
-        }
-
-        // Complete CTM context is only guaranteed when the scan reached the very
-        // start of the data: an unmatched q inside the window may still sit under
-        // further enclosing q/cm scaling transforms.
-        return (bestQPos, scanStart > 0);
-    }
-
-    /// <summary>Position of a BDC/BMC immediately preceding <paramref name="pos"/>
-    /// (within 256 bytes), else <paramref name="pos"/>.</summary>
-    private static int FindPrecedingMarkedContent(byte[] data, int pos)
-    {
-        int scanStart = Math.Max(0, pos - 256);
-        for (int i = pos - 1; i > scanStart; i--)
-        {
-            if (data[i] != (byte)'C' || i < 2 || data[i - 2] != (byte)'B'
-                || (data[i - 1] != (byte)'D' && data[i - 1] != (byte)'M'))
-            {
-                continue;
-            }
-
-            int opStart = i - 2;
-            bool beforeOk = opStart == 0 || !IsAsciiAlphanumeric(data[opStart - 1]);
-            bool afterOk = i + 1 >= data.Length || !IsAsciiAlphanumeric(data[i + 1]);
-            if (!beforeOk || !afterOk)
-            {
-                continue;
-            }
-
-            // Back up to the start of the line so a BDC's tag and property dict
-            // ("/Span << /MCID 0 >> BDC") come along.
-            int lineStart = opStart;
-            while (lineStart > scanStart && data[lineStart - 1] != (byte)'\n' && data[lineStart - 1] != (byte)'\r')
-            {
-                lineStart--;
-            }
-
-            return lineStart;
-        }
-
-        return pos;
+            return handler(op);
+        }, EffectiveMaxOperators);
+        if (!completed && !ended) return false;
+        for (; depth > 0; depth--)
+            if (!handler(OxOperator.RestoreState.Instance)) return false;
+        return true;
     }
 
     /// <summary>Position after an EMC immediately following <paramref name="pos"/>
@@ -1602,7 +1047,7 @@ internal static class OxContentParser
 
         while (true)
         {
-            remaining = SkipMultispace(data, remaining);
+            remaining = SkipWhitespaceAndComments(data, remaining);
             if (remaining >= data.Length)
             {
                 next = remaining;
@@ -1637,48 +1082,35 @@ internal static class OxContentParser
                 return false;
             }
 
+            if (operands.Count >= MaxOperands) operands.RemoveRange(0, MaxOperands / 2);
             operands.Add(obj!);
             remaining = afterOperand;
         }
     }
 
+    /// <summary>No operator takes more operands; what an unknown one leaves behind is dropped.</summary>
+    private const int MaxOperands = 64;
+
     /// <summary>
-    /// A string, array or dictionary that is never closed is scanned to the end of the stream before the parser
-    /// steps over one byte and tries again. This counts the bytes such scans have read, and once a stream has
-    /// cost too many it is taken to end where it stopped making sense.
+    /// How many operands an operator takes. One that finds more reads the last ones (§7.8.2): the
+    /// rest were left by an operator nobody knows.
     /// </summary>
-    private static class FailedScans
+    private static int? FixedArity(string name) => name switch
     {
-        private const long MaxBytes = 32L * 1024 * 1024;
-
-        [ThreadStatic] private static long _bytes;
-
-        /// <summary>A count of its own for one stream; a form drawn from inside another restores the outer one.</summary>
-        internal static Scope Begin()
-        {
-            var scope = new Scope(_bytes);
-            _bytes = 0;
-            return scope;
-        }
-
-        /// <summary>-1, "not closed", until the budget is spent; then the end of the data.</summary>
-        internal static int Unterminated(byte[] data, int start)
-        {
-            _bytes += data.Length - start;
-            if (_bytes <= MaxBytes) return -1;
-            NoteUnreadable(data, start, insideText: false);
-            return data.Length;
-        }
-
-        internal readonly ref struct Scope(long outer)
-        {
-            public void Dispose() => _bytes = outer;
-        }
-    }
+        "cm" or "c" or "Tm" => 6,
+        "re" or "v" or "y" or "k" or "K" => 4,
+        "rg" or "RG" => 3,
+        "m" or "l" or "Td" or "TD" or "Tf" or "d" or "BDC" or "DP" => 2,
+        "w" or "J" or "j" or "M" or "i" or "Tc" or "Tw" or "Tz" or "TL" or "Ts" or "Tr" or "g" or "G" or "gs"
+            or "ri" or "cs" or "CS" or "sh" or "BMC" or "MP" => 1,
+        _ => null,
+    };
 
     /// <summary>Convert an operator name plus its operands into a typed operator.</summary>
     private static OxOperator BuildOperator(string name, List<OxOperand> operands)
     {
+        if (FixedArity(name) is { } arity && operands.Count > arity) operands.RemoveRange(0, operands.Count - arity);
+
         switch (name)
         {
             // Text positioning
@@ -1756,7 +1188,7 @@ internal static class OxContentParser
             case "y":
                 return new OxOperator.CurveToY(Number(operands, 0, 0f), Number(operands, 1, 0f), Number(operands, 2, 0f), Number(operands, 3, 0f));
             case "h": return OxOperator.ClosePath.Instance;
-            case "re":
+            case "re" when operands.Count == 4 && operands.TrueForAll(o => o.AsNumber is not null):
                 return new OxOperator.Rectangle(Number(operands, 0, 0f), Number(operands, 1, 0f), Number(operands, 2, 0f), Number(operands, 3, 0f));
             case "S": return OxOperator.Stroke.Instance;
             case "f":
@@ -1885,7 +1317,7 @@ internal static class OxContentParser
 
         while (true)
         {
-            remaining = SkipMultispace(data, remaining);
+            remaining = SkipWhitespaceAndComments(data, remaining);
             if (remaining >= data.Length)
             {
                 return false;
@@ -1905,7 +1337,7 @@ internal static class OxContentParser
                 return false;
             }
 
-            remaining = SkipMultispace(data, afterKey);
+            remaining = SkipWhitespaceAndComments(data, afterKey);
             if (!TryParseOperand(data, remaining, out int afterValue, out OxOperand? value))
             {
                 return false;
@@ -2067,7 +1499,7 @@ internal static class OxContentParser
 
             if (b == (byte)'/')
             {
-                (string name, int end) = ParseNameFast(data, pos);
+                (string name, int end) = ParseNameWithEscapes(data, pos);
                 if (opCount < 8)
                 {
                     operands[opCount] = new FastOperand { Kind = FastKind.Name, Name = name };
@@ -2112,6 +1544,14 @@ internal static class OxContentParser
             }
 
             string opName = AsciiString(data, opStart, pos);
+            if (opCount == operands.Length) return false; // more than any operator takes
+            if (FixedArity(opName) is { } arity && opCount > arity)
+            {
+                Array.Copy(operands, opCount - arity, operands, 0, arity);
+                Array.Clear(operands, arity, opCount - arity);
+                opCount = arity;
+            }
+
             op = BuildFastOperator(opName, operands, opCount);
             if (op is null)
             {
@@ -2244,6 +1684,13 @@ internal static class OxContentParser
 
     private static bool TryParseLiteralStringFast(byte[] data, int start, out byte[]? value, out int end)
     {
+        if (FailedScans.IsUnterminated(data, start))
+        {
+            value = null;
+            end = start;
+            return false;
+        }
+
         int i = start + 1;
         uint depth = 1;
 
@@ -2422,11 +1869,7 @@ internal static class OxContentParser
 
         while (true)
         {
-            while (i < data.Length && IsWhitespace(data[i]))
-            {
-                i++;
-            }
-
+            i = SkipWhitespaceAndComments(data, i);
             if (i >= data.Length)
             {
                 elements = null;
@@ -2483,23 +1926,6 @@ internal static class OxContentParser
                 i++; // unknown token inside the array
             }
         }
-    }
-
-    /// <summary>
-    /// Read a /Name at the byte level. Unlike the generic operand reader this
-    /// does not decode #XX escapes — matching the Rust fast path, whose output
-    /// feeds resource lookups that use the same raw spelling.
-    /// </summary>
-    private static (string Name, int End) ParseNameFast(byte[] data, int start)
-    {
-        int i = start + 1;
-        int nameStart = i;
-        while (i < data.Length && !IsWhitespaceOrDelimiter(data[i]))
-        {
-            i++;
-        }
-
-        return (Latin1String(data, nameStart, i), i);
     }
 
     // ══ Graphics-region scanner ════════════════════════════════════════════
@@ -2742,7 +2168,7 @@ internal static class OxContentParser
                     }
                     else
                     {
-                        i++;
+                        i = operandStart = Resync(data, i);
                         consecutiveErrors++;
                     }
 
@@ -2761,7 +2187,7 @@ internal static class OxContentParser
                     }
                     else
                     {
-                        i++;
+                        i = operandStart = Resync(data, i);
                         consecutiveErrors++;
                     }
 
@@ -2778,7 +2204,7 @@ internal static class OxContentParser
                     }
                     else
                     {
-                        i++;
+                        i = operandStart = Resync(data, i);
                         consecutiveErrors++;
                     }
 
@@ -2907,47 +2333,25 @@ internal static class OxContentParser
                 }
             }
 
-            // Strings can contain "ET" — step over them so it is not mistaken
+            // Strings and comments can contain "ET" — step over them so it is not mistaken
             // for the operator.
-            if (data[i] == (byte)'(')
+            if (data[i] == (byte)'%')
             {
-                i++;
-                int depth = 1;
-                while (i < data.Length && depth > 0)
-                {
-                    byte b = data[i];
-                    if (b == (byte)'(')
-                    {
-                        depth++;
-                    }
-                    else if (b == (byte)')')
-                    {
-                        depth--;
-                    }
-                    else if (b == (byte)'\\')
-                    {
-                        i++;
-                    }
-
-                    i++;
-                }
-
+                i = SkipComment(data, i);
                 continue;
             }
 
-            if (data[i] == (byte)'<' && (i + 1 >= data.Length || data[i + 1] != (byte)'<'))
+            if (StartsWith(data, i, "<<"))
             {
-                i++;
-                while (i < data.Length && data[i] != (byte)'>')
-                {
-                    i++;
-                }
+                i += 2;
+                continue;
+            }
 
-                if (i < data.Length)
-                {
-                    i++;
-                }
-
+            if (data[i] is (byte)'(' or (byte)'<')
+            {
+                int end = data[i] == (byte)'(' ? SkipLiteralStringRaw(data, i) : SkipHexStringRaw(data, i);
+                if (end < 0) end = RecoveryEnd(data, i);
+                i = end < 0 ? data.Length : end;
                 continue;
             }
 
@@ -2961,6 +2365,7 @@ internal static class OxContentParser
 
     private static int SkipLiteralStringRaw(byte[] data, int i)
     {
+        if (FailedScans.IsUnterminated(data, i)) return -1;
         int start = i;
         i++; // past '('
         uint depth = 1;
@@ -2992,6 +2397,7 @@ internal static class OxContentParser
 
     private static int SkipHexStringRaw(byte[] data, int i)
     {
+        if (FailedScans.IsUnterminated(data, i)) return -1;
         int start = i;
         i++; // past '<'
         while (i < data.Length)
@@ -3020,13 +2426,18 @@ internal static class OxContentParser
 
     private static int SkipArrayRaw(byte[] data, int i)
     {
+        if (FailedScans.IsUnterminated(data, i)) return -1;
         int start = i;
         int pos = i + 1; // past '['
         uint depth = 1;
         while (pos < data.Length && depth > 0)
         {
             byte b = data[pos];
-            if (b == (byte)'[')
+            if (b == (byte)'%')
+            {
+                pos = SkipComment(data, pos);
+            }
+            else if (b == (byte)'[')
             {
                 depth++;
                 pos++;
@@ -3109,6 +2520,7 @@ internal static class OxContentParser
 
     private static int SkipDictRaw(byte[] data, int i)
     {
+        if (FailedScans.IsUnterminated(data, i)) return -1;
         int start = i;
         int pos = i + 2; // past '<<'
         uint depth = 1;
@@ -3123,6 +2535,10 @@ internal static class OxContentParser
             {
                 depth--;
                 pos += 2;
+            }
+            else if (data[pos] == (byte)'%')
+            {
+                pos = SkipComment(data, pos);
             }
             else if (data[pos] == (byte)'(')
             {
@@ -3779,39 +3195,30 @@ internal static class OxContentParser
 
     /// <summary>
     /// Read the first <paramref name="count"/> whitespace-separated floats from
-    /// a raw operand run. Extra tokens beyond the requested count are ignored;
+    /// a raw operand run. Tokens before the last ones it takes are ignored;
     /// a missing or unparseable one fails the whole read.
     /// </summary>
     private static bool ParseFloats(byte[] data, int start, int end, int count, out float[] values)
     {
         values = new float[count];
-        int i = start;
-        int produced = 0;
-
-        while (produced < count)
+        int i = end;
+        for (int k = count - 1; k >= 0; k--)
         {
-            while (i < end && IsSplitWhitespace(data[i]))
+            while (i > start && IsSplitWhitespace(data[i - 1]))
             {
-                i++;
+                i--;
             }
 
-            if (i >= end)
+            int tokenEnd = i;
+            while (i > start && !IsSplitWhitespace(data[i - 1]))
             {
-                return false;
+                i--;
             }
 
-            int tokenStart = i;
-            while (i < end && !IsSplitWhitespace(data[i]))
-            {
-                i++;
-            }
-
-            if (!TryParseFloatToken(data, tokenStart, i, out values[produced]))
+            if (i == tokenEnd || !TryParseFloatToken(data, i, tokenEnd, out values[k]))
             {
                 return false;
             }
-
-            produced++;
         }
 
         return true;

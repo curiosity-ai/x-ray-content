@@ -18,8 +18,24 @@ internal sealed class PptSlide
     /// <summary>The slide's other texts, one per shape, in drawing order.</summary>
     public List<string> Texts = new();
 
+    /// <summary>Its tables, whose cells are not in <see cref="Texts"/>.</summary>
+    public List<List<List<string>>> Tables = new();
+
     /// <summary>The text of the slide's speaker notes page.</summary>
     public string? Notes;
+}
+
+/// <summary>What of a <c>PowerPoint Document</c> stream is current, for a reader of its other objects.</summary>
+internal sealed class PptLive
+{
+    /// <summary>Slide number by the offset of its container.</summary>
+    public Dictionary<int, uint> NumberByOffset { get; } = new();
+
+    /// <summary>Stream offset of each persistent object, from the newest save that wrote it.</summary>
+    public Dictionary<uint, uint> Offsets { get; init; } = new();
+
+    /// <summary>The bounds of the current document container's content.</summary>
+    public (int Start, int End) Document { get; init; }
 }
 
 /// <summary>
@@ -47,7 +63,7 @@ internal sealed class PptSlide
 internal sealed class PptReader
 {
     private const int RtDocument = 0x03E8;
-    private const int RtSlide = 0x03EE;
+    public const int RtSlide = 0x03EE;
     private const int RtNotes = 0x03F0;
     private const int RtNotesAtom = 0x03F1;
     private const int RtSlidePersistAtom = 0x03F3;
@@ -65,6 +81,8 @@ internal sealed class PptReader
     private const int RtArtDrawing = 0xF002;
     private const int RtArtGroup = 0xF003;
     private const int RtArtShape = 0xF004;
+    private const int RtArtShapeRecord = 0xF00A;
+    private const int RtArtChildAnchor = 0xF00F;
     private const int RtArtProperties = 0xF00B;
     private const int RtArtClientTextbox = 0xF00D;
     private const int RtArtClientData = 0xF011;
@@ -91,21 +109,27 @@ internal sealed class PptReader
     /// <summary>Nesting of group shapes followed inside a drawing.</summary>
     private const int MaxDepth = 64;
 
+    /// <summary>Cells of a table drawn as shapes; a larger one is read as the shapes it is.</summary>
+    private const int MaxTableCells = 10_000;
+
     private const string TruncatedWarning =
         "Record stream ended with a truncated record; the remaining presentation content was not extracted";
 
     private readonly byte[] _data;
     private readonly List<string> _warnings = new();
+    private PptLive? _live;
     private int _records;
 
     private PptReader(byte[] data) => _data = data;
 
     /// <summary>Read the slides; problems that cost some of the text are added to <paramref name="warnings"/>.</summary>
-    public static List<PptSlide> Read(byte[] document, byte[]? currentUser, out List<string> warnings)
+    /// <param name="live">What is current, or null when the file does not say and the stream was read in its own order.</param>
+    public static List<PptSlide> Read(byte[] document, byte[]? currentUser, out PptLive? live, out List<string> warnings)
     {
         var reader = new PptReader(document);
         var slides = reader.ReadSlides(currentUser ?? Array.Empty<byte>());
         warnings = reader._warnings;
+        live = reader._live;
         return slides;
     }
 
@@ -184,17 +208,13 @@ internal sealed class PptReader
 
         long newestEdit = currentUser.Length >= 20
             ? BinaryPrimitives.ReadUInt32LittleEndian(currentUser.AsSpan(16))
-            : -1;
-        if (RecordAt(newestEdit, _data.Length) is not { Type: RtUserEditAtom })
-            newestEdit = topLevel.FindLast(r => r.Type == RtUserEditAtom) is { Type: RtUserEditAtom } last
-                ? last.Offset
-                : -1;
+            : topLevel.FindLast(r => r.Type == RtUserEditAtom) is { Type: RtUserEditAtom } last ? last.Offset : -1;
 
-        return ReadLiveSlides(newestEdit) ?? ReadSlidesInStreamOrder(topLevel);
+        return ReadLiveSlides(newestEdit, topLevel) ?? ReadSlidesInStreamOrder(topLevel);
     }
 
     /// <summary>The slides the newest save names, or null when the file does not say which those are.</summary>
-    private List<PptSlide>? ReadLiveSlides(long newestEdit)
+    private List<PptSlide>? ReadLiveSlides(long newestEdit, List<Record> topLevel)
     {
         var persist = new Dictionary<uint, uint>();
         var directories = new HashSet<uint>();
@@ -221,20 +241,25 @@ internal sealed class PptReader
         if (entries.Count == 0) return null;
 
         var slides = new List<PptSlide>(entries.Count);
+        var live = new PptLive { Offsets = persist, Document = (document.Start, document.End) };
         var read = new HashSet<int>(); // each container is one slide's, so a list cannot repeat the work
         foreach (var entry in entries)
         {
             var container = LiveRecord(persist, entry.PersistId, RtSlide);
             if (container is { } found && !read.Add(found.Offset)) container = null;
             slides.Add(BuildSlide((uint)slides.Count + 1, container, entry.Outline));
+            if (container is { } own) live.NumberByOffset[own.Offset] = slides[^1].Number;
         }
         if (read.Count == 0) return null;
+        _live = live;
 
         var notesPages = ReadList(document, NotesList)
             .Select(entry => LiveRecord(persist, entry.PersistId, RtNotes))
             .OfType<Record>()
-            .Distinct();
-        AttachNotes(slides, entries, notesPages);
+            .Distinct()
+            .ToList();
+        // Without a list, a page still names its slide.
+        AttachNotes(slides, entries, notesPages.Count > 0 ? notesPages : topLevel.Where(r => r.Type == RtNotes));
         return slides;
     }
 
@@ -361,21 +386,25 @@ internal sealed class PptReader
         Cancel.ThrowIfRequested();
         var blocks = new List<TextBlock>();
         var shown = new bool[outline.Count];
-        if (container is { } slide)
-        {
-            foreach (var child in Children(slide.Start, slide.End))
-                if (child.Type == RtDrawing) CollectShapes(child, outline, shown, blocks, notesPage: false, 0);
-        }
+        var result = new PptSlide { Number = number };
+        if (container is { } slide) CollectPage(slide, outline, shown, blocks, result.Tables);
 
         // A block no shape names is text of the slide all the same, unless a shape holds its own copy. It is
-        // placeholder text, so it goes where the placeholders do, ahead of the text boxes.
-        var held = blocks.Select(b => b.Text).ToHashSet(StringComparer.Ordinal);
-        var unplaced = outline
-            .Where((block, i) => !shown[i] && block.Text.Length > 0 && !held.Contains(block.Text))
-            .ToList();
+        // placeholder text, so it goes where the placeholders do, ahead of the text boxes. A title a shape draws
+        // as ordinary text is taken out of it, being the title.
+        var unplaced = new List<TextBlock>();
+        for (int i = 0; i < outline.Count; i++)
+        {
+            if (shown[i] || outline[i].Text.Length == 0) continue;
+            int at = -1;
+            int holder = blocks.FindIndex(block => (at = LinesAt(block.Text, outline[i].Text)) >= 0);
+            if (holder >= 0 && !outline[i].IsTitle) continue;
+            if (holder >= 0)
+                blocks[holder] = blocks[holder] with { Text = blocks[holder].Text.Remove(at, outline[i].Text.Length).Trim('\n') };
+            unplaced.Add(outline[i]);
+        }
         blocks.InsertRange(0, unplaced);
 
-        var result = new PptSlide { Number = number };
         int title = blocks.FindIndex(b => b.IsTitle && b.Text.Trim().Length > 0);
         for (int i = 0; i < blocks.Count; i++)
         {
@@ -385,12 +414,108 @@ internal sealed class PptReader
         return result;
     }
 
+    /// <summary>Where a text stands in another as whole lines, or -1.</summary>
+    private static int LinesAt(string text, string lines)
+    {
+        for (int at = 0; (at = text.IndexOf(lines, at, StringComparison.Ordinal)) >= 0; at++)
+        {
+            int end = at + lines.Length;
+            if ((at == 0 || text[at - 1] == '\n') && (end == text.Length || text[end] == '\n')) return at;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// The texts and tables of a slide, or of a notes page when <paramref name="tables"/> is null: those of its
+    /// drawing, and what a writer put straight into the page.
+    /// </summary>
+    private void CollectPage(
+        Record page, List<TextBlock> outline, bool[] shown, List<TextBlock> blocks, List<List<List<string>>>? tables)
+    {
+        uint? textType = null;
+        foreach (var child in Children(page.Start, page.End))
+        {
+            if (child.Type is RtDrawing or RtArtDrawing) CollectShapes(child, outline, shown, blocks, tables, 0);
+            else if (child.Type == RtArtGroup) CollectGroup(child, outline, shown, blocks, tables, 0);
+            else if (child.Type == RtArtShape) CollectShapeText(child, outline, shown, blocks, tables is null);
+            else AddTextRecord(child, blocks, ref textType);
+        }
+    }
+
+    private void CollectGroup(
+        Record group, List<TextBlock> outline, bool[] shown, List<TextBlock> blocks, List<List<List<string>>>? tables, int depth)
+    {
+        if (tables is null || ReadTable(group, outline, shown) is not { } table)
+            CollectShapes(group, outline, shown, blocks, tables, depth + 1);
+        else if (table.Count > 0) tables.Add(table);
+    }
+
+    /// <summary>
+    /// The table a group of shapes draws, or null when it is none or not all of its text is in a cell. A table's
+    /// own shape carries table properties and there is one text shape per cell, in any order, so the grid is
+    /// rebuilt from their positions: every left edge starts a column, every top edge a row. Columns and rows
+    /// without text go.
+    /// </summary>
+    private List<List<string>>? ReadTable(Record group, List<TextBlock> outline, bool[] shown)
+    {
+        const int tableProperties = 0x039F, lineShape = 20;
+
+        if (OfficeArt.RecordAt(_data, group.Start, group.End) is not { Type: RtArtShape } own
+            || OfficeArt.ShapeProperty(_data, own, tableProperties) is null)
+            return null;
+
+        var cells = new List<(int Left, int Top, string Text)>();
+        var shownBefore = (bool[])shown.Clone();
+        foreach (var shape in Children(own.End, group.End))
+        {
+            if (shape.Type != RtArtShape) continue;
+            var texts = new List<TextBlock>();
+            CollectShapeText(shape, outline, shown, texts, notesPage: false);
+            string text = string.Join(' ', texts.SelectMany(block =>
+                block.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+
+            Record? anchor = null;
+            bool isLine = false;
+            foreach (var record in Children(shape.Start, shape.End))
+            {
+                if (record is { Type: RtArtChildAnchor, Length: >= 16 }) anchor ??= record;
+                isLine |= record is { Type: RtArtShapeRecord, Instance: lineShape };
+            }
+            int Edge(int i) => (int)U32(anchor!.Value.Start + 4 * i);
+            if (!isLine && anchor is not null && Edge(2) > Edge(0) && Edge(3) > Edge(1) && cells.Count < MaxTableCells)
+                cells.Add((Edge(0), Edge(1), text));
+            else if (text.Length > 0 && !isLine)
+            {
+                cells.Clear();
+                break;
+            }
+        }
+
+        var columns = cells.Select(cell => cell.Left).Distinct().Order().ToList();
+        var rows = cells.Select(cell => cell.Top).Distinct().Order().ToList();
+        if (cells.Count == 0 || (long)columns.Count * rows.Count > MaxTableCells)
+        {
+            // Its shapes are read as any other's.
+            shownBefore.CopyTo(shown, 0);
+            return null;
+        }
+        var grid = rows.Select(_ => columns.Select(_ => "").ToList()).ToList();
+        foreach (var (left, top, text) in cells)
+        {
+            var row = grid[rows.BinarySearch(top)];
+            int column = columns.BinarySearch(left);
+            row[column] = row[column].Length == 0 ? text : text.Length == 0 ? row[column] : row[column] + " " + text;
+        }
+        var kept = Enumerable.Range(0, columns.Count).Where(c => grid.Exists(row => row[c].Length > 0)).ToList();
+        return grid.Where(row => row.Exists(text => text.Length > 0)).Select(row => kept.Select(c => row[c]).ToList()).ToList();
+    }
+
     /// <summary>
     /// Collect the texts of a drawing's shapes. Only the records that can hold a shape are entered: what else a
     /// slide holds may be flagged as a container without being one.
     /// </summary>
     private void CollectShapes(
-        Record container, List<TextBlock> outline, bool[] shown, List<TextBlock> blocks, bool notesPage, int depth)
+        Record container, List<TextBlock> outline, bool[] shown, List<TextBlock> blocks, List<List<List<string>>>? tables, int depth)
     {
         if (depth > MaxDepth)
         {
@@ -399,10 +524,9 @@ internal sealed class PptReader
         }
         foreach (var child in Children(container.Start, container.End))
         {
-            if (child.Type is RtArtDrawing or RtArtGroup)
-                CollectShapes(child, outline, shown, blocks, notesPage, depth + 1);
-            else if (child.Type == RtArtShape)
-                CollectShapeText(child, outline, shown, blocks, notesPage);
+            if (child.Type == RtArtDrawing) CollectShapes(child, outline, shown, blocks, tables, depth + 1);
+            else if (child.Type == RtArtGroup) CollectGroup(child, outline, shown, blocks, tables, depth);
+            else if (child.Type == RtArtShape) CollectShapeText(child, outline, shown, blocks, tables is null);
         }
     }
 
@@ -485,9 +609,8 @@ internal sealed class PptReader
             foreach (var child in Children(page.Start, page.End))
             {
                 if (child is { Type: RtNotesAtom, Length: >= 4 }) slideId = U32(child.Start);
-                else if (child.Type == RtDrawing)
-                    CollectShapes(child, new List<TextBlock>(), Array.Empty<bool>(), blocks, notesPage: true, 0);
             }
+            CollectPage(page, new List<TextBlock>(), Array.Empty<bool>(), blocks, tables: null);
             slideById.TryGetValue(slideId, out var slide);
             if (entries.Count == 0 && slideId != NotesMasterSlideId && ordinal < slides.Count) slide = slides[ordinal++];
             if (slide is null) continue;

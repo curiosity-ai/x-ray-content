@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>XRay.Content</RootNamespace>
     <AssemblyName>XRay.Content</AssemblyName>
 
@@ -37,7 +37,7 @@
          X-Ray.Psd and overridden the same way (-p:XRayCgmVersion). -->
     <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9777</XRayCgmVersion>
     <!-- The NanoOCR version the OCR pass builds against (published from curiosity-ai/nano-ocr). -->
-    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9637</NanoOcrVersion>
+    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9638</NanoOcrVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -65,8 +65,7 @@
          package pulls only the Win32 and macOS natives, and the versions arriving transitively
          (PaddleOCR 3.119.0, PDFtoImage 4.150.1) do not satisfy it. -->
     <PackageReference Include="SkiaSharp" Version="4.153.1" />
-    <PackageReference Include="System.Numerics.Tensors" Version="10.0.14" />
-    <PackageReference Include="System.Text.Encoding.CodePages" Version="10.0.14" />
+    <PackageReference Include="System.Numerics.Tensors" Version="11.0.0" />
     <!-- PSD/PSB structure and text; see XRayPsdVersion above. -->
     <PackageReference Include="X-Ray.Psd" Version="$(XRayPsdVersion)" />
     <!-- CGM text and structures; see XRayCgmVersion above. -->
@@ -87,8 +86,8 @@
          version, or points OcrOptions.NanoOcrModelDirectory at a model folder. Like PaddleOCR it loads
          only once a caller turns OCR on. -->
     <PackageReference Include="NanoOCR" Version="$(NanoOcrVersion)" />
-    <PackageReference Include="PaddleOCR" Version="26.9.5517" />
-    <PackageReference Include="PaddleOCR.Pdf" Version="26.9.5517" />
+    <PackageReference Include="PaddleOCR" Version="26.12.9819" />
+    <PackageReference Include="PaddleOCR.Pdf" Version="26.12.9819" />
   </ItemGroup>
 
 </Project>

@@ -77,7 +77,57 @@ internal sealed partial class OxFontInfo
 
         OxStd14Flags std14 = _std14Memo.Value;
         if (std14.IsCourier) return 600.0f; // monospace
+        if (PunctuationWidth(std14, (byte)charCode) is { } punctuation) return punctuation;
+        if (DecodesToSpacingAccent((byte)charCode)) return 333.0f;
         return OxStd14.Width(std14, std14.IsTimes, std14.IsBold, (byte)charCode);
+    }
+
+    /// <summary>Whether the widths come from the built-in Standard-14 metrics.</summary>
+    public bool HasStandardFontMetrics()
+    {
+        if (!_std14MemoInit)
+        {
+            _std14MemoInit = true;
+            _std14Memo = ClassifyStd14();
+        }
+        return _std14Memo is not null;
+    }
+
+    /// <summary>Every spacing accent of the Standard-14 text fonts is 333 wide (Adobe Core 14 AFM).</summary>
+    private bool DecodesToSpacingAccent(byte code)
+    {
+        const string Accents = "\u0060\u00B4\u00A8\u00AF\u00B8\u02C6\u02DC\u02DA\u02D8\u02D9\u02DD\u02DB\u02C7";
+        if (Encoding.IsCustom) return Encoding.Map!.TryGetValue(code, out char c) && Accents.Contains(c);
+        if (!Encoding.IsStandard) return false;
+        string name = Encoding.Name!;
+        if (code <= 126 && !(code == 96 && name == "MacRomanEncoding")) return false;
+        return OxFontTables.StandardEncodingLookup(name, code) is { Length: 1 } s && Accents.Contains(s[0]);
+    }
+
+    /// <summary>
+    /// Dashes, quotation marks, the ellipsis and the bullet, whose codes depend on the encoding
+    /// (<c>font_dict.rs</c>, <c>winansi_punctuation_width</c>).
+    /// </summary>
+    private float? PunctuationWidth(OxStd14Flags std14, byte code)
+    {
+        if (!Encoding.IsStandard) return null;
+        bool times = std14.IsTimes, bold = std14.IsBold, italic = std14.IsItalic || std14.IsBoldItalic;
+        float endash = times ? 500.0f : 556.0f;
+        float emdash = times && italic && !bold ? 889.0f : 1000.0f;
+        float quotedbl = times ? (bold ? 500.0f : italic ? 556.0f : 444.0f) : bold ? 500.0f : 333.0f;
+        return (Encoding.Name, code) switch
+        {
+            ("WinAnsiEncoding", 150) or ("StandardEncoding", 177) => endash,
+            ("WinAnsiEncoding", 151 or 133) or ("StandardEncoding", 208 or 188) => emdash,
+            ("WinAnsiEncoding", 149) or ("StandardEncoding", 183) => 350.0f,
+            ("WinAnsiEncoding", 145 or 146) => times ? 333.0f : bold ? 278.0f : 222.0f,
+            ("WinAnsiEncoding", 147 or 148) or ("StandardEncoding", 170 or 186) => quotedbl,
+            ("WinAnsiEncoding", 39) => times
+                ? (bold ? 278.0f : italic ? 214.0f : 180.0f)
+                : bold ? 238.0f : 191.0f,
+            ("WinAnsiEncoding", 96) => 333.0f,
+            _ => null,
+        };
     }
 
     /// <summary>
@@ -147,7 +197,17 @@ internal sealed partial class OxFontInfo
             return 250.0f;
         }
 
+        // A subset that starts after 0x20 draws no space, and its default width says nothing
+        // about one.
+        if (Subtype is "Type1" or "TrueType" && Widths is not null && FirstChar is { } first)
+        {
+            bool explicitSpace = first <= 0x20 && 0x20 - first < Widths.Length;
+            bool fixedPitch = ((Flags ?? 0) & 1) != 0;
+            if (!explicitSpace && !fixedPitch && GetStandardFontWidth(0x20) is null) return 250.0f;
+        }
+
         float w = GetGlyphWidth(0x20);
+        if (Subtype == "Type3" && FontMatrixA < 0.001f) w = w * FontMatrixA / 0.001f;
 
         // Many simple subset fonts (shaped Arabic out of browser print paths) omit a glyph for
         // 0x20 entirely, so this comes back ~0. A zero threshold reads every inter-glyph
@@ -211,7 +271,7 @@ internal sealed partial class OxFontInfo
         // PRIORITY 2: ForceBold (Table 123, bit 19).
         if (Flags is not null)
         {
-            const int ForceBoldBit = 0x80000;
+            const int ForceBoldBit = 1 << 18;
             if ((Flags.Value & ForceBoldBit) != 0) return OxFontWeight.Bold;
         }
 
@@ -237,6 +297,10 @@ internal sealed partial class OxFontInfo
         }
         if (nameLower.Contains("thin", StringComparison.Ordinal)) return OxFontWeight.Thin;
 
+        if (TexFontNameWeight(nameLower) is { } texWeight) return texWeight;
+        if (NamesBoldStyleExtension(nameLower)) return OxFontWeight.Bold;
+        if (NamesRegularStyle(nameLower)) return OxFontWeight.Normal;
+
         // PRIORITY 4: StemV. Empirical, not mandated by the spec: >110 usually bold,
         // 80-110 medium, below 80 falls through to Normal.
         if (StemV is not null)
@@ -246,6 +310,76 @@ internal sealed partial class OxFontInfo
         }
 
         return OxFontWeight.Normal;
+    }
+
+    /// <summary>Weight of a TeX face, whose name spells it in letters before the design size (<c>cmbx10</c>).</summary>
+    private static OxFontWeight? TexFontNameWeight(string nameLower)
+    {
+        string name = nameLower[(nameLower.LastIndexOf('+') + 1)..];
+        int lettersEnd = name.AsSpan().IndexOfAnyInRange('0', '9');
+        if (lettersEnd < 0 || name.AsSpan(lettersEnd).ContainsAnyExceptInRange('0', '9')) return null;
+        string letters = name[..lettersEnd];
+        if (letters.AsSpan().ContainsAnyExceptInRange('a', 'z')) return null;
+
+        bool bold;
+        if (letters.StartsWith("cm", StringComparison.Ordinal))
+        {
+            string shape = letters[2..];
+            if (shape.Length == 0) return null;
+            bold = (shape[0] == 'b' && !shape.StartsWith("br", StringComparison.Ordinal))
+                || shape.Contains("bx", StringComparison.Ordinal)
+                || shape.StartsWith("mib", StringComparison.Ordinal)
+                || shape.EndsWith("dc", StringComparison.Ordinal);
+        }
+        else if (letters.Length == 4 && letters[..2] is "ec" or "tc" or "sf")
+        {
+            string shape = letters[2..];
+            bold = shape[0] == 'b' || shape.Contains('x') || shape is "rb" or "so";
+        }
+        else if (letters.Length == 4 && letters.StartsWith("eu", StringComparison.Ordinal))
+        {
+            bold = letters[3] == 'b';
+        }
+        else if (letters is "msam" or "msbm")
+        {
+            bold = false;
+        }
+        else
+        {
+            return null;
+        }
+        return bold ? OxFontWeight.Bold : OxFontWeight.Normal;
+    }
+
+    /// <summary>A style after the last period: <c>AdvP4C4E74.B</c>.</summary>
+    private static bool NamesBoldStyleExtension(string nameLower)
+    {
+        string name = nameLower;
+        int plus = name.IndexOf('+');
+        if (plus == 6 && !name.AsSpan(0, 6).ContainsAnyExceptInRange('a', 'z')) name = name[7..];
+        plus = name.LastIndexOf('+');
+        if (plus >= 0 && plus < name.Length - 1 && !name.AsSpan(plus + 1).ContainsAnyExceptInRange('0', '9')) name = name[..plus];
+        int dot = name.LastIndexOf('.');
+        return dot > 0 && name[(dot + 1)..] is "b" or "bi";
+    }
+
+    private static readonly string[] WeightAbbreviations =
+        ["demi", "semi", "bd", "blk", "hv", "medi", "extra", "ultra", "sb", "md", "xb", "eb", "dm"];
+
+    /// <summary>A style after a hyphen or comma that says the face is not bold, which outranks its stem width.</summary>
+    private static bool NamesRegularStyle(string nameLower)
+    {
+        string[] parts = nameLower.Split(['-', ',']);
+        bool regular = false;
+        for (int i = 1; i < parts.Length; i++)
+        {
+            string style = parts[i].EndsWith("mt", StringComparison.Ordinal) ? parts[i][..^2] : parts[i];
+            foreach (string weight in WeightAbbreviations)
+                if (style.StartsWith(weight, StringComparison.Ordinal)) return false;
+            regular |= style is "regular" or "regu" or "roman" or "book" or "normal" or "plain"
+                or "italic" or "it" or "oblique" or "obli";
+        }
+        return regular;
     }
 
     /// <summary>True when the weight is SemiBold (600) or heavier.</summary>
@@ -259,9 +393,30 @@ internal sealed partial class OxFontInfo
     /// </summary>
     public bool HasExplicitWidths() => Widths is not null || CidWidths is not null || HasExplicitDw;
 
-    /// <summary>
-    /// Whether the widths come from the built-in metrics of a standard Times, Helvetica or
-    /// Courier font, which are the font's real widths (§9.6.2.2).
-    /// </summary>
-    public bool HasStandardFontMetrics() => ClassifyStd14() is not null;
+    // ---- what the name and the widths say about the pitch (extractors/text/font_provenance.rs, adaptive_spacing.rs)
+
+    private bool? _isGlyphless, _hasMonospaceName, _hasOneGlyphAdvance;
+
+    /// <summary>The synthetic font of an OCR text layer.</summary>
+    internal bool IsGlyphless => _isGlyphless ??= BaseFont.Contains("GLYPHLESS", StringComparison.OrdinalIgnoreCase);
+
+    internal bool HasMonospaceName => _hasMonospaceName ??= Text.OxTextHelpers.IsMonospaceFont(BaseFont);
+
+    /// <summary>At least 32 glyphs, all of one advance: a fixed-pitch font whatever its flags say.</summary>
+    internal bool HasOneGlyphAdvance => _hasOneGlyphAdvance ??= ComputeHasOneGlyphAdvance();
+
+    private bool ComputeHasOneGlyphAdvance()
+    {
+        if (Widths is null) return false;
+        float first = 0.0f;
+        int count = 0;
+        foreach (float width in Widths)
+        {
+            if (!(width > 0.0f)) continue;
+            if (count == 0) first = width;
+            else if (MathF.Abs(width - first) > 0.5f) return false;
+            count++;
+        }
+        return count >= 32;
+    }
 }

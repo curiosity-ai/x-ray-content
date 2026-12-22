@@ -6,7 +6,7 @@ using System.Text;
 
 namespace XRay.Content.Internal.Pdf;
 
-public sealed class PdfDocument
+public sealed partial class PdfDocument
 {
     private readonly byte[] _buf;
     public int VersionMajor { get; private set; }
@@ -42,9 +42,10 @@ public sealed class PdfDocument
     {
         var doc = new PdfDocument(bytes);
         doc.ReadHeader();
+        bool damaged = false;
         try { doc.ReadXref(); }
-        catch (Exception) when (Cancel.NotCancelling) { /* fall through to brute-force */ }
-        if (doc._xref.Count == 0 || doc.Trailer.Get("Root") == null || !doc.RootIsValid())
+        catch (Exception) when (Cancel.NotCancelling) { damaged = true; }
+        if (damaged || doc._xref.Count == 0 || doc.Trailer.Get("Root") == null || !doc.RootIsValid())
             doc.BruteForceScan();
         doc.SetupDecryption(passwords);
         return doc;
@@ -90,7 +91,10 @@ public sealed class PdfDocument
             long next = ParseXrefSection((int)pos, out long xrefStm);
             // Hybrid: also parse the XRefStm if present, then follow Prev.
             if (xrefStm >= 0 && visited.Add(xrefStm))
-                ParseXrefSection((int)xrefStm, out _);
+            {
+                try { ParseXrefSection((int)xrefStm, out _); }
+                catch (Exception) when (Cancel.NotCancelling) { /* a supplement: the table stands without it */ }
+            }
             pos = next;
         }
     }
@@ -148,8 +152,8 @@ public sealed class PdfDocument
             var obj = lex.ParseIndirectObject();
             if (obj is PdfStream st)
             {
-                ParseXrefStream(st);
                 MergeTrailer(st.Dict);
+                ParseXrefStream(st);
                 if (st.Dict.Get("Prev") is PdfNumber p) return (long)p.Value;
             }
             return -1;
@@ -182,6 +186,7 @@ public sealed class PdfDocument
                     if (!_xref.ContainsKey(objNum))
                         _xref[objNum] = new XrefEntry { InStream = false, Offset = off, Gen = gen };
                 }
+                else if (typeTok.StartsWith("f") && !_xref.ContainsKey(objNum)) _markedFree.Add(objNum);
             }
         }
     }
@@ -204,14 +209,21 @@ public sealed class PdfDocument
         else index.Add((0, size));
 
         byte[] data = PdfFilters.Decode(st, this);
+        // xref.rs parse_xref_stream: a table that declares more than it holds is not trusted at all, and
+        // the caller rebuilds the table from the objects themselves (GH#1774).
+        if (w0 < 0 || w1 < 0 || w2 < 0 || w0 > 8 || w1 > 8 || w2 > 8) throw new InvalidDataException("xref stream field widths");
+        long declared = 0;
+        foreach (var (_, count) in index) declared += Math.Max(count, 0);
+        if (declared > size) throw new InvalidDataException("xref stream declares more entries than /Size");
         int rowLen = w0 + w1 + w2;
         if (rowLen == 0) return;
         int p = 0;
         foreach (var (start, count) in index)
         {
-            for (int i = 0; i < count && p + rowLen <= data.Length; i++)
+            for (int i = 0; i < count; i++)
             {
                 Cancel.Every(i, 0x3FF);
+                if (p + rowLen > data.Length) throw new InvalidDataException("truncated xref stream");
                 long f0 = w0 == 0 ? 1 : ReadBE(data, p, w0);
                 long f1 = ReadBE(data, p + w0, w1);
                 long f2 = ReadBE(data, p + w0 + w1, w2);
@@ -220,6 +232,7 @@ public sealed class PdfDocument
                 if (_xref.ContainsKey(objNum)) continue;
                 if (f0 == 1) _xref[objNum] = new XrefEntry { InStream = false, Offset = f1, Gen = (int)f2 };
                 else if (f0 == 2) _xref[objNum] = new XrefEntry { InStream = true, Offset = f1, StreamIndex = (int)f2 };
+                else if (f0 == 0) _markedFree.Add(objNum);
             }
         }
     }
@@ -334,7 +347,7 @@ public sealed class PdfDocument
 
     private PdfObject? LoadObjectUncached(int num, int gen)
     {
-        if (!_xref.TryGetValue(num, out var e)) return null;
+        if (!_xref.TryGetValue(num, out var e) && !TryRecoverEntry(num, out e)) return null;
         if (!e.InStream)
         {
             var o = ResolveRaw(num, gen);
@@ -381,6 +394,13 @@ public sealed class PdfDocument
         }
         if (e.Offset < 0 || e.Offset >= _buf.Length) return null;
         var lex = new PdfLexer(_buf, (int)e.Offset, ResolveLength);
+        // document/objects.rs read_uncompressed_object: an entry that points at another object's header, or
+        // at none, is looked up in the file; one that still disagrees is no object at all (GH#2044).
+        if (HeaderNumberAt((int)e.Offset) != num)
+        {
+            if (!HeaderOffsets.TryGetValue(num, out var found)) return null;
+            lex.Pos = found.Offset;
+        }
         return lex.ParseIndirectObject();
     }
 
@@ -403,9 +423,7 @@ public sealed class PdfDocument
     private List<PdfObject>? ReadObjectStream(int streamObjNum)
     {
         if (!_xref.TryGetValue(streamObjNum, out var e) || e.InStream) return null;
-        var lex = new PdfLexer(_buf, (int)e.Offset, ResolveLength);
-        var obj = lex.ParseIndirectObject();
-        if (obj is not PdfStream st) return null;
+        if (ResolveRaw(streamObjNum, e.Gen) is not PdfStream st) return null;
         // Object streams are decrypted as a whole (their raw data), then parsed.
         if (Decryptor != null) st = Decryptor.DecryptStreamObject(st, streamObjNum, e.Gen);
         var (nums, offsets) = ReadObjStmHeader(st);
@@ -497,7 +515,10 @@ public sealed class PdfDocument
             var pagesRoot = Resolve(cat?.Get("Pages")).AsDict();
             var visited = new HashSet<PdfDict>();
             if (pagesRoot != null) CollectPages(pagesRoot, new PdfDict(), visited, 0, null);
-            if (_pages.Count == 0) FallbackCollectPages();
+            // document/pages.rs page_count_disagreeing_with: a root that declares more pages than its tree
+            // holds is completed by the page objects outside the tree, up to what it declares (#3969).
+            long declared = pagesRoot == null ? 0 : Resolve(pagesRoot.Get("Count")).AsLong() ?? 0;
+            if (_pages.Count == 0 || declared > _pages.Count) CollectPagesOutsideTheTree(visited, declared);
             return _pages;
         }
     }
@@ -538,20 +559,18 @@ public sealed class PdfDocument
         }
         if (!visited.Add(node)) return;
         string? type = node.Get("Type").AsName();
-        // Build effective inherited attributes. When two Pages nodes on the same root path both
-        // name one, the *outer* one wins: the reference walks the tree once per page into a map
-        // it only ever fills in, so whichever ancestor is reached first is the one a leaf below
-        // sees. ISO 32000-1 §7.7.3.4 gives the nearest ancestor instead, but matching the
-        // reference is what keeps a page's size and resources the same on both sides.
+        // The nearest ancestor that names a value it can deliver supplies it: a reference to an object
+        // that does not exist leaves the outer one standing (document/pages.rs
+        // inheritable_value_is_resolvable, GH#1775).
         var eff = new PdfDict();
         foreach (var kv in inherited.Map) eff.Map[kv.Key] = kv.Value;
-        foreach (var k in InheritableKeys) if (node.Has(k) && !eff.Has(k)) eff.Map[k] = node.Map[k];
+        foreach (var k in InheritableKeys) if (IsResolvable(node.Get(k))) eff.Map[k] = node.Map[k];
 
         if (type == "Page" || (type == null && node.Has("Contents") && !node.Has("Kids")))
         {
             var page = new PdfDict();
             foreach (var kv in node.Map) page.Map[kv.Key] = kv.Value;
-            foreach (var k in InheritableKeys) if (!page.Has(k) && eff.Has(k)) page.Map[k] = eff.Map[k];
+            foreach (var k in InheritableKeys) if (!IsResolvable(page.Get(k)) && eff.Has(k)) page.Map[k] = eff.Map[k];
             _pages!.Add(page);
             _pageRefs?.Add(nodeRef);
             return;
@@ -566,23 +585,18 @@ public sealed class PdfDocument
         }
     }
 
-    private void FallbackCollectPages()
-    {
-        // Scan all objects for /Type /Page.
-        foreach (var num in new List<int>(_xref.Keys))
-        {
-            Cancel.ThrowIfRequested();
-            var o = LoadObject(num, _xref[num].Gen);
-            var d = o.AsDict();
-            if (d != null && d.Get("Type").AsName() == "Page")
-            {
-                _pages!.Add(d);
-                _pageRefs?.Add(new PdfRef(num, _xref[num].Gen));
-            }
-        }
-    }
-
     public int PageCount => Pages.Count;
+
+    /// <summary>
+    /// Leaves the pages past <paramref name="count"/> out of everything read from here on. A destination on one of them
+    /// resolves to no page.
+    /// </summary>
+    internal void LimitPages(int count)
+    {
+        if (Pages.Count <= count) return;
+        _pages!.RemoveRange(count, _pages.Count - count);
+        if (_pageRefs!.Count > count) _pageRefs.RemoveRange(count, _pageRefs.Count - count);
+    }
 
     /// <summary>MediaBox of a page as (llx, lly, urx, ury). Defaults to US Letter.</summary>
     public (double llx, double lly, double urx, double ury) GetPageMediaBox(int pageIndex)
@@ -595,7 +609,8 @@ public sealed class PdfDocument
             double b = Resolve(mb.Items[1]).AsNumber() ?? 0;
             double c = Resolve(mb.Items[2]).AsNumber() ?? 612;
             double d = Resolve(mb.Items[3]).AsNumber() ?? 792;
-            return (a, b, c, d);
+            // §7.9.5: any two diagonally opposite corners are valid.
+            return (Math.Min(a, c), Math.Min(b, d), Math.Max(a, c), Math.Max(b, d));
         }
         return (0, 0, 612, 792);
     }
@@ -631,6 +646,21 @@ public sealed class PdfDocument
 
     /// <summary>Streams left out because they inflate past what the file's size can justify.</summary>
     internal int SkippedStreams { get; set; }
+
+    /// <summary><see cref="PdfOptions.KeepWhiteText"/> for this document.</summary>
+    internal bool KeepWhiteText { get; set; }
+
+    /// <summary>White text spans left out, by page index.</summary>
+    internal SortedDictionary<int, int> DroppedWhiteText { get; } = new();
+
+    /// <summary>
+    /// What each page read so far shows as text: its characters and the share of the page their boxes cover
+    /// (Rust `text_glyphs_and_area`). The scan detector grades by it.
+    /// </summary>
+    internal Dictionary<int, (int Glyphs, float AreaRatio)> NativeText { get; } = new();
+
+    /// <summary>The tables the structure tree declares, collected as the pages are read.</summary>
+    internal List<XRay.Content.Types.Table> TaggedTables { get; } = new();
 
     private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
     private long _decodedBytes;

@@ -74,22 +74,30 @@ public sealed class AnnotationKind
     public static AnnotationKind Bold => new() { Which = Tag.Bold };
     public static AnnotationKind Italic => new() { Which = Tag.Italic };
 
-    // Custom annotations the renderers understand. The names are reserved; the first is upstream's.
-    private const string MathName = "xberg.math";
-    private const string NoteReferenceName = "xray.note_reference";
+    /// <summary>
+    /// An equation. The annotated range holds the TeX with its delimiters, <c>$…$</c> or
+    /// <c>$$…$$</c>. A custom kind named <c>xberg.math</c>, as upstream's <c>AnnotationKind::math</c>.
+    /// </summary>
+    public static AnnotationKind Math(bool display) =>
+        new() { Which = Tag.Custom, Name = MathName, Value = display ? "display" : "inline" };
 
-    /// <summary>A span holding an inline equation, written <c>$latex$</c>.</summary>
-    internal static AnnotationKind InlineMath => new() { Which = Tag.Custom, Name = MathName, Value = "inline" };
+    /// <summary>True for a display equation, false for an inline one, null for any other kind.</summary>
+    [JsonIgnore]
+    public bool? MathDisplay => Which != Tag.Custom || Name != MathName ? null : Value switch
+    {
+        "display" => true,
+        "inline" => false,
+        _ => null,
+    };
+
+    private const string MathName = "xberg.math";
+
+    // Another custom kind the renderers understand, and this port's own. The name is reserved.
+    private const string NoteReferenceName = "xray.note_reference";
 
     /// <summary>A span holding the marker of a footnote or endnote, written <c>[^label]</c>.</summary>
     internal static AnnotationKind NoteReference(string label) =>
         new() { Which = Tag.Custom, Name = NoteReferenceName, Value = label };
-
-    /// <summary>The LaTeX of a span that is an inline equation, else null.</summary>
-    internal string? MathIn(string span) =>
-        Which == Tag.Custom && Name == MathName && span.Length > 2 && span[0] == '$' && span[^1] == '$'
-            ? span[1..^1]
-            : null;
 
     /// <summary>The label of the note a span refers to, else null.</summary>
     internal string? NoteLabelIn(string span) =>
@@ -263,6 +271,14 @@ public sealed class GridCell
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BoundingBox? Bbox { get; set; }
+
+    /// <summary>Outline level 1 to 6 when the cell is styled as a heading.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public byte? HeadingLevel { get; set; }
+
+    /// <summary>Readable paragraph style name of the cell, when the source gives one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StyleName { get; set; }
 }
 
 /// <summary>

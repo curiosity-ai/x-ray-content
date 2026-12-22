@@ -56,7 +56,8 @@ internal static class PdfTableContinuation
     /// filed under the page it starts on, so the pages its rest came from would otherwise look
     /// untouched to the structure pipeline and hand that text back a second time as prose.
     /// </returns>
-    public static (List<Table> Tables, List<Table> Continuations) Join(IReadOnlyList<RuledTable> tables)
+    public static (List<Table> Tables, List<Table> Continuations) Join(
+        IReadOnlyList<RuledTable> tables, Action<Table>? beforeJoin = null)
     {
         var byPage = new Dictionary<uint, List<int>>();
         for (int i = 0; i < tables.Count; i++)
@@ -101,6 +102,8 @@ internal static class PdfTableContinuation
             for (int next = continues[i]; next >= 0 && folded.Count + 1 < MaxJoinedPages; next = continues[next])
             {
                 folded.Add(tables[next].Table);
+                beforeJoin?.Invoke(head);
+                beforeJoin?.Invoke(tables[next].Table);
                 head = Append(head, tables[next].Table);
             }
 
@@ -177,6 +180,7 @@ internal static class PdfTableContinuation
             Markdown = head.Markdown + WithoutHeaderRule(tail.Markdown),
             PageNumber = head.PageNumber,
             BoundingBox = head.BoundingBox,
+            CellAnnotations = PdfTableScripts.Joined(head, tail),
         };
     }
 

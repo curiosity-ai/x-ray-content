@@ -86,7 +86,7 @@ public static class JsonRenderer
                 case ElementKindTag.Heading:
                     FlushList(ref openList, rootBody, sectionStack, ref openBlockquote);
                     CloseSectionsToLevel(sectionStack, rootBody, elem.Kind.Level);
-                    sectionStack.Add(new OpenSection { Heading = elem.Text, Level = elem.Kind.Level, Body = new() });
+                    sectionStack.Add(new OpenSection { Heading = RenderCommon.HeadingText(doc.SourceFormat, elem), Level = elem.Kind.Level, Body = new() });
                     break;
 
                 case ElementKindTag.Paragraph:

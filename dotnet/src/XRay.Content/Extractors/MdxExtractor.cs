@@ -35,8 +35,9 @@ public sealed class MdxExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
-        var (yaml, remaining) = MarkdownExtractor.ExtractFrontmatter(text);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
+        var (yaml, remaining, frontmatterWarning) = MarkdownExtractor.ExtractFrontmatter(text);
 
         var metadata = yaml is not null ? MarkdownExtractor.ExtractMetadataFromYaml(yaml) : new Metadata();
 
@@ -50,9 +51,11 @@ public sealed class MdxExtractor : IExtractor
         }
 
         var events = MarkdownParser.Parse(clean);
-        var doc = MarkdownExtractor.BuildInternalDocument(events, yaml, "mdx", jsxBlocks);
+        var doc = MarkdownExtractor.BuildInternalDocument(events, yaml, jsxBlocks);
         doc.Metadata = metadata;
         doc.MimeType = mimeType;
+        if (frontmatterWarning is not null) doc.ProcessingWarnings.Add(frontmatterWarning);
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "mdx", "MDX source");
         return doc;
     }
 

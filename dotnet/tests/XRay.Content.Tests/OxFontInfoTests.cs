@@ -281,9 +281,8 @@ public sealed class OxFontInfoTests : IDisposable
 
         var f = OxFontInfo.FromDict(dict, doc)!;
         Assert.Equal("ff", f.MultiCharMap[70]);
-        // The single-char map wins where the base encoding covers the code, so the compound
-        // expansion only surfaces for codes the base leaves unmapped.
-        Assert.Equal("F", f.CharToUnicode(70));
+        // A difference replaces the base encoding's character, whatever it names.
+        Assert.Equal("ff", f.CharToUnicode(70));
         Assert.Equal("ff", f.CharToUnicode(200));
     }
 

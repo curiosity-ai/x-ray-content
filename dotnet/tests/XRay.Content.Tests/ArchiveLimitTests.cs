@@ -59,7 +59,7 @@ public class ArchiveLimitTests
     [Fact]
     public void OnlyTheSuspiciousEntryIsSkipped()
     {
-        var doc = Extract(Zip(("a.txt", Utf8("alpha")), ("bomb.txt", Utf8(new string('A', 2_000_000))), ("z.txt", Utf8("omega"))), ZipMime);
+        var doc = Extract(Zip(("a.txt", Utf8("alpha")), ("bomb.txt", Utf8(new string('A', 40_000_000))), ("z.txt", Utf8("omega"))), ZipMime);
         Assert.Equal(new[] { "a.txt", "z.txt" }, Paths(doc));
         Assert.Contains("alpha", doc.Content);
         Assert.Contains("omega", doc.Content);
@@ -74,7 +74,7 @@ public class ArchiveLimitTests
     [Fact]
     public void ManySuspiciousEntriesMakeOneWarning()
     {
-        byte[] bomb = Utf8(new string('A', 1_100_000));
+        byte[] bomb = Utf8(new string('A', 34_000_000));
         var parts = Enumerable.Range(0, 30).Select(i => ($"b{i:00}.txt", bomb)).Append(("ok.txt", Utf8("fine"))).ToArray();
         var doc = Extract(Zip(parts), ZipMime);
         Assert.Equal(new[] { "ok.txt" }, Paths(doc));

@@ -10,12 +10,10 @@ namespace XRay.Content.Tests;
 /// construction is pending is discarded on the way in and on the way out.
 /// </summary>
 /// <remarks>
-/// The extractor answers only `S`, `s`, `f`/`F`/`f*`, `b` and `n`; `B`, `B*` and `b*`
-/// deliberately neither paint nor clear, so subpaths painted with them stay in the
-/// buffer. Without the boundary discard they leak out of the form and are emitted as
-/// part of whatever the page strokes next — one primitive spanning the whole form,
-/// which bridges unrelated ruling-line clusters and widens the table bounding boxes
-/// built from them.
+/// Without the boundary discard, subpaths a stream leaves unpainted leak out of the form and
+/// are emitted as part of whatever the page strokes next — one primitive spanning the whole
+/// form, which bridges unrelated ruling-line clusters and widens the table bounding boxes
+/// built from them. Also covers which painting shows: clips, opacity and every fill-and-stroke.
 /// </remarks>
 public class PdfFormXObjectPathTests
 {
@@ -28,7 +26,7 @@ public class PdfFormXObjectPathTests
             "<</Type/Catalog/Pages 2 0 R>>",
             "<</Type/Pages/Kids[3 0 R]/Count 1>>",
             "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
-                + "/Resources<</XObject<</Fx 5 0 R>>>>/Contents 4 0 R>>",
+                + "/Resources<</XObject<</Fx 5 0 R>>/ExtGState<</Off<</CA 0/ca 0>>>>>>/Contents 4 0 R>>",
             $"<</Length {Encoding.ASCII.GetByteCount(pageContent)}>>\nstream\n{pageContent}\nendstream",
             $"<</Type/XObject/Subtype/Form/BBox[0 0 612 792]"
                 + $"/Length {Encoding.ASCII.GetByteCount(formContent)}>>\nstream\n{formContent}\nendstream",
@@ -59,8 +57,8 @@ public class PdfFormXObjectPathTests
         return extractor.Paths;
     }
 
-    /// <summary>A 200x200 box painted with `B*`, which the extractor never answers.</summary>
-    private const string UnpaintedBoxForm = "10 10 200 200 re\nB*\n";
+    /// <summary>A 200x200 box left without a painting operator.</summary>
+    private const string UnpaintedBoxForm = "10 10 200 200 re\n";
 
     [Fact]
     public void APendingFormSubpathDoesNotLeakIntoTheNextStrokedPagePath()
@@ -79,9 +77,9 @@ public class PdfFormXObjectPathTests
     [Fact]
     public void APendingPageSubpathDoesNotLeakIntoTheForm()
     {
-        // The page leaves a `B*` box pending, then invokes the form, which strokes a
+        // The page leaves a box pending, then invokes the form, which strokes a
         // rule of its own. The pending page box must not join it.
-        var paths = PagePaths("10 600 200 100 re\nB*\n/Fx Do\n", "2 w\n400 100 m 480 100 l S\n");
+        var paths = PagePaths("10 600 200 100 re\n/Fx Do\n", "2 w\n400 100 m 480 100 l S\n");
 
         var path = Assert.Single(paths);
         Assert.Equal(2, path.Operations.Count);
@@ -99,5 +97,62 @@ public class PdfFormXObjectPathTests
         var path = Assert.Single(paths);
         Assert.Equal(100, path.Bbox.X, 3);
         Assert.Equal(200, path.Bbox.Width, 3);
+    }
+
+    [Theory]
+    [InlineData("B")]
+    [InlineData("B*")]
+    [InlineData("b")]
+    [InlineData("b*")]
+    public void EveryFillAndStrokePaintsItsOwnPath(string paint)
+    {
+        var paths = PagePaths($"10 10 100 50 re {paint} 200 10 100 50 re {paint}", "");
+
+        Assert.Equal(2, paths.Count);
+        Assert.All(paths, path => Assert.True(path is { Stroked: true, Filled: true }));
+    }
+
+    [Fact]
+    public void AClipCutsWhatIsPaintedAfterItUntilRestored()
+    {
+        var paths = PagePaths(
+            "q 100 100 50 50 re W n 0 120 m 400 120 l S 0 300 m 400 300 l S Q 0 400 m 400 400 l S", "");
+
+        Assert.Equal(2, paths.Count);
+        Assert.Equal((100.0, 50.0), (paths[0].Bbox.X, paths[0].Bbox.Width));
+        Assert.Equal((0.0, 400.0), (paths[1].Bbox.X, paths[1].Bbox.Width));
+    }
+
+    [Fact]
+    public void AFormsSpareRestoreAndItsClipStayInTheForm()
+    {
+        var paths = PagePaths(
+            "q 2 0 0 2 0 0 cm /Fx Do 0 50 m 100 50 l S Q", "Q Q 10 10 20 20 re W n");
+
+        Assert.Equal(200.0, Assert.Single(paths).Bbox.Width, 3);
+    }
+
+    [Fact]
+    public void AStrokeWithoutOpacityIsNotAStroke()
+    {
+        var path = Assert.Single(PagePaths("/Off gs 0 50 m 100 50 l S", ""));
+
+        Assert.False(path.HasStroke);
+    }
+
+    [Fact]
+    public void ATurnedRectangleKeepsItsCorners()
+    {
+        var path = Assert.Single(PagePaths("0.8 0.6 -0.6 0.8 300 300 cm 0 0 100 50 re f", ""));
+
+        Assert.Equal((270.0, 110.0), (System.Math.Round(path.Bbox.X), System.Math.Round(path.Bbox.Width)));
+    }
+
+    [Fact]
+    public void AMoveNothingFollowsDoesNotWidenThePath()
+    {
+        var path = Assert.Single(PagePaths("50 20 400 10 re 0 842 m f", ""));
+
+        Assert.Equal((20.0, 10.0), (path.Bbox.Y, path.Bbox.Height));
     }
 }

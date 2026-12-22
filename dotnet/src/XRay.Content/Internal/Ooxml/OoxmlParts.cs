@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Xml.Linq;
 
 namespace XRay.Content.Internal.Ooxml;
@@ -108,12 +109,29 @@ internal static class OoxmlParts
 
         var values = chart.Descendants()
             .Where(n => n.Name.LocalName == "v" && Is(n.Name.NamespaceName, ChartNamespace))
-            .Select(n => n.Value.Trim())
+            .Select(ChartValue)
             .Where(v => v.Length != 0)
             .ToList();
         if (values.Count != 0) parts.Add(string.Join(", ", values));
 
         return parts.Count == 0 ? null : string.Join("\n", parts);
+    }
+
+    /// <summary>A cached value without the digits binary storage adds to a number. Categories and series
+    /// names stay as written. Rust: <c>chart_numbers::value_text</c>.</summary>
+    private static string ChartValue(XElement value)
+    {
+        string text = value.Value.Trim();
+        bool numeric = false;
+        foreach (var ancestor in value.Ancestors().Where(a => Is(a.Name.NamespaceName, ChartNamespace)))
+        {
+            if (ancestor.Name.LocalName is "cat" or "tx") return text;
+            numeric |= ancestor.Name.LocalName is "numCache" or "numLit";
+        }
+        return numeric && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double number)
+            && double.IsFinite(number) && NumberText.RoundTo15Digits(number) is var rounded && double.IsFinite(rounded)
+            ? NumberText.Shortest(rounded)
+            : text;
     }
 
     /// <summary>Every diagram node's text; each lives in a normal DrawingML run body.</summary>

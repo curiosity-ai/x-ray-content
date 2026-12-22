@@ -44,11 +44,10 @@ public class DataStructuredTests
     }
 
     [Fact]
-    public void Json_TextFieldsExtractedToMetadata()
+    public void Json_TextFieldsAreCountedNotCopied()
     {
         var doc = Extract("{\"name\": \"John\", \"age\": 30, \"offset\": 5}", "application/json");
-        Assert.True(doc.Metadata.Additional.ContainsKey("name"));
-        Assert.False(doc.Metadata.Additional.ContainsKey("age"));   // "age" not a keyword
+        Assert.Equal(["data_format", "field_count"], doc.Metadata.Additional.Keys.Order());
         Assert.Equal("json", doc.Metadata.Additional["data_format"].GetString());
         Assert.Equal(1, doc.Metadata.Additional["field_count"].GetInt32());
     }
@@ -56,9 +55,9 @@ public class DataStructuredTests
     [Fact]
     public void Jsonl_ProducesPerRecordStructureAndSkipsBlankLines()
     {
-        // Each record becomes its own "Item N" section; blank lines contribute nothing.
+        // Each record is set apart without a heading the source does not have; blank lines contribute nothing.
         string plain = Plain("{\"a\": 1}\n\n\n{\"b\": 2}\n", "application/x-ndjson");
-        Assert.Equal("Item 1\na: 1\n\nItem 2\nb: 2", plain);
+        Assert.Equal("a: 1\n\nb: 2", plain);
     }
 
     [Fact]
@@ -77,8 +76,7 @@ public class DataStructuredTests
         Assert.DoesNotContain(doc.Elements, e => e.Kind.Tag == ElementKindTag.Code);
         Assert.Equal("title: Sample\n\ndatabase\nname: testdb\n\nport: 8080", PlainRender(doc));
         Assert.Equal("yaml", doc.Metadata.Additional["data_format"].GetString());
-        Assert.True(doc.Metadata.Additional.ContainsKey("title"));
-        Assert.True(doc.Metadata.Additional.ContainsKey("database.name"));
+        Assert.Equal(2, doc.Metadata.Additional["field_count"].GetInt32());
     }
 
     [Fact]
@@ -91,51 +89,21 @@ public class DataStructuredTests
         Assert.DoesNotContain(doc.Elements, e => e.Kind.Tag == ElementKindTag.Code);
         Assert.Equal("package\ncount: 3\n\nname: xberg\n\nversion: 1.0", PlainRender(doc));
         Assert.Equal("toml", doc.Metadata.Additional["data_format"].GetString());
-        Assert.True(doc.Metadata.Additional.ContainsKey("package.name"));
-        Assert.True(doc.Metadata.Additional.ContainsKey("package.version"));
-        Assert.False(doc.Metadata.Additional.ContainsKey("package.count"));
+        Assert.Equal(2, doc.Metadata.Additional["field_count"].GetInt32());
     }
 
     [Fact]
-    public void ATomlDatetimeIsNotAString()
+    public void ATomlDateIsItsText()
     {
-        // A datetime is its own TOML type. In the JSON rendering it is a one-entry table under
-        // the reserved key, which is how a consumer tells a timestamp from a string that looks
-        // like one; the flattened view is built from the parsed value, where it is just a
-        // datetime, so the wrapper is not part of its path.
-        var doc = Extract("[meta]\ncreated = 2025-02-05\n", "application/toml");
-        var flattened = doc.Metadata.Additional["flattened_fields"].EnumerateArray()
-            .Select(e => e.GetString()).ToList();
-        Assert.Contains("meta.created: 2025-02-05", flattened);
+        Assert.Equal("meta\nat: 1979-05-27T07:32:00Z\n\ncreated: 2025-02-05",
+            Plain("[meta]\ncreated = 2025-02-05\nat = 1979-05-27 07:32:00z\n", "application/toml"));
     }
 
     [Fact]
-    public void ATomlFloatKeepsItsPointInTheContentButNotInTheFlattenedView()
+    public void AFloatKeepsItsPoint()
     {
-        var doc = Extract("[alerts]\ncpu = 80.0\ncount = 80\n", "application/toml");
-        // The rendered content distinguishes the two types.
-        string plain = PlainRender(doc);
-        Assert.Contains("cpu: 80.0", plain);
-        Assert.Contains("count: 80", plain);
-        // The flattened view is the parsed value's own spelling, where a float has no forced point.
-        var flattened = doc.Metadata.Additional["flattened_fields"].EnumerateArray()
-            .Select(e => e.GetString()).ToList();
-        Assert.Contains("alerts.cpu: 80", flattened);
-    }
-
-    /// <summary>
-    /// YAML is deserialized into a serde JSON value first, so its floats print serde's way:
-    /// always with a fractional part. TOML is flattened from its own value type, whose float
-    /// prints through Rust's `Display for f64` and drops the trailing `.0`.
-    /// </summary>
-    [Fact]
-    public void AYamlFloatKeepsItsPointInTheFlattenedViewWhereATomlOneDoesNot()
-    {
-        var yaml = Extract("size:\n  height: 397.0\n  width: 397\n", "application/yaml");
-        var flattened = yaml.Metadata.Additional["flattened_fields"].EnumerateArray()
-            .Select(e => e.GetString()).ToList();
-        Assert.Contains("size.height: 397.0", flattened);
-        Assert.Contains("size.width: 397", flattened);
+        Assert.Equal("alerts\ncount: 80\n\ncpu: 80.0", Plain("[alerts]\ncpu = 80.0\ncount = 80\n", "application/toml"));
+        Assert.Equal("height: 397.0\n\nwidth: 397", Plain("height: 397.0\nwidth: 397\n", "application/yaml"));
     }
 
     /// <summary>
@@ -189,7 +157,7 @@ public class DataStructuredTests
     public void SupportedMimeTypes_MatchRust()
     {
         var mimes = new StructuredExtractor().SupportedMimeTypes.ToList();
-        Assert.Equal(13, mimes.Count);
+        Assert.Equal(14, mimes.Count);
         Assert.Contains("application/json", mimes);
         Assert.Contains("application/toml", mimes);
         Assert.Contains("application/x-ndjson", mimes);
@@ -233,12 +201,11 @@ public class DataStructuredTests
     [Theory]
     [InlineData("a = 1\n[ocr\nbackend = 1", "line 2")]
     [InlineData("[[ocr]\n", "line 1")]
-    [InlineData("a = \"\\u12\"", "'12\"'")]
-    [InlineData("a = \"\\U00110000\"", "'00110000'")]
+    [InlineData("a = \"\\u12\"", "line 1")]
+    [InlineData("a = \"\\U00110000\"", "line 1")]
     public void BrokenTomlSaysWhatIsWrong(string toml, string expected)
     {
-        var error = Assert.Throws<InvalidDataException>(() => Extract(toml, "application/toml"));
-        Assert.Contains("Invalid TOML", error.Message);
-        Assert.Contains(expected.TrimEnd('"', '\''), error.Message);
+        var error = Assert.Throws<FormatException>(() => Extract(toml, "application/toml"));
+        Assert.Contains(expected, error.Message);
     }
 }

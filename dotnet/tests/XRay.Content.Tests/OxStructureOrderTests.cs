@@ -133,41 +133,30 @@ public class OxStructureOrderTests
     }
 
     /// <summary>
-    /// A tagged RTL form whose label and value cells sit either side of a ruled grid: the port
-    /// recovers the same single table the Rust reference does, at the same geometry.
+    /// A tagged right-to-left form declares its tables, and the port reads the same seven upstream 2.0.0
+    /// does, at the same geometry. Upstream 1.1.3 ignored the tags and found one grid here.
     /// </summary>
-    /// <remarks>
-    /// <para>
-    /// This test previously asserted the opposite — that upstream emits <em>no</em> table here,
-    /// on the reasoning that structure-order word merging fuses each label with its value into
-    /// one row-spanning word, emptying three of four columns and failing the validity check. That
-    /// was written while the fixture corpus was absent, so it had never run; once fetched, it
-    /// failed on the first execution.
-    /// </para>
-    /// <para>
-    /// Settled against the Rust reference (<c>tools/xberg-reference-gen</c>) rather than by
-    /// reasoning: upstream emits exactly one table for this fixture, spanning
-    /// (85, 254)-(506, 495) on page 1 with 11 rows, and the port already produced precisely that.
-    /// The port was never wrong; the expectation was. It is kept as a parity guard rather than
-    /// deleted, now asserting the geometry the reference actually reports.
-    /// </para>
-    /// </remarks>
     [Fact]
-    public void ATaggedRtlFormRecoversTheSameTableAsTheReference()
+    public void ATaggedRtlFormYieldsTheTablesTheReferenceReads()
     {
         string path = RequireFixture("vendored/docling/pdf/right_to_left_03.pdf");
 
         var result = new Extractor().Extract(
             ExtractInput.FromUri(path), new ExtractionConfig { OutputFormat = OutputFormat.Plain });
 
-        var table = Assert.Single(result.Results[0].Tables);
-        Assert.Equal(1u, table.PageNumber);
-        Assert.Equal(11, table.Cells.Count);
-        var box = table.BoundingBox!;
-        Assert.Equal(85.0, box.X0, 1);
-        Assert.Equal(254.0, box.Y0, 1);
-        Assert.Equal(506.0, box.X1, 1);
-        Assert.Equal(495.0, box.Y1, 1);
+        var shapes = result.Results[0].Tables.Select(t =>
+            (t.PageNumber, t.Cells.Count, Math.Round(t.BoundingBox!.X0), Math.Round(t.BoundingBox.Y0),
+             Math.Round(t.BoundingBox.X1), Math.Round(t.BoundingBox.Y1)));
+        Assert.Equal(
+        [
+            (1u, 3, 132.0, 436.0, 519.0, 563.0),
+            (1u, 6, 79.0, 230.0, 519.0, 609.0),
+            (1u, 4, 66.0, 481.0, 519.0, 685.0),
+            (1u, 2, 132.0, 413.0, 493.0, 474.0),
+            (1u, 2, 103.0, 321.0, 493.0, 405.0),
+            (1u, 5, 66.0, 526.0, 519.0, 685.0),
+            (1u, 8, 79.0, 254.0, 493.0, 474.0),
+        ], shapes);
     }
 
     /// <summary>

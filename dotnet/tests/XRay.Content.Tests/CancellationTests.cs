@@ -35,7 +35,7 @@ public class CancellationTests
         SecurityLimits = new SecurityLimits
         {
             MaxFilesInArchive = long.MaxValue, MaxArchiveSize = long.MaxValue, MaxContentSize = long.MaxValue,
-            MaxTableCells = long.MaxValue, MaxIterations = long.MaxValue, MaxCompressionRatio = long.MaxValue,
+            MaxTableCells = long.MaxValue, MaxIterations = long.MaxValue, MaxCompressionRatio = long.MaxValue, MaxHtmlElements = long.MaxValue,
         },
         Options = new XRayOptions { PdfMaxSecondsPerDocument = 0 },
     };
@@ -203,7 +203,8 @@ public class CancellationTests
         var ex = Assert.ThrowsAny<Exception>(() => task.GetAwaiter().GetResult());
         Assert.IsAssignableFrom<OperationCanceledException>(ex);
 
-        var lag = Stopwatch.GetElapsedTime(cancelledAt);
+        // The worker can see the token before the callback above has run; it stopped at once then.
+        var lag = cancelledAt == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(cancelledAt);
         Assert.True(lag < TimeSpan.FromSeconds(5),
             $"returned {lag.TotalMilliseconds:0} ms after cancellation (total {started.Elapsed.TotalMilliseconds:0} ms)");
     }
@@ -358,7 +359,7 @@ public class CancellationTests
     {
         // A zip holding a zip: the inner extraction passes no token of its own, so it only stops
         // if the outer one is still in force.
-        var inner = Zip(Enumerable.Range(0, 30_000).Select(i => ($"x{i}.txt", $"inner {i}")).ToArray());
+        var inner = Zip(Enumerable.Range(0, 120_000).Select(i => ($"x{i}.txt", $"inner {i}")).ToArray());
         var outer = Zip(("inner.zip", Encoding.Latin1.GetString(inner)));
         // Latin-1 round-trips bytes only for a Latin-1 aware writer; build the outer zip by bytes.
         using var ms = new MemoryStream();

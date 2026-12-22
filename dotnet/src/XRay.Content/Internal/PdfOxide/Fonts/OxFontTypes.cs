@@ -205,6 +205,7 @@ internal sealed class OxCIDToGIDMap
 
     public readonly Kind MapKind;
     public readonly ushort[]? GidArray;
+    public bool IsExplicit => MapKind == Kind.Explicit;
 
     private OxCIDToGIDMap(Kind kind, ushort[]? gids) { MapKind = kind; GidArray = gids; }
 
@@ -334,6 +335,15 @@ internal static class OxFontTables
     /// </summary>
     public static char? PdfDocEncodingLookup(byte code) => code switch
     {
+        0x18 => '\u02D8', // breve
+        0x19 => '\u02C7', // caron
+        0x1A => '\u02C6', // modifier circumflex
+        0x1B => '\u02D9', // dot above
+        0x1C => '\u02DD', // double acute
+        0x1D => '\u02DB', // ogonek
+        0x1E => '\u02DA', // ring above
+        0x1F => '\u02DC', // small tilde
+        0xA0 => '\u20AC', // Euro
         <= 0x7F => (char)code,
         0x80 => '•',  // bullet
         0x81 => '†',  // dagger
@@ -527,6 +537,21 @@ internal static class OxFontTables
         'ﬅ' => "st",  // long s + t
         'ﬆ' => "st",
         _ => null,
+    };
+
+    /// <summary>
+    /// The Unicode bracket piece for one of Adobe Symbol's private use code points U+F8EB–F8FE
+    /// (<c>symbol_brackets.rs</c>); any other character unchanged.
+    /// </summary>
+    public static char SymbolBracket(char c) => c switch
+    {
+        >= '\uF8EB' and <= '\uF8ED' => (char)(0x239B + (c - 0xF8EB)), // left parenthesis
+        >= '\uF8EE' and <= '\uF8F0' => (char)(0x23A1 + (c - 0xF8EE)), // left square bracket
+        >= '\uF8F1' and <= '\uF8F4' => (char)(0x23A7 + (c - 0xF8F1)), // left curly bracket, extension
+        >= '\uF8F6' and <= '\uF8F8' => (char)(0x239E + (c - 0xF8F6)), // right parenthesis
+        >= '\uF8F9' and <= '\uF8FB' => (char)(0x23A4 + (c - 0xF8F9)), // right square bracket
+        >= '\uF8FC' and <= '\uF8FE' => (char)(0x23AB + (c - 0xF8FC)), // right curly bracket
+        _ => c,
     };
 
     /// <summary>The four punctuation glyph names the Item 1 interceptions can recover from.</summary>
@@ -872,6 +897,11 @@ internal static class OxStd14
                     120 => 500.0f,
                     121 => 444.0f,
                     122 => 389.0f,
+                    96 => 333.0f,
+                    123 => 348.0f,
+                    124 => 220.0f,
+                    125 => 348.0f,
+                    126 => 570.0f,
                     _ => null,
                 };
             }
@@ -960,6 +990,11 @@ internal static class OxStd14
                     120 => 500.0f,
                     121 => 500.0f,
                     122 => 444.0f,
+                    96 => 333.0f,
+                    123 => 394.0f,
+                    124 => 220.0f,
+                    125 => 394.0f,
+                    126 => 520.0f,
                     _ => null,
                 };
             }
@@ -1048,6 +1083,11 @@ internal static class OxStd14
                     120 => 444.0f,
                     121 => 444.0f,
                     122 => 389.0f,
+                    96 => 333.0f,
+                    123 => 400.0f,
+                    124 => 275.0f,
+                    125 => 400.0f,
+                    126 => 541.0f,
                     _ => null,
                 };
             }
@@ -1141,6 +1181,13 @@ internal static class OxStd14
                 120 => 500.0f,
                 121 => 500.0f,
                 122 => 444.0f,
+                94 => 469.0f,
+                95 => 500.0f,
+                96 => 333.0f,
+                123 => 480.0f,
+                124 => 200.0f,
+                125 => 480.0f,
+                126 => 541.0f,
                 _ => null,
             };
         }
@@ -1213,6 +1260,30 @@ internal static class OxStd14
                     120 => 556.0f,
                     121 => 556.0f,
                     122 => 500.0f,
+                    35 => 556.0f,
+                    36 => 556.0f,
+                    37 => 889.0f,
+                    38 => 722.0f,
+                    39 => 278.0f,
+                    40 => 333.0f,
+                    41 => 333.0f,
+                    42 => 389.0f,
+                    43 => 584.0f,
+                    60 => 584.0f,
+                    61 => 584.0f,
+                    62 => 584.0f,
+                    63 => 611.0f,
+                    64 => 975.0f,
+                    91 => 333.0f,
+                    92 => 278.0f,
+                    93 => 333.0f,
+                    94 => 584.0f,
+                    95 => 556.0f,
+                    96 => 278.0f,
+                    123 => 389.0f,
+                    124 => 280.0f,
+                    125 => 389.0f,
+                    126 => 584.0f,
                     _ => null,
                 };
             }
@@ -1221,6 +1292,15 @@ internal static class OxStd14
                 32 => 278.0f,
                 33 => 278.0f,
                 34 => 355.0f,
+                35 => 556.0f,
+                36 => 556.0f,
+                37 => 889.0f,
+                38 => 667.0f,
+                39 => 222.0f,
+                40 => 333.0f,
+                41 => 333.0f,
+                42 => 389.0f,
+                43 => 584.0f,
                 44 => 278.0f,
                 45 => 333.0f,
                 46 => 278.0f,
@@ -1279,7 +1359,22 @@ internal static class OxStd14
                 119 => 722.0f,
                 120 => 500.0f,
                 121 => 500.0f,
-                122 => 444.0f,
+                60 => 584.0f,
+                61 => 584.0f,
+                62 => 584.0f,
+                63 => 556.0f,
+                64 => 1015.0f,
+                91 => 278.0f,
+                92 => 278.0f,
+                93 => 278.0f,
+                94 => 469.0f,
+                95 => 556.0f,
+                96 => 222.0f,
+                122 => 500.0f,
+                123 => 334.0f,
+                124 => 260.0f,
+                125 => 334.0f,
+                126 => 584.0f,
                 _ => null,
             };
         }

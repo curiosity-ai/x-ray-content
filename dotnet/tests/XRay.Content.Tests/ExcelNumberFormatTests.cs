@@ -151,7 +151,6 @@ public sealed class ExcelNumberFormatTests
     [InlineData("@")]
     [InlineData("# ?/?")]
     [InlineData("0.00E+00")]
-    [InlineData("[h]:mm:ss")]
     public void AnUnsupportedFormatDefersToTheCaller(string code) =>
         Assert.Null(ExcelNumberFormat.Apply(code, 1234.5));
 
