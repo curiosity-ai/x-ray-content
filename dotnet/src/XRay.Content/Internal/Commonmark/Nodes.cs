@@ -37,6 +37,8 @@ public enum NodeType
     FootnoteReference,
     Math,
     Alert,
+    HtmlBlock,
+    HtmlInline,
 }
 
 public enum ListType { Bullet, Ordered }
@@ -157,7 +159,7 @@ public sealed class MdNode
     public NodeType Type;
 
     // Payloads (only the field matching Type is meaningful).
-    public string Literal = "";           // Text, Raw
+    public string Literal = "";           // Text, Raw, HtmlBlock, HtmlInline
     public NodeList List;                 // List, Item, TaskItem
     public NodeHeading Heading;
     public NodeCodeBlock CodeBlock;
@@ -224,7 +226,7 @@ public sealed class MdNode
             or NodeType.List or NodeType.Item or NodeType.CodeBlock or NodeType.Paragraph
             or NodeType.Heading or NodeType.ThematicBreak or NodeType.Table
             or NodeType.TableRow or NodeType.TableCell or NodeType.TaskItem
-            or NodeType.Alert => true,
+            or NodeType.Alert or NodeType.HtmlBlock => true,
         _ => false,
     };
 

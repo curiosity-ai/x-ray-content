@@ -627,7 +627,7 @@ internal static class HtmlToMarkdown
         // When set, every <table> handled contributes a 2D cell grid to this sink (mirrors the
         // crate's structure collector `push_table_data`): nested tables are emitted before their
         // parent, in the order the two cell-walks (render + collect) encounter them.
-        public Action<List<List<string>>>? TableEmit { get; init; }
+        public Action<HtmlTable>? TableEmit { get; init; }
         // When set, every <img> handled reports its (alt, src) to this sink (mirrors the crate's
         // structure collector `push_image`), so images inside table cells become image nodes.
         public Action<string?, string>? ImageEmit { get; init; }
@@ -642,7 +642,7 @@ internal static class HtmlToMarkdown
     /// mirroring the html-to-markdown crate's document-structure collector. Each grid is passed
     /// to <paramref name="emit"/>; nested tables are emitted before their enclosing table.
     /// </summary>
-    public static void EmitTableTree(HNode table, Action<List<List<string>>> emit,
+    public static void EmitTableTree(HNode table, Action<HtmlTable> emit,
         Action<string?, string>? imageEmit = null)
     {
         var ctx = new Ctx { TableEmit = emit, ImageEmit = imageEmit };
@@ -659,7 +659,7 @@ internal static class HtmlToMarkdown
     /// header.
     /// </para>
     /// </summary>
-    private static List<List<string>> CollectGrid(HNode table, Ctx ctx)
+    private static HtmlTable CollectGrid(HNode table, Ctx ctx)
     {
         var rows = new List<IReadOnlyList<GridCellSpan>>();
         foreach (var row in TableRows(table))
@@ -668,15 +668,17 @@ internal static class HtmlToMarkdown
             foreach (var cell in CollectTableCells(row))
             {
                 var (colspan, rowspan) = GetColspanRowspan(cell);
-                cells.Add(new GridCellSpan(RenderCellForGrid(cell, ctx), colspan, rowspan));
+                cells.Add(new GridCellSpan(RenderCellForGrid(cell, ctx), colspan, rowspan, cell.Tag == "th"));
             }
             rows.Add(cells);
         }
 
-        return Tables.GridFlatten.FlattenSpannedRows(rows, c => c.ColSpan, c => c.RowSpan, c => c.Content);
+        var (flat, grid) = Tables.GridFlatten.FlattenWithRoles(
+            rows, c => c.ColSpan, c => c.RowSpan, c => c.Content, c => c.IsHeader);
+        return new HtmlTable(flat, grid);
     }
 
-    private readonly record struct GridCellSpan(string Content, int ColSpan, int RowSpan);
+    private readonly record struct GridCellSpan(string Content, int ColSpan, int RowSpan, bool IsHeader);
 
     // Cell content for the grid: walk children under in-cell context, normalize (keep newlines),
     // trim. Mirrors collect_grid_row's `normalize_whitespace(walk_node(children)).trim()`.

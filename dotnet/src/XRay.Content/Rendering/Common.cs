@@ -1,3 +1,4 @@
+using XRay.Content.Internal.Commonmark;
 using System.Text;
 using XRay.Content.Types;
 
@@ -188,51 +189,67 @@ public static class RenderCommon
     }
 
     /// <summary>Render a table (Table.cells) as a GFM pipe table. Matches Rust `render_table_markdown`.</summary>
-    public static string RenderTableMarkdown(IReadOnlyList<List<string>> cells)
+    public static string RenderTableMarkdown(IReadOnlyList<List<string>> cells) => RenderTableMarkdown(cells, true);
+
+    /// <summary>
+    /// Render a table as a GFM pipe table. Without a header row an empty one is written ahead of the
+    /// data, since GFM has no headerless table. Matches Rust `render_cells_markdown`.
+    /// </summary>
+    public static string RenderTableMarkdown(IReadOnlyList<List<string>> cells, bool hasHeader)
     {
         if (cells.Count == 0) return "";
         int numCols = cells.Max(r => r.Count);
         if (numCols == 0) return "";
 
         var sb = new StringBuilder();
-        var header = cells[0];
-        sb.Append('|');
-        for (int col = 0; col < numCols; col++)
-        {
-            sb.Append(' ');
-            PushEscapedPipe(sb, col < header.Count ? header[col] : "");
-            sb.Append(" |");
-        }
-        sb.Append('\n');
+        AppendRow(hasHeader ? cells[0] : new List<string>());
         sb.Append('|');
         for (int i = 0; i < numCols; i++) sb.Append(" --- |");
         sb.Append('\n');
+        for (int r = hasHeader ? 1 : 0; r < cells.Count; r++) AppendRow(cells[r]);
+        return sb.ToString();
 
-        for (int r = 1; r < cells.Count; r++)
+        void AppendRow(List<string> row)
         {
-            var row = cells[r];
             sb.Append('|');
             for (int col = 0; col < numCols; col++)
             {
                 sb.Append(' ');
-                PushEscapedPipe(sb, col < row.Count ? row[col] : "");
+                PushEscapedCell(sb, col < row.Count ? row[col] : "");
                 sb.Append(" |");
             }
             sb.Append('\n');
         }
-        return sb.ToString();
     }
 
-    private static void PushEscapedPipe(StringBuilder sb, string content)
+    /// <summary>
+    /// A table as Markdown, with its declared header row and its cell annotations. Port of
+    /// <c>table_to_markdown</c> (<c>types/tables.rs</c>).
+    /// </summary>
+    internal static string TableToMarkdown(Table table) =>
+        table.CellAnnotations is { Count: > 0 }
+            ? ComrakBridge.RenderAnnotatedTable(table)
+            : RenderTableMarkdown(table.Cells, table.HasHeader);
+
+    /// <summary>Append a cell, escaping what would end it: a pipe, and a line break, which becomes
+    /// <c>&lt;br&gt;</c>.</summary>
+    internal static void PushEscapedCell(StringBuilder sb, string content)
     {
-        if (!content.Contains('|'))
+        if (content.AsSpan().IndexOfAny('|', '\n', '\r') < 0)
         {
             sb.Append(content);
             return;
         }
-        foreach (var ch in content)
+        for (int i = 0; i < content.Length; i++)
         {
+            char ch = content[i];
             if (ch == '|') sb.Append("\\|");
+            else if (ch == '\n') sb.Append("<br>");
+            else if (ch == '\r')
+            {
+                if (i + 1 < content.Length && content[i + 1] == '\n') i++;
+                sb.Append("<br>");
+            }
             else sb.Append(ch);
         }
     }
@@ -249,7 +266,17 @@ public static class RenderCommon
         return sb.ToString();
     }
 
-    public static string RenderTableDjot(IReadOnlyList<List<string>> cells) => RenderTableMarkdown(cells);
+    /// <summary>
+    /// Render a table as a Djot pipe table: GFM's syntax, except that Djot has no line break inside a
+    /// cell and <c>&lt;br&gt;</c> would print literally, so a cell's line break becomes a space.
+    /// </summary>
+    public static string RenderTableDjot(IReadOnlyList<List<string>> cells) =>
+        RenderTableMarkdown(cells.Select(row => row.Select(FlattenLineBreaks).ToList()).ToList());
+
+    private static string FlattenLineBreaks(string cell) =>
+        cell.AsSpan().IndexOfAny('\r', '\n') < 0
+            ? cell
+            : cell.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
 
     public static string NormalizeInlineText(string text)
     {
@@ -409,6 +436,7 @@ public sealed class FootnoteEntry
 public sealed class FootnoteCollector
 {
     private readonly Dictionary<uint, uint> _refNumbers = new();
+    private readonly Dictionary<string, uint> _anchorNumbers = new();
     private readonly List<FootnoteEntry> _definitions = new();
 
     public FootnoteCollector(InternalDocument doc)
@@ -450,7 +478,7 @@ public sealed class FootnoteCollector
             }
         }
 
-        var anchorToNumber = new Dictionary<string, uint>();
+        var anchorToNumber = _anchorNumbers;
         uint nextNumber = 1;
         for (int i = 0; i < doc.Elements.Count; i++)
         {
@@ -488,6 +516,8 @@ public sealed class FootnoteCollector
     }
 
     public uint? RefNumber(uint elemIndex) => _refNumbers.TryGetValue(elemIndex, out var n) ? n : null;
+
+    internal uint? AnchorNumber(string anchor) => _anchorNumbers.TryGetValue(anchor, out var n) ? n : null;
 
     public IReadOnlyList<FootnoteEntry> Definitions => _definitions;
 }

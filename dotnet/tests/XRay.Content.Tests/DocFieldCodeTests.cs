@@ -15,14 +15,14 @@ public sealed class DocFieldCodeTests
     public void OnlyTheFieldResultSurvivesTheInstruction()
     {
         // The instruction between BEGIN and SEPARATOR is markup; only the result survives.
-        Assert.Equal("AresultB", DocExtractor.NormalizeDocText("A\u0013FIELD\u0014result\u0015B"));
+        Assert.Equal("AresultB", Internal.Doc.DocTextRules.Normalize("A\u0013FIELD\u0014result\u0015B"));
     }
 
     [Fact]
     public void HyperlinkInstructionIsDroppedAndItsResultKept()
     {
         const string text = "See \u0013 HYPERLINK \"http://example.com/spec\" \\o \"Spec\" \u0014the specification\u0015 for details.";
-        Assert.Equal("See the specification for details.", DocExtractor.NormalizeDocText(text));
+        Assert.Equal("See the specification for details.", Internal.Doc.DocTextRules.Normalize(text));
     }
 
     [Fact]
@@ -34,29 +34,29 @@ public sealed class DocFieldCodeTests
                             "\u0013 PAGEREF _Toc102 \\h \u00142\u0015\tMethods\n" +
                             "\u0015" +
                             "Body text.";
-        Assert.Equal("1\tIntroduction\n2\tMethods\nBody text.", DocExtractor.NormalizeDocText(text));
+        Assert.Equal("1\tIntroduction\n2\tMethods\nBody text.", Internal.Doc.DocTextRules.Normalize(text));
     }
 
     [Fact]
     public void TextAfterAnUnterminatedFieldBeginIsKept()
     {
         // BEGIN with no END at all: treated as inert so the document tail is never lost.
-        Assert.Equal("Intro.\nPAGEREF _Toc1 \\h", DocExtractor.NormalizeDocText("Intro.\n\u0013PAGEREF _Toc1 \\h \u0014"));
+        Assert.Equal("Intro.\nPAGEREF _Toc1 \\h", Internal.Doc.DocTextRules.Normalize("Intro.\n\u0013PAGEREF _Toc1 \\h \u0014"));
     }
 
     [Fact]
     public void AStrayFieldEndWithoutABeginIsIgnored()
     {
-        Assert.Equal("BeforeAfter", DocExtractor.NormalizeDocText("Before\u0015After"));
+        Assert.Equal("BeforeAfter", Internal.Doc.DocTextRules.Normalize("Before\u0015After"));
         // Unbalanced END markers must not underflow the field stack.
-        Assert.Equal("7Tail", DocExtractor.NormalizeDocText("\u0015\u0013 SEQ Figure \\* ARABIC \u00147\u0015\u0015Tail"));
+        Assert.Equal("7Tail", Internal.Doc.DocTextRules.Normalize("\u0015\u0013 SEQ Figure \\* ARABIC \u00147\u0015\u0015Tail"));
     }
 
     [Fact]
     public void ATerminatedFieldWithoutASeparatorContributesNoText()
     {
         // BEGIN..END with no SEPARATOR: the field has no result, so there is nothing to emit.
-        Assert.Equal("AB", DocExtractor.NormalizeDocText("A\u0013 SEQ Figure \\* MERGEFORMAT \u0015B"));
+        Assert.Equal("AB", Internal.Doc.DocTextRules.Normalize("A\u0013 SEQ Figure \\* MERGEFORMAT \u0015B"));
     }
 
     [Fact]
@@ -65,7 +65,7 @@ public sealed class DocFieldCodeTests
         // 0x1E is a hyphen the reader SEES; dropping it welds the compound together.
         Assert.Equal(
             "Section twenty‑one of the sub‑section",
-            DocExtractor.NormalizeDocText("Section twenty\u001Eone of the sub\u001Esection"));
+            Internal.Doc.DocTextRules.Normalize("Section twenty\u001Eone of the sub\u001Esection"));
     }
 
     [Fact]
@@ -75,7 +75,7 @@ public sealed class DocFieldCodeTests
         // rendered, 0x1F only when the line breaks there.
         Assert.Equal(
             "self‑contained extraordinary",
-            DocExtractor.NormalizeDocText("self\u001Econtained extra\u001Fordinary"));
+            Internal.Doc.DocTextRules.Normalize("self\u001Econtained extra\u001Fordinary"));
     }
 
     [Fact]
@@ -85,6 +85,6 @@ public sealed class DocFieldCodeTests
         // clause number must keep its hyphen.
         Assert.Equal(
             "See clause 3‑4.",
-            DocExtractor.NormalizeDocText("See \u0013 REF _Ref1 \\h \u0014clause 3\u001E4\u0015."));
+            Internal.Doc.DocTextRules.Normalize("See \u0013 REF _Ref1 \\h \u0014clause 3\u001E4\u0015."));
     }
 }

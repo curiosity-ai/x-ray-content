@@ -118,23 +118,16 @@ public sealed class DocPapxTests
     }
 
     /// <summary>
-    /// A document whose only heading-styled paragraph is list-bound emits no styled heading at
-    /// all, so it must fall back to shape rather than end up with no heading structure.
+    /// <c>simple.doc</c> has one <c>Heading 1</c> paragraph, whose list index 2047 takes it out of its list.
+    /// It is the only heading: no other paragraph is one by its shape.
     /// </summary>
-    /// <remarks>
-    /// <c>simple.doc</c> is exactly that: its <c>Heading 1</c> paragraph also carries a list
-    /// binding, and a list binding wins (matching the DOCX path's handling of <c>w:numPr</c>).
-    /// Counting it as "this document uses heading styles" suppressed the heuristic while emitting
-    /// nothing in its place.
-    /// </remarks>
     [Fact]
-    public void ADocumentWhoseOnlyStyledHeadingIsListBoundFallsBackToShape()
+    public void AHeadingTakenOutOfItsListIsAHeading()
     {
         var doc = Extract("vendored/unstructured/doc/simple.doc");
 
-        int headings = doc.Elements.Count(e => e.Kind.Tag == ElementKindTag.Heading);
-
-        Assert.Equal(3, headings);
+        var heading = Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.Heading);
+        Assert.Equal("These are a few of my favorite things:", heading.Text);
     }
 
     /// <summary>A document with no list bindings must not gain list structure.</summary>

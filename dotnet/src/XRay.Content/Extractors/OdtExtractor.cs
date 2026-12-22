@@ -2,7 +2,6 @@
 // Tracked-changes/revisions are omitted (the C# port's
 // InternalDocument.Revisions is [JsonIgnore]); image_kind::classify is skipped.
 
-using System.IO.Compression;
 using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
@@ -25,21 +24,13 @@ public sealed class OdtExtractor : IExtractor
     {
         byte[] bytes = content.ToArray();
 
-        InternalDocument doc;
-        using (var archiveStream = new MemoryStream(bytes, writable: false))
-        using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read))
-        {
-            doc = OdfContentParser.BuildInternalDocument(archive, config.SecurityLimits);
-        }
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var archive = ZipBombValidator.OpenValidated(stream, config.SecurityLimits);
+        var doc = OdfContentParser.BuildInternalDocument(archive, config.SecurityLimits);
         doc.MimeType = mimeType;
 
-        // Metadata from meta.xml.
-        OdtProperties props;
-        using (var metaStream = new MemoryStream(bytes, writable: false))
-        using (var metaArchive = new ZipArchive(metaStream, ZipArchiveMode.Read))
-        {
-            props = OdfMetadata.Extract(metaArchive);
-        }
+        // meta.xml has the same schema in every ODF format.
+        var props = OdfMetadata.Extract(archive);
 
         doc.Metadata = BuildMetadata(props);
         OcrImageSource.AddPicturesFromZip(doc, bytes, config, "Pictures/");

@@ -286,6 +286,19 @@ public sealed class SecurityBudget
         catch (SecurityException) { return false; }
     }
 
+    /// <summary>Table cells that can still be charged.</summary>
+    internal long RemainingTableCells => Math.Max(_maxTableCells - _cells, 0);
+
+    /// <summary>Give back cells that were charged and turned out not to exist.</summary>
+    internal void ReleaseTableCells(long count) => _cells = Math.Max(_cells - count, 0);
+
+    /// <summary>The table-cell and text charges, which a part that is left out gives back.</summary>
+    internal readonly record struct Charges(long Cells, long Text);
+
+    internal Charges CurrentCharges => new(_cells, _contentSize);
+
+    internal void Restore(Charges charges) => (_cells, _contentSize) = (charges.Cells, charges.Text);
+
     private static long SaturatingAdd(long a, long b)
     {
         long sum = unchecked(a + b);
@@ -412,10 +425,57 @@ public static class ZipBombValidator
         }
     }
 
+    /// <summary>
+    /// Read an entry, stopping at <paramref name="maxBytes"/> whatever size its header declares.
+    /// </summary>
+    internal static byte[] ReadBounded(System.IO.Compression.ZipArchiveEntry entry, long maxBytes)
+    {
+        using var source = entry.Open();
+        using var buffer = new MemoryStream();
+        if (!Cancel.CopyBounded(source, buffer, maxBytes))
+            throw SecurityException.ArchiveTooLarge((ulong)Math.Max(entry.Length, maxBytes + 1), maxBytes);
+        return buffer.ToArray();
+    }
+
     private static ulong SaturatingAdd(ulong a, ulong b)
     {
         ulong sum = unchecked(a + b);
         return sum < a ? ulong.MaxValue : sum;
+    }
+}
+
+/// <summary>XML parsing held to the element depth a document may have.</summary>
+internal static class XmlLimits
+{
+    /// <summary>
+    /// <see cref="Cancel.ParseXml"/>, refusing a document whose elements nest deeper than
+    /// <see cref="SecurityLimits.MaxXmlDepth"/> or <see cref="SecurityLimits.MaxNestingDepth"/>. Code
+    /// that recurses over the result is bounded by the same number.
+    /// </summary>
+    public static System.Xml.Linq.XDocument Parse(string xml, System.Xml.Linq.LoadOptions options, SecurityLimits? limits)
+    {
+        limits ??= new SecurityLimits();
+        long maxDepth = Math.Min(limits.MaxXmlDepth, limits.MaxNestingDepth);
+        var document = Cancel.ParseXml(xml, options);
+        long depth = 1;
+        var element = document.Root;
+        for (long visited = 0; element is not null; visited++)
+        {
+            Cancel.Every(visited, 0xFFFF);
+            if (depth > maxDepth) throw SecurityException.XmlDepthExceeded(depth, maxDepth);
+            if (element.Elements().FirstOrDefault() is { } child) { element = child; depth++; continue; }
+            System.Xml.Linq.XElement? next = null;
+            while (element is not null && (next = NextElement(element)) is null) { element = element.Parent; depth--; }
+            element = next;
+        }
+        return document;
+    }
+
+    private static System.Xml.Linq.XElement? NextElement(System.Xml.Linq.XElement element)
+    {
+        for (var node = element.NextNode; node is not null; node = node.NextNode)
+            if (node is System.Xml.Linq.XElement next) return next;
+        return null;
     }
 }
 
@@ -434,6 +494,28 @@ public static class PathSafety
         foreach (var part in path.Split('/', '\\'))
             if (part == "..") return true;
         return false;
+    }
+
+    /// <summary>
+    /// The archive entry a part's relationship names: <paramref name="target"/> resolved against the
+    /// folder <paramref name="baseFolder"/>, or from the archive root when it starts with a slash.
+    /// <c>null</c> when it leaves the archive or is not a path. Port of <c>resolve_container_entry</c>.
+    /// </summary>
+    internal static string? ResolveContainerEntry(string baseFolder, string target)
+    {
+        target = target.Replace('\\', '/');
+        if (target.Contains('\0') || target.StartsWith("//", StringComparison.Ordinal)
+            || (target.Length >= 2 && char.IsAsciiLetter(target[0]) && target[1] == ':')) return null;
+
+        var parts = new List<string>();
+        foreach (var part in (target.StartsWith('/') ? target : baseFolder + "/" + target).Split('/'))
+        {
+            if (part is "" or ".") continue;
+            if (part != "..") parts.Add(part);
+            else if (parts.Count == 0) return null;
+            else parts.RemoveAt(parts.Count - 1);
+        }
+        return parts.Count == 0 ? null : string.Join('/', parts);
     }
 }
 

@@ -525,6 +525,7 @@ public sealed class OrgExtractor : IExtractor
             PageNumber = 0,
             BoundingBox = null,
             Columns = hasHeader ? new List<string>(cells[0]) : null,
+            HasHeader = hasHeader,
         }, null, null);
     }
 

@@ -598,9 +598,11 @@ public sealed class HtmlWalker
         var root = HtmlDom.Parse(tableHtml);
         var table = FindFirstTag(root, "table");
         if (table is null) return;
-        HtmlToMarkdown.EmitTableTree(table, grid =>
+        HtmlToMarkdown.EmitTableTree(table, source =>
         {
-            if (grid.Count > 0) { ChargeCells(grid); _b.PushTableFromCells(grid, null, null); }
+            if (source.Cells.Count == 0) return;
+            ChargeCells(source.Cells);
+            _b.PushTableFromGrid(source.Cells, source.Grid, null, null);
         }, (alt, src) => EmitImage(alt, src));
     }
 

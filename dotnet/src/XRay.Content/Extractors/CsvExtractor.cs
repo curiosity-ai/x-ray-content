@@ -28,13 +28,18 @@ public sealed partial class CsvExtractor : IExtractor
         var rows = ParseCsv(text, delimiter);
 
         // A CSV's cost is its cells, not its bytes: a few hundred kilobytes of commas declares
-        // millions of them. Charged per row so the walk stops at the limit rather than after it.
+        // millions of them. Charged per row so the walk stops at the limit rather than after it, and
+        // as the rectangle the rows are padded to: one wide row widens every row in the Markdown.
         var budget = SecurityBudget.FromConfig(config);
+        long rowsSeen = 0, widest = 0, charged = 0;
         foreach (var row in rows)
         {
             Cancel.ThrowIfRequested();
             budget.Step();
-            budget.AddCells(row.Count);
+            widest = Math.Max(widest, row.Count);
+            long rectangle = ++rowsSeen * widest;
+            budget.AddCells(rectangle - charged);
+            charged = rectangle;
             foreach (var cell in row)
             {
                 budget.CheckEntity(cell);
@@ -69,6 +74,7 @@ public sealed partial class CsvExtractor : IExtractor
             PageNumber = 1,
             BoundingBox = null,
             Columns = hasHeader && rows.Count > 0 ? new List<string>(rows[0]) : null,
+            HasHeader = hasHeader,
         };
 
         // The table is pushed as a real element (so every renderer sees a table, not a
@@ -89,7 +95,10 @@ public sealed partial class CsvExtractor : IExtractor
         char[] candidates = { ',', '\t', '|', ';' };
         char best = ',';
         int bestScore = 0;
-        string sample = string.Join("\n", text.Split('\n').Take(10));
+        // Spacer rows and leading comments say nothing about the columns, and a short sample is
+        // dominated by a title block.
+        string sample = string.Join("\n", text.Split('\n')
+            .Where(line => line.AsSpan().Trim() is { Length: > 0 } trimmed && trimmed[0] != '#').Take(50));
 
         foreach (var candidate in candidates)
         {
@@ -322,8 +331,10 @@ public sealed partial class CsvExtractor : IExtractor
             md.Append('|');
             for (int j = 0; j < colCount; j++)
             {
-                string cell = j < rows[i].Count ? rows[i][j].Trim() : "";
-                md.Append(' ').Append(cell).Append(" |");
+                string cell = j < rows[i].Count ? rows[i][j] : "";
+                md.Append(' ');
+                InternalDocumentBuilder.AppendMarkdownCell(md, cell);
+                md.Append(" |");
             }
             md.Append('\n');
             if (hasHeader && i == 0)

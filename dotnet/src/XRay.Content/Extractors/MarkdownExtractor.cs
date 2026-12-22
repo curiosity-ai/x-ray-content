@@ -333,7 +333,7 @@ public sealed class MarkdownExtractor : IExtractor
                     if (tableRows.Count > 0)
                     {
                         string md = CellsToMarkdown(tableRows);
-                        var table = new Table { Cells = tableRows, Markdown = md, PageNumber = 1 };
+                        var table = new Table { Cells = tableRows, Markdown = md, PageNumber = 1, Columns = new List<string>(tableRows[0]) };
                         b.PushTable(table, null, null);
                         tableRows = new List<List<string>>();
                     }

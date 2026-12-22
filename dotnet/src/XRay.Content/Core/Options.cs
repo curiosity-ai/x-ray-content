@@ -70,6 +70,13 @@ public sealed class XRayOptions
     public bool ExcelNumberFormats { get; init; } = true;
 
     /// <summary>
+    /// Leave out of an <c>.xlsx</c> or <c>.xls</c> workbook what its reader does not see: hidden
+    /// sheets, hidden rows and columns, and the cells a merged range covers. The workbook's metadata
+    /// still names them. Off by default. Upstream's <c>spreadsheet_options.final_view</c>.
+    /// </summary>
+    public bool ExcelVisibleCellsOnly { get; init; }
+
+    /// <summary>
     /// Fixed part of the per-document wall-clock guard for PDF extraction, in seconds. Also the
     /// floor: a one-page document still gets this long.
     /// </summary>
@@ -176,6 +183,8 @@ public sealed class XRayOptions
                 Flag(Own("OXIDE_SPANS")) ?? defaults.UsePortedPdfSpans,
             ExcelNumberFormats =
                 Flag(Own("EXCEL_NUMBER_FORMATS")) ?? defaults.ExcelNumberFormats,
+            ExcelVisibleCellsOnly =
+                Flag(Own("EXCEL_VISIBLE_CELLS_ONLY")) ?? defaults.ExcelVisibleCellsOnly,
             PdfBaseSeconds =
                 Integer(Own("PDF_BASE_SECONDS")) ?? defaults.PdfBaseSeconds,
             PdfMillisecondsPerPage =

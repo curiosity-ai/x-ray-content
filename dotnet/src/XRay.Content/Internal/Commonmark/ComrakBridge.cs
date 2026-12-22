@@ -20,7 +20,13 @@ internal static class ComrakBridge
         public ContainerKind Kind;
     }
 
-    public static MdNode Build(InternalDocument doc)
+    /// <summary>What the tree is written as. The two differ in how a table without a header row is
+    /// built: GFM needs one, HTML does not.</summary>
+    internal enum Target { Markdown, Html }
+
+    public static MdNode Build(InternalDocument doc) => Build(doc, Target.Markdown);
+
+    internal static MdNode Build(InternalDocument doc, Target output)
     {
         var root = new MdNode(NodeType.Document);
         var footnotes = new FootnoteCollector(doc);
@@ -108,6 +114,10 @@ internal static class ComrakBridge
                     {
                         Heading = new NodeHeading { Level = Math.Clamp(elemKind.Level, MinHeadingLevel, MaxHeadingLevel) },
                     };
+                    if (elemAttributes is not null
+                        && elemAttributes.TryGetValue(InternalElement.ListItemSourceLabelAttribute, out var number)
+                        && number.Length > 0)
+                        AppendLabel(heading, number);
                     BuildInlines(heading, elemText, elemAnnotations);
                     parent.Append(heading);
                     break;
@@ -135,12 +145,14 @@ internal static class ComrakBridge
                         && rawLabel.Length > 0
                         ? rawLabel
                         : null;
+                    int? ordinal = elemKind.Ordered && sourceLabel is not null ? DecimalOrdinal(sourceLabel) : null;
+                    if (ordinal is not null) sourceLabel = null;
                     bool numbered = elemKind.Ordered && sourceLabel is null;
                     var itemList = new NodeList
                     {
                         ListType = numbered ? ListType.Ordered : ListType.Bullet,
                         BulletChar = (byte)'-',
-                        Start = 1,
+                        Start = ordinal ?? 1,
                         Tight = true,
                         Delimiter = ListDelimType.Period,
                     };
@@ -152,7 +164,21 @@ internal static class ComrakBridge
                     item.Append(itemPara);
 
                     MdNode listParent;
-                    if (parent.Type == NodeType.List)
+                    if (parent.Type == NodeType.List && ordinal is { } wanted && NextOrdinal(parent) != wanted)
+                    {
+                        // The source's own number does not follow from the list so far: a restart, or
+                        // the first item of a list that does not start at one.
+                        if (parent.FirstChild is null) parent.List = itemList;
+                        else
+                        {
+                            var restarted = new MdNode(NodeType.List) { List = itemList };
+                            parent.Parent!.Append(restarted);
+                            if (containerStack.Count > 0 && containerStack[^1].Node == parent) containerStack[^1].Node = restarted;
+                            parent = restarted;
+                        }
+                        listParent = parent;
+                    }
+                    else if (parent.Type == NodeType.List)
                     {
                         // A run opened by ListStart is already numbered; a labelled item joining it
                         // has to demote the whole run, or the writer resumes counting around it.
@@ -172,6 +198,7 @@ internal static class ComrakBridge
                         parent.Append(implicitList);
                         listParent = implicitList;
                     }
+                    item.List.Start = ordinal ?? NextOrdinal(listParent) ?? 1;
                     listParent.Append(item);
                     break;
                 }
@@ -206,16 +233,15 @@ internal static class ComrakBridge
                     if (ti >= 0 && ti < doc.Tables.Count)
                     {
                         var table = doc.Tables[ti];
-                        // Most formats mark their header row by writing one. A CSV, an org table or
-                        // a typst table has a first row that may be data, and the extractor says
-                        // which by whether it recorded `Columns`. Promoting that row anyway labels
-                        // the first record as the column names.
-                        bool hasHeader = doc.SourceFormat is not ("csv" or "orgmode" or "typst")
-                            || table.Columns is not null;
+                        if (output == Target.Html && BuildRetainedGridHtml(table) is { } gridNode)
+                        {
+                            parent.Append(gridNode);
+                            break;
+                        }
                         // A grid whose every row is empty has no columns to align, and a table node
                         // with zero columns renders as a bare row of pipes. Fall through to the
                         // pre-rendered markdown, if the extractor left any.
-                        var tableNode = BuildTable(table.Cells, hasHeader);
+                        var tableNode = BuildTable(table, RendersHeaderRow(table, doc.SourceFormat, output), output);
                         if (tableNode is not null)
                         {
                             parent.Append(tableNode);
@@ -265,7 +291,7 @@ internal static class ComrakBridge
                         };
                         MdNode inlineParent;
                         var last = parent.LastChild;
-                        if (last is { Type: NodeType.Paragraph }) inlineParent = last;
+                        if (last is { Type: NodeType.Paragraph or NodeType.Heading }) inlineParent = last;
                         else
                         {
                             inlineParent = new MdNode(NodeType.Paragraph);
@@ -503,6 +529,20 @@ internal static class ComrakBridge
         return root;
     }
 
+    /// <summary>The number of a decimal list label such as <c>3.</c>, or <c>null</c> for any other label.</summary>
+    private static int? DecimalOrdinal(string label) =>
+        label.Length is > 1 and <= 10 && label[^1] == '.' && label.AsSpan(0, label.Length - 1).IndexOfAnyExceptInRange('0', '9') < 0
+        && (label.Length == 2 || label[0] != '0')
+            ? int.Parse(label.AsSpan(0, label.Length - 1))
+            : null;
+
+    /// <summary>The number the next item of an ordered list gets. Each item keeps its own in
+    /// <see cref="NodeList.Start"/>, as comrak's do.</summary>
+    private static int? NextOrdinal(MdNode list) =>
+        list.List.ListType != ListType.Ordered ? null
+        : list.LastChild is { Type: NodeType.Item } last ? last.List.Start + 1
+        : list.List.Start;
+
     private static void PopContainer(List<ContainerEntry> stack, ContainerKind target)
     {
         for (int i = stack.Count - 1; i >= 0; i--)
@@ -517,18 +557,32 @@ internal static class ComrakBridge
 
     // ---- node constructors ----------------------------------------------
 
+    /// <summary>A heading's own number, before its text.</summary>
+    private static void AppendLabel(MdNode parent, string label)
+    {
+        // A line break would end the heading line.
+        label = label.Replace('\r', ' ').Replace('\n', ' ');
+        // After the `#` marks `1.` is not a list marker, but a text node that is one gets escaped.
+        if (label.Length is >= 2 and <= 10 && label[^1] is '.' or ')' && label.AsSpan(0, label.Length - 1).IndexOfAnyExceptInRange('0', '9') < 0)
+        {
+            parent.Append(new MdNode(NodeType.Raw) { Literal = label });
+            parent.Append(MkText(" "));
+            return;
+        }
+        int start = 0;
+        for (int i = 0; i < label.Length; i++)
+        {
+            string? reference = label[i] switch { '*' => "&#42;", '[' => "&#91;", ']' => "&#93;", _ => null };
+            if (reference is null) continue;
+            if (i > start) parent.Append(MkText(label[start..i]));
+            parent.Append(new MdNode(NodeType.Raw) { Literal = reference });
+            start = i + 1;
+        }
+        parent.Append(MkText(label[start..] + " "));
+    }
+
     private static MdNode MkText(string text) =>
         new(NodeType.Text) { Literal = RenderCommon.NormalizeInlineText(text) };
-
-    /// <summary>
-    /// Build a pipe table. When <paramref name="hasHeader"/> is false an empty header row is
-    /// synthesized ahead of the data, since GFM has no headerless table and promoting the first
-    /// data row would relabel it as the column names.
-    /// </summary>
-    /// <summary>
-    /// Build a table subtree from a 2-D cell grid, or <c>null</c> when the grid has no columns
-    /// for the caller to fall back on its pre-rendered markdown.
-    /// </summary>
 
     /// <summary>Lower bound comrak accepts for a heading level.</summary>
     private const byte MinHeadingLevel = 1;
@@ -599,12 +653,40 @@ internal static class ComrakBridge
         return (text[markerLen..], adjusted);
     }
 
-    private static MdNode? BuildTable(IReadOnlyList<List<string>> cells, bool hasHeader = true)
+    /// <summary>
+    /// Whether the table's first row is written as its header. A retained grid records the source's
+    /// per-cell role, so where it still describes the table it decides. Otherwise only a declared
+    /// header row (<see cref="Table.HasHeaderRow"/>) counts, except in Markdown, which has no
+    /// headerless table: there the first row is the header unless the source proved it is not.
+    /// A DOCX grid is retained for its merges and its source declares no table headerless.
+    /// </summary>
+    private static bool RendersHeaderRow(Table table, string sourceFormat, Target output)
     {
+        if (output == Target.Html) return table.HasHeaderRow;
+
+        if (sourceFormat != "docx" && table.RetainedGrid is { } grid && table.RetainedGridOccupancy() is not null
+            && grid.Cells.Exists(c => c.Row == 0))
+        {
+            return grid.Cells.Exists(c => c is { Row: 0, IsHeader: true });
+        }
+        return table.HasHeader;
+    }
+
+    /// <summary>
+    /// Build a table subtree, or <c>null</c> when the grid has no columns and the caller has to fall
+    /// back on the pre-rendered markdown. Without a header, Markdown gets an empty header row ahead of
+    /// the data, since promoting the first data row would relabel it as the column names; HTML gets
+    /// none.
+    /// </summary>
+    private static MdNode? BuildTable(Table table, bool hasHeader, Target output)
+    {
+        var cells = table.Cells;
         int numCols = cells.Count > 0 ? cells.Max(r => r.Count) : 0;
         if (numCols == 0) return null;
+
         int nonEmpty = cells.Sum(r => r.Count(c => c.Length > 0));
-        int syntheticHeaderRows = hasHeader ? 0 : 1;
+        int syntheticHeaderRows = hasHeader || output == Target.Html ? 0 : 1;
+        var annotations = AnnotationsByCell(table);
 
         var tableNode = new MdNode(NodeType.Table)
         {
@@ -617,7 +699,7 @@ internal static class ComrakBridge
             },
         };
 
-        if (!hasHeader)
+        if (syntheticHeaderRows > 0)
         {
             var emptyHeader = new MdNode(NodeType.TableRow) { TableRowHeader = true };
             for (int col = 0; col < numCols; col++) emptyHeader.Append(new MdNode(NodeType.TableCell));
@@ -626,18 +708,175 @@ internal static class ComrakBridge
 
         for (int rowIdx = 0; rowIdx < cells.Count; rowIdx++)
         {
+            Cancel.Every(rowIdx, 0xFF);
             var row = cells[rowIdx];
             var rowNode = new MdNode(NodeType.TableRow) { TableRowHeader = hasHeader && rowIdx == 0 };
             for (int col = 0; col < numCols; col++)
             {
                 var cellNode = new MdNode(NodeType.TableCell);
                 string content = col < row.Count ? row[col] : "";
-                if (content.Length > 0) cellNode.Append(MkText(content));
+                if (content.Length > 0)
+                    BuildCellInlines(cellNode, content, CellAnnotations(annotations, rowIdx, col), table.HardLineBreaks);
                 rowNode.Append(cellNode);
             }
             tableNode.Append(rowNode);
         }
         return tableNode;
+    }
+
+    /// <summary>One table with <see cref="Table.CellAnnotations"/> as Markdown, written the way the
+    /// document renderer writes it. Port of <c>render_annotated_table</c>
+    /// (<c>rendering/table_math.rs</c>).</summary>
+    internal static string RenderAnnotatedTable(Table table)
+    {
+        var root = new MdNode(NodeType.Document);
+        if (BuildTable(table, table.HasHeader, Target.Markdown) is not { } node) return "";
+        root.Append(node);
+        return CommonMarkFormatter.Format(root);
+    }
+
+    /// <summary>
+    /// A cell's inlines. Neither a GFM cell nor comrak's cell node can hold a line break, so one that
+    /// the source asked for is written as <c>&lt;br&gt;</c> in both formats.
+    /// </summary>
+    private static void BuildCellInlines(
+        MdNode cell, string content, IReadOnlyList<TextAnnotation> annotations, bool hardLineBreaks)
+    {
+        if (hardLineBreaks)
+            BuildInlinesWithBreaks(cell, content, annotations, () => new MdNode(NodeType.HtmlInline) { Literal = "<br>" });
+        else
+            BuildInlines(cell, content, annotations);
+    }
+
+    private static Dictionary<(int Row, int Col), List<TextAnnotation>>? AnnotationsByCell(Table table)
+    {
+        if (table.CellAnnotations is not { Count: > 0 } records) return null;
+
+        var byCell = new Dictionary<(int, int), List<TextAnnotation>>();
+        foreach (var record in records)
+        {
+            var key = ((int)record.Row, (int)record.Col);
+            if (!byCell.TryGetValue(key, out var list)) byCell[key] = list = new();
+            list.Add(record.Annotation);
+        }
+        return byCell;
+    }
+
+    private static IReadOnlyList<TextAnnotation> CellAnnotations(
+        Dictionary<(int Row, int Col), List<TextAnnotation>>? byCell, int row, int col) =>
+        byCell is not null && byCell.TryGetValue((row, col), out var list) ? list : Array.Empty<TextAnnotation>();
+
+    // ---- tables with merged cells, as HTML ------------------------------
+
+    /// <summary>
+    /// The HTML of a table whose source grid is retained: its spans, and each cell's own
+    /// <c>&lt;th&gt;</c> or <c>&lt;td&gt;</c> role. <c>null</c> when there is no grid that still
+    /// describes the table.
+    /// </summary>
+    private static MdNode? BuildRetainedGridHtml(Table table)
+    {
+        if (table.RetainedGrid is not { } grid || table.RetainedGridOccupancy() is not { } occupied) return null;
+
+        var anchors = new Dictionary<(int, int), GridCell>(grid.Cells.Count);
+        foreach (var cell in grid.Cells) anchors[((int)cell.Row, (int)cell.Col)] = cell;
+        var annotations = AnnotationsByCell(table);
+        int headerRows = ClosedHeaderRows(grid);
+
+        var html = new StringBuilder("<table>\n");
+        if (headerRows > 0)
+        {
+            html.Append("<thead>\n");
+            AppendRows(0, headerRows);
+            html.Append("</thead>\n");
+        }
+        html.Append("<tbody>\n");
+        AppendRows(headerRows, (int)grid.Rows);
+        html.Append("</tbody>\n</table>\n");
+        return new MdNode(NodeType.HtmlBlock) { Literal = html.ToString() };
+
+        void AppendRows(int from, int to)
+        {
+            for (int row = from; row < to; row++)
+            {
+                Cancel.Every(row, 0xFF);
+                html.Append("<tr>");
+                for (int col = 0; col < (int)grid.Cols; col++)
+                {
+                    if (anchors.TryGetValue((row, col), out var cell))
+                        AppendGridCell(html, cell, CellAnnotations(annotations, row, col), table.HardLineBreaks);
+                    else if (!occupied[row, col])
+                        html.Append("<td></td>");
+                }
+                html.Append("</tr>\n");
+            }
+        }
+    }
+
+    private static void AppendGridCell(
+        StringBuilder html, GridCell cell, IReadOnlyList<TextAnnotation> annotations, bool hardLineBreaks)
+    {
+        string tag = cell.IsHeader ? "th" : "td";
+        html.Append('<').Append(tag);
+        if (cell.RowSpan > 1) html.Append(" rowspan=\"").Append(cell.RowSpan).Append('"');
+        if (cell.ColSpan > 1) html.Append(" colspan=\"").Append(cell.ColSpan).Append('"');
+        html.Append('>');
+
+        var inline = new MdNode(NodeType.Paragraph);
+        if (hardLineBreaks) BuildInlinesWithBreaks(inline, cell.Content, annotations, () => new MdNode(NodeType.LineBreak));
+        else BuildInlines(inline, cell.Content, annotations);
+        html.Append(HtmlFormatter.FormatChildren(inline)).Append("</").Append(tag).Append('>');
+    }
+
+    /// <summary>
+    /// How many leading rows may form the <c>&lt;thead&gt;</c>: the run of rows covered by header
+    /// cells alone. Where a header cell spans past that run, a row group cannot hold it, so the run
+    /// ends before the row the cell starts in and its cells keep their <c>&lt;th&gt;</c> role in the body.
+    /// </summary>
+    private static int ClosedHeaderRows(TableGrid grid)
+    {
+        // Difference arrays over the rows, so the pass is linear in the cells whatever they span.
+        int rows = (int)grid.Rows;
+        var covering = new long[rows + 1];
+        var data = new long[rows + 1];
+        var crossed = new long[rows + 2];
+        foreach (var cell in grid.Cells)
+        {
+            int start = (int)cell.Row;
+            if (start >= rows) continue;
+            int end = (int)Math.Min((long)start + cell.RowSpan, rows);
+            covering[start]++;
+            covering[end]--;
+            if (!cell.IsHeader)
+            {
+                data[start]++;
+                data[end]--;
+            }
+            else if (start + 1 < end)
+            {
+                crossed[start + 1]++;
+                crossed[end]--;
+            }
+        }
+
+        int headerRows = 0;
+        long covered = 0, dataCells = 0;
+        for (int row = 0; row < rows; row++)
+        {
+            covered += covering[row];
+            dataCells += data[row];
+            if (covered == 0 || dataCells != 0) break;
+            headerRows = row + 1;
+        }
+
+        var crossing = new bool[rows + 1];
+        long running = 0;
+        for (int boundary = 0; boundary <= rows; boundary++)
+        {
+            running += crossed[boundary];
+            crossing[boundary] = running > 0;
+        }
+        while (headerRows > 0 && crossing[headerRows]) headerRows--;
+        return headerRows;
     }
 
     // ---- inline annotation building -------------------------------------
@@ -706,6 +945,38 @@ internal static class ComrakBridge
         {
             string tail = Encoding.UTF8.GetString(bytes, (int)pos, (int)(len - pos));
             if (tail.Length > 0) parent.Append(MkText(tail));
+        }
+    }
+
+    /// <summary>
+    /// The inlines of a text whose <c>\n</c> are line breaks the source asked for. Each line is built
+    /// on its own with the annotations clipped to it, since a text node folds a newline into a space.
+    /// A blank line adds no break.
+    /// </summary>
+    private static void BuildInlinesWithBreaks(
+        MdNode parent, string text, IReadOnlyList<TextAnnotation> annotations, Func<MdNode> lineBreak)
+    {
+        bool first = true;
+        uint offset = 0;
+        foreach (string line in text.Split('\n'))
+        {
+            uint lineStart = offset;
+            offset += (uint)Encoding.UTF8.GetByteCount(line) + 1;
+            string trimmed = line.Trim();
+            if (trimmed.Length == 0) continue;
+
+            uint start = lineStart + (uint)Encoding.UTF8.GetByteCount(line.AsSpan(0, line.Length - line.TrimStart().Length));
+            uint end = start + (uint)Encoding.UTF8.GetByteCount(trimmed);
+            var clipped = new List<TextAnnotation>();
+            foreach (var annotation in annotations)
+            {
+                uint from = Math.Max(annotation.Start, start), to = Math.Min(annotation.End, end);
+                if (from < to) clipped.Add(new TextAnnotation { Start = from - start, End = to - start, Kind = annotation.Kind });
+            }
+
+            if (!first) parent.Append(lineBreak());
+            first = false;
+            BuildInlines(parent, trimmed, clipped);
         }
     }
 
@@ -815,12 +1086,28 @@ internal static class ComrakBridge
                 parent.Append(link);
                 break;
             }
+            case AnnotationKind.Tag.Custom when kind.MathDisplay is { } display && MathLiteral(span, display) is { } tex:
+                parent.Append(new MdNode(NodeType.Math)
+                {
+                    Math = new NodeMath { DollarMath = true, DisplayMath = display, Literal = tex },
+                });
+                break;
             default: // Color, FontSize, Custom
                 parent.Append(MkText(trimmed));
                 break;
         }
 
         if (trailingWs.Length > 0) parent.Append(MkText(trailingWs));
+    }
+
+    /// <summary>The TeX between the dollar signs of an annotated equation.</summary>
+    private static string? MathLiteral(string span, bool display)
+    {
+        string delimiter = display ? "$$" : "$";
+        if (!display && span.StartsWith("$$", StringComparison.Ordinal)) return null;
+        if (span.Length <= 2 * delimiter.Length || !span.StartsWith(delimiter, StringComparison.Ordinal)
+            || !span.EndsWith(delimiter, StringComparison.Ordinal)) return null;
+        return span[delimiter.Length..^delimiter.Length];
     }
 
     private static int CeilCharBoundary(byte[] bytes, int index)

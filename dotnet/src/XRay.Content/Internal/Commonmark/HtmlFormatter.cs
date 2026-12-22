@@ -25,6 +25,14 @@ internal sealed class HtmlFormatter
         return f._output.ToString();
     }
 
+    /// <summary>The HTML of <paramref name="parent"/>'s inline children, without the parent.</summary>
+    internal static string FormatChildren(MdNode parent)
+    {
+        var f = new HtmlFormatter();
+        foreach (var child in parent.Children()) f.Walk(child);
+        return f._output.ToString();
+    }
+
     // ---- context ---------------------------------------------------------
 
     private void WriteStr(string s)
@@ -119,6 +127,12 @@ internal sealed class HtmlFormatter
 
     private void Run(MdNode root)
     {
+        Walk(root);
+        Finish();
+    }
+
+    private void Walk(MdNode root)
+    {
         var stack = new Stack<(MdNode node, ChildRendering cr, bool post)>();
         stack.Push((root, ChildRendering.Html, false));
 
@@ -157,8 +171,6 @@ internal sealed class HtmlFormatter
                 FormatNode(node, false);
             }
         }
-
-        Finish();
     }
 
     private ChildRendering FormatNode(MdNode node, bool entering)
@@ -191,7 +203,11 @@ internal sealed class HtmlFormatter
             case NodeType.TaskItem: return RenderTaskItem(node, entering);
             case NodeType.Alert: return RenderAlert(node, entering);
             case NodeType.Math: return RenderMath(node, entering);
-            case NodeType.Raw: if (entering) WriteStr(node.Literal); return ChildRendering.Html;
+            case NodeType.Raw:
+            case NodeType.HtmlInline: if (entering) WriteStr(node.Literal); return ChildRendering.Html;
+            case NodeType.HtmlBlock:
+                if (entering) { Cr(); WriteStr(node.Literal); Cr(); }
+                return ChildRendering.Html;
             case NodeType.Subscript: return RenderTag(entering, "<sub>", "</sub>");
             case NodeType.Superscript: return RenderTag(entering, "<sup>", "</sup>");
             case NodeType.Underline: return RenderTag(entering, "<u>", "</u>");
@@ -475,15 +491,19 @@ internal sealed class HtmlFormatter
 
     private ChildRendering RenderTable(MdNode node, bool entering)
     {
+        // comrak opens tbody only after a header row but closes it by row count; a table without a
+        // header gets one balanced body, as xberg's own formatter writes it (rendering/html.rs).
+        bool headerless = node.FirstChild is { Type: NodeType.TableRow, TableRowHeader: false };
         if (entering)
         {
             Cr(); WriteStr("<table>"); Lf();
+            if (headerless) { WriteStr("<tbody>"); Lf(); }
         }
         else
         {
             var last = node.LastChild;
             var first = node.FirstChild;
-            if (last is not null && first is not null && !ReferenceEquals(last, first))
+            if (headerless || (last is not null && first is not null && !ReferenceEquals(last, first)))
             {
                 Cr(); WriteStr("</tbody>"); Lf();
             }
