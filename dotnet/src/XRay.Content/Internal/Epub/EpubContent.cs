@@ -5,6 +5,7 @@
 
 using System.IO.Compression;
 using System.Text;
+using XRay.Content.Core;
 using System.Xml.Linq;
 using XRay.Content.Internal.MathMarkup;
 using XRay.Content.Types;
@@ -40,8 +41,12 @@ internal static class EpubContent
 
     /// <summary>Read all body documents in spine order, downgrading per-item I/O failures to warnings.</summary>
     public static (List<EpubSpineDocument> Documents, List<ProcessingWarning> Warnings) ReadBodyDocuments(
-        ZipArchive archive, EpubPackageDocument package)
+        ZipArchive archive, EpubPackageDocument package, SecurityLimits? securityLimits)
     {
+        var limits = securityLimits ?? new SecurityLimits();
+        long depthLimit = Math.Min(limits.MaxXmlDepth, limits.MaxNestingDepth);
+        // One total for the whole spine: a small archive can hold far more markup than its size suggests.
+        var htmlCap = new Html.HtmlElementCap(limits);
         var documents = new List<EpubSpineDocument>();
         var warnings = new List<ProcessingWarning>();
 
@@ -112,6 +117,25 @@ internal static class EpubContent
             }
 
             string normalizedXhtml = NormalizeXhtml(rawXhtml);
+            // Before any parse of the member, and for one dropped below as well: each builds a tree too.
+            htmlCap.Charge(normalizedXhtml);
+            if (NestingDepthExceeds(normalizedXhtml, depthLimit))
+            {
+                warnings.Add(new ProcessingWarning
+                {
+                    Source = "epub",
+                    Message = $"Spine item '{filePath}' is nested deeper than {depthLimit} elements; only its plain text was kept",
+                });
+                int body = normalizedXhtml.IndexOf("<body", StringComparison.OrdinalIgnoreCase);
+                string text = StripHtmlTags(body < 0 ? normalizedXhtml : normalizedXhtml[body..]);
+                if (text.Length > 0)
+                    documents.Add(new EpubSpineDocument
+                    {
+                        FilePath = filePath,
+                        Xhtml = $"<html><body><p>{System.Security.SecurityElement.Escape(text)}</p></body></html>",
+                    });
+                continue;
+            }
             string renderXhtml = StripEmbeddedMediaElements(
                 StripSpecializedNavigationSections(StripDocumentHead(normalizedXhtml)));
 
@@ -127,6 +151,54 @@ internal static class EpubContent
         }
 
         return (documents, warnings);
+    }
+
+    /// <summary>
+    /// Whether the elements of a well-formed document nest deeper than <paramref name="limit"/>, read off its
+    /// tags without building a tree. A document whose tags do not match is not XML and is read by stripping them.
+    /// </summary>
+    private static bool NestingDepthExceeds(string xml, long limit)
+    {
+        var open = new Stack<string>();
+        int at = 0;
+        while ((at = xml.IndexOf('<', at)) >= 0)
+        {
+            string? skipTo = string.CompareOrdinal(xml, at, "<!--", 0, 4) == 0 ? "-->"
+                : string.CompareOrdinal(xml, at, "<![CDATA[", 0, 9) == 0 ? "]]>"
+                : at + 1 < xml.Length && xml[at + 1] is '!' or '?' ? ">"
+                : null;
+            if (skipTo is not null)
+            {
+                at = xml.IndexOf(skipTo, at + 2, StringComparison.Ordinal);
+                if (at < 0) return false;
+                continue;
+            }
+
+            int end = at + 1;
+            char quote = '\0';
+            for (; end < xml.Length; end++)
+            {
+                char c = xml[end];
+                if (quote != '\0') { if (c == quote) quote = '\0'; }
+                else if (c is '"' or '\'') quote = c;
+                else if (c == '>') break;
+            }
+            if (end >= xml.Length) return false;
+
+            var tag = xml.AsSpan(at + 1, end - at - 1);
+            at = end + 1;
+            if (tag.StartsWith("/"))
+            {
+                if (!open.TryPop(out string? name) || !tag[1..].Trim().SequenceEqual(name)) return false;
+            }
+            else if (!tag.EndsWith("/"))
+            {
+                int nameEnd = tag.IndexOfAny(" \t\r\n");
+                open.Push((nameEnd < 0 ? tag : tag[..nameEnd]).ToString());
+                if (open.Count > limit) return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Follow the manifest fallback chain to the first renderable body document. Mirrors Rust.</summary>

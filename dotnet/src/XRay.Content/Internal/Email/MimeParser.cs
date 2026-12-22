@@ -555,24 +555,56 @@ internal static class MimeParser
         return first.ToLowerInvariant();
     }
 
-    private static readonly Regex ScriptRe = new("<script[^>]*>.*?</script>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex StyleRe = new("<style[^>]*>.*?</style>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex TagRe = new("<[^>]+>", RegexOptions.Compiled);
-    private static readonly Regex WsRe = new(@"\s+", RegexOptions.Compiled);
-
     /// <summary>
-    /// Regex-based HTML stripping (the `html` feature's html-to-markdown path is not ported;
-    /// this matches the Rust fallback). Only feeds the internal `content` field, which
-    /// build_internal_document ignores whenever html_content is present.
+    /// The words of an HTML body, read without parsing it: scripts and styles go, and a tag separates the
+    /// words on its two sides. One forward pass.
     /// </summary>
     internal static string CleanHtmlContent(string html)
     {
-        if (html.Length == 0) return "";
-        string cleaned = ScriptRe.Replace(html, "");
-        cleaned = StyleRe.Replace(cleaned, "");
-        cleaned = TagRe.Replace(cleaned, "");
-        cleaned = WsRe.Replace(cleaned, " ");
-        return cleaned.Trim();
+        html = WithoutElements(WithoutElements(html, "script"), "style");
+        var text = new StringBuilder(html.Length);
+        int at = 0;
+        while (at < html.Length)
+        {
+            int open = html.IndexOf('<', at);
+            int close = open < 0 ? -1 : html.IndexOf('>', open);
+            if (close < 0) break;
+            text.Append(html, at, open - at).Append(close == open + 1 ? "<>" : " ");
+            at = close + 1;
+        }
+        text.Append(html, at, html.Length - at);
+        return string.Join(' ', text.ToString().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static string WithoutElements(string html, string tag)
+    {
+        var kept = new StringBuilder(html.Length);
+        int copied = 0;
+        foreach (var (start, _, end) in Html.HtmlMath.Elements(html, tag))
+        {
+            kept.Append(html, copied, start - copied);
+            copied = end;
+        }
+        return copied == 0 ? html : kept.Append(html, copied, html.Length - copied).ToString();
+    }
+
+    /// <summary>
+    /// The HTML body to read as a page, or null when the message has none or it holds more tags than
+    /// <see cref="Core.SecurityLimits.MaxHtmlElements"/>, whose <see cref="EmailExtractionResult.Content"/> is
+    /// read instead (<c>extraction/email/mod.rs::clean_html_content_within</c>).
+    /// </summary>
+    internal static string? HtmlBodyWithin(EmailExtractionResult message, Core.SecurityLimits? limits, List<Types.ProcessingWarning> warnings)
+    {
+        if (message.HtmlContent is not { } html || Html.HtmlElementCap.Allows(html, limits)) return message.HtmlContent;
+        long max = (limits ?? new Core.SecurityLimits()).MaxHtmlElements;
+        warnings.Add(new Types.ProcessingWarning
+        {
+            Source = "email",
+            Message = "HTML body was not converted: "
+                + Core.SecurityException.TooManyHtmlElements(Html.HtmlElementCap.CountTags(html), max).Message
+                + "; its tags were stripped instead",
+        });
+        return null;
     }
 
     // -----------------------------------------------------------------------

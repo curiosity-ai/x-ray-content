@@ -94,7 +94,8 @@ public sealed class MsgExtractor : IExtractor
         AddMeta("List-Unsubscribe", "list_unsubscribe");
         if (headerEntries.Count > 0) builder.PushMetadataBlock(headerEntries, null);
 
-        if (result.HtmlContent is { } html)
+        var warnings = new List<ProcessingWarning>();
+        if (MimeParser.HtmlBodyWithin(result, config.SecurityLimits, warnings) is { } html)
         {
             DocumentStructure htmlDoc = HtmlStructure.Build(html);
             for (int idx = 0; idx < htmlDoc.Nodes.Count; idx++)
@@ -139,7 +140,9 @@ public sealed class MsgExtractor : IExtractor
             builder.PushParagraph(content, new(), null, null);
         }
 
-        return builder.Build();
+        var doc = builder.Build();
+        doc.ProcessingWarnings.AddRange(warnings);
+        return doc;
     }
 
     private static void ProcessNode(DocumentStructure doc, int nodeIdx, InternalDocumentBuilder builder)

@@ -1076,15 +1076,12 @@ public class HtmlExtractorTests
         Assert.Equal("[x](y)\n", HtmlToMarkdown.Convert("<p><a href=\"y\">x</a></p>"));
     }
 
-    /// <summary>
-    /// The serialized MathML in the comment carries resolved character references, but the four
-    /// characters that would change the markup's own shape go back out as references.
-    /// </summary>
+    /// <summary>An equation is written as TeX where it stands, with no copy of its markup beside it.</summary>
     [Fact]
-    public void Html_SerializedMathReEscapesTheStructuralCharacters()
+    public void Html_AnEquationIsTexInTheMarkdown()
     {
         string md = HtmlToMarkdown.Convert(
             "<p><math><mo>&#x3E;</mo><mo>&amp;</mo><mo>&#x222B;</mo></math></p>");
-        Assert.Contains("<mo>&gt;</mo><mo>&amp;</mo><mo>∫</mo>", md);
+        Assert.Equal("$>\\\\&\\int$\n", md);
     }
 }

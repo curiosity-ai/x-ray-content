@@ -62,7 +62,7 @@ public sealed class EpubExtractor : IExtractor
             },
         };
 
-        var (spineDocuments, bodyWarnings) = EpubContent.ReadBodyDocuments(archive, package);
+        var (spineDocuments, bodyWarnings) = EpubContent.ReadBodyDocuments(archive, package, config.SecurityLimits);
         processingWarnings.AddRange(bodyWarnings);
 
         // `epub:switch` branches are resolved per renderer: the markup renderers draw MathML,

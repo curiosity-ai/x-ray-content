@@ -11,18 +11,23 @@ internal static class ZipReader
 {
     /// <summary>Read metadata, text contents and raw bytes from a ZIP archive in one pass.</summary>
     /// <remarks>
-    /// The central directory is checked against <paramref name="limits"/> before a single entry is
+    /// The central directory is checked against the limits before a single entry is
     /// decompressed, so a bomb is refused on its declared sizes rather than on the memory it has
     /// already taken. Upstream reports that refusal as a validation failure rather than a security
     /// one; the wrapping here is that distinction, not a swallowed error.
     /// </remarks>
-    public static ArchiveReadResult Read(byte[] bytes, SecurityLimits? limits)
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
         using var stream = new MemoryStream(bytes, writable: false);
         ZipArchive archive;
         try
         {
-            archive = ZipBombValidator.OpenValidated(stream, limits);
+            archive = ZipBombValidator.OpenValidated(stream, new SecurityLimits
+            {
+                MaxArchiveSize = budget.Remaining,
+                MaxFilesInArchive = budget.Limits.MaxFilesInArchive,
+                MaxCompressionRatio = budget.Limits.MaxCompressionRatio,
+            });
         }
         catch (XRay.Content.Core.SecurityException e)
         {
@@ -45,28 +50,24 @@ internal static class ZipReader
 
             if (isDir) continue;
 
-            // Raw bytes for recursive extraction.
-            byte[] raw = ReadAll(entry);
-            result.FileBytes.Add(new KeyValuePair<string, byte[]>(path, raw));
-
-            // Text content for text-typed entries.
-            if (ArchiveConstants.IsTextFile(path))
+            // An encrypted or damaged member is named in a warning; the others are read.
+            byte[] raw;
+            try
             {
-                result.TextContents.Add(new KeyValuePair<string, string>(path, DecodeArchiveText(raw)));
+                using var member = entry.Open();
+                raw = budget.Read(member, path);
             }
+            catch (Exception e) when (e is InvalidDataException or NotSupportedException or IOException && Cancel.NotCancelling)
+            {
+                result.Unreadable.Add(path);
+                continue;
+            }
+            result.AddMember(path, raw, budget);
         }
 
         result.Info.FileCount = archive.Entries.Count;
         result.Info.TotalSize = totalSize;
         return result;
-    }
-
-    private static byte[] ReadAll(ZipArchiveEntry entry)
-    {
-        using var es = entry.Open();
-        using var ms = new MemoryStream(entry.Length > 0 ? (int)Math.Min(entry.Length, int.MaxValue) : 0);
-        Cancel.CopyTo(es, ms);
-        return ms.ToArray();
     }
 
     /// <summary>Decode as UTF-8, returning null when the bytes are not valid UTF-8

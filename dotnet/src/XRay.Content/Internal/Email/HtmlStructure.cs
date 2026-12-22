@@ -30,6 +30,7 @@ internal sealed class DocStructBuilder
     private readonly DocumentStructure _doc = new();
     private readonly List<(byte Level, uint Idx)> _sectionStack = new();
     private readonly List<uint> _containerStack = new();
+    private const int MaxQuoteDepth = 100;
 
     internal void SourceFormat(string fmt) => _doc.SourceFormat = fmt;
 
@@ -123,6 +124,8 @@ internal sealed class DocStructBuilder
 
     internal uint PushQuote()
     {
+        // A quote past the cap opens nothing new, but its end tag still has something to close.
+        if (_containerStack.Count >= MaxQuoteDepth) { _containerStack.Add(_containerStack[^1]); return _containerStack[^1]; }
         uint idx = PushBodyNode(NodeContent.Quote(), null);
         _containerStack.Add(idx);
         return idx;
@@ -807,6 +810,9 @@ internal sealed class HtmlWalker
         _inlineStack.Clear();
     }
 
+    /// <summary>How deep lists nest; the readers of the structure recurse over it.</summary>
+    private const int MaxListDepth = 100;
+
     /// <summary>
     /// Create the <c>List</c> node for a <c>&lt;ul&gt;</c>/<c>&lt;ol&gt;</c> start tag, parented at
     /// the level the markup actually nests it at.
@@ -827,6 +833,8 @@ internal sealed class HtmlWalker
     private uint PushListNode(bool ordered)
     {
         if (_listStack.Count == 0) return _builder.PushList(ordered);
+        // Past the cap the sublist goes on at the deepest level kept, so its text is not lost.
+        if (_listStack.Count >= MaxListDepth) return _builder.PushNestedList(_listStack[MaxListDepth - 1].NodeIdx, ordered);
         var ctx = _listStack[^1];
         uint parent = ctx.ItemOpen ? ctx.LastItemIdx ?? ctx.NodeIdx : ctx.NodeIdx;
         return _builder.PushNestedList(parent, ordered);

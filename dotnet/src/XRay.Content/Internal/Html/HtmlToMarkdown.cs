@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.RegularExpressions;
+using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Html;
 
@@ -14,7 +16,12 @@ namespace XRay.Content.Internal.Html;
 internal static class HtmlToMarkdown
 {
     // ── public entry ─────────────────────────────────────────────────────────
-    public static string Convert(string html) => Convert(html, null);
+    public static string Convert(string html)
+    {
+        var math = HtmlMath.Mask(ref html);
+        string markdown = ScriptMarks.ToTags(Convert(html, null));
+        return math?.Write(markdown) ?? markdown;
+    }
 
     /// <summary>
     /// Convert to markdown, and report the document structure the conversion saw.
@@ -46,13 +53,49 @@ internal static class HtmlToMarkdown
     /// newline.
     /// </summary>
     internal static string NormalizeInput(string html) =>
-        html.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\0", "");
+        ScriptMarks.Drop(html.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\0", ""));
+
+    /// <summary>The depth past which the elements of a page nest no further (<c>MAX_CONFIGURABLE_DEPTH</c>).</summary>
+    internal const int MaxDepth = 1024;
+
+    /// <summary>How deep lists nest, a table counting as five of them. Every level writes what is inside it once
+    /// more, so the cost grows with the depth; no page reads as a list this deep.</summary>
+    internal const int MaxContainers = 100;
+
+    private const int DeepTree = 100, DeepTreeStack = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Runs the walk of a deeply nested page on a thread with room for it, as
+    /// <c>extraction/html/stack_management.rs</c> does: the depth a page may have must not depend on the
+    /// stack of whoever called.
+    /// </summary>
+    internal static T WithRoomFor<T>(HNode root, Func<T> walk)
+    {
+        if (HtmlDom.Depth(root) <= DeepTree) return walk();
+        T result = default!;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { result = walk(); }
+            catch (Exception e) { failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e); }
+        }, DeepTreeStack) { IsBackground = true };
+        thread.Start();
+        thread.Join();
+        failure?.Throw();
+        return result;
+    }
 
     private static string Convert(string html, HtmlStructureCollector? structure, bool plainText = false)
     {
         html = NormalizeInput(html);
         string prepared = StripHiddenElements(StripScriptAndStyleTags(html));
-        var root = HtmlDom.Parse(prepared);
+        var root = HtmlDom.Parse(prepared, out bool flattened);
+        if (structure is not null) structure.DepthLimitReached = flattened;
+        return WithRoomFor(root, () => Convert(prepared, root, structure, plainText));
+    }
+
+    private static string Convert(string prepared, HNode root, HtmlStructureCollector? structure, bool plainText)
+    {
         if (HasCustomElementTags(prepared) || HasInlineBlockMisnest(root))
         {
             MarkCanonicalAttributes(root);
@@ -281,6 +324,7 @@ internal static class HtmlToMarkdown
 
         StringBuilder? output = null;
         int last = 0, idx = 0, n = html.Length, svgDepth = 0;
+        string? unclosed = null;
         while (idx < n)
         {
             Cancel.Every(idx, 0xFFFF);
@@ -325,8 +369,10 @@ internal static class HtmlToMarkdown
 
             if (name == "script" && IsJsonLdScriptOpenTag(html[idx..tagEnd])) { idx++; continue; }
 
+            // Once one is not closed, no later one is either.
+            if (name == unclosed) { idx++; continue; }
             int closeIdx = FindCloseTag(html, tagEnd, name);
-            if (closeIdx < 0) { idx++; continue; }
+            if (closeIdx < 0) { unclosed = name; idx++; continue; }
 
             output ??= new StringBuilder(html.Length);
             output.Append(html, last, idx - last);
@@ -407,6 +453,7 @@ internal static class HtmlToMarkdown
 
         StringBuilder? output = null;
         int last = 0, idx = 0, n = html.Length;
+        var unclosed = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // names with no end tag from here on
         while (idx < n)
         {
             Cancel.Every(idx, 0xFFFF);
@@ -431,7 +478,8 @@ internal static class HtmlToMarkdown
                 || name.Equals("hr", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("img", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("input", StringComparison.OrdinalIgnoreCase);
-            int removeEnd = selfClosing ? tagEnd : FindCloseTag(html, tagEnd, name);
+            int removeEnd = selfClosing ? tagEnd : unclosed.Contains(name) ? -1 : FindCloseTag(html, tagEnd, name);
+            if (removeEnd < 0) unclosed.Add(name);
             if (removeEnd < 0) removeEnd = tagEnd;
 
             output ??= new StringBuilder(html.Length);
@@ -673,9 +721,19 @@ internal static class HtmlToMarkdown
             rows.Add(cells);
         }
 
-        var (flat, grid) = Tables.GridFlatten.FlattenWithRoles(
+        var (marked, _) = Tables.GridFlatten.FlattenWithRoles(
             rows, c => c.ColSpan, c => c.RowSpan, c => c.Content, c => c.IsHeader);
-        return new HtmlTable(flat, grid);
+        var (flat, grid) = Tables.GridFlatten.FlattenWithRoles(
+            rows, c => c.ColSpan, c => c.RowSpan, c => ScriptMarks.Drop(c.Content), c => c.IsHeader);
+        var scripts = new List<TableCellAnnotation>();
+        for (int row = 0; row < marked.Count; row++)
+            for (int col = 0; col < marked[row].Count; col++)
+            {
+                ScriptMarks.ToAnnotations(marked[row][col], out var annotations);
+                foreach (var annotation in annotations)
+                    scripts.Add(new TableCellAnnotation { Row = (uint)row, Col = (uint)col, Annotation = annotation });
+            }
+        return new HtmlTable(flat, grid, scripts);
     }
 
     private readonly record struct GridCellSpan(string Content, int ColSpan, int RowSpan, bool IsHeader);
@@ -699,58 +757,99 @@ internal static class HtmlToMarkdown
     {
         var head = FindHead(root);
         if (head is null) return "";
+        // The first tag of a key wins, comparing names of any letter case, as in a browser.
         var metadata = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Record(string key, string value)
+        {
+            if (seen.Add(key)) metadata[key] = value;
+        }
+
         foreach (var child in head.Children)
         {
-            if (child.Tag is null) continue;
             switch (child.Tag)
             {
                 case "meta":
-                {
-                    string? name = child.Attr("name");
-                    string? property = child.Attr("property");
-                    string? content = child.Attr("content");
-                    if (content is not null)
-                    {
-                        if (name is not null) metadata[$"meta-{name}"] = content;
-                        if (property is not null) metadata[$"meta-{property}"] = content;
-                    }
+                    if (child.Attr("content") is not { } raw) break;
+                    string content = HtmlWalker.DecodeEntitiesFull(raw);
+                    if (child.Attr("name") is { } name) Record($"meta-{name}", content);
+                    if (child.Attr("property") is { } property) Record($"meta-{property}", content);
                     break;
-                }
                 case "title":
-                {
-                    var t = new StringBuilder();
-                    foreach (var tc in child.Children)
-                        if (tc.Tag is null && !tc.IsComment) t.Append(tc.Text);
-                    // Read as written. Only a document that reaches the walk through the
-                    // html5ever repair arrives with its references resolved, and there the
-                    // serializer's own spelling is what the converter sees.
-                    string title = (child.CanonicalAttrs ? CanonicalizeText(t.ToString()) : t.ToString()).Trim();
-                    if (title.Length > 0) metadata["title"] = title;
+                    var title = new StringBuilder();
+                    foreach (var text in child.Children)
+                        if (text.Tag is null && !text.IsComment) title.Append(text.Text);
+                    Record("title", HtmlWalker.DecodeEntitiesFull(title.ToString().Trim()));
                     break;
-                }
                 case "link":
-                {
-                    string? rel = child.Attr("rel");
-                    string? href = child.Attr("href");
-                    if (rel is not null && href is not null && rel.Contains("canonical", StringComparison.Ordinal))
-                        metadata["canonical"] = href;
+                    if (child.Attr("rel")?.Contains("canonical", StringComparison.Ordinal) == true && child.Attr("href") is { } canonical)
+                        Record("canonical", HtmlWalker.DecodeEntitiesFull(canonical));
                     break;
-                }
                 case "base":
-                {
-                    string? href = child.Attr("href");
-                    if (href is not null) metadata["base"] = href;
+                    if (child.Attr("href") is { } address) Record("base", HtmlWalker.DecodeEntitiesFull(address));
                     break;
-                }
             }
         }
+        if (metadata.TryGetValue("title", out string? empty) && empty.Length == 0) metadata.Remove("title");
         if (metadata.Count == 0) return "";
+
         var sb = new StringBuilder("---\n");
-        foreach (var (k, v) in metadata) sb.Append(k).Append(": ").Append(v).Append('\n');
-        sb.Append("---\n");
-        return sb.ToString();
+        foreach (var (key, value) in metadata)
+        {
+            AppendYamlScalar(sb, key);
+            sb.Append(": ");
+            AppendYamlScalar(sb, value);
+            sb.Append('\n');
+        }
+        return sb.Append("---\n").ToString();
     }
+
+    /// <summary>
+    /// A string as one YAML scalar (<c>push_yaml_scalar</c>): plain when it reads back unchanged, else
+    /// quoted. Names and values come from the page, and a line break or a <c>: </c> in one would otherwise
+    /// change what the block says.
+    /// </summary>
+    private static void AppendYamlScalar(StringBuilder output, string value)
+    {
+        if (IsPlainYamlScalar(value)) { output.Append(value); return; }
+        output.Append('"');
+        foreach (var rune in value.EnumerateRunes())
+            switch (rune.Value)
+            {
+                case '"': output.Append("\\\""); break;
+                case '\\': output.Append(@"\\"); break;
+                case '\n': output.Append(@"\n"); break;
+                case '\r': output.Append(@"\r"); break;
+                case '\t': output.Append(@"\t"); break;
+                default:
+                    if (IsYamlPrintable(rune)) output.Append(rune.ToString());
+                    else output.Append(@"\u").Append(rune.Value.ToString("X4"));
+                    break;
+            }
+        output.Append('"');
+    }
+
+    private static bool IsPlainYamlScalar(string value) =>
+        value.Length > 0
+        && !" -?:,[]{}#&*!|>'\"%@`".Contains(value[0])
+        && value[^1] is not (' ' or ':')
+        && !value.Contains(": ", StringComparison.Ordinal)
+        && !value.Contains(" #", StringComparison.Ordinal)
+        && value.EnumerateRunes().All(rune => rune.Value != '\t' && IsYamlPrintable(rune))
+        && !YamlNonStringRe.IsMatch(value);
+
+    private static bool IsYamlPrintable(Rune rune) =>
+        rune.Value is '\t' or (>= ' ' and <= '~') or (>= 0xA0 and <= 0xD7FF) or (>= 0xE000 and <= 0xFFFD) or >= 0x10000
+        && rune.Value is not (0x2028 or 0x2029 or 0xFEFF);
+
+    /// <summary>What a YAML reader takes for null, a boolean, a number or a date (<c>yaml_non_string_scalar</c>).</summary>
+    private static readonly Regex YamlNonStringRe = new(
+        @"^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|yes|Yes|YES|no|No|NO|on|On|ON|off|Off|OFF|y|Y|n|N"
+        + @"|[-+]?(?:0b[01_]+|0o[0-7]+|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?::[0-5]?[0-9])*(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?"
+        + @"|\.[0-9][0-9_]*(?:[eE][-+]?[0-9]+)?|\.(?:inf|Inf|INF))|\.(?:nan|NaN|NAN)"
+        + @"|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?"
+        + @"(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)?|=|<<)\z",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     private static HNode? FindHead(HNode node)
     {
@@ -1401,7 +1500,7 @@ internal static class HtmlToMarkdown
         }
     }
 
-    // sub/sup with empty symbols → passthrough with chomp (typography.rs)
+    // sub/sup between marks the callers resolve (typography.rs; see ScriptMarks)
     private static void HandleSubSup(HNode node, StringBuilder output, Ctx ctx)
     {
         var content = new StringBuilder();
@@ -1410,7 +1509,8 @@ internal static class HtmlToMarkdown
         var (prefix, suffix, trimmed) = ChompInline(content.ToString());
         if (content.ToString().Trim().Length > 0)
         {
-            output.Append(prefix).Append(trimmed);
+            bool super = node.Tag == "sup";
+            output.Append(prefix).Append(ScriptMarks.Open(super)).Append(trimmed).Append(ScriptMarks.Close(super));
             AppendInlineSuffix(output, suffix, trimmed.Length > 0, node);
         }
         else if (content.Length > 0)
@@ -3382,55 +3482,101 @@ internal static class HtmlToMarkdown
         return cleaned.ToString();
     }
 
+    /// <summary>A fence line's character, run length and the text after the run; null when it is not one.</summary>
+    private static (char Char, int Run, string Info)? FenceMarker(string line)
+    {
+        int at = 0;
+        while (at < line.Length && line[at] == ' ') at++;
+        if (at > 3 || at >= line.Length || line[at] is not ('`' or '~')) return null;
+        int end = at;
+        while (end < line.Length && line[end] == line[at]) end++;
+        return end - at < 3 ? null : (line[at], end - at, line[end..]);
+    }
+
     /// <summary>
-    /// Port of xberg's `normalize_html_markdown` (extractors/html.rs): setext → ATX,
-    /// strip trailing whitespace, blank line before ATX headings, single trailing newline.
+    /// Advances the fenced-code state over a line; true for an opening fence, fenced content and a closing
+    /// fence (<c>extractors/html.rs::advance_fence</c>).
+    /// </summary>
+    internal static bool AdvanceFence(ref (char Char, int Run)? state, string line)
+    {
+        var marker = FenceMarker(line);
+        if (state is { } open)
+        {
+            if (marker is { } m && m.Char == open.Char && m.Run >= open.Run && m.Info.AsSpan().IsWhiteSpace()) state = null;
+            return true;
+        }
+        // A backtick fence's info string holds no backtick; one that does is inline code.
+        if (marker is not { } opens || (opens.Char == '`' && opens.Info.Contains('`'))) return false;
+        state = (opens.Char, opens.Run);
+        return true;
+    }
+
+    private static int FrontMatterEnd(string raw)
+    {
+        int lineEnd = raw.IndexOf('\n');
+        if (lineEnd < 0 || raw.AsSpan(0, lineEnd).TrimEnd('\r') is not "---") return 0;
+        for (int at = lineEnd + 1; at < raw.Length;)
+        {
+            int end = raw.IndexOf('\n', at);
+            if (end < 0) end = raw.Length;
+            if (raw.AsSpan(at, end - at).TrimEnd('\r') is "---") return System.Math.Min(end + 1, raw.Length);
+            at = end + 1;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Port of xberg's `normalize_html_markdown` (extractors/html.rs): setext → ATX, strip trailing
+    /// whitespace, blank line before ATX headings, single trailing newline. A YAML block at the top and
+    /// fenced code are left alone. A hard break is written as a backslash, the one form that leaves no
+    /// trailing whitespace, and only between two lines of a paragraph.
     /// </summary>
     public static string NormalizeHtmlMarkdown(string raw)
     {
+        int front = FrontMatterEnd(raw);
+        return raw[..front] + NormalizeBody(raw[front..]);
+    }
+
+    private static string NormalizeBody(string raw)
+    {
         var lines = SplitLines(raw);
-        var pass1 = new List<string>(lines.Count);
-        int i = 0;
-        while (i < lines.Count)
+        var kept = new List<(string Text, bool Break, bool Code)>(lines.Count);
+        (char, int)? fence = null;
+        for (int i = 0; i < lines.Count; i++)
         {
             string line = lines[i];
-            string lineTrimmed = line.TrimEnd();
+            if (AdvanceFence(ref fence, line)) { kept.Add((line, false, true)); continue; }
+
+            string text = line.TrimEnd();
             if (i + 1 < lines.Count)
             {
-                string next = lines[i + 1].Trim();
-                bool isSetextH1 = next.Length > 0 && next.All(c => c == '=');
-                bool isSetextH2 = next.Length > 0 && next.All(c => c == '-')
-                    && lineTrimmed.Trim().Length > 0 && !lineTrimmed.Trim().StartsWith('|');
-                if (isSetextH1)
+                var next = lines[i + 1].AsSpan().Trim();
+                bool h1 = !next.IsEmpty && next.IndexOfAnyExcept('=') < 0;
+                bool h2 = !next.IsEmpty && next.IndexOfAnyExcept('-') < 0
+                    && text.Length > 0 && !text.TrimStart().StartsWith('|');
+                if (h1 || h2)
                 {
-                    pass1.Add("# " + lineTrimmed.Trim());
-                    i += 2;
-                    continue;
-                }
-                if (isSetextH2)
-                {
-                    pass1.Add("## " + lineTrimmed.Trim());
-                    i += 2;
+                    kept.Add(((h1 ? "# " : "## ") + text.Trim(), false, false));
+                    i++;
                     continue;
                 }
             }
-            pass1.Add(lineTrimmed);
-            i++;
+            string content = line.TrimEnd(' ');
+            kept.Add((text, content.Length > 0 && line.Length - content.Length >= 2, false));
         }
 
         var result = new StringBuilder(raw.Length);
-        for (int idx = 0; idx < pass1.Count; idx++)
+        for (int i = 0; i < kept.Count; i++)
         {
-            string line = pass1[idx];
-            bool isAtx = line.StartsWith('#');
-            if (isAtx && idx > 0 && pass1[idx - 1].Length > 0) result.Append('\n');
-            result.Append(line).Append('\n');
+            var (text, hardBreak, code) = kept[i];
+            if (!code && text.StartsWith('#') && i > 0 && kept[i - 1].Text.Length > 0) result.Append('\n');
+            result.Append(text);
+            if (hardBreak && i + 1 < kept.Count && kept[i + 1].Text is { Length: > 0 } next && !next.StartsWith('#'))
+                result.Append('\\');
+            result.Append('\n');
         }
-
-        string s = result.ToString();
-        string trimmedEnd = s.TrimEnd();
-        if (trimmedEnd.Length == 0) return "";
-        return trimmedEnd + "\n";
+        while (result.Length > 0 && char.IsWhiteSpace(result[^1])) result.Length--;
+        return result.Length == 0 ? "" : result.Append('\n').ToString();
     }
 
     // Rust `str::lines()`: split on \n, dropping a trailing empty segment; \r\n handled too.
@@ -3467,6 +3613,9 @@ internal sealed class HNode
     public readonly List<HNode> Children = new();
     public HNode? Parent;
     public int Index;
+
+    /// <summary>The levels of lists, and of tables at five each, down to this element.</summary>
+    public int Containers;
 
     private Dictionary<string, string?>? _attrCache;
 
@@ -3516,8 +3665,28 @@ internal static class HtmlDom
         "script", "style", "textarea",
     };
 
-    public static HNode Parse(string src)
+    public static HNode Parse(string src) => Parse(src, out _);
+
+    /// <summary>How deep the elements nest, without recursion.</summary>
+    public static int Depth(HNode root)
     {
+        int deepest = 0;
+        var pending = new Stack<(HNode Node, int Depth)>();
+        pending.Push((root, 0));
+        while (pending.TryPop(out var item))
+        {
+            deepest = System.Math.Max(deepest, item.Depth);
+            foreach (var child in item.Node.Children)
+                if (child.Children.Count > 0) pending.Push((child, item.Depth + 1));
+        }
+        return deepest;
+    }
+
+    /// <summary>Parses a page. An element at <see cref="HtmlToMarkdown.MaxDepth"/> takes no children: what follows
+    /// becomes its siblings, so the text is kept and only the nesting is lost.</summary>
+    public static HNode Parse(string src, out bool flattened)
+    {
+        flattened = false;
         var root = new HNode { Tag = "#root" };
         var stack = new List<HNode> { root };
         int pos = 0;
@@ -3533,6 +3702,7 @@ internal static class HtmlDom
 
         while (pos < n)
         {
+            Cancel.ThrowIfRequested();
             // A `<` only opens markup when a letter, `/`, `!` or `?` follows it (the HTML
             // tag-open state); otherwise it is character data — `a <- filter(x, y > 0)` is R
             // source, not a tag that swallows everything up to the next `>`.
@@ -3705,7 +3875,9 @@ internal static class HtmlDom
                 continue;
             }
 
-            stack.Add(node);
+            node.Containers = stack[^1].Containers + tag switch { "table" => 5, "ul" or "ol" => 1, _ => 0 };
+            if (stack.Count < HtmlToMarkdown.MaxDepth && node.Containers <= HtmlToMarkdown.MaxContainers) stack.Add(node);
+            else flattened = true;
         }
 
         return root;

@@ -38,7 +38,15 @@ internal sealed class StructureNode
 
 /// <summary>A table as the source marks it up: the dense cells, and the grid with spans and
 /// <c>&lt;th&gt;</c> roles they were laid out from.</summary>
-internal sealed record HtmlTable(List<List<string>> Cells, TableGrid Grid);
+internal sealed record HtmlTable(List<List<string>> Cells, TableGrid Grid, List<TableCellAnnotation> Scripts)
+{
+    /// <summary>Pushes the table, with the superscripts and subscripts of its cells.</summary>
+    public void Push(InternalDocumentBuilder builder)
+    {
+        builder.PushTableFromGrid(Cells, Grid, null, null);
+        if (Scripts.Count > 0) builder.AnnotateLastTable(Scripts);
+    }
+}
 
 /// <summary>
 /// Builds a document structure during the converter's DOM walk.
@@ -60,6 +68,9 @@ internal sealed class HtmlStructureCollector
     private readonly List<int> _lists = new();
 
     public IReadOnlyList<StructureNode> Nodes => _nodes;
+
+    /// <summary>Whether the page nested deeper than the conversion follows, so that its structure was flattened.</summary>
+    public bool DepthLimitReached { get; set; }
 
     /// <summary>
     /// Record a heading, opening the group that owns everything under it. Groups of equal or

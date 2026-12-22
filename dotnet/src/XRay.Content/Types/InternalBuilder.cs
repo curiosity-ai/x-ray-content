@@ -98,6 +98,8 @@ public sealed class InternalDocumentBuilder
         return element;
     }
 
+    internal void AnnotateLastTable(List<TableCellAnnotation> annotations) => _doc.Tables[^1].CellAnnotations = annotations;
+
     public uint PushImage(string? description, ExtractedImage image, uint? page, BoundingBox? bbox)
     {
         uint imageIndex = _doc.PushImage(image);

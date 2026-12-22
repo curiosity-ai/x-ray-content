@@ -122,7 +122,8 @@ public sealed class EmailExtractor : IExtractor
         if (headerEntries.Count > 0) builder.PushMetadataBlock(headerEntries, null);
 
         // Body: walk HTML structure if available, else split plain content into paragraphs.
-        if (result.HtmlContent is { } html)
+        var warnings = new List<ProcessingWarning>();
+        if (MimeParser.HtmlBodyWithin(result, config.SecurityLimits, warnings) is { } html)
         {
             DocumentStructure htmlDoc = HtmlStructure.Build(html);
             for (int idx = 0; idx < htmlDoc.Nodes.Count; idx++)
@@ -158,7 +159,9 @@ public sealed class EmailExtractor : IExtractor
 
         AttachmentInlining.Append(builder, result.Attachments, config);
 
-        return builder.Build();
+        var doc = builder.Build();
+        doc.ProcessingWarnings.AddRange(warnings);
+        return doc;
     }
 
     /// <summary>

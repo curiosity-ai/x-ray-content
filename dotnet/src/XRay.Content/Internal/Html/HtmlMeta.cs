@@ -414,7 +414,9 @@ public static class HtmlMeta
                             // image inside one degrade to its alt text. The verdict comes from
                             // the handler's own predicate over this table's markup, so the two
                             // sides cannot drift apart.
-                            int tableEnd = FindElementEnd(html, tagStart, "table");
+                            // Past the depth the converter nests tables to there is no table to ask about.
+                            bool nests = tables.Count < HtmlToMarkdown.MaxContainers / 5;
+                            int tableEnd = nests ? FindElementEnd(html, tagStart, "table") : tagStart;
                             string tableHtml = html[tagStart..(tableEnd < 0 ? n : tableEnd)];
                             tables.Add(new TableFrame
                             {

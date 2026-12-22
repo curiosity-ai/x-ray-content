@@ -440,6 +440,9 @@ internal static class MarkdownPrepare
         return digitFollows || TexText.JoinLines(node.Math.Literal).EndsWith('\\');
     }
 
+    /// <summary>A formula as text between its dollars, as this writer puts one in prose.</summary>
+    internal static string EscapedMathText(string tex, bool display) => DelimitedMath(display ? "$$" : "$", InlineTex(tex));
+
     private static string InlineTex(string tex) => GuardTrailingBackslash(EscapeMathDollars(TexText.JoinLines(tex)));
 
     private static string GuardTrailingBackslash(string tex) => tex.EndsWith('\\') ? tex + " " : tex;
