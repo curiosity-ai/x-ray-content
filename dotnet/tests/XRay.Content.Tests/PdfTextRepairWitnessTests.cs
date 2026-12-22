@@ -18,21 +18,72 @@ public sealed class PdfTextRepairWitnessTests
         return PdfTextRepairWitnesses.Collect(new List<List<SegmentData>> { page });
     }
 
+    /// <summary>The repair with every space of the text inferred by the extractor.</summary>
+    private static string Repair(string text, PdfTextRepairWitnesses witnesses)
+    {
+        var spaces = new List<int>();
+        for (int i = 0; i < text.Length; i++) if (text[i] == ' ') spaces.Add(i);
+        return PdfTextRepair.RepairLigatureSpaces(text, witnesses, spaces);
+    }
+
     // ── ligature-space repair (#1591) ─────────────────────────────────────────
 
-    /// <summary>With no evidence either way, the gap reads as a decomposed ligature and closes.
-    /// This is the fix's known false positive, documented rather than silently accepted.</summary>
+    /// <summary>With no evidence either way, an inferred gap reads as a decomposed ligature and closes.</summary>
     [Fact]
     public void AnUnwitnessedWordBoundaryStillWelds()
     {
         Assert.Equal(
             "first efficiently significant flange",
-            PdfTextRepair.RepairLigatureSpaces(
+            Repair(
                 "f irst eff iciently signif icant f lange", PdfTextRepairWitnesses.Empty));
 
         Assert.Equal(
             "relieffor the victims",
-            PdfTextRepair.RepairLigatureSpaces("relief for the victims", PdfTextRepairWitnesses.Empty));
+            Repair("relief for the victims", PdfTextRepairWitnesses.Empty));
+    }
+
+    /// <summary>A space the document encoded is a word boundary whatever the witnesses say.</summary>
+    [Fact]
+    public void AnEncodedSpaceIsNeverWelded()
+    {
+        Assert.Equal(
+            "relief for the victims",
+            PdfTextRepair.RepairLigatureSpaces("relief for the victims", PdfTextRepairWitnesses.Empty, null));
+
+        // Only the second gap was inferred.
+        Assert.Equal(
+            "relief for first",
+            PdfTextRepair.RepairLigatureSpaces("relief for f irst", PdfTextRepairWitnesses.Empty, new[] { 12 }));
+    }
+
+    [Theory]
+    [InlineData("60% of inbound", "", "60% of inbound")]
+    [InlineData("if local", "", "if local")]
+    [InlineData("of ice", "the ofice door", "ofice")]
+    public void OfAndIfKeepTheirSpaceUnlessTheJoinedWordIsWritten(string text, string elsewhere, string expected) =>
+        Assert.Equal(expected, Repair(text, From(elsewhere)));
+
+    /// <summary>Every monospace glyph has the same advance, so a gap there is a real space; and an
+    /// offset recorded for a text that was edited since says nothing about the new one.</summary>
+    [Fact]
+    public void MonospaceTextAndEditedTextKeepTheirSpaces()
+    {
+        SegmentData Segment(bool monospace) => new()
+        {
+            Text = "shelf indices",
+            IsMonospace = monospace,
+            InferredSpaces = ("shelf indices", new List<int> { 5 }),
+        };
+
+        Assert.Equal("shelf indices", PdfTextRepair.RepairSegment(Segment(true), PdfTextRepairWitnesses.Empty));
+
+        var edited = Segment(false);
+        edited.Text = "shelf " + "indices!";
+        Assert.Equal("shelf indices!", PdfTextRepair.RepairSegment(edited, PdfTextRepairWitnesses.Empty));
+
+        var shifted = new SegmentData { Text = "\u0001shelf indices" };
+        shifted.InferredSpaces = (shifted.Text, new List<int> { 6 });
+        Assert.Equal("shelfindices", PdfTextRepair.RepairSegment(shifted, PdfTextRepairWitnesses.Empty));
     }
 
     /// <summary>
@@ -50,7 +101,7 @@ public sealed class PdfTextRepairWitnessTests
     {
         var witnesses = From(elsewhereInTheDocument);
 
-        Assert.Equal(text, PdfTextRepair.RepairLigatureSpaces(text, witnesses));
+        Assert.Equal(text, Repair(text, witnesses));
     }
 
     /// <summary>A witness on the right fragment is equally sufficient.</summary>
@@ -59,7 +110,7 @@ public sealed class PdfTextRepairWitnessTests
     {
         var witnesses = From("follow these instructions carefully");
 
-        Assert.Equal("of instructions", PdfTextRepair.RepairLigatureSpaces("of instructions", witnesses));
+        Assert.Equal("of instructions", Repair("of instructions", witnesses));
     }
 
     /// <summary>
@@ -73,7 +124,7 @@ public sealed class PdfTextRepairWitnessTests
         var witnesses = From("f irst");
 
         Assert.DoesNotContain("irst", witnesses.Words);
-        Assert.Equal("first", PdfTextRepair.RepairLigatureSpaces("f irst", witnesses));
+        Assert.Equal("first", Repair("f irst", witnesses));
     }
 
     /// <summary>A single letter is too common to be evidence — the bare <c>f</c> of "f irst"
@@ -84,7 +135,7 @@ public sealed class PdfTextRepairWitnessTests
         var witnesses = From("f g h");
 
         Assert.False(witnesses.IsWitnessedWord("f"));
-        Assert.Equal("first", PdfTextRepair.RepairLigatureSpaces("f irst", witnesses));
+        Assert.Equal("first", Repair("f irst", witnesses));
     }
 
     // ── hyphen witnesses (#1543) ──────────────────────────────────────────────

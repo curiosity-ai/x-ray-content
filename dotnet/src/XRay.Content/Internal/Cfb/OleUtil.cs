@@ -30,6 +30,9 @@ internal static class OleUtil
         public string? Author;
         public string? LastAuthor;
         public string? RevisionNumber;
+        public string? Keywords;
+        public string? Created;
+        public string? Modified;
     }
 
     /// <summary>Parse the SummaryInformation property set into <see cref="OleMetadata"/>
@@ -53,7 +56,7 @@ internal static class OleUtil
             uint propId = U32(data, entryOffset);
             int propOffset = (int)U32(data, entryOffset + 4);
             int absOffset = setOffset + propOffset;
-            if (absOffset + 8 > data.Length) continue;
+            if (absOffset < 0 || absOffset + 8 > data.Length) continue;
             string? value = ReadPropertyValue(data, absOffset);
             if (value is null) continue;
             switch (propId)
@@ -61,8 +64,11 @@ internal static class OleUtil
                 case 2: meta.Title = value; break;
                 case 3: meta.Subject = value; break;
                 case 4: meta.Author = value; break;
+                case 5: meta.Keywords = value; break;
                 case 8: meta.LastAuthor = value; break;
                 case 9: meta.RevisionNumber = value; break;
+                case 12: meta.Created = value; break;
+                case 13: meta.Modified = value; break;
             }
         }
     }
@@ -76,7 +82,7 @@ internal static class OleUtil
             case 30: // VT_LPSTR — code-page string
             {
                 int len = (int)U32(data, offset + 4);
-                if (len <= 0 || offset + 8 + len > data.Length) return null;
+                if (len <= 0 || len > data.Length - offset - 8) return null;
                 int end = offset + 8;
                 while (end < offset + 8 + len && data[end] != 0) end++;
                 var sb = new StringBuilder(end - (offset + 8));
@@ -89,7 +95,7 @@ internal static class OleUtil
             case 31: // VT_LPWSTR — UTF-16LE string
             {
                 int len = (int)U32(data, offset + 4);
-                if (len <= 0 || offset + 8 + len * 2 > data.Length) return null;
+                if (len <= 0 || len > (data.Length - offset - 8) / 2) return null;
                 var sb = new StringBuilder(len);
                 for (int i = 0; i < len; i++)
                 {
@@ -98,6 +104,14 @@ internal static class OleUtil
                     sb.Append((char)cu);
                 }
                 return sb.ToString();
+            }
+            case 64: // VT_FILETIME
+            {
+                if (offset + 12 > data.Length) return null;
+                ulong ticks = U32(data, offset + 4) | ((ulong)U32(data, offset + 8) << 32);
+                // Hundreds of nanoseconds since 1601; zero says there is no date.
+                if (ticks == 0 || ticks > (ulong)(DateTime.MaxValue.Ticks - new DateTime(1601, 1, 1).Ticks)) return null;
+                return DateTime.FromFileTimeUtc((long)ticks).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
             }
             default: return null;
         }

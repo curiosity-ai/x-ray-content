@@ -1,7 +1,10 @@
 using System.Globalization;
 using System.Text;
 using System.Xml.Linq;
+using XRay.Content.Core;
+using XRay.Content.Internal.Biff;
 using XRay.Content.Internal.Excel;
+using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Ooxml;
 
@@ -11,6 +14,12 @@ public sealed class ExcelSheet
     public string Name = "";
     public string Markdown = "";
     public List<List<string>>? TableCells;
+
+    /// <summary>The workbook hides the sheet.</summary>
+    internal bool Hidden;
+
+    /// <summary>An Excel table that starts at the grid's first cell declares its first row as the header.</summary>
+    internal bool FirstRowIsHeader;
 }
 
 /// <summary>A parsed workbook: ordered sheets + a flat string metadata map.</summary>
@@ -18,6 +27,7 @@ public sealed class ExcelWorkbook
 {
     public List<ExcelSheet> Sheets { get; } = new();
     public Dictionary<string, string> Metadata { get; } = new();
+    internal List<ProcessingWarning> Warnings { get; set; } = new();
 }
 
 /// <summary>
@@ -36,21 +46,34 @@ public static class XlsxReader
     /// False keeps the bare value calamine hands the Rust original — see "Deviation: formatted
     /// Excel cells" in <c>CLAUDE.md</c>.
     /// </param>
-    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats = true)
+    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats = true) =>
+        Read(content, officeMetadata, numberFormats, null);
+
+    internal static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats, SecurityLimits? limits, bool visibleOnly = false)
     {
-        using var pkg = new OoxmlPackage(content);
-        var wb = new ExcelWorkbook();
+        using var pkg = new OoxmlPackage(content, limits);
+        var budget = new WorkbookBudget(limits);
+        var wb = new ExcelWorkbook { Warnings = budget.Warnings };
 
-        var sheetNames = ReadSheetOrder(pkg);
+        var sheetNames = ReadSheetOrder(pkg, out bool date1904);
         var shared = ReadSharedStrings(pkg);
-        var formats = numberFormats ? ReadCellFormats(pkg) : ExcelCellFormats.Empty;
+        var formats = ReadCellFormats(pkg, numberFormats);
+        formats.Date1904 = date1904;
 
-        foreach (var (name, target, _) in sheetNames)
+        int tableParts = 0;
+        foreach (var (name, target, isHidden) in sheetNames)
         {
             Cancel.ThrowIfRequested();
-            var sheet = ProcessSheet(pkg, name, target, shared, formats);
-            wb.Sheets.Add(sheet);
-            if (CollectSheetFormulas(pkg, target) is { } formulas) wb.Metadata[$"formulas_{name}"] = formulas;
+            if (target.Length == 0 || pkg.ReadXml(target) is not { Root: { } root })
+            {
+                budget.Warn($"Sheet '{name}' could not be processed and was skipped (its part '{target}' is missing or unreadable)");
+                continue;
+            }
+            var sheet = ProcessSheet(root, name, shared, formats, budget, visibleOnly, out var formulas, out var origin);
+            sheet.Hidden = isHidden;
+            sheet.FirstRowIsHeader = sheet.TableCells is { } cells && DeclaresHeader(pkg, target, origin, cells[0], ref tableParts);
+            if (!visibleOnly || !isHidden) wb.Sheets.Add(sheet);
+            if (FormulaEntries(formulas) is { } entries) wb.Metadata[$"formulas_{name}"] = entries;
         }
 
         if (ReadDefinedNames(pkg) is { } definedNames) wb.Metadata["defined_names"] = definedNames;
@@ -63,11 +86,14 @@ public static class XlsxReader
     }
 
     // ── workbook.xml: ordered (sheet name → worksheet part path) ───────────────
-    private static List<(string Name, string Target, bool Hidden)> ReadSheetOrder(OoxmlPackage pkg)
+    private static List<(string Name, string Target, bool Hidden)> ReadSheetOrder(OoxmlPackage pkg, out bool date1904)
     {
+        date1904 = false;
         var result = new List<(string, string, bool)>();
         var wbXml = pkg.ReadXml("xl/workbook.xml");
         if (wbXml?.Root is null) return result;
+        date1904 = wbXml.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "workbookPr")
+            ?.Attribute("date1904")?.Value is "1" or "true" or "on";
 
         // rId → target (relative to xl/)
         var rels = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -140,32 +166,8 @@ public static class XlsxReader
     /// what the reference implementation's formula range gives, and the entries are a summary of
     /// what the sheet computes rather than a map of where.
     /// </remarks>
-    private static string? CollectSheetFormulas(OoxmlPackage pkg, string target)
+    private static string? FormulaEntries(List<(int Row, int Col, string Formula)> found)
     {
-        if (target.Length == 0) return null;
-        var xml = pkg.ReadXml(target);
-        var sheetData = xml?.Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "sheetData");
-        if (sheetData is null) return null;
-
-        var found = new List<(int Row, int Col, string Formula)>();
-        int autoRow = 0;
-        foreach (var row in sheetData.Elements().Where(e => e.Name.LocalName == "row"))
-        {
-            Cancel.ThrowIfRequested();
-            int rowIdx = ParseRowIndex(row) ?? autoRow;
-            autoRow = rowIdx + 1;
-            int autoCol = 0;
-            foreach (var c in row.Elements().Where(e => e.Name.LocalName == "c"))
-            {
-                int colIdx = ParseColIndex(c) ?? autoCol;
-                autoCol = colIdx + 1;
-                var f = c.Elements().FirstOrDefault(e => e.Name.LocalName == "f");
-                if (f is null) continue;
-                string formula = f.Value;
-                if (formula.Length == 0) continue;
-                found.Add((rowIdx, colIdx, formula));
-            }
-        }
         if (found.Count == 0) return null;
 
         int rowOrigin = found.Min(e => e.Row);
@@ -208,77 +210,150 @@ public static class XlsxReader
         return letters.ToString();
     }
 
-    private static ExcelSheet ProcessSheet(OoxmlPackage pkg, string name, string target, List<string> shared, ExcelCellFormats formats)
+    private static ExcelSheet ProcessSheet(
+        XElement worksheet, string name, List<string> shared, ExcelCellFormats formats, WorkbookBudget budget, bool visibleOnly,
+        out List<(int Row, int Col, string Formula)> formulas, out (int Row, int Col) origin)
     {
-        var cellsByPos = new Dictionary<(int Row, int Col), string>();
-        int rowMin = int.MaxValue, rowMax = -1, colMin = int.MaxValue, colMax = -1;
+        formulas = new();
+        var sharedFormulas = new Dictionary<string, (int Row, int Col, string Formula)>(StringComparer.Ordinal);
+        var grid = new SheetGrid(budget, name, keepLeadingRows: true) { Visibility = visibleOnly ? ReadVisibility(worksheet) : null };
 
-        var xml = target.Length > 0 ? pkg.ReadXml(target) : null;
-        var sheetData = xml?.Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "sheetData");
-        if (sheetData is not null)
+        int autoRow = 0;
+        foreach (var row in worksheet.Elements().Where(e => e.Name.LocalName == "sheetData")
+                     .Take(1).Elements().Where(e => e.Name.LocalName == "row"))
         {
-            int autoRow = 0;
-            foreach (var row in sheetData.Elements().Where(e => e.Name.LocalName == "row"))
+            Cancel.ThrowIfRequested();
+            int rowIdx = ParseRowIndex(row) ?? autoRow;
+            autoRow = rowIdx + 1;
+            int autoCol = 0, formulasBefore = formulas.Count;
+            foreach (var c in row.Elements().Where(e => e.Name.LocalName == "c"))
             {
-                Cancel.ThrowIfRequested();
-                int rowIdx = ParseRowIndex(row) ?? autoRow;
-                autoRow = rowIdx + 1;
-                int autoCol = 0;
-                foreach (var c in row.Elements().Where(e => e.Name.LocalName == "c"))
-                {
-                    int colIdx = ParseColIndex(c) ?? autoCol;
-                    autoCol = colIdx + 1;
-                    if (TryCellValue(c, shared, formats, out var value))
-                    {
-                        cellsByPos[(rowIdx, colIdx)] = value;
-                        if (rowIdx < rowMin) rowMin = rowIdx;
-                        if (rowIdx > rowMax) rowMax = rowIdx;
-                        if (colIdx < colMin) colMin = colIdx;
-                        if (colIdx > colMax) colMax = colIdx;
-                    }
-                }
+                int colIdx = ParseColIndex(c) ?? autoCol;
+                autoCol = colIdx + 1;
+                string formula = ReadFormula(c, rowIdx, colIdx, sharedFormulas);
+                if (formula.Length > 0) formulas.Add((rowIdx, colIdx, formula));
+
+                if (TryCellValue(c, shared, formats, out var value)) grid.Add(rowIdx, colIdx, value);
+                else grid.AddFormulaWithoutResult(rowIdx, colIdx, formula);
+            }
+            if (!grid.IsFull) continue;
+            formulas.RemoveRange(formulasBefore, formulas.Count - formulasBefore);
+            break;
+        }
+
+        var cells = grid.Build();
+        origin = grid.Origin;
+        return new ExcelSheet
+        {
+            Name = name,
+            Markdown = cells is null ? $"## {name}\n\n*Empty sheet*" : GenerateMarkdown(name, cells),
+            TableCells = cells,
+        };
+    }
+
+    private static SheetVisibility ReadVisibility(XElement worksheet)
+    {
+        static bool Hidden(XElement e, string size) =>
+            e.Attribute("hidden")?.Value is "1" or "true"
+            || (double.TryParse(e.Attribute(size)?.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double length) && length == 0);
+
+        var visibility = new SheetVisibility();
+        int row = 0;
+        foreach (var e in worksheet.Elements().Elements())
+        {
+            Cancel.Every(row, 0x3FF);
+            switch (e.Name.LocalName)
+            {
+                case "row":
+                    int index = ParseRowIndex(e) ?? row;
+                    row = index + 1;
+                    if (Hidden(e, "ht")) visibility.HiddenRows.Add(index);
+                    break;
+                case "col" when Hidden(e, "width")
+                    && int.TryParse(e.Attribute("min")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int first)
+                    && int.TryParse(e.Attribute("max")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int last):
+                    visibility.HiddenColumns.Add((first - 1, last - 1));
+                    break;
+                case "mergeCell" when e.Attribute("ref")?.Value.Split(':') is [var from, var to] && Position(from) is { } a && Position(to) is { } b:
+                    visibility.Merged.Add((a.Row, a.Col, b.Row, b.Col));
+                    break;
             }
         }
+        return visibility;
+    }
 
-        if (rowMax < 0)
+    /// <summary>The zero-based row and column of a cell reference.</summary>
+    private static (int Row, int Col)? Position(string reference)
+    {
+        int digits = reference.AsSpan().IndexOfAnyInRange('0', '9');
+        return digits > 0 && ColumnIndex(reference) is { } col
+            && int.TryParse(reference.AsSpan(digits), NumberStyles.None, CultureInfo.InvariantCulture, out int row)
+            ? (row - 1, col)
+            : null;
+    }
+
+    /// <summary>A cell's formula, and for one that repeats a shared formula the shared one moved to it.</summary>
+    private static string ReadFormula(
+        XElement cell, int row, int col, Dictionary<string, (int Row, int Col, string Formula)> sharedFormulas)
+    {
+        if (cell.Elements().FirstOrDefault(e => e.Name.LocalName == "f") is not { } f) return "";
+        string formula = f.Value;
+        if (f.Attribute("t")?.Value != "shared" || f.Attribute("si")?.Value is not { } index) return formula;
+        if (formula.Length > 0) sharedFormulas[index] = (row, col, formula);
+        else if (sharedFormulas.TryGetValue(index, out var from)) formula = SharedFormula.Move(from.Formula, row - from.Row, col - from.Col);
+        return formula;
+    }
+
+    /// <summary>
+    /// Whether an Excel table on the sheet declares the grid's first row as its header: the table starts
+    /// where the grid does and names its columns as the row reads. Port of
+    /// <c>extraction/excel/table_headers.rs</c>.
+    /// </summary>
+    private static bool DeclaresHeader(OoxmlPackage pkg, string sheet, (int Row, int Col) origin, List<string> firstRow, ref int tableParts)
+    {
+        const int MaxTableParts = 256;
+        int slash = sheet.LastIndexOf('/');
+        string folder = slash >= 0 ? sheet[..slash] : "";
+        if (pkg.ReadXml($"{folder}/_rels/{sheet[(slash + 1)..]}.rels")?.Root is not { } rels) return false;
+
+        foreach (var rel in rels.Elements().Where(e => e.Name.LocalName == "Relationship"
+                     && (e.Attribute("Type")?.Value.EndsWith("/relationships/table", StringComparison.Ordinal) ?? false)))
         {
-            // Empty sheet.
-            return new ExcelSheet { Name = name, Markdown = $"## {name}\n\n*Empty sheet*", TableCells = null };
-        }
+            if (++tableParts > MaxTableParts) return false;
+            if (rel.Attribute("Target")?.Value is not { } target || PathSafety.ResolveContainerEntry(folder, target) is not { } part
+                || pkg.ReadXml(part)?.Root is not { } table || table.Name.LocalName != "table") continue;
+            if ((table.Attribute("headerRowCount")?.Value ?? "1") == "0" || table.Attribute("ref")?.Value.Split(':')[0] is not { } corner) continue;
 
-        // Dense grid over the used bounding box.
-        int width = colMax - colMin + 1;
-        var grid = new List<List<string>>(rowMax - rowMin + 1);
-        for (int r = rowMin; r <= rowMax; r++)
-        {
-            Cancel.Every(r, 0xFF);
-            var rowCells = new List<string>(width);
-            for (int col = colMin; col <= colMax; col++)
-                rowCells.Add(cellsByPos.TryGetValue((r, col), out var v) ? v : "");
-            grid.Add(rowCells);
+            if (Position(corner) != origin) continue;
+            var names = table.Descendants().Where(e => e.Name.LocalName == "tableColumn").Select(e => e.Attribute("name")?.Value.Trim());
+            if (names.SequenceEqual(firstRow.Select(cell => cell.Trim()))) return true;
         }
-
-        var markdown = GenerateMarkdown(name, grid);
-        return new ExcelSheet { Name = name, Markdown = markdown, TableCells = grid };
+        return false;
     }
 
     private static int? ParseRowIndex(XElement row)
     {
         var r = row.Attribute("r")?.Value;
-        if (r is not null && int.TryParse(r, out var v)) return v - 1;
+        if (r is not null && int.TryParse(r, NumberStyles.None, CultureInfo.InvariantCulture, out var v) && v is > 0 and <= 1_048_576) return v - 1;
         return null;
     }
 
     private static int? ParseColIndex(XElement cell)
     {
         var r = cell.Attribute("r")?.Value;
-        if (r is null) return null;
+        return r is null ? null : ColumnIndex(r);
+    }
+
+    /// <summary>The zero-based column of a cell reference, or <c>null</c> without one.</summary>
+    private static int? ColumnIndex(string r)
+    {
         int col = 0; bool any = false;
         foreach (var ch in r)
         {
             if (ch is >= 'A' and <= 'Z') { col = col * 26 + (ch - 'A' + 1); any = true; }
             else if (ch is >= 'a' and <= 'z') { col = col * 26 + (ch - 'a' + 1); any = true; }
             else break;
+            if (col > 16_384) return null;
         }
         return any ? col - 1 : null;
     }
@@ -301,6 +376,8 @@ public static class XlsxReader
         var vEl = c.Elements().FirstOrDefault(e => e.Name.LocalName == "v");
         if (vEl is null) return false;
         string raw = vEl.Value;
+        // A formula's empty result is only a result when it is an empty string.
+        if (raw.Length == 0 && type is null or "n" && c.Elements().Any(e => e.Name.LocalName == "f")) return false;
 
         switch (type)
         {
@@ -324,10 +401,10 @@ public static class XlsxReader
                 return true;
             default:
                 // Numeric (t absent or "n"): the cell's own format where it has one, and
-                // otherwise shortest round-trippable, integers without ".0".
+                // otherwise the value itself.
                 if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
                 {
-                    value = formats.Render(CellFormatIndex(c), d) ?? d.ToString("R", CultureInfo.InvariantCulture);
+                    value = formats.Render(CellFormatIndex(c), d) ?? BiffReader.FormatNumber(d);
                 }
                 else
                 {
@@ -349,9 +426,9 @@ public static class XlsxReader
     /// The workbook's number formats and the cell formats that cite them. <c>cellXfs</c> is
     /// positional — a cell's <c>s</c> attribute indexes it — so the order is the file's.
     /// </summary>
-    private static ExcelCellFormats ReadCellFormats(OoxmlPackage pkg)
+    private static ExcelCellFormats ReadCellFormats(OoxmlPackage pkg, bool showAsFormatted)
     {
-        var formats = new ExcelCellFormats();
+        var formats = new ExcelCellFormats { ShowAsFormatted = showAsFormatted };
         var xml = pkg.ReadXml("xl/styles.xml");
         if (xml?.Root is null) return formats;
 
@@ -388,7 +465,13 @@ public static class XlsxReader
     {
         var sb = new StringBuilder();
         sb.Append("## ").Append(name).Append("\n\n");
-        if (cells.Count == 0) return sb.ToString();
+        AppendMarkdownTable(sb, cells);
+        return sb.ToString();
+    }
+
+    internal static void AppendMarkdownTable(StringBuilder sb, List<List<string>> cells)
+    {
+        if (cells.Count == 0) return;
 
         int headerLen = cells[0].Count;
         // Header row
@@ -418,21 +501,27 @@ public static class XlsxReader
             }
             sb.Append(" |\n");
         }
-        return sb.ToString();
     }
 
+    /// <summary>A cell stays on its row: a pipe is escaped and a line break written as one.</summary>
     private static void AppendCell(StringBuilder sb, string cell)
     {
-        if (cell.Contains('|') || cell.Contains('\\'))
+        if (cell.AsSpan().IndexOfAny("|\\\n\r") < 0)
         {
-            foreach (var ch in cell)
+            sb.Append(cell);
+            return;
+        }
+        for (int i = 0; i < cell.Length; i++)
+        {
+            switch (cell[i])
             {
-                if (ch == '|') sb.Append("\\|");
-                else if (ch == '\\') sb.Append("\\\\");
-                else sb.Append(ch);
+                case '|': sb.Append("\\|"); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\r' when i + 1 < cell.Length && cell[i + 1] == '\n': break;
+                case '\r' or '\n': sb.Append("<br>"); break;
+                default: sb.Append(cell[i]); break;
             }
         }
-        else sb.Append(cell);
     }
 
     // ── metadata (extract_metadata + office metadata merge) ────────────────────

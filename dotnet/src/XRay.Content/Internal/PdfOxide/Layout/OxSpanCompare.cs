@@ -83,7 +83,9 @@ internal static class OxSpanCompare
         int bandA = RoundToI32(aY / RowBandTolerancePt);
         int bandB = RoundToI32(bY / RowBandTolerancePt);
         int c = bandB.CompareTo(bandA);
-        return c != 0 ? c : SafeFloatCmp(aX, bX);
+        if (c == 0) c = SafeFloatCmp(aX, bX);
+        // Two spans at one x within a band: the higher baseline is read first.
+        return c != 0 ? c : SafeFloatCmp(bY, aY);
     }
 
     /// <summary>Stable sort in place — the tie-breaking behaviour Rust's `sort_by` has.</summary>
@@ -91,6 +93,24 @@ internal static class OxSpanCompare
     {
         int n = items.Count;
         if (n < 2) return;
+
+        // Most lists sorted here are the few runs of one line, or are in order already.
+        if (n <= 16)
+        {
+            for (int i = 1; i < n; i++)
+            {
+                T item = items[i];
+                int at = i;
+                while (at > 0 && cmp(items[at - 1], item) > 0) at--;
+                if (at == i) continue;
+                for (int k = i; k > at; k--) items[k] = items[k - 1];
+                items[at] = item;
+            }
+            return;
+        }
+        int ordered = 1;
+        while (ordered < n && cmp(items[ordered - 1], items[ordered]) <= 0) ordered++;
+        if (ordered == n) return;
 
         // `OrderBy(...).ToList()` is a stable sort, but it allocated a comparer, the LINQ
         // ordering machinery, its internal buffer and a result list on every call — and this
@@ -121,12 +141,46 @@ internal static class OxSpanCompare
     }
 
     /// <summary>
-    /// Sort spans into row-band reading order (pdf_oxide `sort_by_row_band`, and the
-    /// `ReadingOrder::TopToBottom` branch of `extract_spans_filtered_with_reading_order`).
+    /// Sorts spans into the rows the page shows, each left to right (Rust `utils::sort_by_visual_rows`, the
+    /// `ReadingOrder::TopToBottom` order). A row holds what lies within a quarter of its largest text below its topmost
+    /// baseline, at most <see cref="RowBandTolerancePt"/>, so membership does not depend on where a fixed grid falls.
     /// </summary>
-    public static void SortSpansRowAware(List<OxTextSpan> spans) =>
+    public static void SortSpansByVisualRows(List<OxTextSpan> spans)
+    {
+        const float toleranceScale = 0.25f;
+        static float Scale(OxTextSpan s) => MathF.Max(s.FontSize, s.Bbox.Height);
+
+        if (spans.Exists(s => !float.IsFinite(s.Bbox.Y) || !float.IsFinite(s.Bbox.X) || !float.IsFinite(Scale(s))))
+        {
+            SortStable(spans, (a, b) => RowAwareSpanCmp(a.Bbox.Y, a.Bbox.X, b.Bbox.Y, b.Bbox.X));
+            return;
+        }
+
         SortStable(spans, (a, b) =>
-            RowAwareSpanCmp(a.Bbox.Y, a.Bbox.X, b.Bbox.Y, b.Bbox.X));
+        {
+            int c = b.Bbox.Y.CompareTo(a.Bbox.Y);
+            return c != 0 ? c : a.Bbox.X.CompareTo(b.Bbox.X);
+        });
+        for (int start = 0; start < spans.Count;)
+        {
+            float anchor = spans[start].Bbox.Y, scale = MathF.Abs(Scale(spans[start]));
+            int end = start + 1;
+            while (end < spans.Count)
+            {
+                float larger = MathF.Max(scale, MathF.Abs(Scale(spans[end])));
+                if (anchor - spans[end].Bbox.Y > MathF.Min(larger * toleranceScale, RowBandTolerancePt)) break;
+                scale = larger;
+                end++;
+            }
+            if (end - start > 1)
+            {
+                var row = spans.GetRange(start, end - start);
+                SortStable(row, (a, b) => a.Bbox.X.CompareTo(b.Bbox.X));
+                for (int i = 0; i < row.Count; i++) spans[start + i] = row[i];
+            }
+            start = end;
+        }
+    }
 
     /// <summary>
     /// Sort into tategaki (vertical-writing) reading order: right-to-left across

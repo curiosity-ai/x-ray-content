@@ -446,12 +446,11 @@ public class OoxmlTests
     }
 
     /// <summary>
-    /// Slide shapes are laid out top-to-bottom, and only a DrawingML <c>a:xfrm</c> counts as a
-    /// position. A <c>p:graphicFrame</c> writes <c>p:xfrm</c> instead, so a table reports no
-    /// position and sorts ahead of the body text that shares its row.
+    /// A <c>p:graphicFrame</c> writes its position as <c>p:xfrm</c> where a shape writes
+    /// <c>a:xfrm</c>, so a table to the right of a text box follows it.
     /// </summary>
     [Fact]
-    public void Pptx_AGraphicFrameHasNoPositionAndLeadsItsRow()
+    public void Pptx_AGraphicFrameHasThePositionOfItsTransform()
     {
         const string slide =
             "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" " +
@@ -478,7 +477,7 @@ public class OoxmlTests
         string plain = Derive.DeriveExtractionResult(doc, includeDocumentStructure: false, OutputFormat.Plain).Content;
 
         Assert.True(plain.IndexOf("Cell", StringComparison.Ordinal)
-            < plain.IndexOf("Bullet text", StringComparison.Ordinal), plain);
+            > plain.IndexOf("Bullet text", StringComparison.Ordinal), plain);
     }
 
     // ── gridSpan / vMerge deduplication (xberg-io/xberg#1549) ──────────────────

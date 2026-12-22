@@ -22,7 +22,8 @@ public sealed class DocbookExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string docbook = XmlPullReader.Decode(content);
+        var decoded = SourceText.DecodeXml(content);
+        string docbook = decoded.Text;
 
         var (title, author, date, publisher, copyright) = ParseMetadata(docbook, config.SecurityLimits);
 
@@ -46,6 +47,7 @@ public sealed class DocbookExtractor : IExtractor
         var doc = BuildInternalDocument(docbook, injectPlaceholders: true, config.SecurityLimits);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "docbook", "DocBook source");
         return doc;
     }
 
@@ -203,8 +205,13 @@ public sealed class DocbookExtractor : IExtractor
                     }
                     case "note": case "warning": case "tip": case "caution": case "important":
                     {
-                        string t = ExtractElementText(reader);
-                        if (t.Length > 0) { builder.PushAdmonition(tag, null, null); builder.PushParagraph(t, new(), null, null); }
+                        var (title, t) = ExtractTextParts(reader, splitTitle: true);
+                        if (t.Length > 0 || title.Length > 0)
+                        {
+                            uint index = builder.PushAdmonition(tag, title.Length > 0 ? title : null, null);
+                            if (t.Length > 0) builder.SetAdmonitionBody(index, t);
+                            else builder.SetText(index, "");
+                        }
                         break;
                     }
                     case "figure":
@@ -297,32 +304,37 @@ public sealed class DocbookExtractor : IExtractor
     }
 
     // ── text extraction helpers ──────────────────────────────────────────────
-    internal static string ExtractElementText(XmlPullReader reader)
+    internal static string ExtractElementText(XmlPullReader reader) => ExtractTextParts(reader, splitTitle: false).Text;
+
+    /// <summary>
+    /// The text of an element, with that of a <c>title</c> child apart when <paramref name="splitTitle"/> is set: an
+    /// admonition's title is not part of its body.
+    /// </summary>
+    private static (string Title, string Text) ExtractTextParts(XmlPullReader reader, bool splitTitle)
     {
-        var text = new StringBuilder();
+        StringBuilder text = new(), title = new();
+        bool inTitle = false;
         int depth = 0;
         while (true)
         {
             var ev = reader.Read();
             if (ev.Kind == XmlEv.Eof) break;
-            if (ev.Kind == XmlEv.Start) depth++;
-            else if (ev.Kind == XmlEv.End) { if (depth == 0) break; depth--; }
-            else if (ev.Kind == XmlEv.Text)
+            if (ev.Kind == XmlEv.Start) inTitle |= ++depth == 1 && splitTitle && StripNamespace(ev.Name) == "title";
+            else if (ev.Kind == XmlEv.End)
             {
-                string trimmed = ev.Text.Trim();
-                if (trimmed.Length > 0)
-                {
-                    if (text.Length > 0 && text[^1] != ' ' && text[^1] != '\n') text.Append(' ');
-                    text.Append(trimmed);
-                }
+                if (depth == 0) break;
+                if (--depth == 0) inTitle = false;
             }
-            else if (ev.Kind == XmlEv.CData)
+            else if (ev.Kind is XmlEv.Text or XmlEv.CData)
             {
                 string trimmed = ev.Text.Trim();
-                if (trimmed.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(trimmed); }
+                if (trimmed.Length == 0) continue;
+                var target = inTitle ? title : text;
+                if (target.Length > 0 && (ev.Kind == XmlEv.CData || target[^1] is not (' ' or '\n'))) target.Append(' ');
+                target.Append(trimmed);
             }
         }
-        return text.ToString().Trim();
+        return (title.ToString().Trim(), text.ToString().Trim());
     }
 
     private static string ExtractFigureCaption(XmlPullReader reader)
@@ -542,17 +554,6 @@ internal sealed class XmlPullReader
     {
         if (tok.Attrs is null) return;
         foreach (var (key, value) in tok.Attrs) _budget.CheckAttr(key, value);
-    }
-
-    public static string Decode(ReadOnlySpan<byte> content)
-    {
-        if (content.Length >= 2 && content[0] == 0xFF && content[1] == 0xFE)
-            return Encoding.Unicode.GetString(content[2..]);
-        if (content.Length >= 2 && content[0] == 0xFE && content[1] == 0xFF)
-            return Encoding.BigEndianUnicode.GetString(content[2..]);
-        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
-            return Encoding.UTF8.GetString(content[3..]);
-        return Encoding.UTF8.GetString(content);
     }
 
     /// <summary>

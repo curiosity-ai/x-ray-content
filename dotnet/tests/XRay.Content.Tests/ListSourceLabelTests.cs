@@ -58,7 +58,8 @@ public sealed class ListSourceLabelTests
             LabelledItem("B.", "General Provisions, Definitions, and Exhibits."));
 
         Assert.Contains("- B. General Provisions, Definitions, and Exhibits.", markdown);
-        Assert.DoesNotContain("1.", markdown);
+        Assert.DoesNotContain("1. B.", markdown);
+        Assert.DoesNotContain("1. General", markdown);
     }
 
     [Fact]

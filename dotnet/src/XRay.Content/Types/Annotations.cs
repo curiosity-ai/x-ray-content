@@ -109,11 +109,89 @@ public sealed class PdfAnnotation
     public int? PageRotation { get; set; }
 
     /// <summary>
+    /// The two ends of a line annotation (<c>/L</c>) or the corners of a polygon or polyline (<c>/Vertices</c>), in the
+    /// frame of <see cref="BoundingBox"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<AnnotationPoint>? Vertices { get; set; }
+
+    /// <summary>One list of points per stroke of an ink annotation (<c>/InkList</c>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<List<AnnotationPoint>>? InkList { get; set; }
+
+    /// <summary>The scale a measuring tool saved with the annotation (<c>/Measure</c>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MeasureData? Measure { get; set; }
+
+    /// <summary>
     /// Whether a viewer would draw it: not invisible, hidden or no-view, and not zero opacity.
     /// Most consumers want only these.
     /// </summary>
     [JsonIgnore]
     public bool IsVisible => Flags is not { } f || (f & (1u | 2u | 32u)) == 0;
+}
+
+/// <summary>A point in PDF page points, y increasing upwards.</summary>
+public readonly record struct AnnotationPoint(double X, double Y);
+
+/// <summary>
+/// A measurement dictionary (ISO 32000-1 12.9). Number format arrays are given as the numbers they hold, in order;
+/// what each means depends on the producer.
+/// </summary>
+public sealed class MeasureData
+{
+    /// <summary><c>RL</c> for a rectilinear drawing, <c>GEO</c> for geospatial data.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Subtype { get; set; }
+
+    /// <summary>The producer's own scale text (<c>/R</c>), such as <c>3/8 in = 1 ft</c>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ScaleRatio { get; set; }
+
+    /// <summary>Numbers of the <c>/X</c> format array.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<double>? X { get; set; }
+
+    /// <summary>Numbers of the <c>/Y</c> format array.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<double>? Y { get; set; }
+
+    /// <summary>Numbers of the <c>/D</c> (distance) format array.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<double>? Distance { get; set; }
+
+    /// <summary>Numbers of the <c>/A</c> (area) format array.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<double>? Area { get; set; }
+
+    /// <summary>Numbers of the <c>/T</c> (angle) format array.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<double>? Angle { get; set; }
+
+    /// <summary>Numbers of the <c>/S</c> (slope) format array.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<double>? Slope { get; set; }
+
+    /// <summary>Name of the coordinate origin (<c>/O</c>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Origin { get; set; }
+}
+
+/// <summary>
+/// A page viewport (<c>/VP</c>): a region of a drawing with its own scale, one per plan, detail or elevation.
+/// </summary>
+public sealed class PageViewport
+{
+    /// <summary>The region, in PDF page points.</summary>
+    public BoundingBox BoundingBox { get; set; } = new();
+
+    /// <summary><c>/Name</c>, else <c>/NM</c>, else <c>/T</c>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Name { get; set; }
+
+    /// <summary>The scale that applies inside the region.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MeasureData? Measure { get; set; }
 }
 
 /// <summary>

@@ -18,7 +18,8 @@ public sealed class PlainTextExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         text = text.TrimEnd('\n').TrimEnd('\r');
 
         uint lineCount = (uint)CountLines(text);
@@ -38,6 +39,7 @@ public sealed class PlainTextExtractor : IExtractor
             }),
         };
         doc.MimeType = mimeType;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "text", "text source");
         return doc;
     }
 

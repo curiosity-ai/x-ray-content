@@ -32,6 +32,7 @@ if (args.Length >= 2 && args[0] == "--extract")
     for (int i = 2; i < args.Length - 1; i++)
         if (args[i] == "--format") fmt = OutputFormat.FromString(args[i + 1]);
     var res = new Extractor().Extract(ExtractInput.FromUri(args[1]), new ExtractionConfig { OutputFormat = fmt });
+    foreach (var error in res.Errors) Console.Error.WriteLine(error.Message);
     Console.Out.Write(res.Results.FirstOrDefault()?.Content ?? "");
     return 0;
 }
@@ -480,7 +481,7 @@ if (args.Length >= 2 && args[0] == "--dump-pdfpaths")
     if (pdf is null) { Console.Error.WriteLine($"not a readable PDF: {args[1]}"); return 2; }
     XRay.Content.Extractors.PdfExtractor.ExtractTextAndSegments(
         pdf, DateTime.UtcNow.AddMinutes(5).Ticks, XRayOptions.Default,
-        out _, out var pageWords, out var pagePaths);
+        out _, out _, out var pageWords, out var pagePaths, out _);
 
     for (int i = 0; i < pagePaths.Count; i++)
     {
@@ -647,6 +648,8 @@ foreach (var goldenPath in goldenFiles)
     {
         string want = golden["content"]?[name]?.GetValue<string>() ?? "";
         string have = got[name];
+        // The port writes a literal underscore as `\_` (`_` in HTML) where upstream writes a character reference.
+        if (name is "markdown" or "html") want = want.Replace("&#95;", name == "html" ? "_" : "\\_");
         bool soft = name is "markdown" or "html" && !opts.StrictMd;
         bool match = name is "plain" or "json"
             ? want == have

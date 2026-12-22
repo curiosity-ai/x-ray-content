@@ -31,6 +31,26 @@ internal sealed class OxWord
     public int Sequence;
     public float RotationDegrees;
     public int CharCount;
+
+    /// <summary>The word's first glyph follows a white-space character of its own run.</summary>
+    public bool SpaceBefore;
+
+    /// <summary>The word's first glyph follows the last glyph of the word before it in one run, with nothing between.</summary>
+    public bool ContinuesPrevious;
+
+    /// <summary>Takes in the word that follows.</summary>
+    public void Absorb(OxWord word)
+    {
+        float n = CharCount, m = word.CharCount;
+        Bbox = Bbox.Union(word.Bbox);
+        AvgFontSize = (AvgFontSize * n + word.AvgFontSize * m) / (n + m);
+        if (m > n) DominantFont = word.DominantFont;
+        IsBold |= word.IsBold;
+        IsItalic |= word.IsItalic;
+        if (Mcid != word.Mcid) Mcid = null;
+        Text += word.Text;
+        CharCount += word.CharCount;
+    }
 }
 
 internal static class OxWordExtraction
@@ -279,28 +299,38 @@ internal static class OxWordExtraction
             var clusters = ClusterCharsIntoWords(spanChars, wordGapThreshold);
 
             int firstWordIdx = words.Count;
+            // A rotated or vertical run advances across the line axis the clustering assumes, so there index adjacency
+            // would make one word of a column.
+            bool upright = span.RotationDegrees == 0.0f && span.Wmode == 0;
+            int previousLast = -2;
             foreach (var clusterIndices in clusters)
             {
                 var current = new List<OxGlyph>();
+                int first = int.MaxValue, last = 0;
                 foreach (int ci in clusterIndices)
                 {
                     var c = spanChars[ci];
-                    if (Rune.IsWhiteSpace(new Rune(c.CodePoint)) || c.CodePoint == '\n' || c.CodePoint == '\r')
+                    if (Rune.IsWhiteSpace(new Rune(c.CodePoint)))
                     {
-                        if (current.Count > 0)
-                        {
-                            words.Add(FromChars(current, span.Sequence));
-                            current = new List<OxGlyph>();
-                        }
+                        Emit();
+                        continue;
                     }
-                    else
-                    {
-                        current.Add(c);
-                    }
+                    current.Add(c);
+                    first = System.Math.Min(first, ci);
+                    last = System.Math.Max(last, ci);
                 }
-                if (current.Count > 0)
+                Emit();
+
+                void Emit()
                 {
-                    words.Add(FromChars(current, span.Sequence));
+                    if (current.Count == 0) return;
+                    var word = FromChars(current, span.Sequence);
+                    word.SpaceBefore = first > 0 && Rune.IsWhiteSpace(new Rune(spanChars[first - 1].CodePoint));
+                    word.ContinuesPrevious = upright && first == previousLast + 1;
+                    words.Add(word);
+                    previousLast = last;
+                    current = new List<OxGlyph>();
+                    (first, last) = (int.MaxValue, 0);
                 }
             }
 
@@ -343,7 +373,7 @@ internal static class OxWordExtraction
             bool curRotated = rotatedWordIndices.Contains(idx);
             bool wordRtl = LooksRtl(word.Text);
 
-            if (!curRotated && !prevRotated && !splitBoundaryWordIndices.Contains(idx) && merged.Count > 0)
+            if (!curRotated && !prevRotated && !word.SpaceBefore && !splitBoundaryWordIndices.Contains(idx) && merged.Count > 0)
             {
                 var prev = merged[^1];
                 float gap = word.Bbox.X - (prev.Bbox.X + prev.Bbox.Width);
@@ -366,24 +396,11 @@ internal static class OxWordExtraction
                 // same-line construct, so it is rejected whatever the Y difference.
                 bool isLineWrapReset = deltaX < -5.0f * fontSize && notRtl;
 
-                if (yDiff <= lineH * 0.5f && gap <= fontSize * 0.15f && !isMathBacktrack && !isLineWrapReset)
+                if (yDiff <= lineH * 0.5f && gap <= fontSize * 0.15f && !isMathBacktrack && !isLineWrapReset
+                    // Ink wholly left of the word before it does not continue a left-to-right word.
+                    && !(word.Bbox.X + word.Bbox.Width < prev.Bbox.X && notRtl))
                 {
-                    float prevN = prev.CharCount;
-                    float wordN = word.CharCount;
-                    prev.Bbox = prev.Bbox.Union(word.Bbox);
-                    prev.AvgFontSize = (prev.AvgFontSize * prevN + word.AvgFontSize * wordN) / (prevN + wordN);
-                    if (wordN > prevN)
-                    {
-                        prev.DominantFont = word.DominantFont;
-                    }
-                    prev.IsBold |= word.IsBold;
-                    prev.IsItalic |= word.IsItalic;
-                    if (prev.Mcid != word.Mcid)
-                    {
-                        prev.Mcid = null;
-                    }
-                    prev.Text += word.Text;
-                    prev.CharCount += word.CharCount;
+                    prev.Absorb(word);
                     mergedRtl[^1] = mergedRtl[^1] || wordRtl;
                     continue;
                 }
@@ -397,7 +414,7 @@ internal static class OxWordExtraction
         return merged;
     }
 
-    private static bool LooksRtl(string text)
+    internal static bool LooksRtl(string text)
     {
         foreach (Rune r in text.EnumerateRunes())
         {

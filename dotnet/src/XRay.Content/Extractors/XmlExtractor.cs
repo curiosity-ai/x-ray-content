@@ -34,7 +34,8 @@ public sealed class XmlExtractor : IExtractor
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         bool isSvg = mimeType == "image/svg+xml";
-        string xml = Decode(content);
+        var decoded = SourceText.DecodeXml(content);
+        string xml = decoded.Text;
         var budget = SecurityBudget.FromConfig(config);
 
         var doc = new InternalDocument("xml");
@@ -119,6 +120,7 @@ public sealed class XmlExtractor : IExtractor
                 UniqueElements = uniqueSorted,
             }),
         };
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "xml", "XML source");
         return doc;
     }
 
@@ -168,17 +170,6 @@ public sealed class XmlExtractor : IExtractor
         return result;
     }
 
-    private static string Decode(ReadOnlySpan<byte> content)
-    {
-        if (content.Length >= 2 && content[0] == 0xFF && content[1] == 0xFE)
-            return Encoding.Unicode.GetString(content[2..]);
-        if (content.Length >= 2 && content[0] == 0xFE && content[1] == 0xFF)
-            return Encoding.BigEndianUnicode.GetString(content[2..]);
-        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
-            return Encoding.UTF8.GetString(content[3..]);
-        return Encoding.UTF8.GetString(content);
-    }
-
     // ── tokenizer ─────────────────────────────────────────────────────────
 
     private enum EventKind { Start, End, Empty, Text, CData }
@@ -200,14 +191,15 @@ public sealed class XmlExtractor : IExtractor
                     if (Match(s, i, "<!--"))
                     {
                         int end = s.IndexOf("-->", i + 4, StringComparison.Ordinal);
-                        i = end < 0 ? n : end + 3;
+                        if (end < 0) throw Unclosed("comment", i);
+                        i = end + 3;
                     }
                     else if (Match(s, i, "<![CDATA["))
                     {
                         int end = s.IndexOf("]]>", i + 9, StringComparison.Ordinal);
-                        string body = end < 0 ? s.Substring(i + 9) : s.Substring(i + 9, end - (i + 9));
-                        yield return new XmlEvent(EventKind.CData, "", body, null);
-                        i = end < 0 ? n : end + 3;
+                        if (end < 0) throw Unclosed("CDATA section", i);
+                        yield return new XmlEvent(EventKind.CData, "", s.Substring(i + 9, end - (i + 9)), null);
+                        i = end + 3;
                     }
                     else
                     {
@@ -218,12 +210,13 @@ public sealed class XmlExtractor : IExtractor
                 else if (i + 1 < n && s[i + 1] == '?')
                 {
                     int end = s.IndexOf("?>", i + 2, StringComparison.Ordinal);
-                    i = end < 0 ? n : end + 2;
+                    if (end < 0) throw Unclosed("processing instruction", i);
+                    i = end + 2;
                 }
                 else if (i + 1 < n && s[i + 1] == '/')
                 {
                     int gt = s.IndexOf('>', i + 2);
-                    if (gt < 0) { i = n; break; }
+                    if (gt < 0) throw Unclosed("tag", i);
                     string name = ParseName(s.Substring(i + 2, gt - (i + 2)).Trim());
                     yield return new XmlEvent(EventKind.End, name, "", null);
                     i = gt + 1;
@@ -231,7 +224,7 @@ public sealed class XmlExtractor : IExtractor
                 else
                 {
                     int gt = FindTagEnd(s, i);
-                    if (gt < 0) { i = n; break; }
+                    if (gt < 0) throw Unclosed("tag", i);
                     string inner = s.Substring(i + 1, gt - (i + 1));
                     bool empty = inner.EndsWith("/", StringComparison.Ordinal);
                     if (empty) inner = inner.Substring(0, inner.Length - 1);
@@ -252,13 +245,11 @@ public sealed class XmlExtractor : IExtractor
                 {
                     if (s[j] == '&')
                     {
-                        int semi = FindEntityEnd(s, j, lt);
-                        if (semi > 0)
-                        {
-                            run.Append(ResolveEntity(s.AsSpan(j + 1, semi - j - 1)));
-                            j = semi;      // the loop's j++ moves past ';'
-                            continue;
-                        }
+                        int length = s.AsSpan(j + 1, lt - j - 1).IndexOfAny(';', '&');
+                        if (length < 0 || s[j + 1 + length] != ';') throw Unclosed("reference", j);
+                        run.Append(ResolveEntity(s.AsSpan(j + 1, length)));
+                        j += length + 1;      // the loop's j++ moves past ';'
+                        continue;
                     }
                     run.Append(s[j]);
                 }
@@ -350,8 +341,6 @@ public sealed class XmlExtractor : IExtractor
         return s.Substring(0, i);
     }
 
-    // Return the index of the terminating ';' of an entity reference starting at '&' (index a),
-    // or -1 if the run is not a well-formed entity name (then '&' is treated as literal text).
     /// <summary>
     /// The text a character or entity reference stands for. An unknown name resolves to nothing,
     /// because a reference this parser cannot resolve names something the document did not carry
@@ -383,20 +372,12 @@ public sealed class XmlExtractor : IExtractor
         };
     }
 
-    private static int FindEntityEnd(string s, int a, int limit)
-    {
-        int j = a + 1;
-        if (j < limit && s[j] == '#') j++;
-        int nameStart = j;
-        while (j < limit && s[j] != ';' && j - a <= 32)
-        {
-            char c = s[j];
-            if (!(char.IsLetterOrDigit(c))) return -1;
-            j++;
-        }
-        if (j < limit && s[j] == ';' && j > nameStart) return j;
-        return -1;
-    }
+    /// <summary>
+    /// Markup or a reference with no end, an <c>&amp;</c> that starts none included, is a parse error: the document
+    /// is then read as plain text, which keeps every word (<c>extraction/xml.rs</c> over quick-xml).
+    /// </summary>
+    private static FormatException Unclosed(string what, int position) =>
+        new($"XML parsing error at position {position}: {what} not closed");
 
     private static bool Match(string s, int i, string token) =>
         i + token.Length <= s.Length && string.CompareOrdinal(s, i, token, 0, token.Length) == 0;

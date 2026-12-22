@@ -21,6 +21,9 @@ crates ships a `NOTICE` file, so §4(d) does not apply.
 > [`third_party/`](third_party/LICENSE-Apache-2.0.txt); removing the last
 > Apache-2.0-derived file is what would let the expression narrow back to MIT.
 
+`Internal/Html/` derives from the MIT-licensed `html-to-markdown-rs` 4.1.1
+(<https://github.com/xberg-io/html-to-markdown>, Na'aman Hirschfeld, Tobias Perlstein and contributors).
+
 ## typst-syntax 0.15.1 — Apache-2.0
 
 - Copyright: The Typst Project Developers
@@ -75,9 +78,9 @@ carries, which the packagers' note above is about:
 
 | Package | License | Brings |
 |---|---|---|
-| `NanoOCR` 26.12.9637 | Apache-2.0 (code and the Myna OCR weights in `NanoOCR.Models`) | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
-| `PaddleOCR` 26.9.5517 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
-| `PaddleOCR.Pdf` 26.9.5517 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
+| `NanoOCR` 26.12.9638 | Apache-2.0 (code and the Myna OCR weights in `NanoOCR.Models`) | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
+| `PaddleOCR` 26.12.9819 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
+| `PaddleOCR.Pdf` 26.12.9819 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
 
 Two consequences worth stating plainly. **Native binaries** now reach a consumer
 who restores the package — SkiaSharp's and PDFium's — which is the trade-off the

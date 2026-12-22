@@ -30,4 +30,23 @@ internal static class Scanners
         if (i < s.Length && s[i] == ':') return i + 1;
         return null;
     }
+
+    /// <summary>
+    /// Whether all of <paramref name="s"/> is an address an autolink may hold
+    /// (<c>scanners::autolink_email</c>).
+    /// </summary>
+    public static bool IsAutolinkEmail(string s)
+    {
+        int at = s.IndexOf('@');
+        if (at <= 0) return false;
+        foreach (char c in s.AsSpan(0, at))
+            if (!char.IsAsciiLetterOrDigit(c) && !".!#$%&'*+/=?^_`{|}~-".Contains(c)) return false;
+        foreach (string label in s[(at + 1)..].Split('.'))
+        {
+            if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-') return false;
+            foreach (char c in label)
+                if (!char.IsAsciiLetterOrDigit(c) && c != '-') return false;
+        }
+        return true;
+    }
 }

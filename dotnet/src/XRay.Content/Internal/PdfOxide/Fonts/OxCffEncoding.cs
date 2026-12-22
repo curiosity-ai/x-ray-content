@@ -390,6 +390,100 @@ internal static class OxCffEncoding
         return (encodingOffset, charsetOffset);
     }
 
+    /// <summary>The CFF table of a font program: the program itself, or the table of its OpenType wrapper.</summary>
+    internal static ReadOnlySpan<byte> CffTable(ReadOnlySpan<byte> fontData) =>
+        fontData.Length > 4 && fontData[0] == 1 ? fontData : ExtractCffFromOpenType(fontData);
+
+    /// <summary>The Type 2 charstring of a glyph; empty when the program has none.</summary>
+    internal static ReadOnlySpan<byte> CharStringOf(ReadOnlySpan<byte> fontData, ushort gid)
+    {
+        ReadOnlySpan<byte> cff = CffTable(fontData);
+        if (cff.Length < 4 || cff[0] != 1
+            || !TryParseIndex(cff, cff[2], out _, out int afterName)
+            || !TryParseIndex(cff, afterName, out List<CffRange> topDicts, out _) || topDicts.Count == 0) return default;
+        var (charStrings, _, _) = ParseTopDictWithCharStrings(cff[topDicts[0].Start..topDicts[0].End]);
+        return charStrings > 0 && TryParseIndex(cff, charStrings, out List<CffRange> glyphs, out _) && gid < glyphs.Count
+            ? cff[glyphs[gid].Start..glyphs[gid].End]
+            : default;
+    }
+
+    /// <summary>
+    /// The horizontal scale of the Top DICT's /FontMatrix when it is a plain uniform one, null when
+    /// it is absent or slanted (<c>cff_encoding.rs</c>, <c>parse_cff_font_matrix_scale</c>).
+    /// </summary>
+    internal static double? FontMatrixScale(ReadOnlySpan<byte> fontData)
+    {
+        if (fontData.Length < 4 || fontData[0] != 1) return null;
+        if (!TryParseIndex(fontData, fontData[2], out _, out int afterName)
+            || !TryParseIndex(fontData, afterName, out List<CffRange> topDicts, out _) || topDicts.Count == 0) return null;
+        ReadOnlySpan<byte> dict = fontData[topDicts[0].Start..topDicts[0].End];
+        var operands = new List<double>();
+        int pos = 0;
+        while (pos < dict.Length)
+        {
+            byte b0 = dict[pos];
+            if (b0 <= 21)
+            {
+                bool fontMatrix = false;
+                if (b0 == 12)
+                {
+                    if (++pos >= dict.Length) return null;
+                    fontMatrix = dict[pos] == 7;
+                }
+                if (fontMatrix && operands.Count >= 6)
+                {
+                    double a = operands[^6], b = operands[^5], c = operands[^4], d = operands[^3];
+                    return Math.Abs(b) < 1e-12 && Math.Abs(c) < 1e-12 && a > 0 && Math.Abs(a - d) < 1e-12 ? a : null;
+                }
+                operands.Clear();
+                pos++;
+            }
+            else if (b0 == 30)
+            {
+                if (!TryParseDictReal(dict, pos, out double real, out int used)) return null;
+                operands.Add(real);
+                pos += used;
+            }
+            else
+            {
+                if (!TryParseDictOperand(dict, pos, out int value, out int used)) return null;
+                operands.Add(value);
+                pos += used;
+            }
+        }
+        return null;
+    }
+
+    private static bool TryParseDictReal(ReadOnlySpan<byte> data, int pos, out double value, out int consumed)
+    {
+        var text = new StringBuilder();
+        for (int i = pos + 1; i < data.Length; i++)
+        {
+            for (int shift = 4; shift >= 0; shift -= 4)
+            {
+                int nibble = (data[i] >> shift) & 0x0F;
+                if (nibble == 0xF)
+                {
+                    consumed = i - pos + 1;
+                    return double.TryParse(text.ToString(), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out value);
+                }
+                text.Append(nibble switch
+                {
+                    <= 9 => ((char)('0' + nibble)).ToString(),
+                    0xA => ".",
+                    0xB => "E",
+                    0xC => "E-",
+                    0xE => "-",
+                    _ => "",
+                });
+            }
+        }
+        value = 0;
+        consumed = 0;
+        return false;
+    }
+
     /// <summary>
     /// Like <see cref="ParseTopDict"/> but also surfaces the CharStrings offset (op 17).
     /// The CharStrings INDEX count field is the real nGlyphs, needed to parse the full
@@ -1377,7 +1471,12 @@ internal static class OxCffEncoding
             // WinAnsiEncoding, MacExpertEncoding, PDFDocEncoding and anything unrecognised
             // fall through to WinAnsi: Mac Expert is a non-text variant and PDFDoc overlaps
             // WinAnsi.
-            _ => OxEncodingTables.GidToStandardGlyphName(b),
+            _ => b switch
+            {
+                0x27 => "quotesingle",
+                0x60 => "grave",
+                _ => OxEncodingTables.GidToStandardGlyphName(b),
+            },
         },
         OxPdfEncoding.Kind.Custom => OxEncodingTables.GidToStandardGlyphName(b),
         _ => null, // Identity is handled by the outer guard

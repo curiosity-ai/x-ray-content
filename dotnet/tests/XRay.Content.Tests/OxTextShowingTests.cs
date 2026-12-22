@@ -175,17 +175,15 @@ public class OxTextShowingTests
     }
 
     [Fact]
-    public void TheTjSpanBufferPathTakesWordSpacingOnACidSpaceAnyway()
+    public void TheTjSpanBufferPathKeepsWordSpacingOffACidSpaceToo()
     {
-        // append_and_advance gates word spacing on the code alone, where the TJ-array twin
-        // also requires a single-byte code. The divergence is upstream's and is load-bearing
-        // for the `'`/`"`/Tj path's geometry, so it is pinned here rather than unified.
+        // §9.3.3 again, on the `'`/`"`/Tj path: the single-byte code 32 only.
         var ex = Extractor(CidFont(), wordSpace: 5.0f);
         ex.TjSpanBuffer = Buffer(ex);
 
         ex.AppendAndAdvance(new byte[] { 0x00, 0x20, 0x00, 0x41 });
 
-        AssertWidths(new[] { 10.0f, 5.0f }, ex.TjSpanBuffer!.CharWidths);
+        AssertWidths(new[] { 5.0f, 5.0f }, ex.TjSpanBuffer!.CharWidths);
     }
 
     [Fact]
@@ -385,7 +383,9 @@ public class OxTextShowingTests
         // With the adaptive threshold on, the gap that ends a run is a fraction of the
         // font's own space advance rather than the fixed -120: 500 units * 10pt * 0.1 / 1000
         // is -0.5, so even a tiny offset becomes a word gap.
-        var ex = Extractor(SimpleFont());
+        var font = SimpleFont();
+        font.Widths![(int)'i'] = 250.0f; // not a fixed-pitch font, whose small gaps are letter spacing
+        var ex = Extractor(font);
         ex.Config = OxTextExtractionConfig.WithWordMarginRatio(0.1f);
 
         ex.ProcessTjArray(new List<OxTextElement> { Str("AB"), Off(-10.0f), Str("CD") });
@@ -594,6 +594,7 @@ public class OxTextShowingTests
         font.Encoding = OxEncoding.Custom(new Dictionary<byte, char> { [0x01] = 'ﬁ', [0x41] = 'A' });
         var ex = Extractor(font);
 
+        ex.WordBoundaryMode = WordBoundaryMode.Primary; // the only mode that reads the array
         ex.ProcessTjArray(new List<OxTextElement> { new OxTextElement.Str(new byte[] { 0x01, 0x41 }) });
 
         Assert.Equal(2, ex.TjCharacterArray.Count);

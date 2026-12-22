@@ -153,6 +153,7 @@ internal sealed partial class OxFontInfo
         // Writing mode from the encoding object. Resolved here because OxEncoding collapses
         // Identity-H and Identity-V into one variant, losing the name wmode is read from.
         byte encodingWmode = 0;
+        OxCidCMap? embeddedCidMap = null;
         OxEncoding encoding;
         Dictionary<byte, string> multiCharMap;
         Dictionary<byte, string> diffGlyphNames;
@@ -168,10 +169,15 @@ internal sealed partial class OxFontInfo
             // §9.6.6.1 says a symbolic font's /Encoding is ignored, but LaTeX/LibreOffice
             // routinely set Symbolic on non-symbolic fonts, and every real viewer parses an
             // explicit /Encoding anyway. The flag only decides what happens with no /Encoding.
-            var parsed = ParseEncoding(resolvedEnc, doc, fontProgramEnc);
+            var parsed = ParseEncoding(resolvedEnc, doc, fontProgramEnc, subtype == "Type3");
             encoding = parsed.Encoding;
             multiCharMap = parsed.MultiCharMap;
             diffGlyphNames = parsed.DiffGlyphNames;
+
+            if (subtype == "Type3") MapBlankType3CharProcs(fontDict, doc, diffGlyphNames, encoding);
+
+            if (subtype == "Type0" && resolvedEnc is PdfStream && Ox.StreamData(doc, encObjRaw) is { } cidMapBytes)
+                embeddedCidMap = OxCidCMap.Parse(cidMapBytes);
 
             // A named encoding plus an embedded program: overlay the program's few
             // non-standard slots (e.g. space at 0xCA) onto the named base.
@@ -192,7 +198,9 @@ internal sealed partial class OxFontInfo
                     }
                     foreach (var kv in fontProgramEnc)
                     {
-                        customMap[kv.Key] = kv.Value;
+                        // The named encoding is what the document says (§9.6.6.1); the program only
+                        // fills the codes it leaves out.
+                        if (!customMap.TryAdd(kv.Key, kv.Value)) continue;
                         if (OxFontTables.IsLigatureChar(kv.Value))
                         {
                             string? expanded = OxFontTables.ExpandLigatureChar(kv.Value);
@@ -249,15 +257,13 @@ internal sealed partial class OxFontInfo
             if (widthsArr is not null)
             {
                 var list = new List<float>(widthsArr.Items.Count);
+                // Each element holds a code's place, so one that is no number is a width of 0.
                 foreach (var item in widthsArr.Items)
-                {
-                    double? v = item.AsNumber();
-                    if (v is not null) list.Add((float)v.Value);
-                }
+                    list.Add((float)(Ox.Resolve(doc, item).AsNumber() ?? 0.0));
                 widths = list.ToArray();
             }
-            firstChar = (uint?)(long?)fontDict.Get("FirstChar").AsLong();
-            lastChar = (uint?)(long?)fontDict.Get("LastChar").AsLong();
+            firstChar = CodeOf(Ox.Resolve(doc, fontDict.Get("FirstChar")).AsNumber());
+            lastChar = CodeOf(Ox.Resolve(doc, fontDict.Get("LastChar")).AsNumber());
         }
 
         // Typical values are 500-600 proportional, ~600 monospace; with no /Flags at all,
@@ -277,6 +283,12 @@ internal sealed partial class OxFontInfo
         // FontMatrix, so rescale to keep callers that multiply by font_matrix_a correct.
         if (subtype == "Type3" && fontMatrixA != 0.001f)
             defaultWidth = defaultWidth * 0.001f / fontMatrixA;
+
+        // The width of a code outside FirstChar..LastChar (§9.8.1, Table 122).
+        if (subtype != "Type0"
+            && Ox.Dict(doc, fontDict.Get("FontDescriptor"))?.Get("MissingWidth") is { } missing
+            && Ox.Resolve(doc, missing).AsNumber() is { } missingWidth && missingWidth > 0)
+            defaultWidth = (float)missingWidth;
 
         OxCIDToGIDMap? cidToGidMap = null;
         OxCIDSystemInfo? cidSystemInfo = null;
@@ -379,6 +391,7 @@ internal sealed partial class OxFontInfo
             CidDefaultWidth = cidDefaultWidth,
             HasExplicitDw = hasExplicitDw,
             CffGidMap = cffGidMap,
+            EmbeddedCidMap = embeddedCidMap,
             MultiCharMap = multiCharMap,
             DiffGlyphNames = diffGlyphNames,
             Wmode = wmode,
@@ -391,6 +404,43 @@ internal sealed partial class OxFontInfo
         if (descendantTtCmap is not null) font.SetTrueTypeCmap(descendantTtCmap);
 
         return font;
+    }
+
+    /// <summary>A character code out of a number, saturating as Rust's <c>as u32</c> does.</summary>
+    private static uint? CodeOf(double? value) =>
+        value is not { } v ? null : v <= 0 || double.IsNaN(v) ? 0 : v >= uint.MaxValue ? uint.MaxValue : (uint)v;
+
+    /// <summary>
+    /// A Type 3 glyph whose procedure only sets its width draws nothing: a space, whatever its name
+    /// (<c>font_dict.rs</c>, <c>map_blank_type3_charprocs</c>).
+    /// </summary>
+    private static void MapBlankType3CharProcs(
+        PdfDict fontDict, PdfDocument? doc, Dictionary<byte, string> glyphNames, OxEncoding encoding)
+    {
+        if (encoding.Map is not { } map) return;
+        if (Ox.Dict(doc, fontDict.Get("CharProcs")) is not { } charProcs) return;
+        foreach (var (code, name) in glyphNames)
+        {
+            if (map.ContainsKey(code) || charProcs.Get(name) is not { } proc) continue;
+            byte[]? content = Ox.StreamData(doc, proc);
+            if (content is not null && content.Length <= 256 && IsWidthOnlyCharProc(content)) map[code] = ' ';
+        }
+    }
+
+    /// <summary>Whether a glyph procedure is <c>d0</c> or <c>d1</c> and its operands, and nothing else.</summary>
+    private static bool IsWidthOnlyCharProc(byte[] content)
+    {
+        string[] tokens = System.Text.Encoding.Latin1.GetString(content)
+            .Split((char[])[' ', '\t', '\r', '\n', '\f', '\0'], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return false;
+        int operands = tokens[^1] switch { "d0" => 2, "d1" => 6, _ => -1 };
+        if (tokens.Length != operands + 1) return false;
+        for (int i = 0; i < operands; i++)
+        {
+            if (!double.TryParse(tokens[i], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out _)) return false;
+        }
+        return true;
     }
 
     /// <summary>Decoded bytes of a stream entry, but only when it is an indirect reference.</summary>
@@ -448,7 +498,7 @@ internal sealed partial class OxFontInfo
     /// char, is what the punctuation-recovery interceptions in CharToUnicode consult.
     /// </summary>
     private static ParsedEncoding ParseEncoding(
-        PdfObject? encObj, PdfDocument? doc, IReadOnlyDictionary<byte, char>? fontProgramEncoding)
+        PdfObject? encObj, PdfDocument? doc, IReadOnlyDictionary<byte, char>? fontProgramEncoding, bool isType3)
     {
         var empty = new Dictionary<byte, string>();
 
@@ -512,6 +562,12 @@ internal sealed partial class OxFontInfo
             encodingMap = new Dictionary<byte, char>(fontProgramEncoding.Count);
             foreach (var kv in fontProgramEncoding) encodingMap[kv.Key] = kv.Value;
         }
+        else if (isType3)
+        {
+            // A Type 3 font's encoding is its /Differences alone (§9.6.6.1, Table 114): the glyphs
+            // are the document's own, so no standard encoding says what a code draws.
+            encodingMap = new Dictionary<byte, char>();
+        }
         else
         {
             encodingMap = new Dictionary<byte, char>();
@@ -548,7 +604,8 @@ internal sealed partial class OxFontInfo
                     if (currentCode >= 0 && currentCode <= 255) diffGlyphNames[(byte)currentCode] = glyphName;
 
                     var glyphNames = OxFontSeams.GlyphNames;
-                    char? unicodeChar = glyphNames?.GlyphNameToUnicode(glyphName);
+                    string? letters = OxGlyphNames.GlyphNameComponentsToString(glyphName);
+                    char? unicodeChar = letters is null ? glyphNames?.GlyphNameToUnicode(glyphName) : null;
                     if (unicodeChar is not null)
                     {
                         if (currentCode >= 0 && currentCode <= 255) encodingMap[(byte)currentCode] = unicodeChar.Value;
@@ -556,16 +613,20 @@ internal sealed partial class OxFontInfo
                     else
                     {
                         // Compound glyph name (f_f → "ff", f_f_i → "ffi").
-                        string? unicodeString = glyphNames?.GlyphNameToUnicodeString(glyphName);
+                        string? unicodeString = letters ?? glyphNames?.GlyphNameToUnicodeString(glyphName);
                         if (unicodeString is not null && currentCode >= 0 && currentCode <= 255)
+                        {
+                            // The base encoding's character for this code is what /Differences replaces.
+                            encodingMap.Remove((byte)currentCode);
                             multiCharMap[(byte)currentCode] = unicodeString;
+                        }
                     }
                     currentCode++;
                 }
             }
         }
 
-        if (encodingMap.Count > 0 || multiCharMap.Count > 0)
+        if (encodingMap.Count > 0 || multiCharMap.Count > 0 || isType3)
             return new ParsedEncoding(OxEncoding.Custom(encodingMap), multiCharMap, diffGlyphNames);
 
         return new ParsedEncoding(OxEncoding.Standard("StandardEncoding"), new Dictionary<byte, string>(), diffGlyphNames);
@@ -909,6 +970,10 @@ internal sealed partial class OxFontInfo
     /// </summary>
     private static byte[] WrapCffInOpenType(byte[] cffData)
     {
+        ushort unitsPerEm = OxCffEncoding.FontMatrixScale(cffData) is { } scale
+            && Math.Round(1.0 / scale) is >= 16 and <= 16384
+            ? (ushort)Math.Round(1.0 / scale)
+            : (ushort)1000;
         const ushort numTables = 4; // CFF + head + hhea + maxp
         const ushort searchRange = 32; // largest power of 2 ≤ numTables*16 = 64
         const ushort entrySelector = 2;
@@ -922,7 +987,7 @@ internal sealed partial class OxFontInfo
             0x00, 0x00, 0x00, 0x00, // checksumAdjustment
             0x5F, 0x0F, 0x3C, 0xF5, // magicNumber
             0x00, 0x0B,             // flags
-            0x03, 0xE8,             // unitsPerEm = 1000
+            (byte)(unitsPerEm >> 8), (byte)unitsPerEm,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // created
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // modified
             0xFF, 0x38,             // xMin = -200

@@ -75,7 +75,7 @@ internal static class OcrImageSource
 
         try
         {
-            using var archive = new ZipArchive(new MemoryStream(content.ToArray()), ZipArchiveMode.Read);
+            using var archive = ZipBombValidator.OpenValidated(new MemoryStream(content.ToArray()), config.SecurityLimits);
             foreach (var entry in archive.Entries.OrderBy(e => e.FullName, StringComparer.Ordinal))
             {
                 if (already.Contains(entry.FullName)) continue;

@@ -41,9 +41,9 @@ public class YamlNumberTests
     [Fact]
     public void NumberishTextThatIsNotANumberIsStillText()
     {
-        // A bare "-", a version triple and an out-of-range exponent all look number-ish and
+        // A quoted "-", a version triple and an out-of-range exponent all look number-ish and
         // none of them is a number; each must survive as what it is rather than throwing.
-        string plain = Plain("dash: -\nversion: 1.2.3\nhuge: 1e999\n");
+        string plain = Plain("dash: \"-\"\nversion: 1.2.3\nhuge: 1e999\n");
         Assert.Contains("dash: -", plain);
         Assert.Contains("version: 1.2.3", plain);
         Assert.Contains("huge: 1e999", plain);

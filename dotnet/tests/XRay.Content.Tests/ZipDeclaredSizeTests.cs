@@ -77,7 +77,7 @@ public sealed class ZipDeclaredSizeTests
     private static byte[] ForgedArchive() =>
         ForgeDeclaredSize(Zip((MemberName, new byte[PayloadBytes])), MemberName, ForgedSize);
 
-    /// <summary>An unbounded read of a member's stream still stops at the declared size.</summary>
+    /// <summary>An unbounded read of a member's stream never goes past the declared size.</summary>
     [Fact]
     public void AMemberCannotYieldMoreThanItDeclared()
     {
@@ -92,8 +92,9 @@ public sealed class ZipDeclaredSizeTests
 
         using var forgedStream = forged.Entries[0].Open();
         using var forgedBytes = new MemoryStream();
-        forgedStream.CopyTo(forgedBytes);
-        Assert.Equal(ForgedSize, (uint)forgedBytes.Length);
+        // .NET 11 checks the CRC as well, once the declared size has been read, so the short read is an error too.
+        Assert.Throws<InvalidDataException>(() => forgedStream.CopyTo(forgedBytes));
+        Assert.True(forgedBytes.Length <= ForgedSize, $"read {forgedBytes.Length} bytes");
     }
 
     /// <summary>End to end through the archive extractor: the forged member contributes the

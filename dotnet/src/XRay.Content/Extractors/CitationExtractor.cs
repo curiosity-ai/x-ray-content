@@ -22,7 +22,8 @@ public sealed class CitationExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
 
         // The Rust extractor also records the format name ("RIS"/"PubMed"/"EndNote XML") in
         // CitationMetadata.format, but the C# CitationMetadata payload is a stub without that
@@ -103,6 +104,7 @@ public sealed class CitationExtractor : IExtractor
         if (authorsList.Count > 0) meta.Authors = authorsList;
         if (keywordsList.Count > 0) meta.Keywords = keywordsList;
         doc.Metadata = meta;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "citation", "citation source");
         return doc;
     }
 

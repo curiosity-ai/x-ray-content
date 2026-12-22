@@ -45,11 +45,16 @@ public sealed class PdfExtractor : IExtractor
         // work starts. Byte-size limits do not bound page count: a scanned page can compress to a
         // few kilobytes, so a file well under max_content_size can still hold thousands of pages.
         DocumentLimits.EnforcePageCount(pageCount, config.SecurityLimits);
+        if (pdfOptions.PageLimit is { } pageLimit)
+        {
+            if (pageLimit <= 0) throw new ValidationException("PdfOptions.PageLimit must be greater than zero");
+            pdf.LimitPages(pageLimit);
+        }
 
         // Per-document wall-clock guard so pathological files cannot hang extraction. Scaled by
         // page count, so it is computed here rather than before the open: a fixed budget either
         // starves a large document or lets a small broken one spin for just as long.
-        long deadline = config.Options.PdfDeadlineFromNow(pageCount);
+        long deadline = config.Options.PdfDeadlineFromNow(pdf.PageCount);
 
         // --- Single per-page content pass: page text + font-metric segments ---
         // Content-stream parsing dominates cost, so parse each page exactly once and
@@ -59,11 +64,15 @@ public sealed class PdfExtractor : IExtractor
             || config.OutputFormat.Equals(OutputFormat.Djot)
             || config.OutputFormat.Equals(OutputFormat.Html);
 
+        pdf.KeepWhiteText = pdfOptions.KeepWhiteText;
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
-            out var pageWords, out var pagePaths);
+            out var structureSegments, out var pageWords, out var pagePaths, out var tableMarks);
+        int lostGlyphs = 0;
+        nativeText = PdfLostGlyphs.Strip(nativeText, ref lostGlyphs);
 
         // --- Metadata ---
         var meta = PdfMetadataExtractor.Extract(pdf);
+        meta.PageCount = (uint)pageCount;
 
         // The outline is read once: the structure pipeline recovers headings from it, the metadata
         // lists it, and its destinations are URIs.
@@ -106,19 +115,23 @@ public sealed class PdfExtractor : IExtractor
         // a page whose only ruled reading was a band too small to keep.
         var ruledPages = new HashSet<uint>(
             ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
-        var (tables, continuations) = PdfTableContinuation.Join(ruled);
-        // The heuristic tier keeps upstream's page-level skip for *new* tables — it is the
-        // loosest of the three, and letting it loose on a page the ruled tiers have already
-        // read turns running prose into tables. What it may still do on such a page is replace
-        // a ruled table that is only a part of what is there.
+        var (tables, continuations) = PdfTableContinuation.Join(ruled, t => PdfTableScripts.Annotate(t, tableMarks));
+        // A table the structure tree declares stands wherever no ruled one lies: the rules also show merged cells,
+        // which the tags are not read for.
+        int ruledCount = tables.Count;
+        foreach (var tagged in pdf.TaggedTables)
+            if (!tables.Take(ruledCount).Concat(continuations).Any(t => t.PageNumber == tagged.PageNumber && !Disjoint(t, tagged)))
+                tables.Add(tagged);
+
+        // The heuristic tier reads only the pages the ruled tiers found nothing on, and beside a table the structure
+        // tree declares it keeps only what lies clear of it (`RuledTableExtraction::covered_pages` and
+        // `allows_heuristic_table`): a figure's axis labels otherwise replace the grid its rules draw.
         try
         {
-            FoldTier(
-                tables,
-                PdfTableReconstruct.ExtractHeuristicTables(
-                    pageSegments, allowSingleColumn: false, skipPages: null, pagePaths),
-                t => t,
-                ruledPages);
+            var taggedTables = tables.Skip(ruledCount).ToList();
+            foreach (var found in PdfTableReconstruct.ExtractHeuristicTables(
+                pageSegments, allowSingleColumn: false, skipPages: ruledPages, pagePaths))
+                if (taggedTables.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
         }
         catch (Exception) when (Cancel.NotCancelling) { }
         foreach (var table in tables) PdfTableNormalize.RepairConsistentlyMergedNumericColumn(table);
@@ -154,8 +167,16 @@ public sealed class PdfExtractor : IExtractor
             coverage.AddRange(continuations);
             try
             {
-                structured = PdfStructure.Build(
-                    pageSegments, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage);
+                var frames = new List<PdfStructure.PageBandFrame>(pageSegments.Count);
+                for (int i = 0; i < pageSegments.Count; i++)
+                {
+                    var view = PdfPageView.Of(pdf, i);
+                    frames.Add(new PdfStructure.PageBandFrame(view.Top, view.Bottom));
+                }
+                structured = PdfStructure.BuildWithFrames(
+                    structureSegments, frames, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage,
+                    tableSegments: pageSegments, taggedHeadings: PdfTaggedHeadings.RolesByPage(pdf) is not null,
+                    footnoteRule: config.ContentFilter?.IncludeFootnotes == true ? null : page => PdfFootnoteRule.Of(pdf, page));
             }
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }
@@ -271,12 +292,25 @@ public sealed class PdfExtractor : IExtractor
         bool documentIsStructured = structured is not null && ReferenceEquals(doc, structured);
         InjectUnrepresentedTableElements(
             doc, documentIsStructured || !config.OutputFormat.Equals(OutputFormat.Plain));
+        foreach (var table in doc.Tables) PdfTableScripts.Annotate(table, tableMarks);
+
+        lostGlyphs += PdfLostGlyphs.Strip(doc);
+        if (lostGlyphs > 0)
+            doc.ProcessingWarnings.Add(new ProcessingWarning { Source = "pdf", Message = PdfLostGlyphs.Warning });
 
         // Bookmarks are links: external URLs as hyperlinks, internal destinations as anchors.
         foreach (var uri in PdfBookmarks.ExtractBookmarkUris(outline)) doc.PushUri(uri);
 
         if (pdfOptions.ExtractAnnotations)
-            AttachAnnotations(doc, pdf, pageWords);
+            AttachAnnotations(doc, pdf, pageWords, pdfOptions.AnnotationsInContent);
+        try { doc.PageViewports = PdfAnnotations.Viewports(pdf); }
+        catch (Exception e) when (Cancel.NotCancelling)
+        {
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf_viewports", Message = $"skipping PDF viewports that could not be read: {e.Message}",
+            });
+        }
         if (pdfOptions.ExtractEmbeddedFiles)
             AttachEmbeddedFiles(doc, pdf, config);
 
@@ -292,6 +326,23 @@ public sealed class PdfExtractor : IExtractor
         // the codes are letters — so the only place it can be caught is the finished text.
         if (Internal.Text.UndecodedTextDetection.Diagnose(nativeText) is { } undecoded)
             doc.ProcessingWarnings.Add(new ProcessingWarning { Source = "pdf", Message = undecoded });
+
+        if (pdf.PageCount < pageCount)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf_page_limit",
+                Message = $"Limited extraction to pages 1 through {pdf.PageCount} of {pageCount} PDF pages and "
+                    + (pdf.PageCount + 1 == pageCount ? $"skipped page {pageCount}" : $"skipped pages {pdf.PageCount + 1} through {pageCount}"),
+            });
+
+        if (pdf.DroppedWhiteText.Count > 0)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf_white_text",
+                Message = $"Dropped {pdf.DroppedWhiteText.Values.Sum()} white text span(s) that sit on no painted content, by page (spans): "
+                    + string.Join(", ", pdf.DroppedWhiteText.Select(page => $"{page.Key + 1} ({page.Value})"))
+                    + ". Set PdfOptions.KeepWhiteText to keep them.",
+            });
 
         if (pdf.SkippedStreams > 0)
             doc.ProcessingWarnings.Add(new ProcessingWarning
@@ -323,13 +374,15 @@ public sealed class PdfExtractor : IExtractor
     /// Read the page annotations onto the document, and surface the links among them as URIs.
     /// A failure costs the annotations, not the document.
     /// </summary>
-    private static void AttachAnnotations(InternalDocument doc, PdfDocument pdf, List<List<TableSpan>> pageWords)
+    private static void AttachAnnotations(
+        InternalDocument doc, PdfDocument pdf, List<List<TableSpan>> pageWords, bool inContent)
     {
         try
         {
             var annotations = PdfAnnotations.Extract(pdf, pageWords, doc.ProcessingWarnings);
             if (annotations.Count == 0) return;
-            doc.Annotations = annotations;
+            if (inContent) doc.Annotations = annotations;
+            else doc.UnlistedAnnotations = annotations;
 
             foreach (var a in annotations)
             {
@@ -442,8 +495,7 @@ public sealed class PdfExtractor : IExtractor
     /// earlier tier keeps the region.
     /// </summary>
     private static void FoldTier<T>(
-        List<T> kept, IEnumerable<T> candidates, Func<T, XRay.Content.Types.Table> table,
-        HashSet<uint>? supersedeOnlyOn = null)
+        List<T> kept, IEnumerable<T> candidates, Func<T, XRay.Content.Types.Table> table)
     {
         foreach (var entry in candidates)
         {
@@ -454,8 +506,7 @@ public sealed class PdfExtractor : IExtractor
 
             if (overlapping.Count == 0)
             {
-                if (supersedeOnlyOn is null || !supersedeOnlyOn.Contains(candidate.PageNumber))
-                    kept.Add(entry);
+                kept.Add(entry);
                 continue;
             }
 
@@ -475,6 +526,9 @@ public sealed class PdfExtractor : IExtractor
             kept.Add(entry);
         }
     }
+
+    private static bool Disjoint(XRay.Content.Types.Table a, XRay.Content.Types.Table b) =>
+        a.BoundingBox is { } x && b.BoundingBox is { } y && (x.X1 < y.X0 || y.X1 < x.X0 || x.Y1 < y.Y0 || y.Y1 < x.Y0);
 
     private static double BoxArea(XRay.Content.Types.Table table) =>
         table.BoundingBox is { } b ? Math.Max((b.X1 - b.X0) * (b.Y1 - b.Y0), 0.0) : 0.0;
@@ -548,7 +602,34 @@ public sealed class PdfExtractor : IExtractor
             || text.Contains("<span", StringComparison.Ordinal)
             || text.Contains("<table", StringComparison.Ordinal)
             || text.Contains("<a ", StringComparison.Ordinal)
-            || text.Contains("/>", StringComparison.Ordinal));
+            || HasSelfClosingTag(text));
+
+    /// <summary>
+    /// Whether the text holds a real self-closing tag: a name, then the end or white space. A
+    /// bracketed address ending in a slash (<c>&lt;www.example.org/data/&gt;</c>) is not one
+    /// (<c>has_self_closing_tag</c>, <c>pdf/text.rs</c>).
+    /// </summary>
+    private static bool HasSelfClosingTag(string text)
+    {
+        // The nearest `<` before each `/>` is found walking forward, so the scan stays linear.
+        int open = -1, close = -1;
+        for (int i = 0; i + 1 < text.Length; i++)
+        {
+            if (text[i] == '<') open = i;
+            else if (text[i] == '>') close = i;
+            else if (text[i] == '/' && text[i + 1] == '>' && open >= 0 && close < open)
+            {
+                int end = open + 1;
+                while (end < i && (char.IsAsciiLetterOrDigit(text[end])
+                    || (end > open + 1 && text[end] is '-' or ':'))) end++;
+                if (end > open + 1 && char.IsAsciiLetter(text[open + 1])
+                    && (end == i || char.IsWhiteSpace(text[end])))
+                    return true;
+                open = -1;
+            }
+        }
+        return false;
+    }
 
     /// <summary>Share of a table's cell tokens that must already be in the element stream
     /// before the table counts as represented.</summary>
@@ -668,14 +749,17 @@ public sealed class PdfExtractor : IExtractor
     // `oxide::text::extract_text` + `oxide::hierarchy::extract_all_segments` sharing spans.
     internal static string ExtractTextAndSegments(
         PdfDocument pdf, long deadline, XRayOptions options,
-        out List<List<SegmentData>> pageSegments,
-        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths)
+        out List<List<SegmentData>> pageSegments, out List<List<SegmentData>> structureSegments,
+        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths, out List<List<PdfTableScripts.Mark>> tableMarks)
     {
         int pageCount = pdf.PageCount;
         pageSegments = new List<List<SegmentData>>(pageCount);
+        structureSegments = new List<List<SegmentData>>(pageCount);
         pageWords = new List<List<TableSpan>>(pageCount);
         pagePaths = new List<List<PdfPath>>(pageCount);
+        tableMarks = new List<List<PdfTableScripts.Mark>>(pageCount);
         var sb = new System.Text.StringBuilder();
+        var headingRoles = PdfTaggedHeadings.RolesByPage(pdf);
 
         for (int i = 0; i < pageCount; i++)
         {
@@ -686,8 +770,10 @@ public sealed class PdfExtractor : IExtractor
 
             string pageText = "";
             List<SegmentData> segs = new();
+            List<SegmentData>? marked = null;
             List<TableSpan> words = new();
             List<PdfPath> paths = new();
+            List<PdfTableScripts.Mark> marks = new();
             try
             {
                 byte[] contentBytes = pdf.GetPageContent(i);
@@ -699,7 +785,7 @@ public sealed class PdfExtractor : IExtractor
                     var (mbLlx, mbLly, mbUrx, mbUry) = pdf.GetPageMediaBox(i);
                     double pageWidth = Math.Abs(mbUrx - mbLlx);
                     List<PdfPageText.LineSeg> lines;
-                    List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null;
+                    List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null, preservedSpans = null;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? wordSpans = null;
                     float structurePageWidth = 0f, structurePageHeight = 0f;
                     if (options.UsePortedPdfSpans)
@@ -712,15 +798,20 @@ public sealed class PdfExtractor : IExtractor
                         var oxSpans = oxPage.Spans;
                         wordSpans = oxResult.WordSpans;
                         var assembly = XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.Assemble(
-                            oxSpans, (float)pageWidth);
+                            XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(oxSpans),
+                            oxResult.TextFlow is { } flow
+                                ? XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(flow) : null,
+                            (float)pageWidth, oxResult.ScriptBaselines);
                         pageText = assembly.Text;
                         lines = PdfPageText.LineSegsFromOx(assembly.Lines);
+                        if (PdfTaggedTables.Extract(pdf, i, oxSpans) is { Count: > 0 } tagged) pdf.TaggedTables.AddRange(tagged);
                         // Bridged AFTER assembly, so the word grid sees the column repairs' order.
                         spans = OxSpanBridge.ToPdfSpans(oxSpans);
                         // The structure pipeline runs its own span pipeline over the same page —
                         // see PdfOxideSegments — so it keeps the spans whole rather than the
                         // assembler's lines.
                         structureSpans = oxResult.HierarchySpans;
+                        preservedSpans = oxResult.PreservedScriptSpans;
                         structurePageWidth = oxPage.PageWidth;
                         structurePageHeight = oxPage.PageHeight;
                     }
@@ -732,8 +823,17 @@ public sealed class PdfExtractor : IExtractor
                     // ruling-line table tiers read, and nothing in the ported pipeline collects
                     // those yet.
                     segs = structureSpans is not null
-                        ? PdfOxideSegments.FromPage(structureSpans, structurePageWidth, structurePageHeight)
+                        ? PdfOxideSegments.FromPage(
+                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i))
                         : PdfStructure.SegmentsFromLines(lines);
+                    // Paragraphs mark raised and lowered text; tables read it folded into its line.
+                    if (preservedSpans is not null)
+                    {
+                        marks = PdfTableScripts.Of(preservedSpans);
+                        marked = PdfOxideSegments.FromPage(
+                            preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
+                            preserveScripts: true, headingRoles?.GetValueOrDefault(i));
+                    }
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word
                     // path's spans are post-processed and ordered by `page_reading_order`,
@@ -743,7 +843,7 @@ public sealed class PdfExtractor : IExtractor
                     words = wordSpans is not null
                         ? PdfSpatialTables.WordsFromOxSpans(wordSpans)
                         : PdfSpatialTables.SpansToWords(spans);
-                    paths = extractor.Paths;
+                    paths = RuledPath.WithoutPageFrames(extractor.Paths, pageWidth, Math.Abs(mbUry - mbLly));
                 }
                 // AcroForm: interactive text-field values are stored as the widget's /V and are
                 // not drawn into the content stream when no appearance stream exists. pdf_oxide
@@ -751,11 +851,13 @@ public sealed class PdfExtractor : IExtractor
                 var formValues = CollectWidgetTextValues(pdf, i);
                 pageText = AppendMissingWidgetValues(pageText, formValues);
             }
-            catch (Exception) when (Cancel.NotCancelling) { pageText = ""; segs = new(); words = new(); paths = new(); }
+            catch (Exception) when (Cancel.NotCancelling) { pageText = ""; segs = new(); marked = null; words = new(); paths = new(); }
 
             pageSegments.Add(segs);
+            structureSegments.Add(marked ?? segs);
             pageWords.Add(words);
             pagePaths.Add(paths);
+            tableMarks.Add(marks);
             if (i > 0) sb.Append("\n\n");
             sb.Append(ApplyTextCleanup(pageText));
         }
@@ -835,16 +937,10 @@ public sealed class PdfExtractor : IExtractor
     /// <summary>
     /// An annotation entry read as the string the widget splice appends.
     /// </summary>
-    /// <remarks>
-    /// Deliberately not the text-string decoding of ISO 32000-1 §7.9.2.2: the annotation layer
-    /// reads the bytes as UTF-8 and replaces what does not decode, so a UTF-16BE value reaches
-    /// the page text with its byte-order mark as replacement characters. The document-level
-    /// AcroForm model (<see cref="PdfFormFields"/>) is the one that decodes properly, and the
-    /// two disagreeing is what leaves a UTF-16 value unrepresented for the injection pass.
-    /// </remarks>
+    /// <remarks>A text string of ISO 32000-1 §7.9.2.2 (`parse_string_value`, xberg-native-pdf annotations.rs).</remarks>
     private static string? AnnotationStringValue(PdfObject? value) => value switch
     {
-        PdfString s => System.Text.Encoding.UTF8.GetString(s.Bytes),
+        PdfString s => PdfTextString.Decode(s.Bytes),
         PdfName n => n.Value,
         PdfNumber { IsInteger: true } n => ((long)n.Value).ToString(System.Globalization.CultureInfo.InvariantCulture),
         PdfNumber n => n.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture),

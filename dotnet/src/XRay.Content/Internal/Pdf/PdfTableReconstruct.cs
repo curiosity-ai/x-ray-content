@@ -51,23 +51,30 @@ internal static partial class PdfTableReconstruct
             var segments = allPageSegments[pageIdx];
             if (segments.Count == 0) continue;
 
-            float pageHeight = 0f;
+            float pageHeight = 792.0f;
             foreach (var s in segments) pageHeight = Math.Max(pageHeight, s.Y + s.Height);
-            pageHeight = Math.Max(pageHeight, 792.0f);
 
             var words = SegmentsToWords(segments, pageHeight);
             if (words.Count < 4) continue;
 
-            var regions = ClusterWordsIntoVerticalRegions(words);
-            if (regions.Count > MaxRegionsPerPage)
-                regions = regions.GetRange(0, MaxRegionsPerPage);
+            // A drawn rule is in page coordinates, so only words in the page's own frame can be held against it.
+            bool overlay = PdfOxideSegments.HasObliqueOverlay(segments);
+            bool pageFrame = segments.TrueForAll(s => s.IsUnrotated || overlay && s.IsOblique);
+            var paths = pageFrame && pagePaths is not null && pageIdx < pagePaths.Count
+                ? pagePaths[pageIdx] : new List<PdfPath>();
 
-            int horizontalRules = pagePaths is not null && pageIdx < pagePaths.Count
-                ? PdfPath.CountRules(pagePaths[pageIdx]).Horizontal
-                : 0;
+            var regions = ClusterWordsIntoVerticalRegions(words, HeaderRules(paths, pageHeight));
+            TruncateRegionsToBands(regions, MaxRegionsPerPage);
+            var rules = HorizontalRulesForRegions(paths, regions, pageHeight);
+            var rulings = ColumnRulings(paths, pageHeight);
 
-            tables.AddRange(ReconstructPageRegionTables(
-                regions, pageHeight, pageNumber, allowSingleColumn, horizontalRules));
+            var pageTables = ReconstructPageRegionTables(
+                regions, pageHeight, pageNumber, allowSingleColumn, rules, rulings, paths, pageFrame);
+            // On a page with turned text the words were read in the text's own frame; the box goes back to the page's.
+            if (!pageFrame)
+                foreach (var table in pageTables)
+                    if (table.BoundingBox is { } frame) table.BoundingBox = TurnedTablePageBox(segments, pageHeight, frame);
+            tables.AddRange(pageTables);
         }
         return tables;
     }
@@ -79,14 +86,72 @@ internal static partial class PdfTableReconstruct
     /// <summary>Port of `segments_to_words`.</summary>
     public static List<HocrWord> SegmentsToWords(List<SegmentData> segments, float pageHeight)
     {
+        bool overlay = PdfOxideSegments.HasObliqueOverlay(segments);
+        var lifts = RotationLifts(segments, pageHeight, overlay);
         var perSegment = new List<List<HocrWord>>(segments.Count);
         foreach (var seg in segments)
         {
             var words = new List<HocrWord>();
-            SplitSegmentToWords(seg, pageHeight, words);
+            if (!(overlay && seg.IsOblique))
+            {
+                var lift = lifts.GetValueOrDefault(seg.RotationDegrees);
+                SplitSegmentToWords(seg, pageHeight, lift.Advance, lift.Top, words);
+            }
             perSegment.Add(words);
         }
         return MergeTouchingSegmentBoundaries(segments, perSegment);
+    }
+
+    /// <summary>
+    /// How far each turned run's own frame has to be moved so that no word starts left of or above zero, per
+    /// rotation. Word boxes are unsigned, and a turned frame puts most of a page at negative positions.
+    /// </summary>
+    private static Dictionary<float, (float Advance, float Top)> RotationLifts(
+        List<SegmentData> segments, float pageHeight, bool overlay)
+    {
+        var lifts = new Dictionary<float, (float Advance, float Top)>();
+        foreach (var segment in segments)
+        {
+            if (segment.IsUnrotated || overlay && segment.IsOblique) continue;
+            var (advance, cross) = segment.UprightOrigin();
+            float top = pageHeight - (cross + segment.Height);
+            var lift = lifts.GetValueOrDefault(segment.RotationDegrees);
+            lifts[segment.RotationDegrees] = (Math.Max(lift.Advance, -advance), Math.Max(lift.Top, -top));
+        }
+        return lifts;
+    }
+
+    /// <summary>
+    /// The place on the page of a box in the frame of its words, turned by the rotation most of those words have.
+    /// Null when no rotation has most of the words and the frame was moved. Port of `turned_table_page_box`.
+    /// </summary>
+    private static BoundingBox? TurnedTablePageBox(List<SegmentData> segments, float pageHeight, BoundingBox frame)
+    {
+        var lifts = RotationLifts(segments, pageHeight, PdfOxideSegments.HasObliqueOverlay(segments));
+        double top = pageHeight - frame.Y1, bottom = pageHeight - frame.Y0;
+        var votes = new Dictionary<float, int>();
+        var words = new List<HocrWord>();
+        foreach (var segment in segments)
+        {
+            if (segment.IsOblique) continue;
+            var offset = lifts.GetValueOrDefault(segment.RotationDegrees);
+            words.Clear();
+            SplitSegmentToWords(segment, pageHeight, offset.Advance, offset.Top, words);
+            foreach (var word in words)
+            {
+                double x = word.Left + word.Width / 2.0, y = word.YCenter;
+                if (x >= frame.X0 && x <= frame.X1 && y >= top && y <= bottom)
+                    votes[segment.RotationDegrees] = votes.GetValueOrDefault(segment.RotationDegrees) + 1;
+            }
+        }
+        var (degrees, count) = votes.Count > 0 ? votes.MaxBy(vote => vote.Value) : default;
+        if (count * 2 <= votes.Values.Sum() || MathF.Abs(degrees) <= float.Epsilon)
+            return lifts.Values.Any(offset => offset.Advance > 0f || offset.Top > 0f) ? null : frame;
+        var lift = lifts.GetValueOrDefault(degrees);
+        var (left, low, right, high) = PdfStructure.TurnRect(
+            ((float)frame.X0 - lift.Advance, (float)frame.Y0 + lift.Top,
+                (float)frame.X1 - lift.Advance, (float)frame.Y1 + lift.Top), degrees);
+        return new BoundingBox { X0 = left, Y0 = low, X1 = right, Y1 = high };
     }
 
     /// <summary>
@@ -108,8 +173,10 @@ internal static partial class PdfTableReconstruct
             var left = perSegment[boundary];
             var right = perSegment[boundary + 1];
             if (left.Count == 0 || right.Count == 0) continue;
-            if (!PdfStructure.SegmentsAreTouching(
-                    segments[boundary], left[^1].Text, segments[boundary + 1], right[0].Text))
+            SegmentData previous = segments[boundary], next = segments[boundary + 1];
+            if (!PdfSegmentSpacing.SegmentsAreTouching(previous, left[^1].Text, next, right[0].Text)
+                && !PdfSegmentSpacing.TrailingMarkerTouches(previous, left[^1].Text, next, right[0].Text)
+                && !PdfSegmentSpacing.LeadingOpenerTouches(previous, left[^1].Text, next, right[0].Text))
                 continue;
 
             var prevWord = left[^1];
@@ -141,7 +208,8 @@ internal static partial class PdfTableReconstruct
         };
     }
 
-    private static void SplitSegmentToWords(SegmentData seg, float pageHeight, List<HocrWord> outWords)
+    private static void SplitSegmentToWords(
+        SegmentData seg, float pageHeight, float advanceOffset, float topOffset, List<HocrWord> outWords)
     {
         string trimmed = seg.Text.Trim();
         if (trimmed.Length == 0) return;
@@ -151,7 +219,8 @@ internal static partial class PdfTableReconstruct
         // via `fracStart * seg.Width`. For an unrotated segment this is the identity, so only
         // rotated runs are affected — but for those, raw x/y is the wrong axis entirely.
         var (advance, cross) = seg.UprightOrigin();
-        uint topImage = RoundClamp(pageHeight - (cross + seg.Height), 0f);
+        advance += advanceOffset;
+        uint topImage = RoundClamp(pageHeight - (cross + seg.Height) + topOffset, 0f);
 
         // Fast path: single word (no interior whitespace).
         bool hasWs = false;
@@ -179,9 +248,26 @@ internal static partial class PdfTableReconstruct
         if (totalBytes <= 0f) return;
 
         uint segHeight = RoundClamp(seg.Height, 0f);
-        int searchStart = 0;
+        if (seg.IsMonospace && FixedWidthFields(seg.Text) is { } fields)
+        {
+            foreach (var (start, text) in fields)
+                outWords.Add(new HocrWord
+                {
+                    Text = text,
+                    Left = RoundClamp(advance + start / totalBytes * seg.Width, 0f),
+                    Top = topImage,
+                    Width = RoundClamp(Math.Min(FixedFieldWidth, seg.Text.Length - start) / totalBytes * seg.Width, 1f),
+                    Height = segHeight,
+                    Confidence = 95.0,
+                });
+            return;
+        }
+
+        int searchStart = 0, charEnd = 0;
+        int lastWordEnd = Encoding.UTF8.GetByteCount(seg.Text.AsSpan().TrimEnd());
         foreach (string word in SplitWhitespace(seg.Text))
         {
+            charEnd = seg.Text.IndexOf(word, charEnd, StringComparison.Ordinal) + word.Length;
             byte[] wb = Encoding.UTF8.GetBytes(word);
             int offset = IndexOf(full, wb, searchStart);
             if (offset < 0) continue;
@@ -189,17 +275,42 @@ internal static partial class PdfTableReconstruct
 
             float fracStart = offset / totalBytes;
             float fracWidth = wb.Length / totalBytes;
+            uint width = RoundClamp(fracWidth * seg.Width, 1f);
+            // Placed by byte count, a space is as wide as an average letter, and a phrase in a turned table would fall
+            // apart into columns. Each word but the last takes half of the space that follows it.
+            if (!seg.IsUnrotated && offset + wb.Length < lastWordEnd)
+            {
+                int gap = seg.Text.AsSpan(charEnd).Length - seg.Text.AsSpan(charEnd).TrimStart().Length;
+                width += RoundClamp(gap * 0.5f * seg.Width / totalBytes, 0f);
+            }
 
             outWords.Add(new HocrWord
             {
                 Text = word,
                 Left = RoundClamp(advance + fracStart * seg.Width, 0f),
                 Top = topImage,
-                Width = RoundClamp(fracWidth * seg.Width, 1f),
+                Width = width,
                 Height = segHeight,
                 Confidence = 95.0,
             });
         }
+    }
+
+    private const int FixedFieldWidth = 16;
+
+    /// <summary>The fields of a line of fixed-width numbers, when every 16 columns hold one.</summary>
+    private static List<(int Start, string Text)>? FixedWidthFields(string text)
+    {
+        if (text.Length < FixedFieldWidth || !Ascii.IsValid(text)) return null;
+        var fields = new List<(int, string)>();
+        for (int start = 0; start < text.Length; start += FixedFieldWidth)
+        {
+            string field = text.Substring(start, Math.Min(FixedFieldWidth, text.Length - start)).Trim();
+            if (field.Length == 0) continue;
+            if (!LooksLikeFortranNumber(field)) return null;
+            fields.Add((start, field));
+        }
+        return fields.Count >= 2 ? fields : null;
     }
 
     private static IEnumerable<string> SplitWhitespace(string text)
@@ -231,85 +342,6 @@ internal static partial class PdfTableReconstruct
     // ── Region clustering (pdf/oxide/table.rs) ───────────────────────────────
 
     private static uint AbsDiff(uint a, uint b) => a > b ? a - b : b - a;
-
-    private static List<List<HocrWord>> ClusterWordsIntoVerticalRegions(List<HocrWord> words)
-    {
-        if (words.Count < 4) return new List<List<HocrWord>>();
-
-        var heights = words.Select(w => w.Height).OrderBy(h => h).ToList();
-        uint medianHeight = Math.Max(heights[heights.Count / 2], 1u);
-        uint rowTolerance = Math.Max(medianHeight / 2, 3u);
-        uint rowGapSplit = (uint)(medianHeight * 1.8f);
-
-        // Stable sort by y-center (top + height/2, integer).
-        var sorted = words.OrderBy(w => w.Top + w.Height / 2).ToList();
-
-        var regions = new List<List<HocrWord>>();
-        var current = new List<HocrWord>();
-        uint? lastRowYc = null;
-
-        int idx = 0;
-        while (idx < sorted.Count)
-        {
-            uint rowYc = sorted[idx].Top + sorted[idx].Height / 2;
-            int end = idx + 1;
-            while (end < sorted.Count)
-            {
-                uint yc = sorted[end].Top + sorted[end].Height / 2;
-                if (AbsDiff(yc, rowYc) <= rowTolerance) end++;
-                else break;
-            }
-
-            if (lastRowYc is uint prevYc && rowYc > prevYc && rowYc - prevYc > rowGapSplit && current.Count > 0)
-            {
-                regions.Add(current);
-                current = new List<HocrWord>();
-            }
-            for (int k = idx; k < end; k++) current.Add(sorted[k]);
-            lastRowYc = rowYc;
-            idx = end;
-        }
-        if (current.Count > 0) regions.Add(current);
-
-        AttachAlignedNumericHeaders(regions, medianHeight, rowTolerance);
-
-        // retain: >=4 words, >=3 distinct rows, >=2 distinct x columns.
-        var kept = new List<List<HocrWord>>();
-        foreach (var r in regions)
-        {
-            if (r.Count < 4) continue;
-
-            var rowYcs = r.Select(w => w.Top + w.Height / 2).OrderBy(v => v).ToList();
-            int distinctRows = DedupCount(rowYcs, rowTolerance);
-            if (distinctRows < 3) continue;
-
-            var xs = r.Select(w => w.Left).OrderBy(v => v).ToList();
-            int distinctXs = DedupCount(xs, 8u);
-            if (distinctXs < 2) continue;
-
-            kept.Add(r);
-        }
-        return kept;
-    }
-
-    // Count of runs after `dedup_by(|a,b| abs_diff <= tol)` on a sorted list.
-    private static int DedupCount(List<uint> sorted, uint tol)
-    {
-        if (sorted.Count == 0) return 0;
-        int count = 1;
-        uint last = sorted[0];
-        for (int i = 1; i < sorted.Count; i++)
-        {
-            if (AbsDiff(sorted[i], last) <= tol)
-            {
-                // merged into previous run; Rust dedup_by keeps the first element.
-                continue;
-            }
-            count++;
-            last = sorted[i];
-        }
-        return count;
-    }
 
     // ── Adaptive column gap (pdf/structure/regions/tables.rs) ────────────────
 
@@ -376,17 +408,50 @@ internal static partial class PdfTableReconstruct
     /// </summary>
     private static List<Table> ReconstructPageRegionTables(
         List<List<HocrWord>> regions, float pageHeight, uint pageNumber,
-        bool allowSingleColumn, int horizontalRules)
+        bool allowSingleColumn, int[] regionRules, List<(float X, float Top, float Bottom)> rulings,
+        List<PdfPath> paths, bool pageFrame)
     {
+        if (pageFrame)
+            regions = regions.Select((region, i) => WithoutLeadingTitles(region, pageHeight, regionRules[i] > 0) ?? region).ToList();
         var tables = new List<Table>();
+        var definitions = new HashSet<Table>();
         int index = 0;
         while (index < regions.Count)
         {
+            int horizontalRules = regionRules[index];
+            if (ReconstructTitledSections(regions[index], pageHeight, pageNumber, allowSingleColumn, horizontalRules)
+                is { } sections)
+            {
+                tables.AddRange(sections);
+                index++;
+                continue;
+            }
+
+            int bandEnd = index + 1;
+            var merged = regions[index];
+            while (bandEnd < regions.Count && RuledBandsContinue(merged, regions[bandEnd], paths, pageHeight))
+                merged = merged.Concat(regions[bandEnd++]).ToList();
+            if (bandEnd > index + 1
+                && ReconstructRuledBandTable(merged, pageHeight, pageNumber, allowSingleColumn, paths) is { } banded)
+            {
+                tables.Add(banded);
+                index = bandEnd;
+                continue;
+            }
+
             var head = ReconstructLabelHeavyFinancialRegion(regions[index], pageHeight, pageNumber);
             if (head is null)
             {
-                tables.AddRange(ReconstructRegionTables(
-                    regions[index], pageHeight, pageNumber, allowSingleColumn, horizontalRules));
+                var generic = AdmitsGenericReconstruction(regions[index], horizontalRules, allowSingleColumn, rulings)
+                    ? ReconstructRegionTables(regions[index], pageHeight, pageNumber, allowSingleColumn, horizontalRules)
+                    : new List<Table>();
+                if (generic.Count == 0 && SegmentDefinitionRegion(
+                        regions[index], pageHeight, pageNumber, allowSingleColumn, paths) is { } grids)
+                {
+                    generic = grids;
+                    definitions.UnionWith(grids);
+                }
+                tables.AddRange(generic);
                 index++;
                 continue;
             }
@@ -419,6 +484,22 @@ internal static partial class PdfTableReconstruct
             tables.Add(StitchLabelHeavyFinancialSections(chain, pageNumber));
             index = chainEnd;
         }
+        return StitchDefinitionTables(tables, definitions);
+    }
+
+    /// <summary>A table for each titled part of a region, or null unless every part reads as exactly one.</summary>
+    private static List<Table>? ReconstructTitledSections(
+        List<HocrWord> region, float pageHeight, uint pageNumber, bool allowSingleColumn, int horizontalRules)
+    {
+        if (SplitTitledRegion(region, pageHeight) is not { } sections) return null;
+        var tables = new List<Table>(sections.Count);
+        foreach (var section in sections)
+        {
+            var built = ReconstructRegionTables(section.Words, pageHeight, pageNumber, allowSingleColumn, horizontalRules);
+            if (built.Count != 1) return null;
+            AddSectionTitles(built[0], section);
+            tables.Add(built[0]);
+        }
         return tables;
     }
 
@@ -430,8 +511,12 @@ internal static partial class PdfTableReconstruct
         List<HocrWord> region, float pageHeight, uint pageNumber,
         bool allowSingleColumn, int horizontalRules)
     {
-        var parent = ReconstructRegionTable(region, pageHeight, pageNumber, allowSingleColumn, horizontalRules);
-        if (parent is null) return new List<Table>();
+        var parent = ReconstructRegionTable(
+            region, pageHeight, pageNumber, allowSingleColumn, horizontalRules, out int rejectedColumns);
+        if (parent is null)
+            return rejectedColumns < SideBySideMinParentColumns
+                ? new List<Table>()
+                : ReconstructRejectedSideBySide(region, pageHeight, pageNumber, allowSingleColumn, horizontalRules);
         if ((parent.Cells.Count > 0 ? parent.Cells[0].Count : 0) < SideBySideMinParentColumns)
             return new List<Table> { parent };
 
@@ -454,64 +539,67 @@ internal static partial class PdfTableReconstruct
         List<HocrWord> region, float pageHeight, uint pageNumber, bool allowSingleColumn, int horizontalRules)
     {
         if (region.Count == 0) return null;
-        var heights = region.Select(w => w.Height).OrderBy(h => h).ToList();
-        uint childGap = Math.Max(heights[heights.Count / 2], 1u) * SideBySideChildGapHeightMultiplier;
+        uint childGap = PdfTableCore.MedianWordHeight(region) * SideBySideChildGapHeightMultiplier;
         return ReconstructRegionTableWithColumnGap(
-            region, pageHeight, pageNumber, allowSingleColumn, childGap, horizontalRules);
+            region, pageHeight, pageNumber, allowSingleColumn, childGap, horizontalRules, out _);
     }
 
     private static Table? ReconstructRegionTable(
-        List<HocrWord> region, float pageHeight, uint pageNumber, bool allowSingleColumn, int horizontalRules = 0)
+        List<HocrWord> region, float pageHeight, uint pageNumber, bool allowSingleColumn, int horizontalRules,
+        out int rejectedColumns)
     {
-        uint regionLeft = region.Min(w => w.Left);
-        uint regionRight = region.Max(w => w.Left + w.Width);
-        float regionWidth = regionRight > regionLeft ? regionRight - regionLeft : 0f;
-        uint colGap = HeuristicColumnGap(region, regionWidth);
+        var (left, right) = HorizontalExtent(region);
+        uint colGap = HeuristicColumnGap(region, right - left);
         return ReconstructRegionTableWithColumnGap(
-            region, pageHeight, pageNumber, allowSingleColumn, colGap, horizontalRules);
+            region, pageHeight, pageNumber, allowSingleColumn, colGap, horizontalRules, out rejectedColumns);
     }
 
+    /// <param name="rejectedColumns">The grid's width when only the last check, that it is well formed, turned it
+    /// down; otherwise 0.</param>
     private static Table? ReconstructRegionTableWithColumnGap(
         List<HocrWord> region, float pageHeight, uint pageNumber,
-        bool allowSingleColumn, uint colGap, int horizontalRules)
+        bool allowSingleColumn, uint colGap, int horizontalRules, out int rejectedColumns)
     {
-        // The column positions come from the same call that built the grid.
-        // ReconstructTable detects columns from post-merge cell tokens, not from the region
-        // directly, so a separate DetectColumns(region, colGap) no longer agrees with the grid's
-        // column count — and RepairSplitNumericTrack fails safe on a count mismatch, which would
-        // silently switch the repair off rather than reporting anything.
-        var (grid, columnPositions) = ReconstructTableWithColumns(region, colGap, 0.5);
-        // Passed by reference so a successful repair drops the merged boundary from BOTH: the
-        // repair collapses two grid columns into one, and a stale extra position would leave the
-        // grid one column narrower than the positions describing it for every consumer below —
-        // IsWellFormedBorderlessTable among them, which is handed both.
-        RepairSplitNumericTrack(grid, region, columnPositions);
+        // The positions come from the call that built the grid, and lose an entry with every column folded away, so
+        // they describe the grid at each step below.
+        var (grid, columnPositions) = ReconstructRegionGrid(region, colGap);
+        return AdmitRegionGrid(
+            region, grid, columnPositions, pageHeight, pageNumber, allowSingleColumn, horizontalRules, out rejectedColumns);
+    }
+
+    /// <summary>Port of `admit_region_grid`: cleans a grid and decides whether it is a table.</summary>
+    private static Table? AdmitRegionGrid(
+        List<HocrWord> region, List<List<string>> grid, List<uint> columnPositions, float pageHeight, uint pageNumber,
+        bool allowSingleColumn, int horizontalRules, out int rejectedColumns)
+    {
+        rejectedColumns = 0;
         if (grid.Count == 0 || grid[0].Count == 0) return null;
-
-        var cleaned = PostProcessTable(grid, layoutGuided: true, allowSingleColumn);
-        if (cleaned == null) return null;
+        bool definitionGrid = HasDefinitionShape(grid) && TracksAlignAcrossRows(region, columnPositions);
+        if (PostProcessTable(grid, layoutGuided: true, allowSingleColumn, columnPositions, definitionGrid)
+            is not { } processed) return null;
+        var cleaned = processed.Cells;
         RepairHeuristicHeaderDelimiters(cleaned);
-        if (cleaned.Count <= 1) return null;
+        if (cleaned.Count <= 1 || LooksLikeCodeListing(cleaned) || IsAxisTickGrid(cleaned)) return null;
 
-        if (LooksLikeCodeListing(cleaned)) return null;
+        // Text statistics cannot see that continuous prose was bucketed into a grid: its words run across the column
+        // boundaries on most rows, which the borderless test measures.
+        if (!(definitionGrid
+                ? IsWellFormedDefinitionGrid(cleaned, region, columnPositions, horizontalRules)
+                : IsWellFormedBorderlessTable(cleaned, region, columnPositions, horizontalRules)))
+        {
+            rejectedColumns = cleaned[0].Count;
+            return null;
+        }
 
-        // Beyond the text-statistics gate, reject candidates that have no drawn ruling lines
-        // AND whose inferred column boundaries are not actually whitespace: continuous prose
-        // bucketed into a wide grid by vertical-only clustering has words running across those
-        // boundaries on most rows, which text statistics alone cannot see.
-        if (!IsWellFormedBorderlessTable(cleaned, region, columnPositions, horizontalRules)) return null;
-
-        var bbox = RegionBoundingBox(region, pageHeight);
-
-        string markdown = TableToMarkdown(cleaned);
+        string markdown = XRay.Content.Rendering.RenderCommon.RenderTableMarkdown(cleaned, processed.HasHeader);
         if (markdown.Trim().Length == 0) return null;
-
         return new Table
         {
             Cells = cleaned,
             Markdown = markdown,
             PageNumber = pageNumber,
-            BoundingBox = bbox,
+            BoundingBox = RegionBoundingBox(region, pageHeight),
+            HasHeader = processed.HasHeader,
         };
     }
 
@@ -527,221 +615,6 @@ internal static partial class PdfTableReconstruct
 
     // ── Core grid reconstruction (table_core.rs) ─────────────────────────────
 
-    private static List<uint> DetectColumns(List<HocrWord> words, uint columnThreshold)
-    {
-        if (words.Count == 0) return new List<uint>();
-        var groups = new List<List<uint>>();
-        foreach (var word in words)
-        {
-            uint x = word.Left;
-            bool found = false;
-            foreach (var group in groups)
-            {
-                if (group.Count > 0 && AbsDiff(x, group[0]) <= columnThreshold)
-                {
-                    group.Add(x);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) groups.Add(new List<uint> { x });
-        }
-        var cols = new List<uint>();
-        foreach (var group in groups)
-        {
-            if (group.Count == 0) continue;
-            var s = group.OrderBy(v => v).ToList();
-            cols.Add(s[s.Count / 2]);
-        }
-        cols.Sort();
-        return cols;
-    }
-
-    private static List<uint> DetectRows(List<HocrWord> words, double rowThresholdRatio)
-    {
-        if (words.Count == 0) return new List<uint>();
-        var heights = words.Select(w => w.Height).OrderBy(h => h).ToList();
-        uint medianHeight = heights[heights.Count / 2];
-        uint rowThreshold = (uint)(medianHeight * rowThresholdRatio);
-
-        var groups = new List<List<double>>();
-        foreach (var word in words)
-        {
-            double yc = word.YCenter;
-            bool found = false;
-            foreach (var group in groups)
-            {
-                if (group.Count > 0 && Math.Abs(yc - group[0]) <= rowThreshold)
-                {
-                    group.Add(yc);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) groups.Add(new List<double> { yc });
-        }
-        var rows = new List<uint>();
-        foreach (var group in groups)
-        {
-            if (group.Count == 0) continue;
-            var s = group.OrderBy(v => v).ToList();
-            rows.Add((uint)s[s.Count / 2]);
-        }
-        rows.Sort();
-        return rows;
-    }
-
-    private static int? FindRowIndex(List<uint> rowPositions, HocrWord word)
-    {
-        uint yc = (uint)word.YCenter;
-        int? best = null;
-        uint bestDiff = 0;
-        for (int i = 0; i < rowPositions.Count; i++)
-        {
-            uint d = AbsDiff(rowPositions[i], yc);
-            if (best == null || d < bestDiff) { best = i; bestDiff = d; }
-        }
-        return best;
-    }
-
-    private static int? FindColumnIndex(List<uint> colPositions, HocrWord word)
-    {
-        uint x = word.Left;
-        int? best = null;
-        uint bestDiff = 0;
-        for (int i = 0; i < colPositions.Count; i++)
-        {
-            uint d = AbsDiff(colPositions[i], x);
-            if (best == null || d < bestDiff) { best = i; bestDiff = d; }
-        }
-        return best;
-    }
-
-    /// <summary>
-    /// Which columns of a grid contain at least one non-empty cell.
-    /// </summary>
-    /// <remarks>
-    /// Shared by <see cref="RemoveEmptyRowsAndColumns"/> and
-    /// <see cref="ReconstructTableWithColumns"/>, which both drop the same set of all-empty
-    /// columns — the latter also filters a parallel column-position list by the identical mask so
-    /// positions keep lining up 1:1 with the grid's surviving columns.
-    /// </remarks>
-    private static bool[] NonEmptyColumnMask(List<List<string>> table)
-    {
-        int numCols = table.Count == 0 ? 0 : table[0].Count;
-        var mask = new bool[numCols];
-        foreach (var row in table)
-            for (int c = 0; c < row.Count && c < numCols; c++)
-                if (row[c].Trim().Length > 0) mask[c] = true;
-        return mask;
-    }
-
-    private static List<List<string>> RemoveEmptyRowsAndColumns(List<List<string>> table)
-    {
-        if (table.Count == 0) return table;
-        int numCols = table[0].Count;
-        var nonEmptyCols = NonEmptyColumnMask(table);
-
-        var result = new List<List<string>>();
-        foreach (var row in table)
-        {
-            if (!row.Any(cell => cell.Trim().Length > 0)) continue;
-            var newRow = new List<string>();
-            for (int c = 0; c < row.Count; c++)
-                if (c < numCols && nonEmptyCols[c]) newRow.Add(row[c]);
-            result.Add(newRow);
-        }
-        return result;
-    }
-
-    /// <summary>
-    /// Fraction of the median word height used as the maximum horizontal gap for merging two
-    /// horizontally-adjacent words in the same detected row into one cell token before column
-    /// detection.
-    /// </summary>
-    /// <remarks>
-    /// Without this pre-merge, a cell containing more than one word puts its second and third
-    /// words at x-positions matching no genuine column start, so <c>DetectColumns</c> mints a
-    /// spurious near-empty column per extra word — exactly what the downstream structural
-    /// validator then rejects, discarding a genuine table entirely (upstream #688: a scanned
-    /// newspaper stock table emitted zero rows against seventeen in ground truth).
-    /// <para>
-    /// 0.6 is upstream's measured value: on their 215-word fixture 0.4 gave 12 columns, 0.6 the
-    /// correct 10, 0.8 gave 9 and 1.0 gave 6.
-    /// </para>
-    /// </remarks>
-    private const double CellMergeGapHeightRatio = 0.6;
-
-    /// <summary>The median height of <paramref name="words"/>, or 0 when there are none.</summary>
-    private static uint MedianWordHeight(List<HocrWord> words)
-    {
-        if (words.Count == 0) return 0;
-        var heights = words.Select(w => w.Height).ToList();
-        heights.Sort();
-        return heights[heights.Count / 2];
-    }
-
-    /// <summary>
-    /// Merge horizontally-adjacent words within the same detected row into single cell tokens, so
-    /// a multi-word cell reaches column detection as one token. See
-    /// <see cref="CellMergeGapHeightRatio"/>.
-    /// </summary>
-    private static List<HocrWord> MergeWordsIntoCellTokens(List<HocrWord> words, List<uint> rowPositions)
-    {
-        if (words.Count <= 1 || rowPositions.Count == 0) return words;
-
-        double mergeGap = MedianWordHeight(words) * CellMergeGapHeightRatio;
-
-        var rows = new List<HocrWord>[rowPositions.Count];
-        for (int i = 0; i < rows.Length; i++) rows[i] = new List<HocrWord>();
-        foreach (var word in words)
-            if (FindRowIndex(rowPositions, word) is int rowIndex && rowIndex < rows.Length)
-                rows[rowIndex].Add(word);
-
-        var tokens = new List<HocrWord>(words.Count);
-        foreach (var rowWords in rows)
-        {
-            rowWords.Sort((a, b) => a.Left.CompareTo(b.Left));
-
-            HocrWord? current = null;
-            foreach (var word in rowWords)
-            {
-                if (current is not { } token) { current = word; continue; }
-
-                double gap = (double)word.Left - (token.Left + token.Width);
-                if (gap <= mergeGap)
-                {
-                    uint newRight = Math.Max(word.Left + word.Width, token.Left + token.Width);
-                    uint newBottom = Math.Max(word.Top + word.Height, token.Top + token.Height);
-                    token.Top = Math.Min(token.Top, word.Top);
-                    token.Width = newRight > token.Left ? newRight - token.Left : 0;
-                    token.Height = newBottom > token.Top ? newBottom - token.Top : 0;
-                    token.Text = token.Text + " " + word.Text;
-                    current = token;
-                }
-                else
-                {
-                    tokens.Add(token);
-                    current = word;
-                }
-            }
-            if (current is { } last) tokens.Add(last);
-        }
-
-        return tokens;
-    }
-
-    /// <summary>
-    /// Reconstruct a grid from positioned words. Rows come first, then adjacent words in a row are
-    /// merged into cell tokens, then columns are detected from those tokens; the <em>original</em>
-    /// words are what gets assigned to cells, so cell text is unchanged wherever a column was
-    /// already detected correctly.
-    /// </summary>
-    /// <remarks>
-    /// A caller that later indexes the column positions against the grid must use
-    /// <see cref="ReconstructTableWithColumns"/>: columns are detected from post-merge tokens, so
-    /// a separate <c>DetectColumns</c> call on the raw words no longer corresponds to this grid.
-    /// </remarks>
     internal static List<List<string>> ReconstructTable(List<HocrWord> words, uint columnThreshold, double rowThresholdRatio) =>
         ReconstructTableWithColumns(words, columnThreshold, rowThresholdRatio).Grid;
 
@@ -751,45 +624,8 @@ internal static partial class PdfTableReconstruct
     /// <c>i</c> corresponds exactly to column <c>i</c> of every row.
     /// </summary>
     internal static (List<List<string>> Grid, List<uint> ColumnPositions) ReconstructTableWithColumns(
-        List<HocrWord> words, uint columnThreshold, double rowThresholdRatio)
-    {
-        if (words.Count == 0) return (new List<List<string>>(), new List<uint>());
-        var rowPositions = DetectRows(words, rowThresholdRatio);
-        var cellTokens = MergeWordsIntoCellTokens(words, rowPositions);
-        var colPositions = DetectColumns(cellTokens, columnThreshold);
-        if (colPositions.Count == 0 || rowPositions.Count == 0)
-            return (new List<List<string>>(), new List<uint>());
-
-        int numRows = rowPositions.Count, numCols = colPositions.Count;
-        var cells = new List<string>[numRows, numCols];
-        for (int r = 0; r < numRows; r++)
-            for (int c = 0; c < numCols; c++)
-                cells[r, c] = new List<string>();
-
-        foreach (var word in words)
-        {
-            int? r = FindRowIndex(rowPositions, word);
-            int? c = FindColumnIndex(colPositions, word);
-            if (r is int ri && c is int ci && ri < numRows && ci < numCols)
-                cells[ri, ci].Add(word.Text);
-        }
-
-        var result = new List<List<string>>(numRows);
-        for (int r = 0; r < numRows; r++)
-        {
-            var row = new List<string>(numCols);
-            for (int c = 0; c < numCols; c++)
-                row.Add(cells[r, c].Count == 0 ? "" : string.Join(" ", cells[r, c]));
-            result.Add(row);
-        }
-
-        var keptMask = NonEmptyColumnMask(result);
-        var keptColumnPositions = new List<uint>(colPositions.Count);
-        for (int c = 0; c < colPositions.Count && c < keptMask.Length; c++)
-            if (keptMask[c]) keptColumnPositions.Add(colPositions[c]);
-
-        return (RemoveEmptyRowsAndColumns(result), keptColumnPositions);
-    }
+        List<HocrWord> words, uint columnThreshold, double rowThresholdRatio) =>
+        PdfTableCore.Reconstruct(words, columnThreshold, rowThresholdRatio);
 
     /// <summary>
     /// Render a reconstructed grid as a GFM pipe table, through the same renderer every other
@@ -799,10 +635,22 @@ internal static partial class PdfTableReconstruct
     public static string TableToMarkdown(List<List<string>> table) =>
         XRay.Content.Rendering.RenderCommon.RenderTableMarkdown(table);
 
-    internal static List<List<string>>? PostProcessTable(List<List<string>> table, bool layoutGuided, bool allowSingleColumn)
+    internal static List<List<string>>? PostProcessTable(List<List<string>> table, bool layoutGuided, bool allowSingleColumn) =>
+        PostProcessTable(table, layoutGuided, allowSingleColumn, null, definitionGrid: false)?.Cells;
+
+    /// <summary>
+    /// Ports `post_process_table_with_columns_and_header`: <paramref name="columnPositions"/> loses a position for
+    /// each column that is folded away, so it keeps describing the grid, and the result says whether the first row
+    /// was found to be a header.
+    /// </summary>
+    /// <param name="definitionGrid">The grid's description column was recognised from its geometry, so the guards
+    /// that take a wide text column for prose do not apply.</param>
+    internal static (List<List<string>> Cells, bool HasHeader)? PostProcessTable(
+        List<List<string>> table, bool layoutGuided, bool allowSingleColumn, List<uint>? columnPositions,
+        bool definitionGrid)
     {
         int minColumns = allowSingleColumn ? 1 : (layoutGuided ? 2 : 3);
-        return PostProcessTableInner(table, minColumns, layoutGuided);
+        return PostProcessTableInner(table, minColumns, layoutGuided, columnPositions, definitionGrid);
     }
 
     private static int CharCount(string s)
@@ -847,7 +695,8 @@ internal static partial class PdfTableReconstruct
         return merged;
     }
 
-    private static List<List<string>>? PostProcessTableInner(List<List<string>> table, int minColumns, bool layoutGuided)
+    private static (List<List<string>> Cells, bool HasHeader)? PostProcessTableInner(
+        List<List<string>> table, int minColumns, bool layoutGuided, List<uint>? columnPositions, bool definitionGrid)
     {
         table = table.Where(row => row.Any(cell => cell.Trim().Length > 0)).Select(r => new List<string>(r)).ToList();
         if (table.Count == 0) return null;
@@ -889,22 +738,35 @@ internal static partial class PdfTableReconstruct
         int colCount = table.Count > 0 ? table[0].Count : 0;
         if (colCount < minColumns) return null;
 
+        int recordKey = RecordKeyColumn(table, colCount);
         int dataStart = FindDataStart(table, layoutGuided);
+        if (recordKey >= 0)
+        {
+            int recordHeader = RecordTableHeaderRows(table, recordKey);
+            if (recordHeader is >= 2 and <= MaxRecordTableHeaderRows) dataStart = recordHeader;
+        }
 
         var headerRows = dataStart > 0 ? table.GetRange(0, dataStart) : new List<List<string>>();
         var dataRows = table.GetRange(dataStart, table.Count - dataStart);
+        bool hasHeader = headerRows.Count > 0;
 
-        if (headerRows.Count > 2)
+        if (headerRows.Count > MaxMergedHeaderRows)
         {
-            // Keep the two-row header cap, but do not discard an unusually long prefix the
-            // data-start inference produced: earlier rows are still table content. They are
-            // demoted to data in their original order, and the two rows closest to the detected
-            // boundary stay the header (xberg-io/xberg#1558).
-            int surplus = headerRows.Count - 2;
-            var demoted = headerRows.GetRange(0, surplus);
-            headerRows.RemoveRange(0, surplus);
-            demoted.AddRange(dataRows);
-            dataRows = demoted;
+            // Earlier rows of a longer prefix are still table content: they are demoted to data in their
+            // original order, and the rows closest to the boundary stay the header (xberg-io/xberg#1558).
+            bool labels = headerRows.All(RowReadsAsLabels);
+            int maxHeaderRows = recordKey >= 0 && labels ? MaxRecordTableHeaderRows
+                : labels && headerRows.Count <= MaxLabelHeaderRows && HeaderRowsSpanColumns(headerRows, colCount) >= 2
+                    ? MaxLabelHeaderRows
+                    : MaxMergedHeaderRows;
+            if (headerRows.Count > maxHeaderRows)
+            {
+                int surplus = headerRows.Count - maxHeaderRows;
+                var demoted = headerRows.GetRange(0, surplus);
+                headerRows.RemoveRange(0, surplus);
+                demoted.AddRange(dataRows);
+                dataRows = demoted;
+            }
         }
 
         if (headerRows.Count == 0)
@@ -923,25 +785,28 @@ internal static partial class PdfTableReconstruct
         processed.AddRange(dataRows);
         if (processed.Count <= 1) return null;
 
-        // Remove header-only columns.
         int col = 0;
         while (col < processed[0].Count)
         {
             string headerText = processed[0][col].Trim();
-            bool dataEmpty = true;
-            for (int r = 1; r < processed.Count; r++)
-            {
-                if (col < processed[r].Count && processed[r][col].Trim().Length > 0) { dataEmpty = false; break; }
-            }
-            if (dataEmpty) MergeHeaderOnlyColumn(processed, col, headerText);
+            int rows = processed.Count - 1;
+            int emptyCount = EmptyCells(processed, col);
+            // One row in twenty is a stray, not a track.
+            bool sparseAndHeaderless = headerText.Length == 0 && processed[0].Count > 2
+                && (layoutGuided ? emptyCount * 20 > rows * 19 : emptyCount * 4 > rows * 3);
+            if (emptyCount == rows) MergeHeaderOnlyColumn(processed, col, headerText, columnPositions);
+            else if (sparseAndHeaderless
+                     || ColumnIsAHeaderFragment(headerText, col, processed[0].Count, emptyCount, rows))
+                FoldColumnIntoNeighbour(processed, col, columnPositions);
             else col++;
 
-            if (processed.Count == 0 || processed[0].Count == 0) return null;
+            if (processed[0].Count == 0) return null;
         }
 
         if (processed[0].Count < 2 || processed.Count <= 1) return null;
 
-        PruneSpuriousInteriorColumn(processed, layoutGuided);
+        PruneSpuriousInteriorColumn(processed, layoutGuided, columnPositions);
+        if (layoutGuided) FoldCoincidentFragmentColumnsLeft(processed, columnPositions);
 
         int dataRowCount = processed.Count - 1;
 
@@ -950,9 +815,8 @@ internal static partial class PdfTableReconstruct
         {
             for (int c = 0; c < processed[0].Count; c++)
             {
-                int emptyCount = 0;
-                for (int r = 1; r < processed.Count; r++)
-                    if (c >= processed[r].Count || processed[r][c].Trim().Length == 0) emptyCount++;
+                if (processed[0][c].Trim().Length > 0) continue;   // a column with a header of its own is kept
+                int emptyCount = EmptyCells(processed, c);
                 bool tooSparse = layoutGuided ? emptyCount * 20 > dataRowCount * 19 : emptyCount * 4 > dataRowCount * 3;
                 if (tooSparse) return null;
             }
@@ -1007,11 +871,11 @@ internal static partial class PdfTableReconstruct
                 string col1 = processed[r].Count > 1 ? processed[r][1].Trim() : "";
                 if (col0.Length == 0 || col1.Length == 0) continue;
                 eligibleRows++;
-                bool endsWithoutPunct = !col0.EndsWith('.') && !col0.EndsWith('?') && !col0.EndsWith('!') && !col0.EndsWith(':');
+                bool endsWithoutPunct = IsListMarkerContent(col0) || !col0.EndsWith('.') && !col0.EndsWith('?') && !col0.EndsWith('!') && !col0.EndsWith(':');
                 bool startsLower = col1.Length > 0 && char.IsLower(col1[0]);
                 if (endsWithoutPunct && startsLower) flowRows++;
             }
-            if (eligibleRows >= 3 && flowRows * 10 > eligibleRows * 6) return null;
+            if (!definitionGrid && eligibleRows >= 3 && flowRows * 10 > eligibleRows * 6) return null;
         }
 
         // Content asymmetry check.
@@ -1028,10 +892,12 @@ internal static partial class PdfTableReconstruct
             long totalCharsAsym = colCharCounts.Sum();
             if (totalCharsAsym > 0)
             {
-                double maxColShare = 0.0;
-                foreach (var cc in colCharCounts) maxColShare = Math.Max(maxColShare, (double)cc / totalCharsAsym);
+                int dominant = 0;
+                for (int c = 1; c < numCols; c++) if (colCharCounts[c] >= colCharCounts[dominant]) dominant = c;
+                double maxColShare = (double)colCharCounts[dominant] / totalCharsAsym;
                 double dominantThreshold = layoutGuided ? 0.92 : 0.85;
-                if (maxColShare > dominantThreshold) return null;
+                if (maxColShare > dominantThreshold && !definitionGrid
+                    && !(dominant == 0 && IsLabelValueTable(processed))) return null;
 
                 if (!layoutGuided)
                 {
@@ -1042,7 +908,7 @@ internal static partial class PdfTableReconstruct
                         for (int r = 1; r < processed.Count; r++)
                             if (c >= processed[r].Count || processed[r][c].Trim().Length == 0) emptyInCol++;
                         double emptyRatio = (double)emptyInCol / dataRowCount;
-                        if (charShare < 0.15 && emptyRatio > 0.5) return null;
+                        if (charShare < 0.15 && emptyRatio > 0.5 && processed[0][c].Trim().Length == 0) return null;
                     }
                 }
             }
@@ -1063,7 +929,19 @@ internal static partial class PdfTableReconstruct
                 bool startsLower = nextFirst.Length > 0 && char.IsLower(nextFirst[0]);
                 if (endsWithoutPunct && startsLower) continuation++;
             }
-            if (eligibleTransitions >= 3 && continuation * 10 > eligibleTransitions * 4) return null;
+            if (eligibleTransitions >= 3 && continuation * 10 > eligibleTransitions * 4
+                && !HasRecurringNumericTracks(processed)) return null;
+        }
+
+        // Text that wraps within its own column in two columns at once, or that runs across the columns and
+        // starts again at the left, is prose.
+        if (!definitionGrid && !HasRecurringNumericTracks(processed))
+        {
+            if (recordKey < 0
+                && IndependentWrappingColumns(processed.GetRange(1, processed.Count - 1), processed[0].Count) >= 2)
+                return null;
+            for (int r = 0; r + 1 < processed.Count; r++)
+                if (LineReturnsToRowStart(processed[r], processed[r + 1])) return null;
         }
 
         // High-row low-column prose check.
@@ -1072,16 +950,8 @@ internal static partial class PdfTableReconstruct
             int numDataRows = processed.Count - 1;
             if (numDataRows > 20 && numCols <= 3)
             {
-                int totalDataCells = numDataRows * numCols;
-                int filledCells = 0;
-                for (int r = 1; r < processed.Count; r++)
-                    foreach (var cell in processed[r]) if (cell.Trim().Length > 0) filledCells++;
-                // The density alone is not the signal: a 30-row ledger of three columns is dense
-                // too. What separates prose is words per cell — a table cell holds a value, a
-                // reflowed column holds a phrase.
-                if (totalDataCells > 0
-                    && filledCells * 100 > totalDataCells * 80
-                    && LooksLikeProseInColumns(processed.GetRange(1, processed.Count - 1), numCols)) return null;
+                // What separates prose is words per cell: a table cell holds a value, a reflowed column a phrase.
+                if (LooksLikeProseInColumns(processed.GetRange(1, processed.Count - 1), numCols)) return null;
             }
         }
 
@@ -1137,46 +1007,30 @@ internal static partial class PdfTableReconstruct
                     ? NormalizeDataCell(processed[r][c])
                     : processed[r][c].Trim();
 
-        return processed;
+        return (processed, hasHeader);
     }
 
-    private static void MergeHeaderOnlyColumn(List<List<string>> table, int col, string headerText)
+    /// <summary>Remove a column with a header and no data, giving its label to the column it belongs to.</summary>
+    private static void MergeHeaderOnlyColumn(
+        List<List<string>> table, int col, string headerText, List<uint>? columnPositions)
     {
-        if (table.Count == 0 || table[0].Count == 0) return;
         string trimmed = headerText.Trim();
-
-        if (trimmed.Length == 0 && table.Count > 1)
+        var header = table[0];
+        if (trimmed.Length > 0 && col > 0)
         {
-            foreach (var row in table) if (col < row.Count) row.RemoveAt(col);
-            return;
+            int target = col - 1;
+            // An unlabelled column with data right beside the label is what the label names.
+            if (header[target].Trim().Length > 0 || EmptyCells(table, target) == table.Count - 1)
+                while (target > 0 && header[target].Trim().Length == 0) target--;
+            header[target] = header[target].Trim().Length == 0 ? trimmed : header[target] + " " + trimmed;
+        }
+        else if (trimmed.Length > 0 && col + 1 < header.Count)
+        {
+            string next = header[col + 1].Trim();
+            header[col + 1] = next.Length == 0 ? trimmed : trimmed + " " + next;
         }
 
-        if (trimmed.Length > 0)
-        {
-            if (col > 0)
-            {
-                int target = col - 1;
-                while (target > 0 && table[0][target].Trim().Length == 0) target--;
-                if (table[0][target].Trim().Length > 0 || target == 0)
-                {
-                    if (table[0][target].Length > 0) table[0][target] += " ";
-                    table[0][target] += trimmed;
-                    foreach (var row in table) if (col < row.Count) row.RemoveAt(col);
-                    return;
-                }
-            }
-            if (col + 1 < table[0].Count)
-            {
-                if (table[0][col + 1].Trim().Length == 0)
-                    table[0][col + 1] = trimmed;
-                else
-                    table[0][col + 1] = trimmed + " " + table[0][col + 1].Trim();
-                foreach (var row in table) if (col < row.Count) row.RemoveAt(col);
-                return;
-            }
-        }
-
-        foreach (var row in table) if (col < row.Count) row.RemoveAt(col);
+        RemoveColumn(table, col, columnPositions);
     }
 
     private static string NormalizeDataCell(string cell)
@@ -1261,17 +1115,19 @@ internal static partial class PdfTableReconstruct
         return exponent.Length > 0 && exponent.All(char.IsAsciiDigit);
     }
 
-    /// <summary>Whether the text is one or more ASCII digits with at most one <c>.</c>.</summary>
+    /// <summary>Digits with at most one decimal point; the integer part may be grouped in thousands.</summary>
     private static bool IsNumericMantissa(string text)
     {
-        bool seenDot = false, seenDigit = false;
-        foreach (char c in text)
-        {
-            if (char.IsAsciiDigit(c)) seenDigit = true;
-            else if (c == '.' && !seenDot) seenDot = true;
-            else return false;
-        }
-        return seenDigit;
+        int dot = text.IndexOf('.');
+        string integer = dot < 0 ? text : text[..dot];
+        string fraction = dot < 0 ? "" : text[(dot + 1)..];
+        if (!fraction.All(char.IsAsciiDigit)) return false;
+        if (integer.Length == 0) return fraction.Length > 0;
+
+        var groups = integer.Split(',');
+        if (groups[0].Length == 0 || !groups[0].All(char.IsAsciiDigit)) return false;
+        return groups.Length == 1
+            || groups[0].Length <= 3 && groups.Skip(1).All(g => g.Length == 3 && g.All(char.IsAsciiDigit));
     }
 
     // ── header/column repair (pdf/table_reconstruct.rs) ─────────────────────
@@ -1292,11 +1148,13 @@ internal static partial class PdfTableReconstruct
     /// </summary>
     private static int FindDataStart(List<List<string>> table, bool layoutGuided)
     {
-        int firstNumericRow = 0;
-        for (int i = 0; i < table.Count; i++)
-            if (DigitCellCount(table[i]) >= DefaultMinDataRowDigitCells) { firstNumericRow = i; break; }
-
         int columnCount = table.Count > 0 ? table[0].Count : 0;
+        int required = Math.Min(DefaultMinDataRowDigitCells, Math.Max(columnCount, 1));
+        int firstNumericRow = Math.Max(0, table.FindIndex(row => DigitCellCount(row) >= required));
+        if (firstNumericRow > MaxMergedHeaderRows && StartsWithCompleteLabelRow(table)) return 1;
+        if (firstNumericRow >= MaxMergedHeaderRows && StartsWithLabelRow(table) && SecondRowIsBodyShaped(table))
+            return 1;
+        firstNumericRow = EarliestDataRowBefore(table, firstNumericRow);
         if (!layoutGuided || columnCount < LargeTableMinColumns || table.Count < RepeatedDataRowCount)
             return firstNumericRow;
 
@@ -1365,7 +1223,8 @@ internal static partial class PdfTableReconstruct
     /// large otherwise-dense table. Such a track appears when a word in the footer sits at an
     /// x-position the body never uses.
     /// </summary>
-    private static bool PruneSpuriousInteriorColumn(List<List<string>> table, bool layoutGuided)
+    private static bool PruneSpuriousInteriorColumn(
+        List<List<string>> table, bool layoutGuided, List<uint>? columnPositions)
     {
         if (table.Count == 0) return false;
         int columnCount = table[0].Count;
@@ -1395,6 +1254,7 @@ internal static partial class PdfTableReconstruct
             || retainedFilled * 100 < retainedCells * SpuriousColumnMinRetainedDensityPercent) return false;
 
         MergeInteriorColumn(table, spurious);
+        columnPositions?.RemoveAt(spurious);
         return true;
     }
 
@@ -1524,16 +1384,18 @@ internal static partial class PdfTableReconstruct
 
         if (numCols < 2) return false;
         int proseRows = 0, eligibleRows = 0;
+        var valueCells = new int[numCols];
         foreach (var row in dataRows)
         {
             var cells = row.Select(c => c.Trim()).Where(c => c.Length > 0).ToList();
             if (cells.Count < 2) continue;
             if (cells.Sum(Utf8Len) < 15) continue;
             eligibleRows++;
+            for (int c = 0; c < Math.Min(numCols, row.Count); c++) if (IsNumericValueCell(row[c].Trim())) valueCells[c]++;
             double avgWords = (double)cells.Sum(WordCount) / cells.Count;
             if (avgWords >= ProseWordsPerCell) proseRows++;
         }
-        return eligibleRows >= 3 && proseRows * 2 > eligibleRows;
+        return eligibleRows >= 3 && proseRows * 2 > eligibleRows && !valueCells.Any(count => count * 2 > eligibleRows);
     }
 
     // ── is_well_formed_table (pdf/table_reconstruct.rs) ──────────────────────
@@ -1670,7 +1532,8 @@ internal static partial class PdfTableReconstruct
         int index = 1;
         while (index < regions.Count)
         {
-            if (IsAlignedNumericHeader(regions[index - 1], regions[index], medianHeight, rowTolerance))
+            if (regions[index].Min(w => RowCenter(w)) > regions[index - 1].Max(w => RowCenter(w))
+                && IsAlignedNumericHeader(regions[index - 1], regions[index], medianHeight, rowTolerance))
             {
                 var data = regions[index];
                 regions.RemoveAt(index);
@@ -1797,6 +1660,7 @@ internal static partial class PdfTableReconstruct
     {
         if (rows.Count == 0) return;
         var header = rows[0];
+        for (int column = 0; column < header.Count; column++) header[column] = WithoutSpaceBeforeCloser(header[column]);
         for (int column = 0; column + 1 < header.Count; column++)
         {
             var closerAndRest = LeadingSingleCloser(header[column + 1]);
@@ -1805,6 +1669,27 @@ internal static partial class PdfTableReconstruct
             header[column] += pair.Closer;
             header[column + 1] = pair.Remainder;
         }
+    }
+
+    /// <summary>Takes out the space before a closing bracket whose opener has none after it. Unbalanced text is left
+    /// as it is.</summary>
+    private static string WithoutSpaceBeforeCloser(string text)
+    {
+        if (text.AsSpan().IndexOfAny(')', ']', '}') < 0) return text;
+        var openers = new Stack<int>();
+        var result = new StringBuilder(text.Length);
+        foreach (char character in text)
+        {
+            if (character is '(' or '[' or '{') openers.Push(result.Length);
+            else if (MatchingOpener(character) is { } expected)
+            {
+                if (!openers.TryPop(out int opener) || result[opener] != expected) return text;
+                if (opener + 1 < result.Length && !char.IsWhiteSpace(result[opener + 1]))
+                    while (char.IsWhiteSpace(result[^1])) result.Length--;
+            }
+            result.Append(character);
+        }
+        return result.ToString();
     }
 
     private static (char Closer, string Remainder)? LeadingSingleCloser(string text)
@@ -1851,23 +1736,12 @@ internal static partial class PdfTableReconstruct
     {
         if (columnPositions.Count < 2 || region.Count == 0) return 0.0;
 
-        var rowPositions = DetectRows(region, StraddleRowThresholdRatio);
+        var rowPositions = PdfTableCore.DetectRows(region, StraddleRowThresholdRatio);
         if (rowPositions.Count == 0) return 0.0;
 
         var rows = new List<List<HocrWord>>(rowPositions.Count);
         for (int i = 0; i < rowPositions.Count; i++) rows.Add(new List<HocrWord>());
-        foreach (var word in region)
-        {
-            uint yCenter = (uint)word.YCenter;
-            int best = 0;
-            uint bestDiff = AbsDiff(rowPositions[0], yCenter);
-            for (int i = 1; i < rowPositions.Count; i++)
-            {
-                uint d = AbsDiff(rowPositions[i], yCenter);
-                if (d < bestDiff) { best = i; bestDiff = d; }
-            }
-            rows[best].Add(word);
-        }
+        foreach (var word in region) rows[NearestRow(rowPositions, (uint)word.YCenter)].Add(word);
 
         int total = 0, straddled = 0;
         for (int b = 1; b < columnPositions.Count; b++)
@@ -1892,8 +1766,12 @@ internal static partial class PdfTableReconstruct
     internal static bool IsWellFormedBorderlessTable(
         List<List<string>> grid, List<HocrWord> region, List<uint> columnPositions, int horizontalRules)
     {
-        if (!IsWellFormedTable(grid)) return false;
-        if (horizontalRules > 0) return true;
+        bool ruled = horizontalRules >= MinHorizontalRulesForAdmission;
+        if (!IsWellFormedTable(grid, skipColumnarProseGuard: ruled)) return false;
+        if (!ShortGridHasPositiveTableEvidence(grid) && horizontalRules <= grid.Count) return false;
+        if (LooksLikeNumberedReferenceList(grid) || LooksLikeBulletedList(grid)
+            || LooksLikeSideBySideBulletColumns(grid)) return false;
+        if (ruled) return true;
         return StraddledBoundaryRatio(region, columnPositions) < MaxStraddledBoundaryRatio;
     }
 
@@ -1902,13 +1780,16 @@ internal static partial class PdfTableReconstruct
     /// <summary>Row-grouping tolerance matching what `ReconstructTable` itself uses.</summary>
     private const double StraddleRowThresholdRatio = 0.5;
 
-    internal static bool IsWellFormedTable(List<List<string>> grid, bool skipColumnarProseGuard = false)
+    internal static bool IsWellFormedTable(
+        List<List<string>> grid, bool skipColumnarProseGuard = false, bool definitionGrid = false)
     {
         if (grid.Count < 2) return false;
         int numCols = grid[0].Count;
         if (numCols < 2) return false;
 
         bool denseNumericGrid = IsDenseNumericGrid(grid);
+        var dataRows = grid.GetRange(1, grid.Count - 1);
+        bool recordTable = RecordKeyColumn(dataRows, numCols) >= 0;
 
         // Check 0: cell density. A short, wide grid is allowed to be emptier — its shape is the
         // evidence, not its fill — unless it is already a dense numeric grid.
@@ -1922,11 +1803,9 @@ internal static partial class PdfTableReconstruct
         if (totalCells > 0)
         {
             int filled = grid.SelectMany(r => r).Count(cell => cell.Trim().Length > 0);
-            int emptyCells = totalCells - filled;
-            if (emptyCells * 100 > totalCells * maxEmptyCellPercent) return false;
+            int emptyCells = Math.Max(0, totalCells - filled - ExclusiveValuePairFills(grid[0], dataRows, maxCols));
+            if (!recordTable && emptyCells * 100 > totalCells * maxEmptyCellPercent) return false;
         }
-
-        var dataRows = grid.GetRange(1, grid.Count - 1);
 
         // Check 1: a wide grid of one or two rows, every one of them a clause of a shredded
         // semicolon-delimited list rather than table data.
@@ -1950,7 +1829,7 @@ internal static partial class PdfTableReconstruct
                 eligible++;
                 if (AlphaRatio(concatenated) > 0.8) proseLike++;
             }
-            if (eligible >= 3 && proseLike * 2 > eligible) return false;
+            if (!definitionGrid && !recordTable && eligible >= 3 && proseLike * 2 > eligible) return false;
         }
 
         // Check 4: column semantic uniformity.
@@ -1990,7 +1869,7 @@ internal static partial class PdfTableReconstruct
                     foreach (var w in SplitWhitespace(cell))
                         uniqueWords.Add(w);
             int rowCount = dataRows.Count;
-            if (!denseNumericGrid && rowCount >= 3 && uniqueWords.Count < rowCount * 2) return false;
+            if (!definitionGrid && !denseNumericGrid && rowCount >= 3 && uniqueWords.Count < rowCount * 2) return false;
         }
 
         // Check 6: repeated header detection.
@@ -2139,7 +2018,8 @@ internal static partial class PdfTableReconstruct
         if (nonEmpty.Count == 0) return false;
         if (nonEmpty.Any(cell => cell == "{" || cell == "}")) return true;
         int braceCount = nonEmpty.Count(cell => cell.Contains('{') || cell.Contains('}'));
-        return (double)braceCount / nonEmpty.Count >= 0.20 || LooksLikeDeclarationGrid(tableCells);
+        return (double)braceCount / nonEmpty.Count >= 0.20
+            || LooksLikeDeclarationGrid(tableCells) || LooksLikeLineNumberedListing(tableCells);
     }
 
     private readonly record struct ParameterRowEvidence(bool EndsWithComma, bool ClosesDeclaration, bool HasPointer);

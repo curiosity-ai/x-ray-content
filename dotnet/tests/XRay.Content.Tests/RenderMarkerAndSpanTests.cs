@@ -33,17 +33,18 @@ public sealed class RenderMarkerAndSpanTests
     }
 
     [Theory]
-    [InlineData("- Alpha", "Alpha")]
-    [InlineData("• Alpha", "Alpha")]
-    [InlineData("2) Alpha", "Alpha")]
-    public void ARedundantBulletOrDelimitedNumeralIsStripped(string itemText, string expected)
+    [InlineData("- Alpha", false, "- Alpha\n")]
+    [InlineData("• Alpha", false, "- Alpha\n")]
+    [InlineData("2) Alpha", true, "1. Alpha\n")]
+    [InlineData("14. März", false, "- 14. März\n")] // a number at the head of a bullet item is content
+    public void ARedundantBulletOrDelimitedNumeralIsStripped(string itemText, bool ordered, string expected)
     {
         var b = new InternalDocumentBuilder("test");
-        b.PushList(false);
-        b.PushListItem(itemText, false, new(), null, null);
+        b.PushList(ordered);
+        b.PushListItem(itemText, ordered, new(), null, null);
         b.EndList();
 
-        Assert.Contains("- " + expected, MarkdownRenderer.Render(b.Build()));
+        Assert.Equal(expected, MarkdownRenderer.Render(b.Build()).Replace("\\.", "."));
     }
 
     /// <summary>A numeral with no delimiter, or a delimiter with no space, is the item's own text.</summary>

@@ -36,7 +36,7 @@ public sealed class DocPieceTableTests
     {
         var buf = new byte[length];
         WriteU16(buf, 0, 0xA5EC);            // wIdent
-        WriteU16(buf, 2, 101);               // nFib ≥ 101 selects the Word97+ path
+        WriteU16(buf, 2, 0xC1);              // nFib of Word 97; 0x65 to 0x68 are Word 6/95
         WriteU16(buf, 0x0A, 0x0200);         // fWhichTblStm: use 1Table
         WriteU16(buf, FibBase, Csw);
         WriteU16(buf, FibBase + 2 + Csw * 2, Cslw);

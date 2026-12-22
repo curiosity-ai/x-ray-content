@@ -100,7 +100,7 @@ public class RendererParityTests
             new() { "Name", "Age" },
             new() { "Alice", "30" },
         };
-        var doc = Build(b => b.PushTableFromCells(cells, null, null));
+        var doc = Build(b => b.PushTableFromCells(cells, cells[0], null, null));
         Assert.Equal("| Name | Age |\n| --- | --- |\n| Alice | 30 |\n", MarkdownRenderer.Render(doc));
         Assert.Equal(
             "<table>\n<thead>\n<tr>\n<th>Name</th>\n<th>Age</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>Alice</td>\n<td>30</td>\n</tr>\n</tbody>\n</table>\n",
@@ -154,7 +154,8 @@ public class RendererParityTests
     // nodes, and MarkdownRenderer's post-processing then un-escapes the subset that does not
     // affect re-parsing (`_ [ ] ( ) * =`). What survives is `\#`, `\~`, `\\` mid-paragraph.
     // The expected strings below are the byte-exact output of the upstream Rust pipeline
-    // (`xberg-reference-gen`, comrak 0.53.0) for the same text nodes.
+    // (`xberg-reference-gen`, comrak 0.53.0) for the same text nodes,
+    // except for the leading underscore: upstream writes `&#95;`, the port `\_` (`_` in HTML).
     [Fact]
     public void TextNodePunctuationEscapingMatchesComrak()
     {
@@ -166,7 +167,7 @@ public class RendererParityTests
         });
 
         Assert.Equal(
-            "Dash - test. Under _x_ y. Star *z*. Dot 1. two. Hash \\# h. Tilde \\~t\\~ end.\n\n"
+            "Dash - test. Under \\_x_ y. Star *z*. Dot 1. two. Hash \\# h. Tilde \\~t\\~ end.\n\n"
             + "Second para: a\\~\\~b and c\\\\d and 3.5 and -5 and =eq.\n",
             MarkdownRenderer.Render(doc));
 
@@ -175,6 +176,19 @@ public class RendererParityTests
             "<p>Dash - test. Under _x_ y. Star *z*. Dot 1. two. Hash # h. Tilde ~t~ end.</p>\n"
             + "<p>Second para: a~~b and c\\d and 3.5 and -5 and =eq.</p>\n",
             HtmlRenderer.Render(doc));
+    }
+
+    [Theory]
+    [InlineData("_config and a_b", "\\_config and a_b")]
+    [InlineData("____", "\\_\\_\\_\\_")]
+    [InlineData("a \\_b", "a \\\\\\_b")]
+    [InlineData("name: ____ date", "name: ____ date")]
+    public void ALiteralUnderscoreReadsBackAsItself(string text, string markdown)
+    {
+        var doc = Build(b => b.PushParagraph(text, new(), null, null));
+
+        Assert.Equal(markdown + "\n", MarkdownRenderer.Render(doc));
+        Assert.Equal($"<p>{text}</p>\n", HtmlRenderer.Render(doc));
     }
 
     // At begin_content (paragraph start) comrak escapes `-`/`+`/`=` (they would otherwise

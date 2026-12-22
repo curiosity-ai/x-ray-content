@@ -21,6 +21,7 @@ public sealed class StructuredExtractor : IExtractor
         "text/json",
         "application/csl+json",
         Mime.GeoJsonMimeType,
+        "application/vnd.geo+json",
         "application/x-ndjson",
         "application/jsonl",
         "application/x-jsonlines",
@@ -46,21 +47,21 @@ public sealed class StructuredExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        byte[] bytes = content.ToArray();
+        long maxContent = (config.SecurityLimits ?? new SecurityLimits()).MaxContentSize;
+        if (content.Length > maxContent) throw SecurityException.ContentTooLarge(content.Length, maxContent);
+        // A UTF-8 byte order mark is not part of the data, and the parsers reject it.
+        byte[] bytes = (content.StartsWith("\uFEFF"u8) ? content[3..] : content).ToArray();
 
-        StructuredResult result = mimeType switch
+        StructuredResult result;
+        try { result = Parse(bytes, mimeType); }
+        catch (InvalidOperationException e)
         {
-            "application/json" or "text/json" or "application/csl+json" or Mime.GeoJsonMimeType
-                => ParseJson(bytes),
-            "application/x-ndjson" or "application/jsonl" or "application/x-jsonlines" => ParseJsonl(bytes),
-            "application/yaml" or "application/x-yaml" or "text/yaml" or "text/x-yaml" => ParseYaml(bytes),
-            "application/toml" or "text/toml" => ParseToml(bytes),
-            _ => throw new NotSupportedException($"Unsupported MIME type: {mimeType}"),
-        };
-
+            // An escaped lone surrogate, which is reported only when the string is read.
+            throw new FormatException(e.Message, e);
+        }
         string sourceFormat = mimeType switch
         {
-            "application/json" or "text/json" or "application/csl+json" or Mime.GeoJsonMimeType
+            "application/json" or "text/json" or "application/csl+json" or Mime.GeoJsonMimeType or "application/vnd.geo+json"
                 => "json",
             "application/x-ndjson" or "application/jsonl" or "application/x-jsonlines" => "jsonl",
             "application/yaml" or "application/x-yaml" or "text/yaml" or "text/x-yaml" => "yaml",
@@ -79,23 +80,25 @@ public sealed class StructuredExtractor : IExtractor
         var doc = BuildInternalDocument(result, sourceFormat, language, config.SecurityLimits);
         doc.MimeType = mimeType;
 
-        // Assemble metadata.additional: field_count, data_format, plus text-field entries.
+        // The document's values live in the content and are not repeated here (`build_additional_metadata`).
         var additional = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
         {
-            ["field_count"] = JsonSerializer.SerializeToElement(result.TextFields.Count),
+            ["field_count"] = JsonSerializer.SerializeToElement(result.TextFieldCount),
             ["data_format"] = JsonSerializer.SerializeToElement(result.Format),
         };
-        // Surface the full flattened `path: value` view: the structured renderer only emits
-        // headings/lists for a subset of shapes, so this is the one place a consumer can always
-        // get every leaf field as text, regardless of source format or nesting.
-        if (result.Flattened.Count > 0)
-            additional["flattened_fields"] = JsonSerializer.SerializeToElement(result.Flattened);
-        foreach (var (key, value) in result.Metadata)
-            additional[key] = JsonSerializer.SerializeToElement(value);
-
         doc.Metadata = new Metadata { Additional = additional };
         return doc;
     }
+
+    private static StructuredResult Parse(byte[] bytes, string mimeType) => mimeType switch
+    {
+        "application/json" or "text/json" or "application/csl+json" or Mime.GeoJsonMimeType or "application/vnd.geo+json"
+            => ParseJson(bytes),
+        "application/x-ndjson" or "application/jsonl" or "application/x-jsonlines" => ParseJsonl(bytes),
+        "application/yaml" or "application/x-yaml" or "text/yaml" or "text/x-yaml" => ParseYaml(bytes),
+        "application/toml" or "text/toml" => ParseToml(bytes),
+        _ => throw new NotSupportedException($"Unsupported MIME type: {mimeType}"),
+    };
 
     // ── document building ───────────────────────────────────────────────────
 
@@ -179,6 +182,8 @@ public sealed class StructuredExtractor : IExtractor
                 BuildJsonArray(value, builder, depth, budget);
                 break;
             case JsonValueKind.String:
+                budget.CheckEntity(value.GetString()!);
+                budget.AccountText(Encoding.UTF8.GetByteCount(value.GetString()!));
                 builder.PushParagraph(value.GetString()!, new(), null, null);
                 break;
             default:
@@ -190,31 +195,31 @@ public sealed class StructuredExtractor : IExtractor
     /// <summary>
     /// Render array scalars as list items and recursively expand structured items.
     /// Lists are closed before an object or nested array is rendered so headings and
-    /// paragraphs do not become implicit children of the preceding list item.
+    /// paragraphs do not become implicit children of the preceding list item. Each structured
+    /// item is a record group, so Markdown sets consecutive items apart with a thematic break
+    /// instead of a heading the source never contained.
     /// </summary>
     private static void BuildJsonArray(
         JsonElement values, InternalDocumentBuilder builder, int depth, SecurityBudget budget)
     {
-        const string ArrayItemLabel = "Item";
-
         budget.Enter();
         bool listIsOpen = false;
-        int index = 0;
         foreach (var value in values.EnumerateArray())
         {
             budget.Step();
-            index++;
             if (value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 if (listIsOpen) { builder.EndList(); listIsOpen = false; }
-                builder.PushHeading((byte)Math.Min(depth, 6), $"{ArrayItemLabel} {index}", null, null);
-                BuildJsonInternalStructure(value, builder, depth + 1, budget);
+                builder.PushRecordStart();
+                BuildJsonInternalStructure(value, builder, depth, budget);
+                builder.PushGroupEnd();
             }
             else
             {
                 string text = value.ValueKind == JsonValueKind.String
                     ? value.GetString()!
                     : SerdeJson.Compact(value);
+                budget.CheckEntity(text);
                 budget.AccountText(Encoding.UTF8.GetByteCount(text));
                 if (!listIsOpen) { builder.PushList(false); listIsOpen = true; }
                 builder.PushListItem(text, false, new(), null, null);
@@ -224,261 +229,104 @@ public sealed class StructuredExtractor : IExtractor
         budget.Leave();
     }
 
-    /// <summary>Materialize a parsed YAML/TOML node as a <see cref="JsonElement"/> so the
-    /// structure builder sees the same shape as the JSON path.</summary>
-    private static JsonElement? ToElement(System.Text.Json.Nodes.JsonNode? node)
-    {
-        if (node is null) return null;
-        try { return JsonDocument.Parse(node.ToJsonString()).RootElement.Clone(); }
-        catch (JsonException) { return null; }
-    }
+    // ── format parsers (`extraction/structured.rs`) ─────────────────────────
 
-    // ── format parsers ──────────────────────────────────────────────────────
+    /// <summary>Nesting a JSON text may have, as in serde_json.</summary>
+    private static readonly JsonDocumentOptions JsonOptions = new() { MaxDepth = 128 };
 
     private static StructuredResult ParseJson(byte[] data)
     {
-        using var doc = JsonDocument.Parse(StripBom(data));
+        using var doc = JsonDocument.Parse(data, JsonOptions);
         var root = doc.RootElement.Clone();
-        var meta = new Dictionary<string, string>(StringComparer.Ordinal);
-        var textFields = new List<string>();
-        var flattened = new List<string>();
-        var path = new StringBuilder();
-        ExtractFromJson(root, path, meta, textFields, flattened);
-        string content = SerdeJson.Pretty(root);
-        return new StructuredResult(content, "json", meta, textFields, root, flattened);
+        return new StructuredResult(IsWalked(root) ? "" : SerdeJson.Pretty(root), "json", CountTextFields(root), root);
     }
 
     private static StructuredResult ParseJsonl(byte[] data)
     {
-        string text = Encoding.UTF8.GetString(StripBom(data).Span);
-        var meta = new Dictionary<string, string>(StringComparer.Ordinal);
-        var textFields = new List<string>();
-        var flattened = new List<string>();
-        var docs = new List<JsonDocument>();
-        try
+        // One array of the lines, so each record is an item of it.
+        using var joined = new MemoryStream(data.Length + 2);
+        joined.WriteByte((byte)'[');
+        int number = 0;
+        for (int start = 0; start < data.Length;)
         {
-            foreach (var rawLine in text.Split('\n'))
-            {
-                string trimmed = rawLine.Trim();
-                if (trimmed.Length == 0) continue;
-                var doc = JsonDocument.Parse(trimmed);
-                docs.Add(doc);
-                var path = new StringBuilder();
-                ExtractFromJson(doc.RootElement, path, meta, textFields, flattened);
-            }
-
-            string content;
-            if (docs.Count == 0)
-            {
-                content = "[]";
-            }
-            else
-            {
-                var sb = new StringBuilder();
-                sb.Append('[');
-                for (int i = 0; i < docs.Count; i++)
-                {
-                    sb.Append('\n');
-                    SerdeJson.Indent(sb, 1);
-                    SerdeJson.WriteValue(docs[i].RootElement, sb, 1);
-                    if (i < docs.Count - 1) sb.Append(',');
-                }
-                sb.Append("\n]");
-                content = sb.ToString();
-            }
-            // JSONL's natural shape is a top-level array; keep it parsed so the structure
-            // builder can give each record its own section instead of one opaque code block.
-            var arrayRoot = JsonDocument.Parse(content).RootElement.Clone();
-            return new StructuredResult(content, "jsonl", meta, textFields, arrayRoot, flattened);
+            Cancel.Every(number, 0x3FF);
+            number++;
+            int length = data.AsSpan(start).IndexOf((byte)'\n');
+            if (length < 0) length = data.Length - start;
+            var line = data.AsMemory(start, length).Trim(" \t\r\n"u8);
+            start += length + 1;
+            if (line.Length == 0) continue;
+            try { using var record = JsonDocument.Parse(line, JsonOptions); }
+            catch (JsonException e) { throw new JsonException($"Failed to parse JSONL line {number}: {e.Message}", e); }
+            if (joined.Length > 1) joined.WriteByte((byte)',');
+            joined.Write(line.Span);
         }
-        finally
-        {
-            foreach (var d in docs) d.Dispose();
-        }
+        joined.WriteByte((byte)']');
+        using var doc = JsonDocument.Parse(joined.GetBuffer().AsMemory(0, (int)joined.Length), new JsonDocumentOptions { MaxDepth = 129 });
+        var root = doc.RootElement.Clone();
+        return new StructuredResult("[]", "jsonl", CountTextFields(root), root);
     }
 
     private static StructuredResult ParseYaml(byte[] data)
     {
-        string text = Encoding.UTF8.GetString(StripBom(data).Span);
-        var value = YamlParser.Parse(text);
-        var meta = new Dictionary<string, string>(StringComparer.Ordinal);
-        var textFields = new List<string>();
-        var flattened = new List<string>();
-        var path = new StringBuilder();
-        ExtractFromNode(value, path, meta, textFields, flattened, serdeNumbers: true);
-        return new StructuredResult(text, "yaml", meta, textFields, ToElement(value), flattened);
+        string text = StrictUtf8(data, "YAML");
+        var root = ToElement(YamlParser.Parse(text));
+        return new StructuredResult(text, "yaml", CountTextFields(root), root);
     }
 
     private static StructuredResult ParseToml(byte[] data)
     {
-        string text = Encoding.UTF8.GetString(StripBom(data).Span);
-        var value = TomlParser.Parse(text);
-        var meta = new Dictionary<string, string>(StringComparer.Ordinal);
-        var textFields = new List<string>();
-        var flattened = new List<string>();
-        var path = new StringBuilder();
-        ExtractFromNode(value, path, meta, textFields, flattened, serdeNumbers: false);
-        return new StructuredResult(text, "toml", meta, textFields, ToElement(value), flattened);
+        string text = StrictUtf8(data, "TOML");
+        var root = ToElement(TomlParser.Parse(text));
+        return new StructuredResult(text, "toml", CountTextFields(root), root);
     }
 
-    // ── metadata walks ──────────────────────────────────────────────────────
+    private static string StrictUtf8(byte[] data, string format)
+    {
+        try { return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(data); }
+        catch (DecoderFallbackException e) { throw new FormatException($"Invalid UTF-8 in {format}: {e.Message}", e); }
+    }
 
-    /// <summary>Walk a JSON value, collecting <c>path: value</c> lines for every scalar leaf
-    /// into <paramref name="flattened"/> and recording text-field paths in the metadata map.
-    /// Null leaves and blank strings contribute nothing.</summary>
-    private static void ExtractFromJson(JsonElement value, StringBuilder path,
-        Dictionary<string, string> meta, List<string> textFields, List<string> flattened)
+    /// <summary>A parsed YAML or TOML value in the shape the structure builder walks.</summary>
+    private static JsonElement ToElement(JsonNode? node) =>
+        JsonSerializer.SerializeToElement(node, new JsonSerializerOptions { MaxDepth = 256 });
+
+    /// <summary>Whether the builder writes the value from its parts, so its text is not needed.</summary>
+    private static bool IsWalked(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object || root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0;
+
+    /// <summary>How many non-blank strings stand under a key that names text.</summary>
+    private static int CountTextFields(JsonElement value) => CountTextFields(value, "");
+
+    private static int CountTextFields(JsonElement value, string key)
     {
         Cancel.ThrowIfRequested();
+        int count = 0;
         switch (value.ValueKind)
         {
             case JsonValueKind.Object:
-                foreach (var prop in value.EnumerateObject())
-                {
-                    int baseLen = path.Length;
-                    if (path.Length > 0) path.Append('.');
-                    path.Append(prop.Name);
-                    ExtractFromJson(prop.Value, path, meta, textFields, flattened);
-                    path.Length = baseLen;
-                }
-                break;
+                foreach (var property in value.EnumerateObject()) count += CountTextFields(property.Value, property.Name);
+                return count;
             case JsonValueKind.Array:
-                int i = 0;
-                foreach (var item in value.EnumerateArray())
-                {
-                    int baseLen = path.Length;
-                    if (path.Length == 0) { path.Append("item_"); path.Append(i); }
-                    else { path.Append('['); path.Append(i); path.Append(']'); }
-                    ExtractFromJson(item, path, meta, textFields, flattened);
-                    path.Length = baseLen;
-                    i++;
-                }
-                break;
+                foreach (var item in value.EnumerateArray()) count += CountTextFields(item, key);
+                return count;
             case JsonValueKind.String:
-                string s = value.GetString()!;
-                if (s.Trim().Length > 0)
-                {
-                    string key = path.ToString();
-                    flattened.Add($"{key}: {s}");
-                    if (IsTextField(key)) { meta[key] = s; textFields.Add(key); }
-                }
-                break;
-            case JsonValueKind.Number:
-                flattened.Add($"{path}: {SerdeJson.Compact(value)}");
-                break;
-            case JsonValueKind.True:
-                flattened.Add($"{path}: true");
-                break;
-            case JsonValueKind.False:
-                flattened.Add($"{path}: false");
-                break;
-        }
-    }
-
-    // Walk over the JsonNode trees produced by the YAML/TOML parsers.
-    /// <summary>YAML/TOML counterpart of <see cref="ExtractFromJson"/>.</summary>
-    /// <summary>The key a TOML datetime is carried under once it becomes JSON.</summary>
-    private const string TomlDatetimeKey = "$__toml_private_datetime";
-
-    /// <summary>
-    /// A number as the flattened view prints it.
-    /// </summary>
-    /// <remarks>
-    /// The flattened view is built from the parsed value rather than its JSON rendering, and a
-    /// float there prints without a forced decimal point: 80.0 is "80". The JSON rendering keeps
-    /// the point, because there it is what distinguishes a float from an integer. An integer
-    /// lexeme is printed verbatim so a value too large for a double stays exact.
-    /// </remarks>
-    private static string DisplayNumber(JsonValue value, bool serdeNumbers)
-    {
-        string raw = value.ToJsonString();
-        if (raw.IndexOfAny(new[] { '.', 'e', 'E' }) < 0) return raw;
-        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)) return raw;
-        // Which spelling depends on the value the flattener was handed. YAML is deserialized into
-        // a `serde_json::Value` first, so its floats print serde's way — always with a fractional
-        // part, `397.0`. TOML is flattened from `toml::Value` directly, and a `toml::Value::Float`
-        // prints through Rust's own `Display for f64`, which drops the trailing `.0`.
-        return serdeNumbers ? SerdeFloat.Format(d) : d.ToString("R", CultureInfo.InvariantCulture);
-    }
-
-    private static void ExtractFromNode(JsonNode? value, StringBuilder path,
-        Dictionary<string, string> meta, List<string> textFields, List<string> flattened, bool serdeNumbers)
-    {
-        Cancel.ThrowIfRequested();
-        switch (value)
-        {
-            case JsonObject obj:
-                // A TOML datetime is carried as a one-entry table under a reserved key so the
-                // JSON rendering can tell it from a string. The flattened view is built from the
-                // parsed value, where it is simply a datetime, so the wrapper is not part of its
-                // path.
-                if (obj.Count == 1 && obj.First().Key == TomlDatetimeKey)
-                {
-                    ExtractFromNode(obj.First().Value, path, meta, textFields, flattened, serdeNumbers);
-                    break;
-                }
-                foreach (var kv in obj)
-                {
-                    int baseLen = path.Length;
-                    if (path.Length > 0) path.Append('.');
-                    path.Append(kv.Key);
-                    ExtractFromNode(kv.Value, path, meta, textFields, flattened, serdeNumbers);
-                    path.Length = baseLen;
-                }
-                break;
-            case JsonArray arr:
-                for (int i = 0; i < arr.Count; i++)
-                {
-                    int baseLen = path.Length;
-                    if (path.Length == 0) { path.Append("item_"); path.Append(i); }
-                    else { path.Append('['); path.Append(i); path.Append(']'); }
-                    ExtractFromNode(arr[i], path, meta, textFields, flattened, serdeNumbers);
-                    path.Length = baseLen;
-                }
-                break;
-            case JsonValue jv:
-                switch (jv.GetValueKind())
-                {
-                    case JsonValueKind.String:
-                        string s = jv.GetValue<string>();
-                        if (s.Trim().Length > 0)
-                        {
-                            string key = path.ToString();
-                            flattened.Add($"{key}: {s}");
-                            if (IsTextField(key)) { meta[key] = s; textFields.Add(key); }
-                        }
-                        break;
-                    case JsonValueKind.Number:
-                        flattened.Add($"{path}: {DisplayNumber(jv, serdeNumbers)}");
-                        break;
-                    case JsonValueKind.True:
-                        flattened.Add($"{path}: true");
-                        break;
-                    case JsonValueKind.False:
-                        flattened.Add($"{path}: false");
-                        break;
-                }
-                break;
+                // Read whether or not it counts: this is where a string that is not Unicode is noticed.
+                return !string.IsNullOrWhiteSpace(value.GetString()) && IsTextField(key) ? 1 : 0;
+            default:
+                return 0;
         }
     }
 
     private static bool IsTextField(string key)
     {
-        int dot = key.LastIndexOf('.');
-        string leaf = dot >= 0 ? key[(dot + 1)..] : key;
+        string leaf = key[(key.LastIndexOf('.') + 1)..];
         int bracket = leaf.IndexOf('[');
         if (bracket >= 0) leaf = leaf[..bracket];
         return TextFieldKeywords.Contains(leaf.ToLowerInvariant());
     }
 
-    private static ReadOnlyMemory<byte> StripBom(byte[] data) =>
-        data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
-            ? data.AsMemory(3)
-            : data;
-
-    private readonly record struct StructuredResult(
-        string Content, string Format, Dictionary<string, string> Metadata,
-        List<string> TextFields, JsonElement? JsonRoot, List<string> Flattened);
+    private readonly record struct StructuredResult(string Content, string Format, int TextFieldCount, JsonElement? JsonRoot);
 }
 
 /// <summary>

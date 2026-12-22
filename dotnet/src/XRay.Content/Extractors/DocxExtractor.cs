@@ -4,6 +4,7 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
 using XRay.Content.Internal.Ooxml;
+using XRay.Content.Rendering;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -12,13 +13,13 @@ namespace XRay.Content.Extractors;
 /// Word document extractor. Ports `extractors/docx.rs` `build_internal_document` over a
 /// DOCX parsed by <see cref="DocxReader"/>: emits headings/paragraphs/lists/tables/images and
 /// header/footer/footnote layers, plus core/app/custom metadata (<see cref="DocxMetadata"/>).
-/// Math (OMML→LaTeX) is not converted.
 /// </summary>
 public sealed class DocxExtractor : IExtractor
 {
     public IEnumerable<string> SupportedMimeTypes => new[]
     {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/docx",
         "application/vnd.ms-word.document.macroEnabled.12",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
         "application/vnd.ms-word.template.macroEnabled.12",
@@ -26,216 +27,342 @@ public sealed class DocxExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var pkg = new OoxmlPackage(content);
-        var doc = DocxReader.Parse(pkg);
+        using var pkg = new OoxmlPackage(content, config.SecurityLimits);
+        var doc = DocxReader.Parse(pkg, SecurityBudget.FromConfig(config));
         var internalDoc = BuildInternalDocument(doc);
         PopulateImages(doc, internalDoc);
         // Relationship targets are `word/`-relative ("media/image1.png"), which is the shape
         // `SourcePath` carries; the package wants the part name.
         OcrImageSource.AttachBytes(internalDoc, config, path =>
-            pkg.ReadBytes(path.StartsWith('/') ? path[1..] : "word/" + path));
+            PathSafety.ResolveContainerEntry("word", path) is { } part ? pkg.ReadBytes(part) : null);
         internalDoc.MimeType = mimeType;
         internalDoc.Metadata = BuildMetadata(pkg);
-        SetPageStructure(doc, internalDoc.Metadata);
+        internalDoc.ProcessingWarnings.AddRange(doc.Warnings);
+        SetPages(doc, internalDoc);
         return internalDoc;
     }
 
     // ── build_internal_document (docx.rs) ──────────────────────────────────────
-    private static InternalDocument BuildInternalDocument(DocxDocument doc)
+    private static InternalDocument BuildInternalDocument(DocxDocument doc) => new BodyBuilder(doc).Build();
+
+    /// <summary>Turns the parsed document into elements. Ports <c>build_internal_document</c>.</summary>
+    private sealed class BodyBuilder(DocxDocument doc)
     {
-        var b = new InternalDocumentBuilder("docx");
+        private readonly InternalDocumentBuilder _builder = new("docx");
+        private uint _page = 1;
 
-        long? currentListNumId = null;
-        bool currentListOrdered = false;
-        long currentNesting = 0;
-        long openListCount = 0;
+        // The list open now: Word restates list and level on each paragraph, and never closes one.
+        private long? _listId;
+        private long _listLevel;
+        private long _openLists;
 
-        void CloseLists()
+        // A table of contents precedes the headings it points at, so links wait for the whole body.
+        private readonly Dictionary<string, uint> _bookmarks = new(StringComparer.Ordinal);
+        private readonly List<(uint Source, string Bookmark, RelationshipKind Kind)> _bookmarkLinks = new();
+        private readonly Dictionary<uint, string> _listLabels = new();
+
+        public InternalDocument Build()
         {
-            if (currentListNumId is not null)
+            uint drawingIndex = 0;
+            foreach (var element in doc.Elements)
             {
-                for (long i = 0; i < openListCount; i++) b.EndList();
-                currentListNumId = null;
-                openListCount = 0;
+                Cancel.ThrowIfRequested();
+                switch (element.Kind)
+                {
+                    case DocElementKind.Paragraph: AddParagraph(element.Paragraph!); break;
+                    case DocElementKind.Table: AddTable(element.Table!); break;
+                    case DocElementKind.Drawing: AddDrawing(element.Drawing!, drawingIndex++); break;
+                    case DocElementKind.PageBreak:
+                        _builder.PushPageBreak(_page);
+                        _page++;
+                        break;
+                }
+            }
+            CloseLists();
+
+            // Word stores first-page, even-page and default variants as separate parts, often copies of
+            // each other: each distinct text is written once, after the body.
+            AddHeaderFooters(doc.ActiveHeaders, ContentLayer.Header);
+            AddHeaderFooters(doc.ActiveFooters, ContentLayer.Footer);
+
+            foreach (var note in doc.Footnotes)
+                AddDefinition(note, new DocxNoteRef(note.Id, false).Key, _builder.PushFootnoteDefinition);
+            foreach (var note in doc.Endnotes)
+                AddDefinition(note, new DocxNoteRef(note.Id, true).Key, _builder.PushFootnoteDefinition);
+            // A comment has the same shape as a footnote (a marker in the body and a definition
+            // elsewhere), but a reader needs to tell a reviewer's remark from an authored note, so it
+            // gets its own kind.
+            foreach (var comment in doc.Comments)
+                AddDefinition(comment, "cmt" + comment.Id, _builder.PushCommentDefinition);
+
+            // The runs of one link share its bookmark, so a pair arrives once per run.
+            foreach (var (source, bookmark, kind) in _bookmarkLinks.Distinct())
+                _builder.PushRelationship(
+                    source,
+                    _bookmarks.TryGetValue(bookmark, out uint target)
+                        ? RelationshipTarget.FromIndex(target)
+                        : RelationshipTarget.FromKey(bookmark),
+                    kind);
+
+            var result = _builder.Build();
+            AttachListLabels(result);
+            return result;
+        }
+
+        private void CloseLists()
+        {
+            for (; _openLists > 0; _openLists--) _builder.EndList();
+            _listId = null;
+        }
+
+        private void AddParagraph(DocxParagraph para)
+        {
+            var (text, annotations, formulas) = CollectRuns(para.Runs);
+            if (text.Length == 0 && formulas.Count == 0)
+            {
+                CloseLists();
+                // References with no text of their own follow the block before them.
+                AddNoteRefs(para.NoteRefs);
+                return;
+            }
+
+            bool hasText = text.AsSpan().Trim().Length > 0;
+            byte? headingLevel = DocxReader.ResolveHeadingLevel(para.StyleId);
+            uint? index = null;
+            bool formulasLast = false;
+            if (headingLevel is { } level)
+            {
+                CloseLists();
+                if (hasText)
+                {
+                    index = AddHeading(para, level, text, annotations);
+                    // References join the block before them, so the equations of a heading come after.
+                    formulasLast = true;
+                }
+                else index = AddFormulas(formulas);
+            }
+            else if (IsQuoteStyle(para.StyleId))
+            {
+                CloseLists();
+                _builder.PushQuoteStart();
+                index = AddFormulas(formulas);
+                if (hasText) index = _builder.PushParagraph(text, annotations, _page, null);
+                _builder.PushQuoteEnd();
+            }
+            else if (para.NumId is { } listId)
+            {
+                index = AddFormulas(formulas);
+                if (hasText) index = AddListItem(para, listId, text, annotations);
+            }
+            else
+            {
+                CloseLists();
+                index = AddFormulas(formulas);
+                if (hasText) index = _builder.PushParagraph(text, annotations, _page, null);
+            }
+
+            if (index is { } element)
+            {
+                Describe(element, para);
+                AddLinks(element, para);
+            }
+            AddNoteRefs(para.NoteRefs);
+            foreach (var commentId in ScanMarkers(text, "[cmt:"))
+                if (commentId.Length > 0) _builder.PushCommentRef(commentId, "cmt" + commentId, _page);
+            if (formulasLast) AddFormulas(formulas);
+        }
+
+        private uint AddHeading(DocxParagraph para, byte level, string text, List<TextAnnotation> annotations)
+        {
+            uint heading = _builder.PushHeading(level, text, _page, null);
+            if (annotations.Count > 0) _builder.SetAnnotations(heading, annotations);
+            if (para.ListLabel is { } label) _builder.SetListItemSourceLabel(heading, label);
+            // Word has nine heading levels and Markdown six.
+            if (level == 6 && DocxReader.ResolveOutlineLevel(para.StyleId) is >= 6 and <= 8 and var outline)
+                _builder.SetAttribute(heading, InternalElement.SourceHeadingLevelAttribute,
+                    (outline + 1).ToString(CultureInfo.InvariantCulture));
+            return heading;
+        }
+
+        private uint AddListItem(DocxParagraph para, long listId, string text, List<TextAnnotation> annotations)
+        {
+            long level = para.NumLevel ?? 0;
+            bool isOrdered = doc.NumberingOrdered.TryGetValue((listId, level), out var ordered) && ordered;
+            if (_listId != listId)
+            {
+                CloseLists();
+                _builder.PushList(isOrdered);
+                _listId = listId;
+                _openLists = 1;
+            }
+            else if (level > _listLevel)
+            {
+                for (long i = _listLevel; i < level; i++, _openLists++) _builder.PushList(isOrdered);
+            }
+            else
+            {
+                for (long i = level; i < _listLevel && _openLists > 0; i++, _openLists--) _builder.EndList();
+            }
+            _listLevel = level;
+
+            uint item = _builder.PushListItem(text, isOrdered, annotations, _page, null);
+            if (para.ListLabel is { } label) _listLabels[item] = label;
+            return item;
+        }
+
+        /// <summary>
+        /// Attach the label Word paints to each list item, except a plain <c>N.</c> on the Nth item of
+        /// its list, which is what a renderer writes anyway (<c>attach_word_list_labels</c>).
+        /// </summary>
+        private void AttachListLabels(InternalDocument document)
+        {
+            var positions = new Stack<int>();
+            for (int i = 0; i < document.Elements.Count; i++)
+            {
+                var element = document.Elements[i];
+                switch (element.Kind.Tag)
+                {
+                    case ElementKindTag.ListStart: positions.Push(0); break;
+                    case ElementKindTag.ListEnd: positions.TryPop(out _); break;
+                    case ElementKindTag.ListItem:
+                        int? position = positions.TryPop(out int before) ? before + 1 : null;
+                        if (position is { } counted) positions.Push(counted);
+                        if (!_listLabels.TryGetValue((uint)i, out var label)) break;
+                        if (!element.Kind.Ordered || label != $"{position}.") element.SetListItemSourceLabel(label);
+                        break;
+                }
             }
         }
 
-        uint drawingIndex = 0;
-        foreach (var el in doc.Elements)
+        /// <summary>Emit display equations. Returns the first one's index.</summary>
+        private uint? AddFormulas(List<string> formulas)
         {
-            switch (el.Kind)
+            uint? first = null;
+            foreach (var formula in formulas)
             {
-                case DocElementKind.Paragraph:
-                {
-                    var para = el.Paragraph!;
-                    string text = CollectText(para.Runs);
-                    var annotations = CollectRunAnnotations(para.Runs);
-                    var mathFormulas = CollectMathFormulas(para.Runs);
-                    if (text.Length == 0 && mathFormulas.Count == 0) { CloseLists(); continue; }
-
-                    byte? headingLevel = DocxReader.ResolveHeadingLevel(para.StyleId);
-                    bool isQuote = IsQuoteStyle(para.StyleId);
-
-                    uint? elementIdx = null;
-                    if (headingLevel is { } level)
-                    {
-                        // Headings do not emit standalone math formulas (matches Rust).
-                        CloseLists();
-                        string headingText = text.Length == 0 ? RunsToMarkdown(para.Runs) : text;
-                        uint headingIdx = b.PushHeading(level, headingText, null, null);
-                        if (annotations.Count > 0) b.SetAnnotations(headingIdx, annotations);
-                        elementIdx = headingIdx;
-                    }
-                    else if (isQuote)
-                    {
-                        CloseLists();
-                        foreach (var f in mathFormulas) b.PushFormula(f, null, null);
-                        if (text.Length != 0)
-                        {
-                            b.PushQuoteStart();
-                            elementIdx = b.PushParagraph(text, annotations, null, null);
-                            b.PushQuoteEnd();
-                        }
-                    }
-                    else if (para.NumId is { } nid)
-                    {
-                        foreach (var f in mathFormulas) b.PushFormula(f, null, null);
-                        if (text.Length != 0)
-                        {
-                            long nlvl = para.NumLevel ?? 0;
-                            bool isOrdered = doc.NumberingOrdered.TryGetValue((nid, nlvl), out var ord) && ord;
-                            if (currentListNumId != nid)
-                            {
-                                if (currentListNumId is not null)
-                                    for (long i = 0; i < openListCount; i++) b.EndList();
-                                b.PushList(isOrdered);
-                                currentListNumId = nid;
-                                currentListOrdered = isOrdered;
-                                currentNesting = nlvl;
-                                openListCount = 1;
-                            }
-                            else if (nlvl > currentNesting)
-                            {
-                                for (long i = 0; i < nlvl - currentNesting; i++) { b.PushList(isOrdered); openListCount++; }
-                                currentNesting = nlvl;
-                            }
-                            else if (nlvl < currentNesting)
-                            {
-                                for (long i = 0; i < currentNesting - nlvl; i++) { b.EndList(); openListCount = Math.Max(0, openListCount - 1); }
-                                currentNesting = nlvl;
-                            }
-                            elementIdx = b.PushListItem(text, currentListOrdered, annotations, null, null);
-                        }
-                    }
-                    else
-                    {
-                        CloseLists();
-                        foreach (var f in mathFormulas) b.PushFormula(f, null, null);
-                        if (text.Length != 0) elementIdx = b.PushParagraph(text, annotations, null, null);
-                    }
-
-                    if (elementIdx is { } sourceIdx)
-                    {
-                        foreach (var run in para.Runs)
-                        {
-                            if (run.MathLatex is not null || run.Text.Length == 0) continue;
-                            if (run.HyperlinkUrl is not { } url) continue;
-                            if (url.StartsWith('#'))
-                                b.PushRelationship(
-                                    sourceIdx,
-                                    RelationshipTarget.FromKey(url.TrimStart('#')),
-                                    RelationshipKind.InternalLink);
-                            b.PushUri(new ExtractedUri { Url = url, Label = run.Text, Kind = UriKind.Hyperlink });
-                        }
-
-                        // Footnote and endnote markers were written into the run text as `[^N]`
-                        // when the reference was walked; the definitions live in a separate part,
-                        // so the reference elements are recovered by scanning the assembled text.
-                        foreach (var refId in ScanMarkers(text, "[^"))
-                        {
-                            if (refId.Length == 0 || !refId.All(char.IsAsciiDigit)) continue;
-                            b.PushFootnoteRef(refId, $"fn{refId}", null);
-                        }
-
-                        // Comment markers (`[cmt:N]`) work the same way, but get their own element
-                        // kind so a consumer can tell a reviewer comment from an authored footnote.
-                        foreach (var commentId in ScanMarkers(text, "[cmt:"))
-                        {
-                            if (commentId.Length == 0) continue;
-                            b.PushCommentRef(commentId, $"cmt{commentId}", null);
-                        }
-                    }
-                    break;
-                }
-                case DocElementKind.Table:
-                {
-                    CloseLists();
-                    var table = el.Table!;
-                    if (!string.IsNullOrEmpty(table.Caption))
-                        b.PushParagraph(table.Caption!, new(), null, null);
-                    var cells = BuildTableCells(table);
-                    if (cells.Count > 0) b.PushTableFromCells(cells, null, null);
-                    break;
-                }
-                case DocElementKind.Drawing:
-                {
-                    var draw = el.Drawing!;
-                    uint idx = drawingIndex++;
-                    // A text box contributes one paragraph carrying all of its lines: its inner
-                    // `w:p` elements are layout, not document structure, so they must not become
-                    // headings or list items of their own.
-                    if (draw.TextBoxContent is { } boxText && boxText.Trim().Length != 0)
-                    {
-                        CloseLists();
-                        b.PushParagraph(boxText, new(), null, null);
-                    }
-                    if (draw.ImageRid is null) break; // textbox shapes etc.
-                    CloseLists();
-                    var elem = InternalElement.TextElement(ElementKind.Image(idx), draw.Description ?? "", 0);
-                    b.PushElement(elem);
-                    break;
-                }
-                case DocElementKind.PageBreak:
-                    break;
+                uint index = _builder.PushFormula(formula, _page, null);
+                first ??= index;
             }
-        }
-        CloseLists();
-
-        // Headers / footers
-        foreach (var hf in doc.Headers)
-        {
-            string text = string.Join("\n", hf.Select(p => RunsToMarkdown(p.Runs)));
-            if (text.Length > 0) { uint idx = b.PushParagraph(text, new(), null, null); b.SetLayer(idx, ContentLayer.Header); }
-        }
-        foreach (var hf in doc.Footers)
-        {
-            string text = string.Join("\n", hf.Select(p => RunsToMarkdown(p.Runs)));
-            if (text.Length > 0) { uint idx = b.PushParagraph(text, new(), null, null); b.SetLayer(idx, ContentLayer.Footer); }
+            return first;
         }
 
-        // Footnotes + endnotes
-        foreach (var note in doc.Footnotes.Concat(doc.Endnotes))
+        private void Describe(uint element, DocxParagraph para)
         {
-            string text = string.Join(" ", note.Paragraphs.Select(p => RunsToMarkdown(p.Runs)));
-            if (text.Length > 0)
+            if (DocxReader.ResolveStyleName(para.StyleId) is { } styleName)
+                _builder.SetAttribute(element, InternalElement.StyleNameAttribute, styleName);
+            if (para.InTableOfContents) _builder.SetAttribute(element, InternalElement.TocEntryAttribute, "true");
+            foreach (var bookmark in para.Bookmarks ?? new()) _bookmarks.TryAdd(bookmark, element);
+        }
+
+        private void AddLinks(uint element, DocxParagraph para)
+        {
+            for (int i = 0; i < para.Runs.Count; i++)
             {
-                uint idx = b.PushFootnoteDefinition(text, $"fn{note.Id}", null);
-                b.SetLayer(idx, ContentLayer.Footnote);
+                var run = para.Runs[i];
+                if (run.MathLatex is not null || run.Text.Length == 0 || run.HyperlinkUrl is not { } url) continue;
+
+                if (url.StartsWith('#'))
+                    _bookmarkLinks.Add((element, url[1..],
+                        para.InTableOfContents ? RelationshipKind.TocEntry : RelationshipKind.InternalLink));
+                // A link of several runs is labelled with all of them, at its first run.
+                string label = run.Text;
+                if (para.LinkRanges?.FirstOrDefault(range => range.Start == i) is { End: > 0 } link)
+                    label = string.Concat(para.Runs.Take(link.End).Skip(link.Start).Select(r => r.Text));
+                _builder.PushUri(new ExtractedUri { Url = url, Label = label, Kind = UriKind.Hyperlink });
             }
         }
 
-        // A comment has the same shape as a footnote — a marker in the body and a definition
-        // elsewhere — but a reader needs to tell a reviewer's remark from an authored note, so it
-        // gets its own kind rather than sharing the footnote's.
-        foreach (var comment in doc.Comments)
+        private void AddNoteRefs(List<DocxNoteRef>? refs)
         {
-            string text = string.Join(" ", comment.Paragraphs.Select(p => RunsToMarkdown(p.Runs)));
-            if (text.Length == 0) continue;
-            uint idx = b.PushCommentDefinition(text, $"cmt{comment.Id}", null);
-            b.SetLayer(idx, ContentLayer.Footnote);
+            foreach (var note in refs ?? new()) _builder.PushFootnoteRef(note.Id, note.Key, _page);
         }
 
-        return b.Build();
+        private void AddTable(DocxTable table)
+        {
+            CloseLists();
+            if (!string.IsNullOrEmpty(table.Caption)) _builder.PushParagraph(table.Caption!, new(), _page, null);
+            if (DocxTables.Convert(table) is { } converted)
+            {
+                uint index = _builder.PushTable(converted, _page, null);
+                converted.PageNumber = _page;
+                // The cells hold Markdown (links, emphasis); plain output takes the same grid as text.
+                _builder.SetAttribute(index, InternalElement.PlainTextAttribute, RenderCommon.RenderTablePlain(
+                    DocxTables.Grid(table, p => DocxRuns.ToText(p.Runs, delimitMath: true, withNoteMarkers: false))));
+            }
+            AddNoteRefs(table.NoteRefs);
+        }
+
+        private void AddDrawing(DocxDrawing drawing, uint index)
+        {
+            // A drawn shape has no picture, so no image element carries its description; what the
+            // author wrote about it is a paragraph in its place. A text box is one paragraph too: its
+            // inner paragraphs are layout and must not become headings or list items.
+            string? description = drawing.ImageRid is null && drawing.HasDescription
+                && drawing.Description!.Any(char.IsLetterOrDigit) ? drawing.Description : null;
+            foreach (var text in new[] { description, drawing.TextBoxContent })
+            {
+                if (string.IsNullOrWhiteSpace(text)) continue;
+                CloseLists();
+                _builder.PushParagraph(text, new(), _page, null);
+            }
+            if (drawing.ImageRid is null) return;
+
+            CloseLists();
+            var element = InternalElement.TextElement(ElementKind.Image(index), drawing.Description ?? "", 0);
+            element.Page = _page;
+            element.Bbox = AnchorBox(drawing);
+            if (doc.ImageRelationships.TryGetValue(drawing.ImageRid, out var path)) element.SetAttribute("image_uri", path);
+            if (drawing.Extent is { } extent)
+            {
+                element.SetAttribute("width_inches", (extent.Cx / 914_400.0).ToString("F2", CultureInfo.InvariantCulture));
+                element.SetAttribute("height_inches", (extent.Cy / 914_400.0).ToString("F2", CultureInfo.InvariantCulture));
+            }
+            // Without a description the image carries only its shape name ("Picture 1"), which is not
+            // document text.
+            if (!drawing.HasDescription) element.SetAttribute(InternalElement.ImageReferenceAttribute, "true");
+            _builder.PushElement(element);
+        }
+
+        private static BoundingBox? AnchorBox(DocxDrawing drawing)
+        {
+            const double EmuPerPoint = 914_400.0 / 72.0;
+            if (drawing.Offset is not { } at) return null;
+            var (cx, cy) = drawing.Extent ?? (0, 0);
+            if (at is (0, 0) && cx == 0 && cy == 0) return null;
+            return new BoundingBox
+            {
+                X0 = at.X / EmuPerPoint,
+                Y0 = at.Y / EmuPerPoint,
+                X1 = ((double)at.X + cx) / EmuPerPoint,
+                Y1 = ((double)at.Y + cy) / EmuPerPoint,
+            };
+        }
+
+        private void AddHeaderFooters(List<DocxHeaderFooter> parts, ContentLayer layer)
+        {
+            var written = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var part in parts)
+            {
+                var (text, annotations) = DocxRuns.JoinMarkdown(part.Paragraphs, "\n");
+                if (text.Length > 0 && written.Add("p:" + text))
+                    _builder.SetLayer(_builder.PushParagraph(text, annotations, null, null), layer);
+                foreach (var table in part.Tables)
+                {
+                    if (DocxTables.Convert(table) is not { } converted) continue;
+                    if (!written.Add("t:" + JsonSerializer.Serialize(converted.Cells))) continue;
+                    _builder.SetLayer(_builder.PushTable(converted, null, null), layer);
+                }
+            }
+        }
+
+        private void AddDefinition(DocxNote note, string key, Func<string, string, uint?, uint> push)
+        {
+            var (text, annotations) = DocxRuns.JoinMarkdown(note.Paragraphs, " ");
+            if (text.Length == 0) return;
+            uint index = push(text, key, null);
+            if (annotations.Count > 0) _builder.SetAnnotations(index, annotations);
+            _builder.SetLayer(index, ContentLayer.Footnote);
+        }
     }
 
     /// <summary>Build one <see cref="ExtractedImage"/> per drawing (index = image_index) so the
@@ -293,40 +420,56 @@ public sealed class DocxExtractor : IExtractor
         return pages;
     }
 
-    // ── page structure (metadata.pages) via to_plain_text form-feed boundaries ──
-    private static void SetPageStructure(DocxDocument doc, Metadata meta)
+    // ── pages, from the form feeds of the plain text ───────────────────────────
+    /// <summary>Set <c>metadata.pages</c> and one <see cref="PageContent"/> per page.</summary>
+    private static void SetPages(DocxDocument doc, InternalDocument result)
     {
         string text = BuildPlainText(doc);
-        var bytes = Encoding.UTF8.GetBytes(text);
-        var bounds = new List<(int Start, int End, uint Page)>();
-        int start = 0; uint page = 1;
-        for (int i = 0; i < bytes.Length; i++)
-        {
-            if (bytes[i] == 0x0c) { bounds.Add((start, i, page)); start = i + 1; page++; }
-        }
-        bounds.Add((start, bytes.Length, page));
-        if (bounds.Count <= 1) return;
+        var boundaries = new List<object>();
+        var infos = new List<object>();
+        result.PrebuiltPages = new();
+        result.RenderPrebuiltPages = true;
 
-        meta.Pages = new PageStructure
+        uint page = 1;
+        int byteStart = 0;
+        foreach (string content in text.Split('\f'))
         {
-            TotalCount = (uint)bounds.Count,
+            Cancel.ThrowIfRequested();
+            int byteEnd = byteStart + Encoding.UTF8.GetByteCount(content);
+            boundaries.Add(new BoundaryDto(byteStart, byteEnd, page));
+            infos.Add(new PageInfoDto(page));
+            byteStart = byteEnd + 1;
+
+            var tables = result.Tables.Where(table => table.PageNumber == page).ToList();
+            var images = result.Images.Where(image => image.PageNumber == page).Select(image => image.ImageIndex).ToList();
+            result.PrebuiltPages.Add(new PageContent
+            {
+                PageNumber = page,
+                Content = TrimBlankLines(content),
+                Tables = tables,
+                ImageIndices = images,
+                IsBlank = content.Where(c => !char.IsWhiteSpace(c)).Take(3).Count() < 3 && tables.Count == 0 && images.Count == 0,
+            });
+            page++;
+        }
+        if (infos.Count == 1 && text.Length == 0) return;
+
+        result.Metadata.Pages = new PageStructure
+        {
+            TotalCount = (uint)infos.Count,
             UnitType = PageUnitType.Page,
-            Boundaries = bounds.Select(b => (object)new BoundaryDto(b.Start, b.End, b.Page)).ToList(),
-            Pages = bounds.Select(b => (object)new PageInfoDto(b.Page)).ToList(),
+            Boundaries = boundaries,
+            Pages = infos,
         };
     }
 
-    /// <summary>
-    /// Ports <c>Paragraph::to_text</c>: run text with each math run replaced by its LaTeX. This is
-    /// the text the page-boundary offsets are measured against, and unlike
-    /// <see cref="CollectText"/> it counts equations — a document made mostly of formulas would
-    /// otherwise report boundaries far short of its real length.
-    /// </summary>
-    private static string ParagraphPlainText(List<DocxRun> runs)
+    /// <summary>The text without the blank lines around it; the indentation of its first line stays.</summary>
+    private static string TrimBlankLines(string text)
     {
-        var sb = new StringBuilder();
-        foreach (var run in runs) sb.Append(run.MathLatex ?? run.Text);
-        return sb.ToString();
+        string trimmed = text.TrimEnd();
+        int start = trimmed.Length - trimmed.AsSpan().TrimStart().Length;
+        int lineStart = start == 0 ? 0 : trimmed.LastIndexOf('\n', start - 1) + 1;
+        return trimmed[lineStart..];
     }
 
     private sealed record BoundaryDto(int ByteStart, int ByteEnd, uint PageNumber);
@@ -348,17 +491,22 @@ public sealed class DocxExtractor : IExtractor
             switch (el.Kind)
             {
                 case DocElementKind.Paragraph:
-                    var t = ParagraphPlainText(el.Paragraph!.Runs);
-                    if (t.Length > 0) { EnsureBlank(); sb.Append(t); }
+                    var para = el.Paragraph!;
+                    var t = DocxRuns.ToText(para.Runs);
+                    if (t.Length == 0) break;
+                    EnsureBlank();
+                    if (para.ListLabel is { } label && DocxReader.ResolveHeadingLevel(para.StyleId) is not null)
+                        sb.Append(label).Append(' ');
+                    sb.Append(t);
                     break;
                 case DocElementKind.Table:
                     EnsureBlank();
-                    if (!string.IsNullOrEmpty(el.Table!.Caption)) { sb.Append(el.Table.Caption); sb.Append("\n\n"); }
-                    sb.Append(TablePlainText(el.Table));
+                    if (el.Table!.Caption is { } caption) sb.Append(caption).Append("\n\n");
+                    foreach (var row in DocxTables.Grid(el.Table, p => DocxRuns.ToText(p.Runs)))
+                        sb.AppendJoin('\t', row).Append('\n');
                     break;
                 case DocElementKind.Drawing:
-                    var d = el.Drawing!.Description;
-                    if (!string.IsNullOrEmpty(d)) { EnsureBlank(); sb.Append(d); }
+                    if (el.Drawing!.HasDescription) { EnsureBlank(); sb.Append(el.Drawing.Description); }
                     break;
                 case DocElementKind.PageBreak:
                     sb.Append('\f');
@@ -366,34 +514,24 @@ public sealed class DocxExtractor : IExtractor
             }
         }
 
-        AppendNotes(sb, doc.Footnotes);
-        AppendNotes(sb, doc.Endnotes);
+        int nextNumber = doc.NoteNumbers.Count + 1;
+        AppendNotes(sb, doc, doc.Footnotes, isEndnote: false, ref nextNumber);
+        AppendNotes(sb, doc, doc.Endnotes, isEndnote: true, ref nextNumber);
         return sb.ToString().Trim();
     }
 
-    private static void AppendNotes(StringBuilder sb, List<DocxNote> notes)
+    /// <summary>Notes under their reading-order numbers; one nothing refers to is numbered after them.</summary>
+    private static void AppendNotes(StringBuilder sb, DocxDocument doc, List<DocxNote> notes, bool isEndnote, ref int nextNumber)
     {
         if (notes.Count == 0) return;
         sb.Append("\n\n");
         foreach (var note in notes)
         {
-            string text = string.Join(" ", note.Paragraphs.Select(p => ParagraphPlainText(p.Runs)).Where(s => s.Length > 0));
-            if (text.Length > 0) sb.Append($"{note.Id}: {text}\n");
+            string text = string.Join(" ", note.Paragraphs.Select(p => DocxRuns.ToText(p.Runs)));
+            if (text.Length == 0) continue;
+            int number = doc.NoteNumbers.TryGetValue(new DocxNoteRef(note.Id, isEndnote).Key, out int known) ? known : nextNumber++;
+            sb.Append($"{number}: {text}\n");
         }
-    }
-
-    /// <summary>Ports `Table::to_plain_text` → tab-separated cells, over the shared
-    /// <see cref="ToCellGrid"/>.</summary>
-    private static string TablePlainText(DocxTable table)
-    {
-        var cells = ToCellGrid(table, p => ParagraphPlainText(p.Runs));
-        var sb = new StringBuilder();
-        foreach (var row in cells)
-        {
-            for (int i = 0; i < row.Count; i++) { if (i > 0) sb.Append('\t'); sb.Append(row[i]); }
-            sb.Append('\n');
-        }
-        return sb.ToString();
     }
 
     private static bool IsQuoteStyle(string? style)
@@ -421,36 +559,40 @@ public sealed class DocxExtractor : IExtractor
         }
     }
 
-    /// <summary>Plain text: concatenate non-math run text.</summary>
-    private static string CollectText(List<DocxRun> runs)
-    {
-        var sb = new StringBuilder();
-        foreach (var run in runs)
-        {
-            if (run.MathLatex is not null) continue;
-            sb.Append(run.Text);
-        }
-        return sb.ToString();
-    }
-
     /// <summary>
-    /// Collect byte-offset-based formatting annotations for the plain text produced by
-    /// <see cref="CollectText"/>. Ports Rust <c>collect_run_annotations</c>; offsets are UTF-8
-    /// byte offsets, matching the Rust <c>String::len()</c> the renderers expect.
+    /// The text of a paragraph's runs without its note markers, with inline equations in place as
+    /// <c>$latex$</c>, the formatting as annotations, and the display equations, which become elements
+    /// of their own. Ports Rust <c>collect_run_annotations</c>; offsets are UTF-8 byte offsets,
+    /// matching the Rust <c>String::len()</c> the renderers expect.
     /// </summary>
-    private static List<TextAnnotation> CollectRunAnnotations(List<DocxRun> runs)
+    private static (string Text, List<TextAnnotation> Annotations, List<string> Formulas) CollectRuns(List<DocxRun> runs)
     {
+        var text = new StringBuilder();
         var annotations = new List<TextAnnotation>();
+        var formulas = new List<string>();
         uint offset = 0;
 
         foreach (var run in runs)
         {
-            if (run.MathLatex is not null) continue;
-            if (run.Text.Length == 0) continue;
+            if (run.MathLatex is { Length: > 0 } display && run.MathDisplay)
+            {
+                formulas.Add(display);
+                continue;
+            }
+            string runText = run.MathLatex is { } inline
+                ? inline.Length > 0 ? "$" + inline + "$" : ""
+                : DocxRuns.TextWithoutNoteMarkers(run);
+            if (runText.Length == 0) continue;
 
+            text.Append(runText);
             uint start = offset;
-            offset += (uint)Encoding.UTF8.GetByteCount(run.Text);
+            offset += (uint)Encoding.UTF8.GetByteCount(runText);
             uint end = offset;
+            if (run.MathLatex is not null)
+            {
+                annotations.Add(new TextAnnotation { Start = start, End = end, Kind = AnnotationKind.Math(display: false) });
+                continue;
+            }
 
             void Add(AnnotationKind kind) =>
                 annotations.Add(new TextAnnotation { Start = start, End = end, Kind = kind });
@@ -477,7 +619,7 @@ public sealed class DocxExtractor : IExtractor
         }
 
         MergeAdjacentAnnotations(annotations);
-        return annotations;
+        return (text.ToString(), annotations, formulas);
     }
 
     /// <summary>
@@ -551,111 +693,6 @@ public sealed class DocxExtractor : IExtractor
         annotations.Clear();
         annotations.AddRange(merged);
     }
-
-    /// <summary>Non-empty LaTeX strings from math runs, emitted as standalone Formula nodes
-    /// (matches Rust `collect_run_annotations` math_formulas).</summary>
-    private static List<string> CollectMathFormulas(List<DocxRun> runs)
-    {
-        var list = new List<string>();
-        foreach (var run in runs)
-            if (run.MathLatex is { Length: > 0 } latex) list.Add(latex);
-        return list;
-    }
-
-    // ── table cell grid (docx parser `Table::to_cell_grid`) ───────────────────
-    /// <summary>
-    /// Lay a DOCX table out as a rectangular grid, writing a cell that spans several grid
-    /// columns (<c>w:gridSpan</c>) or rows (<c>w:vMerge</c>) <em>once</em>, at its origin, and
-    /// leaving every column and row it covers blank.
-    /// </summary>
-    /// <remarks>
-    /// Ports `Table::to_cell_grid` (xberg-io/xberg#1549). The grid used to clone a spanned
-    /// cell's text into every column it covered, and a <c>w:vMerge</c> continuation then copied
-    /// the row above down over all of them, so a cell merged across 4 columns and 3 rows came
-    /// back 12 times — in the table's cells, its markdown and the document content alike.
-    /// <paramref name="render"/> is the only difference between the markdown and plain-text
-    /// grids, so both share this builder and cannot drift apart.
-    /// </remarks>
-    private static List<List<string>> ToCellGrid(DocxTable table, Func<DocxParagraph, string> render)
-    {
-        var cells = new List<List<string>>();
-        foreach (var row in table.Rows)
-        {
-            var rowCells = new List<string>();
-            foreach (var cell in row.Cells)
-            {
-                string text = cell.VMergeContinue
-                    ? ""
-                    : string.Join(" ", cell.Paragraphs.Select(render)).Trim();
-                rowCells.Add(text);
-                for (uint s = 1; s < cell.GridSpan; s++) rowCells.Add("");
-            }
-            cells.Add(rowCells);
-        }
-        return cells;
-    }
-
-    private static List<List<string>> BuildTableCells(DocxTable table) =>
-        ToCellGrid(table, p => RunsToMarkdown(p.Runs));
-
-    // ── runs_to_markdown (docx parser) ─────────────────────────────────────────
-    private static string RunsToMarkdown(List<DocxRun> runs)
-    {
-        var sb = new StringBuilder();
-        int i = 0;
-        while (i < runs.Count)
-        {
-            var r = runs[i];
-            // Math runs (and empty runs) are emitted individually. Math renders as
-            // `$$latex$$` (display) or `$latex$` (inline), matching Rust `Run::to_markdown`.
-            if (r.MathLatex is not null)
-            {
-                sb.Append(r.MathDisplay ? $"$${r.MathLatex}$$" : $"${r.MathLatex}$");
-                i++;
-                continue;
-            }
-            int j = i + 1;
-            while (j < runs.Count && runs[j].MathLatex is null && SameGroup(runs[j], r)) j++;
-            bool allSameUS = true;
-            for (int k = i; k < j; k++)
-                if (runs[k].Underline != r.Underline || runs[k].Strike != r.Strike) { allSameUS = false; break; }
-
-            string biOpen = r.Bold && r.Italic ? "***" : r.Bold ? "**" : r.Italic ? "*" : "";
-            if (allSameUS)
-            {
-                var text = new StringBuilder();
-                for (int k = i; k < j; k++) text.Append(runs[k].Text);
-                if (r.HyperlinkUrl is not null) sb.Append('[');
-                if (r.Underline) sb.Append("<u>");
-                if (r.Strike) sb.Append("~~");
-                sb.Append(biOpen).Append(text).Append(biOpen);
-                if (r.Strike) sb.Append("~~");
-                if (r.Underline) sb.Append("</u>");
-                if (r.HyperlinkUrl is not null) sb.Append("](").Append(r.HyperlinkUrl).Append(')');
-            }
-            else
-            {
-                if (r.HyperlinkUrl is not null) sb.Append('[');
-                sb.Append(biOpen);
-                for (int k = i; k < j; k++)
-                {
-                    var run = runs[k];
-                    if (run.Underline) sb.Append("<u>");
-                    if (run.Strike) sb.Append("~~");
-                    sb.Append(run.Text);
-                    if (run.Strike) sb.Append("~~");
-                    if (run.Underline) sb.Append("</u>");
-                }
-                sb.Append(biOpen);
-                if (r.HyperlinkUrl is not null) sb.Append("](").Append(r.HyperlinkUrl).Append(')');
-            }
-            i = j;
-        }
-        return sb.ToString();
-    }
-
-    private static bool SameGroup(DocxRun a, DocxRun r) =>
-        a.Bold == r.Bold && a.Italic == r.Italic && a.HyperlinkUrl == r.HyperlinkUrl;
 
     // ── metadata ───────────────────────────────────────────────────────────────
     private static Metadata BuildMetadata(OoxmlPackage pkg)

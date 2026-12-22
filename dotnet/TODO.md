@@ -967,53 +967,36 @@ counts their output as "rust failed, C# produced output".
 
 ## Upstream sync, 2026-12-22
 
-`vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
-yet.** The candidate list is [`UPSTREAM-GAPS.md`](UPSTREAM-GAPS.md).
+`vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot, and the port was re-derived
+against it. What is left is in [`UPSTREAM-GAPS.md`](UPSTREAM-GAPS.md).
 
 ### Measured
 
-Both engines ran over the same corpus. Of 3,031 comparable files, the new one answers differently on 793 in plain text, 1,079 in
-Markdown and 964 in HTML. "Match" is this port's Markdown against each engine's:
+Files that match upstream 2.0.0, before and after, on the corpus at `dbf69e9` (`XRAY_EXCEL_NUMBER_FORMATS=0`):
 
-| Format | Files | Upstream changed (Markdown) | Port matches 1.1.3 | Port matches 2.0.0 |
+| Format | Files | Plain | Markdown | HTML |
 |---|---|---|---|---|
-| docx | 44 | 29 | 44 | 24 |
-| pptx | 11 | 8 | 11 | 3 |
-| html | 39 | 28 | 26 | 12 |
-| json | 240 | 230 | 240 | 10 |
-| eml | 112 | 62 | 87 | 68 |
-| pdf | 326 | 234 | not measured | not measured |
+| docx | 46 | 14 → 46 | 26 → 46 | 17 → 46 |
+| pptx | 11 | 1 → 11 | 3 → 11 | 3 → 11 |
+| pdf | 751 | 141 → 706 | 101 → 577 | 96 → 582 |
+| html | 160 | 13 → 79 | 35 → 141 | 18 → 121 |
 
-The JSON difference is one deliberate change (no invented `Item N` headings). `office/` and the other files added to the corpus on
-the same day are not in these figures.
+Files that match in every dimension: md 345 → 773 of 775, json 5 → 285 of 285, txt 861 → 978 of 991, eml 71 → 90 of 112, epub 18 → 25 of 45,
+rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of them.
 
-### Reproduced on X-Ray.Content 26.12.9786
+- **PDF is slower**: 90 corpus files take 16.1 s in Markdown against 10.7 s for 26.12.9798 (best of three, .NET 11).
+- PDF metadata matches no golden because upstream adds `pdf_page_coordinate_frames` and `fabricated_text_pages`, which the port does not write.
+- `tar` and `tgz` differ on purpose: binary `._*` members go through charset detection.
 
-- DOCX: text in `w:ins`, `w:moveTo`, `w:fldSimple`, `w:smartTag` and `w:sdt` (inline and block) is lost; a tracked-deleted row is kept;
-  a footnote with id 1 is lost. PPTX: a space is inserted between runs, which splits words. ODT: `text:s` is dropped, which joins them.
-  XLSX: the 1904 date system is ignored, so dates are four years off.
-- Markdown input: a list item that holds a nested list loses its own text, and its second paragraph is glued on.
-- Plain text omits footnotes of RST. HTML input: `<sup>` and `<sub>` are dropped (10⁹ reads 109), `<meta charset>` is ignored, and a
-  `# comment` above `---` inside a code block becomes a heading. JATS: `H<sub>2</sub>O` becomes `H 2 O`. LaTeX: a heading broken over two
-  lines loses its first line, accents are not decoded, and each source line is a paragraph.
-- By reading only, but certain: `PdfStructure.cs` still rewrites `a:b` to `atib` and `aMb` to `attib`, the rule #1556 removed from
-  `PdfTextRepair.cs`.
+### Decided: not followed
 
-### Order to work in
-
-1. DOCX run containers and footnote ids, nested Markdown lists, PPTX run joining, ODT spaces, 1904 dates, the `atib` rule. All small.
-2. Charset detection shared from `CsvExtractor`, plain-text footnotes, sup/sub, code blocks in the HTML normalizer, LaTeX.
-3. PDF text: ligature names in `/Differences`, `Do` operands in large streams, repeated paragraphs and arXiv citations that are deleted,
-   word spacing around `Tm`, `Tc` and Hangul, fonts set through ExtGState.
-4. DOCX numbering and notes, DOC and PPT, RTF, HWP.
-5. PDF tables, then column order as one piece (`xberg-native-pdf/src/document/columns.rs`), measured against the goldens.
-
-### Upstream changed the output on purpose: decide before porting
-
-Markdown as the default format; no `Item N` headings; heading numbers and list labels in the text; `<sub>`/`<sup>` as HTML in
-Markdown; native equations as `$..$`; PPTX notes out of plain text; ligatures expanded and U+2010/U+2011 as `-` in plain text; white text and
-diagonal watermarks dropped from PDFs; only a declared header row is a header; unparseable YAML/JSON/XML falls back to text;
-pages and image bytes only on request (the last contradicts a documented choice here).
+- `OutputFormat` stays `Plain` by default (upstream: Markdown), `Pages` are always returned, image bytes keep the rule under
+  "Invariants worth not breaking" in `CLAUDE.md`, and JSON carries no Base64 image data. Each would silently change callers.
+- `IncludeDocumentStructure` with plain output does not switch a PDF to the structured path: it would change the plain text.
+- A literal underscore is `\_` in Markdown and `_` in HTML, not `&#95;`; see "Deviation: literal underscores" in `CLAUDE.md`.
+- HTML input: the text of a table nested in a cell stays in plain output (upstream drops it), and words of neighbouring blocks in a
+  cell are separated by a space (upstream joins them). This accounts for most of the remaining HTML differences.
+- GeoJSON keeps its full JSON. TIFF frames are copied as TIFF. EMF and WMF text is read only with `OcrMode.AllImages`.
 
 ## Upstream sync, 2026-09-09
 

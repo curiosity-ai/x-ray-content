@@ -2,6 +2,7 @@
 // Image metadata and binary data extraction from `\pict` groups.
 
 using System.Text;
+using XRay.Content.Core;
 
 namespace XRay.Content.Internal.Rtf;
 
@@ -15,101 +16,57 @@ internal sealed class RtfImage
 internal static class RtfImages
 {
     /// <summary>
-    /// Extract image metadata string and binary data from within a `\pict` group.
-    /// Mirrors Rust `extract_pict_image`.
+    /// Reads the picture of a `\pict` group up to the group's closing brace, or null when its data is missing or not
+    /// hexadecimal. Mirrors Rust `extract_pict_image`.
     /// </summary>
-    public static (string Metadata, RtfImage? Image) ExtractPictImage(CharCursor chars)
+    /// <remarks>
+    /// Only digits of the group itself are picture data: a nested group holds properties and identifiers
+    /// (`\picprop`, `\blipuid`), some of them in hexadecimal too. A `\bin` payload was turned into digits before the
+    /// document was decoded; one that is still here is cut short and is passed over.
+    /// </remarks>
+    public static RtfImage? ReadPicture(CharCursor chars)
     {
-        var metadata = new StringBuilder();
-        string? imageType = null;
         string format = "jpeg"; // default
         int depth = 0;
-        var hexChars = new StringBuilder();
+        var hex = new StringBuilder();
 
-        while (true)
+        int ch;
+        for (int tick = 0; (ch = chars.Peek()) >= 0; tick++)
         {
-            int ch = chars.Peek();
-            if (ch < 0) break;
+            Cancel.Every(tick, 0xFFFF);
+            if (ch == '}' && depth == 0) break;
+            chars.Next();
 
-            if (ch == '{')
-            {
-                depth += 1;
-                chars.Next();
-            }
-            else if (ch == '}')
-            {
-                if (depth == 0)
-                    break;
-                depth -= 1;
-                chars.Next();
-            }
+            if (ch == '{') depth++;
+            else if (ch == '}') depth--;
             else if (ch == '\\')
             {
-                chars.Next();
+                if (chars.Peek() is '{' or '}' or '\\')
+                {
+                    chars.Next();
+                    continue;
+                }
                 var (controlWord, value) = RtfEncoding.ParseRtfControlWord(chars);
                 switch (controlWord)
                 {
-                    case "jpegblip":
-                        imageType = "jpg";
-                        format = "jpeg";
-                        break;
-                    case "pngblip":
-                        imageType = "png";
-                        format = "png";
-                        break;
-                    case "wmetafile":
-                        imageType = "wmf";
-                        format = "wmf";
-                        break;
-                    case "dibitmap":
-                        imageType = "bmp";
-                        format = "bmp";
-                        break;
-                    case "picwgoal":
-                    case "pichgoal":
-                        break;
+                    case "jpegblip": format = "jpeg"; break;
+                    case "pngblip": format = "png"; break;
+                    case "emfblip": format = "emf"; break;
+                    case "wmetafile": format = "wmf"; break;
+                    case "dibitmap": format = "bmp"; break;
                     case "bin":
-                        // \binN means N raw binary bytes follow. Skip them.
-                        if (value is int count)
+                        for (int left = value ?? 0; left > 0 && chars.HasNext;)
                         {
-                            int n = Math.Max(0, count);
-                            for (int i = 0; i < n; i++)
-                                chars.Next();
+                            int c = chars.Next();
+                            left -= c == 0xFFFD ? 1 : RtfChars.Utf8Len(c);
                         }
-                        break;
-                    default:
                         break;
                 }
             }
-            else if (ch == ' ' || ch == '\r' || ch == '\n')
-            {
-                chars.Next();
-            }
-            else
-            {
-                if (RtfChars.IsAsciiHexDigit(ch))
-                    hexChars.Append((char)ch);
-                chars.Next();
-            }
+            else if (depth == 0 && RtfChars.IsAsciiHexDigit(ch)) hex.Append((char)ch);
         }
 
-        if (imageType is not null)
-        {
-            metadata.Append("image.");
-            metadata.Append(imageType);
-        }
-        if (metadata.Length == 0)
-            metadata.Append("image.jpg");
-
-        RtfImage? image = null;
-        if (hexChars.Length > 0)
-        {
-            var data = HexDecode(hexChars.ToString());
-            if (data is { Length: > 0 })
-                image = new RtfImage { Format = format, Data = data };
-        }
-
-        return (metadata.ToString(), image);
+        return HexDecode(hex.ToString()) is { Length: > 0 } data ? new RtfImage { Format = format, Data = data } : null;
     }
 
     private static byte[]? HexDecode(string hex)

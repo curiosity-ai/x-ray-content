@@ -18,7 +18,7 @@ internal static class ContentTransferDecoder
         string enc = (cte ?? "").Trim().ToLowerInvariant();
         return enc switch
         {
-            "base64" => DecodeBase64(bodyLatin1),
+            "base64" => TryDecodeBase64(bodyLatin1) ?? RecoverBase64(bodyLatin1),
             "quoted-printable" => DecodeQuotedPrintable(bodyLatin1),
             // "7bit" | "8bit" | "binary" | "" | anything else -> raw bytes.
             _ => Latin1Bytes(bodyLatin1),
@@ -34,7 +34,37 @@ internal static class ContentTransferDecoder
     /// undecodable and the raw bytes are returned — matching `mail_parser`, which returns the
     /// raw part body when base64 decoding fails.
     /// </summary>
-    internal static byte[] DecodeBase64(string bodyLatin1)
+    internal static byte[] DecodeBase64(string bodyLatin1) => TryDecodeBase64(bodyLatin1) ?? Latin1Bytes(bodyLatin1);
+
+    /// <summary>
+    /// Decode base64 that is malformed (a stray character, a body cut off inside a group) as far as it goes: up to the
+    /// first padding character, which ends the data (RFC 2045). A body with a space between two symbols is words
+    /// labelled base64 and stays as it is. Port of `recover_base64_from_source` (`extraction/email/eml.rs`).
+    /// </summary>
+    internal static byte[] RecoverBase64(string body)
+    {
+        char previous = '\n';
+        bool afterBlank = false;
+        foreach (char c in body)
+        {
+            if (c is ' ' or '\t') { afterBlank = true; continue; }
+            if (afterBlank && IsBase64Char(previous) && IsBase64Char(c)) return Latin1Bytes(body);
+            previous = c;
+            afterBlank = false;
+        }
+
+        var symbols = new StringBuilder(body.Length);
+        foreach (char c in body)
+        {
+            if (c == '=') break;
+            if (IsBase64Char(c)) symbols.Append(c);
+        }
+        if (symbols.Length % 4 == 1) symbols.Length--;
+        symbols.Append('=', (4 - symbols.Length % 4) % 4);
+        return Base64Text.Decode(symbols.ToString());
+    }
+
+    private static byte[]? TryDecodeBase64(string bodyLatin1)
     {
         var sb = new StringBuilder(bodyLatin1.Length);
         bool malformed = false;
@@ -49,24 +79,24 @@ internal static class ContentTransferDecoder
         }
 
         if (malformed)
-            return Latin1Bytes(bodyLatin1);
+            return null;
 
         string cleaned = sb.ToString();
         // Drop trailing padding for the length check, then normalize padding.
         int dataLen = cleaned.Length;
         while (dataLen > 0 && cleaned[dataLen - 1] == '=') dataLen--;
         if (dataLen % 4 == 1)
-            return Latin1Bytes(bodyLatin1);
+            return null;
 
         string data = cleaned.Substring(0, dataLen);
         int pad = (4 - data.Length % 4) % 4;
         try
         {
-            return Convert.FromBase64String(data + new string('=', pad));
+            return Base64Text.Decode(data + new string('=', pad));
         }
         catch (FormatException)
         {
-            return Latin1Bytes(bodyLatin1);
+            return null;
         }
     }
 

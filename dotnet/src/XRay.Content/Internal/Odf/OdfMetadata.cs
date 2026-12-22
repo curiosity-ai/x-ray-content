@@ -34,7 +34,7 @@ internal static class OdfMetadata
 {
     public static OdtProperties Extract(ZipArchive archive)
     {
-        var xml = ReadEntry(archive, "meta.xml");
+        var xml = OdfContentParser.ReadEntry(archive, "meta.xml");
         if (xml is null)
             return new OdtProperties();
 
@@ -63,16 +63,6 @@ internal static class OdfMetadata
             TableCount = ParseXmlInt(root, "table-count"),
             ImageCount = ParseXmlInt(root, "image-count"),
         };
-    }
-
-    private static string? ReadEntry(ZipArchive archive, string name)
-    {
-        var entry = archive.GetEntry(name);
-        if (entry is null)
-            return null;
-        using var stream = entry.Open();
-        using var reader = new StreamReader(stream);
-        return Cancel.ReadToEnd(reader);
     }
 
     /// <summary>

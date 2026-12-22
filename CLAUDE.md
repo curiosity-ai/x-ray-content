@@ -1,4 +1,4 @@
-# X-Ray.Content — C# / .NET 10 Port
+# X-Ray.Content — C# / .NET 11 Port
 
 Part of the **X-Ray** family of .NET libraries; this is its content-extraction package.
 
@@ -41,7 +41,8 @@ When a Rust code path branches into an excluded feature, the C# port takes the
 port of it — off by default, opt-in, and a different engine. See
 [Deviation: optional OCR](#deviation-optional-ocr). A second, much smaller deviation
 renders a spreadsheet's cells the way the spreadsheet shows them — see
-[Deviation: formatted Excel cells](#deviation-formatted-excel-cells).
+[Deviation: formatted Excel cells](#deviation-formatted-excel-cells). A third is how a literal
+underscore is written: [Deviation: literal underscores](#deviation-literal-underscores).
 
 **Photoshop documents are an addition beyond upstream**, not a port: xberg has no PSD
 extractor. See [Addition: Photoshop documents](#addition-photoshop-documents-psdpsb).
@@ -205,7 +206,7 @@ Port the native-only path. `derive.rs` is large; port incrementally, guided by g
 ```
 dotnet/
   XRay.Content.sln
-  Directory.Build.props          # net10.0, nullable, implicit usings
+  Directory.Build.props          # net11.0, nullable, implicit usings
   src/XRay.Content/              # the NuGet library
     Types/                       #   InternalDocument, ElementKind, Metadata, Table, ExtractedDocument, ...
     Rendering/                   #   Plain / Markdown / Html / Json renderers + common
@@ -293,17 +294,13 @@ happens *after* the tree is up to date.
 
 The loop that works:
 
-1. **Sync upstream, then materialize the corpus.** (Once the submodule points at the
-   curiosity-ai/test_documents fork, binaries are committed in git and the fetch step below
-   is unnecessary; see [`.claude/skills/test-documents`](.claude/skills/test-documents/SKILL.md).)
-   Upstream's `test_documents` is
-   LFS-free: text fixtures are in git, but every binary (office, PDF, epub, images) lives
-   in a public bucket listed in `corpus.lock.json`. Fetch them first, or the office and
-   PDF fixtures silently do not exist:
+1. **Sync upstream, then materialize the corpus.** The submodule is
+   curiosity-ai/test_documents, which has upstream's fixtures with the binaries committed (see
+   [`.claude/skills/test-documents`](.claude/skills/test-documents/SKILL.md)). When upstream moves its
+   corpus, sync that repository first: its `UPSTREAM.md` records the last commit taken.
 
    ```sh
    git submodule update --init --depth 1 test_documents
-   python3 test_documents/scripts/fetch_corpus.py     # ~580 MiB, re-runnable
    ```
 
 2. **Regenerate the goldens against the merged Rust.** This is the whole point — the
@@ -360,6 +357,8 @@ The loop that works:
   `CancellationToken` (an added overload, last parameter), and `Core/Cancel` installs it in an
   `AsyncLocal` for the extent of the call, so no extractor signature carries it. See
   [Cancellation contract](#cancellation-contract) before adding a loop, a `catch`, or a public API.
+- Decode a document's base64 with `Internal/Base64Text`, not `Convert.FromBase64String`: .NET 11 rejects text whose last symbol has
+  unused bits set, which real mail contains. .NET 11 also verifies a zip member's CRC-32 while reading, as upstream's zip crate does.
 - No `unsafe`, no P/Invoke to native libs — pure managed so the NuGet package is portable.
   This is why layout detection ships as a hand-written ONNX runtime (`Internal/Onnx`)
   rather than a binding to ONNX Runtime: the Rust build links `ort` natively, which a
@@ -589,6 +588,14 @@ percentage there is still a ratio. Bringing it along is a separate change and a 
 an ODS cell already carries its displayed text in the `<text:p>` the extractor reads only for
 string cells, so it needs no format grammar at all — OpenDocument's `number:` style elements
 are a different language from Excel's format codes, and nothing above would be reused.
+
+---
+
+## Deviation: literal underscores
+
+Upstream writes an underscore that would open emphasis as `&#95;`, in Markdown and in HTML. The port writes `\_` and `_`, so that a
+name such as `_config` is found by a search of the written text. `MdNode.LiteralUnderscore()` is the node for it. Inside a formula the
+reference stays, because there `\_` is TeX's own escape. The TestRunner rewrites the goldens accordingly.
 
 ---
 

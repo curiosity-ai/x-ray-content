@@ -40,6 +40,10 @@ public sealed class PageContent
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SheetName { get; set; }
 
+    /// <summary>The viewports a PDF page defines (<c>/VP</c>), each with its scale; null when it has none.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<PageViewport>? Viewports { get; set; }
+
     /// <summary>
     /// This page rendered in the extraction's output format, when
     /// <see cref="XRay.Content.Core.ExtractionConfig.RenderPagesInOutputFormat"/> asked for it.

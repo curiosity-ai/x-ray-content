@@ -36,7 +36,7 @@ internal static class MarkdownUtils
                              .Replace("\r", "", StringComparison.Ordinal);
 
         byte[] decoded;
-        try { decoded = Convert.FromBase64String(cleaned); }
+        try { decoded = Base64Text.Decode(cleaned); }
         catch (FormatException) { return null; }
 
         return new ExtractedImage

@@ -24,7 +24,7 @@ The whole family is also available through its umbrella package,
 package. It is built in its own repository, [curiosity-ai/x-ray](https://github.com/curiosity-ai/x-ray).
 
 Package ids are hyphenated; the API lives under the `XRay.Content` namespace, since a hyphen is
-not valid in a C# identifier. Targets `net10.0`.
+not valid in a C# identifier. Targets `net11.0`.
 
 ## Extract a document
 
@@ -76,8 +76,6 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
 
 ## Formats it reads
 
-49 extractors, covering 103 MIME types across 130 file extensions:
-
 - **Office** — Word, Excel, PowerPoint (modern and legacy binary), OpenDocument, RTF,
   WordPerfect, HWP/HWPX, iWork
 - **PDF** — text, geometry, tables, encrypted files (user and owner passwords), annotations,
@@ -89,6 +87,8 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
 - **Data** — CSV/TSV, DBF, JSON/JSONL, YAML, TOML, Jupyter notebooks
 - **Academic** — BibTeX and citation formats
 - **Subtitles** — WebVTT
+- **Maps and drawings** — GeoJSON, GPX, KML/KMZ, GML, shapefiles, DXF, IGES, IFC and STEP: title, metadata and
+  tables, not geometry
 - **Images** — metadata and EXIF (pixels are read only by the opt-in OCR pass)
 - **Photoshop** — PSD and PSB: the layer tree as headings, type-layer text beneath its layer,
   embedded smart objects, and document facts as metadata, read through
@@ -209,11 +209,10 @@ whose version is the `XRayPsdVersion` property in `src/XRay.Content/XRay.Content
 that version is on nuget.org, pack the library into a local feed and point restore at it with
 `-p:RestoreAdditionalProjectSources=<feed>`; the csproj comment has the commands.
 
-A handful of tests read binary fixtures from the `test_documents` corpus, which is not in git:
+A handful of tests read binary fixtures from the `test_documents` corpus, a submodule:
 
 ```sh
 git submodule update --init --depth 1 test_documents
-python3 test_documents/scripts/fetch_corpus.py     # ~580 MiB, re-runnable
 ```
 
 `tools/XRay.Content.TestRunner` runs the whole corpus and diffs each fixture against a golden

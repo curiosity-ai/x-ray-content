@@ -11,21 +11,20 @@ namespace XRay.Content.Internal.Excel;
 /// lookup lives here once and each reader fills it.
 /// </para>
 /// <para>
-/// <see cref="Empty"/> is the "no formats known" instance, which renders nothing: it is what a
-/// reader passes when the caller has turned formatting off, so the switch costs one comparison
-/// rather than a branch at every cell.
+/// With formatting turned off a date or time still reads as one, in the one shape upstream writes
+/// (<c>extraction/excel/datetime.rs</c>); every other number is left to the reader.
 /// </para>
 /// </remarks>
 internal sealed class ExcelCellFormats
 {
-    /// <summary>A workbook whose cells are all rendered as bare numbers.</summary>
-    public static ExcelCellFormats Empty { get; } = new();
+    /// <summary>Whether a cell reads the way its format shows it.</summary>
+    public bool ShowAsFormatted { get; init; } = true;
+
+    /// <summary>Whether the workbook counts its days from 1904 instead of 1900.</summary>
+    public bool Date1904 { get; set; }
 
     private readonly Dictionary<int, string> _codes = new();
     private readonly List<int> _cellFormats = new();
-
-    /// <summary>Whether any cell format could apply. False for <see cref="Empty"/>.</summary>
-    public bool Any => _cellFormats.Count > 0;
 
     /// <summary>Records a number format code against the id cell formats refer to it by.</summary>
     public void AddCode(int numberFormatId, string code)
@@ -54,6 +53,11 @@ internal sealed class ExcelCellFormats
     /// The cell's text under its format, or <c>null</c> where the format says nothing and the
     /// reader's own rendering stands.
     /// </summary>
-    public string? Render(int cellFormatIndex, double value) =>
-        _cellFormats.Count == 0 ? null : ExcelNumberFormat.Apply(CodeFor(cellFormatIndex), value);
+    public string? Render(int cellFormatIndex, double value)
+    {
+        string? code = CodeFor(cellFormatIndex);
+        return ShowAsFormatted
+            ? ExcelNumberFormat.Apply(code, value, Date1904)
+            : ExcelNumberFormat.ApplyIsoDate(code, value, Date1904);
+    }
 }

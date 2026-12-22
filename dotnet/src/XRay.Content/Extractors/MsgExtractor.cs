@@ -94,7 +94,8 @@ public sealed class MsgExtractor : IExtractor
         AddMeta("List-Unsubscribe", "list_unsubscribe");
         if (headerEntries.Count > 0) builder.PushMetadataBlock(headerEntries, null);
 
-        if (result.HtmlContent is { } html)
+        var warnings = new List<ProcessingWarning>();
+        if (MimeParser.HtmlBodyWithin(result, config.SecurityLimits, warnings) is { } html)
         {
             DocumentStructure htmlDoc = HtmlStructure.Build(html);
             for (int idx = 0; idx < htmlDoc.Nodes.Count; idx++)
@@ -139,7 +140,9 @@ public sealed class MsgExtractor : IExtractor
             builder.PushParagraph(content, new(), null, null);
         }
 
-        return builder.Build();
+        var doc = builder.Build();
+        doc.ProcessingWarnings.AddRange(warnings);
+        return doc;
     }
 
     private static void ProcessNode(DocumentStructure doc, int nodeIdx, InternalDocumentBuilder builder)
@@ -202,13 +205,10 @@ public sealed class MsgExtractor : IExtractor
             case NodeContent.Tag.Formula:
                 builder.PushFormula(c.Text ?? "", null, null);
                 break;
-            case NodeContent.Tag.MetadataBlock:
-                {
-                    var entries = (c.Entries ?? new())
-                        .Select(e => (e.Length > 0 ? e[0] : "", e.Length > 1 ? e[1] : "")).ToList();
-                    builder.PushMetadataBlock(entries, null);
-                    break;
-                }
+            // The head's `<meta>` tags describe the HTML document, and `<script>` and `<style>` blocks are code: none
+            // of it is message text, and no mail client shows it.
+            case NodeContent.Tag.MetadataBlock or NodeContent.Tag.RawBlock:
+                break;
             case NodeContent.Tag.Quote:
                 builder.PushQuoteStart();
                 foreach (uint child in node.Children) ProcessNode(doc, (int)child, builder);
@@ -252,7 +252,6 @@ public sealed class MsgExtractor : IExtractor
         NodeContent.Tag.Formula => c.Text,
         NodeContent.Tag.Footnote => c.Text,
         NodeContent.Tag.Citation => c.Text,
-        NodeContent.Tag.RawBlock => c.RawContent,
         NodeContent.Tag.DefinitionItem => c.Term,
         _ => null,
     };

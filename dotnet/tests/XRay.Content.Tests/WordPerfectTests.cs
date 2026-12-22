@@ -666,6 +666,22 @@ public class WordPerfectTests
     private static IReadOnlyList<WpdEvent> ParseWp5(params byte[][] parts) =>
         WordPerfectReader.Parse(Wp5Header(0x00, 0x0a, parts.SelectMany(p => p).ToArray())).Events;
 
+    [Fact]
+    public void HeadersAndFootersFollowTheBodyOncePerVariant()
+    {
+        static byte[] Area(byte kind, string text) =>
+            Wp5Group(0xD5, kind, [.. new byte[7], 1, .. new byte[14], .. System.Text.Encoding.ASCII.GetBytes(text)]);
+        byte[] file = Wp5Header(0x00, 0x0a, [.. Area(0, "Top"), .. Area(2, "Low"), .. "Body"u8, 0x0A, .. Area(0, "Top"), .. "End"u8]);
+
+        string Text(Core.ContentFilterConfig? filter) => new Core.Extractor().Extract(
+            Core.ExtractInput.FromBytes(file, "application/vnd.wordperfect"), new() { ContentFilter = filter }).Results[0].Content;
+
+        Assert.DoesNotContain("Top", Text(null));
+        Assert.EndsWith("End\n\nTop", Text(new() { IncludeHeaders = true }));
+        Assert.EndsWith("End\n\nLow", Text(new() { IncludeFooters = true }));
+        Assert.DoesNotContain("Low", Text(new()));
+    }
+
     private static string RunsOf(IEnumerable<WpdEvent> events) =>
         string.Join("|", events.Where(e => e.Kind == WpdEventKind.Text).Select(e => e.Text));
 
