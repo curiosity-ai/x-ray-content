@@ -59,8 +59,9 @@ public sealed class PdfExtractor : IExtractor
             || config.OutputFormat.Equals(OutputFormat.Djot)
             || config.OutputFormat.Equals(OutputFormat.Html);
 
+        var pagesCutShort = new List<int>();
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
-            out var pageWords, out var pagePaths);
+            out var pageWords, out var pagePaths, pagesCutShort);
 
         // --- Metadata ---
         var meta = PdfMetadataExtractor.Extract(pdf);
@@ -292,6 +293,14 @@ public sealed class PdfExtractor : IExtractor
         // the codes are letters — so the only place it can be caught is the finished text.
         if (Internal.Text.UndecodedTextDetection.Diagnose(nativeText) is { } undecoded)
             doc.ProcessingWarnings.Add(new ProcessingWarning { Source = "pdf", Message = undecoded });
+
+        // Pages the time limit left out look exactly like pages that do not exist, so say it.
+        if (pageSegments.Count < pageCount || pagesCutShort.Count > 0)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf",
+                Message = TimeLimitMessage(pageSegments.Count, pageCount, pagesCutShort, config.Options.PdfBudgetSeconds(pageCount)),
+            });
 
         if (pdf.SkippedStreams > 0)
             doc.ProcessingWarnings.Add(new ProcessingWarning
@@ -669,7 +678,8 @@ public sealed class PdfExtractor : IExtractor
     internal static string ExtractTextAndSegments(
         PdfDocument pdf, long deadline, XRayOptions options,
         out List<List<SegmentData>> pageSegments,
-        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths)
+        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths,
+        List<int>? pagesCutShort = null)
     {
         int pageCount = pdf.PageCount;
         pageSegments = new List<List<SegmentData>>(pageCount);
@@ -744,6 +754,7 @@ public sealed class PdfExtractor : IExtractor
                         ? PdfSpatialTables.WordsFromOxSpans(wordSpans)
                         : PdfSpatialTables.SpansToWords(spans);
                     paths = extractor.Paths;
+                    if (extractor.CutShort) pagesCutShort?.Add(i + 1);
                 }
                 // AcroForm: interactive text-field values are stored as the widget's /V and are
                 // not drawn into the content stream when no appearance stream exists. pdf_oxide
@@ -760,6 +771,15 @@ public sealed class PdfExtractor : IExtractor
             sb.Append(ApplyTextCleanup(pageText));
         }
         return sb.ToString();
+    }
+
+    private static string TimeLimitMessage(int read, int total, List<int> cutShort, double seconds)
+    {
+        string limit = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"The time limit for this PDF ({seconds:0.#} seconds, from the Pdf* settings of XRayOptions) ran out");
+        return read < total
+            ? $"{limit}: pages {read + 1} to {total} were not read, and the text holds the first {read} of {total} pages only."
+            : $"{limit} on page {cutShort[0]}: that page's content was not read to its end, and tables or text may be missing from it.";
     }
 
     /// <summary>
