@@ -293,9 +293,7 @@ public class IWorkExtractorTests
 
     /// <summary>
     /// The schema-aware walk over a real Numbers package, checked against the Rust ground
-    /// truth for the same file. The fixture never reaches this extractor through normal
-    /// routing (see <see cref="NumbersPackageRoutesByItsFirstArchiveMember"/>), so the MIME
-    /// type is supplied directly.
+    /// truth for the same file.
     /// </summary>
     [Fact]
     public void NumbersReproducesTheStructuredTableGroundTruth()
@@ -313,19 +311,17 @@ public class IWorkExtractorTests
     }
 
     /// <summary>
-    /// A Numbers package names <c>Index/Document.iwa</c> before <c>Index/CalculationEngine.iwa</c>,
-    /// and content sniffing reads only a 4 KiB header, so a real spreadsheet is identified as a
-    /// Pages document and extracted as one. Upstream behaves the same way; the golden for the
-    /// .numbers fixture is Pages output.
+    /// A Numbers package holds <c>Index/Document.iwa</c>, the part that marks a Pages document, as well as
+    /// <c>Index/CalculationEngine.iwa</c>, which only a spreadsheet has.
     /// </summary>
     [Fact]
-    public void NumbersPackageRoutesByItsFirstArchiveMember()
+    public void ANumbersPackageIsNotTakenForAPagesDocument()
     {
         string? fixturePath = FindFixture("iwork/test.numbers");
         if (fixturePath is null) return; // fixture tree not present
 
         Assert.Equal(
-            PagesMime,
+            NumbersMime,
             Mime.ResolveWithContent(NumbersMime, File.ReadAllBytes(fixturePath)));
     }
 
