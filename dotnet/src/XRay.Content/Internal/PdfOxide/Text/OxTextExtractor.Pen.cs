@@ -129,6 +129,9 @@ internal sealed partial class OxTjBuffer
         if (width != 0.0f) TmExtension = null;
     }
 
+    /// <summary>Set when a positioning operator moved the pen between the glyphs one /ActualText stands for.</summary>
+    internal bool ReplacementMoved;
+
     internal float? EndsAtContinuingTm() =>
         TmExtension is { } mark && mark.TextLength == Unicode.Length ? mark.WidthBefore : null;
 
@@ -309,6 +312,30 @@ internal sealed partial class OxTextExtractor
     {
         _positionedPen = null;
         _drawnEnd = null;
+    }
+
+    /// <summary>
+    /// Whether a move to the given place stays on the line of a replacement whose glyphs are still being drawn. Thai and
+    /// Lao syllables are drawn glyph by glyph under one /ActualText; a run ended by the first move was as wide as the
+    /// first glyph, and the rest of the syllable read as a gap.
+    /// </summary>
+    private bool MovesWithinReplacement(float e, float f)
+    {
+        if (TjSpanBuffer is not { Wmode: 0 } buffer || !PeekCurrentActualText().AlreadyEmitted) return false;
+        OxMatrix start = buffer.StartMatrix;
+        if (!RunContinuesAlong(start, 0, e, f, StateStack.Current.FontSize, buffer.AccumulatedWidth)) return false;
+        buffer.ReplacementMoved = true;
+        return true;
+    }
+
+    /// <summary>The replacement reaches as far as its glyphs do; without a move between them that is their advances.</summary>
+    private void AddReplacementWidth(float width)
+    {
+        if (TjSpanBuffer is not { } buffer) return;
+        if (!buffer.ReplacementMoved) { buffer.AddWidth(width); return; }
+        OxMatrix pen = StateStack.Current.TextMatrix;
+        float reach = TextSpaceAdvance(buffer.StartMatrix, 0, pen.E, pen.F);
+        if (reach > buffer.AccumulatedWidth) buffer.AddWidth(reach - buffer.AccumulatedWidth);
     }
 
     private void CarryPenSeam(PenSeam seam, float ty)

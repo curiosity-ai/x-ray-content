@@ -63,6 +63,18 @@ public sealed class PdfStructureFidelityTests
         Assert.Equal(20 / 21.0, PdfStructureFidelity.Coverage(Document(Words(18) + "中\U00020000"), Words(18) + " 中 \U00020000 \U00020001"));
     }
 
+    /// <summary>Japanese in kana, Thai and Lao: a line is no word there either.</summary>
+    [Theory]
+    [InlineData("\u308F\u305F\u3057\u305F\u3061\u306F\u3053\u306E\u3053\u3068\u3092\n\u3088\u304F\u3057\u3089\u306A\u3044\u307E\u307E\u3064\u304B\u3044\u307E\u3059\u3002")]
+    [InlineData("\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E20\u0E32\u0E29\u0E32\u0E44\u0E17\u0E22\n\u0E44\u0E21\u0E48\u0E40\u0E27\u0E49\u0E19\u0E27\u0E23\u0E23\u0E04\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E04\u0E33")]
+    [InlineData("\u0E82\u0ECD\u0EC9\u0E84\u0EA7\u0EB2\u0EA1\u0E9E\u0EB2\u0EAA\u0EB2\u0EA5\u0EB2\u0EA7\n\u0E9A\u0ECD\u0EC8\u0EC4\u0E94\u0EC9\u0E8D\u0EB0\u0EAB\u0EC8\u0EB2\u0E87\u0EA5\u0EB0\u0EAB\u0EA7\u0EC8\u0EB2\u0E87\u0E84\u0EB3")]
+    public void EachCharacterOfAScriptWithoutSpacesIsAWord(string lines)
+    {
+        string joined = lines.Replace("\n", "");
+        Assert.Equal(1.0, PdfStructureFidelity.Coverage(Document(joined), lines));
+        Assert.False(PdfStructureFidelity.KeepsText(Document(joined[..10]), lines));
+    }
+
     [Fact]
     public void AFewWordsAreNotJudged() =>
         Assert.True(PdfStructureFidelity.KeepsText(Document("Title"), "Title and body"));

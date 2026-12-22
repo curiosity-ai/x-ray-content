@@ -112,7 +112,7 @@ internal sealed partial class OxTextExtractor
 
             case OxOperator.Tm tm:
             {
-                if (!ContinuesUnderTm(tm))
+                if (!MovesWithinReplacement(tm.E, tm.F) && !ContinuesUnderTm(tm))
                 {
                     FlushTjSpanBuffer();
                 }
@@ -123,12 +123,12 @@ internal sealed partial class OxTextExtractor
 
             case OxOperator.Td td:
             {
-                FlushTjSpanBuffer();
-                CarryPenSeam(seam, td.Ty);
-
                 // §9.4.2 Table 108: Tlm' = T(tx,ty) × Tlm. The translation is in text-line
                 // space, so it is pre-multiplied and picks up the existing Tlm transform.
-                PositionPen(OxMatrix.Translation(td.Tx, td.Ty).Multiply(StateStack.Current.TextLineMatrix));
+                OxMatrix line = OxMatrix.Translation(td.Tx, td.Ty).Multiply(StateStack.Current.TextLineMatrix);
+                if (!MovesWithinReplacement(line.E, line.F)) FlushTjSpanBuffer();
+                CarryPenSeam(seam, td.Ty);
+                PositionPen(line);
                 break;
             }
 
@@ -169,7 +169,7 @@ internal sealed partial class OxTextExtractor
                         // covered by the one replacement the first one emitted. Positioning
                         // still advances so outer-scope text lands correctly.
                         float w = AdvancePositionForString(tj.Text);
-                        if (measured) TjSpanBuffer?.AddWidth(w);
+                        if (measured) AddReplacementWidth(w);
                     }
                     else
                     {

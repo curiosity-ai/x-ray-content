@@ -1066,8 +1066,14 @@ rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of th
 - HTML input: the text of a table nested in a cell stays in plain output (upstream drops it), and words of neighbouring blocks in a
   cell are separated by a space (upstream joins them). This accounts for most of the remaining HTML differences.
 - PDF: where headings and paragraphs hold under 70% of the words of the page text, Markdown and HTML are the page text, as upstream
-  does. Unlike upstream, each Chinese character counts as a word: by white space alone a line is one word, and files lost their
-  headings with no text missing.
+  does. Unlike upstream, each character of Chinese, Japanese, Thai and Lao counts as a word: by white space alone a line is one
+  word, and files lost their headings with no text missing.
+- PDF: where a paragraph's line wraps, no space is written between Thai or Lao letters, nor beside Chinese and Japanese punctuation;
+  upstream writes one. Thai and Lao paragraphs are parted by the gap between them, since neither script ends a sentence with a mark;
+  upstream joins them. Korean keeps the space, because it wraps between words and inside them alike and the page does not say which.
+  `pdf/asian-scripts/` in the corpus covers all of these. Khmer, Burmese and vertical Japanese are not covered.
+- PDF: a Thai or Lao syllable drawn glyph by glyph under one `/ActualText` is as wide as all its glyphs. Upstream ends the run at the
+  first move of the pen and writes a space after it.
 - GeoJSON keeps its full JSON. TIFF frames are copied as TIFF. EMF and WMF text is read only with `OcrMode.AllImages`.
 
 ## Deliberate deviations from upstream: Word and PowerPoint (2026-12-22)
