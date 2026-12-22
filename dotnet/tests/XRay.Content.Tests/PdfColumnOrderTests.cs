@@ -1,5 +1,7 @@
 using XRay.Content.Internal.Pdf;
+using XRay.Content.Internal.PdfOxide.Text;
 using XRay.Content.Internal.PdfOxide;
+using XRay.Content.Internal.PdfOxide.Text;
 using XRay.Content.Internal.PdfOxide.Layout;
 using Xunit;
 
@@ -91,7 +93,21 @@ public sealed class PdfColumnOrderTests
     [InlineData("\u2022 12", false)]
     [InlineData("", false)]
     public void ABulletedItemIsAMarkerAndAWord(string line, bool expected) =>
-        Assert.Equal(expected, PdfSpanBands.OpensBulletedItem(line));
+        Assert.Equal(expected, OxSideBySide.OpensBulletedItem(line));
+
+    [Fact]
+    public void ColumnsSetWordByWordOnASlightlyUnevenLineAreReadDown()
+    {
+        // Every word is a run of its own and stands up to three points off its line.
+        var spans = new List<OxTextSpan>();
+        string[] words = ["several", "words", "standing", "here"];
+        for (int line = 0; line < 8; line++)
+            for (int side = 0; side < 2; side++)
+                for (int word = 0; word < words.Length; word++)
+                    spans.Add(Span($"{words[word]}{side}{line}", 60 + side * 260 + word * 52, 700 - line * 14 - word % 2 * 3, 50));
+        var read = Read(spans);
+        Assert.True(Array.FindLastIndex(read, s => s[^2] == '0') < Array.FindIndex(read, s => s[^2] == '1'));
+    }
 
     [Fact]
     public void AnIdentifierUpTheMarginIsReadAfterTheText()

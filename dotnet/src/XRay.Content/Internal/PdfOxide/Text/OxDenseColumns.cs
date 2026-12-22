@@ -97,14 +97,15 @@ internal static class OxDenseColumns
     /// Bucket a top-to-bottom-sorted order into visual lines, each left to right. A line is
     /// anchored on its topmost span, so gradual y-drift can never chain unrelated lines.
     /// </summary>
-    internal static List<List<int>> GroupIntoLines(List<OxTextSpan> spans, IEnumerable<int> order)
+    internal static List<List<int>> GroupIntoLines(
+        List<OxTextSpan> spans, IEnumerable<int> order, float yTolerance = LineYTolerancePts)
     {
         var lines = new List<List<int>>();
         float anchorY = float.NaN;
         foreach (int index in order)
         {
             float y = spans[index].Bbox.Y;
-            if (lines.Count == 0 || MathF.Abs(anchorY - y) > LineYTolerancePts)
+            if (lines.Count == 0 || MathF.Abs(anchorY - y) > yTolerance)
             {
                 anchorY = y;
                 lines.Add(new List<int>());

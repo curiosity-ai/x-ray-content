@@ -249,7 +249,7 @@ public sealed class PdfMathLatexTests
         var inline = Assert.Single(elements, e => e.Text.StartsWith("The area", StringComparison.Ordinal));
         Assert.Equal("The area of a circle is $A=\\pi r^{2}$ for a radius that is known beforehand.", inline.Text);
         Assert.Equal("The area of a circle is A=\\pi r^{2} for a radius that is known beforehand.",
-            inline.Attribute(InternalElement.MarkdownPlainTextAttribute));
+            inline.Attribute(InternalElement.PlainTextAttribute));
         var display = Assert.Single(elements, e => e.Kind == ElementKind.Formula);
         Assert.Equal("V=\\frac{4}{3}\\pi r^{3}", display.Text);
     }

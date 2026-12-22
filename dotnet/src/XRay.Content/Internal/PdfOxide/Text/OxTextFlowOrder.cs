@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using XRay.Content.Core;
+using XRay.Content.Internal.Pdf;
 using XRay.Content.Internal.PdfOxide.Layout;
 
 namespace XRay.Content.Internal.PdfOxide.Text;
@@ -27,6 +28,20 @@ internal static class OxTextFlowOrder
     /// <summary>Reorders row-ordered <paramref name="spans"/> in place.</summary>
     public static void Order(List<OxTextSpan> spans, float pageWidth, float pageHeight)
     {
+        OrderSheet(spans, pageWidth, pageHeight, readRepeatedHeaders: true);
+        KeepInlineSymbolsInTheirSentence(spans);
+        OxKeyValueRows.Reorder(spans);
+    }
+
+    /// <summary>
+    /// The order of the structured output (`reorder_page_reading_order`): the same without the halves under one
+    /// repeated header, which its tables are read from.
+    /// </summary>
+    public static void OrderForStructure(List<OxTextSpan> spans, float pageWidth, float pageHeight) =>
+        OrderSheet(spans, pageWidth, pageHeight, readRepeatedHeaders: false);
+
+    private static void OrderSheet(List<OxTextSpan> spans, float pageWidth, float pageHeight, bool readRepeatedHeaders)
+    {
         float? twoUp = TwoUpGutter(spans, pageWidth, pageHeight);
         if (twoUp is { } gutter)
         {
@@ -35,10 +50,8 @@ internal static class OxTextFlowOrder
             OrderSinglePage(right, pageWidth - gutter, pageHeight);
             Replace(spans, left, right);
         }
-        else if (!ReadRepeatedHeaderHalves(spans)) OrderSinglePage(spans, pageWidth, pageHeight);
+        else if (!readRepeatedHeaders || !ReadRepeatedHeaderHalves(spans)) OrderSinglePage(spans, pageWidth, pageHeight);
         OxSideBySide.ReadStackedHeaderBands(spans);
-        KeepInlineSymbolsInTheirSentence(spans);
-        OxKeyValueRows.Reorder(spans);
     }
 
     private static (List<OxTextSpan> Matching, List<OxTextSpan> Others) Split(List<OxTextSpan> spans, Predicate<OxTextSpan> match) =>
@@ -52,7 +65,7 @@ internal static class OxTextFlowOrder
 
     private static void OrderSinglePage(List<OxTextSpan> spans, float pageWidth, float pageHeight)
     {
-        if (OxStreamColumns.Order(spans)) return;
+        if (PdfStreamColumns.Order(spans)) return;
         var marginRuns = TakeRotatedMarginRuns(spans);
         bool sparse = OxPageAssembler.ReorderSparseTwoColumnPage(spans, pageWidth);
         bool columns = OxPageAssembler.ReorderDenseTwoColumnPage(spans, pageWidth);
@@ -86,7 +99,7 @@ internal static class OxTextFlowOrder
     }
 
     private static List<List<OxTextSpan>> Lines(List<OxTextSpan> spans) =>
-        OxDenseColumns.GroupIntoLines(spans, OxDenseColumns.SortedTopToBottom(spans))
+        OxDenseColumns.GroupIntoLines(spans, OxDenseColumns.SortedTopToBottom(spans), ProseLineYTolerance)
             .ConvertAll(line => line.ConvertAll(i => spans[i]));
 
     /// <summary>The widest empty band near the middle with spans on both sides.</summary>

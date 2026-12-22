@@ -293,7 +293,7 @@ internal static class OxSideBySide
 
     private const int MinColumnLines = 3;
 
-    private static bool IsMarker(char c) =>
+    internal static bool IsMarker(char c) =>
         c is '\u2022' or '\u00B7' or '\u25E6' or '\u25AA' or '\u2023' or '\u27A2' or '\u27A4' or '\u25BA' or '\u25B6'
             or '\u25CB' or '\u25CF' or '-' or '\u2013' or '\u2014';
 

@@ -352,7 +352,7 @@ public sealed class PdfInlineMathTests
         const string text = "The value \u00E9 is found where x = 8 on this line.";
         var element = PdfStructure.Build(new List<List<SegmentData>> { new() { Seg(text, 700) } })!.Elements.Single();
         Assert.Equal("The value \u00E9 is found where $x = 8$ on this line.", element.Text);
-        Assert.Equal(text, element.Attributes![InternalElement.MarkdownPlainTextAttribute]);
+        Assert.Equal(text, element.Attributes![InternalElement.PlainTextAttribute]);
         Assert.False(element.Annotations.Single().Kind.MathDisplay);
     }
 

@@ -1,3 +1,4 @@
+using XRay.Content.Internal.PdfOxide.Text;
 namespace XRay.Content.Internal.Pdf;
 
 /// <summary>
@@ -313,7 +314,7 @@ internal static partial class PdfTableReconstruct
     private static bool IsListMarkerContent(string text) =>
         Filled(text) && SplitWhitespace(text).All(token =>
         {
-            if (token.Length == 1) return token[0] is '-' or '–' or '*' || PdfSpanBands.IsMarker(token[0]);
+            if (token.Length == 1) return token[0] is '-' or '–' or '*' || OxSideBySide.IsMarker(token[0]);
             if (token[^1] is not ('.' or ')')) return false;
             string label = token[..^1];
             return label.All(char.IsAsciiDigit) || label.Length == 1 && char.IsAsciiLetterLower(label[0]);
@@ -323,7 +324,7 @@ internal static partial class PdfTableReconstruct
     {
         var rows = grid.Where(row => row.Any(Filled)).ToList();
         return rows.Count >= BulletedListMinRows
-            && rows.All(row => PdfSpanBands.OpensBulletedItem(row.First(Filled).Trim()))
+            && rows.All(row => OxSideBySide.OpensBulletedItem(row.First(Filled).Trim()))
             && !rows.Any(row => row.Any(cell => cell.Any(char.IsAsciiDigit)));
     }
 
@@ -336,7 +337,7 @@ internal static partial class PdfTableReconstruct
         for (int column = 0; column < rows.Max(row => row.Count); column++)
         {
             var cells = rows.Select(row => CellAt(row, column)).Where(Filled).ToList();
-            int bullets = cells.Count(PdfSpanBands.OpensBulletedItem);
+            int bullets = cells.Count(OxSideBySide.OpensBulletedItem);
             if (bullets >= BulletColumnMinLines && bullets * 2 >= cells.Count) bulletColumns++;
         }
         return bulletColumns >= 2 && !rows.Any(row => row.Any(cell => IsNumericValueCell(cell.Trim())));

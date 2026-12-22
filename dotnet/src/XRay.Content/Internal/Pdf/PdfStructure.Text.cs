@@ -110,7 +110,7 @@ public static partial class PdfStructure
             var marks = typewriter ? null : MarkInlineMath(text, annotations);
             if (marks is null) return builder.PushParagraph(text, annotations, page, bbox);
             uint prose = builder.PushParagraph(marks.Value.Text, marks.Value.Annotations, page, bbox);
-            builder.MergeAttribute(prose, InternalElement.MarkdownPlainTextAttribute, text);
+            builder.SetAttribute(prose, InternalElement.PlainTextAttribute, text);
             return prose;
         }
         var (resolved, marked) = PdfMathSentinels.Resolve(text, annotations);
@@ -203,7 +203,7 @@ public static partial class PdfStructure
         InternalDocumentBuilder builder, uint element, string source, List<TextAnnotation> annotations)
     {
         if (annotations.Exists(a => a.Kind.MathDisplay is not null))
-            builder.MergeAttribute(element, InternalElement.MarkdownPlainTextAttribute, PdfMathSentinels.Strip(source));
+            builder.SetAttribute(element, InternalElement.PlainTextAttribute, PdfMathSentinels.Strip(source));
     }
 
     private static (string Text, List<TextAnnotation> Annotations) ExtractTextAndAnnotations(
