@@ -28,7 +28,7 @@ internal static class CfbBuilder
     private const int FatEntriesPerSector = SectorSize / 4;
 
     /// <summary>Build a container holding the given streams at the root storage.</summary>
-    /// <param name="streams">Stream name (no leading '/') and its bytes, in directory order.</param>
+    /// <param name="streams">Stream name (no leading '/'; "Folder/Name" puts it in a storage) and its bytes, in directory order.</param>
     public static byte[] Build(params (string Name, byte[] Data)[] streams) =>
         Build(Guid.Empty, streams);
 
@@ -75,7 +75,7 @@ internal static class CfbBuilder
         uint miniFatStart = miniFatSectors == 0 ? Endofchain : (uint)nextSector;
         nextSector += miniFatSectors;
 
-        int dirSectorCount = (streams.Length + 1 + DirEntriesPerSector - 1) / DirEntriesPerSector;
+        int dirSectorCount = (streams.Length + Folders(streams).Count + 1 + DirEntriesPerSector - 1) / DirEntriesPerSector;
         uint dirStart = (uint)nextSector;
         nextSector += dirSectorCount;
 
@@ -183,21 +183,44 @@ internal static class CfbBuilder
             WriteU32(image, at + 76, Nostream);  // child
         }
 
-        // The root storage owns the mini stream. Its child is the first stream, and the rest
-        // hang off that one's right sibling — a degenerate (unbalanced) red-black tree, which
+        // The streams come first, then the storages. The entries of a storage hang off its child, each
+        // one the right sibling of the one before: a degenerate (unbalanced) red-black tree, which
         // readers walk the same way as a balanced one.
+        var folders = Folders(streams);
+        static string? FolderOf(string name) => name.Contains('/') ? name[..name.IndexOf('/')] : null;
+        List<uint> Entries(string? folder)
+        {
+            var entries = Enumerable.Range(0, streams.Length).Where(i => FolderOf(streams[i].Name) == folder).Select(i => (uint)i + 1).ToList();
+            if (folder is null) entries.AddRange(folders.Select((_, i) => (uint)(streams.Length + 1 + i)));
+            return entries;
+        }
+        uint First(string? folder) => Entries(folder) is [var first, ..] ? first : Nostream;
+        uint After(string? folder, uint entry)
+        {
+            var entries = Entries(folder);
+            int next = entries.IndexOf(entry) + 1;
+            return next < entries.Count ? entries[next] : Nostream;
+        }
+
         WriteDirEntry(image, offset, "Root Entry", type: 5,
             start: miniStreamStart, size: (ulong)miniStreamLength,
-            left: Nostream, right: Nostream, child: streams.Length > 0 ? 1u : Nostream);
+            left: Nostream, right: Nostream, child: First(null));
         rootClsid.TryWriteBytes(image.AsSpan(offset + 80, 16));
 
         for (int i = 0; i < streams.Length; i++)
-            WriteDirEntry(image, offset + (i + 1) * DirEntrySize, streams[i].Name, type: 2,
+            WriteDirEntry(image, offset + (i + 1) * DirEntrySize, streams[i].Name[(streams[i].Name.IndexOf('/') + 1)..], type: 2,
                 start: startSectors[i], size: (ulong)streams[i].Data.Length,
-                left: Nostream,
-                right: i + 1 < streams.Length ? (uint)(i + 2) : Nostream,
-                child: Nostream);
+                left: Nostream, right: After(FolderOf(streams[i].Name), (uint)i + 1), child: Nostream);
+        for (int i = 0; i < folders.Count; i++)
+        {
+            uint entry = (uint)(streams.Length + 1 + i);
+            WriteDirEntry(image, offset + (int)entry * DirEntrySize, folders[i], type: 1,
+                start: 0, size: 0, left: Nostream, right: After(null, entry), child: First(folders[i]));
+        }
     }
+
+    private static List<string> Folders((string Name, byte[] Data)[] streams) =>
+        streams.Where(s => s.Name.Contains('/')).Select(s => s.Name[..s.Name.IndexOf('/')]).Distinct().ToList();
 
     private static void WriteDirEntry(
         byte[] image, int at, string name, byte type, uint start, ulong size,

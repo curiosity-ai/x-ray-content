@@ -1,12 +1,14 @@
 // Ported from Rust `crates/xberg/src/extractors/hwpx.rs` and the `unhwp` crate's HWPX path
 // (container.rs / section.rs / styles.rs / mod.rs). Self-contained: parses the ZIP-based
-// Hangul OWPML container directly with System.IO.Compression + System.Xml.Linq.
+// Hangul OWPML container directly with System.IO.Compression + System.Xml.Linq. The sections are
+// read by Internal/Hwp/HwpxBody.
 
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
 using XRay.Content.Core;
+using XRay.Content.Internal.Hwp;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -17,6 +19,9 @@ public sealed class HwpxExtractor : IExtractor
     public IEnumerable<string> SupportedMimeTypes => new[] { "application/haansofthwpx" };
 
     public int Priority => 50;
+
+    /// <summary>The most one part of the package inflates to.</summary>
+    private const long MaxMember = 100L * 1024 * 1024;
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
@@ -43,21 +48,21 @@ public sealed class HwpxExtractor : IExtractor
         var builder = new InternalDocumentBuilder("hwpx");
         builder.SetMimeType(mimeType);
 
-        // Heading-level map from Contents/header.xml paragraph styles.
-        var headingLevels = ParseStyles(ReadEntry(archive, "Contents/header.xml"));
+        string? Read(string path) =>
+            archive.GetEntry(path) is { } entry ? Decode(ZipBombValidator.ReadBounded(entry, MaxMember)) : null;
 
-        // Metadata from Contents/content.hpf (OPF).
-        string? contentHpf = ReadEntry(archive, "Contents/content.hpf");
+        // Metadata and the section list come from Contents/content.hpf (OPF).
+        string? contentHpf = Read("Contents/content.hpf");
         var meta = ParseMetadata(contentHpf);
 
-        // Section list (spine order, else scan for Contents/section*.xml).
-        var sections = ListSections(archive, contentHpf);
-        foreach (var path in sections)
+        var styles = new HwpxStyles(ParseOptional(Read("Contents/header.xml"), limits));
+        var body = new HwpxBody(archive, builder, styles, limits, MaxMember);
+        foreach (var path in ListSections(archive, contentHpf))
         {
-            string? xml = ReadEntry(archive, path);
-            if (xml is null) continue;
-            ProcessSection(Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace).Root!, builder, headingLevels);
+            if (Read(path) is not { } xml) continue;
+            body.ReadSection(XmlLimits.Parse(xml, LoadOptions.PreserveWhitespace, limits).Root!);
         }
+        body.Finish();
 
         var doc = builder.Build();
         doc.Metadata = meta;
@@ -112,122 +117,6 @@ public sealed class HwpxExtractor : IExtractor
         return m;
     }
 
-    // ── styles (heading levels) ───────────────────────────────────────────────
-
-    private static Dictionary<uint, byte> ParseStyles(string? headerXml)
-    {
-        var map = new Dictionary<uint, byte>();
-        if (headerXml is null) return map;
-
-        XDocument doc;
-        try { doc = Cancel.ParseXml(headerXml); }
-        catch (Exception) when (Cancel.NotCancelling) { return map; }
-
-        foreach (var el in doc.Descendants())
-        {
-            string name = el.Name.LocalName;
-            if (name is not ("paraShape" or "paraPr" or "paraProperties")) continue;
-            uint id = GetUIntAttr(el, "id") ?? 0;
-            byte level = 0;
-            foreach (var child in el.Descendants())
-            {
-                string cn = child.Name.LocalName;
-                if (cn is "outlineLevel" or "heading" or "level")
-                {
-                    int? lv = GetIntAttr(child, "val") ?? GetIntAttr(child, "level");
-                    if (lv is > 0) level = (byte)Math.Min(lv.Value, 6);
-                }
-            }
-            if (level > 0) map[id] = level;
-        }
-        return map;
-    }
-
-    // ── section walk ──────────────────────────────────────────────────────────
-
-    private static void ProcessSection(XElement sec, InternalDocumentBuilder builder, Dictionary<uint, byte> headings)
-    {
-        foreach (var child in sec.Elements())
-        {
-            switch (child.Name.LocalName)
-            {
-                case "p": ProcessParagraph(child, builder, headings); break;
-                case "tbl": ProcessTable(child, builder); break;
-            }
-        }
-    }
-
-    private static void ProcessParagraph(XElement p, InternalDocumentBuilder builder, Dictionary<uint, byte> headings)
-    {
-        byte headingLevel = ResolveHeadingLevel(p, headings);
-        string text = ParagraphText(p).Trim();
-
-        if (text.Length > 0)
-        {
-            if (headingLevel > 0)
-                builder.PushHeading(headingLevel, text, null, null);
-            else
-                builder.PushParagraph(text, new(), null, null);
-        }
-
-        // Tables nested inside runs / ctrl appear as separate blocks after the paragraph.
-        foreach (var tbl in p.Descendants().Where(e => e.Name.LocalName == "tbl"))
-            ProcessTable(tbl, builder);
-    }
-
-    private static byte ResolveHeadingLevel(XElement p, Dictionary<uint, byte> headings)
-    {
-        byte level = 0;
-        uint? paraPr = GetUIntAttr(p, "paraPrIDRef");
-        if (paraPr is not null && headings.TryGetValue(paraPr.Value, out var l1)) level = l1;
-        uint? styleId = GetUIntAttr(p, "styleIDRef");
-        if (styleId is not null && headings.TryGetValue(styleId.Value, out var l2) && l2 > 0) level = l2;
-        return level;
-    }
-
-    /// <summary>Concatenate `hp:t` text within a paragraph's runs, skipping content under
-    /// `ctrl` elements and emitting a space for each `hp:tab`. Nested table cell text is
-    /// excluded (handled separately).</summary>
-    private static string ParagraphText(XElement p)
-    {
-        var sb = new StringBuilder();
-        foreach (var run in p.Elements().Where(e => e.Name.LocalName == "run"))
-            AppendRunText(run, sb);
-        return sb.ToString();
-    }
-
-    private static void AppendRunText(XElement node, StringBuilder sb)
-    {
-        foreach (var child in node.Elements())
-        {
-            string name = child.Name.LocalName;
-            if (name == "ctrl") continue;         // skip control fields (formulas, footnotes, …)
-            if (name == "tbl") continue;           // tables handled separately
-            if (name == "t") { sb.Append(child.Value); continue; }
-            if (name == "tab") { sb.Append(' '); continue; }
-            AppendRunText(child, sb);
-        }
-    }
-
-    private static void ProcessTable(XElement tbl, InternalDocumentBuilder builder)
-    {
-        var rows = new List<List<string>>();
-        foreach (var tr in tbl.Elements().Where(e => e.Name.LocalName == "tr"))
-        {
-            var cells = new List<string>();
-            foreach (var tc in tr.Elements().Where(e => e.Name.LocalName == "tc"))
-            {
-                var sb = new StringBuilder();
-                foreach (var cp in tc.Descendants().Where(e => e.Name.LocalName == "p"))
-                    sb.Append(ParagraphText(cp));
-                cells.Add(sb.ToString());
-            }
-            rows.Add(cells);
-        }
-        if (rows.Count > 0)
-            builder.PushTableFromCells(rows, null, null);
-    }
-
     // ── section listing ──────────────────────────────────────────────────────
 
     private static List<string> ListSections(ZipArchive archive, string? hpf)
@@ -271,7 +160,10 @@ public sealed class HwpxExtractor : IExtractor
                 if (entry.FullName.StartsWith("Contents/section", StringComparison.Ordinal)
                     && entry.FullName.EndsWith(".xml", StringComparison.Ordinal))
                     sections.Add(entry.FullName);
-            sections.Sort(StringComparer.Ordinal);
+            // By number: section10 follows section9.
+            sections.Sort((x, y) => SectionNumber(x) != SectionNumber(y)
+                ? SectionNumber(x).CompareTo(SectionNumber(y))
+                : string.CompareOrdinal(x, y));
         }
 
         if (sections.Count == 0)
@@ -281,18 +173,20 @@ public sealed class HwpxExtractor : IExtractor
 
     // ── helpers ────────────────────────────────────────────────────────────────
 
-    private static string? ReadEntry(ZipArchive archive, string path)
+    private static int SectionNumber(string path) =>
+        int.TryParse(Path.GetFileNameWithoutExtension(path)["section".Length..], out int number) ? number : int.MaxValue;
+
+    /// <summary>The header part only adds styles; one that cannot be read leaves the text without them.</summary>
+    private static XDocument? ParseOptional(string? xml, SecurityLimits limits)
     {
-        var entry = archive.GetEntry(path);
-        if (entry is null) return null;
-        using var s = entry.Open();
-        using var r = new StreamReader(s, Encoding.UTF8);
-        return r.ReadToEnd();
+        if (xml is null) return null;
+        try { return XmlLimits.Parse(xml, LoadOptions.None, limits); }
+        catch (System.Xml.XmlException) { return null; }
     }
 
-    private static uint? GetUIntAttr(XElement e, string name) =>
-        uint.TryParse(e.Attribute(name)?.Value, out var v) ? v : null;
-
-    private static int? GetIntAttr(XElement e, string name) =>
-        int.TryParse(e.Attribute(name)?.Value, out var v) ? v : null;
+    private static string Decode(byte[] data)
+    {
+        using var reader = new StreamReader(new MemoryStream(data), Encoding.UTF8);
+        return reader.ReadToEnd();
+    }
 }

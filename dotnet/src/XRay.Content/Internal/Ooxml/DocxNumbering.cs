@@ -191,7 +191,7 @@ internal sealed class DocxNumbering
         return painted.Length == 0 ? null : painted;
     }
 
-    private static string? FormatCounter(long value, string? format)
+    internal static string? FormatCounter(long value, string? format)
     {
         string number = value.ToString(CultureInfo.InvariantCulture);
         return (format ?? "decimal") switch
