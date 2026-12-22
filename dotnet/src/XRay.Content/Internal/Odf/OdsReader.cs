@@ -152,36 +152,48 @@ internal static class OdsReader
                 }
             }
 
-            if (runs.Any(r => r.Text is not null || r.Formula is not null))
-                for (long r = 0; r < repeat && row + r < int.MaxValue; r++)
-                    if (!Place((int)(row + r), runs)) return;
+            if (runs.Any(r => r.Text is not null || r.Formula is not null)) PlaceRepeated(row, repeat, runs);
             row = Math.Min(row + repeat, int.MaxValue);
         }
 
-        private bool Place(int row, List<Run> runs)
+        /// <summary>
+        /// Writes a row as often as it is repeated. Only filled cells count towards a limit, so the
+        /// others must not cost anything per repetition: a short file can repeat a row of thousands of
+        /// empty ones a million times, over and over.
+        /// </summary>
+        private void PlaceRepeated(long row, long repeat, List<Run> runs)
         {
-            Cancel.ThrowIfRequested();
-            long col = 0;
+            var filled = new List<(long Col, Run Run)>();
+            long firstBlank = -1, lastBlank = -1, col = 0;
             foreach (var run in runs)
             {
                 if (run.Text is { Length: 0 })
                 {
-                    // An empty string is a cell to calamine: it widens the used range.
-                    _cells.Add(row, (int)Math.Min(col, int.MaxValue), "");
-                    _cells.Add(row, (int)Math.Min(col + run.Count - 1, int.MaxValue), "");
+                    if (firstBlank < 0) firstBlank = col;
+                    lastBlank = col + run.Count - 1;
                 }
-                else if (run.Text is { } text)
-                {
-                    for (long c = 0; c < run.Count && col + c < int.MaxValue; c++)
-                        if (!_cells.Add(row, (int)(col + c), text)) return false;
-                }
-                else if (run.Formula is { } formula)
-                {
-                    for (long c = 0; c < run.Count && col + c < int.MaxValue; c++)
-                        if (!_cells.AddFormulaWithoutResult(row, (int)(col + c), formula)) return false;
-                }
+                else if (run.Text is not null || run.Formula is not null) filled.Add((col, run));
                 col += run.Count;
             }
+
+            long end = Math.Min(row + repeat, int.MaxValue);
+            bool widens = firstBlank >= 0 && end > row;
+            // An empty string is a cell to calamine: it widens the used range.
+            if (widens) _cells.Add((int)row, (int)Math.Min(firstBlank, int.MaxValue), "");
+            if (filled.Count > 0)
+                for (long r = row; r < end; r++)
+                    if (!Place((int)r, filled)) return;
+            if (widens) _cells.Add((int)(end - 1), (int)Math.Min(lastBlank, int.MaxValue), "");
+        }
+
+        private bool Place(int row, List<(long Col, Run Run)> filled)
+        {
+            Cancel.ThrowIfRequested();
+            foreach (var (col, run) in filled)
+                for (long c = 0; c < run.Count && col + c < int.MaxValue; c++)
+                    if (!(run.Text is { } text
+                            ? _cells.Add(row, (int)(col + c), text)
+                            : _cells.AddFormulaWithoutResult(row, (int)(col + c), run.Formula!))) return false;
             return true;
         }
 

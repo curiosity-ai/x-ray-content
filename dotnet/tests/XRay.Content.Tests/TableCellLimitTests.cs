@@ -229,6 +229,26 @@ public class TableCellLimitTests
     }
 
     /// <summary>A value repeated over a whole sheet is written out only as far as the limit.</summary>
+    /// <summary>Cells holding an empty string fill nothing, so no limit counts them.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("end")]
+    public void ARepeatedRowOfEmptyOdsCellsCostsNothingPerRepetition(string last)
+    {
+        string blank = "<table:table-cell office:value-type=\"string\" office:string-value=\"\"/>";
+        string body = $"<table:table-row>{OdsCell("start")}</table:table-row>"
+            + string.Concat(Enumerable.Repeat("<table:table-row table:number-rows-repeated=\"1048576\">"
+                + string.Concat(Enumerable.Repeat(blank + "<table:table-cell/>", 5_000)) + "</table:table-row>", 20))
+            + (last.Length == 0 ? "" : $"<table:table-row>{OdsCell(last)}</table:table-row>");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var filled = Filled(Extract(Ods([("E", body)]), OdsMime, "a.ods", 20_000));
+
+        Assert.Contains("start", filled);
+        Assert.Equal(last.Length > 0, filled.Contains("end"));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(30), $"took {watch.Elapsed}");
+    }
+
     [Fact]
     public void ARepeatedOdsValueStopsAtTheLimit()
     {
