@@ -9,6 +9,7 @@ measurements and the order to work in. This is the list behind it.
   fixing it. Several entries often share one cause.
 - Entry ids number the entries of four working lists and mean nothing outside this file; the C# and Rust locations are what to use.
 - Entries about limits on hostile input are not listed here. They belong with the security work.
+- An entry is removed when it is fixed; the counts are those of the comparison.
 - C# paths are under `dotnet/src/XRay.Content/`, Rust paths under `vendor/xberg/crates/`.
 
 ## Value H (93)
@@ -49,14 +50,12 @@ measurements and the order to work in. This is the list behind it.
 | office-38 | S | Extractors/HwpExtractor.cs:222 | extraction/hwp/parser.rs | Codes 0x18-0x1F skip seven more code units, so each hyphen/fixed-width/non-breaking space swallows the next seven characters. |
 | office-41 | S | Extractors/HwpxExtractor.cs:212 | extractors/hwpx.rs | Cells are laid out by index in the row; cellAddr/cellSpan are ignored, so values shift left under a rowspan. |
 | office-42 | M | Extractors/HwpExtractor.cs:141 | extraction/hwp/parser.rs | HWP tables are not read at all: cell paragraphs come out as loose body paragraphs. Port the table model with the new position rule. |
-| office-45 | S | Internal/Ooxml/PptxReader.cs:433 | extraction/pptx/elements.rs | JoinRuns inserts a space at every run boundary (breaks words) and the order is a plain (y,x) sort. Dropping notes from plain output (:697) is to DISCUSS. |
+| office-45 | S | Internal/Ooxml/PptxReader.cs (LayOut) | extraction/pptx/elements.rs | Shapes are ordered by a plain (y,x) sort. |
 | office-58 | M | Extractors/DocExtractor.cs:436 | extraction/doc/chpx.rs | Tracked-deleted text is extracted beside its replacement; no CHPX is read. |
 | office-60 | S | Internal/Excel/ExcelNumberFormat.cs:517 | extraction/excel/datetime.rs | The 1904 date system is never read, so with C#'s default formatting EVERY date of such a workbook is about four years off (not only serial 0). |
-| office-64 | S | Internal/Ooxml/DocxReader.cs:503 | extraction/docx/table/mod.rs | w:trPr/w:del is ignored, so tracked-deleted rows are extracted (as text or as empty rows). |
 | office-69 | S | Internal/Rtf/RtfParser.cs:748 | extractors/rtf/ | Closing a group that produced text inserts a space, so 12{\i 34}56 becomes "12 34 56" style output. |
 | office-71 | S | Internal/Rtf/RtfParser.cs:1185 | extractors/rtf/ | \deleted is not handled, so tracked-deleted text is extracted. |
-| office-76 | S | Rendering/PlainRenderer.cs:234 | rendering/plain.rs | Plain output prints only definitions on the Footnote layer; WordPerfect (WordPerfectExtractor.cs:320) never sets it, so notes are lost. By the same reading RST, Org, Typst, Markdown, Djot, FB2 definitions and PPT notes are too. |
-| office-77 | M | Extractors/DocxExtractor.cs:92 | extraction/docx/parser.rs | Inline equations are pulled out of their sentence and pushed as separate formulas before the paragraph. |
+| office-76 | S | Rendering/PlainRenderer.cs:234 | rendering/plain.rs | Plain output prints only definitions on the Footnote layer; WordPerfect (WordPerfectExtractor.cs:320) never sets it, so notes are lost. By the same reading RST, Org, Typst, Markdown, Djot, FB2 definitions are too. |
 | office-80 | M | Internal/Doc/DocPapx.cs | extraction/doc/list_numbers.rs | List paragraphs carry no computed number/label. |
 | office-81 | S | Extractors/DocxExtractor.cs:598 | extractors/docx.rs | Plain output contains inline Markdown markup in table cells and notes, and [Image: name] placeholders for unnamed drawings. |
 | office-92 | M | Internal/Ooxml/DocxReader.cs:652 | extraction/docx/parser.rs | List labels (Q4., (b), 3.2) are not computed; the reader keeps only an ordered flag. Renderers already support ListItemSourceLabel. |
@@ -64,21 +63,12 @@ measurements and the order to work in. This is the list behind it.
 | office-100 | L | Extractors/DocExtractor.cs:784 | extraction/doc/papx.rs | Tables become tab-separated text; no rows or cells. |
 | office-101 | S | Internal/Odf/OdfContentParser.cs:529 | extractors/odt.rs | text:s emits nothing, joining words; ExtractNodeText (:556) reads only the first text node of a child, so table cells and list items with styled spans lose text. |
 | office-102 | S | Internal/Rtf/RtfParser.cs:761 | extractors/rtf/ | \~ and \_ come out as literal ~ and _; an escaped brace/backslash inside a table row is written to the body, not the cell. |
-| office-105 | S | Internal/Ooxml/DocxReader.cs:414 | extractors/docx.rs | [^N] is written into the text AND a FootnoteReference node is emitted, with raw ids rather than renumbered ones; same in ODT (OdfContentParser.cs:235 and :298). |
-| office-107 | S | Internal/Ooxml/DocxReader.cs:326 | extraction/docx/parser.rs | w:moveTo is not descended, so moved text is missing altogether. |
-| office-108 | S | Internal/Ooxml/PptxReader.cs:547 | extraction/pptx/container.rs | Notes are matched by file number, not relationship, so they can land on the wrong slide. |
+| office-105 | S | Internal/Odf/OdfContentParser.cs:235, :298 | extractors/odt.rs | [^N] is written into the text AND a FootnoteReference node is emitted, with raw ids rather than renumbered ones (ODT; DOCX is fixed). |
 | office-112 | S | Internal/Ooxml/PptxReader.cs:331 | extraction/pptx/parser.rs | p:xfrm is not read, so every table, chart and SmartArt sorts to the top of its slide. |
 | office-115 | S | Internal/Rtf/RtfImages.cs:71 | extractors/rtf/images.rs | \bin payloads are skipped, hex in nested groups (\blipuid) is mixed into the picture bytes, and \nonshppict copies are returned twice. |
 | office-117 | S | Extractors/DocExtractor.cs:508 | extraction/doc/piece_table.rs | A UTF-16 piece that is over 25% CJK is re-read as CP1252, garbling Chinese and Japanese documents. |
-| office-119 | S | Extractors/DocxExtractor.cs:222 | extractors/docx.rs | Footnotes and endnotes share the key fn{id}; one definition replaces the other. |
-| office-121 | S | Internal/Ooxml/DocxReader.cs:414 | extraction/docx/parser.rs | Id 1 is skipped as reserved, so Word's first footnote/endnote is lost. |
 | office-124 | S | Internal/Odf/OdfContentParser.cs:89 | extractors/odt.rs | A draw:frame directly under office:text (page-anchored) is skipped with its text; an encrypted file gives a generic XML error. |
 | office-128 | S | Internal/Ooxml/DocxReader.cs:585 | extraction/docx/styles/mod.rs | Style definitions keep no numPr, so List Bullet / List Number paragraphs are not list items. |
-| office-130 | M | Extractors/PptExtractor.cs:99 | extraction/ppt/mod.rs | Title is guessed from the first line of up to 80 characters; the placeholder type is not read. |
-| office-131 | M | Extractors/PptExtractor.cs:129 | extraction/ppt/mod.rs | All RT_SLIDE records are scanned linearly; UserEdit/persist directory is ignored, so old revisions are emitted. |
-| office-132 | M | Extractors/PptExtractor.cs:118 | extraction/ppt/mod.rs | Notes are matched by list index and the notes master is not excluded. |
-| office-134 | M | Extractors/PptExtractor.cs:129 | extraction/ppt/mod.rs | Same cause as office-131: deleted slides and wrong order. |
-| office-135 | M | Extractors/PptExtractor.cs:262 | extraction/ppt/mod.rs | Titles held in the outline go to the loose texts, which are ignored once slides exist. |
 | other-79 | S | Internal/Commonmark/ComrakBridge.cs:150,581 | rendering/markdown.rs; rendering/comrak_bridge | "14. März" in a bullet loses its number: the marker strip runs on unordered items too |
 | other-81 | S-M | Internal/Email/MimeParser.cs:338; HeaderDecoder.cs | extractors/email | raw 8-bit header text is kept as Latin-1 (message decoded as Latin-1, only =?..?= decoded) |
 | other-86 | M | Extractors/MarkdownExtractor.cs:49, RstExtractor.cs:24, OrgExtractor.cs:25, TypstExtractor.cs:31, MdxExtractor.cs:38, DjotExtractor.cs:32; XmlExtractor.cs:547 | shared decoder (utils, `quality`) | bytes are decoded as UTF-8 unconditionally; CsvExtractor.cs:154-205 already has a charset helper to share. Upstream needs its `quality` feature for this |
