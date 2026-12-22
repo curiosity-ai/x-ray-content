@@ -210,6 +210,7 @@ public static class Derive
     private static List<PageContent>? BuildPages(InternalDocument doc)
     {
         var pageMap = new SortedDictionary<uint, List<InternalElement>>();
+        for (uint p = 1; p <= doc.PageCount; p++) pageMap[p] = new List<InternalElement>();
         foreach (var elem in doc.Elements)
         {
             if (elem.Page is uint p)

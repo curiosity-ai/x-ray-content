@@ -53,13 +53,13 @@ public sealed class OcrProcessorTests
         public void Dispose() { }
     }
 
-    /// <summary>A recognizer that is always slower than a 20 ms ceiling, and obeys its token.</summary>
-    private sealed class SlowEngine(CancellationTokenSource? caller = null) : IOcrEngine
+    /// <summary>A recognizer that takes a given time, by default far longer than any ceiling tested, and obeys its token.</summary>
+    private sealed class SlowEngine(CancellationTokenSource? caller = null, int milliseconds = 30_000) : IOcrEngine
     {
         public OcrImageResult Recognize(ReadOnlySpan<byte> imageBytes, CancellationToken cancellationToken = default)
         {
             caller?.Cancel();
-            cancellationToken.WaitHandle.WaitOne(500);
+            cancellationToken.WaitHandle.WaitOne(milliseconds);
             cancellationToken.ThrowIfCancellationRequested();
             return new OcrImageResult("recognised text", 1);
         }
@@ -81,7 +81,7 @@ public sealed class OcrProcessorTests
         var ocr = new OcrOptions { Mode = OcrMode.AllImages, PerImageTimeout = TimeSpan.FromMilliseconds(milliseconds) };
         OcrProcessor.Process(doc, Array.Empty<byte>(), PngMime,
             new ExtractionConfig { Ocr = ocr, Options = new XRayOptions { EnforceTimeLimits = enforce } },
-            _ => new SlowEngine());
+            _ => new SlowEngine(milliseconds: expected == 0 ? 30_000 : 200));
 
         Assert.Equal(expected, OcrTexts(doc).Count);
         Assert.Equal(1 - expected, doc.ProcessingWarnings.Count);

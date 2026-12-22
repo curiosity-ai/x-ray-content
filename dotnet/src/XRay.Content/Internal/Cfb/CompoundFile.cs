@@ -118,12 +118,16 @@ internal sealed class CompoundFile
         int rootIdx = Array.FindIndex(_dir, e => e.Type == 5);
         if (rootIdx < 0) yield break;
         var stack = new Stack<(int idx, string parentPath)>();
+        // An entry has one parent. A damaged directory can make a storage its own descendant.
+        var seen = new HashSet<int> { rootIdx };
         // Push top-level children of root.
         foreach (int c in Children(rootIdx).AsEnumerable().Reverse())
             stack.Push((c, ""));
         while (stack.Count > 0)
         {
+            Cancel.ThrowIfRequested();
             var (idx, parent) = stack.Pop();
+            if (!seen.Add(idx)) continue;
             var e = _dir[idx];
             string path = parent + "/" + e.Name;
             yield return new CfbEntry(path, e.Name, e.IsStorage, e.IsStream);
@@ -201,6 +205,9 @@ internal sealed class CompoundFile
 
     private byte[] ReadRegularChain(uint start, ulong size)
     {
+        // A declared size is only a claim: no chain is longer than the allocation table, so nothing
+        // past that is allocated for.
+        size = Math.Min(size, ((ulong)_fat.Length + 1) * (ulong)_sectorSize);
         var outBuf = new byte[size];
         int written = 0;
         uint sector = start;
@@ -220,6 +227,7 @@ internal sealed class CompoundFile
 
     private byte[] ReadMiniChain(uint start, ulong size)
     {
+        size = Math.Min(size, ((ulong)_miniFat.Length + 1) * (ulong)_miniSectorSize);
         var outBuf = new byte[size];
         int written = 0;
         uint mini = start;
@@ -324,6 +332,12 @@ internal sealed class CompoundFile
         var entries = new DirEntry[count];
         for (int i = 0; i < count; i++)
             entries[i] = ParseDirEntry(raw, i * 128);
+
+        // A version 3 container limits a stream to 2 GB and stores its size in the low half of this
+        // field. The high half is not always written: [MS-CFB] 2.6.1 has readers of version 3 ignore
+        // it, because some writers leave whatever was in memory there.
+        if (U16(_data, 26) == 3)
+            foreach (var entry in entries) entry.Size &= 0xFFFFFFFF;
         return entries;
     }
 

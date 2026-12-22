@@ -15,6 +15,22 @@ public sealed class DocxRun
     public string? HyperlinkUrl;
     public string? MathLatex;
     public bool MathDisplay;
+
+    /// <summary>
+    /// Set on a run that is a footnote or endnote reference and nothing else: the number of the note, which
+    /// <see cref="Text"/> writes as <c>[^n]</c> and <see cref="DocxNote.Id"/> carries.
+    /// </summary>
+    public string? NoteLabel;
+
+    internal string? NoteId;
+    internal bool IsEndnote;
+
+    internal DocxRun WithoutText()
+    {
+        var copy = (DocxRun)MemberwiseClone();
+        copy.Text = "";
+        return copy;
+    }
 }
 
 public sealed class DocxParagraph
@@ -50,12 +66,15 @@ public sealed class DocxDrawing
     public string? Description;
 
     /// <summary>
-    /// Visible text of a <c>w:txbxContent</c> subtree reached through this drawing — the
-    /// DrawingML <c>wps:txbx</c> path or the VML <c>v:textbox</c> path. Paragraphs are joined
-    /// with newlines and surfaced as a single paragraph, so a text box never contributes
-    /// headings or list structure of its own.
+    /// The text of each text box the drawing holds (a group may hold many), from the DrawingML
+    /// <c>wps:txbx</c> path or the VML <c>v:textbox</c> path. Paragraphs are joined with newlines and a
+    /// box is surfaced as a single paragraph, so a text box never contributes headings or list
+    /// structure of its own.
     /// </summary>
-    public string? TextBoxContent;
+    public List<string> TextBoxes = new();
+
+    /// <summary>The text of the chart or SmartArt diagram the drawing shows, read from its own part.</summary>
+    public string? PartText;
 }
 
 public enum DocElementKind { Paragraph, Table, Drawing, PageBreak }
@@ -70,6 +89,10 @@ public sealed class DocElement
 
 public sealed class DocxNote
 {
+    /// <summary>
+    /// The number the note goes by. Footnotes and endnotes share one sequence, in the order the text refers to
+    /// them; a comment keeps the id the file gives it.
+    /// </summary>
     public string Id = "";
     public List<DocxParagraph> Paragraphs = new();
 }
@@ -108,6 +131,7 @@ public static class DocxReader
     {
         var doc = new DocxDocument();
         var rels = ReadRelationships(pkg);
+        var drawnParts = new DrawnParts(pkg);
         var styles = ReadStyles(pkg);
         doc.NumberingOrdered = ReadNumbering(pkg);
 
@@ -118,10 +142,10 @@ public static class DocxReader
         {
             var pageBreaks = new PageBreakState();
             int bodyChildren = 0;
-            foreach (var child in body.Elements())
+            foreach (var child in Content(body))
             {
                 Cancel.Every(bodyChildren++, 0x1F);
-                ParseBodyChild(child, doc, rels, pageBreaks);
+                ParseBodyChild(child, doc, rels, drawnParts, pageBreaks);
             }
         }
 
@@ -139,7 +163,131 @@ public static class DocxReader
         // A comment has the same shape as a note — an id and a body — but lives in its own part
         // and is somebody's remark about the document rather than part of it.
         doc.Comments = ReadNotes(pkg, "word/comments.xml", "comment", rels);
+        NumberNotes(doc);
         return doc;
+    }
+
+    /// <summary>
+    /// Give every footnote and endnote the number a reader knows it by, and write it into the references.
+    /// </summary>
+    /// <remarks>
+    /// The ids in the file are arbitrary and the two parts number independently, so footnote 2 and endnote 2 are
+    /// different notes. The order is the one <c>FootnoteCollector</c> numbers the definitions in: by first
+    /// reference, then the notes nothing refers to.
+    /// </remarks>
+    private static void NumberNotes(DocxDocument doc)
+    {
+        var notes = new Dictionary<(bool IsEndnote, string Id), DocxNote>();
+        foreach (var note in doc.Footnotes) notes.TryAdd((false, note.Id), note);
+        foreach (var note in doc.Endnotes) notes.TryAdd((true, note.Id), note);
+
+        var labels = new Dictionary<DocxNote, string>();
+        string Label(DocxNote note)
+        {
+            if (!labels.TryGetValue(note, out var label))
+                labels[note] = label = (labels.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return label;
+        }
+
+        void Number(IEnumerable<DocxParagraph> paragraphs)
+        {
+            foreach (var run in paragraphs.SelectMany(p => p.Runs))
+            {
+                if (run.NoteId is null || !notes.TryGetValue((run.IsEndnote, run.NoteId), out var note)) continue;
+                run.NoteLabel = Label(note);
+                run.Text = $"[^{run.NoteLabel}]";
+            }
+        }
+
+        foreach (var el in doc.Elements)
+        {
+            if (el.Paragraph is { } paragraph) Number([paragraph]);
+            if (el.Table is { } table)
+                Number(table.Rows.SelectMany(r => r.Cells).Where(c => !c.VMergeContinue).SelectMany(c => c.Paragraphs));
+        }
+        foreach (var note in doc.Footnotes.Concat(doc.Endnotes)) note.Id = Label(note);
+    }
+
+    // ── structure ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The content of an element, seeing through the elements that only wrap it.
+    /// </summary>
+    /// <remarks>
+    /// WordprocessingML lets a wrapper stand around blocks, table rows, cells and runs alike: a content control
+    /// (<c>w:sdt</c>), custom XML, a smart tag, a simple field, a text direction, and a tracked insertion or
+    /// move. What they hold is part of the document, a placeholder prompt included, which Word shows and prints.
+    /// A tracked deletion (<c>w:del</c>, <c>w:moveFrom</c>) is not. Of the alternatives in
+    /// <c>mc:AlternateContent</c> one is taken, since each says the same thing.
+    /// </remarks>
+    private static IEnumerable<XElement> Content(XElement parent)
+    {
+        var pending = new Stack<IEnumerator<XElement>>();
+        pending.Push(parent.Elements().GetEnumerator());
+        while (pending.Count > 0)
+        {
+            if (!pending.Peek().MoveNext())
+            {
+                pending.Pop();
+                continue;
+            }
+            var el = pending.Peek().Current;
+            var inside = el.Name.LocalName switch
+            {
+                "sdt" => el.Elements().FirstOrDefault(e => e.Name.LocalName == "sdtContent"),
+                "customXml" or "smartTag" or "fldSimple" or "ins" or "moveTo" or "dir" or "bdo" => el,
+                "AlternateContent" => el.Elements().FirstOrDefault(e => e.Name.LocalName == "Choice")
+                    ?? el.Elements().FirstOrDefault(e => e.Name.LocalName == "Fallback"),
+                _ => null,
+            };
+            if (inside is not null) pending.Push(inside.Elements().GetEnumerator());
+            else if (el.Name.LocalName is not ("sdt" or "AlternateContent")) yield return el;
+        }
+    }
+
+    /// <summary>Whether what an element holds is not part of the document as it reads now.</summary>
+    private static bool IsNotShown(XElement el) =>
+        el.Name.LocalName is "del" or "moveFrom"
+        || (el.Name.LocalName == "Fallback" && el.Parent?.Elements().Any(e => e.Name.LocalName == "Choice") == true);
+
+    /// <summary>
+    /// The paragraphs of a cell, a text box or a note in reading order, those of nested tables included. Text
+    /// boxes anchored in them are not entered: their drawings are elements of their own.
+    /// </summary>
+    private static IEnumerable<XElement> Paragraphs(XElement container)
+    {
+        var pending = new Stack<IEnumerator<XElement>>();
+        pending.Push(Content(container).GetEnumerator());
+        while (pending.Count > 0)
+        {
+            if (!pending.Peek().MoveNext())
+            {
+                pending.Pop();
+                continue;
+            }
+            var el = pending.Peek().Current;
+            if (el.Name.LocalName == "p") yield return el;
+            else if (el.Name.LocalName is "tbl" or "tr" or "tc") pending.Push(Content(el).GetEnumerator());
+        }
+    }
+
+    /// <summary>The charts and SmartArt diagrams of the main document, which are parts of their own.</summary>
+    private sealed class DrawnParts(OoxmlPackage pkg)
+    {
+        private Dictionary<string, string>? _targets;
+
+        public string? TextOf(XElement drawing)
+        {
+            if (OoxmlParts.DrawnPart(drawing) is not { } drawn) return null;
+            if (_targets is null)
+            {
+                _targets = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var r in OoxmlParts.RelationshipsOf(pkg, "word/document.xml"))
+                    if (!r.External) _targets[r.Id] = r.Target;
+            }
+            if (!_targets.TryGetValue(drawn.RelId, out var part) || pkg.ReadXml(part) is not { } xml) return null;
+            return drawn.IsChart ? OoxmlParts.ChartText(xml) : OoxmlParts.DiagramText(xml);
+        }
     }
 
     [ThreadStatic] private static Dictionary<string, StyleDef>? _styles;
@@ -160,14 +308,15 @@ public static class DocxReader
         public uint PendingTableBreaks;
     }
 
-    private static void ParseBodyChild(XElement el, DocxDocument doc, Dictionary<string, string> rels, PageBreakState pb)
+    private static void ParseBodyChild(
+        XElement el, DocxDocument doc, Dictionary<string, string> rels, DrawnParts drawnParts, PageBreakState pb)
     {
         switch (el.Name.LocalName)
         {
             case "p":
             {
                 // Drawings + page breaks open (and are recorded) before the enclosing paragraph closes.
-                uint deferred = EmitPreElements(el, doc, rels, pb, inTable: false);
+                uint deferred = EmitPreElements(el, doc, rels, drawnParts, pb, inTable: false);
                 doc.Elements.Add(new DocElement { Kind = DocElementKind.Paragraph, Paragraph = ParseParagraph(el, rels) });
                 // A break that fell after content already collected in this paragraph belongs
                 // behind the paragraph's own element, not in front of it (Rust GH#1416).
@@ -180,7 +329,7 @@ public static class DocxReader
                 // A page break inside a table is deferred rather than dropped: a form feed cannot
                 // be written into the middle of a table that renders as one markdown block, so it
                 // is flushed once the table element has been pushed (GH#1419).
-                EmitPreElements(el, doc, rels, pb, inTable: true);
+                EmitPreElements(el, doc, rels, drawnParts, pb, inTable: true);
                 doc.Elements.Add(new DocElement { Kind = DocElementKind.Table, Table = ParseTable(el, rels) });
                 for (; pb.PendingTableBreaks > 0; pb.PendingTableBreaks--)
                     doc.Elements.Add(new DocElement { Kind = DocElementKind.PageBreak });
@@ -194,7 +343,8 @@ public static class DocxReader
     /// that must instead be emitted straight <em>after</em> it — see <c>RecordBreak</c>.
     /// </summary>
     private static uint EmitPreElements(
-        XElement container, DocxDocument doc, Dictionary<string, string> rels, PageBreakState pb, bool inTable)
+        XElement container, DocxDocument doc, Dictionary<string, string> rels, DrawnParts drawnParts,
+        PageBreakState pb, bool inTable)
     {
         // Mirrors Rust's `current_run.text` / `current_paragraph.runs`: whether the paragraph has
         // collected anything yet at the point a break is reached. A run is pushed into the
@@ -226,6 +376,8 @@ public static class DocxReader
         {
             foreach (var e in node.Elements())
             {
+                // `<mc:AlternateContent>` carries the same shape twice (Choice=DrawingML, Fallback=VML).
+                if (IsNotShown(e)) continue;
                 Visit(e);
                 Walk(e);
                 if (e.Name.LocalName == "r") { closedRuns++; runHasText = false; }
@@ -238,6 +390,8 @@ public static class DocxReader
             {
                 case "drawing":
                     var draw = ParseDrawing(e, rels);
+                    draw.PartText = drawnParts.TextOf(e);
+                    if (inTable) draw.TextBoxes.Clear(); // the cell has them
                     doc.Drawings.Add(draw);
                     doc.Elements.Add(new DocElement { Kind = DocElementKind.Drawing, Drawing = draw });
                     pb.TextSinceBreak = true;
@@ -252,6 +406,7 @@ public static class DocxReader
                 case "tab":
                 case "noBreakHyphen":
                 case "sym":
+                case "ptab":
                 case "oMath":
                 case "oMathPara":
                 case "footnoteReference":
@@ -259,19 +414,14 @@ public static class DocxReader
                     pb.TextSinceBreak = true;
                     runHasText = true;
                     break;
-                // Legacy VML text box. `<mc:AlternateContent>` carries the same shape twice
-                // (Choice=DrawingML, Fallback=VML), so the fallback copy is dropped — the
-                // DrawingML copy inside `<w:drawing>` is the one that is kept, and taking both
-                // would emit the text box twice. A `w:pict` only becomes an element when it
-                // actually holds text; a picture-only one has nothing to contribute here.
+                // Legacy VML text box, on its own or as the only alternative. A `w:pict` only becomes an
+                // element when it actually holds text; a picture-only one has nothing to contribute here.
                 case "pict":
                 {
-                    if (e.Ancestors().Any(a => a.Name.LocalName == "Fallback")) break;
-                    var boxes = e.Descendants().Where(x => x.Name.LocalName == "txbxContent").ToList();
+                    if (inTable) break; // the cell has its boxes
+                    var boxes = TextBoxes(e, rels);
                     if (boxes.Count == 0) break;
-                    string boxText = CollectTxbxContentText(boxes[^1]);
-                    if (boxText.Length == 0) break;
-                    var pictDraw = new DocxDrawing { TextBoxContent = boxText };
+                    var pictDraw = new DocxDrawing { TextBoxes = boxes };
                     doc.Drawings.Add(pictDraw);
                     doc.Elements.Add(new DocElement { Kind = DocElementKind.Drawing, Drawing = pictDraw });
                     pb.TextSinceBreak = true;
@@ -295,6 +445,7 @@ public static class DocxReader
                 // Any other break type is a newline in the run's text, so it leaves the run
                 // non-empty even though nothing was rendered.
                 case "br":
+                case "cr":
                     runHasText = true;
                     break;
             }
@@ -325,13 +476,12 @@ public static class DocxReader
 
     private static void ParseRunContainer(XElement container, DocxParagraph para, string? hyperlinkUrl, Dictionary<string, string> rels)
     {
-        foreach (var child in container.Elements())
+        foreach (var child in Content(container))
         {
             switch (child.Name.LocalName)
             {
                 case "r":
-                    var run = ParseRun(child, hyperlinkUrl);
-                    if (run is not null) para.Runs.Add(run);
+                    ParseRun(child, hyperlinkUrl, para.Runs);
                     break;
                 case "hyperlink":
                     string? url = null;
@@ -360,7 +510,8 @@ public static class DocxReader
         }
     }
 
-    private static DocxRun? ParseRun(XElement r, string? hyperlinkUrl)
+    /// <summary>Add a <c>w:r</c>: one run, or several when note references divide its text.</summary>
+    private static void ParseRun(XElement r, string? hyperlinkUrl, List<DocxRun> runs)
     {
         var run = new DocxRun { HyperlinkUrl = hyperlinkUrl };
         var rPr = r.Elements().FirstOrDefault(e => e.Name.LocalName == "rPr");
@@ -396,7 +547,8 @@ public static class DocxReader
             }
         }
         // Text content: w:t (preserve), w:br (line break → \n), w:tab (→ \t), footnote/endnote refs.
-        foreach (var child in r.Elements())
+        runs.Add(run);
+        foreach (var child in Content(r))
         {
             switch (child.Name.LocalName)
             {
@@ -404,14 +556,24 @@ public static class DocxReader
                 // An in-run <w:tab/> separates words; a <w:pPr><w:tabs> tab-stop definition lives
                 // under the paragraph, not the run, so it stays invisible here (Rust GH#1377).
                 case "tab": run.Text += "\t"; break;
+                case "ptab": run.Text += "\t"; break;
+                // A hyphen that does not break and a character given by its code in a symbol font are
+                // elements rather than text. Both carry meaning: "-14 °C" can be written with either.
+                case "noBreakHyphen": run.Text += "\u2011"; break;
+                case "sym": run.Text += SymbolFonts.Decode(Attr(child, "font"), Attr(child, "char")); break;
                 case "br":
                     var brType = child.Attributes().FirstOrDefault(a => a.Name.LocalName == "type")?.Value;
                     if (brType != "page") run.Text += "\n";
                     break;
+                case "cr": run.Text += "\n"; break;
+                // `NumberNotes` writes the marker once every note is known; the text after it goes on in a
+                // run like this one.
                 case "footnoteReference":
                 case "endnoteReference":
-                    var id = child.Attributes().FirstOrDefault(a => a.Name.LocalName == "id")?.Value;
-                    if (id is not null && id != "0" && id != "1") run.Text += $"[^{id}]";
+                    if (Attr(child, "id") is not { } noteId) break;
+                    runs.Add(new DocxRun { NoteId = noteId, IsEndnote = child.Name.LocalName == "endnoteReference" });
+                    run = run.WithoutText();
+                    runs.Add(run);
                     break;
                 // A reviewer's comment is anchored to a point in the text, and that anchor is
                 // part of what the paragraph says: without a marker there is nothing to say the
@@ -424,8 +586,10 @@ public static class DocxReader
                 }
             }
         }
-        return run;
     }
+
+    private static string? Attr(XElement el, string name) =>
+        el.Attributes().FirstOrDefault(a => a.Name.LocalName == name)?.Value;
 
     private static DocxDrawing ParseDrawing(XElement drawing, Dictionary<string, string> rels)
     {
@@ -446,46 +610,68 @@ public static class DocxReader
             if (string.IsNullOrEmpty(descr)) descr = docPr.Attribute("name")?.Value;
             draw.Description = string.IsNullOrEmpty(descr) ? null : descr;
         }
-        foreach (var txbx in drawing.Descendants().Where(e => e.Name.LocalName == "txbxContent"))
-        {
-            string text = CollectTxbxContentText(txbx);
-            if (text.Length != 0) draw.TextBoxContent = text;
-        }
+        draw.TextBoxes = TextBoxes(drawing, rels);
         return draw;
     }
 
     /// <summary>
-    /// Collect the visible text of a <c>w:txbxContent</c> subtree: each <c>w:p</c> contributes one
-    /// line, with <c>w:tab</c> and <c>w:br</c> mapped to a tab and a newline. Empty paragraphs are
-    /// dropped and the rest joined with newlines.
+    /// The visible text of each text box under a drawing, in document order: each paragraph contributes one line,
+    /// and empty ones are dropped.
     /// </summary>
-    private static string CollectTxbxContentText(XElement txbx)
+    private static List<string> TextBoxes(XElement drawing, Dictionary<string, string> rels)
     {
-        var paragraphs = new List<string>();
-        var current = new StringBuilder();
-
-        void Walk(XElement el)
+        var boxes = new List<string>();
+        foreach (var box in BoxContents(drawing))
         {
-            foreach (var child in el.Elements())
-            {
-                switch (child.Name.LocalName)
-                {
-                    case "t": current.Append(child.Value); break;
-                    case "tab": current.Append('\t'); break;
-                    case "br": current.Append('\n'); break;
-                    default: Walk(child); break;
-                }
-                if (child.Name.LocalName == "p")
-                {
-                    paragraphs.Add(current.ToString());
-                    current.Clear();
-                }
-            }
+            var lines = Paragraphs(box)
+                .Select(p => string.Concat(ParseParagraph(p, rels).Runs
+                    .Select(r => r.MathLatex is { } latex ? $"${latex}$" : r.Text)))
+                .Where(line => line.Length != 0);
+            string text = string.Join("\n", lines);
+            if (text.Trim().Length != 0) boxes.Add(text);
         }
+        return boxes;
+    }
 
-        Walk(txbx);
-        if (current.Length > 0) paragraphs.Add(current.ToString());
-        return string.Join("\n", paragraphs.Where(p => p.Length != 0));
+    /// <summary>
+    /// The <c>w:txbxContent</c> elements under an element. One inside another is not among them: the drawing that
+    /// holds it is an element of its own.
+    /// </summary>
+    private static IEnumerable<XElement> BoxContents(XElement container)
+    {
+        var pending = new Stack<IEnumerator<XElement>>();
+        pending.Push(container.Elements().GetEnumerator());
+        while (pending.Count > 0)
+        {
+            if (!pending.Peek().MoveNext())
+            {
+                pending.Pop();
+                continue;
+            }
+            var el = pending.Peek().Current;
+            if (IsNotShown(el)) continue;
+            if (el.Name.LocalName == "txbxContent") yield return el;
+            else pending.Push(el.Elements().GetEnumerator());
+        }
+    }
+
+    /// <summary>Text boxes inside text boxes followed in a table cell; Word itself allows none.</summary>
+    private const int MaxBoxNesting = 8;
+
+    /// <summary>
+    /// The paragraphs of a table cell, nested tables flattened into it, each followed by those of the text boxes
+    /// anchored in it. A box drawn over a table is content of the cell it hangs on (a bar of a schedule, a note on
+    /// a field), and read apart from it says nothing.
+    /// </summary>
+    private static void AddCellParagraphs(
+        XElement container, List<DocxParagraph> paragraphs, Dictionary<string, string> rels, int nesting = 0)
+    {
+        foreach (var p in Paragraphs(container))
+        {
+            paragraphs.Add(ParseParagraph(p, rels));
+            if (nesting == MaxBoxNesting) continue;
+            foreach (var box in BoxContents(p)) AddCellParagraphs(box, paragraphs, rels, nesting + 1);
+        }
     }
 
     // ── tables ───────────────────────────────────────────────────────────────
@@ -496,15 +682,17 @@ public static class DocxReader
         if (tblPr is not null)
             table.Caption = Val(tblPr.Elements().FirstOrDefault(e => e.Name.LocalName == "tblCaption"));
 
-        foreach (var tr in tbl.Elements().Where(e => e.Name.LocalName == "tr"))
+        foreach (var tr in Content(tbl).Where(e => e.Name.LocalName == "tr"))
         {
             Cancel.ThrowIfRequested();
             var row = new DocxRow();
             var trPr = tr.Elements().FirstOrDefault(e => e.Name.LocalName == "trPr");
+            // A row whose deletion is tracked goes with its content.
+            if (trPr?.Elements().Any(e => e.Name.LocalName == "del") == true) continue;
             if (trPr is not null)
                 row.IsHeader = ToggleOn(trPr.Elements().FirstOrDefault(e => e.Name.LocalName == "tblHeader"));
 
-            foreach (var tc in tr.Elements().Where(e => e.Name.LocalName == "tc"))
+            foreach (var tc in Content(tr).Where(e => e.Name.LocalName == "tc"))
             {
                 var cell = new DocxCell();
                 var tcPr = tc.Elements().FirstOrDefault(e => e.Name.LocalName == "tcPr");
@@ -519,10 +707,7 @@ public static class DocxReader
                         cell.VMergeContinue = vmVal is null || vmVal != "restart";
                     }
                 }
-                // Flatten nested-table paragraphs into the parent cell (matches Rust),
-                // preserving document order.
-                foreach (var p in tc.Descendants().Where(e => e.Name.LocalName == "p"))
-                    cell.Paragraphs.Add(ParseParagraph(p, rels));
+                AddCellParagraphs(tc, cell.Paragraphs, rels);
                 row.Cells.Add(cell);
             }
             table.Rows.Add(row);
@@ -540,7 +725,9 @@ public static class DocxReader
         var xml = pkg.ReadXml(part);
         var root = xml?.Root;
         if (root is null) return list;
-        foreach (var p in root.Descendants().Where(e => e.Name.LocalName == "p"))
+        // Unlike the body, a header has no drawing elements beside its paragraphs, so the paragraphs of its text
+        // boxes are taken here.
+        foreach (var p in root.Descendants().Where(e => e.Name.LocalName == "p" && !e.Ancestors().Any(IsNotShown)))
             list.Add(ParseParagraph(p, rels));
         return list;
     }
@@ -554,11 +741,11 @@ public static class DocxReader
         foreach (var n in root.Elements().Where(e => e.Name.LocalName == kind))
         {
             var id = n.Attributes().FirstOrDefault(a => a.Name.LocalName == "id")?.Value ?? "";
-            // A footnotes part reserves ids -1, 0 and 1 for the separator marks Word writes into
-            // every document; a comments part numbers its comments from 0 and reserves nothing.
-            if (kind != "comment" && id is "-1" or "0" or "1") continue;
+            // The marks Word draws between the text and its notes are notes of a type of their own. Their ids are
+            // usually -1, 0 and 1, but nothing reserves those: a real note may have them.
+            if (Attr(n, "type") is not (null or "normal")) continue;
             var note = new DocxNote { Id = id };
-            foreach (var p in n.Elements().Where(e => e.Name.LocalName == "p"))
+            foreach (var p in Paragraphs(n))
                 note.Paragraphs.Add(ParseParagraph(p, rels));
             notes.Add(note);
         }
@@ -616,8 +803,10 @@ public static class DocxReader
             for (int i = 0; i < 20; i++)
             {
                 if (!styles.TryGetValue(cur, out var s)) break;
-                if (s.OutlineLvl is { } ol) return (byte)Math.Min(ol + 1, 6);
                 if (s.Name is "Title" or "title") return 1;
+                // Levels are zero-based and 9 is "body text": a style that says so is no heading, whatever the
+                // style it is based on (ISO 29500-1 17.3.1.20).
+                if (s.OutlineLvl is { } ol) return ol is >= 0 and <= 8 ? (byte)Math.Min(ol + 1, 6) : null;
                 if (s.BasedOn is not null) { cur = s.BasedOn; continue; }
                 break;
             }

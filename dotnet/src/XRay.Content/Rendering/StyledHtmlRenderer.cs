@@ -204,6 +204,7 @@ public sealed class StyledHtmlRenderer
                                + $"{RenderInline(elem, p)}</aside>");
                     break;
                 case ElementKindTag.FootnoteRef:
+                    if (RenderCommon.HasInlineMarker(elem)) break;
                     buf.Append($"<sup class=\"{p}footnote-ref\"><a href=\"#fn-{Esc(elem.Anchor ?? "")}\">"
                                + $"{Esc(elem.Text)}</a></sup>");
                     break;
@@ -308,6 +309,8 @@ public sealed class StyledHtmlRenderer
                 AnnotationKind.Tag.Italic => $"<em>{Esc(span)}</em>",
                 AnnotationKind.Tag.Strikethrough => $"<del>{Esc(span)}</del>",
                 AnnotationKind.Tag.Link => $"<a class=\"{p}link\" href=\"{Esc(kind.Url ?? "")}\">{Esc(span)}</a>",
+                _ when kind.NoteLabelIn(span) is { } label =>
+                    $"<sup class=\"{p}footnote-ref\"><a href=\"#fn-fn{Esc(label)}\">{Esc(label)}</a></sup>",
                 _ => Esc(span),
             },
             Esc);

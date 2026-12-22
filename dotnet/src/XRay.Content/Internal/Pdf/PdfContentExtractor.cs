@@ -144,6 +144,9 @@ public sealed class PdfContentExtractor
     /// <summary>Paths painted by the content processed so far (pdf_oxide `extract_paths`).</summary>
     public List<PdfPath> Paths => _paths;
 
+    /// <summary>The deadline passed before the content ended, so what was read is only its start.</summary>
+    public bool CutShort { get; private set; }
+
     public PdfContentExtractor(PdfDocument doc, long deadlineTicks) { _doc = doc; _deadline = deadlineTicks; }
 
     public List<TextSpan> Extract(byte[] content, PdfDict? resources)
@@ -165,7 +168,7 @@ public sealed class PdfContentExtractor
         while (lex.Pos < lex.Length)
         {
             Cancel.Every(operatorCount++, 0xFF);
-            if (DateTime.UtcNow.Ticks > _deadline) return;
+            if (DateTime.UtcNow.Ticks > _deadline) { CutShort = true; return; }
             lex.SkipWhitespace();
             if (lex.Pos >= lex.Length) break;
             byte b = lex.Buffer[lex.Pos];

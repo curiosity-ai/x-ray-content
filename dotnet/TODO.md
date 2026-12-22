@@ -986,6 +986,23 @@ reasons is not a regression.
 
 Ported on the way: fifteen-digit rounding of numbers without a format (office-98), the 1904 date system (office-60).
 
+## Deliberate deviations from upstream: e-mail, PDF and archives (2026-12-22)
+
+- **Names in address lines.** `To`, `CC`, `BCC` and `Reply-To` read `Name <address>`, as `From` does. Upstream writes
+  the addresses only.
+- **Undeclared character sets are looked for.** An HTML part with no charset uses the one in its `<meta>`; other text and
+  raw header bytes are read as UTF-8, else in the message's charset, else as windows-1252. `us-ascii` over 8-bit bytes
+  counts as undeclared. Upstream reads undeclared bodies as its mail parser does.
+- **An MSG sender or recipient is never an Exchange directory path** when the file holds an SMTP address (0x5D01, 0x5D02,
+  0x39FE, the transport headers) or a name.
+- **A PDF that ran out of time says so** in a warning with the pages that are missing. Upstream has no such limit.
+- **Standard-14 metrics count as real widths** when the span merger decides on a space; upstream trusts `/Widths` only
+  and splits words of producers that place every glyph.
+- **Operating system files in an archive** (`__MACOSX/`, `._name`, `Thumbs.db`) are left out of the text as well as the
+  children. Upstream leaves them out of the children only.
+
+Not ported with `TableCoverage`: `carried_where_printed`, split numbers and formulas.
+
 ## Upstream sync, 2026-12-22
 
 `vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
@@ -1010,9 +1027,10 @@ the same day are not in these figures.
 
 ### Reproduced on X-Ray.Content 26.12.9786
 
-- DOCX: text in `w:ins`, `w:moveTo`, `w:fldSimple`, `w:smartTag` and `w:sdt` (inline and block) is lost; a tracked-deleted row is kept;
-  a footnote with id 1 is lost. PPTX: a space is inserted between runs, which splits words. ODT: `text:s` is dropped, which joins them.
-  XLSX: the 1904 date system is ignored, so dates are four years off.
+- (Fixed.) DOCX: text in `w:ins`, `w:moveTo`, `w:fldSimple`, `w:smartTag` and `w:sdt` (inline and block) is lost; a tracked-deleted
+  row is kept; a footnote with id 1 is lost. PPTX: a space is inserted between runs, which splits words.
+- ODT: `text:s` is dropped, which joins words.
+- (Fixed.) XLSX: the 1904 date system is ignored, so dates are four years off.
 - Markdown input: a list item that holds a nested list loses its own text, and its second paragraph is glued on.
 - Plain text omits footnotes of RST. HTML input: `<sup>` and `<sub>` are dropped (10⁹ reads 109), `<meta charset>` is ignored, and a
   `# comment` above `---` inside a code block becomes a heading. JATS: `H<sub>2</sub>O` becomes `H 2 O`. LaTeX: a heading broken over two
@@ -1022,7 +1040,7 @@ the same day are not in these figures.
 
 ### Order to work in
 
-1. DOCX run containers and footnote ids, nested Markdown lists, PPTX run joining, ODT spaces, 1904 dates, the `atib` rule. All small.
+1. Nested Markdown lists, ODT spaces, the `atib` rule. All small.
 2. Charset detection shared from `CsvExtractor`, plain-text footnotes, sup/sub, code blocks in the HTML normalizer, LaTeX.
 3. PDF text: ligature names in `/Differences`, `Do` operands in large streams, repeated paragraphs and arXiv citations that are deleted,
    word spacing around `Tm`, `Tc` and Hangul, fonts set through ExtGState.
@@ -1035,6 +1053,31 @@ Markdown as the default format; no `Item N` headings; heading numbers and list l
 Markdown; native equations as `$..$`; PPTX notes out of plain text; ligatures expanded and U+2010/U+2011 as `-` in plain text; white text and
 diagonal watermarks dropped from PDFs; only a declared header row is a header; unparseable YAML/JSON/XML falls back to text;
 pages and image bytes only on request (the last contradicts a documented choice here).
+
+## Deliberate deviations from upstream: Word and PowerPoint (2026-12-22)
+
+Each one is a case where the file says something upstream loses, misplaces or misstates. A golden that differs for one of
+these reasons is not a regression. Checked against the 740 Word, PowerPoint and OpenDocument files of the corpus with an
+independent reading of the same files (their XML, or LibreOffice for `.ppt`).
+
+- **PPTX slides follow `p:sldIdLst`,** the order the presentation shows. Upstream sorts them by the number in the part
+  name, which is the order they were created in.
+- **PPTX elements are built from the slides,** not from a Markdown string parsed back. So every slide is a page (an empty
+  one too), a line of text that begins "1. " is not a list, and formatting never leaves markers or `<u>` in the text.
+- **Speaker notes are paragraphs under a "Notes:" line, in every output format,** for `.ppt` and `.pptx`. Upstream 2.0.0
+  leaves PPTX notes out of the text. They go with the slide whose relationship (`.pptx`) or `NotesAtom` (`.ppt`) names
+  them, without the notes page's slide number, date, header and footer.
+- **PPT WordArt** is text (`gtextUNICODE`), and an encrypted `.ppt` yields a warning instead of nothing.
+- **DOCX prompts in content controls** ("Click here to enter text.") are kept: they are what the page shows.
+- **`w:sym` is the character the symbol font draws** (`Internal/Ooxml/SymbolFonts.cs`: Symbol, Wingdings, Wingdings 2), so
+  a minus sign set in Symbol reads "−". Upstream writes the raw private-use code point.
+- **DOCX note markers stay where they are in the sentence** and are numbered as Word numbers them, by first reference;
+  upstream puts them at the end of the block. Which notes are separators comes from `w:type`, not from ids 0 and 1.
+- **A text box anchored in a table cell** is read once, in that cell. Each box is its own paragraph.
+- **DOCX charts and SmartArt** give their text, as in PPTX. Upstream reads neither.
+
+Known and left alone: reviewer comments in `.ppt`; `.ppt` tables, which come out as lines; private-use symbol characters in
+PPTX runs with an `a:sym` font; tables, charts and SmartArt in PPTX lead their slide because `p:xfrm` is not read (office-112).
 
 ## Upstream sync, 2026-09-09
 

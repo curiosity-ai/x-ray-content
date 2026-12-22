@@ -59,7 +59,23 @@ internal sealed class MimePart
         ContentTransferDecoder.Decode(IsEncodingProblem ? null : TransferEncoding, BodyLatin1);
 
     /// <summary>Transfer- + charset-decoded text of this leaf part.</summary>
-    public string DecodedText() => CharsetDecoder.Decode(Charset, DecodedBytes());
+    public string DecodedText()
+    {
+        byte[] bytes = DecodedBytes();
+        string? charset = Charset;
+        // An HTML part that goes undeclared may still name its charset in a <meta> tag.
+        if (charset is null && ContentType == "text/html")
+        {
+            string head = System.Text.Encoding.Latin1.GetString(bytes, 0, Math.Min(bytes.Length, 1024));
+            var m = MetaCharset.Match(head);
+            if (m.Success) charset = m.Groups[1].Value;
+        }
+        return CharsetDecoder.Decode(charset, bytes);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex MetaCharset = new(
+        "<meta\\b[^>]*?charset\\s*=\\s*[\"']?([A-Za-z0-9_-]+)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 }
 
 /// <summary>Attachment metadata + data. Mirrors Rust `EmailAttachment`.</summary>
@@ -81,6 +97,12 @@ internal sealed class EmailExtractionResult
     public List<string> ToEmails { get; set; } = new();
     public List<string> CcEmails { get; set; } = new();
     public List<string> BccEmails { get; set; } = new();
+    /// <summary>
+    /// The recipient headers as text, names and groups included, by lower-case header name. The
+    /// lists above hold addresses only, as upstream's do.
+    /// </summary>
+    public Dictionary<string, string> AddressLines { get; } = new(StringComparer.Ordinal);
+
     public string? Date { get; set; }
     public string? MessageId { get; set; }
     public string? PlainText { get; set; }

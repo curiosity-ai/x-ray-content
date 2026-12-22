@@ -87,9 +87,7 @@ internal static class ZipReader
     /// <summary>
     /// Port of `decode_archive_text`. A member that reaches here has already been judged
     /// textual by its extension, so failing to decode it is not grounds for dropping it —
-    /// the bytes are substituted and the member still appears. An AppleDouble sidecar named
-    /// `._something.txt` is the case that makes the difference visible: it is binary under a
-    /// text extension, and skipping it loses a member the archive listing still announces.
+    /// the bytes are substituted and the member still appears.
     /// </summary>
     internal static string DecodeArchiveText(byte[] data)
     {

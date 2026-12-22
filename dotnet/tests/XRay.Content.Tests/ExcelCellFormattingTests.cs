@@ -176,11 +176,11 @@ public sealed class ExcelCellFormattingTests
         Assert.Contains("3.2%", flat);
         Assert.DoesNotContain("0.032280358222708555", flat);
 
-        // And with the switch off, exactly what it produced before.
+        // And with the switch off, the stored number to the fifteen digits Excel keeps, as upstream.
         var bare = Assert.Single(BiffReader.ReadSheets(comp, numberFormats: false)).Cells!;
         var bareFlat = bare.SelectMany(row => row).ToList();
         Assert.Contains("31200", bareFlat);
-        Assert.Contains("0.032280358222708555", bareFlat);
+        Assert.Contains("0.0322803582227086", bareFlat);
     }
 
     private static string? FindFixture(string relative)

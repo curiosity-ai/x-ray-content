@@ -31,12 +31,12 @@ internal static class TomlParser
 
             if (line.StartsWith("[[", StringComparison.Ordinal))
             {
-                string name = line.Substring(2, line.IndexOf("]]", StringComparison.Ordinal) - 2).Trim();
+                string name = TableName(line, "[[", "]]", i);
                 current = NavigateTable(root, ParseKeyPath(name), arrayOfTables: true);
             }
             else if (line.StartsWith("[", StringComparison.Ordinal))
             {
-                string name = line.Substring(1, line.IndexOf(']') - 1).Trim();
+                string name = TableName(line, "[", "]", i);
                 current = NavigateTable(root, ParseKeyPath(name), arrayOfTables: false);
             }
             else
@@ -59,6 +59,14 @@ internal static class TomlParser
         }
 
         return SortKeys(root);
+    }
+
+    private static string TableName(string line, string open, string close, int lineNumber)
+    {
+        int end = line.IndexOf(close, open.Length, StringComparison.Ordinal);
+        return end >= 0
+            ? line[open.Length..end].Trim()
+            : throw new InvalidDataException($"Invalid TOML: the table header on line {lineNumber} has no closing '{close}'.");
     }
 
     /// <summary>
@@ -384,13 +392,22 @@ internal static class TomlParser
             case 'b': return "\b";
             case 'f': return "\f";
             case 'u':
-                string hex4 = s.Substring(i, Math.Min(4, s.Length - i)); i += 4;
-                return char.ConvertFromUtf32(Convert.ToInt32(hex4, 16));
+                return UnescapeCodePoint(s, ref i, 4);
             case 'U':
-                string hex8 = s.Substring(i, Math.Min(8, s.Length - i)); i += 8;
-                return char.ConvertFromUtf32(Convert.ToInt32(hex8, 16));
+                return UnescapeCodePoint(s, ref i, 8);
             default: return n.ToString();
         }
+    }
+
+    private static string UnescapeCodePoint(string s, ref int i, int digits)
+    {
+        string hex = s.Substring(i, Math.Min(digits, s.Length - i));
+        i += hex.Length;
+        return hex.Length == digits
+            && uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint code)
+            && Rune.IsValid(code)
+            ? new Rune(code).ToString()
+            : throw new InvalidDataException($"Invalid TOML: '{hex}' is not a character code of {digits} hexadecimal digits.");
     }
 
     private static string Unescape(string s)
