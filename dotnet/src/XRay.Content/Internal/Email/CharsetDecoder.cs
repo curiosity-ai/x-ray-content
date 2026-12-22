@@ -21,10 +21,39 @@ internal static class CharsetDecoder
     /// <summary>Decode <paramref name="bytes"/> using the given charset label (case-insensitive).</summary>
     internal static string Decode(string? charset, byte[] bytes)
     {
+        // ASCII, or nothing, over bytes that are not ASCII is a label the sender got wrong.
+        if (charset is null || IsAsciiLabel(charset)) return DecodeUndeclared(bytes);
         var enc = ResolveEncoding(charset);
         // Strip a leading BOM the same way encoding_rs' decode() does for UTF-8/UTF-16.
         return enc.GetString(bytes);
     }
+
+    /// <summary>
+    /// Decode bytes no charset was declared for: UTF-8 when they are, otherwise
+    /// <paramref name="fallback"/>, otherwise windows-1252, which mail written before UTF-8 mostly is.
+    /// </summary>
+    internal static string DecodeUndeclared(byte[] bytes, Encoding? fallback = null)
+    {
+        try { return StrictUtf8.GetString(bytes); }
+        catch (DecoderFallbackException) { }
+
+        if (fallback is not null && TryDecodeStrict(fallback, bytes) is { } text) return text;
+        return ResolveEncoding("windows-1252").GetString(bytes);
+    }
+
+    /// <summary>The text of <paramref name="bytes"/>, or null when the encoding does not explain them all.</summary>
+    internal static string? TryDecodeStrict(Encoding encoding, byte[] bytes)
+    {
+        try
+        {
+            return Encoding.GetEncoding(encoding.CodePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)
+                .GetString(bytes);
+        }
+        catch (Exception e) when (e is DecoderFallbackException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    internal static bool IsAsciiLabel(string charset) =>
+        charset.Trim().Trim('"').ToLowerInvariant() is "" or "us-ascii" or "ascii" or "ansi_x3.4-1968";
 
     /// <summary>Resolve a charset label to an <see cref="Encoding"/>, defaulting to windows-1252.</summary>
     internal static Encoding ResolveEncoding(string? charset)
@@ -77,4 +106,5 @@ internal static class CharsetDecoder
     }
 
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
 }

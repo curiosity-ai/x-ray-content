@@ -29,40 +29,34 @@ internal static class ContentTransferDecoder
     internal static byte[] Latin1Bytes(string s) => Encoding.Latin1.GetBytes(s);
 
     /// <summary>
-    /// Base64 decode, ignoring ASCII whitespace. If any non-alphabet character is present
-    /// or the significant length is invalid (len % 4 == 1), the content is treated as
-    /// undecodable and the raw bytes are returned — matching `mail_parser`, which returns the
-    /// raw part body when base64 decoding fails.
+    /// Base64 decode. Port of Rust <c>recover_base64_from_source</c>: characters outside the alphabet are
+    /// skipped, as RFC 2045 asks, and the first padding ends the data. A body with blanks between
+    /// its symbols is a sentence somebody labelled base64, and comes back as it is.
     /// </summary>
     internal static byte[] DecodeBase64(string bodyLatin1)
     {
         var sb = new StringBuilder(bodyLatin1.Length);
-        bool malformed = false;
+        bool afterBlank = false;
+        bool ended = false;
+        char previous = '\0';
         foreach (char c in bodyLatin1)
         {
-            if (c == '\r' || c == '\n' || c == ' ' || c == '\t')
-                continue;
-            if (IsBase64Char(c) || c == '=')
-                sb.Append(c);
-            else
-                malformed = true; // stray non-base64 byte (e.g. '>')
+            if (c is ' ' or '\t') { afterBlank = true; continue; }
+            if (IsBase64Char(c))
+            {
+                if (afterBlank && IsBase64Char(previous)) return Latin1Bytes(bodyLatin1);
+                if (!ended) sb.Append(c);
+            }
+            else if (c == '=') ended = true;
+            previous = c;
+            afterBlank = false;
         }
 
-        if (malformed)
-            return Latin1Bytes(bodyLatin1);
-
-        string cleaned = sb.ToString();
-        // Drop trailing padding for the length check, then normalize padding.
-        int dataLen = cleaned.Length;
-        while (dataLen > 0 && cleaned[dataLen - 1] == '=') dataLen--;
-        if (dataLen % 4 == 1)
-            return Latin1Bytes(bodyLatin1);
-
-        string data = cleaned.Substring(0, dataLen);
-        int pad = (4 - data.Length % 4) % 4;
+        if (sb.Length % 4 == 1) sb.Length--;
+        sb.Append('=', (4 - sb.Length % 4) % 4);
         try
         {
-            return Convert.FromBase64String(data + new string('=', pad));
+            return Convert.FromBase64String(sb.ToString());
         }
         catch (FormatException)
         {

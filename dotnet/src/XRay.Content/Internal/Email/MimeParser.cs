@@ -4,6 +4,7 @@
 // Native MIME parser (System.Net.Mail cannot parse raw MIME faithfully).
 using System.Text;
 using System.Text.RegularExpressions;
+using XRay.Content.Core;
 
 namespace XRay.Content.Internal.Email;
 
@@ -18,20 +19,25 @@ internal static class MimeParser
         byte[] data = MaybeTranscodeUtf16(rawData) ?? rawData;
 
         string latin1 = Encoding.Latin1.GetString(data);
-        MimePart root = ParsePart(latin1, unterminated: false);
+        MimePart root = ParsePart(latin1, unterminated: false, depth: 0);
+        DecodeRawHeaders(root);
 
         string? subject = DecodeHeaderOpt(root.GetHeader("Subject"));
 
-        string? fromHeader = root.GetHeader("From");
-        var fromAddrs = AddressList(fromHeader);
-        string? fromEmail = fromAddrs.Count > 0 ? fromAddrs[0] : null;
-        string? fromName = fromHeader is null
-            ? null
-            : HeaderDecoder.ExtractFirstDisplayName(HeaderDecoder.DecodeEncodedWords(fromHeader));
+        var from = AddressHeader.Parse(root.GetHeader("From"));
+        string? fromEmail = null, fromName = null;
+        if (from.Mailboxes.Count > 0)
+        {
+            fromEmail = from.Mailboxes[0].Address ?? from.Mailboxes[0].Name;
+            fromName = from.Mailboxes[0].Address is null ? null : from.Mailboxes[0].Name;
+        }
 
-        var toEmails = AddressList(root.GetHeader("To"));
-        var ccEmails = AddressList(root.GetHeader("Cc"));
-        var bccEmails = AddressList(root.GetHeader("Bcc"));
+        var to = AddressHeader.Parse(root.GetHeader("To"));
+        var cc = AddressHeader.Parse(root.GetHeader("Cc"));
+        var bcc = AddressHeader.Parse(root.GetHeader("Bcc"));
+        var toEmails = to.Addresses();
+        var ccEmails = cc.Addresses();
+        var bccEmails = bcc.Addresses();
 
         // Date: raw header text preferred (preserves original format).
         string? date = ExtractRawDateHeader(data);
@@ -40,42 +46,34 @@ internal static class MimeParser
             ? EmptyToNull(HeaderDecoder.StripAngleBrackets(mid))
             : null;
 
-        var replyTo = AddressList(root.GetHeader("Reply-To"));
+        var replyToHeader = AddressHeader.Parse(root.GetHeader("Reply-To"));
+        var replyTo = replyToHeader.Addresses();
         var inReplyTo = TextList(root.GetHeader("In-Reply-To"));
         var references = TextList(root.GetHeader("References"));
 
         var rawHeaders = ExtractRawHeaders(data);
 
         // Classify parts.
-        var textParts = new List<MimePart>();
-        var htmlParts = new List<MimePart>();
+        List<MimePart>? textBody = new(), htmlBody = new();
         var attachmentParts = new List<MimePart>();
-        Collect(root, null, textParts, htmlParts, attachmentParts);
+        if (root.IsMultipart) CollectChildren(root, false, ref textBody, ref htmlBody, attachmentParts);
+        else CollectLeaf(root, null, 0, false, ref textBody, ref htmlBody, attachmentParts);
 
-        bool hasGenuineText = textParts.Count > 0;
-        bool hasGenuineHtml = htmlParts.Count > 0;
+        // With no text/plain part there is no plain body, unless the message itself says it is HTML.
         bool shouldTreatAsHtml = string.Equals(root.ContentSubtype, "html", StringComparison.OrdinalIgnoreCase);
-
         string? plainText = null;
-        if (hasGenuineText || shouldTreatAsHtml)
-        {
-            var texts = new List<string>();
-            foreach (var p in textParts) texts.Add(p.DecodedText());
-            if (texts.Count == 0 && shouldTreatAsHtml)
-                foreach (var p in htmlParts) texts.Add(p.DecodedText());
-            plainText = texts.Count == 0 ? null : string.Join("\n\n", texts);
-        }
+        if (textBody!.Exists(p => p.ContentType == "text/plain"))
+            plainText = string.Join("\n\n", textBody.Where(p => p.ContentType == "text/plain").Select(p => p.DecodedText()));
+        else if (shouldTreatAsHtml && textBody.Count > 0)
+            plainText = string.Join("\n\n", textBody.Select(p => p.DecodedText()));
 
+        // The HTML body is the parts a client shows, and where a text part stands between HTML
+        // ones it is one of them.
         string? htmlContent = null;
-        if (hasGenuineHtml || shouldTreatAsHtml)
-        {
-            var htmls = new List<string>();
-            foreach (var p in htmlParts) htmls.Add(p.DecodedText());
-            htmlContent = htmls.Count == 0 ? null : string.Join("\n\n", htmls);
-        }
-
-        // Single-part HTML fallback.
-        if (shouldTreatAsHtml && htmlContent is null && plainText is not null)
+        if (htmlBody!.Exists(p => p.ContentType == "text/html"))
+            htmlContent = string.Join("\n\n", htmlBody.Select(p =>
+                p.ContentType == "text/html" ? p.DecodedText() : TextToHtml(p.DecodedText())));
+        else if (shouldTreatAsHtml)
             htmlContent = plainText;
 
         string content;
@@ -120,7 +118,7 @@ internal static class MimeParser
             metadata["attachment_details"] = string.Join("; ", details);
         }
 
-        return new EmailExtractionResult
+        var result = new EmailExtractionResult
         {
             Subject = subject,
             FromEmail = fromEmail,
@@ -135,19 +133,51 @@ internal static class MimeParser
             Attachments = attachments,
             Metadata = metadata,
         };
+        foreach (var (key, header) in new[] { ("to", to), ("cc", cc), ("bcc", bcc), ("reply_to", replyToHeader) })
+            if (header.Display.Length > 0) result.AddressLines[key] = header.Display;
+        return result;
     }
 
     // -----------------------------------------------------------------------
     // Part tree parsing
     // -----------------------------------------------------------------------
 
-    private static void Collect(MimePart p, MimePart? parent, List<MimePart> text, List<MimePart> html, List<MimePart> attach)
+    /// <summary>
+    /// Sort the parts of a multipart into the bodies a client shows and the attachments, by the
+    /// algorithm of RFC 8621 §4.1.4, which is what upstream's parser uses: alternatives give their
+    /// text to one body and their HTML to the other, and an inline part outside them is part of both.
+    /// A list is null while the walk is inside an alternative that has already chosen the other.
+    /// </summary>
+    private static void CollectChildren(
+        MimePart multipart, bool inAlternative, ref List<MimePart>? text, ref List<MimePart>? html, List<MimePart> attach)
     {
-        if (p.IsMultipart)
+        bool alternative = multipart.ContentType == "multipart/alternative";
+        int textLength = text?.Count ?? -1;
+        int htmlLength = html?.Count ?? -1;
+        for (int i = 0; i < multipart.Children.Count; i++)
         {
-            foreach (var child in p.Children) Collect(child, p, text, html, attach);
-            return;
+            var child = multipart.Children[i];
+            if (child.IsMultipart)
+            {
+                List<MimePart>? innerText = text, innerHtml = html;
+                CollectChildren(child, inAlternative || alternative, ref innerText, ref innerHtml, attach);
+            }
+            else CollectLeaf(child, multipart, i, inAlternative, ref text, ref html, attach);
         }
+
+        // Only one kind was offered, so it stands in for the other.
+        if (alternative && text is not null && html is not null)
+        {
+            int newText = text.Count - textLength, newHtml = html.Count - htmlLength;
+            if (newText == 0 && newHtml > 0) text.AddRange(html.GetRange(htmlLength, newHtml));
+            else if (newHtml == 0 && newText > 0) html.AddRange(text.GetRange(textLength, newText));
+        }
+    }
+
+    private static void CollectLeaf(MimePart p, MimePart? parent, int index, bool inAlternative,
+        ref List<MimePart>? text, ref List<MimePart>? html, List<MimePart> attach)
+    {
+        bool parentIsAlternative = parent?.ContentType == "multipart/alternative";
 
         // A part the boundary never closed is re-read raw and demoted: its media type becomes
         // "text, other" unless it was text/plain, and it stops counting as inline content. Only
@@ -155,22 +185,80 @@ internal static class MimeParser
         // other shape falls through to the attachment list.
         if (p.IsEncodingProblem)
         {
-            bool keepsBodySlot = p.ContentType == "text/plain"
-                && parent is not null
-                && string.Equals(parent.ContentType, "multipart/alternative", StringComparison.Ordinal);
-            if (keepsBodySlot) text.Add(p);
+            if (p.ContentType == "text/plain" && parentIsAlternative && text is not null) text.Add(p);
             else attach.Add(p);
             return;
         }
 
-        string disp = (p.Disposition ?? "").Trim().ToLowerInvariant();
-        if (disp == "attachment") { attach.Add(p); return; }
-        if (p.ContentType == "text/plain") { text.Add(p); return; }
-        if (p.ContentType == "text/html") { html.Add(p); return; }
-        attach.Add(p);
+        bool isText = p.ContentType == "text/plain";
+        bool isHtml = p.ContentType == "text/html";
+        // A text part with a name, after the first, is a file the sender's client showed inline.
+        bool inline = (isText || isHtml)
+            && !string.Equals(p.Disposition?.Trim(), "attachment", StringComparison.OrdinalIgnoreCase)
+            && (index == 0 || (parent!.ContentType != "multipart/related" && p.AttachmentName is null));
+        if (!inline) { attach.Add(p); return; }
+
+        if (parentIsAlternative)
+        {
+            if (isText) text?.Add(p);
+            else html?.Add(p);
+            return;
+        }
+        if (inAlternative)
+        {
+            if (isText) html = null;
+            else text = null;
+        }
+        text?.Add(p);
+        html?.Add(p);
     }
 
-    private static MimePart ParsePart(string latin1, bool unterminated)
+    /// <summary>Port of mail_parser's <c>text_to_html</c>: a plain part shown among HTML ones.</summary>
+    private static string TextToHtml(string text)
+    {
+        var sb = new StringBuilder(text.Length + 16);
+        foreach (string paragraph in TextTransform.NormalizeLineEndings(text).Split("\n\n"))
+        {
+            string body = paragraph.Trim('\n');
+            if (body.Trim().Length == 0) continue;
+            sb.Append("<p>").Append(System.Net.WebUtility.HtmlEncode(body).Replace("\n", "<br>")).Append("</p>");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Decode the header values that hold raw 8-bit text. Port of Rust <c>headers_in_message_charset</c>: UTF-8
+    /// (RFC 6532) when the bytes are, otherwise the charset the message's parts declare, bodies
+    /// first, for the mailers that write a subject as they write the body.
+    /// </summary>
+    private static void DecodeRawHeaders(MimePart root)
+    {
+        if (!root.Headers.Exists(h => h.Value.AsSpan().ContainsAnyInRange('\u0080', '\u00FF'))) return;
+
+        Encoding? declared = null;
+        var pending = new Stack<MimePart>();
+        pending.Push(root);
+        while (pending.Count > 0 && declared is null)
+        {
+            var part = pending.Pop();
+            if (part.Charset is { } label && !CharsetDecoder.IsAsciiLabel(label)
+                && CharsetDecoder.ResolveEncoding(label) is { CodePage: not (65001 or 1200 or 1201 or 1252) } encoding)
+                declared = encoding;
+            for (int i = part.Children.Count - 1; i >= 0; i--) pending.Push(part.Children[i]);
+        }
+
+        for (int i = 0; i < root.Headers.Count; i++)
+        {
+            var (name, value) = root.Headers[i];
+            if (value.AsSpan().ContainsAnyInRange('\u0080', '\u00FF'))
+                root.Headers[i] = (name, CharsetDecoder.DecodeUndeclared(Encoding.Latin1.GetBytes(value), declared));
+        }
+    }
+
+    /// <summary>How deeply multiparts may nest; what is deeper is read as one undivided part.</summary>
+    private const int MaxPartDepth = 64;
+
+    private static MimePart ParsePart(string latin1, bool unterminated, int depth)
     {
         var part = new MimePart();
 
@@ -194,9 +282,9 @@ internal static class MimeParser
         {
             var (value, ps) = HeaderDecoder.ParseParameterized(ctRaw);
             if (value.Length > 0) part.ContentType = value;
-            if (ps.TryGetValue("boundary", out var b)) part.Boundary = b;
+            if (ps.TryGetValue("boundary", out var b) && b.Length > 0 && depth < MaxPartDepth) part.Boundary = b;
             if (ps.TryGetValue("charset", out var cs)) part.Charset = cs;
-            if (ps.TryGetValue("name", out var nm)) part.ContentTypeName = HeaderDecoder.DecodeEncodedWords(nm);
+            if (ps.TryGetValue("name", out var nm)) part.ContentTypeName = ParameterText(nm, part.Charset);
         }
 
         part.TransferEncoding = part.GetHeader("Content-Transfer-Encoding")?.Trim();
@@ -205,13 +293,13 @@ internal static class MimeParser
         {
             var (disp, ps) = HeaderDecoder.ParseParameterized(cdRaw);
             part.Disposition = disp;
-            if (ps.TryGetValue("filename", out var fn)) part.DispositionFilename = HeaderDecoder.DecodeEncodedWords(fn);
+            if (ps.TryGetValue("filename", out var fn)) part.DispositionFilename = ParameterText(fn, part.Charset);
         }
 
         if (part.IsMultipart)
         {
             foreach (var (segment, terminated) in SplitBoundary(bodyStr, part.Boundary!))
-                part.Children.Add(ParsePart(segment, unterminated: !terminated));
+                part.Children.Add(ParsePart(segment, unterminated: !terminated, depth + 1));
         }
         else
         {
@@ -220,6 +308,20 @@ internal static class MimeParser
         }
 
         return part;
+    }
+
+    /// <summary>
+    /// A file name parameter as text. An RFC 2231 value is decoded already, and has characters a
+    /// Latin-1 reading of the header cannot; the others may hold encoded words or raw 8-bit text.
+    /// </summary>
+    private static string ParameterText(string value, string? charset)
+    {
+        if (value.AsSpan().ContainsAnyInRange('\u0080', '\u00FF') && !value.AsSpan().ContainsAnyExceptInRange('\0', '\u00FF'))
+        {
+            Encoding? declared = charset is null || CharsetDecoder.IsAsciiLabel(charset) ? null : CharsetDecoder.ResolveEncoding(charset);
+            value = CharsetDecoder.DecodeUndeclared(Encoding.Latin1.GetBytes(value), declared);
+        }
+        return HeaderDecoder.DecodeEncodedWords(value);
     }
 
     private static void ParseHeaders(string headerStr, MimePart part)
@@ -316,12 +418,6 @@ internal static class MimeParser
     // Address / list helpers
     // -----------------------------------------------------------------------
 
-    private static List<string> AddressList(string? headerValue)
-    {
-        if (headerValue is null) return new();
-        return HeaderDecoder.ExtractAddresses(HeaderDecoder.DecodeEncodedWords(headerValue));
-    }
-
     private static List<string> TextList(string? headerValue)
     {
         if (headerValue is null) return new();
@@ -355,10 +451,7 @@ internal static class MimeParser
     internal static Dictionary<string, string> ExtractRawHeaders(byte[] data)
     {
         var headers = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (!TryUtf8(data, out string text)) return headers;
-
-        int headerEnd = FindHeaderEnd(text, 16384);
-        string section = text.Substring(0, headerEnd);
+        string section = HeaderSection(data, 16384);
 
         string? curKey = null;
         var curVal = new StringBuilder();
@@ -403,15 +496,12 @@ internal static class MimeParser
 
     internal static string? ExtractRawDateHeader(byte[] data)
     {
-        if (!TryUtf8(data, out string text)) return null;
-
-        int headerEnd = FindHeaderEnd(text, 8192);
-        string headers = text.Substring(0, headerEnd);
+        string headers = HeaderSection(data, 8192);
 
         string? dateValue = null;
         foreach (string line in Lines(headers))
         {
-            string? val = StripPrefix(line, "Date:") ?? StripPrefix(line, "date:");
+            string? val = StripPrefix(line, "Date:");
             if (val is not null)
             {
                 dateValue = val.Trim();
@@ -429,13 +519,24 @@ internal static class MimeParser
         return EmptyToNull(dateValue);
     }
 
-    private static int FindHeaderEnd(string text, int cap)
+    /// <summary>
+    /// The header lines as text. Only they are decoded: a body in another charset must not cost the
+    /// message its date, which reading the whole message as UTF-8 did.
+    /// </summary>
+    private static string HeaderSection(byte[] data, int cap)
     {
-        int idx = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-        if (idx >= 0) return idx;
-        idx = text.IndexOf("\n\n", StringComparison.Ordinal);
-        if (idx >= 0) return idx;
-        return Math.Min(text.Length, cap);
+        int end = data.AsSpan().IndexOf("\r\n\r\n"u8);
+        if (end < 0) end = data.AsSpan().IndexOf("\n\n"u8);
+        if (end < 0) end = Math.Min(data.Length, cap);
+        return CharsetDecoder.DecodeUndeclared(data[..end]);
+    }
+
+    /// <summary>The unfolded value of a header in a block of raw header text, or null.</summary>
+    internal static string? HeaderValue(string headers, string name)
+    {
+        var part = new MimePart();
+        ParseHeaders(headers, part);
+        return part.GetHeader(name);
     }
 
     // Mirrors Rust `str::lines()`: split on '\n', strip a trailing '\r'.
@@ -446,21 +547,7 @@ internal static class MimeParser
     }
 
     private static string? StripPrefix(string s, string prefix) =>
-        s.StartsWith(prefix, StringComparison.Ordinal) ? s.Substring(prefix.Length) : null;
-
-    private static bool TryUtf8(byte[] data, out string text)
-    {
-        try
-        {
-            text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(data);
-            return true;
-        }
-        catch (DecoderFallbackException)
-        {
-            text = "";
-            return false;
-        }
-    }
+        s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? s.Substring(prefix.Length) : null;
 
     // -----------------------------------------------------------------------
     // build_metadata / parse_content_type / clean_html_content ports
@@ -503,6 +590,7 @@ internal static class MimeParser
 
     private static readonly Regex ScriptRe = new("<script[^>]*>.*?</script>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly Regex StyleRe = new("<style[^>]*>.*?</style>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex BlockTagRe = new(@"</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|title|tr|ul)\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex TagRe = new("<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex WsRe = new(@"\s+", RegexOptions.Compiled);
 
@@ -516,7 +604,10 @@ internal static class MimeParser
         if (html.Length == 0) return "";
         string cleaned = ScriptRe.Replace(html, "");
         cleaned = StyleRe.Replace(cleaned, "");
+        // A block's edge separates words even where the markup has no blank there.
+        cleaned = BlockTagRe.Replace(cleaned, " ");
         cleaned = TagRe.Replace(cleaned, "");
+        cleaned = System.Net.WebUtility.HtmlDecode(cleaned);
         cleaned = WsRe.Replace(cleaned, " ");
         return cleaned.Trim();
     }

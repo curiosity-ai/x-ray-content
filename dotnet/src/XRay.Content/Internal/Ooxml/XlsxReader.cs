@@ -1,7 +1,11 @@
 using System.Globalization;
 using System.Text;
+using System.Xml;
 using System.Xml.Linq;
+using XRay.Content.Core;
 using XRay.Content.Internal.Excel;
+using XRay.Content.Internal.Tables;
+using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Ooxml;
 
@@ -11,6 +15,12 @@ public sealed class ExcelSheet
     public string Name = "";
     public string Markdown = "";
     public List<List<string>>? TableCells;
+
+    /// <summary>The sheet's shapes, charts, comments and links.</summary>
+    internal SheetExtras Extras = new();
+
+    /// <summary>Whether the table-cell limit let none of the sheet's cells in.</summary>
+    internal bool LeftOut;
 }
 
 /// <summary>A parsed workbook: ordered sheets + a flat string metadata map.</summary>
@@ -18,6 +28,7 @@ public sealed class ExcelWorkbook
 {
     public List<ExcelSheet> Sheets { get; } = new();
     public Dictionary<string, string> Metadata { get; } = new();
+    internal List<ProcessingWarning> Warnings { get; } = new();
 }
 
 /// <summary>
@@ -36,7 +47,11 @@ public static class XlsxReader
     /// False keeps the bare value calamine hands the Rust original — see "Deviation: formatted
     /// Excel cells" in <c>CLAUDE.md</c>.
     /// </param>
-    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats = true)
+    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats = true) =>
+        Read(content, officeMetadata, numberFormats, SecurityBudget.Default());
+
+    internal static ExcelWorkbook Read(
+        ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats, SecurityBudget budget)
     {
         using var pkg = new OoxmlPackage(content);
         var wb = new ExcelWorkbook();
@@ -45,12 +60,16 @@ public static class XlsxReader
         var shared = ReadSharedStrings(pkg);
         var formats = numberFormats ? ReadCellFormats(pkg) : ExcelCellFormats.Empty;
 
+        var sheetParts = new SheetParts(pkg, sheetNames.Select(s => s.Name));
+
         foreach (var (name, target, _) in sheetNames)
         {
             Cancel.ThrowIfRequested();
-            var sheet = ProcessSheet(pkg, name, target, shared, formats);
+            var formulas = new FormulaSummary();
+            var sheet = ProcessSheet(wb, pkg, name, target, shared, formats, formulas, sheetParts, budget);
             wb.Sheets.Add(sheet);
-            if (CollectSheetFormulas(pkg, target) is { } formulas) wb.Metadata[$"formulas_{name}"] = formulas;
+            if (formulas.Describe() is { } list) wb.Metadata[$"formulas_{name}"] = list;
+            if (SheetLinks.Describe(sheet.Extras.Links) is { } links) wb.Metadata[$"hyperlinks_{name}"] = links;
         }
 
         if (ReadDefinedNames(pkg) is { } definedNames) wb.Metadata["defined_names"] = definedNames;
@@ -108,74 +127,75 @@ public static class XlsxReader
     private static List<string> ReadSharedStrings(OoxmlPackage pkg)
     {
         var list = new List<string>();
-        var xml = pkg.ReadXml("xl/sharedStrings.xml");
-        if (xml?.Root is null) return list;
-        foreach (var si in xml.Root.Elements().Where(e => e.Name.LocalName == "si"))
+        using var xml = pkg.OpenXml("xl/sharedStrings.xml");
+        if (xml is null) return list;
+        try
         {
-            Cancel.Every(list.Count, 0x3FF);
-            list.Add(ConcatText(si));
+            while (xml.Read())
+                if (xml.NodeType == XmlNodeType.Element && xml.LocalName == "si") list.Add(ReadRichText(xml));
+        }
+        catch (XmlException)
+        {
+            // The strings before the damage are good, and cells cite them by position.
         }
         return list;
     }
 
-    /// <summary>Concatenate all descendant &lt;t&gt; text in document order.</summary>
-    private static string ConcatText(XElement element)
+    /// <summary>
+    /// The text of a string item the reader stands on, runs joined; leaves the reader on its end.
+    /// </summary>
+    /// <remarks>
+    /// A phonetic run (<c>rPh</c>) is the reading of the text beside it, shown as ruby if at all, so
+    /// it is not part of the string, as calamine has it too.
+    /// </remarks>
+    private static string ReadRichText(XmlReader xml)
     {
-        var sb = new StringBuilder();
-        foreach (var t in element.Descendants().Where(e => e.Name.LocalName == "t"))
-            sb.Append(t.Value);
-        return sb.ToString();
+        if (xml.IsEmptyElement) return "";
+        int depth = xml.Depth;
+        string? only = null;
+        StringBuilder? joined = null;
+        bool inText = false;
+        int phonetic = -1;
+        while (xml.Read() && xml.Depth > depth)
+        {
+            switch (xml.NodeType)
+            {
+                case XmlNodeType.Element when xml.LocalName == "t":
+                    inText = phonetic < 0 && !xml.IsEmptyElement;
+                    break;
+                case XmlNodeType.Element when xml.LocalName == "rPh" && phonetic < 0 && !xml.IsEmptyElement:
+                    phonetic = xml.Depth;
+                    break;
+                case XmlNodeType.EndElement:
+                    if (xml.LocalName == "t") inText = false;
+                    else if (xml.Depth == phonetic) phonetic = -1;
+                    break;
+                case XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.SignificantWhitespace or XmlNodeType.Whitespace
+                    when inText:
+                    if (only is null) only = xml.Value;
+                    else (joined ??= new StringBuilder(only)).Append(xml.Value);
+                    break;
+            }
+        }
+        return joined?.ToString() ?? only ?? "";
+    }
+
+    /// <summary>The text inside the element the reader stands on; leaves the reader on its end.</summary>
+    private static string ReadText(XmlReader xml)
+    {
+        if (xml.IsEmptyElement) return "";
+        int depth = xml.Depth;
+        string text = "";
+        while (xml.Read() && xml.Depth > depth)
+        {
+            if (xml.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.SignificantWhitespace
+                or XmlNodeType.Whitespace)
+                text = text.Length == 0 ? xml.Value : text + xml.Value;
+        }
+        return text;
     }
 
     // ── worksheet → ExcelSheet ─────────────────────────────────────────────────
-    /// <summary>Entries a single sheet contributes to workbook metadata before it is truncated.</summary>
-    private const int MaxMetadataEntriesPerSheet = 200;
-
-    /// <summary>
-    /// A sheet's formulas as <c>cell=formula</c> entries.
-    /// </summary>
-    /// <remarks>
-    /// The cell reference is relative to the top-left of the block of cells that carry formulas,
-    /// not to the sheet: a lone formula anywhere on a sheet is reported as <c>A1</c>. That is
-    /// what the reference implementation's formula range gives, and the entries are a summary of
-    /// what the sheet computes rather than a map of where.
-    /// </remarks>
-    private static string? CollectSheetFormulas(OoxmlPackage pkg, string target)
-    {
-        if (target.Length == 0) return null;
-        var xml = pkg.ReadXml(target);
-        var sheetData = xml?.Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "sheetData");
-        if (sheetData is null) return null;
-
-        var found = new List<(int Row, int Col, string Formula)>();
-        int autoRow = 0;
-        foreach (var row in sheetData.Elements().Where(e => e.Name.LocalName == "row"))
-        {
-            Cancel.ThrowIfRequested();
-            int rowIdx = ParseRowIndex(row) ?? autoRow;
-            autoRow = rowIdx + 1;
-            int autoCol = 0;
-            foreach (var c in row.Elements().Where(e => e.Name.LocalName == "c"))
-            {
-                int colIdx = ParseColIndex(c) ?? autoCol;
-                autoCol = colIdx + 1;
-                var f = c.Elements().FirstOrDefault(e => e.Name.LocalName == "f");
-                if (f is null) continue;
-                string formula = f.Value;
-                if (formula.Length == 0) continue;
-                found.Add((rowIdx, colIdx, formula));
-            }
-        }
-        if (found.Count == 0) return null;
-
-        int rowOrigin = found.Min(e => e.Row);
-        int colOrigin = found.Min(e => e.Col);
-        var entries = found
-            .Take(MaxMetadataEntriesPerSheet)
-            .Select(e => $"{CellReference(e.Row - rowOrigin, e.Col - colOrigin)}={e.Formula}");
-        return string.Join("; ", entries);
-    }
-
     /// <summary>The workbook's defined names as <c>name=formula</c> entries.</summary>
     private static string? ReadDefinedNames(OoxmlPackage pkg)
     {
@@ -192,157 +212,171 @@ public static class XlsxReader
         return entries.Count == 0 ? null : string.Join("; ", entries);
     }
 
-    /// <summary>A zero-based row and column as a spreadsheet cell reference, "A1".</summary>
-    private static string CellReference(int row, int col) => ColumnLetters(col) + (row + 1).ToString(CultureInfo.InvariantCulture);
-
-    private static string ColumnLetters(int col)
+    private static ExcelSheet ProcessSheet(
+        ExcelWorkbook wb, OoxmlPackage pkg, string name, string target, List<string> shared,
+        ExcelCellFormats formats, FormulaSummary formulas, SheetParts parts, SecurityBudget budget)
     {
-        var letters = new StringBuilder();
-        int n = col;
-        while (true)
+        var cells = new SheetCells(budget, name);
+        var links = new List<SheetParts.RawLink>();
+        try
         {
-            letters.Insert(0, (char)('A' + n % 26));
-            n = n / 26 - 1;
-            if (n < 0) break;
+            using var xml = target.Length > 0 ? pkg.OpenXml(target) : null;
+            while (xml is not null && !cells.Truncated && xml.Read())
+            {
+                if (xml.NodeType != XmlNodeType.Element) continue;
+                if (xml.LocalName == "sheetData") ReadCells(xml, shared, formats, formulas, cells, links);
+                else if (xml.LocalName == "hyperlink") links.Add(new SheetParts.RawLink(
+                    xml.GetAttribute("ref") ?? "", Attribute(xml, "id"),
+                    xml.GetAttribute("location"), xml.GetAttribute("display"), null));
+            }
         }
-        return letters.ToString();
+        catch (XmlException e)
+        {
+            // Everything above the damage was read in full, and it is what the reader wants.
+            wb.Warnings.Add(new ProcessingWarning
+            {
+                Source = "excel",
+                Message = $"Sheet \"{name}\" is not well-formed XML; the cells before the error were kept: {e.Message}",
+            });
+        }
+
+        var sheet = new ExcelSheet { Name = name, LeftOut = cells.LeftOut };
+        // A sheet the limit kept out altogether is not half shown by its comments.
+        if (!cells.LeftOut) sheet.Extras = parts.Read(target, links, cells);
+        sheet.TableCells = cells.ToGrid();
+        sheet.Markdown = sheet.TableCells is { Count: > 0 } grid
+            ? GenerateMarkdown(name, grid)
+            : $"## {name}\n\n*Empty sheet*";
+        return sheet;
     }
 
-    private static ExcelSheet ProcessSheet(OoxmlPackage pkg, string name, string target, List<string> shared, ExcelCellFormats formats)
+    /// <summary>
+    /// Read the rows of a sheet as they stream past, stopping at the cell limit.
+    /// </summary>
+    /// <remarks>
+    /// Streamed because a sheet at the limit is a part of some fifty megabytes, whose element tree
+    /// would take twenty times that.
+    /// </remarks>
+    private static void ReadCells(
+        XmlReader xml, List<string> shared, ExcelCellFormats formats, FormulaSummary formulas,
+        SheetCells cells, List<SheetParts.RawLink> links)
     {
-        var cellsByPos = new Dictionary<(int Row, int Col), string>();
-        int rowMin = int.MaxValue, rowMax = -1, colMin = int.MaxValue, colMax = -1;
-
-        var xml = target.Length > 0 ? pkg.ReadXml(target) : null;
-        var sheetData = xml?.Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "sheetData");
-        if (sheetData is not null)
+        if (xml.IsEmptyElement) return;
+        int depth = xml.Depth;
+        int row = -1, col = -1;
+        while (xml.Read() && xml.Depth > depth)
         {
-            int autoRow = 0;
-            foreach (var row in sheetData.Elements().Where(e => e.Name.LocalName == "row"))
+            if (xml.NodeType != XmlNodeType.Element) continue;
+            if (xml.LocalName == "row")
             {
-                Cancel.ThrowIfRequested();
-                int rowIdx = ParseRowIndex(row) ?? autoRow;
-                autoRow = rowIdx + 1;
-                int autoCol = 0;
-                foreach (var c in row.Elements().Where(e => e.Name.LocalName == "c"))
+                row = RowIndex(xml.GetAttribute("r")) ?? Next(row);
+                col = -1;
+            }
+            else if (xml.LocalName == "c")
+            {
+                col = ColumnIndex(xml.GetAttribute("r")) ?? Next(col);
+                if (!ReadCell(xml, Math.Max(row, 0), col, shared, formats, formulas, cells, links)) return;
+            }
+        }
+    }
+
+    private static int Next(int index) => index == int.MaxValue ? index : index + 1;
+
+    /// <summary>Read the cell the reader stands on. False once the cell limit is reached.</summary>
+    private static bool ReadCell(
+        XmlReader xml, int row, int col, List<string> shared, ExcelCellFormats formats,
+        FormulaSummary formulas, SheetCells cells, List<SheetParts.RawLink> links)
+    {
+        if (xml.IsEmptyElement) return true;
+        string? type = xml.GetAttribute("t");
+        string? style = xml.GetAttribute("s");
+        string? raw = null, inline = null, link = null;
+
+        int depth = xml.Depth;
+        while (xml.Read() && xml.Depth > depth)
+        {
+            if (xml.NodeType != XmlNodeType.Element) continue;
+            switch (xml.LocalName)
+            {
+                case "v":
+                    raw ??= ReadText(xml);
+                    break;
+                case "is":
+                    inline ??= ReadRichText(xml);
+                    break;
+                case "f":
                 {
-                    int colIdx = ParseColIndex(c) ?? autoCol;
-                    autoCol = colIdx + 1;
-                    if (TryCellValue(c, shared, formats, out var value))
-                    {
-                        cellsByPos[(rowIdx, colIdx)] = value;
-                        if (rowIdx < rowMin) rowMin = rowIdx;
-                        if (rowIdx > rowMax) rowMax = rowIdx;
-                        if (colIdx < colMin) colMin = colIdx;
-                        if (colIdx > colMax) colMax = colIdx;
-                    }
+                    string formula = ReadText(xml);
+                    // A shared formula's other cells carry no text and are not formula cells here.
+                    if (formula.Length == 0) break;
+                    formulas.Add(row, col, formula);
+                    link = SheetLinks.FromFormula(formula);
+                    break;
                 }
             }
         }
 
-        if (rowMax < 0)
-        {
-            // Empty sheet.
-            return new ExcelSheet { Name = name, Markdown = $"## {name}\n\n*Empty sheet*", TableCells = null };
-        }
-
-        // Dense grid over the used bounding box.
-        int width = colMax - colMin + 1;
-        var grid = new List<List<string>>(rowMax - rowMin + 1);
-        for (int r = rowMin; r <= rowMax; r++)
-        {
-            Cancel.Every(r, 0xFF);
-            var rowCells = new List<string>(width);
-            for (int col = colMin; col <= colMax; col++)
-                rowCells.Add(cellsByPos.TryGetValue((r, col), out var v) ? v : "");
-            grid.Add(rowCells);
-        }
-
-        var markdown = GenerateMarkdown(name, grid);
-        return new ExcelSheet { Name = name, Markdown = markdown, TableCells = grid };
+        string? value = type == "inlineStr" ? inline : raw is null ? null : CellText(type, raw, style, shared, formats);
+        if (value is not null && !cells.Add(row, col, value)) return false;
+        if (link is not null)
+            links.Add(new SheetParts.RawLink(CellReference.Format(row, col), null, null, value, link));
+        return true;
     }
 
-    private static int? ParseRowIndex(XElement row)
+    private static int? RowIndex(string? r) =>
+        int.TryParse(r, NumberStyles.None, CultureInfo.InvariantCulture, out int v) && v > 0 ? v - 1 : null;
+
+    private static int? ColumnIndex(string? reference)
     {
-        var r = row.Attribute("r")?.Value;
-        if (r is not null && int.TryParse(r, out var v)) return v - 1;
-        return null;
+        if (reference is null) return null;
+        long col = 0;
+        foreach (char ch in reference)
+        {
+            if (!char.IsAsciiLetter(ch)) break;
+            col = col * 26 + (char.ToUpperInvariant(ch) - 'A' + 1);
+            if (col > int.MaxValue) return null;
+        }
+        return col == 0 ? null : (int)(col - 1);
     }
 
-    private static int? ParseColIndex(XElement cell)
+    /// <summary>An attribute by its local name, for the ones written in the relationships namespace.</summary>
+    private static string? Attribute(XmlReader xml, string localName)
     {
-        var r = cell.Attribute("r")?.Value;
-        if (r is null) return null;
-        int col = 0; bool any = false;
-        foreach (var ch in r)
+        string? value = null;
+        if (xml.MoveToFirstAttribute())
         {
-            if (ch is >= 'A' and <= 'Z') { col = col * 26 + (ch - 'A' + 1); any = true; }
-            else if (ch is >= 'a' and <= 'z') { col = col * 26 + (ch - 'a' + 1); any = true; }
-            else break;
+            do
+            {
+                if (xml.LocalName == localName) { value = xml.Value; break; }
+            }
+            while (xml.MoveToNextAttribute());
+            xml.MoveToElement();
         }
-        return any ? col - 1 : null;
+        return value;
     }
 
-    /// <summary>Format a cell's value like calamine's <c>format_cell_to_string</c>. Returns false for empty cells.</summary>
-    private static bool TryCellValue(
-        XElement c, List<string> shared, ExcelCellFormats formats, out string value)
+    /// <summary>A cell's stored value as text, the way calamine's <c>format_cell_to_string</c> has
+    /// it, except that a number goes through its format and an error is the one Excel shows.</summary>
+    private static string CellText(
+        string? type, string raw, string? style, List<string> shared, ExcelCellFormats formats)
     {
-        value = "";
-        string? type = c.Attribute("t")?.Value;
-
-        if (type == "inlineStr")
-        {
-            var isEl = c.Elements().FirstOrDefault(e => e.Name.LocalName == "is");
-            if (isEl is null) return false;
-            value = ConcatText(isEl);
-            return true;
-        }
-
-        var vEl = c.Elements().FirstOrDefault(e => e.Name.LocalName == "v");
-        if (vEl is null) return false;
-        string raw = vEl.Value;
-
         switch (type)
         {
             case "s":
-                if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx)
-                    && idx >= 0 && idx < shared.Count)
-                    value = shared[idx];
-                else value = "";
-                return true;
-            case "str":
-                value = raw;
-                return true;
+                return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int index)
+                    && index >= 0 && index < shared.Count ? shared[index] : "";
             case "b":
-                value = raw.Trim() == "1" ? "true" : "false";
-                return true;
-            case "e":
-                value = "#ERR: " + raw;
-                return true;
-            case "d":
-                value = raw;
-                return true;
+                return raw.Trim() == "1" ? "true" : "false";
+            case "str" or "e" or "d":
+                return raw;
             default:
-                // Numeric (t absent or "n"): the cell's own format where it has one, and
-                // otherwise shortest round-trippable, integers without ".0".
-                if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
-                {
-                    value = formats.Render(CellFormatIndex(c), d) ?? d.ToString("R", CultureInfo.InvariantCulture);
-                }
-                else
-                {
-                    value = raw;
-                }
-                return true;
+                // Numeric (t absent or "n"): the cell's own format where it has one.
+                if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double number)) return raw;
+                // A cell with no style takes the first cell format.
+                int xf = int.TryParse(style, NumberStyles.Integer, CultureInfo.InvariantCulture, out int s) ? s : 0;
+                return formats.Render(xf, number) ?? ExcelNumberFormat.General(number);
         }
     }
-
-    /// <summary>The cell's <c>s</c> attribute: its index into <c>cellXfs</c>, defaulting to the
-    /// first entry the way a cell with no style does.</summary>
-    private static int CellFormatIndex(XElement c) =>
-        int.TryParse(c.Attribute("s")?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int s)
-            ? s
-            : 0;
 
     // ── styles.xml: numFmts + cellXfs ─────────────────────────────────────────
     /// <summary>
@@ -354,6 +388,7 @@ public static class XlsxReader
         var formats = new ExcelCellFormats();
         var xml = pkg.ReadXml("xl/styles.xml");
         if (xml?.Root is null) return formats;
+        formats.Date1904 = UsesDate1904(pkg);
 
         var numFmts = xml.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "numFmts");
         if (numFmts is not null)
@@ -382,6 +417,11 @@ public static class XlsxReader
 
         return formats;
     }
+
+    /// <summary>Whether <c>workbookPr</c> selects the 1904 date system.</summary>
+    private static bool UsesDate1904(OoxmlPackage pkg) =>
+        pkg.ReadXml("xl/workbook.xml")?.Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "workbookPr")
+            ?.Attribute("date1904")?.Value is "1" or "true" or "on";
 
     // ── markdown table (faithful to generate_markdown_and_cells) ───────────────
     internal static string GenerateMarkdown(string name, List<List<string>> cells)

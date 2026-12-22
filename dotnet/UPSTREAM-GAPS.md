@@ -9,7 +9,7 @@ measurements and the order to work in. This is the list behind it.
   fixing it. Several entries often share one cause.
 - Entry ids number the entries of four working lists and mean nothing outside this file; the C# and Rust locations are what to use.
 - Entries about limits on hostile input are not listed here. They belong with the security work.
-- An entry is removed when it is fixed; the counts are those of the comparison.
+- An entry is removed once it is ported; the counts in the headings are those of the comparison.
 - C# paths are under `dotnet/src/XRay.Content/`, Rust paths under `vendor/xberg/crates/`.
 
 ## Value H (93)
@@ -21,9 +21,6 @@ measurements and the order to work in. This is the list behind it.
 | pdf1-145 | S | Internal/PdfOxide/Content/OxContentParser.cs:1472,1021-1040 | xberg-native-pdf/src/content/parser.rs | streams >256 KB: a Do region starts at the operator when no q/BDC precedes it, so the /Name operand is cut off and the form's text is lost |
 | pdf1-185 | S | Internal/PdfOxide/Fonts/OxFontInfo.Loading.cs:551 | xberg-native-pdf/src/fonts/font_dict.rs:3150 | same defect as 186 for compound names at printable codes; one fix |
 | pdf1-186 | S | Internal/PdfOxide/Fonts/OxGlyphNames.cs:128,166; OxFontInfo.Loading.cs:551 | xberg-native-pdf/src/fonts/font_dict.rs:5995,6068 | GlyphNameToUnicode returns the first part of f_f_i, so /Differences stores "f" and the full expansion is never reached: ligature letters lost |
-| pdf1-190 | S | Internal/Pdf/PdfStructure.cs:2452-2473 | xberg/src/pdf/structure/classify.rs:2665-2697 | an arXiv id in a short paragraph on pages 1-2 deletes the paragraph, and the trailing strip removes up to 8 words before it: citations lost |
-| pdf1-203 | S | Internal/Pdf/PdfStructure.cs:2452-2473 | xberg/src/pdf/structure/classify.rs:2665-2697 | an arXiv id in a short paragraph on pages 1-2 deletes the paragraph, and the trailing strip removes up to 8 words before it: citations lost |
-| pdf1-262 | S | Internal/Pdf/PdfStructure.cs:2492 | xberg/src/pdf/structure/classify.rs (paragraph dedupe) | equal paragraphs of 15+ characters are deleted anywhere on the page regardless of position: repeated body text lost |
 | pdf1-278 | M | Internal/Pdf/PdfTableReconstruct.cs:235,1580 | xberg/src/pdf/table_reconstruct.rs | regions are clustered by vertical gap over the full page width, so a table beside prose, or two tables with a heading between, become one region (TODO #1545) |
 | pdf1-286 | L | Internal/Pdf/PdfColumnReorder.cs:266 | xberg-native-pdf/src/document/columns.rs; xberg/src/pdf/native/text.rs | split is the median of each line's widest gap, with no table exclusion, so table rows move the gutter |
 | pdf1-294 | L | Internal/Pdf/PdfColumnReorder.cs:266,298 | xberg-native-pdf/src/document/columns.rs | no check that the split runs through a caption or a line crossing the gutter in one column |
@@ -52,7 +49,6 @@ measurements and the order to work in. This is the list behind it.
 | office-42 | M | Extractors/HwpExtractor.cs:141 | extraction/hwp/parser.rs | HWP tables are not read at all: cell paragraphs come out as loose body paragraphs. Port the table model with the new position rule. |
 | office-45 | S | Internal/Ooxml/PptxReader.cs (LayOut) | extraction/pptx/elements.rs | Shapes are ordered by a plain (y,x) sort. |
 | office-58 | M | Extractors/DocExtractor.cs:436 | extraction/doc/chpx.rs | Tracked-deleted text is extracted beside its replacement; no CHPX is read. |
-| office-60 | S | Internal/Excel/ExcelNumberFormat.cs:517 | extraction/excel/datetime.rs | The 1904 date system is never read, so with C#'s default formatting EVERY date of such a workbook is about four years off (not only serial 0). |
 | office-69 | S | Internal/Rtf/RtfParser.cs:748 | extractors/rtf/ | Closing a group that produced text inserts a space, so 12{\i 34}56 becomes "12 34 56" style output. |
 | office-71 | S | Internal/Rtf/RtfParser.cs:1185 | extractors/rtf/ | \deleted is not handled, so tracked-deleted text is extracted. |
 | office-76 | S | Rendering/PlainRenderer.cs:234 | rendering/plain.rs | Plain output prints only definitions on the Footnote layer; WordPerfect (WordPerfectExtractor.cs:320) never sets it, so notes are lost. By the same reading RST, Org, Typst, Markdown, Djot, FB2 definitions are too. |
@@ -70,7 +66,6 @@ measurements and the order to work in. This is the list behind it.
 | office-124 | S | Internal/Odf/OdfContentParser.cs:89 | extractors/odt.rs | A draw:frame directly under office:text (page-anchored) is skipped with its text; an encrypted file gives a generic XML error. |
 | office-128 | S | Internal/Ooxml/DocxReader.cs:585 | extraction/docx/styles/mod.rs | Style definitions keep no numPr, so List Bullet / List Number paragraphs are not list items. |
 | other-79 | S | Internal/Commonmark/ComrakBridge.cs:150,581 | rendering/markdown.rs; rendering/comrak_bridge | "14. März" in a bullet loses its number: the marker strip runs on unordered items too |
-| other-81 | S-M | Internal/Email/MimeParser.cs:338; HeaderDecoder.cs | extractors/email | raw 8-bit header text is kept as Latin-1 (message decoded as Latin-1, only =?..?= decoded) |
 | other-86 | M | Extractors/MarkdownExtractor.cs:49, RstExtractor.cs:24, OrgExtractor.cs:25, TypstExtractor.cs:31, MdxExtractor.cs:38, DjotExtractor.cs:32; XmlExtractor.cs:547 | shared decoder (utils, `quality`) | bytes are decoded as UTF-8 unconditionally; CsvExtractor.cs:154-205 already has a charset helper to share. Upstream needs its `quality` feature for this |
 | other-87 | M | Extractors/MarkdownExtractor.cs:49, RstExtractor.cs:24, OrgExtractor.cs:25, TypstExtractor.cs:31, MdxExtractor.cs:38, DjotExtractor.cs:32; XmlExtractor.cs:547 | shared decoder (utils, `quality`) | bytes are decoded as UTF-8 unconditionally; CsvExtractor.cs:154-205 already has a charset helper to share. Upstream needs its `quality` feature for this |
 | other-93 | M | Rendering/MarkdownRenderer.cs:56,76,127,193; Internal/Commonmark/CommonMarkFormatter.cs:629 | rendering/markdown.rs (finish_markdown, literal_span) | whole-output unescape and blank-line passes also run over code and math; upstream masks literals first; display math is written on one line |
@@ -257,20 +252,16 @@ measurements and the order to work in. This is the list behind it.
 | office-57 | S | Internal/Rtf/RtfParser.cs:1151 | extractors/rtf/ | Notes are literal [^N] text and "[^N]: ..." paragraphs, which Markdown then escapes. |
 | office-59 | M | Extractors/DocExtractor.cs:784 | extraction/doc/papx.rs | See office-40; end state is office-40. |
 | office-63 | S | Extractors/DocxExtractor.cs:598 | extraction/docx/table/mod.rs | Cells, notes and headers hold RunsToMarkdown text rendered through MkText, so &lt;u>/~~ markup can come out escaped, and Table.Cells carries markup. |
-| office-65 | M | Internal/Ooxml/XlsxReader.cs:249 | extraction/excel/table_budget/ | Over-budget sheets fail the whole workbook instead of keeping the leading rows with a warning. |
-| office-72 | S | Extractors/XlsxExtractor.cs:62 | extraction/excel/table_budget.rs | ChargeSheets throws for the workbook; superseded upstream by office-84/65 (skip or truncate per sheet). |
 | office-78 | S | Internal/Ooxml/OmmlMath.cs:59 | extraction/docx/math/ | No groupChr case (its content is lost) and n-th root degree is dropped when degHide is absent; PPTX reads no math at all (PptxReader.cs:293). |
 | office-79 | M | Extractors/PptExtractor.cs:129 | extraction/ppt/mod.rs | Tables on .ppt slides are not extracted as tables. |
 | office-82 | M | Extractors/XlsxExtractor.cs:155 | extraction/derive.rs | Sheet pages hold Markdown even for plain output, with the "## name" heading twice; DOCX/PPTX return no real pages. |
 | office-83 | S | Extractors/DocxExtractor.cs:192 | extraction/docx/drawing.rs | A drawn shape without an image relationship is skipped, so its description is lost. |
-| office-84 | S | Core/Security.cs | extraction/excel/table_budget.rs | One sheet over the limit fails the whole workbook. |
 | office-85 | S | Extractors/DocxExtractor.cs:139 | extraction/docx/parser.rs | A URI is pushed per run and de-duplicated on the first, so the label is only the first run's text. |
 | office-86 | S | Extractors/DocxExtractor.cs:127 | extraction/docx/parser.rs | The item kind is the first level's, not the item's own level's. |
 | office-89 | M | Extractors/DocExtractor.cs:436 | extraction/doc/chpx.rs | Super/subscript is not read (needs the CHPX reader of office-58). |
 | office-90 | M | Extractors/PptxExtractor.cs:112 | extractors/pptx.rs | With plain output the document is built by re-parsing the plain string, so slide titles and tables are not headings/tables in the structure or in Tables. |
 | office-94 | S | Extractors/DocxExtractor.cs:598 | extraction/docx/table/mod.rs | Equations in cells travel as literal $...$ in cell text, which goes through text escaping instead of a math node. |
 | office-97 | M | Extractors/DocExtractor.cs:787 | extraction/doc/images.rs | .doc pictures are not extracted; picture characters are dropped. |
-| office-98 | S | Internal/Ooxml/XlsxReader.cs:330 | extraction/excel.rs | General floats print the shortest round trip (0.30000000000000004); same at BiffReader.cs:487 and OdsExtractor.cs:433. |
 | office-99 | M | Extractors/AsciiDocExtractor.cs:634 | extractors/asciidoc/ | No &lt;&lt;xref>>, pass:/+...+ passthrough, backslash escape or ' +' hard-break handling; the markup stays in the text. |
 | office-103 | S | Extractors/DocExtractor.cs:436 | extraction/doc/mod.rs | Field state is per paragraph, so a TOC field spanning paragraphs can leak its instruction. |
 | office-104 | S | Extractors/PptExtractor.cs:119 | extractors/ppt.rs | Notes are pushed as definitions with no reference and no Footnote layer, so plain output drops them. |
@@ -281,7 +272,6 @@ measurements and the order to work in. This is the list behind it.
 | office-114 | M | Extractors/HwpxExtractor.cs:199 | extractors/hwpx.rs | HWPX pictures are not extracted at all. |
 | office-118 | S | Extractors/DocExtractor.cs:563 | extraction/doc/mod.rs | Most subdocuments are emitted, endnotes and header text boxes are not. |
 | office-120 | S | Internal/Excel/ExcelNumberFormat.cs:512 | extraction/excel/datetime.rs | Dates and times are rendered, but elapsed time ([h]:mm) falls back to the raw serial, and ODS durations print as "DURATION: PT..." (OdsExtractor.cs:318; upstream still does for ISO durations). |
-| office-123 | S | Extractors/OdsExtractor.cs:351 | extraction/excel/table_budget/ods.rs | XLSX row-only dimensions are fine; in ODS, indentation whitespace between elements of a string cell is appended to its text. |
 | office-127 | S | Extractors/DocExtractor.cs:58 | extraction/doc/mod.rs | Magic 0xA5DC (Word 6/95) is rejected, so those files always fail; no fast-saved error. |
 | office-129 | M | Extractors/PptExtractor.cs:129 | extraction/ppt/embedded.rs | Embedded OLE objects are not extracted into Children. |
 | other-1 | M | Extractors/XmlExtractor.cs; Internal/Commonmark/ComrakBridge.cs (attributes only read for list label, language, admonition) | extractors/xml.rs | prose attributes appear only in plain text |
@@ -307,7 +297,6 @@ measurements and the order to work in. This is the list behind it.
 | other-160 | M | Rendering/DjotRenderer.cs:37-46,97-98,122-133 | rendering/djot | Djot text is emitted unescaped |
 | other-168 | S | Internal/Commonmark/ComrakBridge.cs:213-218,602-630 | rendering/comrak_bridge | header row decided by source format only, not by table header metadata |
 | other-174 | S | Internal/Html/HtmlToMarkdown.cs:3387-3432 | extraction/html (markdown normalizer) | same normalizer rewrites the closing --- of a leading YAML block as a setext heading |
-| other-177 | S | Internal/Email/ContentTransferDecoder.cs:37-57; HtmlStructure.cs:529,567 | extractors/email | a base64 body with one stray byte is returned undecoded; &lt;title> text passes through |
 | other-180 | S-M | Extractors/JupyterExtractor.cs:231,269,290 | extractors/jupyter | no ANSI removal or carriage-return overwrite in any output kind |
 | other-185 | S | Extractors/MarkdownExtractor.cs:314+ (image/link handling) | extractors/markdown.rs | images inside a paragraph are pushed as separate elements before the paragraph text |
 | other-186 | S-M | Internal/Math/MathMl.cs:697 | extraction math/mathml | no mmultiscripts or invisible-operator handling; munderover becomes nested \overset/\underset |
@@ -338,7 +327,6 @@ measurements and the order to work in. This is the list behind it.
 | other-13 | M | none | extractors/dxf, iges | no binary DXF or IGES |
 | other-91 | M | Extractors/ImageExtractor.cs | tiff frames | frames are counted, not surfaced as images |
 | other-95 | S | Internal/Commonmark/CommonMarkFormatter.cs:143-171 | rendering/markdown.rs | an underscore-only line is not specially escaped |
-| other-125 | S | Internal/Email/MimeParser.cs (CleanHtmlContent:514) | mail-parser | block tags removed with nothing between (OneTwo); affects the message's plain body field, the element stream uses HtmlStructure |
 | other-138 | M | Types/DocumentStructure.cs:46-60 | types/annotations, rendering | no math annotation kind; inline math travels as literal $..$ text (Extractors/MarkdownExtractor.cs:431) |
 | other-170 | M | Extractors/DjotExtractor.cs:84-88,345-404; Internal/Djot/DjotParser.cs:15,44,464 | extractors/djot | captions and smart punctuation are deliberately dropped (straight quotes disappear from text) and footnote blocks share one buffer; judged from the parser, individual sub-cases not traced |
 | other-175 | M | Extractors/DjotExtractor.cs:84-88,345-404; Internal/Djot/DjotParser.cs:15,44,464 | extractors/djot | captions and smart punctuation are deliberately dropped (straight quotes disappear from text) and footnote blocks share one buffer; judged from the parser, individual sub-cases not traced |

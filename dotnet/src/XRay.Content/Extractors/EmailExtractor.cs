@@ -107,12 +107,17 @@ public sealed class EmailExtractor : IExtractor
             if (result.Metadata.TryGetValue(key, out var v)) headerEntries.Add((label, v));
         }
 
+        void AddAddresses(string label, string key)
+        {
+            if (result.AddressLines.TryGetValue(key, out var v)) headerEntries.Add((label, v));
+        }
+
         if (result.Subject is { } subject) headerEntries.Add(("Subject", subject));
         if (FormatSender(result) is { } from) headerEntries.Add(("From", from));
-        if (result.ToEmails.Count > 0) headerEntries.Add(("To", string.Join(", ", result.ToEmails)));
-        if (result.CcEmails.Count > 0) headerEntries.Add(("CC", string.Join(", ", result.CcEmails)));
-        if (result.BccEmails.Count > 0) headerEntries.Add(("BCC", string.Join(", ", result.BccEmails)));
-        AddMeta("Reply-To", "reply_to");
+        AddAddresses("To", "to");
+        AddAddresses("CC", "cc");
+        AddAddresses("BCC", "bcc");
+        AddAddresses("Reply-To", "reply_to");
         if (result.Date is { } date) headerEntries.Add(("Date", date));
         if (result.MessageId is { } messageId) headerEntries.Add(("Message-ID", messageId));
         AddMeta("In-Reply-To", "in_reply_to");
@@ -240,14 +245,11 @@ public sealed class EmailExtractor : IExtractor
             case NodeContent.Tag.Formula:
                 builder.PushFormula(c.Text ?? "", null, null);
                 break;
+            // The <meta> tags of the part's head describe the HTML document, and its <script> and
+            // <style> blocks are code: none of it is message text, and no mail client shows it.
             case NodeContent.Tag.MetadataBlock:
-                {
-                    var entries = (c.Entries ?? new())
-                        .Select(e => (e.Length > 0 ? e[0] : "", e.Length > 1 ? e[1] : ""))
-                        .ToList();
-                    builder.PushMetadataBlock(entries, null);
-                    break;
-                }
+            case NodeContent.Tag.RawBlock:
+                break;
             case NodeContent.Tag.Quote:
                 builder.PushQuoteStart();
                 foreach (uint child in node.Children) ProcessNode(doc, (int)child, builder);
@@ -296,7 +298,6 @@ public sealed class EmailExtractor : IExtractor
         NodeContent.Tag.Formula => c.Text,
         NodeContent.Tag.Footnote => c.Text,
         NodeContent.Tag.Citation => c.Text,
-        NodeContent.Tag.RawBlock => c.RawContent,
         NodeContent.Tag.DefinitionItem => c.Term,
         _ => null,
     };

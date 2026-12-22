@@ -83,6 +83,27 @@ and type-layer text), Computer Graphics Metafiles (text, layers and hotspots), C
 BibTeX and citation formats, Jupyter notebooks, source code, and ZIP/TAR/7z/GZip archives
 (extracted recursively as child documents).
 
+## Spreadsheets
+
+A workbook extracts as a heading and a table per sheet. Numbers read as the sheet shows them (dates, percentages,
+currency), and errors as `#DIV/0!`, `#N/A` and so on. Besides the cells of XLSX, XLSB, XLS and ODS files:
+
+- **Hyperlinks** of cells and shapes, and of `HYPERLINK` formulas with a written-out address, are in
+  `ExtractedDocument.Uris` with the cell's text as label and the sheet's number as page.
+- **Comments**, notes and threaded replies follow the sheets, each naming its cell and author.
+- **Shapes and charts**: the text of text boxes, shapes and diagrams, and a chart's title, axis titles and series
+  names. A chart's numbers are added as a table only when no cell of the workbook holds them.
+
+**Large tables are cut, not refused.** `SecurityLimits.MaxTableCells` (1,000,000 by default) counts the filled cells of a
+document's tables. Past it, extraction keeps the cells in reading order up to the limit, succeeds, and adds a
+`ProcessingWarning` that names the limit, how many cells were kept, and which sheets or tables were cut short or left
+out. Sheet names and counts still describe the whole workbook. Every other limit in `SecurityLimits` refuses the
+document instead.
+
+```csharp
+var config = new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxTableCells = 5_000_000 } };
+```
+
 ## PDF features
 
 ```csharp

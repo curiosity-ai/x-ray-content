@@ -258,4 +258,10 @@ internal sealed partial class OxFontInfo
     /// and collapse the real gaps between Tj-positioned words.
     /// </summary>
     public bool HasExplicitWidths() => Widths is not null || CidWidths is not null || HasExplicitDw;
+
+    /// <summary>
+    /// Whether the widths come from the built-in metrics of a standard Times, Helvetica or
+    /// Courier font, which are the font's real widths (§9.6.2.2).
+    /// </summary>
+    public bool HasStandardFontMetrics() => ClassifyStd14() is not null;
 }

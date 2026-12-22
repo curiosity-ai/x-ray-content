@@ -71,6 +71,7 @@ internal static class OdfPresentationParser
         }
 
         ExtractMasterPageText(archive, builder);
+        budget.Cells.Report(builder.Warnings, "odp");
         return builder.Build();
     }
 
@@ -120,10 +121,8 @@ internal static class OdfPresentationParser
                 var cells = OdfContentParser.ExtractTableCells(node);
                 if (cells.Count > 0)
                 {
-                    long cellCount = 0;
-                    foreach (var row in cells) cellCount += row.Count;
-                    budget.AddCells(cellCount);
-                    builder.PushTableFromCells(cells, null, null);
+                    cells = budget.Cells.Fit(cells, $"table {builder.TableCount + 1}");
+                    if (cells.Count > 0) builder.PushTableFromCells(cells, null, null);
                 }
                 break;
             }

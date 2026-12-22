@@ -1,5 +1,6 @@
 using System.Text;
 using XRay.Content.Internal.Biff;
+using XRay.Content.Internal.Excel;
 using Xunit;
 
 namespace XRay.Content.Tests;
@@ -255,30 +256,38 @@ public sealed class BiffFormulaTests
     [Fact]
     public void CollectedFormulasAreRelativeToTheFormulaGrid()
     {
-        var grid = new List<List<string>>
-        {
-            new() { "A1+1", "", "B1+1" },
-            new() { "", "", "" },
-            new() { "C1+1", "", "" },
-        };
-        Assert.Equal("A1=A1+1; C1=B1+1; A3=C1+1", BiffFormula.CollectSheetFormulas(grid));
+        var formulas = new FormulaSummary();
+        formulas.Add(4, 2, "A1+1");
+        formulas.Add(4, 4, "B1+1");
+        formulas.Add(6, 2, "C1+1");
+        Assert.Equal("A1=A1+1; C1=B1+1; A3=C1+1", formulas.Describe());
+    }
+
+    /// <summary>A formula with no text of its own still fixes where the grid starts.</summary>
+    [Fact]
+    public void AnUndecodedFormulaMovesTheOrigin()
+    {
+        var formulas = new FormulaSummary();
+        formulas.Add(0, 0, "");
+        formulas.Add(1, 1, "X");
+        Assert.Equal("B2=X", formulas.Describe());
     }
 
     [Fact]
     public void CollectedFormulasAreCappedPerSheet()
     {
-        var row = new List<string>();
-        for (int i = 0; i < 250; i++) row.Add("A1");
-        var result = BiffFormula.CollectSheetFormulas(new List<List<string>> { row });
-        Assert.NotNull(result);
-        Assert.Equal(200, result!.Split("; ").Length);
+        var formulas = new FormulaSummary();
+        for (int i = 0; i < 250; i++) formulas.Add(0, i, "A1");
+        Assert.Equal(200, formulas.Describe()!.Split("; ").Length);
     }
 
     [Fact]
     public void SheetsWithoutFormulasReportNothing()
     {
-        Assert.Null(BiffFormula.CollectSheetFormulas(null));
-        Assert.Null(BiffFormula.CollectSheetFormulas(new List<List<string>> { new() { "", "" } }));
+        Assert.Null(new FormulaSummary().Describe());
+        var untold = new FormulaSummary();
+        untold.Add(0, 0, "");
+        Assert.Null(untold.Describe());
     }
 
     // ── end to end over a real workbook ─────────────────────────────────────────
@@ -292,7 +301,7 @@ public sealed class BiffFormulaTests
         var comp = XRay.Content.Internal.Cfb.CompoundFile.Open(File.ReadAllBytes(path));
         var sheets = BiffReader.ReadSheets(comp);
         var sheet = Assert.Single(sheets);
-        var formulas = BiffFormula.CollectSheetFormulas(sheet.Formulas);
+        var formulas = sheet.Formulas.Describe();
         Assert.NotNull(formulas);
         Assert.StartsWith("A1=K2*L2*12; B1=B2; C1=C2; D1=D2; E1=E2; F1=F2; G1=SUM($USN$2:$USS$2); M1=((K2*L2)-( L2*M2))*12;", formulas);
         Assert.EndsWith("I6=I7-H7; I7=J7/I7", formulas);

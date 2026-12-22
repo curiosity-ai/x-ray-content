@@ -123,15 +123,17 @@ public sealed class HtmlWalker
 
         if (_b.NodeCount == 0 && _discarded.Length != 0)
             _b.PushParagraph(_discarded.ToString(), new(), null, null);
+        _budget.Cells.Report(_b.Warnings, "html");
     }
 
-    /// <summary>Charge a table's cells before it is handed to the builder.</summary>
-    private void ChargeCells(List<List<string>> grid)
+    /// <summary>Add a table, or as much of it as the table-cell limit still allows.</summary>
+    private void PushTable(List<List<string>> grid)
     {
-        long count = 0;
-        foreach (var row in grid) count += row.Count;
-        _budget.AddCells(count);
+        grid = _budget.Cells.Fit(grid, $"table {++_tableCount}");
+        if (grid.Count > 0) _b.PushTableFromCells(grid, null, null);
     }
+
+    private int _tableCount;
 
     private bool Starts(string s) => string.CompareOrdinal(_src, _pos, s, 0, s.Length) == 0 && _pos + s.Length <= _src.Length;
 
@@ -600,7 +602,7 @@ public sealed class HtmlWalker
         if (table is null) return;
         HtmlToMarkdown.EmitTableTree(table, grid =>
         {
-            if (grid.Count > 0) { ChargeCells(grid); _b.PushTableFromCells(grid, null, null); }
+            if (grid.Count > 0) PushTable(grid);
         }, (alt, src) => EmitImage(alt, src));
     }
 
@@ -624,16 +626,14 @@ public sealed class HtmlWalker
         if (!hasSpans)
         {
             var simple = rows.Select(r => r.Select(c => CellNormalize(c.Text)).ToList()).ToList();
-            ChargeCells(simple);
-            _b.PushTableFromCells(simple, null, null);
+            PushTable(simple);
             return;
         }
         // Advancing by colspan alone ignores the columns a rowspan from an earlier row still
         // covers, which slides every cell beneath one leftwards and out from under its header.
         var grid = Tables.GridFlatten.FlattenSpannedRows<CellMeta>(
             rows, c => (int)c.ColSpan, c => (int)c.RowSpan, c => CellNormalize(c.Text));
-        ChargeCells(grid);
-        _b.PushTableFromCells(grid, null, null);
+        PushTable(grid);
     }
 
     // ── inline formatting ─────────────────────────────────────────────────────

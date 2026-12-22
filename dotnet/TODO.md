@@ -965,6 +965,44 @@ counts their output as "rust failed, C# produced output".
       annotations, Photoshop list paragraphs as list items. The composite image is deliberately
       not offered to the OCR pass — producing it means rendering, which this extractor never does.
 
+## Deliberate deviations from upstream: spreadsheets and tables (2026-12-22)
+
+Each one is a case where the file says something upstream loses or misstates. A golden that differs for one of these
+reasons is not a regression.
+
+- **`max_table_cells` is 1,000,000, not 100,000,** counts filled cells only, and cuts inside a row. Upstream cuts at whole
+  rows. Blank grid positions are bounded apart from it (`Internal/Tables/CellAllowance.cs`), so one cell at `XFD1048576`
+  costs one cell. A used range that is nearly all blank loses its blank rows and columns, with a warning. The limit also
+  cuts HTML, ODT, ODP, CSV, DBF and Numbers tables, where upstream refuses or does not count.
+- **Comments, shapes and charts are document text.** Upstream has comments and hyperlinks as a metadata string and reads
+  no drawings. Links are `Uris` here as well; `hyperlinks_<sheet>` is kept for parity.
+- **Error cells read `#DIV/0!`,** as Excel shows them, where upstream prints `#ERR: Div0`.
+- **An ODS formula error** reads as the paragraph the cell shows; its value attribute is an empty string. ODS cell text
+  follows OpenDocument's white space rule and keeps tabs and line breaks.
+- **An `.xls` that is a zip** is read as the XLSX, XLSB or ODS it is. Upstream fails.
+- **A malformed sheet or `content.xml`** keeps the cells before the damage, with a warning.
+- **A chart inside an `.xls` sheet** no longer overwrites the sheet's first cells with its cached numbers.
+- **Pre-BIFF8 strings** are decoded with the workbook's code page.
+
+Ported on the way: fifteen-digit rounding of numbers without a format (office-98), the 1904 date system (office-60).
+
+## Deliberate deviations from upstream: e-mail, PDF and archives (2026-12-22)
+
+- **Names in address lines.** `To`, `CC`, `BCC` and `Reply-To` read `Name <address>`, as `From` does. Upstream writes
+  the addresses only.
+- **Undeclared character sets are looked for.** An HTML part with no charset uses the one in its `<meta>`; other text and
+  raw header bytes are read as UTF-8, else in the message's charset, else as windows-1252. `us-ascii` over 8-bit bytes
+  counts as undeclared. Upstream reads undeclared bodies as its mail parser does.
+- **An MSG sender or recipient is never an Exchange directory path** when the file holds an SMTP address (0x5D01, 0x5D02,
+  0x39FE, the transport headers) or a name.
+- **A PDF that ran out of time says so** in a warning with the pages that are missing. Upstream has no such limit.
+- **Standard-14 metrics count as real widths** when the span merger decides on a space; upstream trusts `/Widths` only
+  and splits words of producers that place every glyph.
+- **Operating system files in an archive** (`__MACOSX/`, `._name`, `Thumbs.db`) are left out of the text as well as the
+  children. Upstream leaves them out of the children only.
+
+Not ported with `TableCoverage`: `carried_where_printed`, split numbers and formulas.
+
 ## Upstream sync, 2026-12-22
 
 `vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
@@ -992,7 +1030,7 @@ the same day are not in these figures.
 - (Fixed.) DOCX: text in `w:ins`, `w:moveTo`, `w:fldSimple`, `w:smartTag` and `w:sdt` (inline and block) is lost; a tracked-deleted
   row is kept; a footnote with id 1 is lost. PPTX: a space is inserted between runs, which splits words.
 - ODT: `text:s` is dropped, which joins words.
-  XLSX: the 1904 date system is ignored, so dates are four years off.
+- (Fixed.) XLSX: the 1904 date system is ignored, so dates are four years off.
 - Markdown input: a list item that holds a nested list loses its own text, and its second paragraph is glued on.
 - Plain text omits footnotes of RST. HTML input: `<sup>` and `<sub>` are dropped (10⁹ reads 109), `<meta charset>` is ignored, and a
   `# comment` above `---` inside a code block becomes a heading. JATS: `H<sub>2</sub>O` becomes `H 2 O`. LaTeX: a heading broken over two
@@ -1002,7 +1040,7 @@ the same day are not in these figures.
 
 ### Order to work in
 
-1. Nested Markdown lists, ODT spaces, 1904 dates, the `atib` rule. All small.
+1. Nested Markdown lists, ODT spaces, the `atib` rule. All small.
 2. Charset detection shared from `CsvExtractor`, plain-text footnotes, sup/sub, code blocks in the HTML normalizer, LaTeX.
 3. PDF text: ligature names in `/Differences`, `Do` operands in large streams, repeated paragraphs and arXiv citations that are deleted,
    word spacing around `Tm`, `Tc` and Hangul, fonts set through ExtGState.

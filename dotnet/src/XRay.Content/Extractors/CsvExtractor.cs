@@ -25,16 +25,15 @@ public sealed partial class CsvExtractor : IExtractor
         string text = DecodeCsvBytes(content);
         char delimiter = mimeType == "text/tab-separated-values" ? '\t' : DetectDelimiter(text);
 
-        var rows = ParseCsv(text, delimiter);
-
-        // A CSV's cost is its cells, not its bytes: a few hundred kilobytes of commas declares
-        // millions of them. Charged per row so the walk stops at the limit rather than after it.
+        // A CSV's cost is its cells, not its bytes, so rows past the limit are counted and not kept.
+        // One cell more than fits is, which is how the allowance sees that there is more.
         var budget = SecurityBudget.FromConfig(config);
+        var rows = ParseCsv(text, delimiter, budget.Cells.Remaining, out int rowCount, out int colCount);
+        rows = budget.Cells.Fit(rows, "the table");
         foreach (var row in rows)
         {
             Cancel.ThrowIfRequested();
             budget.Step();
-            budget.AddCells(row.Count);
             foreach (var cell in row)
             {
                 budget.CheckEntity(cell);
@@ -43,8 +42,6 @@ public sealed partial class CsvExtractor : IExtractor
         }
 
         Cancel.ThrowIfRequested();
-        int rowCount = rows.Count;
-        int colCount = rows.Count == 0 ? 0 : rows.Max(r => r.Count);
         bool hasHeader = DetectHeader(rows);
         var columnTypes = InferColumnTypes(rows, hasHeader);
 
@@ -64,7 +61,7 @@ public sealed partial class CsvExtractor : IExtractor
         var builder = new InternalDocumentBuilder("csv");
         var table = new Table
         {
-            Cells = rows.Select(r => new List<string>(r)).ToList(),
+            Cells = rows,
             Markdown = markdown,
             PageNumber = 1,
             BoundingBox = null,
@@ -81,6 +78,7 @@ public sealed partial class CsvExtractor : IExtractor
         var doc = builder.Build();
         doc.MimeType = mimeType;
         doc.Metadata = new Metadata { Format = FormatMetadata.Csv(csvMeta) };
+        budget.Cells.Report(doc.ProcessingWarnings, "csv");
         return doc;
     }
 
@@ -89,11 +87,18 @@ public sealed partial class CsvExtractor : IExtractor
         char[] candidates = { ',', '\t', '|', ';' };
         char best = ',';
         int bestScore = 0;
-        string sample = string.Join("\n", text.Split('\n').Take(10));
+        int end = -1;
+        for (int line = 0; line < 10; line++)
+        {
+            int next = text.IndexOf('\n', end + 1);
+            if (next < 0) { end = text.Length; break; }
+            end = next;
+        }
+        string sample = text[..end];
 
         foreach (var candidate in candidates)
         {
-            var rows = ParseCsv(sample, candidate);
+            var rows = ParseCsv(sample, candidate, long.MaxValue, out _, out _);
             if (rows.Count < 2) continue;
             int firstCount = rows[0].Count;
             if (firstCount <= 1) continue;
@@ -104,9 +109,29 @@ public sealed partial class CsvExtractor : IExtractor
         return best;
     }
 
-    private static List<List<string>> ParseCsv(string text, char delimiter)
+    /// <summary>
+    /// Split text into rows, dropping the wholly empty ones. Rows are kept until more than
+    /// <paramref name="maxFilled"/> filled cells are; <paramref name="rowCount"/> and
+    /// <paramref name="colCount"/> describe the whole text regardless.
+    /// </summary>
+    private static List<List<string>> ParseCsv(
+        string text, char delimiter, long maxFilled, out int rowCount, out int colCount)
     {
         var rows = new List<List<string>>();
+        int allRows = 0, widest = 0;
+        long filled = 0;
+
+        void EndRow(List<string> row)
+        {
+            int cells = row.Count(f => f.Length > 0);
+            if (cells == 0) return;
+            allRows++;
+            widest = Math.Max(widest, row.Count);
+            if (filled > maxFilled) return;
+            filled += cells;
+            rows.Add(row);
+        }
+
         var currentRow = new List<string>();
         var field = new StringBuilder();
         bool inQuotes = false;
@@ -130,13 +155,13 @@ public sealed partial class CsvExtractor : IExtractor
             {
                 if (i + 1 < text.Length && text[i + 1] == '\n') i++;
                 currentRow.Add(field.ToString()); field.Clear();
-                if (!currentRow.All(f => f.Length == 0)) rows.Add(currentRow);
+                EndRow(currentRow);
                 currentRow = new List<string>();
             }
             else if (c == '\n')
             {
                 currentRow.Add(field.ToString()); field.Clear();
-                if (!currentRow.All(f => f.Length == 0)) rows.Add(currentRow);
+                EndRow(currentRow);
                 currentRow = new List<string>();
             }
             else field.Append(c);
@@ -145,8 +170,10 @@ public sealed partial class CsvExtractor : IExtractor
         if (field.Length > 0 || currentRow.Count > 0)
         {
             currentRow.Add(field.ToString());
-            if (!currentRow.All(f => f.Length == 0)) rows.Add(currentRow);
+            EndRow(currentRow);
         }
+        rowCount = allRows;
+        colCount = widest;
         return rows;
     }
 

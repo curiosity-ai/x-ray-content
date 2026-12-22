@@ -39,7 +39,8 @@ internal static class ExcelNumberFormat
     /// </summary>
     /// <param name="formatCode">The number format code, e.g. <c>0.0%</c>.</param>
     /// <param name="value">The cell's numeric value.</param>
-    public static string? Apply(string? formatCode, double value)
+    /// <param name="date1904">The workbook counts days from 1 January 1904 rather than 1900.</param>
+    public static string? Apply(string? formatCode, double value, bool date1904 = false)
     {
         if (formatCode is null || formatCode.Length == 0) return null;
         if (double.IsNaN(value) || double.IsInfinity(value)) return null;
@@ -55,8 +56,26 @@ internal static class ExcelNumberFormat
         if (tokens is null) return null;
 
         return tokens.Any(t => t.Kind == TokenKind.DatePart)
-            ? RenderDateTime(tokens, value)
+            ? RenderDateTime(tokens, date1904 ? value + Days1904 : value)
             : RenderNumber(tokens, value);
+    }
+
+    /// <summary>
+    /// A number with no format of its own, at the fifteen significant digits Excel keeps.
+    /// </summary>
+    /// <remarks>
+    /// Port of upstream's <c>format_excel_float</c>. A formula's result carries the binary noise
+    /// past those digits (<c>=0.1+0.2</c> is 0.30000000000000004), which Excel never shows. A whole
+    /// number has no decimal point.
+    /// </remarks>
+    public static string General(double value)
+    {
+        if (double.IsNaN(value)) return "NaN";
+        if (double.IsPositiveInfinity(value)) return "inf";
+        if (double.IsNegativeInfinity(value)) return "-inf";
+        // Rounding the largest doubles up overflows; those keep the value as it is.
+        double rounded = double.Parse(value.ToString("E14", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+        return (double.IsFinite(rounded) ? rounded : value).ToString("R", CultureInfo.InvariantCulture);
     }
 
     /// <summary>Whether a format code renders its value as a date or a time.</summary>
@@ -394,8 +413,7 @@ internal static class ExcelNumberFormat
         if (negative) value = -value;
 
         int decimals = tokens.Count(t => t.Kind == TokenKind.DecimalDigit);
-        string rounded = value.ToString(
-            "F" + decimals.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+        string rounded = FixedPoint(value, decimals);
         int dot = rounded.IndexOf('.');
         string integerDigits = dot < 0 ? rounded : rounded.Substring(0, dot);
         string decimalDigits = dot < 0 ? "" : rounded.Substring(dot + 1);
@@ -423,6 +441,42 @@ internal static class ExcelNumberFormat
 
         // Only the alignment padding is dropped, so trimming here removes nothing a reader wants.
         return sb.ToString().Trim();
+    }
+
+    /// <summary>
+    /// The magnitude <paramref name="value"/> with <paramref name="decimals"/> places, taken from the
+    /// fifteen significant digits Excel keeps.
+    /// </summary>
+    /// <remarks>
+    /// Printing the double itself shows its binary noise as soon as a format asks for more places
+    /// than it has: <c>.03</c> under twenty placeholders came out as <c>.02999999999999999889</c>.
+    /// It also rounds a half the wrong way where the nearest double lies below it (1.005 to two
+    /// places is 1.01 in Excel).
+    /// </remarks>
+    private static string FixedPoint(double value, int decimals)
+    {
+        // "d.ddddddddddddddE+xxx"
+        string scientific = value.ToString("E14", CultureInfo.InvariantCulture);
+        int e = scientific.IndexOf('E');
+        int point = int.Parse(scientific.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) + 1;
+        string digits = string.Concat(scientific.AsSpan(0, 1), scientific.AsSpan(2, e - 2));
+        if (point <= 0)
+        {
+            digits = new string('0', 1 - point) + digits;
+            point = 1;
+        }
+
+        int keep = point + decimals;
+        if (digits.Length < keep) digits = digits.PadRight(keep, '0');
+        bool up = digits.Length > keep && digits[keep] >= '5';
+        char[] kept = digits[..keep].ToCharArray();
+        for (int i = keep - 1; up && i >= 0; i--)
+        {
+            up = kept[i] == '9';
+            kept[i] = up ? '0' : (char)(kept[i] + 1);
+        }
+        string whole = (up ? "1" : "") + new string(kept, 0, point);
+        return decimals == 0 ? whole : $"{whole}.{new string(kept, point, decimals)}";
     }
 
     /// <summary>
@@ -503,6 +557,9 @@ internal static class ExcelNumberFormat
         return sb.ToString();
     }
 
+    /// <summary>Days between the 1900 and the 1904 date systems.</summary>
+    private const int Days1904 = 1462;
+
     // ── dates ─────────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -511,6 +568,10 @@ internal static class ExcelNumberFormat
     /// </summary>
     private static string? RenderDateTime(List<Token> tokens, double serial)
     {
+        // Excel's 1900 calendar has a 29 February that never was, so its first sixty serials sit a
+        // day away from the OLE dates that agree with it from March on.
+        if (serial >= 1 && serial < 60) serial++;
+
         DateTime when;
         try
         {

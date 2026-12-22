@@ -213,4 +213,29 @@ public class ArchiveImageTests
         Assert.Contains("Maple Leafs", doc.Content);
         Assert.Equal("2", doc.Metadata.Additional["sheet_count"].GetString());
     }
+
+    /// <summary>
+    /// A resource fork is binary under the name of the file it belongs to, so it came out as
+    /// text full of replacement characters. The listing still names it.
+    /// </summary>
+    [Theory]
+    [InlineData("application/zip")]
+    [InlineData("application/x-tar")]
+    public void ToolFilesInAnArchiveAreNotItsContents(string mime)
+    {
+        (string, string)[] entries =
+        [
+            ("text/note.txt", "The note."), ("text/._note.txt", "FORK"), ("__MACOSX/a.txt", "FORK"),
+            ("desktop.ini", "FORK"), ("a._b.txt", "The other note."),
+        ];
+        var result = new Extractor().Extract(
+            ExtractInput.FromBytes(mime == "application/zip" ? BuildZip(entries) : BuildTar(entries), mime), new ExtractionConfig());
+        var document = Assert.Single(result.Results);
+        Assert.Contains("The note.", document.Content);
+        Assert.Contains("The other note.", document.Content);
+        Assert.DoesNotContain("FORK", document.Content);
+        Assert.Contains("- text/._note.txt", document.Content);
+        Assert.Equal(["a._b.txt", "text/note.txt"], document.Children!.Select(c => c.Path).Order(StringComparer.Ordinal));
+        Assert.Contains("__MACOSX/a.txt", Assert.Single(document.ProcessingWarnings).Message);
+    }
 }

@@ -283,6 +283,7 @@ public static class PdfStructure
         }
 
         var allPageParagraphs = new List<List<PdfParagraph>>(pageCount);
+        var tableTextByPage = new List<List<PdfTableCoverage>>(pageCount);
         for (int i = 0; i < pageCount; i++)
         {
             // Gap detection reads the page as it was drawn, before the table words are
@@ -292,8 +293,9 @@ public static class PdfStructure
             // the unfiltered page segments upstream, `filter_segments_by_table_bboxes` only
             // afterwards).
             var gapYs = ComputeParagraphGapYs(allPageSegments[i]);
-            var segs = OrderSegmentsInReadingFrames(
-                FilterSegmentsByTableBboxes(allPageSegments[i], coverageByPage[i]));
+            var tableText = PdfTableCoverage.Of(coverageByPage[i]);
+            tableTextByPage.Add(tableText);
+            var segs = OrderSegmentsInReadingFrames(PdfTableCoverage.Uncarried(allPageSegments[i], tableText));
             var paras = BlocksToParagraphs(segs, headingMap, gapYs);
             // Segment-level repair runs here, before paragraphs are merged, because the
             // continuation and dehyphenation rules read the last and first characters of
@@ -324,7 +326,7 @@ public static class PdfStructure
         // deletion pass it feeds.
         MarkValidatedPageNumbers(allPageParagraphs, pageHeights);
         foreach (var page in allPageParagraphs) RetainPageFurnitureSafely(page);
-        DeduplicateParagraphs(allPageParagraphs);
+        DeduplicateParagraphs(allPageParagraphs, tableTextByPage);
         CompactFinalHeadingHierarchy(allPageParagraphs);
         PdfBodySizeBoldHeadings.Promote(allPageParagraphs, docBodyFontSize);
 
@@ -2449,77 +2451,138 @@ public static class PdfStructure
             }
     }
 
-    private static readonly Regex ArxivRe = new(@"arXiv:\d{4}\.\d{4,5}", RegexOptions.Compiled);
-    private static readonly Regex ArxivTrailingRe = new(
-        @"(?:\s+(?:\S+\s+){0,8})?arXiv:\d{4}\.\d{4,5}(?:v\d+)?(?:\s*\[[\w.-]+\])?\s*(?:\d{1,2}\s+\w+\s+\d{4})?\s*$",
-        RegexOptions.Compiled);
+    // The arXiv margin stamp (rendering/arxiv_stamp.rs): identifier with its version, category and date.
+    // A citation never carries a date after the category, so only the whole shape is a stamp.
+    private const string StampIdentifier = @"arXiv:[0-9]{4}\.[0-9]{4,5}v[0-9]+";
+    private const string StampCategory = @"\[[A-Za-z][A-Za-z0-9._-]*\]";
+    private const string StampDate = @"[0-9]{1,2}\s+[A-Z][a-z]{2,8}\s+[0-9]{4}";
+    private static readonly Regex ArxivStampRe = new(
+        $@"(?:^|(?<=\s)){StampIdentifier}\s*{StampCategory}\s*{StampDate}\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex ArxivPartRe = new(
+        $@"^(?:{StampIdentifier})?\s*(?:{StampCategory})?\s*(?:{StampDate})?$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    /// <summary>A stamp is under 60 characters; the rest is slack for blanks between its parts.</summary>
+    private const int MaxStampTail = 160;
+
+    /// <summary>
+    /// Port of <c>mark_arxiv_noise</c>: the margin stamp of the first pages is not body text. A paragraph
+    /// that ends with one, the rotated margin having been read into the body, loses the stamp and keeps
+    /// every word before it.
+    /// </summary>
     private static void MarkArxivNoise(List<List<PdfParagraph>> allPages)
     {
         for (int pi = 0; pi < Math.Min(2, allPages.Count); pi++)
+        {
+            MarkSplitArxivStamp(allPages[pi]);
             foreach (var para in allPages[pi])
             {
                 if (para.IsPageFurniture) continue;
-                string trimmed = ParagraphPlainText(para).Trim();
-                int wc = WordCount(trimmed);
-                if (!ArxivRe.IsMatch(trimmed)) continue;
-                if (wc <= 25) { para.IsPageFurniture = true; para.HeadingLevel = null; }
-                else
-                {
-                    var m = ArxivTrailingRe.Match(trimmed);
-                    if (m.Success) StripTrailingTextFromParagraph(para, trimmed.Substring(m.Index).Trim());
-                }
-            }
-    }
-
-    private static void StripTrailingTextFromParagraph(PdfParagraph para, string noise)
-    {
-        for (int li = para.Lines.Count - 1; li >= 0; li--)
-        {
-            var line = para.Lines[li];
-            for (int si = line.Segments.Count - 1; si >= 0; si--)
-            {
-                var seg = line.Segments[si];
-                int pos = seg.Text.IndexOf(noise, StringComparison.Ordinal);
-                if (pos >= 0) { seg.Text = seg.Text.Substring(0, pos).TrimEnd(); return; }
-                string segTrimmed = seg.Text.Trim();
-                if (segTrimmed.Length > 0 && noise.Contains(segTrimmed, StringComparison.Ordinal)) seg.Text = "";
-                else return;
+                string text = ParagraphPlainText(para).Trim();
+                int from = Math.Max(0, text.Length - MaxStampTail);
+                var m = ArxivStampRe.Match(text[from..]);
+                if (!m.Success || (from > 0 && m.Index == 0)) continue;
+                if (from + m.Index == 0) { para.IsPageFurniture = true; para.HeadingLevel = null; }
+                else DropTrailingWords(para, WordCount(m.Value));
             }
         }
     }
 
-    private static void DeduplicateParagraphs(List<List<PdfParagraph>> allPages)
+    /// <summary>
+    /// Port of <c>mark_split_arxiv_stamp</c>: two or three paragraphs that together are one stamp. They
+    /// must be drawn up the margin; upstream also measures how near the edge they are.
+    /// </summary>
+    private static void MarkSplitArxivStamp(List<PdfParagraph> page)
     {
-        foreach (var page in allPages)
+        var parts = new List<(PdfParagraph Para, string Text)>();
+        foreach (var para in page)
         {
+            if (para.IsPageFurniture) continue;
+            string text = ParagraphPlainText(para).Trim();
+            if (text.Length is 0 or > MaxStampTail || !ArxivPartRe.IsMatch(text) || ArxivStampRe.IsMatch(text)) continue;
+            if (para.Lines.Exists(l => l.Segments.Exists(s => s.IsUnrotated))) continue;
+            parts.Add((para, text));
+        }
+        if (parts.Count is < 2 or > 3) return;
+        bool Whole(IEnumerable<string> texts) => ArxivStampRe.Match(string.Join(' ', texts)) is { Success: true, Index: 0 };
+        if (!Whole(parts.Select(p => p.Text)) && !Whole(parts.Select(p => p.Text).Reverse())) return;
+        foreach (var (para, _) in parts) { para.IsPageFurniture = true; para.HeadingLevel = null; }
+    }
+
+    private static void DropTrailingWords(PdfParagraph para, int count)
+    {
+        for (int li = para.Lines.Count - 1; li >= 0 && count > 0; li--)
+        {
+            var segments = para.Lines[li].Segments;
+            for (int si = segments.Count - 1; si >= 0 && count > 0; si--)
+            {
+                string text = segments[si].Text.TrimEnd();
+                while (count > 0 && text.Length > 0)
+                {
+                    int cut = text.Length;
+                    while (cut > 0 && !char.IsWhiteSpace(text[cut - 1])) cut--;
+                    text = text[..cut].TrimEnd();
+                    count--;
+                }
+                segments[si].Text = text;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Port of <c>deduplicate_paragraphs</c>. Text is a duplicate when it is drawn twice in one place, which is
+    /// how some producers fake bold, or when a table of the page holds it as well. A paragraph that
+    /// merely repeats another is what the page says: a form asks the same question in every section.
+    /// </summary>
+    private static void DeduplicateParagraphs(List<List<PdfParagraph>> allPages, List<List<PdfTableCoverage>> tablesByPage)
+    {
+        for (int p = 0; p < allPages.Count; p++)
+        {
+            var page = allPages[p];
             if (page.Count < 2) continue;
             int i = 0;
             while (i + 1 < page.Count)
             {
-                string a = ParagraphTextNormalized(page[i]);
-                string b = ParagraphTextNormalized(page[i + 1]);
-                if (a.Length >= 5 && a == b) page.RemoveAt(i + 1);
+                bool sameSlot = IsDedupCandidate(page[i]) && IsDedupCandidate(page[i + 1])
+                    && ArtifactBox(page[i]) is { } box && ArtifactBox(page[i + 1]) == box;
+                string a = sameSlot ? CollapsedText(page[i]) : "";
+                if (a.Length >= 5 && a == CollapsedText(page[i + 1])) page.RemoveAt(i + 1);
                 else i++;
             }
+
+            if (p >= tablesByPage.Count || tablesByPage[p].Count == 0) continue;
+            var tables = tablesByPage[p];
             var seen = new HashSet<string>();
-            var toRemove = new List<int>();
-            for (int idx = 0; idx < page.Count; idx++)
+            page.RemoveAll(para =>
             {
-                if (!IsDedupCandidate(page[idx])) continue;
-                string text = ParagraphTextNormalized(page[idx]);
-                if (text.Length < 15) continue;
-                if (!seen.Add(text)) toRemove.Add(idx);
-            }
-            for (int r = toRemove.Count - 1; r >= 0; r--) page.RemoveAt(toRemove[r]);
+                if (!IsDedupCandidate(para)) return false;
+                string text = CollapsedText(para);
+                if (text.Length < 15) return false;
+                string glyphs = PdfTableCoverage.Glyphs(text);
+                if (glyphs.Length == 0 || !tables.Exists(t => t.CellText.Contains(glyphs, StringComparison.Ordinal))) return false;
+                return !seen.Add(text);
+            });
         }
     }
 
-    private static string ParagraphTextNormalized(PdfParagraph p)
+    /// <summary>Where a paragraph is drawn, or null when that is not known exactly.</summary>
+    private static (float L, float B, float R, float T)? ArtifactBox(PdfParagraph para)
     {
-        string raw = p.Text.Length == 0 ? ParagraphPlainText(p) : p.Text;
-        return string.Join(" ", raw.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+        float l = float.MaxValue, b = float.MaxValue, r = float.MinValue, t = float.MinValue;
+        foreach (var line in para.Lines)
+            foreach (var s in line.Segments)
+            {
+                if (!float.IsFinite(s.X + s.Y + s.Width + s.Height) || s.Width <= 0 || s.Height <= 0) return null;
+                l = Math.Min(l, s.X);
+                b = Math.Min(b, s.Y);
+                r = Math.Max(r, s.X + s.Width);
+                t = Math.Max(t, s.Y + s.Height);
+            }
+        return l < r ? (l, b, r, t) : null;
     }
+
+    private static string CollapsedText(PdfParagraph p) =>
+        string.Join(' ', (p.Text.Length == 0 ? ParagraphPlainText(p) : p.Text)
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private static bool IsDedupCandidate(PdfParagraph p) =>
         p.HeadingLevel is null && !p.IsListItem && !p.IsCodeBlock && !p.IsFormula && !p.IsPageFurniture;
@@ -2775,31 +2838,6 @@ public static class PdfStructure
     };
 
     // ── assembly (assembly.rs) ───────────────────────────────────────────────────
-
-    /// <summary>
-    /// Drop the segments a table already covers: a segment overlapping a table's box by at least
-    /// half is that table's own text, and leaving it in the stream emits the grid twice.
-    /// </summary>
-    private static List<SegmentData> FilterSegmentsByTableBboxes(List<SegmentData> segments, List<Table> tables)
-    {
-        var boxes = tables.Select(t => t.BoundingBox).OfType<BoundingBox>().ToList();
-        if (boxes.Count == 0) return segments;
-
-        return segments.Where(seg =>
-        {
-            float area = seg.Width * seg.Height;
-            if (area <= 0.0f || seg.Text.Trim().Length == 0) return true;
-            return !boxes.Any(bb =>
-            {
-                float left = Math.Max(seg.X, (float)bb.X0);
-                float right = Math.Min(seg.X + seg.Width, (float)bb.X1);
-                float bottom = Math.Max(seg.Y, (float)bb.Y0);
-                float top = Math.Min(seg.Y + seg.Height, (float)bb.Y1);
-                if (left >= right || bottom >= top) return false;
-                return (right - left) * (top - bottom) / area >= 0.5f;
-            });
-        }).ToList();
-    }
 
     private static InternalDocument AssembleInternalDocument(
         List<List<PdfParagraph>> pages, List<List<Table>> tablesByPage)
