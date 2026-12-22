@@ -1119,7 +1119,8 @@ public static partial class PdfStructure
         string t = seg?.Text.TrimEnd() ?? "";
         if (t.Length == 0) return false;
         char c = t[^1];
-        return c is '.' or '?' or '!' or ':' or ';' or '。' or '？' or '！';
+        return c is '.' or '?' or '!' or ':' or ';' or '。' or '？' or '！'
+            or '\u104B' or '\u17D4' or '\u17D5'; // the full stops of Burmese and Khmer
     }
 
     /// <summary>The paragraphs of a page's text outside its code listings (<c>prose_to_paragraphs</c>).</summary>

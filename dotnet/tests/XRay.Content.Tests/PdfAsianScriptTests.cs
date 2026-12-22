@@ -9,7 +9,7 @@ using Xunit;
 namespace XRay.Content.Tests;
 
 /// <summary>
-/// Chinese, Japanese, Thai and Lao, which are written without spaces between words, and Korean, which is not. The
+/// Chinese, Japanese, Thai, Lao, Burmese and Khmer, which are written without spaces between words, and Korean, which is not. The
 /// documents are <c>pdf/asian-scripts/</c> of the corpus, each beside the text it was made from.
 /// </summary>
 public sealed class PdfAsianScriptTests
@@ -36,6 +36,8 @@ public sealed class PdfAsianScriptTests
     [InlineData("\u0E9E\u0EB2\u0EAA\u0EB2", "\u0EA5\u0EB2\u0EA7", true)]
     [InlineData("\u307E\u3057\u305F\u3002", "\u305D\u306E", true)]
     [InlineData("\u8BA2\u5355\uFF0C", "\u5408\u540C", true)]
+    [InlineData("\u1797\u17B6\u179F\u17B6", "\u1781\u17D2\u1798\u17C2\u179A", true)]
+    [InlineData("\u1019\u103C\u1014\u103A\u1019\u102C", "\u1005\u102C", true)]
     [InlineData("\uD55C\uAD6D", "\uC5B4", false)]
     [InlineData("\u0E44\u0E17\u0E22", "PDF", false)]
     [InlineData("word", "next", false)]
@@ -56,9 +58,11 @@ public sealed class PdfAsianScriptTests
     [InlineData("th")]
     [InlineData("lo")]
     [InlineData("vi")]
-    public void TheMarkdownIsTheTextItWasMadeFrom(string name)
+    [InlineData("ja-vertical")]
+    [InlineData("ja-vertical", "-narrow")]
+    public void TheMarkdownIsTheTextItWasMadeFrom(string name, string suffix = "")
     {
-        if (Read(name) is not var (source, blocks)) return;
+        if (Read(name, suffix) is not var (source, blocks)) return;
         Assert.Equal(new[] { source[0] }.Concat(Sections(source)), blocks.Where(b => b.StartsWith('#')).Select(b => b.TrimStart('#', ' ')));
         var text = blocks.Select(b => b.TrimStart('#', ' ')).ToArray();
         Assert.Equal(string.Concat(source), string.Concat(text));
@@ -73,12 +77,43 @@ public sealed class PdfAsianScriptTests
     [InlineData("ja-kana")]
     [InlineData("th")]
     [InlineData("lo")]
-    public void NarrowColumnsAddNoSpace(string name)
+    [InlineData("km")]
+    [InlineData("km", "")]
+    [InlineData("my")]
+    [InlineData("my", "")]
+    public void WrappedLinesAddNoSpace(string name, string suffix = "-narrow")
     {
-        if (Read(name, "-narrow") is not var (source, blocks)) return;
+        if (Read(name, suffix) is not var (source, blocks)) return;
         Assert.Equal(3, blocks.Count(b => b.StartsWith('#')));
         Assert.True(blocks.Sum(b => b.TrimStart('#', ' ').Count(c => c == ' ')) <= source.Sum(p => p.Count(c => c == ' ')));
         Assert.Equal(WithoutSpace(source), WithoutSpace(blocks.Select(b => b.TrimStart('#', ' '))));
+    }
+
+    /// <summary>
+    /// Columns of a vertical font read right to left, and one longer than its distance to the left edge is on the page.
+    /// </summary>
+    [Theory]
+    [InlineData("<{0}{1}> Tj")]
+    [InlineData("[<{0}> 60 <{1}>] TJ")]
+    [InlineData("[<{0}> -200 <{1}>] TJ")]
+    [InlineData("<{0}> Tj <{1}> Tj")]
+    public void VerticalColumnsReadFromTheRight(string show)
+    {
+        const string font = "/Resources<</Font<</F1<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-V/ToUnicode 6 0 R"
+            + "/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/X/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 1000>>]>>>>>>";
+        const string map = "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange\n2 beginbfrange\n<0000> <001F> <4E00>\n<0020> <003F> <5200>\nendbfrange endcmap";
+        string Column(int first)
+        {
+            string Codes(int from, int count) => string.Concat(Enumerable.Range(from, count).Select(i => i.ToString("X4")));
+            return string.Format(show, Codes(first, 12), Codes(first + 12, 18));
+        }
+        var pdf = SyntheticPdf.OnePage(
+            $"BT /F1 12 Tf 1 0 0 1 200 700 Tm {Column(0)} 1 0 0 1 180 700 Tm {Column(0x20)} ET", font);
+        pdf.AddStream("", map);
+        string text = new Extractor().Extract(
+            ExtractInput.FromBytes(pdf.Build(), "application/pdf"), new ExtractionConfig()).Results[0].Content;
+        string Expected(int start) => string.Concat(Enumerable.Range(start, 30).Select(c => (char)c));
+        Assert.Equal(Expected(0x4E00) + Expected(0x5200), string.Concat(text.Where(c => !char.IsWhiteSpace(c))));
     }
 
     /// <summary>Korean wraps inside a word too, and the page does not say where: the space stays, the headings and letters are right.</summary>

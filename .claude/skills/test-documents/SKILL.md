@@ -50,7 +50,8 @@ covered without a corpus. Regenerating needs `pip install reportlab pikepdf`.
 
 ## The `pdf/asian-scripts/` folder
 
-Generated PDFs in Chinese, Japanese (mixed, and kana alone), Korean, Thai, Lao and Vietnamese (the control, with spaces), each in
+Generated PDFs in Chinese, Japanese (mixed, and kana alone), Korean, Thai, Lao, Khmer,
+Burmese and Vietnamese (the control, with spaces), and vertical Japanese, each in
 a normal and a `-narrow` column, with the source text in `<name>.txt`: one line per heading or paragraph. `PdfAsianScriptTests`
 compares the extraction with that text. The folder's README says how to regenerate them.
 
