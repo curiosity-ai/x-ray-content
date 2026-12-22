@@ -1132,7 +1132,7 @@ internal sealed partial class OxTextExtractor
             {
                 ExecuteOperator(op);
                 return true;
-            });
+            }, name => ExtGStateFont(name) is not null);
         }
         else
         {
@@ -1211,7 +1211,7 @@ internal sealed partial class OxTextExtractor
             {
                 ExecuteOperator(op);
                 return true;
-            });
+            }, name => ExtGStateFont(name) is not null);
         }
         else
         {

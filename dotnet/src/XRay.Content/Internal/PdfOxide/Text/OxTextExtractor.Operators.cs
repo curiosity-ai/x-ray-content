@@ -78,7 +78,8 @@ internal sealed partial class OxTextExtractor
                 // Many PDFs re-select the font they already have (a Tf after every q/Q), and
                 // the flush plus lookup is only needed when something actually changed.
                 var current = StateStack.Current;
-                bool sameFont = current.FontSize == tf.Size && current.FontName == tf.Font;
+                bool sameFont = current.FontSize == tf.Size && current.FontName == tf.Font
+                    && ReferenceEquals(CachedCurrentFont, Fonts.GetValueOrDefault(tf.Font));
                 if (!sameFont)
                 {
                     // The open buffer decodes its bytes with the font it was created under, so
@@ -538,6 +539,14 @@ internal sealed partial class OxTextExtractor
 
             case OxOperator.SetFlatness flatness:
                 StateStack.Current.Flatness = flatness.Tolerance;
+                break;
+
+            case OxOperator.SetExtGState gs:
+                // A /Font entry sets font and size as Tf does (§8.4.5, Table 58).
+                if (ExtGStateFont(gs.DictName) is { } gsFont)
+                {
+                    ExecuteOperator(new OxOperator.Tf(RegisterExtGStateFont(gsFont.Reference, gsFont.Font), gsFont.Size));
+                }
                 break;
 
             // ── Text objects ──────────────────────────────────────────────────
@@ -1029,6 +1038,9 @@ internal sealed partial class OxTextExtractor
 
         public readonly System.Collections.Concurrent.ConcurrentDictionary<
             string, List<(string Name, OxFontInfo Font)>> ByFingerprint = new();
+
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<
+            (int Number, int Generation), OxFontInfo?> ExtGStateFonts = new();
     }
 
     /// <remarks>
@@ -1098,6 +1110,41 @@ internal sealed partial class OxTextExtractor
             }
             cache.ByFingerprint[fingerprint] = fontSet;
         }
+    }
+
+    /// <summary>
+    /// The font an ExtGState of the current resources selects: `/Font [fontRef size]`, the font an
+    /// indirect reference to a dictionary. Anything else leaves the font in force (Rust
+    /// `rendering/ext_gstate.rs` parse_font).
+    /// </summary>
+    private (PdfRef Reference, OxFontInfo Font, float Size)? ExtGStateFont(string name)
+    {
+        if (Document is not { } doc || Resources is null) return null;
+        if (Ox.Dict(doc, Ox.Dict(doc, Resources)?.Get("ExtGState")) is not { } states
+            || Ox.Dict(doc, states.Get(name))?.Get("Font") is not { } entry
+            || Ox.Resolve(doc, entry).AsArray() is not { Items: [PdfRef reference, var size] }
+            || Ox.Resolve(doc, size).AsNumber() is not { } points || !float.IsFinite((float)points))
+        {
+            return null;
+        }
+
+        OxFontInfo? font = FontSetCaches.GetOrCreateValue(doc).ExtGStateFonts.GetOrAdd(
+            (reference.Number, reference.Generation), _ => OxFontInfo.FromDict(reference, doc));
+        return font is null ? null : (reference, font, (float)points);
+    }
+
+    /// <summary>The name the font is registered under, which no other font of these resources has.</summary>
+    private string RegisterExtGStateFont(PdfRef reference, OxFontInfo font)
+    {
+        string key = $"~gs {reference.Number} {reference.Generation}";
+        while (Fonts.TryGetValue(key, out OxFontInfo? registered))
+        {
+            if (ReferenceEquals(registered, font)) return key;
+            key += "'";
+        }
+
+        AddFontShared(key, font);
+        return key;
     }
 
     private static void ApplyCachedFontSet(
@@ -1383,7 +1430,7 @@ internal sealed partial class OxTextExtractor
             {
                 ExecuteOperator(innerOp);
                 return true;
-            });
+            }, name => ExtGStateFont(name) is not null);
         }
         else
         {
@@ -1588,7 +1635,7 @@ internal sealed partial class OxTextExtractor
     internal static bool MayContainText(byte[] data)
     {
         static bool IsBoundary(byte b) =>
-            b is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r' or 0x0B or 0x0C
+            b is 0 or (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r' or 0x0B or 0x0C
                 or (byte)'(' or (byte)')' or (byte)'<' or (byte)'>' or (byte)'['
                 or (byte)']' or (byte)'{' or (byte)'}' or (byte)'/' or (byte)'%';
 
