@@ -234,6 +234,13 @@ public sealed class ExtractedDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public List<ProcessingWarning> ProcessingWarnings { get; set; } = new();
 
+    /// <summary>
+    /// The limits that cut this document or one inside it, by the names the warnings use, for the
+    /// document that contains this one to pass on.
+    /// </summary>
+    [JsonIgnore]
+    internal List<string>? LimitsReached { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PdfAnnotation>? Annotations { get; set; }
 

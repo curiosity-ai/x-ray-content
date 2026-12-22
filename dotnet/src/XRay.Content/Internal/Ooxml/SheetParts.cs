@@ -150,7 +150,13 @@ internal sealed class SheetParts
 
     private void WalkShapes(XElement parent, Dictionary<string, OoxmlRelationship> rels, SheetExtras extras, int depth)
     {
-        if (depth > MaxGroupDepth) return;
+        if (depth > MaxGroupDepth)
+        {
+            if (parent.HasElements)
+                LimitWarnings.Note("max_shape_depth", "excel",
+                    $"Shapes grouped more than {MaxGroupDepth} levels deep were not read.");
+            return;
+        }
         foreach (var node in parent.Elements())
         {
             Cancel.ThrowIfRequested();

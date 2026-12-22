@@ -398,11 +398,11 @@ internal static class BiffReader
                     awaitingString = null;
                     // The expression follows the 20-byte header. A shared or array formula decodes
                     // to empty text but still occupies its cell, which fixes where the grid starts.
-                    string formula = sheet.Formulas.WantsText || objects.MayBeHyperlink(wb, d + 20, d + len)
+                    string? formula = sheet.Formulas.WantsText || objects.MayBeHyperlink(wb, d + 20, d + len)
                         ? BiffFormula.Parse(wb, d + 20, d + len, ctx, row, col)
-                        : "";
+                        : null;
                     sheet.Formulas.Add(row, col, formula);
-                    objects.FormulaLink(row, col, formula);
+                    objects.FormulaLink(row, col, formula ?? "");
                     // Cached result: 8 bytes at d+6.
                     if (wb[d + 12] == 0xFF && wb[d + 13] == 0xFF)
                     {

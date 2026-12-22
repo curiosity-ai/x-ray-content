@@ -23,7 +23,10 @@ public static class CancellableApi
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var scope = Cancel.Begin(cancellationToken);
-        return extractor.Extract(content, mimeType, config);
+        using var limits = LimitWarnings.Begin();
+        var doc = extractor.Extract(content, mimeType, config);
+        limits.MoveTo(doc.ProcessingWarnings, out _);
+        return doc;
     }
 
     /// <summary><see cref="Derive.DeriveExtractionResult"/>, cancellable.</summary>

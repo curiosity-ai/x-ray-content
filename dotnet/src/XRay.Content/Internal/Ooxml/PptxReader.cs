@@ -74,7 +74,7 @@ public static class PptxReader
 {
     public static PptxResult Read(ReadOnlySpan<byte> content, SecurityLimits? limits = null)
     {
-        using var pkg = new OoxmlPackage(content);
+        using var pkg = new OoxmlPackage(content, limits);
         var result = new PptxResult();
 
         var slidePaths = FindSlidePaths(pkg);
@@ -176,7 +176,11 @@ public static class PptxReader
 
     private static void ParseGroup(XElement node, List<SlideElement> elements, int nesting)
     {
-        if (nesting > MaxGroupNesting) return;
+        if (nesting > MaxGroupNesting)
+        {
+            LimitWarnings.Note("max_shape_depth", "pptx", $"Shapes grouped more than {MaxGroupNesting} levels deep were not read.");
+            return;
+        }
         var pos = ExtractPosition(node);
         switch (node.Name.LocalName)
         {
@@ -344,7 +348,11 @@ public static class PptxReader
 
     private static void AddRuns(XElement container, PptxText text, int nesting)
     {
-        if (nesting > MaxGroupNesting) return;
+        if (nesting > MaxGroupNesting)
+        {
+            LimitWarnings.Note("max_run_depth", "pptx", $"Text nested more than {MaxGroupNesting} levels deep inside a paragraph was not read.");
+            return;
+        }
         foreach (var child in container.Elements())
         {
             switch (child.Name.LocalName)

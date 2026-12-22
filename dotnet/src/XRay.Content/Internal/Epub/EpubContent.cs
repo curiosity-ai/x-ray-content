@@ -3,7 +3,8 @@
 // The budget-gated text walk lives in EpubExtractor, which charges each spine document before
 // handing it here; these helpers stay budget-free so both callers share one implementation.
 
-using System.IO.Compression;
+using XRay.Content.Core;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Xml.Linq;
 using XRay.Content.Internal.MathMarkup;
@@ -40,7 +41,7 @@ internal static class EpubContent
 
     /// <summary>Read all body documents in spine order, downgrading per-item I/O failures to warnings.</summary>
     public static (List<EpubSpineDocument> Documents, List<ProcessingWarning> Warnings) ReadBodyDocuments(
-        ZipArchive archive, EpubPackageDocument package)
+        ZipPackage archive, EpubPackageDocument package)
     {
         var documents = new List<EpubSpineDocument>();
         var warnings = new List<ProcessingWarning>();
@@ -99,6 +100,11 @@ internal static class EpubContent
             try
             {
                 rawXhtml = EpubContainer.ReadFileFromZip(archive, filePath);
+            }
+            catch (SecurityException)
+            {
+                // One chapter over a limit costs that chapter; the warning naming it is recorded.
+                continue;
             }
             catch (EpubParseException err)
             {

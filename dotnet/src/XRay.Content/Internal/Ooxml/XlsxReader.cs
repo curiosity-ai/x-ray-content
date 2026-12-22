@@ -53,7 +53,7 @@ public static class XlsxReader
     internal static ExcelWorkbook Read(
         ReadOnlySpan<byte> content, bool officeMetadata, bool numberFormats, SecurityBudget budget)
     {
-        using var pkg = new OoxmlPackage(content);
+        using var pkg = new OoxmlPackage(content, budget.Limits);
         var wb = new ExcelWorkbook();
 
         var sheetNames = ReadSheetOrder(pkg);
@@ -85,7 +85,7 @@ public static class XlsxReader
     private static List<(string Name, string Target, bool Hidden)> ReadSheetOrder(OoxmlPackage pkg)
     {
         var result = new List<(string, string, bool)>();
-        var wbXml = pkg.ReadXml("xl/workbook.xml");
+        var wbXml = pkg.ReadMainXml("xl/workbook.xml");
         if (wbXml?.Root is null) return result;
 
         // rId → target (relative to xl/)
@@ -127,16 +127,20 @@ public static class XlsxReader
     private static List<string> ReadSharedStrings(OoxmlPackage pkg)
     {
         var list = new List<string>();
-        using var xml = pkg.OpenXml("xl/sharedStrings.xml");
-        if (xml is null) return list;
         try
         {
+            using var xml = pkg.OpenXml("xl/sharedStrings.xml");
+            if (xml is null) return list;
             while (xml.Read())
                 if (xml.NodeType == XmlNodeType.Element && xml.LocalName == "si") list.Add(ReadRichText(xml));
         }
         catch (XmlException)
         {
             // The strings before the damage are good, and cells cite them by position.
+        }
+        catch (SecurityException)
+        {
+            // Over a limit, which a warning says already. The same goes for the strings before it.
         }
         return list;
     }
@@ -238,6 +242,10 @@ public static class XlsxReader
                 Source = "excel",
                 Message = $"Sheet \"{name}\" is not well-formed XML; the cells before the error were kept: {e.Message}",
             });
+        }
+        catch (SecurityException)
+        {
+            // The part is over a limit, which a warning says already, and the cells before it are kept.
         }
 
         var sheet = new ExcelSheet { Name = name, LeftOut = cells.LeftOut };

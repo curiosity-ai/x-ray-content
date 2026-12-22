@@ -130,21 +130,27 @@ public sealed class PptxExtractor : IExtractor
             }
         }
 
+        // Null once the text limit is reached.
+        (string Text, List<TextAnnotation> Annotations)? Fit(PptxText line)
+        {
+            if (budget.Stopped) return null;
+            var (text, annotations) = Annotate(line);
+            if (!budget.TryFit(text, out string kept)) return null;
+            return (kept, kept.Length == text.Length ? annotations : ContentLimit.Clip(annotations, kept));
+        }
+
         void PushLine(PptxText line)
         {
             CloseLists(0);
-            var (text, annotations) = Annotate(line);
-            budget.AccountText(Encoding.UTF8.GetByteCount(text));
+            if (Fit(line) is not var (text, annotations)) return;
             builder.PushParagraph(text, annotations, number, null);
         }
 
         if (slide.Title is { } title)
         {
             if (plain) PushLine(title);
-            else
+            else if (Fit(title) is var (text, annotations))
             {
-                var (text, annotations) = Annotate(title);
-                budget.AccountText(Encoding.UTF8.GetByteCount(text));
                 uint heading = builder.PushHeading(2, text, number, null);
                 if (annotations.Count > 0) builder.SetAnnotations(heading, annotations);
             }
@@ -152,7 +158,7 @@ public sealed class PptxExtractor : IExtractor
 
         foreach (var block in slide.Blocks)
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             switch (block.Kind)
             {
                 case PptxBlockKind.Text:
@@ -163,6 +169,7 @@ public sealed class PptxExtractor : IExtractor
                     break;
                 case PptxBlockKind.ListItem:
                 {
+                    if (Fit(PptxReader.OneLine([block.Text])) is not var (text, annotations)) break;
                     // One list inside another for each deeper level, however many levels it skips.
                     CloseLists(block.Level);
                     if (lists.TryPeek(out uint open) && open == block.Level && ordered != block.Ordered) CloseLists(block.Level - 1);
@@ -172,8 +179,6 @@ public sealed class PptxExtractor : IExtractor
                         lists.Push(block.Level);
                     }
                     ordered = block.Ordered;
-                    var (text, annotations) = Annotate(PptxReader.OneLine([block.Text]));
-                    budget.AccountText(Encoding.UTF8.GetByteCount(text));
                     builder.PushListItem(text, block.Ordered, annotations, number, null);
                     break;
                 }

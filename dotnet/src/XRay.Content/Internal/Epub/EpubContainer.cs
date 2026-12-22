@@ -1,7 +1,7 @@
 // Ported from crates/xberg/src/extractors/epub/parsing.rs
 // EPUB ZIP archive and container.xml / href-resolution utilities.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Xml.Linq;
 
@@ -55,29 +55,24 @@ internal static class EpubContainer
     }
 
     /// <summary>Read a UTF-8 text entry from the ZIP. Throws when the entry is missing. Mirrors `read_file_from_zip`.</summary>
-    public static string ReadFileFromZip(ZipArchive archive, string path)
+    public static string ReadFileFromZip(ZipPackage archive, string path)
     {
         var entry = archive.GetEntry(path);
         if (entry is null)
             throw new EpubParseException($"File not found in EPUB: {path}");
 
-        using var stream = entry.Open();
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        return Cancel.ReadToEnd(reader);
+        return entry.ReadText();
     }
 
     /// <summary>Read a binary entry from the ZIP, or an empty array if missing/unreadable.</summary>
-    public static byte[] ReadBytesFromZip(ZipArchive archive, string path)
+    public static byte[] ReadBytesFromZip(ZipPackage archive, string path)
     {
         var entry = archive.GetEntry(path);
         if (entry is null)
             return Array.Empty<byte>();
         try
         {
-            using var stream = entry.Open();
-            using var ms = new MemoryStream();
-            Cancel.CopyTo(stream, ms);
-            return ms.ToArray();
+            return entry.ReadAll();
         }
         catch (Exception) when (Cancel.NotCancelling)
         {

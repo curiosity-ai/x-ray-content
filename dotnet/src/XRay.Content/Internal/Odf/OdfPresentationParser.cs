@@ -1,7 +1,7 @@
 // Ported from crates/xberg/src/extractors/odp.rs (`build_internal_document`,
 // `process_page_object`, `extract_odp_notes_text`, `extract_odp_master_page_text`).
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Xml.Linq;
 using XRay.Content.Types;
 
@@ -22,13 +22,13 @@ namespace XRay.Content.Internal.Odf;
 /// </remarks>
 internal static class OdfPresentationParser
 {
-    public static InternalDocument BuildInternalDocument(ZipArchive archive, SecurityLimits? limits = null)
+    public static InternalDocument BuildInternalDocument(ZipPackage archive, SecurityLimits? limits = null)
     {
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
         var imageData = OdfContentParser.PreExtractImages(archive);
         var formulaData = OdfContentParser.PreExtractFormulas(archive);
 
-        var contentXml = OdfContentParser.ReadEntry(archive, "content.xml");
+        var contentXml = archive.GetEntry("content.xml")?.ReadText();
         if (contentXml is null)
             return new InternalDocumentBuilder("odp").Build();
 
@@ -54,7 +54,7 @@ internal static class OdfPresentationParser
         foreach (var presentation in body.Elements().Where(n => n.Name.LocalName == "presentation"))
         foreach (var page in presentation.Elements().Where(n => n.Name.LocalName == "page"))
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             slideNumber++;
             builder.PushSlide(slideNumber, OdfStyles.Attr(page, "name"), null);
 
@@ -70,7 +70,7 @@ internal static class OdfPresentationParser
                 builder.PushRawBlock("odp-speaker-notes", notesText, slideNumber);
         }
 
-        ExtractMasterPageText(archive, builder);
+        if (!budget.Stopped) ExtractMasterPageText(archive, builder);
         budget.Cells.Report(builder.Warnings, "odp");
         return builder.Build();
     }
@@ -187,7 +187,7 @@ internal static class OdfPresentationParser
     /// Read the static text on each slide master in <c>styles.xml</c> — footers and placeholder
     /// text that every slide using the master displays, and that the content traversal never sees.
     /// </summary>
-    private static void ExtractMasterPageText(ZipArchive archive, InternalDocumentBuilder builder)
+    private static void ExtractMasterPageText(ZipPackage archive, InternalDocumentBuilder builder)
     {
         string? stylesXml = OdfContentParser.ReadEntry(archive, "styles.xml");
         if (stylesXml is null) return;

@@ -1,6 +1,6 @@
 // Ported from crates/xberg/src/extractors/odp.rs (OdpExtractor + extract_content).
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
 using XRay.Content.Internal.Odf;
@@ -23,8 +23,7 @@ public sealed class OdpExtractor : IExtractor
         byte[] bytes = content.ToArray();
 
         InternalDocument doc;
-        using (var stream = new MemoryStream(bytes, writable: false))
-        using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+        using (var archive = new ZipPackage(bytes, config.SecurityLimits))
         {
             doc = OdfPresentationParser.BuildInternalDocument(archive, config.SecurityLimits);
         }
@@ -32,8 +31,7 @@ public sealed class OdpExtractor : IExtractor
 
         // A presentation's meta.xml uses the same ODF schema as a text document's.
         OdtProperties props;
-        using (var metaStream = new MemoryStream(bytes, writable: false))
-        using (var metaArchive = new ZipArchive(metaStream, ZipArchiveMode.Read))
+        using (var metaArchive = new ZipPackage(bytes, config.SecurityLimits))
         {
             props = OdfMetadata.Extract(metaArchive);
         }

@@ -2,7 +2,7 @@
 // reading the sheets as a stream instead of a tree.
 
 using System.Globalization;
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
@@ -31,21 +31,20 @@ namespace XRay.Content.Internal.Odf;
 internal static class OdsReader
 {
     /// <summary>How deep markup may nest inside one cell.</summary>
-    private const int MaxDepth = 256;
+    internal const int MaxDepth = 256;
 
     /// <summary>The largest embedded object that is read, whose tree is held whole.</summary>
     private const long MaxObjectBytes = 64L << 20;
 
-    public static List<ExcelSheet> Read(byte[] bytes, SecurityBudget budget, List<ProcessingWarning> warnings)
+    public static List<ExcelSheet> Read(byte[] bytes, SecurityLimits? limits, SecurityBudget budget, List<ProcessingWarning> warnings)
     {
-        using var stream = new MemoryStream(bytes, writable: false);
-        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        using var archive = new ZipPackage(bytes, limits);
         var entry = archive.GetEntry("content.xml")
             ?? throw new InvalidDataException("ODS archive missing content.xml");
 
         var sheets = new List<ExcelSheet>();
         // The settings XDocument.Load uses.
-        using var xml = XmlReader.Create(Cancel.Poll(entry.Open()), new XmlReaderSettings
+        using var xml = XmlReader.Create(entry.Open(), new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Parse,
             XmlResolver = null,
@@ -71,12 +70,14 @@ internal static class OdsReader
                 Message = $"content.xml is not well-formed; the cells before the error were kept: {e.Message}",
             });
         }
+        // Over the unpacked size the cells before it are kept too; the warning is recorded already.
+        catch (SecurityException) when (sheets.Any(s => s.TableCells is { Count: > 0 })) { }
         return sheets;
     }
 
     private readonly record struct Run(string? Text, int Count);
 
-    private sealed class SheetReader(ZipArchive archive, string name, SecurityBudget budget)
+    private sealed class SheetReader(ZipPackage archive, string name, SecurityBudget budget)
     {
         private readonly SheetCells _cells = new(budget, name);
         private readonly SheetExtras _extras = new();
@@ -234,7 +235,11 @@ internal static class OdsReader
         private void CollectParagraphs(
             XElement node, List<string> paragraphs, List<(string, string)> links, int row, int col, int depth)
         {
-            if (depth > MaxDepth) return;
+            if (depth > MaxDepth)
+            {
+                if (node.HasElements) OdsText.NoteTooDeep();
+                return;
+            }
             foreach (var child in node.Elements())
             {
                 if (child.Name.LocalName is "p" or "h") paragraphs.Add(OdsText.Paragraph(child, links));
@@ -261,7 +266,11 @@ internal static class OdsReader
 
         private void WalkDrawing(XElement parent, int depth)
         {
-            if (depth > MaxDepth) return;
+            if (depth > MaxDepth)
+            {
+                if (parent.HasElements) OdsText.NoteTooDeep();
+                return;
+            }
             foreach (var child in parent.Elements().Where(IsDrawing)) WalkDrawingNode(child, depth);
         }
 
@@ -293,11 +302,16 @@ internal static class OdsReader
             {
                 using var input = entry.Open();
                 using var buffer = new MemoryStream();
-                if (!Cancel.CopyBounded(input, buffer, MaxObjectBytes)) return;
+                if (!Cancel.CopyBounded(input, buffer, MaxObjectBytes))
+                {
+                    LimitWarnings.NoteItem("max_part_size", "excel",
+                        $"Charts and drawings larger than {LimitWarnings.Number(MaxObjectBytes)} bytes were not read", part);
+                    return;
+                }
                 buffer.Position = 0;
                 xml = XDocument.Load(buffer, LoadOptions.PreserveWhitespace);
             }
-            catch (Exception e) when (e is InvalidDataException or XmlException && Cancel.NotCancelling) { return; }
+            catch (Exception e) when (e is InvalidDataException or XmlException or SecurityException && Cancel.NotCancelling) { return; }
 
             var chart = xml.Descendants().FirstOrDefault(e =>
                 e.Name.LocalName == "chart" && e.Name.NamespaceName.Contains(":chart:", StringComparison.Ordinal));
@@ -336,6 +350,10 @@ internal static class OdsReader
 /// <summary>Text of an OpenDocument paragraph under the format's white space rules.</summary>
 internal static class OdsText
 {
+    internal static void NoteTooDeep() =>
+        LimitWarnings.Note("max_cell_depth", "excel",
+            $"Content nested more than {OdsReader.MaxDepth} levels deep inside a cell was not read.");
+
     /// <summary>
     /// White space in the file collapses to one space and none at the start; the spaces, tabs and
     /// breaks an author typed are elements. Links met on the way are added to <paramref name="links"/>.
@@ -351,7 +369,11 @@ internal static class OdsText
     private static void Walk(
         XElement node, StringBuilder sb, ref bool afterSpace, List<(string, string)>? links, int depth)
     {
-        if (depth > 256) return;
+        if (depth > OdsReader.MaxDepth)
+        {
+            if (!node.IsEmpty) NoteTooDeep();
+            return;
+        }
         foreach (var child in node.Nodes())
         {
             if (child is XText text)

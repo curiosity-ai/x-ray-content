@@ -1,6 +1,8 @@
 // Ported from Rust `crates/xberg/src/extraction/archive/mod.rs`.
 // Shared archive model types + the text-file extension allow-list.
 
+using XRay.Content.Core;
+
 namespace XRay.Content.Internal.Archive;
 
 /// <summary>Information about a single file in an archive (Rust `ArchiveEntry`).</summary>
@@ -15,8 +17,11 @@ internal sealed class ArchiveInfo
     public ulong TotalSize { get; set; }
 }
 
-/// <summary>The three parallel maps produced by an archive read pass.</summary>
+/// <summary>What an archive read pass produces.</summary>
 /// <remarks>
+/// <see cref="FileBytes"/> reads each entry when it is reached, so it can be walked once, and
+/// <see cref="TextContents"/> is complete only after that.
+///
 /// <see cref="TextContents"/> and <see cref="FileBytes"/> preserve the archive's
 /// stored order (a <see cref="List{T}"/> of key/value pairs) rather than a hash map;
 /// the Rust source uses an <c>AHashMap</c> whose iteration order is nondeterministic,
@@ -27,7 +32,22 @@ internal sealed class ArchiveReadResult
 {
     public ArchiveInfo Info { get; set; } = new();
     public List<KeyValuePair<string, string>> TextContents { get; set; } = new();
-    public List<KeyValuePair<string, byte[]>> FileBytes { get; set; } = new();
+    public IEnumerable<KeyValuePair<string, byte[]>> FileBytes { get; set; } = Array.Empty<KeyValuePair<string, byte[]>>();
+
+    /// <summary>Bounds <see cref="TextContents"/>, which goes into the archive's own text.</summary>
+    public SecurityBudget Text { get; init; } = new(new SecurityLimits());
+
+    /// <summary>Add an entry to <see cref="TextContents"/> if its name says it is text.</summary>
+    public void AddText(string path, byte[] raw)
+    {
+        if (ArchiveConstants.IsTextFile(path) && !Text.Stopped) AddText(path, ZipReader.DecodeArchiveText(raw));
+    }
+
+    public void AddText(string path, string text)
+    {
+        text = Text.Fit(text);
+        if (text.Length > 0 || !Text.Stopped) TextContents.Add(new(path, text));
+    }
 }
 
 internal static class ArchiveConstants

@@ -3,7 +3,7 @@
 // Tracked-changes/revisions are intentionally omitted (InternalDocument.Revisions is
 // [JsonIgnore] in the C# port) and image_kind classification is skipped.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Xml.Linq;
 using XRay.Content.Internal.MathMarkup;
@@ -22,13 +22,14 @@ internal static class OdfContentParser
     // ── entry point ────────────────────────────────────────────────────────
 
     /// <summary>Build an <see cref="InternalDocument"/> from an ODT archive. Ports `build_internal_document`.</summary>
-    public static InternalDocument BuildInternalDocument(ZipArchive archive, SecurityLimits? limits = null)
+    public static InternalDocument BuildInternalDocument(ZipPackage archive, SecurityLimits? limits = null)
     {
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
         var imageData = PreExtractImages(archive);
         var formulaData = PreExtractFormulas(archive);
 
-        var contentXml = ReadEntry(archive, "content.xml");
+        // The body itself: over a limit, the file is refused.
+        var contentXml = archive.GetEntry("content.xml")?.ReadText();
         if (contentXml is null)
             return new InternalDocumentBuilder("odt").Build();
 
@@ -65,7 +66,7 @@ internal static class OdfContentParser
             }
         }
 
-        ExtractHeadersFooters(archive, builder);
+        if (!budget.Stopped) ExtractHeadersFooters(archive, builder);
         budget.Cells.Report(builder.Warnings, "odt");
         return builder.Build();
     }
@@ -86,7 +87,7 @@ internal static class OdfContentParser
 
         foreach (var node in parent.Elements())
         {
-            budget.Step();
+            if (!budget.Continue()) return;
             switch (node.Name.LocalName)
             {
                 case "h":
@@ -304,8 +305,9 @@ internal static class OdfContentParser
         var finalTrimmed = text.ToString().Trim();
         if (finalTrimmed.Length > 0)
         {
-            budget.AccountText(System.Text.Encoding.UTF8.GetByteCount(finalTrimmed));
-            builder.PushParagraph(finalTrimmed, annotations, null, null);
+            if (!budget.TryFit(finalTrimmed, out string kept)) return;
+            if (kept.Length < finalTrimmed.Length) annotations = ContentLimit.Clip(annotations, kept);
+            builder.PushParagraph(kept, annotations, null, null);
         }
     }
 
@@ -351,7 +353,7 @@ internal static class OdfContentParser
     }
 
     /// <summary>Ports `extract_odt_internal_headers_footers`. Reads styles.xml header/footer paragraphs.</summary>
-    private static void ExtractHeadersFooters(ZipArchive archive, InternalDocumentBuilder builder)
+    private static void ExtractHeadersFooters(ZipPackage archive, InternalDocumentBuilder builder)
     {
         var stylesXml = ReadEntry(archive, "styles.xml");
         if (stylesXml is null)
@@ -688,7 +690,7 @@ internal static class OdfContentParser
     // ── image / formula pre-extraction ─────────────────────────────────────
 
     /// <summary>Ports `pre_extract_images`. Maps <c>Pictures/*</c> href → (bytes, format).</summary>
-    internal static Dictionary<string, OdfImage> PreExtractImages(ZipArchive archive)
+    internal static Dictionary<string, OdfImage> PreExtractImages(ZipPackage archive)
     {
         var images = new Dictionary<string, OdfImage>();
         foreach (var entry in archive.Entries)
@@ -711,15 +713,14 @@ internal static class OdfContentParser
                 _ => "png",
             };
 
-            var buf = ReadEntryBytes(entry);
-            if (buf.Length > 0)
+            if (entry.TryReadAll() is { Length: > 0 } buf)
                 images[name] = new OdfImage(buf, format);
         }
         return images;
     }
 
     /// <summary>Ports `pre_extract_formulas`. Maps embedded object dirs → the formula's LaTeX.</summary>
-    internal static Dictionary<string, string> PreExtractFormulas(ZipArchive archive)
+    internal static Dictionary<string, string> PreExtractFormulas(ZipPackage archive)
     {
         var formulas = new Dictionary<string, string>();
         foreach (var entry in archive.Entries)
@@ -728,12 +729,7 @@ internal static class OdfContentParser
             if (!name.EndsWith("/content.xml", StringComparison.Ordinal) || name == "content.xml")
                 continue;
 
-            string xml;
-            using (var stream = entry.Open())
-            using (var reader = new StreamReader(stream))
-                xml = Cancel.ReadToEnd(reader);
-
-            if (!xml.Contains("math", StringComparison.Ordinal))
+            if (entry.TryReadText() is not { } xml || !xml.Contains("math", StringComparison.Ordinal))
                 continue;
 
             var text = MathMl.ConvertMathmlStrToLatex(xml);
@@ -777,21 +773,6 @@ internal static class OdfContentParser
         return s;
     }
 
-    internal static string? ReadEntry(ZipArchive archive, string name)
-    {
-        var entry = archive.GetEntry(name);
-        if (entry is null)
-            return null;
-        using var stream = entry.Open();
-        using var reader = new StreamReader(stream);
-        return Cancel.ReadToEnd(reader);
-    }
-
-    private static byte[] ReadEntryBytes(ZipArchiveEntry entry)
-    {
-        using var stream = entry.Open();
-        using var ms = new MemoryStream();
-        Cancel.CopyTo(stream, ms);
-        return ms.ToArray();
-    }
+    /// <summary>A part the document can be read without, or null when it is absent or over a limit.</summary>
+    internal static string? ReadEntry(ZipPackage archive, string name) => archive.GetEntry(name)?.TryReadText();
 }

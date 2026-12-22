@@ -1,4 +1,5 @@
-using System.IO.Compression;
+using XRay.Content.Core;
+using XRay.Content.Internal.Archive;
 using System.Xml.Linq;
 
 namespace XRay.Content.Internal.Ooxml;
@@ -10,28 +11,31 @@ namespace XRay.Content.Internal.Ooxml;
 /// </summary>
 public sealed class OoxmlPackage : IDisposable
 {
-    private readonly ZipArchive _archive;
-    private readonly Dictionary<string, ZipArchiveEntry> _entries = new(StringComparer.Ordinal);
+    private readonly ZipPackage _archive;
+    private readonly Dictionary<string, ZipPackage.ZipPart> _entries = new(StringComparer.Ordinal);
 
-    public OoxmlPackage(ReadOnlySpan<byte> content)
+    public OoxmlPackage(ReadOnlySpan<byte> content) : this(content, null) { }
+
+    /// <summary>
+    /// Open a package within <paramref name="limits"/>, or the default ones. A part over them reads as
+    /// absent and the document gets a warning naming it, except where a method says that it throws.
+    /// </summary>
+    public OoxmlPackage(ReadOnlySpan<byte> content, SecurityLimits? limits)
     {
-        // ZipArchive needs a seekable stream; copy the bytes into a MemoryStream.
-        var ms = new MemoryStream(content.ToArray(), writable: false);
-        _archive = new ZipArchive(ms, ZipArchiveMode.Read);
+        _archive = new ZipPackage(content.ToArray(), limits);
         foreach (var e in _archive.Entries)
             _entries[e.FullName] = e; // later duplicates win, like a dict insert
     }
 
     public bool Has(string partName) => _entries.ContainsKey(Normalize(partName));
 
-    public byte[]? ReadBytes(string partName)
-    {
-        if (!_entries.TryGetValue(Normalize(partName), out var entry)) return null;
-        using var s = entry.Open();
-        using var ms = new MemoryStream();
-        Cancel.CopyTo(s, ms);
-        return ms.ToArray();
-    }
+    public byte[]? ReadBytes(string partName) =>
+        _entries.TryGetValue(Normalize(partName), out var entry) ? entry.TryReadAll() : null;
+
+    /// <summary><see cref="ReadBytes"/> for the part without which there is no document.</summary>
+    /// <exception cref="SecurityException">The part is over a limit.</exception>
+    internal byte[]? ReadMainBytes(string partName) =>
+        _entries.TryGetValue(Normalize(partName), out var entry) ? entry.ReadAll() : null;
 
     public string? ReadString(string partName)
     {
@@ -40,23 +44,31 @@ public sealed class OoxmlPackage : IDisposable
         return DecodeXmlText(bytes);
     }
 
-    public XDocument? ReadXml(string partName)
+    public XDocument? ReadXml(string partName) => Parse(ReadBytes(partName));
+
+    /// <summary><see cref="ReadXml(string)"/> for the part without which there is no document.</summary>
+    /// <exception cref="SecurityException">The part is over a limit.</exception>
+    internal XDocument? ReadMainXml(string partName) => Parse(ReadMainBytes(partName));
+
+    private static XDocument? Parse(byte[]? bytes)
     {
-        var text = ReadString(partName);
-        if (text is null) return null;
-        try { return Cancel.ParseXml(text, LoadOptions.PreserveWhitespace); }
+        if (bytes is null) return null;
+        try { return Cancel.ParseXml(DecodeXmlText(bytes), LoadOptions.PreserveWhitespace); }
         catch (Exception) when (Cancel.NotCancelling) { return null; }
     }
 
     /// <summary>
     /// Open a part for reading piece by piece, or null when it is absent. For parts that grow with
-    /// the document, where <see cref="ReadXml"/> would hold the whole tree at once.
+    /// the document, where <see cref="ReadXml(string)"/> would hold the whole tree at once.
     /// </summary>
+    /// <exception cref="SecurityException">
+    /// The part is over a limit; a read from the stream throws it too.
+    /// </exception>
     public Stream? OpenPart(string partName) =>
-        _entries.TryGetValue(Normalize(partName), out var entry) ? Cancel.Poll(entry.Open()) : null;
+        _entries.TryGetValue(Normalize(partName), out var entry) ? entry.Open() : null;
 
     /// <summary>
-    /// An XML reader over a part. Text is decoded as <see cref="ReadXml"/> decodes it: by its byte
+    /// An XML reader over a part. Text is decoded as <see cref="ReadXml(string)"/> decodes it: by its byte
     /// order mark, else as UTF-8, whatever the declaration says. A control character XML forbids is
     /// let through, sloppy producers being common and the text around it being good.
     /// </summary>
@@ -77,8 +89,8 @@ public sealed class OoxmlPackage : IDisposable
     }
 
     /// <summary>
-    /// <see cref="ReadXml"/> for a part nobody promised is small: null when it is larger than
-    /// <paramref name="maxBytes"/>, checked while inflating rather than from the declared size.
+    /// <see cref="ReadXml(string)"/> for a part nobody promised is small: null, and a warning, when it
+    /// is larger than <paramref name="maxBytes"/>, checked while inflating.
     /// </summary>
     public XDocument? ReadXml(string partName, long maxBytes)
     {
@@ -87,7 +99,13 @@ public sealed class OoxmlPackage : IDisposable
         {
             using var s = entry.Open();
             using var ms = new MemoryStream();
-            if (!Cancel.CopyBounded(s, ms, maxBytes)) return null;
+            if (!Cancel.CopyBounded(s, ms, maxBytes))
+            {
+                LimitWarnings.NoteItem("max_part_size", "archive_extraction",
+                    $"Comments, charts and drawings in parts larger than {LimitWarnings.Number(maxBytes)} bytes were not read",
+                    entry.FullName);
+                return null;
+            }
             return Cancel.ParseXml(DecodeXmlText(ms.ToArray()), LoadOptions.PreserveWhitespace);
         }
         catch (Exception) when (Cancel.NotCancelling) { return null; }

@@ -18,7 +18,7 @@ internal static class ArchiveDocument
 
     private readonly record struct FileDetail(string Path, ulong Size, bool IsDir);
 
-    public static InternalDocument Build(ArchiveReadResult read, string mimeType, ExtractionConfig config)
+    public static InternalDocument Build(ArchiveReadResult read, ArchiveBudget budget, string mimeType, ExtractionConfig config)
     {
         var info = read.Info;
         string format = info.Format;
@@ -27,18 +27,20 @@ internal static class ArchiveDocument
         var children = new List<ArchiveEntry>();
         var warnings = new List<ProcessingWarning>();
         var filtered = new SortedSet<string>(StringComparer.Ordinal);
-        if (_depth < MaxArchiveDepth && read.FileBytes.Count > 0)
+        // Walking the entries is what reads them, so it happens at any depth. Past the last
+        // level TryExtractChild extracts none of them and has the warning say so.
+        int entryIndex = 0;
+        foreach (var (path, bytes) in read.FileBytes)
         {
-            int entryIndex = 0;
-            foreach (var (path, bytes) in read.FileBytes)
-            {
-                Cancel.Every(entryIndex++, 0x07);
-                if (IsBookkeeping(path)) { filtered.Add(path); continue; }
-                string? mime = DetectChildMime(path, bytes);
-                if (mime is null || mime == Mime.OctetStream) continue;
+            Cancel.Every(entryIndex++, 0x07);
+            if (IsBookkeeping(path)) { filtered.Add(path); continue; }
+            string? mime = DetectChildMime(path, bytes);
+            if (mime is null || mime == Mime.OctetStream || !budget.HasRoomForText(path)) continue;
 
-                if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is { } entry)
-                    children.Add(entry);
+            if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is { } entry)
+            {
+                children.Add(entry);
+                budget.ChargeText(entry.Result.Content.Length);
             }
         }
 
@@ -122,7 +124,12 @@ internal static class ArchiveDocument
         string path, byte[] bytes, string mime, ExtractionConfig config, string warningSource,
         List<ProcessingWarning> warnings)
     {
-        if (_depth >= MaxArchiveDepth) return null;
+        if (_depth >= MaxArchiveDepth)
+        {
+            LimitWarnings.NoteItem("max_archive_depth", warningSource,
+                $"Files nested more than {MaxArchiveDepth} levels deep (max_archive_depth) are not extracted", path);
+            return null;
+        }
         Cancel.ThrowIfRequested();
         _depth++;
         try
@@ -135,6 +142,7 @@ internal static class ArchiveDocument
                 warnings.Add(new ProcessingWarning { Source = warningSource, Message = $"Failed to extract '{path}': {msg}" });
                 return null;
             }
+            LimitWarnings.NoteChild(warningSource, path, childDoc);
             return new ArchiveEntry { Path = path, MimeType = mime, Result = childDoc };
         }
         catch (Exception ex) when (Cancel.NotCancelling)

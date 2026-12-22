@@ -1,7 +1,7 @@
 // Ported from Rust `crates/xberg/src/extraction/office_metadata/odt_properties.rs`
 // and the shared helpers in `office_metadata/mod.rs` (parse_xml_text / parse_xml_int).
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Xml.Linq;
 
 namespace XRay.Content.Internal.Odf;
@@ -32,9 +32,9 @@ internal sealed class OdtProperties
 /// <summary>Parses ODT metadata from meta.xml. Ports Rust `extract_odt_properties`.</summary>
 internal static class OdfMetadata
 {
-    public static OdtProperties Extract(ZipArchive archive)
+    public static OdtProperties Extract(ZipPackage archive)
     {
-        var xml = ReadEntry(archive, "meta.xml");
+        var xml = OdfContentParser.ReadEntry(archive, "meta.xml");
         if (xml is null)
             return new OdtProperties();
 
@@ -63,16 +63,6 @@ internal static class OdfMetadata
             TableCount = ParseXmlInt(root, "table-count"),
             ImageCount = ParseXmlInt(root, "image-count"),
         };
-    }
-
-    private static string? ReadEntry(ZipArchive archive, string name)
-    {
-        var entry = archive.GetEntry(name);
-        if (entry is null)
-            return null;
-        using var stream = entry.Open();
-        using var reader = new StreamReader(stream);
-        return Cancel.ReadToEnd(reader);
     }
 
     /// <summary>

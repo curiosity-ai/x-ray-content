@@ -48,7 +48,7 @@ public sealed class XmlExtractor : IExtractor
         foreach (var ev in Tokenize(xml))
         {
             Cancel.Every(eventCounter++, 0xFF);
-            budget.Step();
+            if (!budget.Continue()) break;
             switch (ev.Kind)
             {
                 case EventKind.Start:
@@ -87,7 +87,7 @@ public sealed class XmlExtractor : IExtractor
                     budget.CheckEntity(ev.Text);
                     string trimmed = ev.Text.Trim();
                     if (trimmed.Length == 0) break;
-                    budget.AccountText(Encoding.UTF8.GetByteCount(trimmed));
+                    if (!budget.TryFit(trimmed, out trimmed)) break;
                     int textDepth = depth > 0 ? depth - 1 : 0;
                     doc.PushElement(MakeElement(ElementKind.Paragraph, trimmed, textDepth, index++, null));
                     break;
@@ -100,7 +100,7 @@ public sealed class XmlExtractor : IExtractor
                     budget.CheckEntity(ev.Text);
                     string trimmed = ev.Text.Trim();
                     if (trimmed.Length == 0) break;
-                    budget.AccountText(Encoding.UTF8.GetByteCount(trimmed));
+                    if (!budget.TryFit(trimmed, out trimmed)) break;
                     doc.PushElement(MakeElement(ElementKind.Paragraph, trimmed, depth, index++, null));
                     break;
                 }

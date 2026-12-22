@@ -92,24 +92,23 @@ public class SecurityBudgetTests
     }
 
     /// <summary>
-    /// A zip whose declared sizes exceed the compression-ratio cap is refused from the central
-    /// directory alone, before a single entry is decompressed.
+    /// A zip entry whose declared sizes exceed the compression-ratio cap is skipped from the central
+    /// directory alone, before it is decompressed. Upstream refuses the archive. See
+    /// <see cref="ArchiveLimitTests"/>.
     /// </summary>
     [Fact]
-    public void AZipBombIsRefusedOnItsDeclaredSizes()
+    public void AZipBombIsSkippedOnItsDeclaredSizes()
     {
-        byte[] zip = ZipOf(("bomb.txt", new string('A', 200_000)));
+        byte[] zip = ZipOf(("bomb.txt", new string('A', 2_000_000)));
         var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxCompressionRatio = 2) };
 
         var result = new Extractor().Extract(
             ExtractInput.FromBytes(zip, "application/zip", "bomb.zip"), config);
 
-        var error = Assert.Single(result.Errors);
-        // Upstream reports the archive extractor's refusal as a validation failure, not a
-        // security one — the distinction is upstream's, and the error item carries it.
-        Assert.Equal("validation", error.ErrorType);
-        Assert.Equal(1002u, error.Code);
-        Assert.Contains("ZIP bomb", error.Message);
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.Empty(doc.Children ?? []);
+        Assert.Contains("ZIP bomb", Assert.Single(doc.ProcessingWarnings).Message);
     }
 
     [Fact]
@@ -143,7 +142,7 @@ public class SecurityBudgetTests
         Assert.Equal(1006u, error.Code);
     }
 
-    /// <summary>The one limit that truncates instead; see <see cref="TableCellLimitTests"/>.</summary>
+    /// <summary>Cells are cut like text and steps are; see <see cref="TableCellLimitTests"/>.</summary>
     [Fact]
     public void ACsvWithMoreCellsThanTheCapIsCutThereAndSaysSo()
     {

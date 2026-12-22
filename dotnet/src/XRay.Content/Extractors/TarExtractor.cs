@@ -21,7 +21,8 @@ public sealed class TarExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        var read = TarReader.Read(content.ToArray());
-        return ArchiveDocument.Build(read, mimeType, config);
+        using var scope = ArchiveBudget.Enter(config.SecurityLimits);
+        var read = TarReader.Read(content.ToArray(), scope.Budget, config.SecurityLimits);
+        return ArchiveDocument.Build(read, scope.Budget, mimeType, config);
     }
 }

@@ -2,7 +2,7 @@
 // (container.rs / section.rs / styles.rs / mod.rs). Self-contained: parses the ZIP-based
 // Hangul OWPML container directly with System.IO.Compression + System.Xml.Linq.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -20,25 +20,7 @@ public sealed class HwpxExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        var limits = config.SecurityLimits ?? new SecurityLimits();
-        // The declared file size is refused before the zip is even opened: a container that
-        // large has nothing legitimate to say and reading its directory is work already done
-        // on an attacker's behalf.
-        if (content.Length > limits.MaxArchiveSize)
-            throw new ValidationException(
-                $"HWPX file exceeds size limit ({content.Length} > {limits.MaxArchiveSize} bytes)");
-
-        using var stream = new MemoryStream(content.ToArray(), writable: false);
-        ZipArchive archive;
-        try
-        {
-            archive = ZipBombValidator.OpenValidated(stream, limits);
-        }
-        catch (XRay.Content.Core.SecurityException e)
-        {
-            throw new ValidationException(e.Message);
-        }
-        using var _archive = archive;
+        using var archive = new ZipPackage(content.ToArray(), config.SecurityLimits);
 
         var builder = new InternalDocumentBuilder("hwpx");
         builder.SetMimeType(mimeType);
@@ -54,7 +36,8 @@ public sealed class HwpxExtractor : IExtractor
         var sections = ListSections(archive, contentHpf);
         foreach (var path in sections)
         {
-            string? xml = ReadEntry(archive, path);
+            // One section over a limit costs that section, unless it is the only one.
+            string? xml = sections.Count == 1 ? archive.GetEntry(path)?.ReadText() : ReadEntry(archive, path);
             if (xml is null) continue;
             ProcessSection(Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace).Root!, builder, headingLevels);
         }
@@ -230,7 +213,7 @@ public sealed class HwpxExtractor : IExtractor
 
     // ── section listing ──────────────────────────────────────────────────────
 
-    private static List<string> ListSections(ZipArchive archive, string? hpf)
+    private static List<string> ListSections(ZipPackage archive, string? hpf)
     {
         var sections = new List<string>();
 
@@ -281,14 +264,7 @@ public sealed class HwpxExtractor : IExtractor
 
     // ── helpers ────────────────────────────────────────────────────────────────
 
-    private static string? ReadEntry(ZipArchive archive, string path)
-    {
-        var entry = archive.GetEntry(path);
-        if (entry is null) return null;
-        using var s = entry.Open();
-        using var r = new StreamReader(s, Encoding.UTF8);
-        return r.ReadToEnd();
-    }
+    private static string? ReadEntry(ZipPackage archive, string path) => archive.GetEntry(path)?.TryReadText();
 
     private static uint? GetUIntAttr(XElement e, string name) =>
         uint.TryParse(e.Attribute(name)?.Value, out var v) ? v : null;

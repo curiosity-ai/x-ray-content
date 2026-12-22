@@ -2,6 +2,7 @@
 // to the `tar` crate; here we parse the ustar/GNU header format directly).
 
 using System.Text;
+using XRay.Content.Core;
 
 namespace XRay.Content.Internal.Archive;
 
@@ -9,76 +10,100 @@ internal static class TarReader
 {
     private const int BlockSize = 512;
 
-    /// <summary>Read metadata, text contents and raw bytes from a (uncompressed) TAR archive.</summary>
-    public static ArchiveReadResult Read(byte[] bytes)
+    /// <summary>
+    /// List an (uncompressed) TAR archive, and copy its entries out one at a time as the result is walked.
+    /// </summary>
+    /// <remarks>
+    /// Entries are slices of a file that is in memory already, so there is no compression ratio, and
+    /// their size is held against the limit here alone and not taken from what other archives share: a
+    /// <c>.tar.gz</c> would pay for the same bytes twice.
+    /// </remarks>
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget, SecurityLimits? limits)
     {
-        var result = new ArchiveReadResult { Info = { Format = "TAR" } };
-        ulong totalSize = 0;
-        int offset = 0;
+        limits ??= new SecurityLimits();
+        var result = new ArchiveReadResult { Info = { Format = "TAR" }, Text = new SecurityBudget(limits) };
+        var entries = Scan(bytes);
+        if (entries.Count == 0) throw new InvalidDataException("Failed to read TAR archive: no entries");
+
+        foreach (var entry in entries)
+            if (!entry.IsDir) result.Info.TotalSize += entry.Size;
+        foreach (var entry in entries)
+        {
+            if (!budget.TryTakeFile(entries.Count)) break;
+            result.Info.FileList.Add(new ArchiveFileEntry(entry.Path, entry.Size, entry.IsDir));
+        }
+        result.Info.FileCount = entries.Count;
+        result.FileBytes = ReadEntries(bytes, entries.Take(result.Info.FileList.Count), result, budget, limits.MaxArchiveSize);
+        return result;
+    }
+
+    private readonly record struct TarEntry(string Path, ulong Size, bool IsDir, int DataOffset);
+
+    private static List<TarEntry> Scan(byte[] bytes)
+    {
+        var entries = new List<TarEntry>();
+        long offset = 0;
         string? pendingLongName = null;
 
         while (offset + BlockSize <= bytes.Length)
         {
             Cancel.ThrowIfRequested();
+            int header = (int)offset;
             // A block of all zeros marks the end of the archive.
-            if (IsZeroBlock(bytes, offset))
+            if (IsZeroBlock(bytes, header))
                 break;
 
-            string rawName = ReadString(bytes, offset, 100);
-            string prefix = ReadString(bytes, offset + 345, 155);
-            char typeFlag = (char)bytes[offset + 156];
-            ulong size = ParseOctal(bytes, offset + 124, 12);
+            string rawName = ReadString(bytes, header, 100);
+            string prefix = ReadString(bytes, header + 345, 155);
+            char typeFlag = (char)bytes[header + 156];
+            ulong size = ParseOctal(bytes, header + 124, 12);
 
-            int dataOffset = offset + BlockSize;
-            int dataBlocks = (int)((size + BlockSize - 1) / BlockSize);
+            // Twelve octal digits are 64 GiB, more than an int holds.
+            int dataOffset = header + BlockSize;
+            offset = dataOffset + (long)((size + BlockSize - 1) / BlockSize) * BlockSize;
 
             // GNU long-name entry: the following entry's real path is this block's data.
             if (typeFlag == 'L')
             {
                 pendingLongName = ReadString(bytes, dataOffset, (int)Math.Min(size, (ulong)(bytes.Length - dataOffset)));
-                offset = dataOffset + dataBlocks * BlockSize;
                 continue;
             }
             // Pax extended headers / global headers: skip (path resolution not needed here).
             if (typeFlag == 'x' || typeFlag == 'g')
-            {
-                offset = dataOffset + dataBlocks * BlockSize;
                 continue;
-            }
 
             string path = pendingLongName ?? (prefix.Length > 0 ? prefix + "/" + rawName : rawName);
             pendingLongName = null;
 
             bool isDir = typeFlag == '5' || path.EndsWith("/", StringComparison.Ordinal);
-            if (!isDir) totalSize += size;
-
-            result.Info.FileList.Add(new ArchiveFileEntry(path, size, isDir));
-
-            if (!isDir && size > 0 && dataOffset + (int)size <= bytes.Length)
-            {
-                byte[] data = new byte[(int)size];
-                Array.Copy(bytes, dataOffset, data, 0, (int)size);
-                result.FileBytes.Add(new KeyValuePair<string, byte[]>(path, data));
-
-                if (ArchiveConstants.IsTextFile(path))
-                {
-                    result.TextContents.Add(new KeyValuePair<string, string>(path, ZipReader.DecodeArchiveText(data)));
-                }
-            }
-            else if (!isDir)
-            {
-                result.FileBytes.Add(new KeyValuePair<string, byte[]>(path, Array.Empty<byte>()));
-            }
-
-            offset = dataOffset + dataBlocks * BlockSize;
+            entries.Add(new TarEntry(path, size, isDir, dataOffset));
         }
+        return entries;
+    }
 
-        if (result.Info.FileList.Count == 0)
-            throw new InvalidDataException("Failed to read TAR archive: no entries");
-
-        result.Info.FileCount = result.Info.FileList.Count;
-        result.Info.TotalSize = totalSize;
-        return result;
+    private static IEnumerable<KeyValuePair<string, byte[]>> ReadEntries(
+        byte[] bytes, IEnumerable<TarEntry> entries, ArchiveReadResult result, ArchiveBudget budget, long maxBytes)
+    {
+        long left = maxBytes;
+        foreach (var entry in entries)
+        {
+            Cancel.ThrowIfRequested();
+            if (entry.IsDir) continue;
+            if (entry.Size == 0 || entry.Size > (ulong)(bytes.Length - entry.DataOffset))
+            {
+                yield return new(entry.Path, Array.Empty<byte>());
+                continue;
+            }
+            if ((long)entry.Size > left)
+            {
+                budget.NoteTooLarge(entry.Path);
+                continue;
+            }
+            left -= (long)entry.Size;
+            byte[] data = bytes.AsSpan(entry.DataOffset, (int)entry.Size).ToArray();
+            result.AddText(entry.Path, data);
+            yield return new(entry.Path, data);
+        }
     }
 
     /// <summary>Detects a TAR archive by the "ustar" magic at offset 257.</summary>

@@ -34,10 +34,9 @@ public sealed class AsciiDocExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Upstream's one-line growth guard: the input's own size is charged against
-        // `max_content_size` before parsing, so a document too large to render is refused
-        // rather than rendered and then found to be too large.
-        SecurityBudget.FromConfig(config).AccountText(content.Length);
+        // Upstream charges the input's own size against `max_content_size` before parsing, and
+        // refuses a file over it. Here the text up to the limit is read, with a warning.
+        content = SecurityBudget.FromConfig(config).FitInput(content);
         string source = TextTransform.NormalizeLineEndings(Encoding.UTF8.GetString(content));
 
         var parser = new AsciiDocParser(source);

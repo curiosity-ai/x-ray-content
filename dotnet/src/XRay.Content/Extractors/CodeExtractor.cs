@@ -36,7 +36,7 @@ public sealed class CodeExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        SecurityBudget.FromConfig(config).AccountText(content.Length);
+        content = SecurityBudget.FromConfig(config).FitInput(content);
 
         // `String::from_utf8_lossy` in Rust: invalid sequences become U+FFFD rather than an error.
         // The decoder is asked whether it had to substitute anything, because upstream warns when
