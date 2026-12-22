@@ -208,4 +208,27 @@ public class PdfRuledTableTests
         Assert.NotEmpty(PdfRuledTables.Detect(words, Grid(3, 3), TableDetectionConfig.Strict()));
         Assert.Empty(PdfRuledTables.Detect(words, Grid(3, 3), TableDetectionConfig.Strict(), new RuledWork(20)));
     }
+
+    [Fact]
+    public void ARuledGridKeepsItsPageFromTheTextGridAroundIt()
+    {
+        // Six rows of four columns without rules; the last three rows of the page are a ruled grid.
+        var content = new System.Text.StringBuilder("BT /F1 10 Tf ");
+        for (int r = 0; r < 6; r++)
+            for (int c = 0; c < 4; c++)
+                content.Append($"1 0 0 1 {80 + c * 80 + (c > 0 ? 40 : 0)} {700 - r * 14} Tm ({(r == 0 ? new[] { "Item", "Count", "Price", "Total" }[c] : c == 0 ? "Blue part " + r : $"{r * 7 + c}.{c}5")}) Tj ");
+        content.Append("ET ");
+        string text = content.ToString();
+        var rules = new System.Text.StringBuilder(text);
+        for (int r = 0; r <= 3; r++) rules.Append($"75 {626 + r * 14} m 435 {626 + r * 14} l S ");
+        for (int c = 0; c <= 4; c++) rules.Append($"{75 + (c > 0 ? 40 : 0) + c * 80} 626 m {75 + (c > 0 ? 40 : 0) + c * 80} 668 l S ");
+
+        static List<Table> Tables(string content) => new XRay.Content.Core.Extractor().Extract(
+            XRay.Content.Core.ExtractInput.FromBytes(SyntheticPdf.OnePage(content).Build(), "application/pdf"),
+            new XRay.Content.Core.ExtractionConfig()).Results[0].Tables;
+
+        Assert.Equal(6, Assert.Single(Tables(text)).Cells.Count);
+        var ruled = Assert.Single(Tables(rules.ToString()));
+        Assert.Equal(["Blue part 3", "Blue part 4", "Blue part 5"], ruled.Cells.Select(r => r[0]));
+    }
 }

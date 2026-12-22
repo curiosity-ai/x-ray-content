@@ -263,9 +263,11 @@ internal static partial class PdfTableReconstruct
             return;
         }
 
-        int searchStart = 0;
+        int searchStart = 0, charEnd = 0;
+        int lastWordEnd = Encoding.UTF8.GetByteCount(seg.Text.AsSpan().TrimEnd());
         foreach (string word in SplitWhitespace(seg.Text))
         {
+            charEnd = seg.Text.IndexOf(word, charEnd, StringComparison.Ordinal) + word.Length;
             byte[] wb = Encoding.UTF8.GetBytes(word);
             int offset = IndexOf(full, wb, searchStart);
             if (offset < 0) continue;
@@ -273,13 +275,21 @@ internal static partial class PdfTableReconstruct
 
             float fracStart = offset / totalBytes;
             float fracWidth = wb.Length / totalBytes;
+            uint width = RoundClamp(fracWidth * seg.Width, 1f);
+            // Placed by byte count, a space is as wide as an average letter, and a phrase in a turned table would fall
+            // apart into columns. Each word but the last takes half of the space that follows it.
+            if (!seg.IsUnrotated && offset + wb.Length < lastWordEnd)
+            {
+                int gap = seg.Text.AsSpan(charEnd).Length - seg.Text.AsSpan(charEnd).TrimStart().Length;
+                width += RoundClamp(gap * 0.5f * seg.Width / totalBytes, 0f);
+            }
 
             outWords.Add(new HocrWord
             {
                 Text = word,
                 Left = RoundClamp(advance + fracStart * seg.Width, 0f),
                 Top = topImage,
-                Width = RoundClamp(fracWidth * seg.Width, 1f),
+                Width = width,
                 Height = segHeight,
                 Confidence = 95.0,
             });

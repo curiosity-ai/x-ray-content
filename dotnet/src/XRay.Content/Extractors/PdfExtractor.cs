@@ -123,18 +123,15 @@ public sealed class PdfExtractor : IExtractor
             if (!tables.Take(ruledCount).Concat(continuations).Any(t => t.PageNumber == tagged.PageNumber && !Disjoint(t, tagged)))
                 tables.Add(tagged);
 
-        // The heuristic tier keeps upstream's page-level skip for *new* tables — it is the
-        // loosest of the three, and letting it loose on a page the ruled tiers have already
-        // read turns running prose into tables. What it may still do on such a page is replace
-        // a ruled table that is only a part of what is there.
+        // The heuristic tier reads only the pages the ruled tiers found nothing on, and beside a table the structure
+        // tree declares it keeps only what lies clear of it (`RuledTableExtraction::covered_pages` and
+        // `allows_heuristic_table`): a figure's axis labels otherwise replace the grid its rules draw.
         try
         {
-            FoldTier(
-                tables,
-                PdfTableReconstruct.ExtractHeuristicTables(
-                    pageSegments, allowSingleColumn: false, skipPages: null, pagePaths),
-                t => t,
-                ruledPages);
+            var taggedTables = tables.Skip(ruledCount).ToList();
+            foreach (var found in PdfTableReconstruct.ExtractHeuristicTables(
+                pageSegments, allowSingleColumn: false, skipPages: ruledPages, pagePaths))
+                if (taggedTables.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
         }
         catch (Exception) when (Cancel.NotCancelling) { }
         foreach (var table in tables) PdfTableNormalize.RepairConsistentlyMergedNumericColumn(table);
@@ -496,8 +493,7 @@ public sealed class PdfExtractor : IExtractor
     /// earlier tier keeps the region.
     /// </summary>
     private static void FoldTier<T>(
-        List<T> kept, IEnumerable<T> candidates, Func<T, XRay.Content.Types.Table> table,
-        HashSet<uint>? supersedeOnlyOn = null)
+        List<T> kept, IEnumerable<T> candidates, Func<T, XRay.Content.Types.Table> table)
     {
         foreach (var entry in candidates)
         {
@@ -508,8 +504,7 @@ public sealed class PdfExtractor : IExtractor
 
             if (overlapping.Count == 0)
             {
-                if (supersedeOnlyOn is null || !supersedeOnlyOn.Contains(candidate.PageNumber))
-                    kept.Add(entry);
+                kept.Add(entry);
                 continue;
             }
 
