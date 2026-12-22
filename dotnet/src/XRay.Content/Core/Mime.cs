@@ -46,6 +46,33 @@ public static class Mime
     /// <summary>KML — XML syntax, routed to the XML extractor.</summary>
     public const string KmlMimeType = "application/vnd.google-earth.kml+xml";
 
+    /// <summary>KMZ: a ZIP holding a KML document.</summary>
+    public const string KmzMimeType = "application/vnd.google-earth.kmz";
+
+    /// <summary>GPX tracks, routes and waypoints.</summary>
+    public const string GpxMimeType = "application/gpx+xml";
+
+    /// <summary>Geography Markup Language.</summary>
+    public const string GmlMimeType = "application/gml+xml";
+
+    /// <summary>An ESRI shapefile's geometry (<c>.shp</c>).</summary>
+    public const string ShpMimeType = "application/vnd.shp";
+
+    /// <summary>A shapefile and its companions in one ZIP.</summary>
+    public const string ShapefileZipMimeType = "application/vnd.shp+zip";
+
+    /// <summary>AutoCAD DXF, ASCII or binary.</summary>
+    public const string DxfMimeType = "image/vnd.dxf";
+
+    /// <summary>IGES, a CAD exchange format of 80-column records.</summary>
+    public const string IgesMimeType = "model/iges";
+
+    /// <summary>A building model in STEP syntax.</summary>
+    public const string IfcMimeType = "application/x-ifc";
+
+    /// <summary>A STEP (ISO 10303-21) exchange file.</summary>
+    public const string StepMimeType = "model/step";
+
     /// <summary>A packaged OpenDocument drawing.</summary>
     public const string OdgMimeType = "application/vnd.oasis.opendocument.graphics";
 
@@ -100,13 +127,16 @@ public static class Mime
     /// <summary>Content-based detection. Returns null when the type cannot be determined.</summary>
     public static string? DetectMimeTypeFromBytes(ReadOnlySpan<byte> content, bool sourceCode = true)
     {
+        // Before the signatures: the free text of an IGES file's first record may start with one, such as "BM".
+        if (MimeSniffers.LooksLikeIges(content)) return IgesMimeType;
+
         string? magic = SniffMagic(content);
         if (magic is not null)
         {
             if (IsOle2(content) && DetectOle2Package(content) is { } ole2) return ole2;
             if (magic == "application/zip")
             {
-                string? office = DetectOfficeFormatFromZip(content);
+                string? office = DetectZipPackage(content);
                 if (office is not null) return office;
             }
             if (SupportedMimeTypes.Contains(magic) || magic.StartsWith("image/"))
@@ -130,14 +160,17 @@ public static class Mime
         // PST
         if (content.Length >= 4 && content[0] == 0x21 && content[1] == 0x42 && content[2] == 0x44 && content[3] == 0x4E)
             return "application/vnd.ms-outlook-pst";
+        if (MimeSniffers.IsShapefile(content)) return ShpMimeType;
+        if (MimeSniffers.IsDxf(content)) return DxfMimeType;
+        if (MimeSniffers.StepFamily(content) is { } step) return step;
 
         // UTF-8 text heuristics
         string? text = TryDecodeUtf8(content);
         if (text is not null)
         {
             string trimmed = text.TrimStart();
-            if ((trimmed.StartsWith('{') || trimmed.StartsWith('[')) && IsValidJson(text))
-                return "application/json";
+            if ((trimmed.StartsWith('{') || trimmed.StartsWith('[')) && JsonMimeOf(text) is { } json)
+                return json;
             // The HTML test must precede the generic `<` fallback. Behind it, the fallback claims
             // every tag first and the HTML test never runs — upstream's issue #235, which this
             // port had inherited. It went unnoticed while the extension always won; once content
@@ -163,7 +196,8 @@ public static class Mime
             return "text/plain";
         }
 
-        return null;
+        // Not UTF-8, but a legacy single-byte encoding is text the extractors read.
+        return MimeSniffers.LooksLikeLegacyText(content) ? "text/plain" : null;
     }
 
     /// <summary>
@@ -181,7 +215,12 @@ public static class Mime
     /// says nothing at all; generic XML cannot tell FictionBook from DocBook; generic JSON cannot
     /// tell a notebook from line-delimited JSON.
     /// </remarks>
-    public static string ResolveWithContent(string? extensionMime, ReadOnlySpan<byte> content, bool sourceCode = true)
+    public static string ResolveWithContent(string? extensionMime, ReadOnlySpan<byte> content, bool sourceCode = true) =>
+        ResolveWithContent(extensionMime, content, sourceCode, null);
+
+    /// <summary><see cref="ResolveWithContent(string?, ReadOnlySpan{byte}, bool)"/> for a file whose name is known:
+    /// a <c>.dot</c> that is text is a Graphviz graph rather than a Word template.</summary>
+    internal static string ResolveWithContent(string? extensionMime, ReadOnlySpan<byte> content, bool sourceCode, string? path)
     {
         if (extensionMime is null)
             return DetectMimeTypeFromBytes(content, sourceCode) ?? OctetStream;
@@ -196,9 +235,13 @@ public static class Mime
         // container, not the format, and the root directory entry that does name the format is
         // reached by following the FAT sector chain — through sectors a 4 KiB prefix does not
         // contain (xberg-io/xberg#1590). Resolve it over the whole buffer instead.
-        string? fromMagic = IsOle2(content)
-            ? DetectOle2Package(content)
+        string? fromMagic = IsOle2(content) ? DetectOle2Package(content)
+            : IsZip(content) ? DetectMimeTypeFromBytes(content, sourceCode)
+            : header.Length < content.Length && MimeSniffers.LooksLikeIgesHead(header) ? IgesMimeType
             : DetectMimeTypeFromBytes(header, sourceCode);
+        if (fromMagic is null or "text/plain" or OctetStream && MayBeJson(content)) fromMagic = "application/json";
+        if (sourceCode && fromMagic == "text/plain" && path is not null
+            && Path.GetExtension(path).Equals(".dot", StringComparison.OrdinalIgnoreCase)) return CodeMimeType;
         if (fromMagic is null || fromMagic == extensionMime) return extensionMime;
 
         if (fromMagic == "text/plain") return extensionMime;
@@ -212,11 +255,77 @@ public static class Mime
         if (fromMagic == "application/json" && IsSpecificJsonMime(extensionMime)
             && SupportedMimeTypes.Contains(extensionMime)) return extensionMime;
         if (IsAmbiguousContainer(fromMagic)) return extensionMime;
+        if (IsCompatibleOoxml(extensionMime, fromMagic)) return extensionMime;
 
         return SupportedMimeTypes.Contains(fromMagic) || fromMagic.StartsWith("image/", StringComparison.Ordinal)
             ? fromMagic
             : extensionMime;
     }
+
+    /// <summary>Whether the generic package type found in the content is the family of the extension's.</summary>
+    private static bool IsCompatibleOoxml(string extensionMime, string contentMime) => contentMime switch
+    {
+        Docx => extensionMime is "application/vnd.ms-word.document.macroEnabled.12"
+            or "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+            or "application/vnd.ms-word.template.macroEnabled.12",
+        Pptx => extensionMime is "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
+            or "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+            or "application/vnd.openxmlformats-officedocument.presentationml.template"
+            or "application/vnd.ms-powerpoint.template.macroEnabled.12",
+        Xlsx => extensionMime is "application/vnd.ms-excel.sheet.macroEnabled.12"
+            or "application/vnd.ms-excel.addin.macroEnabled.12"
+            or "application/vnd.ms-excel.template.macroEnabled.12"
+            or "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
+            or "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        _ => false,
+    };
+
+    /// <summary>
+    /// Whether the start of a file is JSON, or a prefix of it. The header alone is usually cut inside a
+    /// value, so twice as much is read and running out of it is not held against the file.
+    /// Port of <c>bounded_content_may_be_json</c>.
+    /// </summary>
+    private static bool MayBeJson(ReadOnlySpan<byte> content)
+    {
+        var probe = content.Length > 2 * MagicHeaderBytes ? content[..(2 * MagicHeaderBytes)] : content;
+        var start = probe.TrimStart(" \t\r\n"u8);
+        if (start.IsEmpty || start[0] is not ((byte)'{' or (byte)'[')) return false;
+        try
+        {
+            var reader = new Utf8JsonReader(start, isFinalBlock: probe.Length == content.Length,
+                new JsonReaderState(new JsonReaderOptions { MaxDepth = 128 }));
+            while (reader.Read()) { }
+            return true;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    /// <summary>
+    /// The type a caller's MIME string names: its essence, in the registry's spelling where it is a known
+    /// one, with the aliases that stand for another type resolved. Port of <c>validate_mime_type</c>; a type
+    /// nothing extracts is returned as it came.
+    /// </summary>
+    internal static string Normalize(string mimeType)
+    {
+        int parameters = mimeType.IndexOf(';');
+        string essence = (parameters < 0 ? mimeType : mimeType[..parameters]).Trim();
+        if (!SupportedMimeTypes.TryGetValue(essence, out string? known)) return mimeType;
+        return known switch
+        {
+            "application/x-tex" => "application/x-latex",
+            "application/x-sh" or "text/x-sh" or "text/x-shellscript" or "text/x-python" or "text/x-r-source"
+                or "text/x-julia" or "text/vnd.graphviz" or "text/x-plantuml" => CodeMimeType,
+            "application/vnd.docling.doctags" => "text/vnd.docling.doctags",
+            "application/vnd.apple.pages" => "application/x-iwork-pages-sffpages",
+            "application/vnd.apple.numbers" => "application/x-iwork-numbers-sffnumbers",
+            "application/vnd.apple.keynote" => "application/x-iwork-keynote-sffkey",
+            _ => known,
+        };
+    }
+
+    /// <summary>Whether the type says nothing about the content, so detection should run.</summary>
+    internal static bool IsGeneric(string mimeType) =>
+        mimeType.Split(';')[0].Trim().Equals(OctetStream, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>How much of a file upstream reads when checking content against the extension.</summary>
     private const int MagicHeaderBytes = 4096;
@@ -246,6 +355,13 @@ public static class Mime
         string? root = RootStartTag(trimmed);
         if (root is null) return null;
         if (RootIsInNamespace(root, "http://docbook.org/ns/docbook")) return DocbookMimeType;
+        if (RootLocalNameIs(root, "kml") && RootIsInNamespace(root, "http://www.opengis.net/kml/2.2")) return KmlMimeType;
+        if (RootLocalNameIs(root, "gpx") && (RootIsInNamespace(root, "http://www.topografix.com/GPX/1/1")
+                                             || RootIsInNamespace(root, "http://www.topografix.com/GPX/1/0"))) return GpxMimeType;
+        // A WFS response or an application schema binds the prefix on a FeatureCollection of its own.
+        foreach (string gml in (string[])["http://www.opengis.net/gml", "http://www.opengis.net/gml/3.2"])
+            if (RootIsInNamespace(root, gml)
+                || RootLocalNameIs(root, "FeatureCollection") && RootAttributeValue(root, "xmlns:gml") == gml) return GmlMimeType;
         // A flat ODF document carries the packaged MIME type inside itself, as the root
         // element's `office:mimetype`, rather than as a separate file in a ZIP — so content
         // detection reads that attribute rather than sniffing a container.
@@ -253,7 +369,9 @@ public static class Mime
             && RootLocalNameIs(root, "document")
             && RootAttributeValue(root, "office:mimetype") == OdgMimeType)
             return OdgFlatMimeType;
-        return null;
+        return RootLocalNameIs(root, "html") && RootIsInNamespace(root, "http://www.w3.org/1999/xhtml")
+            ? "application/xhtml+xml"
+            : null;
     }
 
     /// <summary>The local name of the root element, ignoring any namespace prefix.</summary>
@@ -267,14 +385,25 @@ public static class Mime
     /// <summary>The value of a quoted attribute on the root start tag, or null when absent.</summary>
     private static string? RootAttributeValue(string root, string attribute)
     {
-        int start = root.IndexOf(attribute + "=", StringComparison.Ordinal);
-        if (start < 0) return null;
-        string value = root[(start + attribute.Length + 1)..];
-        if (value.Length == 0) return null;
-        char quote = value[0];
-        if (quote != '"' && quote != '\'') return null;
-        int end = value.IndexOf(quote, 1);
-        return end > 0 ? value[1..end] : null;
+        int i = 0;
+        while (i < root.Length && !char.IsWhiteSpace(root[i])) i++;
+        while (true)
+        {
+            while (i < root.Length && char.IsWhiteSpace(root[i])) i++;
+            if (i >= root.Length || root[i] is '>' or '/') return null;
+            int start = i;
+            while (i < root.Length && !char.IsWhiteSpace(root[i]) && root[i] is not ('=' or '>' or '/')) i++;
+            var name = root.AsSpan(start, i - start);
+            while (i < root.Length && char.IsWhiteSpace(root[i])) i++;
+            if (i >= root.Length || root[i] != '=') return null;
+            i++;
+            while (i < root.Length && char.IsWhiteSpace(root[i])) i++;
+            if (i >= root.Length || root[i] is not ('"' or '\'')) return null;
+            int end = root.IndexOf(root[i], i + 1);
+            if (end < 0) return null;
+            if (name.SequenceEqual(attribute)) return root[(i + 1)..end];
+            i = end + 1;
+        }
     }
 
     /// <summary>
@@ -287,15 +416,7 @@ public static class Mime
     {
         string name = root.TrimStart('<').Split(' ', '\t', '\n', '\r', '>', '/')[0];
         int colon = name.IndexOf(':');
-        string binding = colon >= 0 ? $"xmlns:{name[..colon]}=" : "xmlns=";
-        int start = root.IndexOf(binding, StringComparison.Ordinal);
-        if (start < 0) return false;
-        string value = root[(start + binding.Length)..];
-        if (value.Length == 0) return false;
-        char quote = value[0];
-        if (quote != '"' && quote != '\'') return false;
-        int end = value.IndexOf(quote, 1);
-        return end > 0 && value[1..end] == ns;
+        return RootAttributeValue(root, colon >= 0 ? $"xmlns:{name[..colon]}" : "xmlns") == ns;
     }
 
     /// <summary>
@@ -493,6 +614,12 @@ public static class Mime
             return "image/vnd.adobe.photoshop";
         // CGM, binary or clear text, routed to CgmExtractor, an X-Ray addition; neither has a fixed magic number.
         if (XRay.Cgm.CgmDocument.IsCgm(b)) return "image/cgm";
+        if (b.StartsWith("{\\rtf"u8)) return "application/rtf";
+        if (b.StartsWith((ReadOnlySpan<byte>)[0xFF, 0x4F, 0xFF, 0x51])) return "image/j2c";
+        if (b.StartsWith((ReadOnlySpan<byte>)[0, 0, 0, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A])) return "image/jp2";
+        if (b.StartsWith((ReadOnlySpan<byte>)[0xFF, 0x57, 0x50, 0x43])) return "application/vnd.wordperfect";
+        if (b.Length > 262 && b.Slice(257, 5).SequenceEqual("ustar"u8)) return "application/x-tar";
+        if (b.StartsWith("#!"u8)) return CodeMimeType;
         // OLE2 / CFB compound file (doc/xls/ppt/msg/hwp). The container magic names only the
         // container, so `DetectMimeTypeFromBytes` follows up with the root storage's CLSID;
         // `application/msword` is what a caller sees when that read cannot settle it.
@@ -501,42 +628,116 @@ public static class Mime
             return "application/x-7z-compressed";
         if (b.Length >= 2 && b[0] == 0x1F && b[1] == 0x8B) return "application/gzip";
         // ZIP (PK\x03\x04) — catch-all; caller runs office subsequence scan.
-        if (b.Length >= 4 && b[0] == 0x50 && b[1] == 0x4B &&
-            (b[2] == 0x03 || b[2] == 0x05 || b[2] == 0x07)) return "application/zip";
-        return null;
+        return IsZip(b) ? "application/zip" : null;
     }
 
-    private static string? DetectOfficeFormatFromZip(ReadOnlySpan<byte> content)
+    private static bool IsZip(ReadOnlySpan<byte> b) =>
+        b.Length >= 4 && b[0] == 0x50 && b[1] == 0x4B && b[2] is 0x03 or 0x05 or 0x07;
+
+    private const string Docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    private const string Pptx = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    private const string Xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+    /// <summary>
+    /// The format of a ZIP-based package: what its <c>mimetype</c> entry declares, else what its content types
+    /// declare for the main part, else what the names in its directory show. Port of <c>detect_zip_package</c>.
+    /// Null for a plain archive.
+    /// </summary>
+    private static string? DetectZipPackage(ReadOnlySpan<byte> content)
     {
-        (byte[] Marker, string Mime)[] markers =
+        try
         {
-            (Encoding.ASCII.GetBytes("Contents/content.hpf"), "application/haansofthwpx"),
-            (Encoding.ASCII.GetBytes("Index/Document.iwa"), "application/x-iwork-pages-sffpages"),
-            (Encoding.ASCII.GetBytes("Index/CalculationEngine.iwa"), "application/x-iwork-numbers-sffnumbers"),
-            (Encoding.ASCII.GetBytes("Index/Presentation.iwa"), "application/x-iwork-keynote-sffkey"),
-            (Encoding.ASCII.GetBytes("word/document.xml"),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-            (Encoding.ASCII.GetBytes("xl/workbook.xml"),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-            (Encoding.ASCII.GetBytes("ppt/presentation.xml"),
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-        };
-        foreach (var (marker, mime) in markers)
-        {
-            if (IndexOf(content, marker) >= 0) return mime;
+            using var archive = new System.IO.Compression.ZipArchive(new MemoryStream(content.ToArray()));
+            if (archive.Entries.Count > new SecurityLimits().MaxFilesInArchive) return null;
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            System.IO.Compression.ZipArchiveEntry? mimetype = null, contentTypes = null;
+            bool twoTypes = false, twoContentTypes = false;
+            foreach (var entry in archive.Entries)
+            {
+                names.Add(entry.FullName);
+                if (entry.FullName == "mimetype") { twoTypes |= mimetype is not null; mimetype = entry; }
+                else if (entry.FullName == "[Content_Types].xml") { twoContentTypes |= contentTypes is not null; contentTypes = entry; }
+            }
+            if (mimetype is { Length: <= 64 } && !twoTypes)
+            {
+                using var reader = new StreamReader(mimetype.Open());
+                var buffer = new char[65];
+                string declared = new string(buffer, 0, reader.ReadBlock(buffer)).Trim();
+                if (declared is "application/vnd.oasis.opendocument.text" or "application/vnd.oasis.opendocument.presentation"
+                    or "application/vnd.oasis.opendocument.spreadsheet" or "application/epub+zip") return declared;
+                if (declared == "application/hwp+zip" && names.Contains("Contents/content.hpf")) return "application/haansofthwpx";
+            }
+            if (contentTypes is { Length: <= 64 * 1024 } && !twoContentTypes && OoxmlPackage(contentTypes) is { } ooxml) return ooxml;
+            return PackageByNames(names);
         }
-        return null;
+        catch (Exception e) when (e is InvalidDataException or NotSupportedException or System.Xml.XmlException or IOException)
+        {
+            return null;
+        }
     }
 
-    private static int IndexOf(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
+    private static string? OoxmlPackage(System.IO.Compression.ZipArchiveEntry contentTypes)
     {
-        if (needle.Length == 0 || haystack.Length < needle.Length) return -1;
-        for (int i = 0; i <= haystack.Length - needle.Length; i++)
+        using var reader = new StreamReader(contentTypes.Open());
+        var buffer = new char[64 * 1024];
+        string? found = null;
+        foreach (var part in Cancel.ParseXml(new string(buffer, 0, reader.ReadBlock(buffer))).Descendants())
         {
-            Cancel.Every(i, 0xFFFF);
-            if (haystack.Slice(i, needle.Length).SequenceEqual(needle)) return i;
+            if (part.Name.LocalName != "Override") continue;
+            string family = (string?)part.Attribute("PartName") switch
+            {
+                "/word/document.xml" => "word",
+                "/ppt/presentation.xml" => "ppt",
+                "/xl/workbook.xml" or "/xl/workbook.bin" => "xl",
+                _ => "",
+            };
+            string type = (string?)part.Attribute("ContentType") ?? "";
+            string? mime = (family, type.Replace(".main+xml", "").Replace(".binary.macroEnabled.main", ".binary.macroEnabled")) switch
+            {
+                ("word", Docx) => Docx,
+                ("word", "application/vnd.openxmlformats-officedocument.wordprocessingml.template" and var t) => t,
+                ("word", "application/vnd.ms-word.document.macroEnabled" and var t) => t + ".12",
+                ("word", "application/vnd.ms-word.template.macroEnabledTemplate") => "application/vnd.ms-word.template.macroEnabled.12",
+                ("ppt", Pptx) => Pptx,
+                ("ppt", "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+                    or "application/vnd.openxmlformats-officedocument.presentationml.template") => type.Replace(".main+xml", ""),
+                ("ppt", "application/vnd.ms-powerpoint.presentation.macroEnabled" or "application/vnd.ms-powerpoint.template.macroEnabled")
+                    => type.Replace(".main+xml", ".12"),
+                ("xl", Xlsx) => Xlsx,
+                ("xl", "application/vnd.openxmlformats-officedocument.spreadsheetml.template" and var t) => t,
+                ("xl", "application/vnd.ms-excel.sheet.macroEnabled" or "application/vnd.ms-excel.template.macroEnabled"
+                    or "application/vnd.ms-excel.addin.macroEnabled") => type.Replace(".main+xml", ".12"),
+                ("xl", "application/vnd.ms-excel.sheet.binary.macroEnabled" and var t) => t + ".12",
+                _ => null,
+            };
+            if (mime is null) continue;
+            if (found is not null) return null;
+            found = mime;
         }
-        return -1;
+        return found;
+    }
+
+    private static string? PackageByNames(HashSet<string> names)
+    {
+        if (names.Contains("Contents/content.hpf")) return "application/haansofthwpx";
+        if (names.Contains("word/document.xml")) return Docx;
+        if (names.Contains("xl/workbook.xml")) return Xlsx;
+        if (names.Contains("ppt/presentation.xml")) return Pptx;
+        // A Numbers package carries `Index/Document.iwa` as well, so the parts that tell it apart come first.
+        if (names.Contains("Index/CalculationEngine.iwa")) return "application/x-iwork-numbers-sffnumbers";
+        if (names.Contains("Index/Presentation.iwa")
+            || names.Any(n => n.StartsWith("Index/Slide-", StringComparison.Ordinal) || n.StartsWith("Index/Slide_", StringComparison.Ordinal)))
+            return "application/x-iwork-keynote-sffkey";
+        if (names.Contains("Index/Document.iwa")) return "application/x-iwork-pages-sffpages";
+
+        var root = names.Where(n => !n.Contains('/') && !n.Contains('\\')).ToList();
+        // A KMZ's document is at the root; beside other root files a `.kml` is one member of an ordinary archive.
+        if (root.Count > 0 && root.All(n => n.EndsWith(".kml", StringComparison.OrdinalIgnoreCase))) return KmzMimeType;
+        var tables = root.Where(n => n.EndsWith(".dbf", StringComparison.OrdinalIgnoreCase))
+            .Select(n => n[..^4]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return root.Any(n => n.EndsWith(".shp", StringComparison.OrdinalIgnoreCase) && tables.Contains(n[..^4]))
+            ? ShapefileZipMimeType
+            : null;
     }
 
     private static string? TryDecodeUtf8(ReadOnlySpan<byte> content)
@@ -552,17 +753,27 @@ public static class Mime
         }
     }
 
-    private static bool IsValidJson(string text)
+    /// <summary>The JSON type of a text, or null when it is not JSON. Port of <c>is_geojson</c> for the split.</summary>
+    private static string? JsonMimeOf(string text)
     {
         try
         {
-            using var _ = JsonDocument.Parse(text);
-            return true;
+            using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 128 });
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String) return "application/json";
+            bool Array(string name) => root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Array;
+            bool geo = type.GetString() switch
+            {
+                "Feature" => root.TryGetProperty("geometry", out _) && root.TryGetProperty("properties", out _),
+                "FeatureCollection" => Array("features"),
+                "GeometryCollection" => Array("geometries"),
+                "Point" or "MultiPoint" or "LineString" or "MultiLineString" or "Polygon" or "MultiPolygon" => Array("coordinates"),
+                _ => false,
+            };
+            return geo ? GeoJsonMimeType : "application/json";
         }
-        catch (JsonException)
-        {
-            return false;
-        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return null; }
     }
 
     public static IReadOnlyList<string> GetExtensionsForMime(string mimeType) =>
@@ -571,10 +782,24 @@ public static class Mime
     public static IReadOnlyList<(string Extension, string MimeType)> ListSupportedFormats() =>
         ExtToMime.Select(kv => (kv.Key, kv.Value)).OrderBy(x => x.Key, StringComparer.Ordinal).ToList();
 
-    private static readonly HashSet<string> SupportedMimeTypes = new(ExtToMime.Values)
+    private static readonly HashSet<string> SupportedMimeTypes = new(ExtToMime.Values, StringComparer.OrdinalIgnoreCase)
     {
         "text/troff", "text/x-mdoc", "text/x-pod", "text/x-dokuwiki", "text/x-gfm",
-        "text/x-markdown-extra", "text/x-multimarkdown", "application/csl+json", "text/x-source-code",
+        "text/x-markdown-extra", "text/x-multimarkdown", "text/x-pandoc", "application/csl+json", CodeMimeType,
+        // Aliases of the types in the extension table.
+        "text/x-asciidoc", "text/x-markdown", "application/x-quarto", "text/x-mdx", "text/djot", "application/vnd.docling.doctags",
+        "application/docx", "application/vnd.ms-excel.addin.macroEnabled", "application/x-dbf", "application/dbase",
+        "application/hwp+zip", "application/wordperfect", "image/x-bmp", "image/x-ms-bmp", "image/pjpeg", "image/jpg", "image/x-tiff",
+        "text/json", "application/vnd.geo+json", "application/jsonl", "application/x-jsonlines",
+        "application/x-yaml", "text/yaml", "text/x-yaml", "text/toml", "text/xml", "application/x-zip-compressed",
+        "application/tar", "application/x-gtar", "application/x-ustar", "application/x-gzip", "text/x-rst",
+        "text/x-org", "application/x-org", "application/x-epub+zip", "application/vnd.epub+zip", "text/rtf",
+        "text/x-bibtex", "application/x-biblatex", "application/x-fictionbook", "text/x-fictionbook",
+        "application/x-opml+xml", "text/x-opml", "text/docbook", "text/jats", "text/x-tex", "application/x-tex",
+        "text/x-typst", "application/x-typst",
+        "application/vnd.apple.pages", "application/vnd.apple.numbers", "application/vnd.apple.keynote",
+        "application/x-sh", "text/x-sh", "text/x-shellscript", "text/x-python", "text/x-r-source", "text/x-julia",
+        "text/vnd.graphviz", "text/x-plantuml",
     };
 
     private static Dictionary<string, string> BuildExtTable()
@@ -617,7 +842,7 @@ public static class Mime
         Add("application/vnd.ms-excel.template.macroEnabled.12", "xltm");
         Add("application/vnd.oasis.opendocument.spreadsheet", "ods");
         Add("application/vnd.oasis.opendocument.presentation", "odp");
-        Add("application/x-dbf", "dbf");
+        Add("application/vnd.dbf", "dbf");
         Add("application/x-hwp", "hwp");
         Add("application/vnd.wordperfect", "wpd", "wp", "wp5", "wp6");
         Add("application/haansofthwpx", "hwpx");
@@ -656,10 +881,19 @@ public static class Mime
         // what it is, and routes to the extractor for the syntax it is written in.
         Add(GeoJsonMimeType, "geojson");
         Add("application/x-ndjson", "jsonl", "ndjson");
-        Add("application/x-yaml", "yaml", "yml");
+        Add("application/yaml", "yaml", "yml");
         Add("application/toml", "toml");
         Add("application/xml", "xml");
         Add(KmlMimeType, "kml");
+        Add(KmzMimeType, "kmz");
+        Add(GpxMimeType, "gpx");
+        Add(GmlMimeType, "gml");
+        Add(ShpMimeType, "shp");
+        Add(ShapefileZipMimeType, "shz");
+        Add(DxfMimeType, "dxf");
+        Add(IgesMimeType, "igs", "iges");
+        Add(IfcMimeType, "ifc");
+        Add(StepMimeType, "stp", "step");
         Add(OdgFlatMimeType, "fodg");
         Add("image/svg+xml", "svg");
         Add("message/rfc822", "eml");
@@ -669,10 +903,10 @@ public static class Mime
         Add("application/x-tar", "tar");
         Add("application/gzip", "gz", "tgz");
         Add("application/x-7z-compressed", "7z");
-        Add("text/x-rst", "rst");
+        Add("text/prs.fallenstein.rst", "rst");
         Add("text/asciidoc", "adoc", "asciidoc");
         Add("text/vtt", "vtt");
-        Add("text/x-org", "org");
+        Add("text/org", "org");
         Add("application/epub+zip", "epub");
         Add("application/rtf", "rtf");
         Add("application/x-bibtex", "bib");
@@ -685,7 +919,7 @@ public static class Mime
         Add("application/x-jats+xml", "jats", "nxml");
         Add("application/x-ipynb+json", "ipynb");
         Add("application/x-latex", "tex", "latex");
-        Add("application/x-typst", "typst", "typ");
+        Add("text/vnd.typst", "typst", "typ");
         Add("application/x-iwork-pages-sffpages", "pages");
         Add("application/x-iwork-numbers-sffnumbers", "numbers");
         Add("application/x-iwork-keynote-sffkey", "key");

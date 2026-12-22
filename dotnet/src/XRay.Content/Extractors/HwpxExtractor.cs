@@ -16,7 +16,7 @@ namespace XRay.Content.Extractors;
 /// <summary>Extractor for Hangul Word Processor XML (.hwpx) files.</summary>
 public sealed class HwpxExtractor : IExtractor
 {
-    public IEnumerable<string> SupportedMimeTypes => new[] { "application/haansofthwpx" };
+    public IEnumerable<string> SupportedMimeTypes => new[] { "application/haansofthwpx", "application/hwp+zip" };
 
     public int Priority => 50;
 

@@ -1,420 +1,414 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace XRay.Content.Internal.Toml;
 
 /// <summary>
-/// Minimal TOML parser producing a <see cref="JsonNode"/> tree, sufficient for the structured
-/// extractor's metadata walk: comments, tables <c>[a.b]</c>, array-of-tables <c>[[a]]</c>,
-/// bare/quoted/dotted keys, basic/literal/multiline strings, integers, floats, booleans,
-/// datetimes (kept as strings), arrays, and inline tables.
+/// TOML 1.0 reader producing a <see cref="JsonNode"/> tree: tables, arrays of tables, dotted keys, inline
+/// tables, arrays, every string form, numbers, booleans, and dates and times as their TOML text. Input
+/// that is not TOML raises <see cref="FormatException"/>, which is what lets a caller fall back to reading
+/// the file as text.
 /// </summary>
-internal static class TomlParser
+/// <remarks>Stands in for the `toml` crate and `toml_to_json` (`extraction/structured.rs`): a table is a
+/// sorted map there, and a float JSON cannot hold is null.</remarks>
+internal sealed class TomlParser
 {
-    /// <summary>The key a TOML datetime is serialized under when it becomes JSON.</summary>
-    private const string DatetimeKey = "$__toml_private_datetime";
+    private const int MaxDepth = 80;
+
+    private readonly string _s;
+    // Tables a header or a value closed: neither a second header nor a dotted key may reopen them.
+    private readonly HashSet<JsonNode> _defined = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<JsonNode> _closed = new(ReferenceEqualityComparer.Instance);
+    private int _p;
+    private int _depth;
+
+    private TomlParser(string text) => _s = text;
 
     public static JsonObject Parse(string text)
     {
+        text = text.Replace("\r\n", "\n");
+        if (text.StartsWith('\uFEFF')) text = text[1..];
+        return Sorted(new TomlParser(text).Document());
+    }
+
+    private JsonObject Document()
+    {
         var root = new JsonObject();
         JsonObject current = root;
-
-        var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        int i = 0;
-        while (i < lines.Length)
+        while (true)
         {
             Cancel.ThrowIfRequested();
-            string line = StripComment(lines[i]).Trim();
-            i++;
-            if (line.Length == 0) continue;
-
-            if (line.StartsWith("[[", StringComparison.Ordinal))
+            SkipLines();
+            if (_p >= _s.Length) return root;
+            if (_s[_p] == '[')
             {
-                string name = line.Substring(2, line.IndexOf("]]", StringComparison.Ordinal) - 2).Trim();
-                current = NavigateTable(root, ParseKeyPath(name), arrayOfTables: true);
+                _p++;
+                bool array = _p < _s.Length && _s[_p] == '[';
+                if (array) _p++;
+                var path = KeyPath();
+                Expect(']');
+                if (array) Expect(']');
+                current = Open(root, path, array);
             }
-            else if (line.StartsWith("[", StringComparison.Ordinal))
+            else Pair(current);
+            EndOfLine();
+        }
+    }
+
+    private void Pair(JsonObject table)
+    {
+        var path = KeyPath();
+        Expect('=');
+        Blanks();
+        var value = Value();
+        for (int i = 0; i < path.Count - 1; i++)
+        {
+            if (!table.TryGetPropertyValue(path[i], out var child))
             {
-                string name = line.Substring(1, line.IndexOf(']') - 1).Trim();
-                current = NavigateTable(root, ParseKeyPath(name), arrayOfTables: false);
+                child = new JsonObject();
+                table[path[i]] = child;
+            }
+            if (child is not JsonObject next || _closed.Contains(next)) throw Error($"key '{path[i]}' is not a table that can be extended");
+            table = next;
+        }
+        if (table.ContainsKey(path[^1])) throw Error($"duplicate key '{path[^1]}'");
+        table[path[^1]] = value;
+    }
+
+    /// <summary>The table a header names, created on the way.</summary>
+    private JsonObject Open(JsonObject node, List<string> path, bool array)
+    {
+        for (int i = 0; i < path.Count; i++)
+        {
+            bool last = i == path.Count - 1;
+            node.TryGetPropertyValue(path[i], out var child);
+            if (last && array)
+            {
+                if (child is null) node[path[i]] = child = new JsonArray();
+                if (child is not JsonArray tables || _closed.Contains(tables)) throw Error($"'{path[i]}' is not an array of tables");
+                var entry = new JsonObject();
+                tables.Add(entry);
+                return entry;
+            }
+            if (child is JsonArray list && !last && !_closed.Contains(list) && list.Count > 0) child = list[^1];
+            if (child is null) node[path[i]] = child = new JsonObject();
+            if (child is not JsonObject table || _closed.Contains(table)) throw Error($"'{path[i]}' is not a table");
+            if (last && !_defined.Add(table)) throw Error($"duplicate table '{path[i]}'");
+            node = table;
+        }
+        return node;
+    }
+
+    private List<string> KeyPath()
+    {
+        var path = new List<string>();
+        do
+        {
+            if (path.Count > 0) _p++;
+            if (path.Count >= MaxDepth) throw Error("nested too deeply");
+            Blanks();
+            if (_p >= _s.Length) throw Error("expected a key");
+            if (_s[_p] is '"' or '\'')
+            {
+                if (AtTriple(_s[_p])) throw Error("a key cannot span lines");
+                path.Add(Text());
             }
             else
             {
-                int eq = FindAssignment(line);
-                if (eq < 0) continue;
-                string keyPart = line.Substring(0, eq).Trim();
-                string rhs = line.Substring(eq + 1).Trim();
-
-                // Assemble continuation lines for unterminated arrays / inline tables / multiline strings.
-                while (NeedsContinuation(rhs) && i < lines.Length)
-                {
-                    rhs += "\n" + StripComment(lines[i]);
-                    i++;
-                }
-
-                var value = ParseValue(rhs.Trim());
-                SetKeyPath(current, ParseKeyPath(keyPart), value);
+                int start = _p;
+                while (_p < _s.Length && (char.IsAsciiLetterOrDigit(_s[_p]) || _s[_p] is '-' or '_')) _p++;
+                if (_p == start) throw Error("expected a key");
+                path.Add(_s[start.._p]);
             }
+            Blanks();
         }
-
-        return SortKeys(root);
+        while (_p < _s.Length && _s[_p] == '.');
+        return path;
     }
 
-    /// <summary>
-    /// Rebuild every table with its keys in sorted order.
-    /// </summary>
-    /// <remarks>
-    /// A TOML table is a sorted map, not an ordered one: two documents that differ only in the
-    /// order their keys were written parse to the same value, and the serialized form is sorted.
-    /// Preserving file order instead makes the extracted text depend on how the file was typed.
-    /// </remarks>
-    private static JsonObject SortKeys(JsonObject table)
+    private JsonNode? Value()
     {
-        var sorted = new JsonObject();
-        foreach (var key in table.Select(kv => kv.Key).OrderBy(k => k, StringComparer.Ordinal))
+        if (_p >= _s.Length) throw Error("expected a value");
+        switch (_s[_p])
         {
-            var value = table[key];
-            table[key] = null;   // detach before re-parenting; a node has one parent
-            sorted[key] = SortNode(value);
+            case '"': case '\'': return JsonValue.Create(Text());
+            case '[': return Array();
+            case '{': return InlineTable();
         }
+        int start = _p;
+        while (_p < _s.Length && _s[_p] is not (' ' or '\t' or '\n' or ',' or ']' or '}' or '#')) _p++;
+        // A date and its time may be separated by one space.
+        if (_p - start == 10 && IsDate(_s.AsSpan(start, 10)) && _p + 2 < _s.Length && _s[_p] == ' '
+            && char.IsAsciiDigit(_s[_p + 1]) && char.IsAsciiDigit(_s[_p + 2]))
+        {
+            _p++;
+            while (_p < _s.Length && _s[_p] is not (' ' or '\t' or '\n' or ',' or ']' or '}' or '#')) _p++;
+            return Bare(_s.Substring(start, 10) + "T" + _s[(start + 11).._p]);
+        }
+        return Bare(_s[start.._p]);
+    }
+
+    private JsonArray Array()
+    {
+        if (++_depth > MaxDepth) throw Error("nested too deeply");
+        var items = new JsonArray();
+        _p++;
+        while (true)
+        {
+            Cancel.Every(items.Count, 0x3FF);
+            SkipLines();
+            if (_p < _s.Length && _s[_p] == ']') break;
+            items.Add(Value());
+            SkipLines();
+            if (_p < _s.Length && _s[_p] == ',') { _p++; continue; }
+            if (_p >= _s.Length || _s[_p] != ']') throw Error("expected ',' or ']'");
+            break;
+        }
+        _p++;
+        _depth--;
+        _closed.Add(items);
+        return items;
+    }
+
+    private JsonObject InlineTable()
+    {
+        if (++_depth > MaxDepth) throw Error("nested too deeply");
+        var table = new JsonObject();
+        _p++;
+        Blanks();
+        if (_p < _s.Length && _s[_p] == '}') _p++;
+        else
+        {
+            while (true)
+            {
+                Cancel.ThrowIfRequested();
+                Pair(table);
+                Blanks();
+                if (_p < _s.Length && _s[_p] == ',') { _p++; continue; }
+                Expect('}');
+                break;
+            }
+        }
+        _depth--;
+        _closed.Add(table);
+        return table;
+    }
+
+    private JsonNode? Bare(string token)
+    {
+        switch (token)
+        {
+            case "true": return JsonValue.Create(true);
+            case "false": return JsonValue.Create(false);
+            case "inf" or "+inf" or "-inf" or "nan" or "+nan" or "-nan": return null;
+        }
+        if (IsDate(token) || IsTime(token) || token.Length > 11 && IsDate(token.AsSpan(0, 10)) && token[10] is 'T' or 't' && IsTime(token.AsSpan(11)))
+            return JsonValue.Create(token.Replace('t', 'T').Replace('z', 'Z'));
+
+        bool negative = token.StartsWith('-');
+        string digits = token.Length > 0 && token[0] is '+' or '-' ? token[1..] : token;
+        if (digits.Length == 0 || digits[0] == '_' || digits[^1] == '_' || digits.Contains("__")) throw Error($"'{token}' is not a value");
+        string number = digits.Replace("_", "");
+        if (number.Length > 2 && number[0] == '0' && number[1] is 'x' or 'o' or 'b')
+        {
+            if (digits.Length != token.Length) throw Error($"'{token}' is not a value");
+            int radix = number[1] switch { 'x' => 16, 'o' => 8, _ => 2 };
+            long value = 0;
+            foreach (char c in number.AsSpan(2))
+            {
+                int digit = char.IsAsciiHexDigit(c) ? Convert.ToInt32(c.ToString(), 16) : 99;
+                if (digit >= radix || value > (long.MaxValue - digit) / radix) throw Error($"'{token}' is not a value");
+                value = value * radix + digit;
+            }
+            return JsonValue.Create(value);
+        }
+        string lexeme = negative ? "-" + number : number;
+        if (!number.All(c => char.IsAsciiDigit(c) || c is '.' or 'e' or 'E' or '+' or '-')) throw Error($"'{token}' is not a value");
+        bool isFloat = number.AsSpan().IndexOfAny('.', 'e', 'E') >= 0;
+        if (!isFloat && !long.TryParse(lexeme, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))
+            throw Error($"'{token}' is not a value");
+        // JSON's grammar for a number is TOML's once the sign and underscores are gone, and keeping the
+        // lexeme keeps 80.0 a float.
+        try
+        {
+            if (isFloat && !(double.TryParse(lexeme, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d)))
+                return null;
+            return JsonNode.Parse(lexeme);
+        }
+        catch (JsonException) { throw Error($"'{token}' is not a value"); }
+    }
+
+    private static bool IsDate(ReadOnlySpan<char> t) =>
+        t.Length == 10 && t[4] == '-' && t[7] == '-' && Digits(t[..4]) && Digits(t[5..7]) && Digits(t[8..]);
+
+    private static bool IsTime(ReadOnlySpan<char> t)
+    {
+        if (t.Length < 8 || t[2] != ':' || t[5] != ':' || !Digits(t[..2]) || !Digits(t[3..5]) || !Digits(t[6..8])) return false;
+        int i = 8;
+        if (i < t.Length && t[i] == '.')
+        {
+            int start = ++i;
+            while (i < t.Length && char.IsAsciiDigit(t[i])) i++;
+            if (i == start) return false;
+        }
+        var zone = t[i..];
+        return zone.Length == 0 || zone is "Z" or "z"
+            || zone.Length == 6 && zone[0] is '+' or '-' && zone[3] == ':' && Digits(zone[1..3]) && Digits(zone[4..]);
+    }
+
+    private static bool Digits(ReadOnlySpan<char> t)
+    {
+        foreach (char c in t)
+            if (!char.IsAsciiDigit(c)) return false;
+        return true;
+    }
+
+    // ── strings ───────────────────────────────────────────────────────────
+
+    private bool AtTriple(char quote) => _p + 2 < _s.Length && _s[_p + 1] == quote && _s[_p + 2] == quote;
+
+    private string Text()
+    {
+        char quote = _s[_p];
+        bool multiline = AtTriple(quote);
+        _p += multiline ? 3 : 1;
+        if (multiline && _p < _s.Length && _s[_p] == '\n') _p++;
+        var text = new StringBuilder();
+        while (_p < _s.Length)
+        {
+            char c = _s[_p];
+            if (c == quote)
+            {
+                if (!multiline) { _p++; return text.ToString(); }
+                int run = 1;
+                while (run < 5 && _p + run < _s.Length && _s[_p + run] == quote) run++;
+                _p += run;
+                // Up to two quotes may stand right before the closing three.
+                if (run >= 3) return text.Append(quote, run - 3).ToString();
+                text.Append(quote, run);
+            }
+            else if (c == '\n' && !multiline) break;
+            else if (c == '\\' && quote == '"')
+            {
+                _p++;
+                Escape(text, multiline);
+            }
+            else if (c < ' ' && c is not ('\t' or '\n')) throw Error("a control character must be escaped");
+            else
+            {
+                text.Append(c);
+                _p++;
+            }
+        }
+        throw Error("a string is not closed");
+    }
+
+    private void Escape(StringBuilder text, bool multiline)
+    {
+        if (_p >= _s.Length) throw Error("a string is not closed");
+        char c = _s[_p++];
+        switch (c)
+        {
+            case 'b': text.Append('\b'); return;
+            case 't': text.Append('\t'); return;
+            case 'n': text.Append('\n'); return;
+            case 'f': text.Append('\f'); return;
+            case 'r': text.Append('\r'); return;
+            case 'e': text.Append('\u001B'); return;
+            case '"' or '\\': text.Append(c); return;
+            case 'x': CodePoint(text, 2); return;
+            case 'u': CodePoint(text, 4); return;
+            case 'U': CodePoint(text, 8); return;
+        }
+        // A backslash at the end of a line joins it to the next one with text on it.
+        int i = _p - 1;
+        while (i < _s.Length && _s[i] is ' ' or '\t') i++;
+        if (!multiline || i >= _s.Length || _s[i] != '\n') throw Error($"unknown escape '\\{c}'");
+        while (i < _s.Length && _s[i] is ' ' or '\t' or '\n') i++;
+        _p = i;
+    }
+
+    private void CodePoint(StringBuilder text, int digits)
+    {
+        if (_p + digits > _s.Length
+            || !uint.TryParse(_s.AsSpan(_p, digits), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint value)
+            || value > 0x10FFFF || value is >= 0xD800 and <= 0xDFFF)
+            throw Error("bad character escape");
+        text.Append(char.ConvertFromUtf32((int)value));
+        _p += digits;
+    }
+
+    // ── positions ─────────────────────────────────────────────────────────
+
+    private void Blanks()
+    {
+        while (_p < _s.Length && _s[_p] is ' ' or '\t') _p++;
+    }
+
+    private void SkipLines()
+    {
+        while (_p < _s.Length)
+        {
+            if (_s[_p] is ' ' or '\t' or '\n') _p++;
+            else if (_s[_p] == '#') Comment();
+            else return;
+        }
+    }
+
+    private void Comment()
+    {
+        int end = _s.IndexOf('\n', _p);
+        _p = end < 0 ? _s.Length : end;
+    }
+
+    private void EndOfLine()
+    {
+        Blanks();
+        if (_p < _s.Length && _s[_p] == '#') Comment();
+        if (_p < _s.Length && _s[_p] != '\n') throw Error("expected the end of the line");
+    }
+
+    private void Expect(char c)
+    {
+        Blanks();
+        if (_p >= _s.Length || _s[_p] != c) throw Error($"expected '{c}'");
+        _p++;
+    }
+
+    private FormatException Error(string message)
+    {
+        int line = 1, start = 0;
+        for (int i = 0; i < _p && i < _s.Length; i++)
+            if (_s[i] == '\n') { line++; start = i + 1; }
+        return new FormatException($"{message} at line {line} column {_p - start + 1}");
+    }
+
+    // ── order ─────────────────────────────────────────────────────────────
+
+    /// <summary>Rebuild every table with its keys in sorted order, which is how the reference holds one.</summary>
+    private static JsonObject Sorted(JsonObject table)
+    {
+        var entries = table.ToList();
+        table.Clear();
+        var sorted = new JsonObject();
+        foreach (var (key, value) in entries.OrderBy(e => e.Key, StringComparer.Ordinal))
+            sorted[key] = SortedNode(value);
         return sorted;
     }
 
-    private static JsonNode? SortNode(JsonNode? node) => node switch
+    private static JsonNode? SortedNode(JsonNode? node)
     {
-        JsonObject obj => SortKeys(obj),
-        JsonArray arr => SortArray(arr),
-        _ => node,
-    };
-
-    private static JsonArray SortArray(JsonArray array)
-    {
-        var rebuilt = new JsonArray();
-        for (int idx = 0; idx < array.Count; idx++)
+        switch (node)
         {
-            var item = array[idx];
-            array[idx] = null;
-            rebuilt.Add(SortNode(item));
+            case JsonObject table: return Sorted(table);
+            case JsonArray array:
+                var items = array.ToList();
+                array.Clear();
+                foreach (var item in items) array.Add(SortedNode(item));
+                return array;
+            default: return node;
         }
-        return rebuilt;
-    }
-
-    // ── table navigation ──────────────────────────────────────────────────
-
-    private static JsonObject NavigateTable(JsonObject root, List<string> segments, bool arrayOfTables)
-    {
-        JsonObject node = root;
-        for (int i = 0; i < segments.Count - 1; i++)
-        {
-            string seg = segments[i];
-            var child = node[seg];
-            if (child is JsonArray arr && arr.Count > 0 && arr[^1] is JsonObject ao) node = ao;
-            else if (child is JsonObject o) node = o;
-            else { var n = new JsonObject(); node[seg] = n; node = n; }
-        }
-
-        string last = segments[^1];
-        if (arrayOfTables)
-        {
-            if (node[last] is not JsonArray arr) { arr = new JsonArray(); node[last] = arr; }
-            var entry = new JsonObject();
-            arr.Add(entry);
-            return entry;
-        }
-        if (node[last] is JsonObject existing) return existing;
-        var created = new JsonObject();
-        node[last] = created;
-        return created;
-    }
-
-    private static void SetKeyPath(JsonObject table, List<string> segments, JsonNode? value)
-    {
-        JsonObject node = table;
-        for (int i = 0; i < segments.Count - 1; i++)
-        {
-            string seg = segments[i];
-            if (node[seg] is JsonObject o) node = o;
-            else { var n = new JsonObject(); node[seg] = n; node = n; }
-        }
-        node[segments[^1]] = value;
-    }
-
-    private static int FindAssignment(string line)
-    {
-        bool inS = false, inD = false;
-        for (int i = 0; i < line.Length; i++)
-        {
-            char c = line[i];
-            if (c == '\'' && !inD) inS = !inS;
-            else if (c == '"' && !inS) inD = !inD;
-            else if (c == '=' && !inS && !inD) return i;
-        }
-        return -1;
-    }
-
-    private static List<string> ParseKeyPath(string s)
-    {
-        var segs = new List<string>();
-        var sb = new StringBuilder();
-        bool inS = false, inD = false;
-        for (int i = 0; i < s.Length; i++)
-        {
-            char c = s[i];
-            if (c == '\'' && !inD) inS = !inS;
-            else if (c == '"' && !inS) inD = !inD;
-            else if (c == '.' && !inS && !inD) { segs.Add(TrimKey(sb.ToString())); sb.Clear(); }
-            else sb.Append(c);
-        }
-        segs.Add(TrimKey(sb.ToString()));
-        return segs;
-    }
-
-    private static string TrimKey(string s)
-    {
-        s = s.Trim();
-        if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
-            return s.Substring(1, s.Length - 2);
-        return s;
-    }
-
-    // ── value parsing ───────────────────────────────────────────────────────
-
-    private static bool NeedsContinuation(string rhs)
-    {
-        bool inS = false, inD = false;
-        int depth = 0;
-        for (int i = 0; i < rhs.Length; i++)
-        {
-            char c = rhs[i];
-            if (c == '\'' && !inD) inS = !inS;
-            else if (c == '"' && !inS) inD = !inD;
-            else if (!inS && !inD)
-            {
-                if (c is '[' or '{') depth++;
-                else if (c is ']' or '}') depth--;
-            }
-        }
-        return depth > 0;
-    }
-
-    private static JsonNode? ParseValue(string s)
-    {
-        int i = 0;
-        var v = ParseValueAt(s, ref i);
-        return v;
-    }
-
-    private static JsonNode? ParseValueAt(string s, ref int i)
-    {
-        SkipWs(s, ref i);
-        if (i >= s.Length) return null;
-        char c = s[i];
-
-        if (c == '"' || c == '\'') return ParseString(s, ref i);
-        if (c == '[') return ParseArray(s, ref i);
-        if (c == '{') return ParseInlineTable(s, ref i);
-
-        // Bare token: number / bool / datetime.
-        int start = i;
-        while (i < s.Length && s[i] != ',' && s[i] != ']' && s[i] != '}' && s[i] != '\n') i++;
-        string tok = s.Substring(start, i - start).Trim();
-        return ParseBareToken(tok);
-    }
-
-    private static JsonNode ParseString(string s, ref int i)
-    {
-        char q = s[i];
-        bool triple = i + 2 < s.Length && s[i + 1] == q && s[i + 2] == q;
-        if (triple)
-        {
-            i += 3;
-            int start = i;
-            while (i + 2 < s.Length && !(s[i] == q && s[i + 1] == q && s[i + 2] == q)) i++;
-            string body = s.Substring(start, i - start);
-            i = Math.Min(s.Length, i + 3);
-            // Trim a leading newline immediately after the opening delimiter (TOML rule).
-            if (body.StartsWith("\n", StringComparison.Ordinal)) body = body.Substring(1);
-            return JsonValue.Create(q == '"' ? Unescape(body) : body)!;
-        }
-
-        i++; // opening quote
-        int s0 = i;
-        if (q == '\'')
-        {
-            while (i < s.Length && s[i] != '\'') i++;
-            string body = s.Substring(s0, i - s0);
-            if (i < s.Length) i++;
-            return JsonValue.Create(body)!;
-        }
-
-        var sb = new StringBuilder();
-        while (i < s.Length && s[i] != '"')
-        {
-            if (s[i] == '\\' && i + 1 < s.Length) { sb.Append(UnescapeChar(s, ref i)); }
-            else sb.Append(s[i++]);
-        }
-        if (i < s.Length) i++;
-        return JsonValue.Create(sb.ToString())!;
-    }
-
-    private static JsonArray ParseArray(string s, ref int i)
-    {
-        var arr = new JsonArray();
-        i++; // '['
-        while (true)
-        {
-            SkipWsAndSeparators(s, ref i);
-            if (i >= s.Length || s[i] == ']') { if (i < s.Length) i++; break; }
-            arr.Add(ParseValueAt(s, ref i));
-            SkipWsAndSeparators(s, ref i);
-            if (i < s.Length && s[i] == ',') i++;
-        }
-        return arr;
-    }
-
-    private static JsonObject ParseInlineTable(string s, ref int i)
-    {
-        var obj = new JsonObject();
-        i++; // '{'
-        while (true)
-        {
-            SkipWs(s, ref i);
-            if (i >= s.Length || s[i] == '}') { if (i < s.Length) i++; break; }
-
-            int keyStart = i;
-            bool inS = false, inD = false;
-            while (i < s.Length)
-            {
-                char c = s[i];
-                if (c == '\'' && !inD) inS = !inS;
-                else if (c == '"' && !inS) inD = !inD;
-                else if (c == '=' && !inS && !inD) break;
-                i++;
-            }
-            string keyPart = s.Substring(keyStart, i - keyStart).Trim();
-            if (i < s.Length) i++; // '='
-            var value = ParseValueAt(s, ref i);
-            SetKeyPath(obj, ParseKeyPath(keyPart), value);
-
-            SkipWs(s, ref i);
-            if (i < s.Length && s[i] == ',') i++;
-        }
-        return obj;
-    }
-
-    private static JsonNode? ParseBareToken(string tok)
-    {
-        if (tok.Length == 0) return null;
-        if (tok == "true") return JsonValue.Create(true);
-        if (tok == "false") return JsonValue.Create(false);
-
-        // A datetime is its own TOML type, not a string. Serialized to JSON it becomes a
-        // one-entry table under the reserved key the reference serializer uses, which is how a
-        // consumer can tell a timestamp from a string that looks like one.
-        if (tok.Length >= 8 && char.IsDigit(tok[0]) && (LooksDate(tok) || LooksTime(tok)))
-            return new JsonObject { [DatetimeKey] = JsonValue.Create(tok) };
-
-        string cleaned = tok.Replace("_", "");
-        if (TryParseInteger(cleaned, out long l)) return JsonValue.Create(l);
-        // A float keeps the lexeme it was written with, so 80.0 stays a float rather than
-        // becoming the integer 80 — TOML distinguishes the two types, and so does the output.
-        // JSON has no leading `+`; dropping it changes nothing about the value.
-        string jsonForm = cleaned.StartsWith('+') ? cleaned[1..] : cleaned;
-        if (jsonForm.IndexOfAny(new[] { '.', 'e', 'E' }) >= 0
-            && double.TryParse(jsonForm, NumberStyles.Float, CultureInfo.InvariantCulture, out double magnitude)
-            && double.IsFinite(magnitude))
-        {
-            try
-            {
-                if (JsonNode.Parse(jsonForm) is JsonValue parsed) return parsed;
-            }
-            catch (System.Text.Json.JsonException) { }
-        }
-        if (double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
-            return JsonValue.Create(d);
-        if (cleaned is "inf" or "+inf") return JsonValue.Create(double.PositiveInfinity);
-        if (cleaned == "-inf") return JsonValue.Create(double.NegativeInfinity);
-        if (cleaned is "nan" or "+nan" or "-nan") return JsonValue.Create(double.NaN);
-
-        return JsonValue.Create(tok);
-    }
-
-    private static bool TryParseInteger(string s, out long value)
-    {
-        value = 0;
-        if (s.Length == 0) return false;
-        try
-        {
-            if (s.StartsWith("0x", StringComparison.Ordinal)) { value = Convert.ToInt64(s.Substring(2), 16); return true; }
-            if (s.StartsWith("0o", StringComparison.Ordinal)) { value = Convert.ToInt64(s.Substring(2), 8); return true; }
-            if (s.StartsWith("0b", StringComparison.Ordinal)) { value = Convert.ToInt64(s.Substring(2), 2); return true; }
-        }
-        catch (Exception) when (Cancel.NotCancelling) { return false; }
-        return long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value);
-    }
-
-    private static bool LooksDate(string t) =>
-        t.Length >= 10 && t[4] == '-' && t[7] == '-' && char.IsDigit(t[0]);
-
-    private static bool LooksTime(string t) =>
-        t.Length >= 8 && t[2] == ':' && t[5] == ':' && char.IsDigit(t[0]);
-
-    private static void SkipWs(string s, ref int i)
-    {
-        while (i < s.Length && (s[i] == ' ' || s[i] == '\t')) i++;
-    }
-
-    private static void SkipWsAndSeparators(string s, ref int i)
-    {
-        while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
-    }
-
-    private static string UnescapeChar(string s, ref int i)
-    {
-        i++; // backslash
-        char n = s[i++];
-        switch (n)
-        {
-            case 'n': return "\n";
-            case 't': return "\t";
-            case 'r': return "\r";
-            case '"': return "\"";
-            case '\\': return "\\";
-            case 'b': return "\b";
-            case 'f': return "\f";
-            case 'u':
-                string hex4 = s.Substring(i, Math.Min(4, s.Length - i)); i += 4;
-                return char.ConvertFromUtf32(Convert.ToInt32(hex4, 16));
-            case 'U':
-                string hex8 = s.Substring(i, Math.Min(8, s.Length - i)); i += 8;
-                return char.ConvertFromUtf32(Convert.ToInt32(hex8, 16));
-            default: return n.ToString();
-        }
-    }
-
-    private static string Unescape(string s)
-    {
-        var sb = new StringBuilder(s.Length);
-        int i = 0;
-        while (i < s.Length)
-        {
-            if (s[i] == '\\' && i + 1 < s.Length) sb.Append(UnescapeChar(s, ref i));
-            else sb.Append(s[i++]);
-        }
-        return sb.ToString();
-    }
-
-    private static string StripComment(string line)
-    {
-        bool inS = false, inD = false;
-        for (int i = 0; i < line.Length; i++)
-        {
-            char c = line[i];
-            if (c == '\'' && !inD) inS = !inS;
-            else if (c == '"' && !inS) inD = !inD;
-            else if (c == '#' && !inS && !inD) return line.Substring(0, i);
-        }
-        return line;
     }
 }

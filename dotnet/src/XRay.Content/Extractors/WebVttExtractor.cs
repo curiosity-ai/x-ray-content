@@ -58,7 +58,8 @@ public sealed class WebVttExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string source = TextTransform.NormalizeLineEndings(Encoding.UTF8.GetString(content));
+        var decoded = SourceText.Decode(content);
+        string source = TextTransform.NormalizeLineEndings(decoded.Text);
         var (title, cues, warnings) = ParseTrack(source);
 
         var builder = new InternalDocumentBuilder("vtt");
@@ -96,6 +97,7 @@ public sealed class WebVttExtractor : IExtractor
         var doc = builder.Build();
         foreach (var warning in warnings) doc.ProcessingWarnings.Add(warning);
         doc.MimeType = mimeType;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "vtt", "WebVTT source");
         return doc;
     }
 
@@ -259,20 +261,30 @@ public sealed class WebVttExtractor : IExtractor
         string secondsText;
         if (parts.Length == 3)
         {
-            if (!long.TryParse(parts[0], out hours) || !long.TryParse(parts[1], out minutes)) return null;
+            if (!ParseField(parts[0], out hours) || !ParseField(parts[1], out minutes)) return null;
             secondsText = parts[2];
         }
         else if (parts.Length == 2)
         {
             hours = 0;
-            if (!long.TryParse(parts[0], out minutes)) return null;
+            if (!ParseField(parts[0], out minutes)) return null;
             secondsText = parts[1];
         }
         else return null;
 
-        if (!long.TryParse(secondsText, out long seconds)) return null;
-        return hours * MillisPerHour + minutes * MillisPerMinute + seconds * MillisPerSecond + millis;
+        if (!ParseField(secondsText, out long seconds)) return null;
+        try
+        {
+            return checked(hours * MillisPerHour + minutes * MillisPerMinute + seconds * MillisPerSecond + millis);
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
     }
+
+    private static bool ParseField(string text, out long value) =>
+        long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out value);
 
     private static string FormatTimestamp(long millis)
     {
@@ -293,11 +305,13 @@ public sealed class WebVttExtractor : IExtractor
         string? speaker = null;
         var outBuf = new StringBuilder(payload.Length);
         int pos = 0;
+        // The text of `<rt>` is printed over its base as an annotation; it is not part of the line.
+        bool inRuby = false, inRubyText = false;
         while (true)
         {
             int open = payload.IndexOf('<', pos);
             if (open < 0) break;
-            outBuf.Append(payload, pos, open - pos);
+            if (!inRubyText) outBuf.Append(payload, pos, open - pos);
             int close = payload.IndexOf('>', open + 1);
             if (close < 0)
             {
@@ -306,10 +320,18 @@ public sealed class WebVttExtractor : IExtractor
                 return (speaker, DecodeEscapes(outBuf.ToString()));
             }
             string tag = payload[(open + 1)..close];
+            int nameEnd = tag.AsSpan().IndexOfAny('.', ' ', '\t');
+            switch (nameEnd < 0 ? tag : tag[..nameEnd])
+            {
+                case "ruby": inRuby = true; break;
+                case "rt": inRubyText |= inRuby; break;
+                case "/rt": inRubyText = false; break;
+                case "/ruby": inRuby = inRubyText = false; break;
+            }
             speaker ??= ParseVoiceTag(tag);
             pos = close + 1;
         }
-        outBuf.Append(payload, pos, payload.Length - pos);
+        if (!inRubyText) outBuf.Append(payload, pos, payload.Length - pos);
         return (speaker, DecodeEscapes(outBuf.ToString()));
     }
 
@@ -332,17 +354,62 @@ public sealed class WebVttExtractor : IExtractor
             rest = afterDot[end..];
         }
         string name = rest.Trim();
-        return name.Length == 0 ? null : name;
+        return name.Length == 0 ? null : DecodeEscapes(name);
     }
 
-    /// <summary>Decode the character escapes WebVTT defines for cue payloads.</summary>
-    private static string DecodeEscapes(string text) => text
-        .Replace("&lt;", "<")
-        .Replace("&gt;", ">")
-        .Replace("&nbsp;", " ")
-        .Replace("&lrm;", "‎")
-        .Replace("&rlm;", "‏")
-        .Replace("&amp;", "&");
+    /// <summary>
+    /// Decode the character references of a cue: the named ones WebVTT lists, <c>&amp;quot;</c>, <c>&amp;apos;</c> and
+    /// numeric ones. Any other ampersand stays as written.
+    /// </summary>
+    private static string DecodeEscapes(string text)
+    {
+        int amp = text.IndexOf('&');
+        if (amp < 0) return text;
+        var decoded = new StringBuilder(text.Length);
+        int pos = 0;
+        for (; amp >= 0; amp = text.IndexOf('&', pos))
+        {
+            decoded.Append(text, pos, amp - pos);
+            pos = amp + 1;
+            if (Reference(text, amp) is not (var value, > 0 and var length)) decoded.Append('&');
+            else
+            {
+                decoded.Append(value);
+                pos = amp + length;
+            }
+        }
+        return decoded.Append(text, pos, text.Length - pos).ToString();
+    }
+
+    /// <summary>What the reference at an ampersand stands for, and its length: 0 when it is not one.</summary>
+    private static (string Value, int Length) Reference(string text, int amp)
+    {
+        if (amp + 1 < text.Length && text[amp + 1] == '#')
+        {
+            int at = amp + 2;
+            bool hex = at < text.Length && text[at] is 'x' or 'X';
+            if (hex) at++;
+            int digits = at;
+            long code = 0;
+            for (; at < text.Length && (hex ? char.IsAsciiHexDigit(text[at]) : char.IsAsciiDigit(text[at])); at++)
+                code = Math.Min(code * (hex ? 16 : 10) + Convert.ToInt32(text[at].ToString(), 16), int.MaxValue);
+            if (at == digits || at >= text.Length || text[at] != ';' || code == 0) return default;
+            // As in HTML, the C1 range stands for the Windows-1252 characters.
+            if (code is >= 0x80 and <= 0x9F) code = C1Replacements[(int)code - 0x80];
+            return Rune.IsValid((int)code) ? (new Rune((int)code).ToString(), at + 1 - amp) : default;
+        }
+        int end = text.AsSpan(amp, Math.Min(6, text.Length - amp)).IndexOf(';');
+        string? value = end < 0 ? null : text[(amp + 1)..(amp + end)] switch
+        {
+            "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'",
+            "nbsp" => "\u00A0", "lrm" => "\u200E", "rlm" => "\u200F", _ => null,
+        };
+        return value is null ? default : (value, end + 1);
+    }
+
+    private const string C1Replacements =
+        "\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u008D\u017D\u008F" +
+        "\u0090\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u009D\u017E\u0178";
 
     private static ProcessingWarning Warn(string message) => new() { Source = "vtt", Message = message };
 

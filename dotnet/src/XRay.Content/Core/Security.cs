@@ -67,6 +67,14 @@ public sealed class SecurityLimits
     /// </remarks>
     [JsonPropertyName("max_pages")]
     public long? MaxPages { get; set; }
+
+    /// <summary>
+    /// Maximum approximate count of markup tags in HTML input: every <c>&lt;</c> followed by a letter,
+    /// <c>!</c>, <c>?</c> or <c>/</c>, counted before anything is parsed. The documents of one EPUB share it; an
+    /// e-mail body over it is read as text.
+    /// </summary>
+    [JsonPropertyName("max_html_elements")]
+    public long MaxHtmlElements { get; set; } = 1_000_000;
 }
 
 /// <summary>Which limit a <see cref="SecurityException"/> reports.</summary>
@@ -83,6 +91,7 @@ public enum SecurityViolation
     TooManyCells,
     TooManyPages,
     UnreadableEntry,
+    TooManyHtmlElements,
 }
 
 /// <summary>
@@ -133,6 +142,11 @@ public sealed class SecurityException : Exception
         new(SecurityViolation.TooManyPages,
             $"Document has too many pages: {count} (max: {max}). Raise `security_limits.max_pages` "
             + "if this document is legitimate, or split it before extraction.");
+
+    internal static SecurityException TooManyHtmlElements(long count, long max) =>
+        new(SecurityViolation.TooManyHtmlElements,
+            $"HTML document has too many elements: {count} (max: {max}). Raise "
+            + "`security_limits.max_html_elements` if this document is legitimate.");
 
     internal static SecurityException UnreadableEntry(int index, string reason) =>
         new(SecurityViolation.UnreadableEntry,
@@ -365,16 +379,16 @@ public static class ZipBombValidator
     }
 
     /// <summary>
-    /// Smallest uncompressed member size the per-member ratio cap applies to.
+    /// Smallest uncompressed size, of one member or of the whole archive, the ratio cap applies to.
     /// </summary>
     /// <remarks>
-    /// The ratio cap guards against one member that inflates to hundreds of megabytes. A member
-    /// measured in kilobytes cannot exhaust memory whatever its ratio, and blank-page JPEGs, empty
-    /// stylesheets and whitespace-padded pages routinely deflate past 100:1 — one 76 KB blank-page
-    /// JPEG rejected whole EPUBs (upstream GH#1496). The total-size cap and the whole-archive ratio
-    /// cap still bound the aggregate.
+    /// The ratio cap guards against one member that inflates to hundreds of megabytes. Below
+    /// this size the ratio says nothing about memory use, and real documents exceed 100:1 there:
+    /// blank-page JPEGs, empty stylesheets and whitespace-padded pages (upstream GH#1496), and the
+    /// EMF/WMF drawings Office embeds for charts, which reach several MiB at 100-300:1 (GH#3416).
+    /// The total-size cap still bounds the aggregate.
     /// </remarks>
-    private const ulong MemberRatioFloor = 1024 * 1024;
+    private const ulong RatioFloor = 32 * 1024 * 1024;
 
     public static void Validate(System.IO.Compression.ZipArchive archive, SecurityLimits limits)
     {
@@ -403,7 +417,7 @@ public static class ZipBombValidator
             totalUncompressed = SaturatingAdd(totalUncompressed, uncompressed);
             totalCompressed = SaturatingAdd(totalCompressed, compressed);
 
-            if (uncompressed > 0 && (compressed == 0 || uncompressed >= MemberRatioFloor))
+            if (uncompressed > 0 && (compressed == 0 || uncompressed >= RatioFloor))
             {
                 // A zero compressed size against a non-zero uncompressed one is not something any
                 // compressor produces; calling the ratio infinite stops the entry slipping past
@@ -417,7 +431,7 @@ public static class ZipBombValidator
                 throw SecurityException.ArchiveTooLarge(totalUncompressed, limits.MaxArchiveSize);
         }
 
-        if (totalCompressed > 0)
+        if (totalCompressed > 0 && totalUncompressed >= RatioFloor)
         {
             double ratio = (double)totalUncompressed / totalCompressed;
             if (ratio > maxRatio)

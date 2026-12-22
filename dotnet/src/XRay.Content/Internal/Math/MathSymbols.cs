@@ -81,34 +81,20 @@ internal static class MathSymbols
     /// </summary>
     private static void WrapTrailingAtom(string cmd, StringBuilder output)
     {
-        string all = output.ToString();
-        int trimmedLen = all.TrimEnd().Length;
-        string trailingWs = all[trimmedLen..];
-        string body = all[..trimmedLen];
+        int end = output.Length;
+        while (end > 0 && char.IsWhiteSpace(output[end - 1])) end--;
+        if (end == 0) return;
 
-        int atomStart;
-        int backslash = body.LastIndexOf('\\');
-        if (backslash >= 0 && backslash + 1 < body.Length && AllAsciiLetters(body, backslash + 1))
-        {
-            atomStart = backslash;
-        }
-        else if (body.Length == 0)
-        {
-            return;
-        }
-        else
-        {
-            atomStart = body.Length - 1;
-            if (char.IsLowSurrogate(body[atomStart]) && atomStart > 0) atomStart--;
-        }
+        int start = end;
+        while (start > 0 && char.IsAsciiLetter(output[start - 1])) start--;
+        if (start < end && start > 0 && output[start - 1] == '\\') start--;
+        else start = end - (end > 1 && char.IsLowSurrogate(output[end - 1]) ? 2 : 1);
 
         // Never wrap a structural character: losing the accent is better than producing an
         // unbalanced group.
-        string atom = body[atomStart..];
-        if (atom is "{" or "}" or "\\" or "^" or "_" or "&") return;
+        if (end - start == 1 && output[start] is ('{' or '}' or '\\' or '^' or '_' or '&')) return;
 
-        output.Clear();
-        output.Append(body, 0, atomStart).Append(cmd).Append('{').Append(atom).Append('}').Append(trailingWs);
+        output.Insert(end, '}').Insert(start, cmd + "{");
     }
 
     private static bool AllAsciiLetters(string s, int from)

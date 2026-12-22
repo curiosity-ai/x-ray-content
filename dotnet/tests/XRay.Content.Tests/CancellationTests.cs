@@ -27,7 +27,7 @@ public class CancellationTests
         SecurityLimits = new SecurityLimits
         {
             MaxFilesInArchive = long.MaxValue, MaxArchiveSize = long.MaxValue, MaxContentSize = long.MaxValue,
-            MaxTableCells = long.MaxValue, MaxIterations = long.MaxValue, MaxCompressionRatio = long.MaxValue,
+            MaxTableCells = long.MaxValue, MaxIterations = long.MaxValue, MaxCompressionRatio = long.MaxValue, MaxHtmlElements = long.MaxValue,
         },
         Options = new XRayOptions { PdfMaxSecondsPerDocument = 0 },
     };
@@ -195,7 +195,8 @@ public class CancellationTests
         var ex = Assert.ThrowsAny<Exception>(() => task.GetAwaiter().GetResult());
         Assert.IsAssignableFrom<OperationCanceledException>(ex);
 
-        var lag = Stopwatch.GetElapsedTime(cancelledAt);
+        // The worker can see the token before the callback above has run; it stopped at once then.
+        var lag = cancelledAt == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(cancelledAt);
         Assert.True(lag < TimeSpan.FromSeconds(5),
             $"returned {lag.TotalMilliseconds:0} ms after cancellation (total {started.Elapsed.TotalMilliseconds:0} ms)");
     }

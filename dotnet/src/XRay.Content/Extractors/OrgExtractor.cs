@@ -22,7 +22,8 @@ public sealed class OrgExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         var metadata = ExtractMetadata(text);
 
         // Tables are parsed in place while the document is built, which produces table elements
@@ -31,6 +32,7 @@ public sealed class OrgExtractor : IExtractor
         var doc = BuildInternalDocument(text);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "orgmode", "Org source");
         return doc;
     }
 
@@ -72,38 +74,6 @@ public sealed class OrgExtractor : IExtractor
         return meta;
     }
 
-    // ── tables (mirrors extract_tables_from_tree over the whole doc) ─────────
-
-    private static List<Table> ExtractTables(string orgText)
-    {
-        var tables = new List<Table>();
-        var lines = MarkupHelpers.Lines(orgText);
-        bool inTable = false;
-        var current = new List<List<string>>();
-        foreach (var line in lines)
-        {
-            string t = line.Trim();
-            if (t.StartsWith('|') && t.EndsWith('|'))
-            {
-                inTable = true;
-                var cells = t.Split('|').Select(c => c.Trim()).Where(c => c.Length != 0).ToList();
-                if (cells.Count > 0) current.Add(cells);
-            }
-            else if (inTable)
-            {
-                if (current.Count > 0)
-                {
-                    tables.Add(new Table { Cells = current.Select(r => new List<string>(r)).ToList(), Markdown = "", PageNumber = 1 });
-                    current = new List<List<string>>();
-                }
-                inTable = false;
-            }
-        }
-        if (current.Count > 0)
-            tables.Add(new Table { Cells = current, Markdown = "", PageNumber = 1 });
-        return tables;
-    }
-
     // ── build ───────────────────────────────────────────────────────────────
 
     private static InternalDocument BuildInternalDocument(string orgText)
@@ -126,8 +96,14 @@ public sealed class OrgExtractor : IExtractor
                 if (c >= 0)
                 {
                     string key = rest.Substring(0, c).Trim().ToUpperInvariant();
+                    // A caption or name belongs to the element after it, so the body loop reads it.
+                    if (key is "CAPTION" or "NAME") break;
                     string value = rest.Substring(c + 1).Trim();
-                    if (value.Length != 0) metaEntries.Add((key, value));
+                    if (value.Length != 0)
+                    {
+                        if (key == "INCLUDE") WarnAboutInclude(b, value);
+                        metaEntries.Add((key, value));
+                    }
                 }
                 i++;
                 continue;
@@ -137,13 +113,55 @@ public sealed class OrgExtractor : IExtractor
         }
         if (metaEntries.Count > 0) b.PushMetadataBlock(metaEntries, null);
 
+        string? pendingCaption = null, pendingName = null;
+        bool noCommentCloserLeft = false;
+
+        // `#+CAPTION:` / `#+NAME:` attach to the image or table right after them.
+        void AttachCaptionAndName(uint element)
+        {
+            if (pendingCaption is not null) b.SetAttributes(element, new Dictionary<string, string> { ["caption"] = pendingCaption });
+            if (pendingName is not null) b.SetAnchor(element, pendingName);
+            pendingCaption = pendingName = null;
+        }
+
         while (i < lines.Count)
         {
             Cancel.ThrowIfRequested();
             string trimmed = lines[i].Trim();
 
+            if (trimmed.Length != 0 && (pendingCaption ?? pendingName) is not null
+                && !IsCaptionKeywordLine(trimmed) && !IsCaptionTargetLine(trimmed))
+                pendingCaption = pendingName = null;
+
+            if (IsCommentLine(trimmed)) { i++; continue; }
+
+            // A comment block is never exported. Only an exact `#+END_COMMENT` closes it; without one the opener
+            // is not a block, and no later opener has a closer either.
+            if (string.Equals(trimmed.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(),
+                    "#+BEGIN_COMMENT", StringComparison.OrdinalIgnoreCase))
+            {
+                int end = noCommentCloserLeft ? -1 : lines.FindIndex(i + 1,
+                    line => line.Trim().Equals("#+END_COMMENT", StringComparison.OrdinalIgnoreCase));
+                noCommentCloserLeft = end < 0;
+                i = (end < 0 ? i : end) + 1;
+                continue;
+            }
+
             if (trimmed.StartsWith("#+") && !trimmed.StartsWith("#+BEGIN") && !trimmed.StartsWith("#+begin")
-                && !trimmed.StartsWith("#+END") && !trimmed.StartsWith("#+end")) { i++; continue; }
+                && !trimmed.StartsWith("#+END") && !trimmed.StartsWith("#+end"))
+            {
+                int colon = trimmed.IndexOf(':');
+                string value = colon < 0 ? "" : trimmed[(colon + 1)..].Trim();
+                if (value.Length != 0)
+                    switch (trimmed[2..colon].Trim().ToUpperInvariant())
+                    {
+                        case "CAPTION": pendingCaption = pendingCaption is null ? value : pendingCaption + " " + value; break;
+                        case "NAME": pendingName = value; break;
+                        case "INCLUDE": WarnAboutInclude(b, value); break;
+                    }
+                i++;
+                continue;
+            }
 
             if (trimmed == ":PROPERTIES:")
             {
@@ -188,6 +206,12 @@ public sealed class OrgExtractor : IExtractor
                                 if (after.Length == 0 || after.StartsWith(' ')) { headingText = after.TrimStart(); break; }
                             }
                         }
+                        // A priority cookie (`[#A]`) is not heading text. The space after it stays, so that tags right
+                        // after it are still found below.
+                        if (headingText.StartsWith("[#") && headingText.IndexOf(']') is var cookieEnd and > 2
+                            && IsPriorityCookie(headingText[2..cookieEnd])
+                            && (cookieEnd + 1 == headingText.Length || headingText[cookieEnd + 1] == ' '))
+                            headingText = headingText[(cookieEnd + 1)..];
                         int tagStart = headingText.LastIndexOf(" :", StringComparison.Ordinal);
                         if (tagStart >= 0)
                         {
@@ -195,7 +219,7 @@ public sealed class OrgExtractor : IExtractor
                             if (potentialTags.EndsWith(':') && potentialTags.Length > 2)
                                 headingText = headingText.Substring(0, tagStart).TrimEnd();
                         }
-                        b.PushHeading((byte)level, headingText, null, null);
+                        b.PushHeading((byte)Math.Min(level, 255), headingText.Trim(), null, null);
                     }
                     i++;
                     continue;
@@ -243,6 +267,8 @@ public sealed class OrgExtractor : IExtractor
                 b.PushQuoteEnd();
                 continue;
             }
+
+            if (IsFixedWidthLine(trimmed)) { PushFixedWidthBlock(b, lines, ref i, 0); continue; }
 
             if (trimmed.StartsWith("#+BEGIN_EXAMPLE") || trimmed.StartsWith("#+begin_example"))
             {
@@ -305,7 +331,7 @@ public sealed class OrgExtractor : IExtractor
                     if (cells.Count > 0) tableCells.Add(cells);
                     i++;
                 }
-                if (tableCells.Count > 0) PushOrgTable(b, tableCells, hasHeaderSeparator);
+                if (tableCells.Count > 0) AttachCaptionAndName(PushOrgTable(b, tableCells, hasHeaderSeparator));
                 continue;
             }
 
@@ -313,6 +339,7 @@ public sealed class OrgExtractor : IExtractor
             {
                 bool isOrdered = IsOrgOrderedItem(trimmed);
                 b.PushList(isOrdered);
+                int listIndent = IndentWidth(lines[i]);
                 while (i < lines.Count)
                 {
                     Cancel.ThrowIfRequested();
@@ -336,6 +363,11 @@ public sealed class OrgExtractor : IExtractor
                         PushDisplayMath(b, itemMath);
                         if (joinedItem.Trim().Length != 0)
                             b.PushListItem(joinedItem, isOrdered, new(), null, null);
+                    }
+                    else if (IsFixedWidthLine(t) && IndentWidth(lines[i]) > listIndent)
+                    {
+                        // Indented past the list's markers, so part of the item: the list stays open.
+                        PushFixedWidthBlock(b, lines, ref i, listIndent + 1);
                     }
                     else break;
                 }
@@ -375,7 +407,7 @@ public sealed class OrgExtractor : IExtractor
                         Layer = ContentLayer.Body,
                         Annotations = new(),
                     };
-                    b.PushElement(elem);
+                    AttachCaptionAndName(b.PushElement(elem));
                     string? label = link.Value.display == link.Value.url ? null : link.Value.display;
                     b.PushUri(MarkupHelpers.Image(link.Value.url, label));
                     i++;
@@ -436,37 +468,10 @@ public sealed class OrgExtractor : IExtractor
 
     private static void ExtractInternalLinks(string line, uint sourceIdx, InternalDocumentBuilder b)
     {
-        int searchFrom = 0;
-        while (true)
-        {
-            int pos = line.IndexOf("[[", searchFrom, StringComparison.Ordinal);
-            if (pos < 0) break;
-            string after = line.Substring(pos + 2);
-            int? close;
-            int descStart = after.IndexOf("][", StringComparison.Ordinal);
-            if (descStart >= 0)
-            {
-                int c = after.Substring(descStart + 2).IndexOf("]]", StringComparison.Ordinal);
-                close = c >= 0 ? descStart + 2 + c + 2 : (int?)null;
-            }
-            else
-            {
-                int c = after.IndexOf("]]", StringComparison.Ordinal);
-                close = c >= 0 ? c + 2 : (int?)null;
-            }
-            if (close is int consumed)
-            {
-                string linkContent = after.Substring(0, consumed - 2);
-                int sep = linkContent.IndexOf("][", StringComparison.Ordinal);
-                string urlPart = sep >= 0 ? linkContent.Substring(0, sep) : linkContent;
-                if (urlPart.StartsWith('#'))
-                    b.PushRelationship(sourceIdx, RelationshipTarget.FromKey(urlPart.Substring(1)), RelationshipKind.InternalLink);
-                else if (urlPart.StartsWith('*'))
-                    b.PushRelationship(sourceIdx, RelationshipTarget.FromKey(urlPart.Substring(1)), RelationshipKind.InternalLink);
-                searchFrom = pos + 2 + consumed;
-            }
-            else break;
-        }
+        var scan = new LinkScan(Encoding.UTF8.GetBytes(line));
+        for (int pos = scan.Opens.At(0); pos >= 0 && scan.Parse(pos) is { } link; pos = scan.Opens.At(link.consumedTo))
+            if (link.url.StartsWith('#') || link.url.StartsWith('*'))
+                b.PushRelationship(sourceIdx, RelationshipTarget.FromKey(link.url[1..]), RelationshipKind.InternalLink);
     }
 
     private static bool IsStructuralStart(string trimmed)
@@ -480,6 +485,7 @@ public sealed class OrgExtractor : IExtractor
         if (trimmed.StartsWith("#+BEGIN") || trimmed.StartsWith("#+begin") || trimmed.StartsWith("#+END") || trimmed.StartsWith("#+end")) return true;
         if (trimmed.StartsWith("#+")) return true;
         if (trimmed == ":PROPERTIES:" || trimmed == ":END:") return true;
+        if (IsCommentLine(trimmed) || IsFixedWidthLine(trimmed)) return true;
         if (trimmed.StartsWith('|') && trimmed.EndsWith('|')) return true;
         if (IsOrgListItem(trimmed)) return true;
         if (trimmed.StartsWith("[fn:")) return true;
@@ -507,7 +513,7 @@ public sealed class OrgExtractor : IExtractor
     /// A table whose first row is data has no header, and rendering it as one would relabel that
     /// record as the column names. The renderer reads that from whether Columns is set.
     /// </remarks>
-    private static void PushOrgTable(InternalDocumentBuilder b, List<List<string>> cells, bool hasHeader)
+    private static uint PushOrgTable(InternalDocumentBuilder b, List<List<string>> cells, bool hasHeader)
     {
         // The table's own markdown gets an empty header row when the source declared none, since
         // a pipe table always has one and the alternative is promoting a data row into it.
@@ -518,7 +524,7 @@ public sealed class OrgExtractor : IExtractor
             markdownCells.Insert(0, Enumerable.Repeat("", columnCount).ToList());
         }
 
-        b.PushTable(new Table
+        return b.PushTable(new Table
         {
             Cells = cells.Select(r => new List<string>(r)).ToList(),
             Markdown = InternalDocumentBuilder.CellsToMarkdown(markdownCells),
@@ -527,6 +533,52 @@ public sealed class OrgExtractor : IExtractor
             Columns = hasHeader ? new List<string>(cells[0]) : null,
             HasHeader = hasHeader,
         }, null, null);
+    }
+
+    /// <summary>An included file is not read by a parser that sees one document.</summary>
+    private static void WarnAboutInclude(InternalDocumentBuilder b, string value) => b.AddWarning(new ProcessingWarning
+    {
+        Source = "orgmode",
+        Message = $"'#+INCLUDE: {value}' references an external file that was not read; its content is missing from the extracted text",
+    });
+
+    /// <summary>A comment: <c>#</c> alone or followed by whitespace, unlike <c>#+KEYWORD</c> and <c>#tag</c>.</summary>
+    private static bool IsCommentLine(string trimmed) =>
+        trimmed.StartsWith('#') && (trimmed.Length == 1 || trimmed[1] is ' ' or '\t');
+
+    /// <summary>A fixed-width line: <c>:</c> alone or followed by a space, unlike <c>:PROPERTIES:</c>.</summary>
+    private static bool IsFixedWidthLine(string trimmed) => trimmed == ":" || trimmed.StartsWith(": ", StringComparison.Ordinal);
+
+    private static bool IsCaptionKeywordLine(string trimmed) =>
+        trimmed.StartsWith("#+", StringComparison.Ordinal) && trimmed.IndexOf(':') is var colon and > 1
+        && trimmed[2..colon].Trim().ToUpperInvariant() is "CAPTION" or "NAME";
+
+    /// <summary>Whether a line starts something a caption can attach to: a table row or a link on its own.</summary>
+    private static bool IsCaptionTargetLine(string trimmed) =>
+        (trimmed.StartsWith('|') && trimmed.EndsWith('|'))
+        || (ParseOrgLink(trimmed, 0) is { } link && link.consumedTo == Encoding.UTF8.GetByteCount(trimmed));
+
+    /// <summary>The inside of a priority cookie: one uppercase letter, or an integer from 0 to 64.</summary>
+    private static bool IsPriorityCookie(string inner) =>
+        (inner.Length == 1 && char.IsAsciiLetterUpper(inner[0]))
+        || (inner.Length <= 2 && inner.All(char.IsAsciiDigit) && int.Parse(inner) <= 64);
+
+    private static int IndentWidth(string line) => line.Length - line.TrimStart().Length;
+
+    /// <summary>
+    /// Push consecutive fixed-width lines indented at least <paramref name="minIndent"/> as one example block,
+    /// without their <c>: </c>, and advance past them. Trailing empty lines add nothing and are dropped.
+    /// </summary>
+    private static void PushFixedWidthBlock(InternalDocumentBuilder b, List<string> lines, ref int i, int minIndent)
+    {
+        var content = new StringBuilder();
+        for (; i < lines.Count && IsFixedWidthLine(lines[i].Trim()) && IndentWidth(lines[i]) >= minIndent; i++)
+        {
+            string line = lines[i].TrimStart();
+            content.Append(line.StartsWith(": ", StringComparison.Ordinal) ? line[2..] : "").Append('\n');
+        }
+        string text = content.ToString().TrimEnd('\n');
+        if (text.Length != 0) b.PushCode(text, null, null, null);
     }
 
     private static bool IsOrgListItem(string line)
@@ -596,33 +648,24 @@ public sealed class OrgExtractor : IExtractor
 
     // ── inline markup ─────────────────────────────────────────────────────
 
-    private static (string url, string display, int consumedTo)? ParseOrgLink(string text, int start)
+    private static (string url, string display, int consumedTo)? ParseOrgLink(string text, int start) =>
+        text.StartsWith("[[", StringComparison.Ordinal) ? new LinkScan(Encoding.UTF8.GetBytes(text)).Parse(start) : null;
+
+    /// <summary>Reads <c>[[url][desc]]</c> and <c>[[url]]</c> links out of one text, front to back.</summary>
+    private sealed class LinkScan(byte[] text)
     {
-        byte[] b = Encoding.UTF8.GetBytes(text);
-        if (!SliceStartsWith(b, start, "[[")) return null;
-        int afterOpen = start + 2;
-        int descStart = FindSub(b, afterOpen, "][");
-        if (descStart >= 0)
+        private readonly MarkupHelpers.ForwardSearch _separators = new(text, "]["), _ends = new(text, "]]");
+        public readonly MarkupHelpers.ForwardSearch Opens = new(text, "[[");
+
+        public (string url, string display, int consumedTo)? Parse(int start)
         {
-            string url = Enc(b, afterOpen, descStart);
-            int descBegin = descStart + 2;
-            int close = FindSub(b, descBegin, "]]");
-            if (close >= 0)
-            {
-                string description = Enc(b, descBegin, close);
-                return (url, description, close + 2);
-            }
+            if (!SliceStartsWith(text, start, "[[")) return null;
+            int separator = _separators.At(start + 2);
+            int close = _ends.At(separator >= 0 ? separator + 2 : start + 2);
+            if (close < 0) return null;
+            string url = Enc(text, start + 2, separator >= 0 ? separator : close);
+            return (url, separator >= 0 ? Enc(text, separator + 2, close) : url, close + 2);
         }
-        else
-        {
-            int close = FindSub(b, afterOpen, "]]");
-            if (close >= 0)
-            {
-                string url = Enc(b, afterOpen, close);
-                return (url, url, close + 2);
-            }
-        }
-        return null;
     }
 
     /// <summary>
@@ -735,12 +778,15 @@ public sealed class OrgExtractor : IExtractor
         var outBuf = new Utf8Buf();
         var anns = new List<TextAnnotation>();
         int i = 0;
+        var links = new LinkScan(b);
+        // Per marker, the next closer found: openers only move forward, so it stays the answer until passed.
+        var closers = new Dictionary<byte, int>();
 
         while (i < len)
         {
             if (i + 1 < len && b[i] == (byte)'[' && b[i + 1] == (byte)'[')
             {
-                var link = ParseOrgLinkBytes(b, i);
+                var link = links.Parse(i);
                 if (link is not null)
                 {
                     uint start = outBuf.Len;
@@ -755,10 +801,11 @@ public sealed class OrgExtractor : IExtractor
             if (b[i] < 0x80 && IsOrgMarkupChar(b[i]))
             {
                 byte marker = b[i];
-                bool precededOk = i == 0 || IsAsciiWs(b[i - 1]) || b[i - 1] == (byte)'(' || b[i - 1] == (byte)'"';
+                bool precededOk = i == 0 || IsAsciiWs(b[i - 1]) || "-('\"{".Contains((char)b[i - 1]);
                 if (precededOk && i + 1 < len && !IsAsciiWs(b[i + 1]))
                 {
-                    int close = FindOrgMarkupClose(b, i + 1, marker);
+                    if (!closers.TryGetValue(marker, out int close) || (close >= 0 && close <= i + 1))
+                        closers[marker] = close = FindOrgMarkupClose(b, i + 1, marker);
                     if (close >= 0)
                     {
                         string inner = Enc(b, i + 1, close);
@@ -788,26 +835,6 @@ public sealed class OrgExtractor : IExtractor
         return (outBuf.ToString(), anns);
     }
 
-    private static (string url, string display, int consumedTo)? ParseOrgLinkBytes(byte[] b, int start)
-    {
-        if (!SliceStartsWith(b, start, "[[")) return null;
-        int afterOpen = start + 2;
-        int descStart = FindSub(b, afterOpen, "][");
-        if (descStart >= 0)
-        {
-            string url = Enc(b, afterOpen, descStart);
-            int descBegin = descStart + 2;
-            int close = FindSub(b, descBegin, "]]");
-            if (close >= 0) return (url, Enc(b, descBegin, close), close + 2);
-        }
-        else
-        {
-            int close = FindSub(b, afterOpen, "]]");
-            if (close >= 0) { string url = Enc(b, afterOpen, close); return (url, url, close + 2); }
-        }
-        return null;
-    }
-
     private static bool IsOrgMarkupChar(byte b) => b is (byte)'*' or (byte)'/' or (byte)'_' or (byte)'=' or (byte)'~' or (byte)'+';
 
     private static int FindOrgMarkupClose(byte[] bytes, int from, byte marker)
@@ -817,8 +844,8 @@ public sealed class OrgExtractor : IExtractor
         {
             if (bytes[j] == marker && j > from && !IsAsciiWs(bytes[j - 1]))
             {
-                if (j + 1 >= bytes.Length || IsAsciiWs(bytes[j + 1]) || bytes[j + 1] is (byte)'.' or (byte)',' or (byte)';'
-                    or (byte)':' or (byte)')' or (byte)']' or (byte)'"')
+                // The POST set of Org's `org-emphasis-regexp-components`.
+                if (j + 1 >= bytes.Length || IsAsciiWs(bytes[j + 1]) || "-.,:!?;'\")}\\[]".Contains((char)bytes[j + 1]))
                     return j;
             }
             j++;
@@ -836,17 +863,6 @@ public sealed class OrgExtractor : IExtractor
         if (at + m.Length > b.Length) return false;
         for (int k = 0; k < m.Length; k++) if (b[at + k] != m[k]) return false;
         return true;
-    }
-    private static int FindSub(byte[] b, int from, string s)
-    {
-        byte[] m = Encoding.ASCII.GetBytes(s);
-        for (int j = from; j + m.Length <= b.Length; j++)
-        {
-            bool ok = true;
-            for (int k = 0; k < m.Length; k++) if (b[j + k] != m[k]) { ok = false; break; }
-            if (ok) return j;
-        }
-        return -1;
     }
     private static int Utf8CharLen(byte[] b, int i)
     {

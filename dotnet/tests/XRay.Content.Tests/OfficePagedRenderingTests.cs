@@ -43,7 +43,7 @@ public sealed class OfficePagedRenderingTests
         Assert.Equal("1. one\n2. two", markdown[0]);
         Assert.StartsWith("3. three", markdown[1], StringComparison.Ordinal);
         Assert.Contains("   1. inner", markdown[1], StringComparison.Ordinal);
-        Assert.Equal("2. inner two\n\n4. four\n\n1. other", markdown[2]);
+        Assert.Equal("2. inner two\n\n<!-- end list -->\n\n4. four\n\n<!-- end list -->\n\n1. other", markdown[2]);
         Assert.Contains("<ol start=\"3\">", Pages(Build, OutputFormat.Html)[1], StringComparison.Ordinal);
     }
 

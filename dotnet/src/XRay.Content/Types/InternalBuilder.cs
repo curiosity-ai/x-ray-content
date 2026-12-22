@@ -98,6 +98,8 @@ public sealed class InternalDocumentBuilder
         return element;
     }
 
+    internal void AnnotateLastTable(List<TableCellAnnotation> annotations) => _doc.Tables[^1].CellAnnotations = annotations;
+
     public uint PushImage(string? description, ExtractedImage image, uint? page, BoundingBox? bbox)
     {
         uint imageIndex = _doc.PushImage(image);
@@ -173,6 +175,17 @@ public sealed class InternalDocumentBuilder
         return PushSimple(ElementKind.Admonition, title ?? kind, page, null, new(), attrs, null);
     }
 
+    /// <summary>
+    /// Give an admonition its body, in place of the label <see cref="PushAdmonition"/> stored as its text, and record
+    /// that it has one, so a body equal to the label is still a body. An empty body leaves the label.
+    /// </summary>
+    internal void SetAdmonitionBody(uint index, string text)
+    {
+        if (text.Length == 0) return;
+        SetText(index, text);
+        SetAttribute(index, InternalElement.AdmonitionBodyAttribute, "");
+    }
+
     public uint PushRawBlock(string format, string content, uint? page) =>
         PushSimple(ElementKind.RawBlock, content, page, null, new(), SingleAttr("format", format), null);
 
@@ -198,6 +211,10 @@ public sealed class InternalDocumentBuilder
         var attrs = label is null ? null : SingleAttr("label", label);
         PushContainerStart(ElementKind.GroupStart, page, attrs);
     }
+
+    /// <summary>Start one entry of a repeated collection, such as an item of a JSON array. Markdown separates
+    /// consecutive ones with a thematic break. Close it with <see cref="PushGroupEnd"/>.</summary>
+    internal void PushRecordStart() => PushGroupStart(InternalElement.RecordGroupLabel, null);
 
     public void PushGroupEnd() => PushContainerEnd(ElementKind.GroupEnd);
 

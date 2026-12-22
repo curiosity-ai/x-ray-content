@@ -19,6 +19,7 @@ public sealed class DocxExtractor : IExtractor
     public IEnumerable<string> SupportedMimeTypes => new[]
     {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/docx",
         "application/vnd.ms-word.document.macroEnabled.12",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
         "application/vnd.ms-word.template.macroEnabled.12",

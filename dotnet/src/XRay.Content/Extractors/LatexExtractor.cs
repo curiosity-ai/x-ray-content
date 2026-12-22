@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using XRay.Content.Core;
 using XRay.Content.Internal.Markup;
 using XRay.Content.Types;
@@ -42,12 +43,14 @@ public sealed class LatexExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string source = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string source = decoded.Text;
         bool inject = true;
         var metadata = ExtractMetadata(source);
         var doc = BuildInternalDocument(source, inject);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "latex", "LaTeX source");
         return doc;
     }
 
@@ -73,239 +76,21 @@ public sealed class LatexExtractor : IExtractor
 
     private static void ExtractMetadataFromLine(string line, Metadata meta, Dictionary<string, string> additional)
     {
-        if (line.StartsWith("\\title{"))
-        {
-            var t = ExtractBraced(line, "title");
-            if (t is not null && meta.Title is null) { meta.Title = t; additional["title"] = t; }
-        }
-        else if (line.StartsWith("\\author{"))
-        {
-            var a = ExtractBraced(line, "author");
-            if (a is not null && meta.CreatedBy is null) { meta.CreatedBy = a; additional["author"] = a; }
-        }
-        else if (line.StartsWith("\\date{"))
-        {
-            var d = ExtractBraced(line, "date");
-            if (d is not null && meta.CreatedAt is null) { meta.CreatedAt = d; additional["date"] = d; }
-        }
-    }
+        string? Read(string command) =>
+            LatexText.Argument(line, command) is { } raw && LatexText.Metadata(raw) is { Length: > 0 } value ? value : null;
 
-    // ── inline command stripping (byte-based) ────────────────────────────────
-
-    private static (string, List<TextAnnotation>) StripInlineCommands(string input)
-    {
-        byte[] b = Encoding.UTF8.GetBytes(input);
-        int len = b.Length;
-        var outBuf = new Utf8Buf();
-        var anns = new List<TextAnnotation>();
-        int pos = 0;
-
-        while (pos < len)
+        if (line.StartsWith("\\title{", StringComparison.Ordinal))
         {
-            Cancel.Every(pos, 0xFFF);
-            if (b[pos] == (byte)'\\')
-            {
-                var inlineCmd = TryParseInlineCommand(b, pos);
-                if (inlineCmd is not null)
-                {
-                    var (kind, cmdContent, newPos) = inlineCmd.Value;
-                    uint start = outBuf.Len;
-                    var (innerText, innerAnns) = StripInlineCommands(cmdContent);
-                    outBuf.Append(innerText);
-                    uint end = outBuf.Len;
-                    foreach (var ia in innerAnns)
-                        anns.Add(MarkupHelpers.Annotation(ia.Start + start, ia.End + start, ia.Kind));
-                    if (start < end) anns.Add(MarkupHelpers.Annotation(start, end, kind));
-                    pos += newPos;
-                    continue;
-                }
-                var special = TryParseSpecialCommand(b, pos);
-                if (special is not null)
-                {
-                    var (replacement, consumed) = special.Value;
-                    outBuf.Append(replacement);
-                    pos += consumed;
-                    continue;
-                }
-                var unknown = TrySkipUnknownCommand(b, pos);
-                if (unknown is not null)
-                {
-                    var (plain, consumed) = unknown.Value;
-                    if (plain.Length != 0)
-                    {
-                        var (innerText, innerAnns) = StripInlineCommands(plain);
-                        uint start = outBuf.Len;
-                        outBuf.Append(innerText);
-                        foreach (var ia in innerAnns)
-                            anns.Add(MarkupHelpers.Annotation(ia.Start + start, ia.End + start, ia.Kind));
-                    }
-                    pos += consumed;
-                    continue;
-                }
-                outBuf.AppendByte((byte)'\\');
-                pos += 1;
-            }
-            else if (b[pos] == (byte)'$')
-            {
-                outBuf.AppendByte((byte)'$');
-                pos += 1;
-                while (pos < len && b[pos] != (byte)'$')
-                {
-                    int cl = Utf8CharLen(b, pos);
-                    outBuf.Append(Enc(b, pos, pos + cl));
-                    pos += cl;
-                }
-                if (pos < len) { outBuf.AppendByte((byte)'$'); pos += 1; }
-            }
-            else if (b[pos] == (byte)'-' && pos + 2 < len && b[pos + 1] == (byte)'-' && b[pos + 2] == (byte)'-') { outBuf.Append("—"); pos += 3; }
-            else if (b[pos] == (byte)'-' && pos + 1 < len && b[pos + 1] == (byte)'-') { outBuf.Append("–"); pos += 2; }
-            else if (b[pos] == (byte)'`' && pos + 1 < len && b[pos + 1] == (byte)'`') { outBuf.Append("“"); pos += 2; }
-            else if (b[pos] == (byte)'\'' && pos + 1 < len && b[pos + 1] == (byte)'\'') { outBuf.Append("”"); pos += 2; }
-            else if (b[pos] == (byte)'`') { outBuf.Append("‘"); pos += 1; }
-            else if (b[pos] == (byte)'\'') { outBuf.Append("’"); pos += 1; }
-            else { int cl = Utf8CharLen(b, pos); outBuf.Append(Enc(b, pos, pos + cl)); pos += cl; }
+            if (meta.Title is null && Read("title") is { } title) meta.Title = additional["title"] = title;
         }
-        return (outBuf.ToString(), anns);
-    }
-
-    private static (AnnotationKind, string, int)? TryParseInlineCommand(byte[] b, int pos)
-    {
-        string tail = Enc(b, pos, b.Length);
-        (string prefix, AnnotationKind kind)[] commands =
+        else if (line.StartsWith("\\author{", StringComparison.Ordinal))
         {
-            ("\\textbf{", MarkupHelpers.Bold), ("\\emph{", MarkupHelpers.Italic), ("\\textit{", MarkupHelpers.Italic),
-            ("\\underline{", MarkupHelpers.Underline), ("\\texttt{", MarkupHelpers.Code),
-        };
-        foreach (var (prefix, kind) in commands)
-        {
-            if (tail.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                var braced = ReadBraced(tail.Substring(prefix.Length));
-                if (braced is not null) return (kind, braced.Value.content, prefix.Length + braced.Value.consumed);
-            }
+            if (meta.CreatedBy is null && Read("author") is { } author) meta.CreatedBy = additional["author"] = author;
         }
-        if (tail.StartsWith("\\href{", StringComparison.Ordinal))
+        else if (line.StartsWith("\\date{", StringComparison.Ordinal))
         {
-            string afterHref = tail.Substring("\\href{".Length);
-            var url = ReadBraced(afterHref);
-            if (url is not null)
-            {
-                string afterUrl = afterHref.Substring(url.Value.consumed);
-                if (afterUrl.StartsWith('{'))
-                {
-                    var linkText = ReadBraced(afterUrl.Substring(1));
-                    if (linkText is not null)
-                    {
-                        int total = "\\href{".Length + url.Value.consumed + 1 + linkText.Value.consumed;
-                        return (MarkupHelpers.Link(url.Value.content, null), linkText.Value.content, total);
-                    }
-                }
-            }
+            if (meta.CreatedAt is null && Read("date") is { } date) meta.CreatedAt = additional["date"] = date;
         }
-        if (tail.StartsWith("\\url{", StringComparison.Ordinal))
-        {
-            var url = ReadBraced(tail.Substring("\\url{".Length));
-            if (url is not null)
-            {
-                int total = "\\url{".Length + url.Value.consumed;
-                return (MarkupHelpers.Link(url.Value.content, null), url.Value.content, total);
-            }
-        }
-        if (tail.StartsWith("\\verb", StringComparison.Ordinal))
-        {
-            string afterVerb = tail.Substring("\\verb".Length);
-            if (afterVerb.Length > 0)
-            {
-                char delim = afterVerb[0];
-                if (!char.IsLetter(delim) && delim != '{')
-                {
-                    int delimLen = Encoding.UTF8.GetByteCount(delim.ToString());
-                    string afterDelim = afterVerb.Substring(1);
-                    int endPos = afterDelim.IndexOf(delim);
-                    if (endPos >= 0)
-                    {
-                        string cont = afterDelim.Substring(0, endPos);
-                        int total = "\\verb".Length + delimLen + Encoding.UTF8.GetByteCount(afterDelim.Substring(0, endPos)) + delimLen;
-                        return (MarkupHelpers.Code, cont, total);
-                    }
-                }
-            }
-        }
-        return null;
-    }
-
-    private static (string, int)? TryParseSpecialCommand(byte[] b, int pos)
-    {
-        string tail = Enc(b, pos, b.Length);
-        (string, string)[] braced =
-        {
-            ("\\textgreater{}", ">"), ("\\textless{}", "<"), ("\\textbackslash{}", "\\"), ("\\ldots{}", "…"),
-            ("\\textendash{}", "–"), ("\\textemdash{}", "—"), ("\\textasciitilde{}", "~"),
-            ("\\textasciicircum{}", "^"), ("\\textbar{}", "|"),
-        };
-        foreach (var (prefix, rep) in braced) if (tail.StartsWith(prefix, StringComparison.Ordinal)) return (rep, prefix.Length);
-        (string, string)[] simple =
-        {
-            ("\\ldots", "…"), ("\\dots", "…"), ("\\&", "&"), ("\\#", "#"), ("\\_", "_"), ("\\{", "{"),
-            ("\\}", "}"), ("\\%", "%"), ("\\$", "$"), ("\\\\", "\n"), ("\\,", " "), ("\\;", " "), ("\\!", ""),
-            ("\\~", "~"), ("\\^{}", "^"),
-        };
-        foreach (var (prefix, rep) in simple) if (tail.StartsWith(prefix, StringComparison.Ordinal)) return (rep, prefix.Length);
-        if (tail.StartsWith("\\ensuremath{", StringComparison.Ordinal))
-        {
-            var c = ReadBraced(tail.Substring("\\ensuremath{".Length));
-            if (c is not null) return (c.Value.content, "\\ensuremath{".Length + c.Value.consumed);
-        }
-        return null;
-    }
-
-    private static (string, int)? TrySkipUnknownCommand(byte[] b, int pos)
-    {
-        string tail = Enc(b, pos, b.Length);
-        if (!tail.StartsWith('\\')) return null;
-        string afterBackslash = tail.Substring(1);
-        int cmdEnd = 0;
-        while (cmdEnd < afterBackslash.Length && char.IsLetter(afterBackslash[cmdEnd])) cmdEnd++;
-        if (cmdEnd == 0) return null;
-        int totalCmd = 1 + cmdEnd;
-        string rest = tail.Substring(totalCmd);
-        int consumed = totalCmd;
-        if (rest.StartsWith('['))
-        {
-            int bracketEnd = rest.IndexOf(']');
-            if (bracketEnd >= 0) { consumed += bracketEnd + 1; rest = tail.Substring(consumed); }
-        }
-        if (rest.StartsWith('{'))
-        {
-            var braced = ReadBraced(rest.Substring(1));
-            if (braced is not null) { consumed += 1 + braced.Value.consumed; return (braced.Value.content, consumed); }
-        }
-        return ("", consumed);
-    }
-
-    // Read braced content: `input` starts just after the opening '{'. Returns content and
-    // byte count consumed (including the closing '}').
-    private static (string content, int consumed)? ReadBraced(string input)
-    {
-        byte[] b = Encoding.UTF8.GetBytes(input);
-        int depth = 1;
-        var content = new Utf8Buf();
-        int pos = 0;
-        while (pos < b.Length)
-        {
-            int cl = Utf8CharLen(b, pos);
-            byte c = b[pos];
-            if (cl == 1 && c == (byte)'{') { depth++; content.AppendByte(c); }
-            else if (cl == 1 && c == (byte)'}')
-            {
-                depth--;
-                if (depth == 0) return (content.ToString(), pos + cl);
-                content.AppendByte(c);
-            }
-            else content.Append(Enc(b, pos, pos + cl));
-            pos += cl;
-        }
-        return null;
     }
 
     private static string? ExtractIncludegraphicsPath(string line)
@@ -330,14 +115,7 @@ public sealed class LatexExtractor : IExtractor
         return path.Length == 0 ? null : path;
     }
 
-    private static string? ExtractCaption(string content)
-    {
-        const string prefix = "\\caption{";
-        int start = content.IndexOf(prefix, StringComparison.Ordinal);
-        if (start < 0) return null;
-        var braced = ReadBraced(content.Substring(start + prefix.Length));
-        return braced?.content;
-    }
+    private static string? ExtractCaption(string content) => LatexText.Argument(content, "caption");
 
     // ── build ───────────────────────────────────────────────────────────────
 
@@ -353,8 +131,7 @@ public sealed class LatexExtractor : IExtractor
         var metaEntries = new List<(string, string)>();
         foreach (var cmd in new[] { "title", "author", "date" })
         {
-            var v = ExtractBraced(source, cmd);
-            if (v is not null && v.Length != 0) metaEntries.Add((cmd, v));
+            if (LatexText.Argument(source, cmd) is { } raw && LatexText.Metadata(raw) is { Length: > 0 } value) metaEntries.Add((cmd, value));
         }
         if (metaEntries.Count > 0) b.PushMetadataBlock(metaEntries, null);
 
@@ -369,7 +146,8 @@ public sealed class LatexExtractor : IExtractor
 
             if ((trimmed.Contains("\\begin{") || trimmed.Contains("\\begin {")) && ExtractEnvName(trimmed) is string envName)
             {
-                if (HandleEnvironment(b, lines, ref i, trimmed, envName, headingMap, inject)) continue;
+                HandleEnvironment(b, lines, ref i, trimmed, envName, headingMap, inject, 0);
+                continue;
             }
 
             ProcessContentLine(trimmed, lines, ref i, b, headingMap, inject);
@@ -378,8 +156,8 @@ public sealed class LatexExtractor : IExtractor
         return b.Build();
     }
 
-    private static bool HandleEnvironment(InternalDocumentBuilder b, List<string> lines, ref int i, string trimmed,
-        string envName, Dictionary<string, byte> headingMap, bool inject)
+    private static void HandleEnvironment(InternalDocumentBuilder b, List<string> lines, ref int i, string trimmed,
+        string envName, Dictionary<string, byte> headingMap, bool inject, int depth)
     {
         switch (envName)
         {
@@ -388,9 +166,9 @@ public sealed class LatexExtractor : IExtractor
                 bool ordered = envName == "enumerate";
                 var (envContent, newI) = CollectEnvironment(lines, i, envName);
                 b.PushList(ordered);
-                BuildListItems(b, envContent, ordered);
+                BuildListItems(b, envContent, ordered, 0);
                 b.EndList();
-                i = newI; return true;
+                i = newI; return;
             }
             // `longtable`, `tabularx` and `tabulary` hold the same `&`-separated cells as
             // `tabular`; only their preamble differs, and that is dropped either way.
@@ -410,9 +188,9 @@ public sealed class LatexExtractor : IExtractor
                         b.PushRelationship(capIdx, RelationshipTarget.FromIndex(idx), RelationshipKind.Caption);
                     }
                 }
-                i = newI; return true;
+                i = newI; return;
             }
-            case "table":
+            case "table" when depth == 0:
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, "table");
                 var caption = ExtractCaption(envContent);
@@ -440,9 +218,9 @@ public sealed class LatexExtractor : IExtractor
                         }
                     }
                 }
-                i = newI; return true;
+                i = newI; return;
             }
-            case "figure":
+            case "figure" when depth == 0:
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, "figure");
                 var caption = ExtractCaption(envContent);
@@ -462,7 +240,10 @@ public sealed class LatexExtractor : IExtractor
                         }
                     }
                 }
-                i = newI; return true;
+                else
+                    b.AddWarning(Warning("A figure environment without \\includegraphics was skipped; "
+                        + "its body and caption are missing from the extracted text"));
+                i = newI; return;
             }
             case "equation": case "equation*": case "align": case "align*": case "gather": case "gather*":
             case "multline": case "multline*": case "eqnarray": case "eqnarray*": case "math": case "displaymath":
@@ -473,24 +254,24 @@ public sealed class LatexExtractor : IExtractor
                 uint idx = b.PushFormula(formula, null, null);
                 var lbl = ExtractLabel(envContent);
                 if (lbl is not null) b.SetAnchor(idx, lbl);
-                i = newI; return true;
+                i = newI; return;
             }
             case "lstlisting": case "verbatim": case "minted": case "Verbatim":
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, envName);
                 string? language = (envName == "lstlisting" || envName == "minted") ? ExtractCodeLanguage(trimmed) : null;
                 b.PushCode(envContent.Trim(), language, null, null);
-                i = newI; return true;
+                i = newI; return;
             }
             case "quote": case "quotation":
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, envName);
                 b.PushQuoteStart();
-                BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject);
+                BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject, depth + 1);
                 b.PushQuoteEnd();
-                i = newI; return true;
+                i = newI; return;
             }
-            case "obeylines":
+            case "obeylines" when depth == 0:
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, envName);
                 foreach (var line in MarkupHelpers.Lines(envContent))
@@ -498,103 +279,46 @@ public sealed class LatexExtractor : IExtractor
                     string lt = line.Trim();
                     if (lt.Length != 0)
                     {
-                        var (text, annotations) = StripInlineCommands(lt);
+                        var (text, annotations) = LatexText.Strip(lt);
                         if (text.Length != 0) b.PushParagraph(text, annotations, null, null);
                     }
                 }
-                i = newI; return true;
+                i = newI; return;
             }
             case "center":
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, "center");
                 string ct = envContent.Trim();
                 if (ct.StartsWith("\\rule{") || ct.StartsWith("\\rule ")) b.PushParagraph("---", new(), null, null);
-                else BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject);
-                i = newI; return true;
+                else BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject, depth + 1);
+                i = newI; return;
             }
             default:
             {
                 var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject);
-                i = newI; return true;
+                BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject, depth + 1);
+                i = newI; return;
             }
         }
     }
 
-    private static void BuildBody(InternalDocumentBuilder b, List<string> lines, Dictionary<string, byte> headingMap, bool inject)
+    /// <summary>How deep environments nest; the markers of deeper ones are passed over and their lines kept.</summary>
+    private const int MaxEnvironmentDepth = 50;
+
+    private static void BuildBody(InternalDocumentBuilder b, List<string> lines, Dictionary<string, byte> headingMap, bool inject, int depth)
     {
         int i = 0;
         while (i < lines.Count)
         {
             string trimmed = lines[i].Trim();
-            if ((trimmed.Contains("\\begin{") || trimmed.Contains("\\begin {")) && ExtractEnvName(trimmed) is string envName)
+            if ((trimmed.Contains("\\begin{") || trimmed.Contains("\\begin {")) && ExtractEnvName(trimmed) is { } envName)
             {
-                // In body, the Rust code omits table/figure handling; emulate its subset.
-                switch (envName)
-                {
-                    case "itemize": case "enumerate": case "description":
-                    {
-                        bool ordered = envName == "enumerate";
-                        var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                        b.PushList(ordered); BuildListItems(b, envContent, ordered); b.EndList();
-                        i = newI; continue;
-                    }
-                    case "tabular": case "longtable": case "tabularx": case "tabulary":
-                    {
-                        var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                        var cells = ParseTabularCells(envContent);
-                        if (cells.Count > 0)
-                        {
-                            var caption = ExtractCaption(envContent);
-                            var label = ExtractLabel(envContent);
-                            uint idx = b.PushTableFromCells(cells, null, null);
-                            if (label is not null) b.SetAnchor(idx, label);
-                            if (caption is not null)
-                            {
-                                uint capIdx = b.PushParagraph(caption, new(), null, null);
-                                b.PushRelationship(capIdx, RelationshipTarget.FromIndex(idx), RelationshipKind.Caption);
-                            }
-                        }
-                        i = newI; continue;
-                    }
-                    case "equation": case "equation*": case "align": case "align*": case "gather": case "gather*":
-                    case "multline": case "multline*": case "eqnarray": case "eqnarray*": case "math": case "displaymath":
-                    case "flalign": case "flalign*": case "cases":
-                    {
-                        var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                        b.PushFormula($"\\begin{{{envName}}}\n{envContent}\\end{{{envName}}}", null, null);
-                        i = newI; continue;
-                    }
-                    case "lstlisting": case "verbatim": case "minted": case "Verbatim":
-                    {
-                        var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                        string? language = (envName == "lstlisting" || envName == "minted") ? ExtractCodeLanguage(trimmed) : null;
-                        b.PushCode(envContent.Trim(), language, null, null);
-                        i = newI; continue;
-                    }
-                    case "quote": case "quotation":
-                    {
-                        var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                        b.PushQuoteStart(); BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject); b.PushQuoteEnd();
-                        i = newI; continue;
-                    }
-                    case "center":
-                    {
-                        var (envContent, newI) = CollectEnvironment(lines, i, "center");
-                        string ct = envContent.Trim();
-                        if (ct.StartsWith("\\rule{") || ct.StartsWith("\\rule ")) b.PushParagraph("---", new(), null, null);
-                        else BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject);
-                        i = newI; continue;
-                    }
-                    default:
-                    {
-                        var (envContent, newI) = CollectEnvironment(lines, i, envName);
-                        BuildBody(b, MarkupHelpers.Lines(envContent), headingMap, inject);
-                        i = newI; continue;
-                    }
-                }
+                if (depth < MaxEnvironmentDepth) HandleEnvironment(b, lines, ref i, trimmed, envName, headingMap, inject, depth);
+                else i++;
+                continue;
             }
-            ProcessContentLine(trimmed, lines, ref i, b, headingMap, inject);
+            if (depth < MaxEnvironmentDepth || !trimmed.StartsWith("\\end{", StringComparison.Ordinal))
+                ProcessContentLine(trimmed, lines, ref i, b, headingMap, inject);
             i++;
         }
     }
@@ -608,155 +332,206 @@ public sealed class LatexExtractor : IExtractor
         return SkipCommands.Contains(after.Substring(0, cmdEnd));
     }
 
+    /// <summary>How many lines a heading's title may run over.</summary>
+    private const int MaxHeadingLines = 100;
+
+    /// <summary>A heading's source, over as many lines as its braces stay open, and its last line.</summary>
+    private static (string Source, int End)? CollectHeading(string first, List<string> lines, int start, string command)
+    {
+        int opening = first.IndexOf("\\" + command, StringComparison.Ordinal) + 1 + command.Length;
+        if (opening < first.Length && first[opening] == '[')
+        {
+            int bracket = first.IndexOf(']', opening);
+            if (bracket < 0) return null;
+            opening = bracket + 1;
+        }
+        if (opening >= first.Length || first[opening] != '{') return null;
+
+        var source = new StringBuilder(first);
+        int depth = 0;
+        string part = first[opening..];
+        for (int line = start; ;)
+        {
+            foreach (char c in part)
+                if (c == '{') depth++;
+                else if (c == '}' && --depth <= 0) return (source.ToString(), line);
+            if (++line >= lines.Count || line - start > MaxHeadingLines) return null;
+            part = lines[line].Trim();
+            source.Append(' ').Append(part);
+        }
+    }
+
+    /// <summary>
+    /// A paragraph: source lines up to a blank one, or one that opens a block, are one paragraph, and a comment
+    /// takes its line break with it (<c>join_paragraph_lines</c>).
+    /// </summary>
+    private static string JoinParagraph(string first, List<string> lines, ref int i, Dictionary<string, byte> headingMap)
+    {
+        var text = new StringBuilder();
+        var comments = new LatexText.Comments();
+        bool glued = comments.Append(text, first);
+        while (i + 1 < lines.Count)
+        {
+            string next = lines[i + 1].Trim();
+            if (next.StartsWith('%')) { i++; continue; }
+            if (next.Length == 0 || next.Contains("\\bye") || next.Contains("\\end{document}") || StartsBlock(next, headingMap)) break;
+            if (!glued) text.Append(' ');
+            glued = comments.Append(text, next);
+            i++;
+        }
+        return text.ToString();
+    }
+
+    private static bool StartsBlock(string line, Dictionary<string, byte> headingMap)
+    {
+        if (line.StartsWith("\\[", StringComparison.Ordinal) || line.StartsWith("$$", StringComparison.Ordinal) || IsSkipCommand(line)) return true;
+        if (!line.StartsWith('\\')) return false;
+        int end = 1;
+        while (end < line.Length && (char.IsAsciiLetter(line[end]) || line[end] == '*')) end++;
+        string command = line[1..end].TrimEnd('*');
+        return command is "begin" or "end" or "item" or "includegraphics" or "par" || headingMap.ContainsKey(command);
+    }
+
+    private static readonly Regex InputRe = new(@"^\\(input|include)(?!\p{L})\s*(?:\{([^}]*)|(.*))", RegexOptions.CultureInvariant);
+
+    private static ProcessingWarning Warning(string message) => new() { Source = "latex", Message = message };
+
+    private static void PushLinks(InternalDocumentBuilder b, string text, List<TextAnnotation> annotations)
+    {
+        byte[]? bytes = null;
+        foreach (var annotation in annotations)
+        {
+            if (annotation.Kind.Which != AnnotationKind.Tag.Link || string.IsNullOrEmpty(annotation.Kind.Url)) continue;
+            bytes ??= Encoding.UTF8.GetBytes(text);
+            string? label = annotation.End <= (uint)bytes.Length && annotation.Start <= annotation.End
+                ? Encoding.UTF8.GetString(bytes, (int)annotation.Start, (int)(annotation.End - annotation.Start)) : null;
+            b.PushUri(MarkupHelpers.Hyperlink(annotation.Kind.Url!, label));
+        }
+    }
+
     private static void ProcessContentLine(string trimmed, List<string> lines, ref int i, InternalDocumentBuilder b,
         Dictionary<string, byte> headingMap, bool inject)
     {
         if (trimmed.Length == 0 || trimmed.StartsWith('%')) return;
+
+        if (InputRe.Match(trimmed) is { Success: true } input && (input.Groups[2].Value + input.Groups[3].Value).Trim() is { Length: > 0 } target)
+        {
+            b.AddWarning(Warning($"\\{input.Groups[1].Value}{{{target}}} references an external file that was not read; "
+                + "its content is missing from the extracted text"));
+            return;
+        }
         if (IsSkipCommand(trimmed)) return;
 
         if (trimmed.StartsWith('\\'))
         {
-            string afterBackslash = trimmed.Substring(1);
-            int cmdEnd = 0;
-            while (cmdEnd < afterBackslash.Length && afterBackslash[cmdEnd] != '{' && afterBackslash[cmdEnd] != '[' && !char.IsWhiteSpace(afterBackslash[cmdEnd])) cmdEnd++;
-            string cmdName = afterBackslash.Substring(0, cmdEnd);
-            if (headingMap.TryGetValue(cmdName, out byte level))
+            int nameEnd = 1;
+            while (nameEnd < trimmed.Length && trimmed[nameEnd] is not ('{' or '[') && !char.IsWhiteSpace(trimmed[nameEnd])) nameEnd++;
+            string command = trimmed[1..nameEnd];
+            if (headingMap.TryGetValue(command, out byte level)
+                && trimmed.AsSpan(nameEnd).TrimStart() is { Length: > 0 } rest && rest[0] is '{' or '['
+                && CollectHeading(trimmed, lines, i, command) is { } heading)
             {
-                string rest = afterBackslash.Substring(cmdEnd).TrimStart();
-                if (rest.StartsWith('{') || rest.StartsWith('['))
+                if (ExtractHeadingTitle(heading.Source, command) is { } title)
                 {
-                    var title = ExtractHeadingTitle(trimmed, cmdName);
-                    if (title is not null)
-                    {
-                        var (titleText, titleAnns) = StripInlineCommands(title);
-                        uint idx = b.PushHeading(level, titleText, null, null);
-                        byte[] tb = Encoding.UTF8.GetBytes(titleText);
-                        foreach (var ann in titleAnns)
-                        {
-                            if (ann.Kind.Which == AnnotationKind.Tag.Link && !string.IsNullOrEmpty(ann.Kind.Url))
-                            {
-                                string? label = ann.End <= (uint)tb.Length && ann.Start <= ann.End
-                                    ? Encoding.UTF8.GetString(tb, (int)ann.Start, (int)(ann.End - ann.Start)) : null;
-                                b.PushUri(MarkupHelpers.Hyperlink(ann.Kind.Url!, label));
-                            }
-                        }
-                        var lbl = ExtractLabel(trimmed);
-                        if (lbl is not null) b.SetAnchor(idx, lbl);
-                    }
-                    return;
+                    var (titleText, titleAnnotations) = LatexText.Strip(title);
+                    uint headingIndex = b.PushHeading(level, titleText, null, null);
+                    PushLinks(b, titleText, titleAnnotations);
+                    if (ExtractLabel(heading.Source) is { } headingLabel) b.SetAnchor(headingIndex, headingLabel);
+                    i = heading.End;
                 }
+                return;
             }
         }
 
-        if (trimmed.Contains("\\includegraphics") && ExtractIncludegraphicsPath(trimmed) is string path)
+        if (trimmed.Contains("\\includegraphics") && ExtractIncludegraphicsPath(trimmed) is { } path)
         {
             b.PushUri(MarkupHelpers.Image(path, null));
             if (inject) b.PushParagraph($"[image: {path}]", new(), null, null);
             return;
         }
 
-        ExtractRefs(trimmed, b, "\\ref{", RelationshipKind.CrossReference);
-        ExtractRefs(trimmed, b, "\\cite{", RelationshipKind.CitationReference);
-
-        if (trimmed.StartsWith("\\["))
+        if (trimmed.StartsWith("\\[", StringComparison.Ordinal))
         {
-            string mathContent = trimmed;
+            var math = new StringBuilder(trimmed);
             if (!trimmed.Contains("\\]"))
             {
                 i++;
                 while (i < lines.Count)
                 {
-                    mathContent += "\n" + lines[i];
-                    if (lines[i].Trim().Contains("\\]")) break;
+                    math.Append('\n').Append(lines[i]);
+                    if (lines[i].Contains("\\]")) break;
                     i++;
                 }
             }
-            string formula = TrimEndStr(TrimStartStr(mathContent, "\\["), "\\]").Trim();
-            if (formula.Length != 0) b.PushFormula(formula, null, null);
+            string formula = TrimEndStr(TrimStartStr(math.ToString(), "\\["), "\\]").Trim();
+            if (formula.Length != 0) ExtractRefs(math.ToString(), b.PushFormula(formula, null, null), b);
             return;
         }
 
-        string lineText = trimmed;
-        while (true)
-        {
-            int fnStart = lineText.IndexOf("\\footnote{", StringComparison.Ordinal);
-            if (fnStart < 0) break;
-            string after = lineText.Substring(fnStart + "\\footnote{".Length);
-            var braced = ReadBraced(after);
-            if (braced is not null)
-            {
-                string fnStripped = CleanText(braced.Value.content);
-                if (fnStripped.Length != 0)
-                {
-                    string fnKey = "fn:" + new string(fnStripped.Take(20).ToArray());
-                    b.PushFootnoteRef(fnStripped, fnKey, null);
-                    b.PushFootnoteDefinition(fnStripped, fnKey, null);
-                }
-                int end = fnStart + "\\footnote{".Length + braced.Value.consumed;
-                lineText = lineText.Substring(0, fnStart) + lineText.Substring(end);
-            }
-            else break;
-        }
+        string line = JoinParagraph(trimmed, lines, ref i, headingMap);
 
-        lineText = lineText.Trim();
-        if (lineText.Length != 0)
+        // Notes follow their paragraph: a reference is written at the end of the block before it.
+        var notes = new List<(string Text, string Key, string Source)>();
+        var body = new StringBuilder();
+        int from = 0;
+        while (line.IndexOf(FootnoteCommand, from, StringComparison.Ordinal) is var at and >= 0)
         {
-            var (text, annotations) = StripInlineCommands(lineText);
+            int start = at + FootnoteCommand.Length, end = LatexText.ClosingBrace(line, start);
+            if (end < 0) break;
+            string source = line[start..end], note = LatexText.Clean(source);
+            if (note.Length != 0) notes.Add((note, "fn:" + string.Concat(note.EnumerateRunes().Take(20)), source));
+            body.Append(line, from, at - from);
+            from = end + 1;
+        }
+        line = body.Append(line, from, line.Length - from).ToString().Trim();
+
+        if (line.Length != 0)
+        {
+            var (text, annotations) = LatexText.Strip(line);
             text = text.Trim();
             if (text.Length != 0)
             {
-                byte[] tb = Encoding.UTF8.GetBytes(text);
-                foreach (var ann in annotations)
-                {
-                    if (ann.Kind.Which == AnnotationKind.Tag.Link && !string.IsNullOrEmpty(ann.Kind.Url))
-                    {
-                        string? label = ann.End <= (uint)tb.Length && ann.Start <= ann.End
-                            ? Encoding.UTF8.GetString(tb, (int)ann.Start, (int)(ann.End - ann.Start)) : null;
-                        b.PushUri(MarkupHelpers.Hyperlink(ann.Kind.Url!, label));
-                    }
-                }
+                PushLinks(b, text, annotations);
                 uint idx = b.PushParagraph(text, annotations, null, null);
-                var lbl = ExtractLabel(lineText);
-                if (lbl is not null) b.SetAnchor(idx, lbl);
+                if (ExtractLabel(line) is { } label) b.SetAnchor(idx, label);
+                ExtractRefs(line, idx, b);
             }
         }
-    }
 
-    private static string? ExtractLabel(string text)
-    {
-        const string prefix = "\\label{";
-        int start = text.IndexOf(prefix, StringComparison.Ordinal);
-        if (start < 0) return null;
-        var braced = ReadBraced(text.Substring(start + prefix.Length));
-        return braced?.content;
-    }
-
-    private static void ExtractRefs(string text, InternalDocumentBuilder b, string prefix, RelationshipKind kind)
-    {
-        int searchFrom = 0;
-        while (true)
+        foreach (var (note, key, source) in notes)
         {
-            int pos = text.IndexOf(prefix, searchFrom, StringComparison.Ordinal);
-            if (pos < 0) break;
-            string after = text.Substring(pos + prefix.Length);
-            var braced = ReadBraced(after);
-            if (braced is not null)
-            {
-                foreach (var k in braced.Value.content.Split(',').Select(s => s.Trim()))
-                {
-                    if (k.Length != 0)
-                    {
-                        uint idx = b.PushParagraph($"[{k}]", new(), null, null);
-                        b.PushRelationship(idx, RelationshipTarget.FromKey(k), kind);
-                    }
-                }
-                searchFrom = pos + prefix.Length + braced.Value.consumed;
-            }
-            else break;
+            b.PushFootnoteRef(note, key, null);
+            ExtractRefs(source, b.PushFootnoteDefinition(note, key, null), b);
         }
     }
 
-    private static void BuildListItems(InternalDocumentBuilder b, string content, bool ordered)
+    private const string FootnoteCommand = "\\footnote{";
+
+    private static string? ExtractLabel(string text) => LatexText.Argument(text, "label");
+
+    /// <summary>Relates an element to every <c>\ref</c> and <c>\cite</c> key in its source.</summary>
+    private static void ExtractRefs(string text, uint source, InternalDocumentBuilder b)
+    {
+        foreach (var (prefix, kind) in ReferenceCommands)
+        {
+            int from = 0;
+            while (text.IndexOf(prefix, from, StringComparison.Ordinal) is var pos and >= 0)
+            {
+                int start = pos + prefix.Length, end = LatexText.ClosingBrace(text, start);
+                if (end < 0) break;
+                foreach (string key in text[start..end].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                    b.PushRelationship(source, RelationshipTarget.FromKey(key), kind);
+                from = end + 1;
+            }
+        }
+    }
+
+    private static readonly (string, RelationshipKind)[] ReferenceCommands =
+    {
+        ("\\ref{", RelationshipKind.CrossReference), ("\\cite{", RelationshipKind.CitationReference),
+    };
+
+    private static void BuildListItems(InternalDocumentBuilder b, string content, bool ordered, int depth)
     {
         var allLines = MarkupHelpers.Lines(content);
         int i = 0;
@@ -764,12 +539,12 @@ public sealed class LatexExtractor : IExtractor
         {
             string trimmed = allLines[i].Trim();
             if ((trimmed.Contains("\\begin{itemize}") || trimmed.Contains("\\begin{enumerate}") || trimmed.Contains("\\begin{description}"))
-                && ExtractEnvName(trimmed) is string envName)
+                && depth < MaxEnvironmentDepth && ExtractEnvName(trimmed) is string envName)
             {
                 bool nestedOrdered = envName == "enumerate";
                 var (envContent, newI) = CollectEnvironment(allLines, i, envName);
                 b.PushList(nestedOrdered);
-                BuildListItems(b, envContent, nestedOrdered);
+                BuildListItems(b, envContent, nestedOrdered, depth + 1);
                 b.EndList();
                 i = newI; continue;
             }
@@ -803,7 +578,7 @@ public sealed class LatexExtractor : IExtractor
                 string text = string.Join(" ", itemParts);
                 if (text.Length != 0)
                 {
-                    var (stripped, annotations) = StripInlineCommands(text);
+                    var (stripped, annotations) = LatexText.Strip(text);
                     stripped = stripped.Trim();
                     if (stripped.Length != 0) b.PushListItem(stripped, ordered, annotations, null, null);
                 }
@@ -877,23 +652,6 @@ public sealed class LatexExtractor : IExtractor
 
     // ── utilities (from latex/utilities.rs) ─────────────────────────────────
 
-    private static string? ExtractBraced(string text, string command)
-    {
-        string pattern = $"\\{command}{{";
-        int start = text.IndexOf(pattern, StringComparison.Ordinal);
-        if (start < 0) return null;
-        string after = text.Substring(start + pattern.Length);
-        int depth = 1;
-        var content = new StringBuilder();
-        foreach (char ch in after)
-        {
-            if (ch == '{') { depth++; content.Append(ch); }
-            else if (ch == '}') { depth--; if (depth == 0) return CleanText(content.ToString()); content.Append(ch); }
-            else content.Append(ch);
-        }
-        return null;
-    }
-
     private static string? ExtractEnvName(string line)
     {
         int start = line.IndexOf("\\begin{", StringComparison.Ordinal);
@@ -906,10 +664,6 @@ public sealed class LatexExtractor : IExtractor
         if (end < 0) return null;
         return after.Substring(0, end);
     }
-
-    private static string CleanText(string text) => text
-        .Replace("\\\\", "\n").Replace("\\&", "&").Replace("\\#", "#").Replace("\\_", "_")
-        .Replace("\\{", "{").Replace("\\}", "}").Replace("\\%", "%").Trim();
 
     private static (string, int) CollectEnvironment(List<string> lines, int startIdx, string envName)
     {
@@ -972,24 +726,14 @@ public sealed class LatexExtractor : IExtractor
         foreach (char ch in content)
         {
             if (ch == '{') { depth++; result.Append(ch); }
-            else if (ch == '}') { depth--; if (depth == 0) return CleanText(result.ToString()); result.Append(ch); }
+            else if (ch == '}') { depth--; if (depth == 0) return LatexText.Clean(result.ToString()); result.Append(ch); }
             else result.Append(ch);
         }
         return null;
     }
 
-    // ── byte helpers ──────────────────────────────────────────────────────
+    // ── string helpers ──────────────────────────────────────────────────────
 
-    private static string Enc(byte[] b, int s, int e) => Encoding.UTF8.GetString(b, s, e - s);
-    private static int Utf8CharLen(byte[] b, int i)
-    {
-        byte c = b[i];
-        if (c < 0x80) return 1;
-        if ((c & 0xE0) == 0xC0) return 2;
-        if ((c & 0xF0) == 0xE0) return 3;
-        if ((c & 0xF8) == 0xF0) return 4;
-        return 1;
-    }
     private static string TrimStartStr(string s, string prefix)
     {
         while (s.StartsWith(prefix, StringComparison.Ordinal)) s = s.Substring(prefix.Length);

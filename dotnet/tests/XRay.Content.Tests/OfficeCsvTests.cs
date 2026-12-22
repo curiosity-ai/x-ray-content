@@ -1,5 +1,6 @@
 using System.Text;
 using XRay.Content.Core;
+using XRay.Content.Types;
 using Xunit;
 
 namespace XRay.Content.Tests;
@@ -12,8 +13,12 @@ public sealed class OfficeCsvTests
     {
         byte[] csv = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("a,b\n", 50)) + new string(',', 99) + "x\n");
 
-        Assert.Single(OfficeTestFiles.Run(csv, "text/csv", OutputFormat.Plain, new SecurityLimits { MaxTableCells = 5000 }).Errors);
-        Assert.Empty(OfficeTestFiles.Run(csv, "text/csv", OutputFormat.Plain, new SecurityLimits { MaxTableCells = 5100 }).Errors);
+        // A CSV past the limit is read as text, with a warning.
+        ExtractedDocument Read(long cells) =>
+            Assert.Single(OfficeTestFiles.Run(csv, "text/csv", OutputFormat.Plain, new SecurityLimits { MaxTableCells = cells }).Results);
+        Assert.Contains("max_table_cells", Assert.Single(Read(5000).ProcessingWarnings).Message);
+        Assert.Empty(Read(5000).Tables);
+        Assert.Single(Read(5100).Tables);
     }
 
     [Fact]

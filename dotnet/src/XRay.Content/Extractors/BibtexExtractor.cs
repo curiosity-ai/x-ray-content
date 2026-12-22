@@ -20,7 +20,8 @@ public sealed class BibtexExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string bibtex = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string bibtex = decoded.Text;
         var builder = new InternalDocumentBuilder("bibtex");
 
         var entries = BibtexParser.Parse(bibtex);
@@ -96,6 +97,7 @@ public sealed class BibtexExtractor : IExtractor
         if (authorsList.Count > 0) meta.Authors = authorsList;
         meta.Additional["entries"] = JsonSerializer.SerializeToElement(entriesMeta, Json.Options);
         doc.Metadata = meta;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "bibtex", "BibTeX source");
         return doc;
     }
 }

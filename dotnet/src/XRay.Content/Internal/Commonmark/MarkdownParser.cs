@@ -1176,10 +1176,10 @@ public static class MarkdownParser
 
             // Wikilink (pulldown-cmark ENABLE_WIKILINKS, `handle_wikilink` in parse.rs).
             // `[[name]]` is a link to `name` shown as `name`; `[[name|label]]` shows `label`.
-            // Tried before the ordinary link forms because pulldown pops the wikilink stack on
-            // the `]]` and then disables every enclosing link, so `[[1]](#cite_note-1)` is a
-            // wikilink followed by literal text rather than an inline link.
-            if (c == '[' && i + 1 < n && text[i + 1] == '[' && TryParseWikilink(text, i, out var wl))
+            // An ordinary link whose label carries brackets wins over it, so `[[1]](#cite_note-1)` is a
+            // link shown as `[1]`, unless the label is itself a link (`markdown_events`).
+            if (c == '[' && i + 1 < n && text[i + 1] == '[' && !IsLinkWithBracketedLabel(text, i)
+                && TryParseWikilink(text, i, out var wl))
             {
                 Flush();
                 var sub = new List<MdEvent> { new MdEvent { Kind = MdEventKind.StartLink, Url = wl.Dest, LinkTitle = null, Text = "" } };
@@ -1762,6 +1762,11 @@ public static class MarkdownParser
         link = new Wikilink(dest, display, pipe >= 0, close + 2);
         return true;
     }
+
+    private static bool IsLinkWithBracketedLabel(string text, int open) =>
+        TryParseLink(text, open, out int start, out int end, out _, out _, out int next)
+        && next > end + 1 // an inline or full reference link, not the shortcut form
+        && !TryParseLink(text, start, out _, out _, out _, out _, out _);
 
     private static bool TryParseLink(string text, int bracket, out int labelStart, out int labelEnd,
         out string url, out string? title, out int end)

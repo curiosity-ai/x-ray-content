@@ -152,28 +152,23 @@ public class DjotExtractorTests
     }
 
     [Fact]
-    public void TableCaptionSuppressed()
+    public void ATableCaptionFollowsItsTable()
     {
         var doc = Extract(
             "Intro paragraph.\n\n" +
             "| A | B |\n|---|---|\n| 1 | 2 |\n\n" +
-            "^ This is a caption that must not appear as a paragraph.\n");
+            "^ The caption[^n]\nof the table.\n\n[^n]: Note.\n");
 
-        string para = ParagraphText(doc);
-        Assert.Contains("Intro paragraph.", para);
-        Assert.DoesNotContain("caption", para);
         Assert.Single(doc.Tables);
+        int table = doc.Elements.FindIndex(e => e.Kind.Tag == ElementKindTag.Table);
+        Assert.Equal("The caption of the table.", doc.Elements[table + 1].Text);
+        Assert.Equal(ElementKindTag.FootnoteRef, doc.Elements[table + 2].Kind.Tag);
+        Assert.Contains(doc.Relationships, r => r.Kind == RelationshipKind.Caption && r.Source == table + 1 && r.Target.Index == table);
     }
 
     [Fact]
-    public void SmartApostropheDroppedFromCellText()
-    {
-        // jotdown converts a straight apostrophe into a smart-quote event that is not part of the
-        // Str stream, so "Here's" collapses to "Heres" in extracted cell text.
-        var doc = Extract("| Col |\n|-----|\n| Here's one |\n");
-        Assert.Single(doc.Tables);
-        Assert.Equal("Heres one", doc.Tables[0].Cells[1][0]);
-    }
+    public void ACellKeepsItsApostrophe() =>
+        Assert.Equal("Here’s one", Extract("| Col |\n|-----|\n| Here's one |\n").Tables[0].Cells[1][0]);
 
     /// <summary>
     /// Djot has no pages, and upstream pushes every table without one. The old separate pass

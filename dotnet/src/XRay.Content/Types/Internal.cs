@@ -132,6 +132,52 @@ public sealed class InternalElement
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string>? Attributes { get; set; }
 
+    /// <summary>Prefix of the attributes that carry instructions to the renderers and never reach a caller.</summary>
+    internal const string InternalAttributePrefix = "xberg:internal:";
+
+    /// <summary>The text plain output writes for a block that held images: its text with their alternative text.</summary>
+    internal const string PlainTextAttribute = InternalAttributePrefix + "markdown-plain-text";
+
+    /// <summary>Marks an image that stood inside a block, which plain output writes as part of that block.</summary>
+    internal const string ImageReferenceAttribute = InternalAttributePrefix + "markdown-image-reference";
+
+    /// <summary>Marks a paragraph, list item or table whose line feeds are line breaks the source asked for.</summary>
+    internal const string HardLineBreaksAttribute = InternalAttributePrefix + "hard-line-breaks";
+
+    /// <summary>Marks a paragraph or image text whose lines each become a paragraph (rows of a table read as text).</summary>
+    internal const string MarkdownRowLinesAttribute = InternalAttributePrefix + "markdown-row-lines";
+
+    /// <summary>Marks a paragraph whose lines stay on lines of their own in Markdown.</summary>
+    internal const string MarkdownLineBreaksAttribute = InternalAttributePrefix + "markdown-line-breaks";
+
+    /// <summary>Marks an admonition whose text is a body, not the label <c>PushAdmonition</c> stores.</summary>
+    internal const string AdmonitionBodyAttribute = InternalAttributePrefix + "admonition-body";
+
+    /// <summary>The one-based heading level the source declares, on a heading whose level was capped at 6.</summary>
+    internal const string SourceHeadingLevelAttribute = "source_heading_level";
+
+    /// <summary>The paragraph style name of the source document.</summary>
+    internal const string StyleNameAttribute = "style_name";
+
+    /// <summary>Marks a header or footer element that is written where it stands, "true" being the only value.</summary>
+    internal const string RetainedFurnitureAttribute = InternalAttributePrefix + "render-retained-furniture";
+
+    /// <summary>Marks an image whose recognised text the text of its page already holds.</summary>
+    internal const string SuppressImageOcrAttribute = InternalAttributePrefix + "suppress-image-ocr-render";
+
+    /// <summary>
+    /// The label of a group that holds one record of a data file. It only sets records apart in Markdown;
+    /// it adds no nesting to its contents.
+    /// </summary>
+    internal const string RecordGroupLabel = "xberg:record";
+
+    /// <summary>Whether this is a group start that holds one record.</summary>
+    internal bool IsRecordGroup => Attribute("label") == RecordGroupLabel;
+
+    /// <summary>The value of an attribute, or null.</summary>
+    internal string? Attribute(string key) =>
+        Attributes is not null && Attributes.TryGetValue(key, out var value) ? value : null;
+
     /// <summary>
     /// Attribute key holding a list item's literal source marker text (e.g. <c>"B."</c>,
     /// <c>"(a)"</c>, <c>"iv."</c>).
@@ -145,27 +191,8 @@ public sealed class InternalElement
     /// </remarks>
     public const string ListItemSourceLabelAttribute = "list_marker";
 
-    /// <summary>Attribute key holding the readable name of the paragraph's style.</summary>
-    internal const string StyleNameAttribute = "style_name";
-
-    /// <summary>Attribute key holding a heading level Markdown cannot write (7 to 9).</summary>
-    internal const string SourceHeadingLevelAttribute = "source_heading_level";
-
     /// <summary>Attribute key marking an entry of a table of contents.</summary>
     internal const string TocEntryAttribute = "toc_entry";
-
-    /// <summary>Prefix of the attributes an extractor leaves for the renderers. They never reach the
-    /// public structure tree.</summary>
-    internal const string InternalAttributePrefix = "xberg:internal:";
-
-    /// <summary>What the plain renderer writes for the element instead of its text or table.</summary>
-    internal const string PlainTextAttribute = InternalAttributePrefix + "markdown-plain-text";
-
-    /// <summary>Marks an image the plain renderer leaves out: its description is not the author's.</summary>
-    internal const string ImageReferenceAttribute = InternalAttributePrefix + "markdown-image-reference";
-
-    /// <summary>Marks a text whose newlines are line breaks the source asked for.</summary>
-    internal const string HardLineBreaksAttribute = InternalAttributePrefix + "hard-line-breaks";
 
     /// <summary>The attributes a caller may see, or <c>null</c> when there are none.</summary>
     internal Dictionary<string, string>? PublicAttributes
@@ -289,6 +316,40 @@ public sealed class InternalDocument
     public InternalDocument() { }
 
     public InternalDocument(string sourceFormat) => SourceFormat = sourceFormat;
+
+    /// <summary>
+    /// Drop the header and footer elements the filter excludes, with the tables only they show, and mark the others
+    /// to be rendered with the body (<c>types/internal.rs::apply_furniture_filter</c>).
+    /// </summary>
+    internal void ApplyFurnitureFilter(Core.ContentFilterConfig filter)
+    {
+        var droppedTables = new HashSet<uint>();
+        Elements.RemoveAll(element =>
+        {
+            if (element.Layer is not (ContentLayer.Header or ContentLayer.Footer)) return false;
+            if (element.Layer == ContentLayer.Header ? filter.IncludeHeaders : filter.IncludeFooters)
+            {
+                element.SetAttribute(InternalElement.RetainedFurnitureAttribute, "true");
+                return false;
+            }
+            if (element.Kind.Tag == ElementKindTag.Table) droppedTables.Add(element.Kind.TableIndex);
+            return true;
+        });
+        if (droppedTables.Count == 0) return;
+
+        var renumbered = new uint[Tables.Count];
+        var kept = new List<Table>(Tables.Count);
+        for (int i = 0; i < Tables.Count; i++)
+        {
+            renumbered[i] = (uint)kept.Count;
+            if (!droppedTables.Contains((uint)i)) kept.Add(Tables[i]);
+        }
+        Tables.Clear();
+        Tables.AddRange(kept);
+        foreach (var element in Elements)
+            if (element.Kind.Tag == ElementKindTag.Table && element.Kind.TableIndex < renumbered.Length)
+                element.Kind = ElementKind.Table(renumbered[element.Kind.TableIndex]);
+    }
 
     public uint PushElement(InternalElement element)
     {

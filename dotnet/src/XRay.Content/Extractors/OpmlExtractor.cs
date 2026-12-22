@@ -24,8 +24,9 @@ public sealed partial class OpmlExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string xml = DecodeText(content);
-        XDocument xdoc = Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace);
+        var decoded = SourceText.DecodeXml(content);
+        string xml = decoded.Text;
+        XDocument xdoc = XmlLimits.Parse(xml, LoadOptions.PreserveWhitespace, config.SecurityLimits);
 
         var meta = new Metadata();
         var additional = new Dictionary<string, object>();
@@ -74,6 +75,7 @@ public sealed partial class OpmlExtractor : IExtractor
         var doc = builder.Build();
         doc.MimeType = mimeType;
         doc.Metadata = meta;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "opml", "OPML source");
         return doc;
     }
 
@@ -105,7 +107,7 @@ public sealed partial class OpmlExtractor : IExtractor
         string converted = ConvertInlineHtml(text);
         uint idx = builder.PushHeading(level, converted, null, null);
         if (attrs.Count > 0) builder.SetAttributes(idx, attrs);
-        foreach (var c in childOutlines) BuildOutline(c, (byte)(depth + 1), builder);
+        foreach (var c in childOutlines) BuildOutline(c, (byte)Math.Min(depth + 1, 6), builder);
     }
 
     private static Dictionary<string, string> ExtractOutlineAttributes(XElement node)
@@ -147,10 +149,4 @@ public sealed partial class OpmlExtractor : IExtractor
         return result;
     }
 
-    private static string DecodeText(ReadOnlySpan<byte> content)
-    {
-        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
-            return Encoding.UTF8.GetString(content[3..]);
-        return Encoding.UTF8.GetString(content);
-    }
 }

@@ -9,6 +9,7 @@
 
 using XRay.Content.Core;
 using XRay.Content.Internal.Exif;
+using XRay.Content.Internal.Geo;
 using XRay.Content.Internal.Heif;
 using XRay.Content.Internal.Imaging;
 using XRay.Content.Types;
@@ -55,8 +56,15 @@ public sealed class ImageExtractor : IExtractor
         // build_image_internal_document(None, attach_image), where upstream's attach_image is
         // `Some(extracted_image)` when config.needs_image_data() and None otherwise.
         var builder = new InternalDocumentBuilder("image");
+        var tiff = TiffFile.Open(bytes);
+        var (frames, broken) = tiff?.Walk(TiffFile.DefaultMaxFrames) ?? default;
+        bool readByFrame = frames is { Count: > 1 } || frames is { Count: 1 } && broken is not null;
 
-        if (config.NeedsImageData())
+        if (config.NeedsImageData() && readByFrame)
+        {
+            PushFrames(builder, tiff!, frames!, bytes.Length, imageMeta);
+        }
+        else if (config.NeedsImageData())
         {
             bool measured = imageMeta.Width > 0 && imageMeta.Height > 0;
 
@@ -92,8 +100,56 @@ public sealed class ImageExtractor : IExtractor
         var doc = builder.Build();
         doc.Metadata = new Metadata { Format = FormatMetadata.Image(imageMeta) };
         doc.MimeType = mimeType;
+        if (tiff is not null && GeoTiff.Read(tiff) is { } georeferencing)
+            doc.Metadata.Additional["geotiff_summary"] = System.Text.Json.JsonSerializer.SerializeToElement(georeferencing);
+        if (readByFrame)
+        {
+            doc.Metadata.Pages = new PageStructure { TotalCount = (uint)frames!.Count, UnitType = PageUnitType.Page };
+            if (broken is not null)
+                doc.ProcessingWarnings.Add(new ProcessingWarning
+                {
+                    Source = FrameWarningSource,
+                    Message = $"TIFF frame {frames.Count + 1} and any frames after it were not read: {broken}; {frames.Count} frames were read",
+                });
+        }
 
         return doc;
+    }
+
+    private const string FrameWarningSource = "tiff_frames";
+
+    /// <summary>One image per TIFF frame, on the page of its number (<c>image_tiff_frames.rs</c>).</summary>
+    private static void PushFrames(
+        InternalDocumentBuilder builder, TiffFile tiff, List<ulong> frames, long fileSize, ImageMetadata file)
+    {
+        // Frames may share their pixels, so the copies together are held to twice the file.
+        long budget = fileSize * 2 + 65_536;
+        int dropped = 0;
+        for (int i = 0; i < frames.Count; i++)
+        {
+            Cancel.ThrowIfRequested();
+            byte[]? data = tiff.ExtractFrame(frames[i], budget);
+            budget -= data?.Length ?? 0;
+            if (data is null) dropped++;
+            var (width, height) = ImageHeader.TiffFrameSize(tiff, frames[i]);
+            bool measured = width > 0 && height > 0;
+            uint page = (uint)i + 1;
+            builder.PushImage(null, new ExtractedImage
+            {
+                Data = data ?? [],
+                Format = file.Format,
+                ImageIndex = (uint)i,
+                PageNumber = page,
+                Width = measured ? (uint)width : file.Width,
+                Height = measured ? (uint)height : file.Height,
+            }, page, null);
+        }
+        if (dropped > 0)
+            builder.AddWarning(new ProcessingWarning
+            {
+                Source = FrameWarningSource,
+                Message = $"{dropped} TIFF frames could not be copied out of the file; their image bytes were dropped and their page placeholders kept",
+            });
     }
 
     /// <summary>

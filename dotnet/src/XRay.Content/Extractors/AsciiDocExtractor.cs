@@ -42,7 +42,8 @@ public sealed class AsciiDocExtractor : IExtractor
         // rather than rendered and then found to be too large.
         var budget = SecurityBudget.FromConfig(config);
         budget.AccountText(content.Length);
-        string source = TextTransform.NormalizeLineEndings(Encoding.UTF8.GetString(content));
+        var decoded = SourceText.Decode(content);
+        string source = TextTransform.NormalizeLineEndings(decoded.Text);
 
         var parser = new AsciiDocParser(source, budget, (config.SecurityLimits ?? new SecurityLimits()).MaxTableCells);
         var doc = parser.Parse();
@@ -61,6 +62,7 @@ public sealed class AsciiDocExtractor : IExtractor
                 Links = parser.Links.Count > 0 ? parser.Links : null,
                 CodeBlocks = parser.CodeBlocks.Count > 0 ? parser.CodeBlocks : null,
             });
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "asciidoc", "AsciiDoc source");
         return doc;
     }
 
