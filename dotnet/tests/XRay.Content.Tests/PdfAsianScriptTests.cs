@@ -1,0 +1,113 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using XRay.Content.Core;
+using XRay.Content.Internal.Pdf;
+using Xunit;
+
+namespace XRay.Content.Tests;
+
+/// <summary>
+/// Chinese, Japanese, Thai and Lao, which are written without spaces between words, and Korean, which is not. The
+/// documents are <c>pdf/asian-scripts/</c> of the corpus, each beside the text it was made from.
+/// </summary>
+public sealed class PdfAsianScriptTests
+{
+    private const string Helvetica = "/Resources<</Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>";
+
+    private static string Plain(string content) =>
+        new Extractor().Extract(
+            ExtractInput.FromBytes(SyntheticPdf.OnePage(content, Helvetica).Build(), "application/pdf"), new ExtractionConfig())
+            .Results[0].Content.Trim();
+
+    /// <summary>A Thai syllable is drawn glyph by glyph under one /ActualText. Helvetica at 10: a and b are 5.56 wide.</summary>
+    [Theory]
+    [InlineData("5.56 0 Td (b) Tj EMC 5.56 0 Td (c) Tj", "XYc")]
+    [InlineData("5.56 0 Td (b) Tj EMC 11 0 Td (c) Tj", "XY c")]
+    [InlineData("5.56 2 Td (b) Tj EMC 5.56 -2 Td (c) Tj", "XYc")]
+    [InlineData("5.56 0 Td (b) Tj -1 0 Td (b) Tj EMC 6.56 0 Td (c) Tj", "XYc")]
+    [InlineData("1 0 0 1 77.56 700 Tm (b) Tj EMC 1 0 0 1 83.12 700 Tm (c) Tj", "XYc")]
+    public void AReplacementIsAsWideAsAllItsGlyphs(string rest, string text) =>
+        Assert.Equal(text, Plain($"BT /F1 10 Tf 1 0 0 1 72 700 Tm /Span<</ActualText(XY)>>BDC (a) Tj {rest} ET"));
+
+    [Theory]
+    [InlineData("\u0E20\u0E32\u0E29\u0E32", "\u0E44\u0E17\u0E22", true)]
+    [InlineData("\u0E9E\u0EB2\u0EAA\u0EB2", "\u0EA5\u0EB2\u0EA7", true)]
+    [InlineData("\u307E\u3057\u305F\u3002", "\u305D\u306E", true)]
+    [InlineData("\u8BA2\u5355\uFF0C", "\u5408\u540C", true)]
+    [InlineData("\uD55C\uAD6D", "\uC5B4", false)]
+    [InlineData("\u0E44\u0E17\u0E22", "PDF", false)]
+    [InlineData("word", "next", false)]
+    public void ALineWrapsWithoutASpaceWhereTheScriptHasNone(string last, string first, bool joined)
+    {
+        SegmentData Run(string text, float x, float y) =>
+            new() { Text = text, X = x, Y = y, Width = 40, Height = 10, FontSize = 10, BaselineY = y };
+        Assert.Equal(joined, PdfSegmentSpacing.WrapsWithoutSpace(Run(last, 200, 700), last, Run(first, 72, 685), first));
+        // A drawn space stays, and within a line the gap decides.
+        Assert.False(PdfSegmentSpacing.WrapsWithoutSpace(Run(last + " ", 200, 700), last, Run(first, 72, 685), first));
+        Assert.False(PdfSegmentSpacing.WrapsWithoutSpace(Run(last, 72, 700), last, Run(first, 200, 700), first));
+    }
+
+    [Theory]
+    [InlineData("zh")]
+    [InlineData("ja")]
+    [InlineData("ja-kana")]
+    [InlineData("th")]
+    [InlineData("lo")]
+    [InlineData("vi")]
+    public void TheMarkdownIsTheTextItWasMadeFrom(string name)
+    {
+        if (Read(name) is not var (source, blocks)) return;
+        Assert.Equal(new[] { source[0] }.Concat(Sections(source)), blocks.Where(b => b.StartsWith('#')).Select(b => b.TrimStart('#', ' ')));
+        var text = blocks.Select(b => b.TrimStart('#', ' ')).ToArray();
+        Assert.Equal(string.Concat(source), string.Concat(text));
+        // Each of the three page breaks at most may split a paragraph.
+        Assert.InRange(text.Count(source.Contains), source.Length - 3, source.Length);
+    }
+
+    /// <summary>In narrow columns nearly every line ends inside a phrase. A phrase space at a wrap is not drawn, so none is asked for.</summary>
+    [Theory]
+    [InlineData("zh")]
+    [InlineData("ja")]
+    [InlineData("ja-kana")]
+    [InlineData("th")]
+    [InlineData("lo")]
+    public void NarrowColumnsAddNoSpace(string name)
+    {
+        if (Read(name, "-narrow") is not var (source, blocks)) return;
+        Assert.Equal(3, blocks.Count(b => b.StartsWith('#')));
+        Assert.True(blocks.Sum(b => b.TrimStart('#', ' ').Count(c => c == ' ')) <= source.Sum(p => p.Count(c => c == ' ')));
+        Assert.Equal(WithoutSpace(source), WithoutSpace(blocks.Select(b => b.TrimStart('#', ' '))));
+    }
+
+    /// <summary>Korean wraps inside a word too, and the page does not say where: the space stays, the headings and letters are right.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("-narrow")]
+    public void KoreanKeepsItsHeadingsAndLetters(string suffix)
+    {
+        if (Read("ko", suffix) is not var (source, blocks)) return;
+        Assert.Equal(3, blocks.Count(b => b.StartsWith('#')));
+        Assert.Equal(WithoutSpace(source), WithoutSpace(blocks.Select(b => b.TrimStart('#', ' '))));
+    }
+
+    private static string WithoutSpace(IEnumerable<string> text) => string.Concat(text).Replace(" ", "");
+
+    /// <summary>The headings after the title: the lines that occur once and are not the title.</summary>
+    private static IEnumerable<string> Sections(string[] source) =>
+        source.Skip(1).GroupBy(line => line).Where(g => g.Count() == 1).Select(g => g.Key);
+
+    private static (string[] Source, string[] Blocks)? Read(string name, string suffix = "")
+    {
+        var roots = new List<string> { CorpusPresenceTests.CorpusRoot };
+        if (Environment.GetEnvironmentVariable("XRAY_TEST_DOCUMENTS") is { Length: > 0 } env) roots.Add(env);
+        string? folder = roots.Select(r => Path.Combine(r, "pdf", "asian-scripts")).FirstOrDefault(Directory.Exists);
+        if (folder is null) return null;
+        var markdown = new Extractor().Extract(
+            ExtractInput.FromUri(Path.Combine(folder, name + suffix + ".pdf")),
+            new ExtractionConfig { OutputFormat = OutputFormat.Markdown }).Results[0].Content;
+        return (File.ReadAllLines(Path.Combine(folder, name + ".txt")),
+            markdown.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    }
+}
