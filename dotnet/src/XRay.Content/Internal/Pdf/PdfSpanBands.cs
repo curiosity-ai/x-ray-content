@@ -262,7 +262,7 @@ internal static class PdfSpanBands
         return lines.Count >= MinColumnLines && bullets >= MinBulletLines && bullets * 2 >= lines.Count;
     }
 
-    private static bool IsMarker(char c) => PdfListMarker.IsBulletGlyph(c) || c is '-' or '\u2013' or '\u2014';
+    internal static bool IsMarker(char c) => PdfListMarker.IsBulletGlyph(c) || c is '-' or '\u2013' or '\u2014';
 
     /// <summary>
     /// Whether a line opens with a bullet or dash marker followed by a word. Repeated markers are one
