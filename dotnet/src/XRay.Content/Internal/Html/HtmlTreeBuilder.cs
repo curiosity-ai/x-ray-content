@@ -39,6 +39,8 @@ internal sealed class HtmlTreeBuilder
 
     private HNode Current => _open[^1];
 
+    public void Comment() => Current.HeldComment = true;
+
     // ── sets of the standard ─────────────────────────────────────────────────
     private static readonly HashSet<string> Special = new(StringComparer.Ordinal)
     {

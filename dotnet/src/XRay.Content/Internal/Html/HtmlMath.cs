@@ -52,12 +52,17 @@ internal sealed class HtmlMath
         HtmlMath? math = null;
         StringBuilder? masked = null;
         int copied = 0;
+        using var drawings = Elements(html, "svg").GetEnumerator();
+        bool more = drawings.MoveNext();
         foreach (var (start, _, end) in Elements(html, "math"))
         {
+            // A drawing goes into its image as it stands, its equations too.
+            while (more && drawings.Current.End <= start) more = drawings.MoveNext();
+            if (more && drawings.Current.Start < start) continue;
             string element = html[start..end];
             string latex = Latex(element);
             if (TexText.JoinLines(latex).Length == 0) continue;
-            math ??= new HtmlMath("XRAYMATH" + System.Convert.ToHexString(
+            math ??= new HtmlMath("XRAYXMATH" + System.Convert.ToHexString(
                 System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(html)), 0, 8) + "N");
             masked ??= new StringBuilder(html.Length);
             masked.Append(html, copied, start - copied).Append(math._prefix).Append(math._equations.Count).Append('X');

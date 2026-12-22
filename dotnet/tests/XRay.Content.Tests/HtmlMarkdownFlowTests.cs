@@ -62,4 +62,24 @@ public class HtmlMarkdownFlowTests
     [Fact]
     public void ALinkToItsOwnPageWithoutWordsIsNotWritten() =>
         Assert.Equal("ab", Md("<p>a<a href=\"#x\"></a>b</p>"));
+
+    [Fact]
+    public void BlocksOfACellAreWrittenOnItsLine()
+    {
+        Assert.Contains("| `a   b` |", Md("<table><tr><td><pre>\n  a\n    b\n</pre></td></tr></table>"));
+        Assert.Contains("| x y |", Md("<table><tr><td>x<blockquote><p>y</p></blockquote></td></tr></table>"));
+    }
+
+    [Theory]
+    [InlineData("<p><a href=\"/a–b\">x</a></p>", "[x](/a%E2%80%93b)")]
+    [InlineData("<p><a href=\"#a–b\">x</a></p>", "[x](#a–b)")]
+    [InlineData("<p><a href=\"/a?b=1&amp;amp;c\">x</a></p>", "[x](/a?b=1&amp;amp;c)")]
+    public void AnAddressReadsBackAsItWas(string html, string expected) => Assert.Equal(expected, Md(html));
+
+    [Fact]
+    public void ANoBreakSpaceBetweenElementsStays() =>
+        Assert.Equal("[a](x)\u00A0[b](y)", Md("<p><a href=x>a</a>\n&nbsp;\n<a href=y>b</a></p>"));
+
+    [Fact]
+    public void AnEmptyBlockLeavesAnItemAsItWas() => Assert.Equal("- a b", Md("<ul><li>a <div></div>b</li></ul>"));
 }

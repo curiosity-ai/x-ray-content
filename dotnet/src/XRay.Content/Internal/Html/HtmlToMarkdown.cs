@@ -138,8 +138,10 @@ internal static class HtmlToMarkdown
         {
             Structure = structure, Meta = structure?.Meta, Options = options ?? new HtmlConversionOptions(), PlainText = plainText, BlockOutput = sb,
         };
+        int top = sb.Length;
         foreach (var child in root.Children)
             WalkNode(child, sb, ctx);
+        StripBreaks(sb, top);
         structure?.EndLooseParagraph();
 
         if (plainText) return HtmlPlainText.Extract(root);
@@ -408,7 +410,8 @@ internal static class HtmlToMarkdown
 
             output ??= new StringBuilder(html.Length);
             output.Append(html, last, idx - last);
-            if (idx > 0 && closeIdx < n && !char.IsWhiteSpace(html[idx - 1]) && !char.IsWhiteSpace(html[closeIdx]))
+            // A style sheet stood between two words; a script may have written the rest of one.
+            if (name == "style" && idx > 0 && closeIdx < n && !char.IsWhiteSpace(html[idx - 1]) && !char.IsWhiteSpace(html[closeIdx]))
                 output.Append(' ');
             last = closeIdx;
             idx = closeIdx;
@@ -1606,7 +1609,9 @@ internal static class HtmlToMarkdown
                 return;
             }
             if (EndsWith(output, "\n\n") || next is not null && !IsInlineElement(next)) return;
-            if ((next is not null || SpaceFollowsEnclosing(node)) && SpaceIsOwed(output)) output.Append(' ');
+            string keptSpace = text.Trim(' ', '\t', '\n', '\r');
+            if (keptSpace.Length == 1) output.Append(keptSpace);
+            else if ((next is not null || keptSpace.Length > 1 || SpaceFollowsEnclosing(node)) && SpaceIsOwed(output)) output.Append(' ');
         }
         else if (text.AsSpan().ContainsAnyExcept(" \t\r"))
             output.Append(SpaceIsOwed(output) ? text : text.TrimStart(' ', '\t', '\r'));
@@ -1761,8 +1766,7 @@ internal static class HtmlToMarkdown
         {
             if (EndsWith(output, "\n"))
             {
-                int indentLevel = ctx.ListDepth > 0 ? 4 * ctx.ListDepth : 0;
-                if (indentLevel > 0) output.Append(' ', indentLevel);
+                output.Append(' ', ctx.ListDepth);
             }
             else if (!EndsWith(output, " ") && output.Length > 0) output.Append(' ');
         }
@@ -1816,7 +1820,8 @@ internal static class HtmlToMarkdown
             var child = children[i];
             if (child.Tag is null && !child.IsComment && child.Text.Trim().Length == 0
                 && i > 0 && i < children.Count - 1
-                && IsEmptyInlineElement(children[i - 1]) && IsEmptyInlineElement(children[i + 1]))
+                && IsEmptyInlineElement(children[i - 1]) && IsEmptyInlineElement(children[i + 1])
+                && !(children[i - 1].Tag == "img" && children[i + 1].Tag == "img"))
                 continue;
             WalkNode(child, output, pctx);
         }
@@ -1845,6 +1850,9 @@ internal static class HtmlToMarkdown
         }
 
         int contentStart = output.Length;
+        int keptLength = contentStart;
+        while (ctx.InListItem && keptLength > 0 && output[keptLength - 1] is ' ' or '\t') keptLength--;
+        string kept = output.ToString(keptLength, contentStart - keptLength);
 
         bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|");
         bool isListContinuation = ctx.InListItem && output.Length > 0 && !EndsWithBareMarker(output);
@@ -1865,8 +1873,15 @@ internal static class HtmlToMarkdown
             output.Append("\n\n");
         }
 
+        int childrenStart = output.Length;
         WalkChildren(node, output, ctx with { BlockContentStart = output.Length, BlockOutput = output, BreakOwner = null });
-        StripBreaks(output, contentStart);
+        StripBreaks(output, Math.Min(contentStart, output.Length));
+        // An empty block of an item leaves the item as it was.
+        if (ctx.InListItem && output.Length == childrenStart && output.Length >= keptLength)
+        {
+            output.Length = keptLength;
+            output.Append(kept);
+        }
 
         bool hasContent = output.Length > contentStart;
         if (!hasContent) return;
@@ -1958,8 +1973,8 @@ internal static class HtmlToMarkdown
         var (prefix, suffix, trimmed) = ChompInline(content);
         if (trimmed.Length == 0)
         {
-            if (SpaceIsOwed(output)) output.Append(prefix);
-            AppendInlineSuffix(output, suffix, false, node);
+            string blank = suffix.Length > 1 ? suffix : prefix + suffix;
+            if (blank.Length > 0 && (blank[0] != ' ' || SpaceIsOwed(output))) output.Append(blank);
             return;
         }
         if (IsUnicodeSpace(content[0])) prefix = " ";
@@ -2068,12 +2083,6 @@ internal static class HtmlToMarkdown
             && output.Length > 0 && !EndsWith(output, " ") && !EndsWith(output, "\t") && !EndsWith(output, "\n"))
             output.Append(' ');
 
-        // Whitespace normalization: pop a single trailing newline (typography.rs handle_span).
-        // A hard break and a table row's "|\n" are structure, not stray
-        // whitespace — popping either glues this span onto the line before it.
-        if (!ctx.InCode && EndsWith(output, "\n") && !EndsWith(output, "\n\n")
-            && !EndsWith(output, HardBreak) && !EndsWith(output, "|\n"))
-            output.Remove(output.Length - 1, 1);
         WalkChildren(node, output, ctx);
     }
 
@@ -2302,8 +2311,8 @@ internal static class HtmlToMarkdown
         // An address that is itself an inline data: URL goes the way of the image it could be.
         bool dropAddress = InlineDataTreatment(ctx, href) != InlineDataMedia.Keep;
         // A link that holds only empty text wrappers has no words to give, and its address is none of the page's.
-        bool emptyWrappers = node.Children.Count > 0 && node.Children.All(child => IsEmptyTextWrapper(child, 0));
-        if (label.Length == 0 && href.Length > 0 && node.Children.Count > 0 && !emptyWrappers && !dropAddress)
+        bool emptyWrappers = node.Children.Exists(child => child.Tag is not null || !child.IsComment && child.Text.Length > 0) && node.Children.All(child => IsEmptyTextWrapper(child, 0));
+        if (label.Length == 0 && href.Length > 0 && (node.Children.Count > 0 || node.HeldComment) && !emptyWrappers && !dropAddress)
             label = LeadsNowhereElse(node, href) ? "" : MarkdownEscapes.Text(href);
 
         if (label == "^" && href.StartsWith('#')) label = "↑";
@@ -2316,12 +2325,11 @@ internal static class HtmlToMarkdown
         // White space at the ends of a label separates the words around the link, also when the label is nothing
         // else (`link_label_edges`, `write_link_with_edges`).
         string outer = label.Length == 0 && emptyWrappers ? inlineLabel : edges;
-        if (!ctx.InCode && outer.Length > 0 && outer[0] is not '\n' && char.IsWhiteSpace(outer[0])
-            && output.Length > 0 && !char.IsWhiteSpace(output[^1]))
-            output.Append(' ');
+        var (before, after) = LabelEdges(outer);
+        if (before && output.Length > 0 && SpaceIsOwed(output)) output.Append(' ');
         if (href.Length == 0 || dropAddress) output.Append(label);
         else AppendMarkdownLink(output, EscapeLinkLabel(label), href, title);
-        if (!ctx.InCode && label.Length > 0 && outer.Length > 0 && outer[^1] is not '\n' && char.IsWhiteSpace(outer[^1]))
+        if (after && label.Length > 0)
             AppendInlineSuffix(output, " ", true, node);
     }
 
@@ -2329,6 +2337,17 @@ internal static class HtmlToMarkdown
     private static bool WordsTouchAt(StringBuilder text, int at) => at > 0 && at < text.Length
         && !char.IsWhiteSpace(text[at - 1]) && !char.IsWhiteSpace(text[at])
         && text[at - 1] is not ('(' or '[' or '{') && text[at] is not ('.' or ',' or ';' or ':' or '!' or '?' or ')' or ']' or '}');
+
+    /// <summary>Whether white space, not a line break, stands at the ends of a label (<c>utility/content.rs::link_label_edges</c>).</summary>
+    private static (bool Before, bool After) LabelEdges(string label)
+    {
+        int start = 0, end = label.Length;
+        while (start < end && label[start] != '\n' && char.IsWhiteSpace(label[start])) start++;
+        bool before = start > 0;
+        if (string.CompareOrdinal(label, start, "\n", 0, 1) == 0 && start < end || string.CompareOrdinal(label, start, HardBreak, 0, HardBreak.Length) == 0) before = false;
+        while (end > start && label[end - 1] != '\n' && char.IsWhiteSpace(label[end - 1])) end--;
+        return (before, end < label.Length && end > start && label[end - 1] != '\n');
+    }
 
     /// <summary>What a link without words says of itself: its <c>aria-label</c>, else its <c>title</c> (<c>link_accessible_name</c>).</summary>
     private static string? AccessibleName(HNode node, string? title)
@@ -2365,7 +2384,7 @@ internal static class HtmlToMarkdown
     private static void AppendMarkdownLink(StringBuilder output, string label, string href, string? title)
     {
         output.Append('[').Append(label).Append("](");
-        AppendUrlDestination(output, href);
+        AppendUrlDestination(output, href, title is not null);
         if (title is not null)
         {
             output.Append(" \"");
@@ -2397,9 +2416,11 @@ internal static class HtmlToMarkdown
     /// Shared by the link and image handlers so a destination is treated the same whichever
     /// element produced it.
     /// </summary>
-    private static void AppendUrlDestination(StringBuilder output, string dest)
+    private static void AppendUrlDestination(StringBuilder output, string dest, bool titleFollows)
     {
         if (dest.Length == 0) { output.Append("<>"); return; }
+        if (dest[0] != '#') dest = PercentEncodeNonAscii(dest);
+        dest = EscapeEntityAmpersands(dest);
         if (dest.Contains(' ') || dest.Contains('\n'))
         {
             // An angle-bracket destination may hold raw parentheses, but a raw `<`, `>` or an
@@ -2416,8 +2437,46 @@ internal static class HtmlToMarkdown
             output.Append('>');
             return;
         }
-        if (ParensAreBalanced(dest)) output.Append(dest);
-        else output.Append(dest.Replace("(", "\\(").Replace(")", "\\)"));
+        if (!ParensAreBalanced(dest))
+        {
+            output.Append(dest.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)"));
+            return;
+        }
+        for (int i = 0; i < dest.Length; i++)
+        {
+            // A backslash before punctuation reads as an escape of it.
+            if (dest[i] == '\\' && (i == dest.Length - 1 ? !titleFollows : char.IsAscii(dest[i + 1]) && (char.IsPunctuation(dest[i + 1]) || char.IsSymbol(dest[i + 1]))))
+                output.Append('\\');
+            output.Append(dest[i]);
+        }
+    }
+
+    private static string PercentEncodeNonAscii(string url)
+    {
+        if (Ascii.IsValid(url)) return url;
+        var encoded = new StringBuilder(url.Length + 16);
+        foreach (byte b in Encoding.UTF8.GetBytes(url))
+            if (b < 0x80) encoded.Append((char)b);
+            else encoded.Append('%').Append(b.ToString("X2"));
+        return encoded.ToString();
+    }
+
+    /// <summary>Keeps an ampersand that would start a character reference in Markdown (<c>link_url.rs::escape_entity_ampersands</c>).</summary>
+    private static string EscapeEntityAmpersands(string text)
+    {
+        if (!text.Contains('&')) return text;
+        var escaped = new StringBuilder(text.Length + 8);
+        for (int i = 0; i < text.Length; i++)
+        {
+            escaped.Append(text[i]);
+            if (text[i] != '&') continue;
+            int name = i + 1 < text.Length && text[i + 1] == '#' ? i + 2 : i + 1, end = name;
+            while (end < text.Length && char.IsAsciiLetterOrDigit(text[end]) && end - name < 32) end++;
+            if (end == name || end >= text.Length || text[end] != ';') continue;
+            string reference = text[i..(end + 1)];
+            if (HtmlReferences.Text(reference) != reference) escaped.Append("amp;");
+        }
+        return escaped.ToString();
     }
 
     /// <summary>
@@ -2428,6 +2487,7 @@ internal static class HtmlToMarkdown
     /// </summary>
     private static void AppendEscapedMarkdownTitle(StringBuilder output, string text)
     {
+        text = EscapeEntityAmpersands(text);
         if (!text.Contains('\\') && !text.Contains('"')) { output.Append(text); return; }
         output.Append(text.Replace("\\", "\\\\").Replace("\"", "\\\""));
     }
@@ -3024,7 +3084,7 @@ internal static class HtmlToMarkdown
         // The alt text is escaped like a link label: an inert `alt` holding `]` and `(` would
         // otherwise close the image early and open a second, attacker-controlled link.
         output.Append("![").Append(MarkdownEscapes.ImageAlt(alt)).Append("](");
-        AppendUrlDestination(output, src);
+        AppendUrlDestination(output, src, title is not null);
         if (title is not null)
         {
             output.Append(" \"");
@@ -3047,7 +3107,7 @@ internal static class HtmlToMarkdown
     {
         ctx.Structure?.SeparateWords();
         TrimTrailingWhitespace(output);
-        if (output.Length > 0) output.Append(' ');
+        if (output.Length > 0 && output[^1] != '\n') output.Append(' ');
     }
 
     // ── br / hr ──────────────────────────────────────────────────────────────
@@ -3153,17 +3213,11 @@ internal static class HtmlToMarkdown
 
     private static string LastNonEmptyLine(StringBuilder sb)
     {
-        string s = sb.ToString();
-        int end = s.Length;
-        while (end > 0)
-        {
-            int start = s.LastIndexOf('\n', end - 1);
-            string line = s[(start + 1)..end];
-            if (line.Trim().Length > 0) return line;
-            if (start < 0) break;
-            end = start;
-        }
-        return "";
+        int end = sb.Length;
+        while (end > 0 && char.IsWhiteSpace(sb[end - 1])) end--;
+        int start = end;
+        while (start > 0 && sb[start - 1] != '\n') start--;
+        return sb.ToString(start, end - start);
     }
 
     // ── pre (handlers/code_block.rs) ─────────────────────────────────────────
@@ -3181,6 +3235,15 @@ internal static class HtmlToMarkdown
 
         // The line break after the tag belongs to the markup (`handlers/code_block.rs::process_pre_content`).
         string processed = s[0] == '\n' ? s[1..] : s;
+        if (ctx.InTableCell)
+        {
+            // A cell is one line, so its code is one code span (`format_preformatted_cell_content`).
+            string line = DedentCodeBlock(s.Trim('\n')).Replace('\n', ' ').Replace('\r', ' ');
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+            if (line.Length > 0) RenderCodeWithEscaping(line, output);
+            ctx.Structure?.PushCode(processed, language);
+            return;
+        }
         if (ctx.InListItem && !ctx.InTableCell && !ctx.ConvertAsInline && output.Length > 0)
         {
             bool atMarker = EndsWithBareMarker(output);
@@ -3276,6 +3339,16 @@ internal static class HtmlToMarkdown
     // ── blockquote (handlers/blockquote.rs) ──────────────────────────────────
     private static void HandleBlockquote(HNode node, StringBuilder output, Ctx ctx)
     {
+        if (ctx.InHeading && !ctx.InTableCell)
+        {
+            var words = new StringBuilder();
+            foreach (var c in node.Children) WalkNode(c, words, ctx);
+            string quoted = words.ToString().Trim();
+            if (quoted.Length == 0) return;
+            if (output.Length > 0 && !char.IsWhiteSpace(output[^1])) output.Append(' ');
+            output.Append(quoted).Append(' ');
+            return;
+        }
         if (ctx.ConvertAsInline) { WalkChildren(node, output, ctx); return; }
 
         var bctx = ctx with
@@ -3288,6 +3361,12 @@ internal static class HtmlToMarkdown
         StripBreaks(content, 0);
         string trimmedContent = content.ToString().Trim();
         if (trimmedContent.Length == 0) return;
+        if (ctx.InTableCell)
+        {
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+            output.Append(trimmedContent);
+            return;
+        }
 
         if (ctx.BlockquoteDepth > 0)
         {
@@ -4700,6 +4779,7 @@ internal sealed class HNode
     public string Text = "";              // raw (entities NOT decoded)
     public string AttrString = "";
     public bool IsComment;
+    public bool HeldComment;              // a comment stood in it; comments are not in the tree
     public readonly List<HNode> Children = new();
     public HNode? Parent;
     public int Index;
@@ -4788,6 +4868,7 @@ internal static class HtmlDom
             if (pos + 3 < n && src[pos + 1] == '!' && src[pos + 2] == '-' && src[pos + 3] == '-')
             {
                 pos = HtmlWalker.CommentEnd(src, pos);
+                tree.Comment();
                 continue;
             }
             // A processing instruction is not markup to the reference parser. `parse_tag`
