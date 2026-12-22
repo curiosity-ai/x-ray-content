@@ -22,10 +22,6 @@ internal static class PdfRotationRepair
     /// word boundary, as a fraction of span height.</summary>
     private const double AtomicFragmentGapRatio = 0.15;
 
-    /// <summary>Cross-axis spans within this fraction of the taller span's height belong to the
-    /// same rotated-frame line rather than a new row.</summary>
-    private const double RotatedLineCrossToleranceRatio = 0.5;
-
     /// <summary>
     /// Minimum share of a page's characters that must be rotated before the whole-page rewrite
     /// fires. The repair replaces the <em>entire</em> page's assembly with a verbatim
@@ -68,13 +64,31 @@ internal static class PdfRotationRepair
     }
 
     /// <summary>
+    /// Whether the upright spans take more than one row: the page's own assembly keeps the breaks between them.
+    /// </summary>
+    private static bool UprightTextHasMultipleRows(IReadOnlyList<TextSpan> spans)
+    {
+        double low = double.NegativeInfinity, high = double.PositiveInfinity;
+        int count = 0;
+        foreach (var s in spans)
+        {
+            if (!IsUnrotated(s.RotationDegrees) || string.IsNullOrWhiteSpace(s.Text)) continue;
+            if (!double.IsFinite(s.Y) || !double.IsFinite(s.Y + s.Height)) continue;
+            low = Math.Max(low, Math.Min(s.Y, s.Y + s.Height));
+            high = Math.Min(high, Math.Max(s.Y, s.Y + s.Height));
+            count++;
+        }
+        return count > 1 && low >= high;
+    }
+
+    /// <summary>
     /// Repair a page containing rotated runs, or return <c>null</c> to leave the page's normal
     /// assembly completely untouched — which is the safety property this rests on: an upright
     /// page is never rewritten and its output cannot drift.
     /// </summary>
     public static string? RepairRotatedPageText(IReadOnlyList<TextSpan> spans)
     {
-        if (!PageHasRotatedSpans(spans) || !RotationIsDominant(spans)) return null;
+        if (!PageHasRotatedSpans(spans) || !RotationIsDominant(spans) || UprightTextHasMultipleRows(spans)) return null;
 
         // Ordering stays at identity: deciding a better cross-region order is the part that
         // genuinely needs layout hints, which the native path does not have.
@@ -130,8 +144,8 @@ internal static class PdfRotationRepair
         return heights[heights.Count / 2] * 1.5;
     }
 
-    /// <summary>Append one maximal same-rotation run. A rotated run is line-clustered,
-    /// advance-sorted and gap-spaced; an upright run keeps the order it arrived in and is only
+    /// <summary>Append one maximal same-rotation run. A rotated run is written a line per
+    /// row in its own frame (<see cref="PdfRotatedRunOrder"/>); an upright run keeps the order it arrived in and is only
     /// given back the separators the page assembler would have put between its spans.</summary>
     private static void AppendRun(StringBuilder text, IReadOnlyList<TextSpan> spans,
         IReadOnlyList<int> order, int from, int to, double rotation, double paragraphGap)
@@ -142,27 +156,16 @@ internal static class PdfRotationRepair
             return;
         }
 
-        int lineStart = from;
-        bool firstLine = true;
-        while (lineStart < to)
+        var placed = new List<PdfRotatedRunOrder.Placed>(to - from);
+        for (int i = from; i < to; i++)
         {
-            var anchor = spans[order[lineStart]];
-            double anchorCross = UprightReadingOrigin(anchor).Cross;
-            int lineEnd = lineStart + 1;
-            while (lineEnd < to)
-            {
-                var candidate = spans[order[lineEnd]];
-                double candidateCross = UprightReadingOrigin(candidate).Cross;
-                double tolerance = Math.Max(Math.Max(anchor.Height, candidate.Height), double.Epsilon)
-                                   * RotatedLineCrossToleranceRatio;
-                if (Math.Abs(candidateCross - anchorCross) > tolerance) break;
-                lineEnd++;
-            }
-
-            if (!firstLine && text.Length > 0 && !char.IsWhiteSpace(text[^1])) text.Append(' ');
-            firstLine = false;
-            AppendRotatedLine(text, spans, order, lineStart, lineEnd);
-            lineStart = lineEnd;
+            var (start, cross) = UprightReadingOrigin(spans[order[i]]);
+            placed.Add(new(order[i], start, start + spans[order[i]].Width, cross));
+        }
+        foreach (var line in PdfRotatedRunOrder.Order(placed, placed.Select(p => spans[p.Index].Height)))
+        {
+            if (text.Length > 0 && text[^1] != '\n') text.Append('\n');
+            AppendRotatedLine(text, spans, line);
         }
     }
 
@@ -214,14 +217,10 @@ internal static class PdfRotationRepair
     /// <summary>Sort one rotated-frame line by advance-axis position and join it, spacing
     /// wherever the advance gap looks like a real word boundary rather than kerning.</summary>
     private static void AppendRotatedLine(StringBuilder text, IReadOnlyList<TextSpan> spans,
-        IReadOnlyList<int> order, int from, int to)
+        List<int> line)
     {
-        var ordered = new List<int>(to - from);
-        for (int i = from; i < to; i++) ordered.Add(order[i]);
-        ordered.Sort((a, b) => UprightReadingOrigin(spans[a]).Advance.CompareTo(UprightReadingOrigin(spans[b]).Advance));
-
         double? previousAdvanceEnd = null;
-        foreach (int index in ordered)
+        foreach (int index in line.OrderBy(i => UprightReadingOrigin(spans[i]).Advance))
         {
             var span = spans[index];
             double advanceStart = UprightReadingOrigin(span).Advance;
@@ -229,7 +228,8 @@ internal static class PdfRotationRepair
             {
                 double gap = advanceStart - previousEnd;
                 double kerningLimit = Math.Max(span.Height, double.Epsilon) * AtomicFragmentGapRatio;
-                if (gap > kerningLimit && text.Length > 0 && !char.IsWhiteSpace(text[^1])) text.Append(' ');
+                // A script drawn after a run starts inside the run's extent and is its own word.
+                if (Math.Abs(gap) > kerningLimit && text.Length > 0 && !char.IsWhiteSpace(text[^1])) text.Append(' ');
             }
             text.Append(span.Text);
             previousAdvanceEnd = advanceStart + span.Width;
