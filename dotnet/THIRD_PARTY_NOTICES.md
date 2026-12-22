@@ -79,8 +79,8 @@ carries, which the packagers' note above is about:
 | Package | License | Brings |
 |---|---|---|
 | `NanoOCR` 26.12.9638 | Apache-2.0 (code and the Myna OCR weights in `NanoOCR.Models`) | the default recognizer; SkiaSharp (MIT) and PDFium (Apache-2.0) transitively |
-| `PaddleOCR` 26.9.5517 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
-| `PaddleOCR.Pdf` 26.9.5517 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
+| `PaddleOCR` 26.12.9819 | Apache-2.0 | the PaddleOCR-VL recognizer; SkiaSharp (MIT) transitively |
+| `PaddleOCR.Pdf` 26.12.9819 | Apache-2.0 | page rasterisation; `PDFtoImage` (MIT) and PDFium (Apache-2.0) transitively |
 
 Two consequences worth stating plainly. **Native binaries** now reach a consumer
 who restores the package — SkiaSharp's and PDFium's — which is the trade-off the

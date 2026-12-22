@@ -86,8 +86,8 @@
          version, or points OcrOptions.NanoOcrModelDirectory at a model folder. Like PaddleOCR it loads
          only once a caller turns OCR on. -->
     <PackageReference Include="NanoOCR" Version="$(NanoOcrVersion)" />
-    <PackageReference Include="PaddleOCR" Version="26.9.5517" />
-    <PackageReference Include="PaddleOCR.Pdf" Version="26.9.5517" />
+    <PackageReference Include="PaddleOCR" Version="26.12.9819" />
+    <PackageReference Include="PaddleOCR.Pdf" Version="26.12.9819" />
   </ItemGroup>
 
 </Project>
