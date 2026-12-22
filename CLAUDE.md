@@ -41,7 +41,8 @@ When a Rust code path branches into an excluded feature, the C# port takes the
 port of it — off by default, opt-in, and a different engine. See
 [Deviation: optional OCR](#deviation-optional-ocr). A second, much smaller deviation
 renders a spreadsheet's cells the way the spreadsheet shows them — see
-[Deviation: formatted Excel cells](#deviation-formatted-excel-cells).
+[Deviation: formatted Excel cells](#deviation-formatted-excel-cells). A third is how a literal
+underscore is written: [Deviation: literal underscores](#deviation-literal-underscores).
 
 **Photoshop documents are an addition beyond upstream**, not a port: xberg has no PSD
 extractor. See [Addition: Photoshop documents](#addition-photoshop-documents-psdpsb).
@@ -585,6 +586,14 @@ percentage there is still a ratio. Bringing it along is a separate change and a 
 an ODS cell already carries its displayed text in the `<text:p>` the extractor reads only for
 string cells, so it needs no format grammar at all — OpenDocument's `number:` style elements
 are a different language from Excel's format codes, and nothing above would be reused.
+
+---
+
+## Deviation: literal underscores
+
+Upstream writes an underscore that would open emphasis as `&#95;`, in Markdown and in HTML. The port writes `\_` and `_`, so that a
+name such as `_config` is found by a search of the written text. `MdNode.LiteralUnderscore()` is the node for it. Inside a formula the
+reference stays, because there `\_` is TeX's own escape. The TestRunner rewrites the goldens accordingly.
 
 ---
 

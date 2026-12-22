@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using XRay.Content.Core;
 using XRay.Content.Internal.Html;
+using XRay.Content.Internal.Markup;
 using XRay.Content.Internal.MathMarkup;
 using XRay.Content.Types;
 
@@ -54,11 +55,7 @@ public sealed class HtmlExtractor : IExtractor
                     + "the structure below it was flattened.",
             });
 
-        // Upstream normalizes the input once, before anything reads it, so the metadata collector
-        // — which runs inside its conversion — never sees a carriage return. This port collects
-        // metadata in a separate pass, so it has to do the same normalization here or a title
-        // spanning two source lines keeps its CRLF where the golden has a bare newline.
-        var htmlMeta = HtmlMeta.Extract(HtmlToMarkdown.NormalizeInput(html));
+        var htmlMeta = structure.Metadata;
         var metadata = new Metadata();
         if (!IsEmpty(htmlMeta))
         {
@@ -77,7 +74,7 @@ public sealed class HtmlExtractor : IExtractor
         {
             metadata.OutputFormat = "markdown";
             string markdown = math is null ? contentText : HtmlToMarkdown.ConvertWithStructure(converted, false, out _, config.Html, config.ContentFilter);
-            markdown = MathmlCommentRe.Replace(ScriptMarks.ToTags(markdown), "");
+            markdown = HtmlToMarkdown.WithoutMathmlComments(ScriptMarks.ToTags(markdown));
             doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(math?.Write(markdown) ?? markdown);
         }
 
@@ -105,15 +102,6 @@ public sealed class HtmlExtractor : IExtractor
     /// <summary>An <c>alt</c> attribute's value.</summary>
     private static readonly Regex AltAttrRe = new(
         @"\balt\s*=\s*[""']([^""']*)[""']", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-
-    /// <summary>
-    /// The <c>&lt;!-- MathML: ... --&gt;</c> comment the markdown conversion emits inline for
-    /// every <c>&lt;math&gt;</c> element it converts. It serializes the raw MathML XML and leaks
-    /// straight into the pre-rendered content; it carries no value once the equation has been
-    /// recovered as LaTeX below, so it is stripped.
-    /// </summary>
-    private static readonly Regex MathmlCommentRe = new(
-        @"<!--\s*MathML:.*?-->\s*", RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
     /// <summary>
     /// Recover MathML equations as LaTeX <c>Formula</c> elements
@@ -248,20 +236,21 @@ public sealed class HtmlExtractor : IExtractor
             {
                 case StructureKind.Group:
                     budget.Enter();
-                    b.PushGroupStart(node.Label is null ? null : ScriptMarks.Drop(node.Label), null);
+                    b.PushGroupStart(node.Label, null);
                     WalkStructure(s, node.Children, b, budget);
                     b.PushGroupEnd();
                     budget.Leave();
                     break;
                 case StructureKind.Heading:
                     budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    uint heading = b.PushHeading(node.Level, ScriptMarks.ToAnnotations(node.Text, out var headingScripts), null, null);
-                    if (headingScripts.Count > 0) b.SetAnnotations(heading, headingScripts);
+                    uint heading = b.PushHeading(node.Level, node.Text, null, null);
+                    PushLinks(node, b);
+                    if (node.Annotations.Count > 0) b.SetAnnotations(heading, node.Annotations);
                     break;
                 case StructureKind.Paragraph:
                     budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    string paragraph = ScriptMarks.ToAnnotations(node.Text, out var paragraphScripts);
-                    b.PushParagraph(paragraph, paragraphScripts, null, null);
+                    PushLinks(node, b);
+                    b.PushParagraph(node.Text, node.Annotations, null, null);
                     break;
                 case StructureKind.List:
                     budget.Enter();
@@ -275,8 +264,8 @@ public sealed class HtmlExtractor : IExtractor
                     bool ordered = node.Parent >= 0
                         && s.Nodes[node.Parent] is { Kind: StructureKind.List, Ordered: true };
                     budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    string item = ScriptMarks.ToAnnotations(node.Text, out var itemScripts);
-                    b.PushListItem(item, ordered, itemScripts, null, null);
+                    PushLinks(node, b);
+                    b.PushListItem(node.Text, ordered, node.Annotations, null, null);
                     WalkStructure(s, node.Children, b, budget);
                     break;
                 }
@@ -308,6 +297,19 @@ public sealed class HtmlExtractor : IExtractor
                     b.PushCode(node.Text, node.Language, null, null);
                     break;
             }
+        }
+    }
+
+    /// <summary>Reports the targets of a node's links (<c>push_link_uris_from_annotations</c>).</summary>
+    private static void PushLinks(StructureNode node, InternalDocumentBuilder b)
+    {
+        byte[]? bytes = null;
+        foreach (var annotation in node.Annotations)
+        {
+            if (annotation.Kind is not { Which: AnnotationKind.Tag.Link, Url: { Length: > 0 } url }) continue;
+            bytes ??= Encoding.UTF8.GetBytes(node.Text);
+            string label = Encoding.UTF8.GetString(bytes, (int)annotation.Start, (int)(annotation.End - annotation.Start));
+            b.PushUri(MarkupHelpers.Hyperlink(url, label.Length == 0 ? null : label));
         }
     }
 

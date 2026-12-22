@@ -76,8 +76,6 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
 
 ## Formats it reads
 
-49 extractors, covering 103 MIME types across 130 file extensions:
-
 - **Office** — Word, Excel, PowerPoint (modern and legacy binary), OpenDocument, RTF,
   WordPerfect, HWP/HWPX, iWork
 - **PDF** — text, geometry, tables, encrypted files (user and owner passwords), annotations,
@@ -89,6 +87,8 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
 - **Data** — CSV/TSV, DBF, JSON/JSONL, YAML, TOML, Jupyter notebooks
 - **Academic** — BibTeX and citation formats
 - **Subtitles** — WebVTT
+- **Maps and drawings** — GeoJSON, GPX, KML/KMZ, GML, shapefiles, DXF, IGES, IFC and STEP: title, metadata and
+  tables, not geometry
 - **Images** — metadata and EXIF (pixels are read only by the opt-in OCR pass)
 - **Photoshop** — PSD and PSB: the layer tree as headings, type-layer text beneath its layer,
   embedded smart objects, and document facts as metadata, read through

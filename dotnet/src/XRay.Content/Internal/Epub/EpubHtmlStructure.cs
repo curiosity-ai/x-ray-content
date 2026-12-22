@@ -521,6 +521,11 @@ internal static class EpubHtmlStructure
                     FlushListItem();
                     if (_listItemOpen.Count > 0) _listItemOpen[^1] = false;
                     break;
+                case "table" when _nestedTableDepth > 0:
+                    _nestedTableDepth--;
+                    break;
+                case "tr" or "th" or "td" when _nestedTableDepth > 0:
+                    break;
                 case "table":
                     if (_table is not null)
                     {
@@ -560,9 +565,7 @@ internal static class EpubHtmlStructure
                     {
                         var fig = _figure;
                         _figure = null;
-                        string? capTrimmed = fig.Caption?.ToString().Trim();
-                        string? desc = !string.IsNullOrEmpty(capTrimmed) ? capTrimmed : fig.ImgAlt;
-                        PushImageWithSrc(desc, fig.ImgSrc);
+                        PushImageWithSrc(Markup.MarkupHelpers.FigureText(fig.ImgAlt, fig.Caption?.ToString()), fig.ImgSrc);
                     }
                     break;
                 case "figcaption":
@@ -587,14 +590,6 @@ internal static class EpubHtmlStructure
         private void EmitTableWithSpans(List<List<CellMeta>> rows)
         {
             uint numRows = (uint)rows.Count;
-            uint numCols = 0;
-            foreach (var r in rows)
-            {
-                uint sum = 0;
-                foreach (var c in r) sum += c.ColSpan;
-                if (sum > numCols) numCols = sum;
-            }
-
             bool hasSpans = rows.Any(r => r.Any(c => c.ColSpan > 1 || c.RowSpan > 1));
 
             if (!hasSpans)
@@ -605,25 +600,18 @@ internal static class EpubHtmlStructure
             }
 
             var gridCells = new List<GridCell>();
-            for (int rowIdx = 0; rowIdx < rows.Count; rowIdx++)
-            {
-                uint colOffset = 0;
-                foreach (var cell in rows[rowIdx])
+            int cols = GridFlatten.ResolveSpanGrid(rows, c => (int)c.ColSpan, c => (int)c.RowSpan, (row, col, cell) =>
+                gridCells.Add(new GridCell
                 {
-                    gridCells.Add(new GridCell
-                    {
-                        Content = cell.Text,
-                        Row = (uint)rowIdx,
-                        Col = colOffset,
-                        RowSpan = cell.RowSpan,
-                        ColSpan = cell.ColSpan,
-                        IsHeader = cell.IsHeader,
-                    });
-                    colOffset += cell.ColSpan;
-                }
-            }
+                    Content = cell.Text,
+                    Row = (uint)row,
+                    Col = (uint)col,
+                    RowSpan = cell.RowSpan,
+                    ColSpan = cell.ColSpan,
+                    IsHeader = cell.IsHeader,
+                }));
 
-            PushNode(NodeContent.Table(new TableGrid { Rows = numRows, Cols = numCols, Cells = gridCells }));
+            PushNode(NodeContent.Table(new TableGrid { Rows = numRows, Cols = (uint)cols, Cells = gridCells }));
         }
 
         // -------------------------------------------------------------------

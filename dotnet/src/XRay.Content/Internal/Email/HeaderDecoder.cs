@@ -11,7 +11,8 @@ internal static class HeaderDecoder
     /// <summary>
     /// Decode an RFC 2047 header value (<c>=?charset?B|Q?text?=</c>). Runs of adjacent
     /// encoded-words separated only by whitespace are concatenated with the whitespace
-    /// dropped (per RFC 2047 §6.2). Non-encoded text is passed through unchanged.
+    /// dropped (per RFC 2047 §6.2). Non-encoded text is passed through unchanged. Words of one character set are
+    /// decoded together: many mail programs cut a header between the bytes of a character.
     /// </summary>
     internal static string DecodeEncodedWords(string input)
     {
@@ -22,24 +23,36 @@ internal static class HeaderDecoder
         int i = 0;
         int n = input.Length;
         bool prevWasEncoded = false;
+        var pending = new List<byte>();
+        string pendingCharset = "";
+
+        void Flush()
+        {
+            if (pending.Count > 0) sb.Append(CharsetDecoder.Decode(pendingCharset, pending.ToArray()));
+            pending.Clear();
+        }
 
         while (i < n)
         {
             int start = input.IndexOf("=?", i, StringComparison.Ordinal);
             if (start < 0)
             {
+                Flush();
                 sb.Append(input, i, n - i);
                 break;
             }
 
             // Emit the literal gap before this token.
             string gap = input.Substring(i, start - i);
+            bool word = TryDecodeOneWord(input, start, out string charset, out byte[] bytes, out int end);
+            if (!word || gap.Trim().Length > 0 || !charset.Equals(pendingCharset, StringComparison.OrdinalIgnoreCase)) Flush();
             if (!(prevWasEncoded && gap.Trim().Length == 0))
                 sb.Append(gap);
 
-            if (TryDecodeOneWord(input, start, out string decoded, out int end))
+            if (word)
             {
-                sb.Append(decoded);
+                pendingCharset = charset;
+                pending.AddRange(bytes);
                 i = end;
                 prevWasEncoded = true;
             }
@@ -51,12 +64,14 @@ internal static class HeaderDecoder
             }
         }
 
+        Flush();
         return sb.ToString();
     }
 
-    private static bool TryDecodeOneWord(string s, int start, out string decoded, out int end)
+    private static bool TryDecodeOneWord(string s, int start, out string charset, out byte[] bytes, out int end)
     {
-        decoded = "";
+        charset = "";
+        bytes = [];
         end = start;
         // Layout: =?charset?enc?text?=
         int p1 = s.IndexOf('?', start + 2);
@@ -66,11 +81,10 @@ internal static class HeaderDecoder
         int p3 = s.IndexOf("?=", p2 + 1, StringComparison.Ordinal);
         if (p3 < 0) return false;
 
-        string charset = s.Substring(start + 2, p1 - (start + 2));
+        charset = s.Substring(start + 2, p1 - (start + 2));
         char enc = char.ToUpperInvariant(s[p1 + 1]);
         string text = s.Substring(p2 + 1, p3 - (p2 + 1));
 
-        byte[] bytes;
         if (enc == 'B')
         {
             try { bytes = ContentTransferDecoder.DecodeBase64(text); }
@@ -85,7 +99,6 @@ internal static class HeaderDecoder
             return false;
         }
 
-        decoded = CharsetDecoder.Decode(charset, bytes);
         end = p3 + 2;
         return true;
     }
