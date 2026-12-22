@@ -18,8 +18,6 @@ public sealed class XmlExtractor : IExtractor
         "application/xml",
         "text/xml",
         Mime.KmlMimeType,
-        Mime.GpxMimeType,
-        Mime.GmlMimeType,
         "image/svg+xml",
         "application/x-endnote+xml",
         Mime.OdgFlatMimeType,

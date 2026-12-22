@@ -23,13 +23,18 @@ internal static class ArchiveDocument
     /// or a new one when this is the outermost.
     /// </summary>
     public static InternalDocument Extract(
-        ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config, Func<byte[], ArchiveBudget, ArchiveReadResult> read)
+        ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config, Func<byte[], ArchiveBudget, ArchiveReadResult> read) =>
+        WithBudget(content, config, (bytes, budget) => Build(read(bytes, budget), mimeType, config, budget));
+
+    /// <summary>Runs a reader of archives under the extraction's one budget.</summary>
+    public static InternalDocument WithBudget(
+        ReadOnlySpan<byte> content, ExtractionConfig config, Func<byte[], ArchiveBudget, InternalDocument> extract)
     {
         var outer = _budget;
         _budget ??= new ArchiveBudget(config.SecurityLimits ?? new SecurityLimits());
         try
         {
-            return Build(read(content.ToArray(), _budget), mimeType, config, _budget);
+            return extract(content.ToArray(), _budget);
         }
         finally
         {
@@ -44,43 +49,8 @@ internal static class ArchiveDocument
     {
         var info = read.Info;
         string format = info.Format;
-
-        // Recursively extract children through the public pipeline, bounded by MaxArchiveDepth.
-        var children = new List<ArchiveEntry>();
         var warnings = new List<ProcessingWarning>();
-        void Warn(string message) => warnings.Add(new ProcessingWarning { Source = "archive", Message = message });
-
-        if (read.Unreadable.Count > 0)
-            Warn($"Skipped {read.Unreadable.Count} archive {Entries(read.Unreadable.Count)} that could not be read: "
-                + NameList(read.Unreadable));
-
-        if (_depth < MaxArchiveDepth && read.FileBytes.Count > 0)
-        {
-            int entryIndex = 0;
-            var filtered = new List<string>();
-            foreach (var (path, bytes) in read.FileBytes)
-            {
-                Cancel.Every(entryIndex++, 0x07);
-                string? mime = IsBookkeeping(path) ? null : DetectChildMime(path, bytes);
-                if (mime is null || mime == Mime.OctetStream) { filtered.Add(path); continue; }
-
-                if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is not { } entry)
-                    continue;
-                if (budget.ChargeOutput(entry.Result.Content) is { } refused)
-                {
-                    Warn($"Skipped '{path}' and the remaining archive entries: extracted output across nested archives "
-                        + $"exceeds the max_content_size budget ({refused})");
-                    break;
-                }
-                children.Add(entry);
-            }
-            if (filtered.Count > 0)
-            {
-                filtered.Sort(StringComparer.Ordinal);
-                Warn($"Filtered {filtered.Count} bookkeeping/binary {Entries(filtered.Count)} (e.g. .DS_Store, __MACOSX, "
-                    + $"__pycache__, .pyc) from archive children: {NameList(filtered)}");
-            }
-        }
+        var children = ExtractChildren(read, config, budget, warnings);
 
         var archiveMeta = new ArchiveMetadata
         {
@@ -123,6 +93,47 @@ internal static class ArchiveDocument
         doc.Children = children.Count == 0 ? null : children;
         foreach (var w in warnings) doc.ProcessingWarnings.Add(w);
         return doc;
+    }
+
+    /// <summary>Every member extracted through the public pipeline, bounded by the nesting depth and the budget.</summary>
+    internal static List<ArchiveEntry> ExtractChildren(
+        ArchiveReadResult read, ExtractionConfig config, ArchiveBudget budget, List<ProcessingWarning> warnings)
+    {
+        var children = new List<ArchiveEntry>();
+        void Warn(string message) => warnings.Add(new ProcessingWarning { Source = "archive", Message = message });
+
+        if (read.Unreadable.Count > 0)
+            Warn($"Skipped {read.Unreadable.Count} archive {Entries(read.Unreadable.Count)} that could not be read: "
+                + NameList(read.Unreadable));
+
+        if (_depth < MaxArchiveDepth && read.FileBytes.Count > 0)
+        {
+            int entryIndex = 0;
+            var filtered = new List<string>();
+            foreach (var (path, bytes) in read.FileBytes)
+            {
+                Cancel.Every(entryIndex++, 0x07);
+                string? mime = IsBookkeeping(path) ? null : DetectChildMime(path, bytes);
+                if (mime is null || mime == Mime.OctetStream) { filtered.Add(path); continue; }
+
+                if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is not { } entry)
+                    continue;
+                if (budget.ChargeOutput(entry.Result.Content) is { } refused)
+                {
+                    Warn($"Skipped '{path}' and the remaining archive entries: extracted output across nested archives "
+                        + $"exceeds the max_content_size budget ({refused})");
+                    break;
+                }
+                children.Add(entry);
+            }
+            if (filtered.Count > 0)
+            {
+                filtered.Sort(StringComparer.Ordinal);
+                Warn($"Filtered {filtered.Count} bookkeeping/binary {Entries(filtered.Count)} (e.g. .DS_Store, __MACOSX, "
+                    + $"__pycache__, .pyc) from archive children: {NameList(filtered)}");
+            }
+        }
+        return children;
     }
 
     private static string Entries(int count) => count == 1 ? "entry" : "entries";
