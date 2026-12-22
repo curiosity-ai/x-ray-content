@@ -94,6 +94,8 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
   embedded smart objects, and document facts as metadata, read through
   [`X-Ray.Psd`](https://github.com/curiosity-ai/x-ray-others) without decoding a pixel. An X-Ray
   addition: upstream Xberg does not extract Photoshop files
+- **Computer Graphics Metafiles** — CGM and WebCGM: the text of each picture, and its named layers and
+  hotspots as a list, read through [`X-Ray.Cgm`](https://github.com/curiosity-ai/x-ray-others). Also an X-Ray addition
 - **Archives** — ZIP, TAR, 7z, GZip, extracted recursively as child documents
 - **Source code** — resolved by extension or shebang
 
