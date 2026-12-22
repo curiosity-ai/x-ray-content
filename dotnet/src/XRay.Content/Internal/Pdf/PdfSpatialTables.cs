@@ -129,6 +129,9 @@ internal static partial class PdfSpatialTables
     /// </summary>
     private const double DecorationBandMargin = 0.15;
 
+    /// <summary>Gap, in em, under which two pieces of one run are one word.</summary>
+    private const float WordFuseEm = 1.0f;
+
     /// <summary>Height of one bucket of the word index the decoration filter probes.</summary>
     private const double DecorationBucketHeight = 8.0;
 
@@ -145,8 +148,23 @@ internal static partial class PdfSpatialTables
     /// </remarks>
     public static List<TableSpan> WordsFromOxSpans(IReadOnlyList<OxTextSpan> spans)
     {
-        var words = new List<TableSpan>();
+        // Pieces of one word that only a wide kern set apart are one word again; a jump to another column is many ems
+        // wide, and a step back is another line (`extract_table_word_spans`).
+        var fused = new List<OxWord>();
         foreach (var w in OxWordExtraction.ExtractWords(spans))
+        {
+            // The space of the source goes with the word: on a tight or tiny face the gap alone does not show it.
+            if (w.SpaceBefore) w.Text = " " + w.Text;
+            if (fused.Count > 0 && w.ContinuesPrevious && fused[^1] is var prev
+                && MathF.Abs(w.Bbox.X - (prev.Bbox.X + prev.Bbox.Width))
+                    < MathF.Max(MathF.Max(prev.AvgFontSize, w.AvgFontSize), 1.0f) * WordFuseEm)
+                prev.Absorb(w);
+            else
+                fused.Add(w);
+        }
+
+        var words = new List<TableSpan>();
+        foreach (var w in fused)
         {
             words.Add(new TableSpan
             {
