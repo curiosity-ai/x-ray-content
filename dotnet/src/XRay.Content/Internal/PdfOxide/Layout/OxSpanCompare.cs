@@ -44,6 +44,18 @@ internal static class OxSpanCompare
     }
 
     /// <summary>
+    /// A number for sorting a list by <paramref name="value"/> and then by index: it orders as
+    /// <see cref="SafeFloatCmp"/> does, and a list of plain numbers sorts several times faster than one behind a
+    /// comparison delegate. The index is the low half.
+    /// </summary>
+    public static long SortKey(float value, int index)
+    {
+        int bits = float.IsNaN(value) ? int.MaxValue : BitConverter.SingleToInt32Bits(value == 0.0f ? 0.0f : value);
+        bits ^= (bits >> 31) & int.MaxValue;
+        return ((long)bits << 32) | (uint)index;
+    }
+
+    /// <summary>
     /// Rust's <c>as i32</c> saturates at the integer bounds where a C# cast wraps to
     /// an arbitrary value, which would drop a degenerate-CTM span into a random band.
     /// </summary>

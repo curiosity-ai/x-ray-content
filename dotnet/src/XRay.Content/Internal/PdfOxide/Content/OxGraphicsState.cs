@@ -204,23 +204,39 @@ internal sealed class OxGraphicsStateStack
 {
     private readonly List<OxGraphicsState> _stack = new() { new OxGraphicsState() };
 
-    /// <summary>The current graphics state; the stack is never empty.</summary>
-    internal OxGraphicsState Current => _overflowState ?? _stack[^1];
+    /// <summary>
+    /// The levels q opened that nothing has looked at yet. A page of drawings saves its state for every shape, and most
+    /// of those states are dropped untouched, so a copy is made when <see cref="Current"/> is first asked for.
+    /// </summary>
+    private int _untouched;
+
+    /// <summary>The current graphics state, to read or write; the stack is never empty.</summary>
+    internal OxGraphicsState Current
+    {
+        get
+        {
+            for (; _untouched > 0; _untouched--) _stack.Add(_stack[^1].Clone());
+            return _overflowState ?? _stack[^1];
+        }
+    }
+
+    /// <summary>The current graphics state, for reading only.</summary>
+    internal OxGraphicsState Seen => _overflowState ?? _stack[^1];
 
     /// <summary>Stack depth, always at least 1.</summary>
-    internal int Depth => _stack.Count;
+    internal int Depth => _stack.Count + _untouched;
 
     /// <summary>Save the current graphics state (q).</summary>
     internal void Save()
     {
-        if (_stack.Count >= MAX_DEPTH)
+        if (Depth >= MAX_DEPTH)
         {
             // Past the cap the levels are only counted, so the matching Q operators stay balanced.
             _overflowState ??= Current.Clone();
             _overflow++;
             return;
         }
-        _stack.Add(Current.Clone());
+        _untouched++;
     }
 
     /// <summary>
@@ -234,9 +250,10 @@ internal sealed class OxGraphicsStateStack
         {
             if (--_overflow == 0) _overflowState = null;
         }
-        else if (_stack.Count > _floor.Depth)
+        else if (Depth > _floor.Depth)
         {
-            _stack.RemoveAt(_stack.Count - 1);
+            if (_untouched > 0) _untouched--;
+            else _stack.RemoveAt(_stack.Count - 1);
         }
     }
 
@@ -248,7 +265,7 @@ internal sealed class OxGraphicsStateStack
     {
         var outer = _floor;
         Save();
-        _floor = (_stack.Count, _overflow);
+        _floor = (Depth, _overflow);
         return outer;
     }
 
@@ -257,6 +274,7 @@ internal sealed class OxGraphicsStateStack
     {
         var (depth, overflow) = _floor;
         _floor = outer;
+        _untouched = Math.Max(Math.Min(Depth, depth) - _stack.Count, 0);
         if (_stack.Count > depth) _stack.RemoveRange(depth, _stack.Count - depth);
         _overflow = overflow;
         if (_overflow == 0) _overflowState = null;

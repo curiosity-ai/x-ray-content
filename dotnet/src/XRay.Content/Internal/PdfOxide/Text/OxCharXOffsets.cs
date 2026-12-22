@@ -64,18 +64,16 @@ internal static class OxCharXOffsets
         var assigned = fpool.Rent(Math.Max(maxRunes, 1));
         var hasAnchor = bpool.Rent(Math.Max(maxRunes, 1));
         var offs = fpool.Rent(Math.Max(maxRunes, 1));
+        var keys = System.Buffers.ArrayPool<long>.Shared.Rent(glyphCount);
+        // The glyphs around one baseline, left to right. The spans of a line mostly share it.
         var idx = new List<int>();
+        float idxY = float.NaN, idxTol = float.NaN;
         try
         {
-        for (int i = 0; i < glyphCount; i++) byY[i] = i;
-        var byYSpan = byY.AsSpan(0, glyphCount);
-        // Stable by construction: the index itself breaks ties, which is what the previous
-        // SortStable guaranteed.
-        byYSpan.Sort((a, b) =>
-        {
-            int c = OxSpanCompare.SafeFloatCmp(accurate[a].OriginY, accurate[b].OriginY);
-            return c != 0 ? c : a.CompareTo(b);
-        });
+        // Stable by construction: the index itself breaks ties.
+        for (int i = 0; i < glyphCount; i++) keys[i] = OxSpanCompare.SortKey(accurate[i].OriginY, i);
+        keys.AsSpan(0, glyphCount).Sort();
+        for (int i = 0; i < glyphCount; i++) byY[i] = (int)keys[i];
         for (int i = 0; i < glyphCount; i++) ysBuf[i] = accurate[byY[i]].OriginY;
         var ys = ysBuf.AsSpan(0, glyphCount);
 
@@ -105,28 +103,27 @@ internal static class OxCharXOffsets
             // rounds differently — the widened bracket keeps the range a superset. Ordering
             // by (origin X, source index) reproduces a stable filter-then-sort: ties on X
             // keep their extraction order.
-            float bracket = baselineTol + MathF.Abs(baselineTol) * 1e-6f + SingleEpsilon;
-            int lo = PartitionPointLess(ys, span.Bbox.Y - bracket);
-            int hi = PartitionPointLessOrEqual(ys, span.Bbox.Y + bracket);
-
-            idx.Clear();
-            for (int k = lo; k < hi; k++)
+            if (span.Bbox.Y != idxY || baselineTol != idxTol)
             {
-                int i = byY[k];
-                if (MathF.Abs(accurate[i].OriginY - span.Bbox.Y) <= baselineTol)
+                (idxY, idxTol) = (span.Bbox.Y, baselineTol);
+                float bracket = baselineTol + MathF.Abs(baselineTol) * 1e-6f + SingleEpsilon;
+                int lo = PartitionPointLess(ys, span.Bbox.Y - bracket);
+                int hi = PartitionPointLessOrEqual(ys, span.Bbox.Y + bracket);
+                int found = 0;
+                for (int k = lo; k < hi; k++)
                 {
-                    idx.Add(i);
+                    int i = byY[k];
+                    if (MathF.Abs(accurate[i].OriginY - span.Bbox.Y) <= baselineTol)
+                        keys[found++] = OxSpanCompare.SortKey(accurate[i].OriginX, i);
                 }
+                keys.AsSpan(0, found).Sort();
+                idx.Clear();
+                for (int k = 0; k < found; k++) idx.Add((int)keys[k]);
             }
             if (idx.Count == 0)
             {
                 continue;
             }
-            idx.Sort((a, b) =>
-            {
-                int c = OxSpanCompare.SafeFloatCmp(accurate[a].OriginX, accurate[b].OriginX);
-                return c != 0 ? c : a.CompareTo(b);
-            });
 
             // Greedy per-glyph alignment: anchor at the char nearest the span's left edge,
             // then walk the span's glyphs, matching each to the next equal char within a
@@ -219,6 +216,7 @@ internal static class OxCharXOffsets
         finally
         {
             ipool.Return(byY);
+            System.Buffers.ArrayPool<long>.Shared.Return(keys);
             fpool.Return(ysBuf);
             fpool.Return(assigned);
             fpool.Return(offs);

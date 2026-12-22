@@ -372,7 +372,7 @@ internal sealed partial class OxTextExtractor
                 StateStack.Restore();
                 ForgetDrawnEnd();
 
-                var restored = StateStack.Current;
+                var restored = StateStack.Seen;
                 CachedCurrentFont = restored.FontName is { } fontName && Fonts.TryGetValue(fontName, out var font)
                     ? font
                     : null;

@@ -942,6 +942,27 @@ internal static partial class OxReadingOrder
         { YKey = yKey; Left = left; Right = right; CoreRight = coreRight; Seq = seq; }
     }
 
+    /// <summary>By left edge, then arrival, which is the order the line comes in. Most lines hold a few spans.</summary>
+    private static void SortLeftToRight(Span<LineEntry> line)
+    {
+        if (line.Length > 32)
+        {
+            line.Sort(static (a, b) =>
+            {
+                int c = OxSpanCompare.SafeFloatCmp(a.Left, b.Left);
+                return c != 0 ? c : a.Seq.CompareTo(b.Seq);
+            });
+            return;
+        }
+        for (int i = 1; i < line.Length; i++)
+        {
+            var entry = line[i];
+            int at = i;
+            for (; at > 0 && OxSpanCompare.SafeFloatCmp(line[at - 1].Left, entry.Left) > 0; at--) line[at] = line[at - 1];
+            line[at] = entry;
+        }
+    }
+
     /// <summary>
     /// Whether a region reads as one column.
     /// </summary>
@@ -990,7 +1011,10 @@ internal static partial class OxReadingOrder
             var all_ = entries.AsSpan(0, n);
             // Ascending Y key, arrival order within a key: the iteration order the
             // SortedDictionary produced.
-            all_.Sort((a, b) => a.YKey != b.YKey ? a.YKey.CompareTo(b.YKey) : a.Seq.CompareTo(b.Seq));
+            var order = System.Buffers.ArrayPool<long>.Shared.Rent(n);
+            for (int k = 0; k < n; k++) order[k] = ((long)all_[k].YKey << 32) | (uint)k;
+            order.AsSpan(0, n).Sort(all_);
+            System.Buffers.ArrayPool<long>.Shared.Return(order);
 
             int lineCount = 0;
             for (int k = 0; k < n; k++) if (k == 0 || all_[k].YKey != all_[k - 1].YKey) lineCount++;
@@ -1006,11 +1030,7 @@ internal static partial class OxReadingOrder
                 int stop = start;
                 while (stop < n && all_[stop].YKey == all_[start].YKey) stop++;
                 var line = all_.Slice(start, stop - start);
-                line.Sort((a, b) =>
-                {
-                    int c = OxSpanCompare.SafeFloatCmp(a.Left, b.Left);
-                    return c != 0 ? c : a.Seq.CompareTo(b.Seq);
-                });
+                SortLeftToRight(line);
 
                 float lineMin = float.MaxValue;
                 foreach (ref readonly var e in line) lineMin = MathF.Min(lineMin, e.Left);
