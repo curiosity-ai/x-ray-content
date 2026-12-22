@@ -849,16 +849,10 @@ internal sealed partial class OxTextExtractor
             // pair at one Td glues into a single horizontal span and clobbers the vertical
             // glyph's wmode.
             bool wmodeCompatible = current.Wmode == span.Wmode;
-            // +/-90-degree rotated runs (text-matrix rotation, not wmode) advance along Y
-            // with their line axis on X, so the portrait same-line test reads
-            // PERPENDICULAR geometry for them: two runs from adjacent rotated lines share
-            // a baseline-Y and sit a word gap apart in X, which glued words from different
-            // lines of a rotated table into one span. Rotated runs never merge here; the
-            // rotated-frame reading order handles them downstream.
-            static bool QuadrantVertical(float deg) =>
-                MathF.Abs(deg - 90.0f) < 0.5f || MathF.Abs(deg + 90.0f) < 0.5f;
-            bool rotationCompatible = !QuadrantVertical(current.RotationDegrees)
-                && !QuadrantVertical(span.RotationDegrees);
+            // The page-frame test below reads x as the advance and y as the line, which is false for a turned run at
+            // any angle: words of adjacent turned lines can share a page y a word gap apart. A turned run that goes on
+            // from the pen is folded upright in its own frame (FoldTurnedRun); one seen here stays on its own.
+            bool rotationCompatible = current.RotationDegrees == 0.0f && span.RotationDegrees == 0.0f;
             float yDiff = MathF.Abs(span.Bbox.Y - current.Bbox.Y);
             bool sameLine = yDiff < SameLineTolerancePt && wmodeCompatible && rotationCompatible;
 

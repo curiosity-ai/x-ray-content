@@ -1073,6 +1073,8 @@ internal sealed partial class OxTextExtractor
         // RTL draw direction is read off the raw stream order, before the reading-order sort
         // destroys it (§14.8.2.3.3 method 1).
         DetectRtlDrawDirection();
+        // Before the sort, the dedup and the merge, which all read a span's baseline and size.
+        LevelOcrLayerRows();
 
         // Super/subscript glyphs are snapped onto an adjacent baseline before the row-aware
         // sort, or every raised glyph forms its own Y-band above the body.

@@ -37,6 +37,34 @@ public class PdfTextRunTests
         Assert.Equal(Enumerable.Range(0, 6).Select(i => $"Label {i} {i}.50"), lines);
     }
 
+    /// <summary>Two turned lines whose words share a page y a word gap apart (xberg span_merging.rs).</summary>
+    [Fact]
+    public void RunsTurnedByAnyAngleDoNotJoinAcrossThePage()
+    {
+        var pdf = PdfDocument.Open(SyntheticPdf.OnePage(
+            "BT /F1 10 Tf 0.866 0.5 -0.5 0.866 100 500 Tm (one) Tj 0.866 0.5 -0.5 0.866 119 500 Tm (two) Tj ET", Helvetica).Build());
+        Assert.Equal(new[] { "one", "two" },
+            OxPageExtractor.ExtractPageText(pdf, 0).Spans.Select(span => span.Text.Trim()).Order());
+    }
+
+    /// <summary>A scan's invisible words, each at the corner of its own box (xberg ocr_layer_rows.rs).</summary>
+    [Fact]
+    public void WordsOfAnOcrLayerSizedByTheirBoxesShareOneLine()
+    {
+        string[] words = ["over", "divided", "areas", "all", "property"];
+        string Page(bool jitter) => "BT 3 Tr " + string.Concat(Enumerable.Range(0, 6).SelectMany(line => words.Select((word, i) =>
+        {
+            double size = jitter ? 8.4 + (i * 3 + line) % 10 * 0.62 : 10, drop = jitter && i % 2 == 1 ? 2.5 : 0;
+            return System.FormattableString.Invariant($"/F1 {size} Tf 1 0 0 1 {60 + words.Take(i).Sum(w => w.Length * 7 + 1)} {700 - line * 24 - drop} Tm ({word}) Tj ");
+        }))) + "ET";
+        var pdf = PdfDocument.Open(SyntheticPdf.OnePage(Page(true), Helvetica).Build());
+        var spans = OxPageExtractor.ExtractPageText(pdf, 0).Spans;
+        Assert.Equal(6, spans.Select(span => span.Bbox.Y).Distinct().Count());
+        Assert.All(spans.GroupBy(span => span.Bbox.Y), line => Assert.Single(line.Select(span => span.FontSize).Distinct()));
+        Assert.Equal(Plain(Page(false)).Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries),
+            Plain(Page(true)).Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries));
+    }
+
     /// <summary>Two characters of three bytes each under a UTF-8 CMap advance the pen by two widths.</summary>
     [Fact]
     public void AUtf8CMapAdvancesOncePerCharacter()
