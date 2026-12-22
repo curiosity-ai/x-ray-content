@@ -158,14 +158,119 @@ internal static class PdfOxideSegments
     /// </remarks>
     private static void ReorderPageReadingOrder(List<OxTextSpan> spans, float pageWidth, float pageHeight)
     {
-        PermuteBy(spans, proxies => { PdfColumnReorder.ReorderSparseTwoColumnPage(proxies, pageWidth); return proxies; });
+        if (TwoUpGutter(spans, pageWidth, pageHeight) is { } gutter)
+        {
+            // Both halves keep sheet coordinates; the width is only a scale for the column tests.
+            var left = spans.FindAll(s => s.Bbox.X + s.Bbox.Width * 0.5f < gutter);
+            var right = spans.FindAll(s => !(s.Bbox.X + s.Bbox.Width * 0.5f < gutter));
+            ReorderSinglePage(left, gutter, pageHeight);
+            ReorderSinglePage(right, pageWidth - gutter, pageHeight);
+            spans.Clear();
+            spans.AddRange(left);
+            spans.AddRange(right);
+        }
+        else ReorderSinglePage(spans, pageWidth, pageHeight);
+        PdfSpanBands.ReadStackedHeaderBands(spans);
+    }
 
-        bool dense = false;
+    private static void ReorderSinglePage(List<OxTextSpan> spans, float pageWidth, float pageHeight)
+    {
+        if (PdfStreamColumns.Order(spans)) return;
+        var marginRuns = TakeRotatedMarginRuns(spans);
+        // The listing pass reads rows in order, which only a page no column pass reordered keeps.
+        if (!ReorderUprightColumns(spans, pageWidth, pageHeight)) PdfSpanBands.ReadSideBySideListings(spans);
+        PdfSpanBands.ReadSideBySideBulletColumns(spans);
+        spans.AddRange(marginRuns);
+    }
+
+    private static bool ReorderUprightColumns(List<OxTextSpan> spans, float pageWidth, float pageHeight)
+    {
+        bool sparse = false, dense = false;
+        PermuteBy(spans, proxies => { sparse = PdfColumnReorder.ReorderSparseTwoColumnPage(proxies, pageWidth); return proxies; });
         PermuteBy(spans, proxies => { dense = PdfColumnReorder.ReorderDenseTwoColumnPage(proxies, pageWidth); return proxies; });
-        if (dense) return;
-
-        if (!IsColumnAwarePage(spans, pageWidth, pageHeight)) return;
+        if (dense) return true;
+        if (!IsColumnAwarePage(spans, pageWidth, pageHeight)) return sparse;
         PermuteBy(spans, PdfReadingOrder.Order);
+        return true;
+    }
+
+    /// <summary>
+    /// Removes and returns the rotated runs that stand wholly beside the page's upright text, such as an
+    /// identifier stamped up the margin: flattened onto its own axis such a run reads as a line that
+    /// crosses the gutter (<c>take_rotated_margin_runs</c>).
+    /// </summary>
+    private static List<OxTextSpan> TakeRotatedMarginRuns(List<OxTextSpan> spans)
+    {
+        var upright = spans.FindAll(s => s.RotationDegrees == 0f && !string.IsNullOrWhiteSpace(s.Text));
+        int rotated = spans.Count(s => s.RotationDegrees != 0f && !string.IsNullOrWhiteSpace(s.Text));
+        if (rotated == 0 || upright.Count <= rotated) return [];
+        var (left, right) = ContentBounds(upright);
+        bool IsMarginRun(OxTextSpan span)
+        {
+            if (span.RotationDegrees == 0f) return false;
+            var (sin, cos) = MathF.SinCos(span.RotationDegrees * MathF.PI / 180f);
+            float along = span.Bbox.Width * cos, across = -span.Bbox.Height * sin;
+            float x0 = span.Bbox.X + Math.Min(along, 0f) + Math.Min(across, 0f);
+            float x1 = span.Bbox.X + Math.Max(along, 0f) + Math.Max(across, 0f);
+            return x1 <= left || x0 >= right;
+        }
+        var margin = spans.FindAll(IsMarginRun);
+        if (margin.Count > 0) spans.RemoveAll(IsMarginRun);
+        return margin;
+    }
+
+    // two_up_gutter gates (hierarchy.rs).
+    private const float MIN_TWO_UP_CORRIDOR_PTS = 72.0f;
+    private const float MAX_TWO_UP_GUTTER_OFFSET_FRACTION = 0.1f;
+    private const float TWO_UP_ROW_GRID_TOLERANCE_PTS = 0.5f;
+    private const float MAX_TWO_UP_ROW_PAIRING_FRACTION = 0.25f;
+
+    /// <summary>
+    /// The gutter of a landscape sheet that carries two pages side by side, each on its own line grid
+    /// (<c>two_up_gutter</c>).
+    /// </summary>
+    private static float? TwoUpGutter(List<OxTextSpan> spans, float pageWidth, float pageHeight)
+    {
+        if (!float.IsFinite(pageWidth) || !float.IsFinite(pageHeight) || pageWidth <= pageHeight) return null;
+        var usable = spans.FindAll(IsUsableSpan);
+        if (DetectGutterX(usable) is not { } gutter
+            || Math.Abs(gutter - pageWidth * 0.5f) > pageWidth * MAX_TWO_UP_GUTTER_OFFSET_FRACTION) return null;
+        float leftEdge = float.NegativeInfinity, rightEdge = float.PositiveInfinity;
+        foreach (var span in usable)
+        {
+            float left = span.Bbox.X, right = left + span.Bbox.Width;
+            if (right <= gutter) leftEdge = Math.Max(leftEdge, right);
+            else if (left >= gutter) rightEdge = Math.Min(rightEdge, left);
+            else return null;
+        }
+        if (rightEdge - leftEdge < MIN_TWO_UP_CORRIDOR_PTS) return null;
+        var proxies = OxSpanBridge.ToPdfSpans(usable);
+        if (PdfColumnReorder.RowPairing(proxies, Enumerable.Range(0, proxies.Count).ToList(), gutter)
+            > MAX_TWO_UP_ROW_PAIRING_FRACTION) return null;
+        static List<float> LineYs(IEnumerable<OxTextSpan> side)
+        {
+            var ys = new List<float>();
+            foreach (float y in side.Select(s => s.Bbox.Y).OrderDescending())
+                if (ys.Count == 0 || Math.Abs(ys[^1] - y) > PROSE_LINE_Y_TOLERANCE_PTS) ys.Add(y);
+            return ys;
+        }
+        var leftYs = LineYs(usable.Where(s => s.Bbox.X < gutter));
+        var rightYs = LineYs(usable.Where(s => s.Bbox.X >= gutter));
+        return SharesRowGrid(leftYs, rightYs) || SharesRowGrid(rightYs, leftYs) ? null : gutter;
+    }
+
+    /// <summary>Whether at least half of <paramref name="other"/>'s lines sit on the row grid of <paramref name="grid"/>.</summary>
+    private static bool SharesRowGrid(List<float> grid, List<float> other)
+    {
+        if (grid.Count < 3 || other.Count == 0) return true;
+        float leading = grid.Zip(grid.Skip(1), (a, b) => Math.Abs(a - b)).Order().ElementAt((grid.Count - 1) / 2);
+        int onGrid = other.Count(y =>
+        {
+            float offset = (grid[0] - y) % leading;
+            if (offset < 0f) offset += leading;
+            return offset <= TWO_UP_ROW_GRID_TOLERANCE_PTS || leading - offset <= TWO_UP_ROW_GRID_TOLERANCE_PTS;
+        });
+        return onGrid * 2 > other.Count;
     }
 
     /// <summary>
