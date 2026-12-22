@@ -71,7 +71,7 @@ internal static class OxPageExtractor
         Cancel.ThrowIfRequested();
         var page = pageIndex >= 0 && pageIndex < doc.PageCount ? doc.Pages[pageIndex] : null;
         var (llx, lly, urx, ury) = doc.GetPageMediaBox(pageIndex);
-        var result = new OxPage { Text = new OxPageText { PageWidth = (float)urx, PageHeight = (float)ury } };
+        var result = new OxPage { Text = new OxPageText { PageWidth = (float)(urx - llx), PageHeight = (float)(ury - lly) } };
         if (page is null) return result;
 
         // Both passes ask for the painted regions, and only a page with white text reads them.
@@ -84,10 +84,10 @@ internal static class OxPageExtractor
             return regions;
         };
 
-        var (spans, mcWins) = ExtractSpans(doc, pageIndex, page, painted);
+        var (spans, mcWins, placedPdfKeep) = ExtractSpans(doc, pageIndex, page, painted);
         if (spans.Count == 0) return result;
 
-        var chars = ExtractChars(doc, pageIndex, page, painted);
+        var chars = ExtractChars(doc, pageIndex, page, painted, placedPdfKeep);
 
         // The word path works from its own copies: `postprocess_spans` rewrites text and
         // geometry in place, and the text path must not see either.
@@ -135,10 +135,11 @@ internal static class OxPageExtractor
     /// top-to-bottom, then left-to-right.
     /// </summary>
     private static List<OxTextChar> ExtractChars(
-        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted, bool placedPdfKeep)
     {
         var prepared = NewPageExtractor(doc, pageIndex, page, painted);
         if (prepared is null) return new List<OxTextChar>();
+        prepared.Value.Extractor.PlacedPdfKeep = placedPdfKeep;
 
         List<OxTextChar> chars;
         try { chars = prepared.Value.Extractor.ExtractOwned(prepared.Value.Content); }
@@ -157,19 +158,19 @@ internal static class OxPageExtractor
     /// `BDC /ActualText` the extractor already applied — `take_mc_actualtext_mcids`, which
     /// upstream stashes on the document for the struct-tree applier to defer to.
     /// </summary>
-    private static (List<OxTextSpan> Spans, HashSet<int> McWins) ExtractSpans(
+    private static (List<OxTextSpan> Spans, HashSet<int> McWins, bool PlacedPdfKeep) ExtractSpans(
         PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
     {
         var prepared = NewPageExtractor(doc, pageIndex, page, painted);
-        if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>());
+        if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>(), false);
 
         try
         {
             var spans = prepared.Value.Extractor.ExtractTextSpans(prepared.Value.Content);
             if (prepared.Value.Extractor.DroppedWhiteSpans is > 0 and var dropped) doc.DroppedWhiteText[pageIndex] = dropped;
-            return (spans, prepared.Value.Extractor.TakeMcActualTextMcids());
+            return (spans, prepared.Value.Extractor.TakeMcActualTextMcids(), prepared.Value.Extractor.PlacedPdfKeep);
         }
-        catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>()); }
+        catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>(), false); }
     }
 
     private static List<OxRect>? ReadPaintedRegions(PdfDocument doc, int pageIndex, PdfDict page)

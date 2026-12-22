@@ -637,6 +637,7 @@ internal sealed partial class OxTextExtractor
             // A ratio of font size, so it stays comparable regardless of text/CTM scale.
             TextRise = state.FontSize > 0.0f ? state.TextRise / state.FontSize : 0.0f,
             RtlDrawLogical = false,
+            InPlacedPdf = InsidePlacedPdf,
         };
 
         SpanSequenceCounter += 1;

@@ -132,6 +132,26 @@ public sealed class PdfPath
             (float)Bbox.Width + 2.0f * half, (float)Bbox.Height + 2.0f * half);
     }
 
+    /// <summary>
+    /// The painted box with room for mitred corners, whose spikes reach past the stroke
+    /// (extractors/paths.rs, <c>miter_reach_bbox</c>). <paramref name="lineJoin"/> is the `j` operand.
+    /// </summary>
+    internal PathRect MiterReach(int lineJoin)
+    {
+        var rendered = RenderedBbox();
+        int segments = 0;
+        bool closed = false;
+        foreach (var op in Operations)
+        {
+            if (op.Kind is PathOpKind.LineTo or PathOpKind.CurveTo) segments++;
+            if (op.Kind is PathOpKind.Rectangle or PathOpKind.ClosePath) closed = true;
+        }
+        if (lineJoin is 1 or 2 || (segments <= 1 && !closed)) return rendered;
+
+        float grow = (float)StrokeWidth * 0.5f * 9.0f;
+        return new PathRect(rendered.X - grow, rendered.Y - grow, rendered.Width + 2.0f * grow, rendered.Height + 2.0f * grow);
+    }
+
     /// <summary>Whether this path could be part of a table: a thin rule or a box.</summary>
     public bool IsTablePrimitive()
     {
@@ -188,10 +208,13 @@ public sealed class PdfPath
     public static PathRect ComputeBbox(List<PathOp> ops)
     {
         double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
-        foreach (var op in ops)
+        for (int index = 0; index < ops.Count; index++)
         {
+            var op = ops[index];
             switch (op.Kind)
             {
+                case PathOpKind.MoveTo when IsStrayMoveTo(ops, index):
+                    break;
                 case PathOpKind.MoveTo:
                 case PathOpKind.LineTo:
                     minX = Math.Min(minX, op.X1); minY = Math.Min(minY, op.Y1);
@@ -216,4 +239,12 @@ public sealed class PdfPath
         if (minX == double.MaxValue) return new PathRect(0, 0, 0, 0);
         return new PathRect(minX, minY, maxX - minX, maxY - minY);
     }
+
+    /// <summary>
+    /// A MoveTo no segment follows paints nothing, so it must not extend the box
+    /// (elements/path.rs, <c>is_degenerate_move_to</c>).
+    /// </summary>
+    private static bool IsStrayMoveTo(List<PathOp> ops, int index) =>
+        index + 1 >= ops.Count
+        || ops[index + 1].Kind is not (PathOpKind.LineTo or PathOpKind.CurveTo or PathOpKind.ClosePath);
 }

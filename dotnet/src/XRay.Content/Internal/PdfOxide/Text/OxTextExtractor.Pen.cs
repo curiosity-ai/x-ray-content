@@ -724,6 +724,7 @@ internal sealed partial class OxTextExtractor
     {
         if (ShowingContext.IsContentSuppressed()) return;
         span.PaintsWhite = invisible;
+        span.InPlacedPdf = InsidePlacedPdf;
         span.OcrLayer = renderMode == 3 && XObjectDepth == 0;
         Spans.Add(span);
     }

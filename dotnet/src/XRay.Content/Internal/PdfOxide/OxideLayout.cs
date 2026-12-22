@@ -145,6 +145,9 @@ public sealed class OxTextSpan
     internal List<int> InferredSpaceOffsets = new();
     /// <summary>Painted white: content only where something else was painted under it.</summary>
     internal bool PaintsWhite;
+
+    /// <summary>Shown inside a /PlacedPDF region, whose text may repeat the page's.</summary>
+    internal bool InPlacedPdf;
     /// <summary>The run starts where a TJ array left the pen.</summary>
     internal bool ContinuesPen;
     /// <summary>Drawn with render mode 3 on the page itself: the text layer of a scan.</summary>

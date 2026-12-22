@@ -1231,13 +1231,16 @@ internal sealed partial class OxTextExtractor
         // Rounded to millipoints rather than truncated, so float noise in one logical CTM
         // still hashes to one key.
         var currentCtm = StateStack.Current.Ctm;
+        float magnitude = MathF.Max(
+            MathF.Max(MathF.Abs(currentCtm.A), MathF.Abs(currentCtm.B)),
+            MathF.Max(MathF.Abs(currentCtm.C), MathF.Abs(currentCtm.D)));
         var xobjKey = (
             xobjectRef.Number,
             xobjectRef.Generation,
-            (long)MathF.Round(currentCtm.A * 1000.0f),
-            (long)MathF.Round(currentCtm.B * 1000.0f),
-            (long)MathF.Round(currentCtm.C * 1000.0f),
-            (long)MathF.Round(currentCtm.D * 1000.0f),
+            LinearKey(currentCtm.A, magnitude),
+            LinearKey(currentCtm.B, magnitude),
+            LinearKey(currentCtm.C, magnitude),
+            LinearKey(currentCtm.D, magnitude),
             (long)MathF.Round(currentCtm.E * 1000.0f),
             (long)MathF.Round(currentCtm.F * 1000.0f));
 
@@ -1484,6 +1487,33 @@ internal sealed partial class OxTextExtractor
 
         // The reference stays in ProcessedXObjects for good: re-walking a form yields the same
         // text, and keeping it prevents combinatorial fan-out on pages with deep XObject trees.
+    }
+
+    /// <summary>
+    /// One linear matrix entry as a key: millipoints, but five significant digits where that
+    /// keeps fewer than three, or two small scales would share a key and the second placement
+    /// would be dropped (xobjects.rs, <c>quantize_ctm</c>).
+    /// </summary>
+    private static long LinearKey(float value, float magnitude)
+    {
+        const long MILLIPOINT_FLOOR = 100;
+        if (!float.IsFinite(value)) return 0;
+        long millipoints = (long)MathF.Round(value * 1000.0f);
+        if (Math.Abs(millipoints) >= MILLIPOINT_FLOOR) return millipoints;
+        // Float noise beside the matrix's own scale.
+        if (value == 0.0f || (millipoints == 0 && MathF.Abs(value) <= magnitude * 1e-5f)) return 0;
+
+        const long SIGNIFICANT_TAG = 1L << 50;
+        double abs = Math.Abs((double)value);
+        int exponent = (int)Math.Floor(Math.Log10(abs));
+        long mantissa = (long)Math.Round(abs / Math.Pow(10.0, exponent - 4));
+        if (mantissa >= 100_000)
+        {
+            mantissa /= 10;
+            exponent += 1;
+        }
+        long key = SIGNIFICANT_TAG | ((long)(exponent + 64) << 20) | mantissa;
+        return value < 0.0f ? -key : key;
     }
 
     /// <summary>
