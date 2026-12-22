@@ -28,11 +28,13 @@ public sealed partial class TypstExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         var metadata = ExtractMetadata(text);
         var doc = BuildInternalDocument(text);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "typst", "Typst source");
         return doc;
     }
 

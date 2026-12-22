@@ -42,12 +42,14 @@ public sealed class LatexExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string source = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string source = decoded.Text;
         bool inject = true;
         var metadata = ExtractMetadata(source);
         var doc = BuildInternalDocument(source, inject);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "latex", "LaTeX source");
         return doc;
     }
 

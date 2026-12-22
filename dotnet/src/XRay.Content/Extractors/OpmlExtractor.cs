@@ -24,7 +24,8 @@ public sealed partial class OpmlExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string xml = DecodeText(content);
+        var decoded = SourceText.DecodeXml(content);
+        string xml = decoded.Text;
         XDocument xdoc = Cancel.ParseXml(xml, LoadOptions.PreserveWhitespace);
 
         var meta = new Metadata();
@@ -74,6 +75,7 @@ public sealed partial class OpmlExtractor : IExtractor
         var doc = builder.Build();
         doc.MimeType = mimeType;
         doc.Metadata = meta;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "opml", "OPML source");
         return doc;
     }
 
@@ -147,10 +149,4 @@ public sealed partial class OpmlExtractor : IExtractor
         return result;
     }
 
-    private static string DecodeText(ReadOnlySpan<byte> content)
-    {
-        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
-            return Encoding.UTF8.GetString(content[3..]);
-        return Encoding.UTF8.GetString(content);
-    }
 }

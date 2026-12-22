@@ -58,7 +58,8 @@ public sealed class WebVttExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string source = TextTransform.NormalizeLineEndings(Encoding.UTF8.GetString(content));
+        var decoded = SourceText.Decode(content);
+        string source = TextTransform.NormalizeLineEndings(decoded.Text);
         var (title, cues, warnings) = ParseTrack(source);
 
         var builder = new InternalDocumentBuilder("vtt");
@@ -96,6 +97,7 @@ public sealed class WebVttExtractor : IExtractor
         var doc = builder.Build();
         foreach (var warning in warnings) doc.ProcessingWarnings.Add(warning);
         doc.MimeType = mimeType;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "vtt", "WebVTT source");
         return doc;
     }
 

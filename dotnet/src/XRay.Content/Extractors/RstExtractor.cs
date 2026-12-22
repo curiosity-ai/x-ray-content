@@ -21,7 +21,8 @@ public sealed class RstExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         bool injectPlaceholders = true;
 
         var metadata = ExtractMetadata(text);
@@ -33,6 +34,7 @@ public sealed class RstExtractor : IExtractor
         var doc = BuildInternalDocument(text, injectPlaceholders);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "rst", "reStructuredText source");
         return doc;
     }
 

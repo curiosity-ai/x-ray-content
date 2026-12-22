@@ -38,7 +38,8 @@ public sealed class AsciiDocExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string source = TextTransform.NormalizeLineEndings(Encoding.UTF8.GetString(content));
+        var decoded = SourceText.Decode(content);
+        string source = TextTransform.NormalizeLineEndings(decoded.Text);
 
         var parser = new AsciiDocParser(source);
         var doc = parser.Parse();
@@ -57,6 +58,7 @@ public sealed class AsciiDocExtractor : IExtractor
                 Links = parser.Links.Count > 0 ? parser.Links : null,
                 CodeBlocks = parser.CodeBlocks.Count > 0 ? parser.CodeBlocks : null,
             });
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "asciidoc", "AsciiDoc source");
         return doc;
     }
 

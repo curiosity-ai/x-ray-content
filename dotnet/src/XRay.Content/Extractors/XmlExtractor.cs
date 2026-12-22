@@ -34,7 +34,8 @@ public sealed class XmlExtractor : IExtractor
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         bool isSvg = mimeType == "image/svg+xml";
-        string xml = Decode(content);
+        var decoded = SourceText.DecodeXml(content);
+        string xml = decoded.Text;
         var budget = SecurityBudget.FromConfig(config);
 
         var doc = new InternalDocument("xml");
@@ -119,6 +120,7 @@ public sealed class XmlExtractor : IExtractor
                 UniqueElements = uniqueSorted,
             }),
         };
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "xml", "XML source");
         return doc;
     }
 
@@ -166,17 +168,6 @@ public sealed class XmlExtractor : IExtractor
             result[key] = trimmed;
         }
         return result;
-    }
-
-    private static string Decode(ReadOnlySpan<byte> content)
-    {
-        if (content.Length >= 2 && content[0] == 0xFF && content[1] == 0xFE)
-            return Encoding.Unicode.GetString(content[2..]);
-        if (content.Length >= 2 && content[0] == 0xFE && content[1] == 0xFF)
-            return Encoding.BigEndianUnicode.GetString(content[2..]);
-        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
-            return Encoding.UTF8.GetString(content[3..]);
-        return Encoding.UTF8.GetString(content);
     }
 
     // ── tokenizer ─────────────────────────────────────────────────────────

@@ -46,7 +46,8 @@ public sealed class MarkdownExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         var (yaml, remaining) = ExtractFrontmatter(text);
 
         var metadata = yaml is not null ? ExtractMetadataFromYaml(yaml) : new Metadata();
@@ -60,6 +61,7 @@ public sealed class MarkdownExtractor : IExtractor
         var doc = BuildInternalDocument(events, yaml);
         doc.Metadata = metadata;
         doc.MimeType = mimeType;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "markdown", "Markdown source");
         return doc;
     }
 

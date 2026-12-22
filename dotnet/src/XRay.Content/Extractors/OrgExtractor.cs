@@ -22,7 +22,8 @@ public sealed class OrgExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         var metadata = ExtractMetadata(text);
 
         // Tables are parsed in place while the document is built, which produces table elements
@@ -31,6 +32,7 @@ public sealed class OrgExtractor : IExtractor
         var doc = BuildInternalDocument(text);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "orgmode", "Org source");
         return doc;
     }
 

@@ -22,7 +22,8 @@ public sealed class FictionBookExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string xml = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.DecodeXml(content);
+        string xml = decoded.Text;
 
         var metadata = ExtractMetadata(xml);
         // Tables are parsed in place during the body walk. A separate pass raw-pushing them
@@ -31,6 +32,7 @@ public sealed class FictionBookExtractor : IExtractor
         var doc = BuildInternalDocument(xml);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "fictionbook", "FictionBook source");
         return doc;
     }
 
