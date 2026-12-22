@@ -85,7 +85,7 @@ internal sealed class PendingInlineImages
             consumed = doubled ? offset + 1 : offset;
         }
         text.Append(rawText, consumed, rawText.Length - consumed);
-        builder.MergeAttribute(index, InternalElement.MarkdownPlainTextAttribute, text.ToString().Trim());
+        builder.SetAttribute(index, InternalElement.PlainTextAttribute, text.ToString().Trim());
         _waiting.RemoveAll(entry => entry.Holder == holder);
     }
 }

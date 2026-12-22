@@ -3,6 +3,7 @@
 using System.Text;
 using System.Text.Json;
 using XRay.Content.Core;
+using XRay.Content.Internal;
 using XRay.Content.Internal.MathMarkup;
 using XRay.Content.Types;
 
@@ -15,10 +16,12 @@ namespace XRay.Content.Extractors;
 /// <remarks>
 /// Covered: the document header (<c>= Title</c>, the implicit author line, <c>:name: value</c>
 /// attributes, which are also substituted into body text as <c>{name}</c>); sections
-/// <c>==</c> through <c>======</c>; unordered and ordered lists with nesting; the delimited
+/// <c>==</c> through <c>======</c>; unordered and ordered lists with nesting, and explicitly numbered
+/// items (<c>1.</c>), which keep their number; page breaks (<c>&lt;&lt;&lt;</c>); the delimited
 /// blocks <c>----</c> listing, <c>....</c> literal, <c>____</c> quote and <c>====</c> example;
 /// admonitions in both the inline <c>NOTE:</c> and the <c>[NOTE]</c> block form; <c>|===</c>
-/// tables; and the constrained inline spans plus link macros.
+/// tables with cell specifiers; and the constrained inline spans, links, cross references and
+/// passthroughs.
 /// <para>
 /// Malformed input degrades rather than failing: an unterminated block or table is closed at
 /// end of input and reported as a warning.
@@ -37,11 +40,12 @@ public sealed class AsciiDocExtractor : IExtractor
         // Upstream's one-line growth guard: the input's own size is charged against
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
-        SecurityBudget.FromConfig(config).AccountText(content.Length);
+        var budget = SecurityBudget.FromConfig(config);
+        budget.AccountText(content.Length);
         var decoded = SourceText.Decode(content);
         string source = TextTransform.NormalizeLineEndings(decoded.Text);
 
-        var parser = new AsciiDocParser(source);
+        var parser = new AsciiDocParser(source, budget, (config.SecurityLimits ?? new SecurityLimits()).MaxTableCells);
         var doc = parser.Parse();
         doc.MimeType = mimeType;
 
@@ -82,15 +86,20 @@ internal sealed class AsciiDocParser
 
     private static readonly string[] AdmonitionLabels = { "NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION" };
 
-    /// <summary>Characters a table cell specifier may contain (<c>2+|</c>, <c>.3+|</c>, <c>a|</c>).</summary>
-    private const string CellSpecChars = "0123456789+*.<>";
-
     private readonly string[] _lines;
     private int _index;
     private readonly InternalDocumentBuilder _builder = new("asciidoc");
 
     /// <summary>Open list nesting: one entry per level, true where that level is ordered.</summary>
     private readonly List<bool> _listStack = new();
+
+    /// <summary>Whether the open run of lists holds an explicitly numbered item.</summary>
+    private bool _inNumberedList;
+
+    /// <summary>The document's budget; its cell counter bounds every table.</summary>
+    private readonly SecurityBudget _budget;
+    private readonly long _maxTableCells;
+    private bool _warnedTableCells;
 
     private readonly Dictionary<string, string> _attributes = new(StringComparer.Ordinal);
     private List<string> _pendingAttrs = new();
@@ -103,7 +112,8 @@ internal sealed class AsciiDocParser
     public List<MarkdownLink> Links { get; } = new();
     public List<MarkdownCodeBlock> CodeBlocks { get; } = new();
 
-    public AsciiDocParser(string text) => _lines = text.Split('\n');
+    public AsciiDocParser(string text, SecurityBudget budget, long maxTableCells) =>
+        (_lines, _budget, _maxTableCells) = (text.Split('\n'), budget, maxTableCells);
 
     public InternalDocument Parse()
     {
@@ -189,6 +199,7 @@ internal sealed class AsciiDocParser
         if (trimmed.Length == 0) { _index++; return; }
         if (IsDelimiter(trimmed, '/')) { SkipCommentBlock(); return; }
         if (trimmed.StartsWith("//", StringComparison.Ordinal)) { _index++; return; }
+        if (ParseBreak(trimmed)) return;
         if (ParseAttributeEntry(trimmed) is { } entry)
         {
             _attributes[entry.Name] = entry.Value;
@@ -223,8 +234,22 @@ internal sealed class AsciiDocParser
             _index++;
             return;
         }
-        if (ListMarker(trimmed) is { } marker) { ParseListItem(marker.Depth, marker.Ordered, trimmed); return; }
+        if (BlockListMarker(trimmed) is { } marker) { ParseListItem(marker.Depth, marker.Ordered, trimmed); return; }
         ParseParagraph();
+    }
+
+    /// <summary>
+    /// Consume a <c>&lt;&lt;&lt;</c> page break or a <c>'''</c> thematic break, which is left out. Either is one only where a
+    /// block starts: inside a paragraph or a list item it is text.
+    /// </summary>
+    private bool ParseBreak(string trimmed)
+    {
+        if (trimmed.Length < 3 || trimmed[0] is not ('<' or '\'') || trimmed.AsSpan().IndexOfAnyExcept(trimmed[0]) >= 0) return false;
+        CloseLists();
+        if (trimmed[0] == '<') _builder.PushPageBreak();
+        _index++;
+        ClearPending();
+        return true;
     }
 
     private void ParseSectionHeading(int level, string trimmed)
@@ -309,9 +334,9 @@ internal sealed class AsciiDocParser
     /// </summary>
     /// <remarks>
     /// Returns the consumed length, the macro's content and its notation. The content may hold
-    /// nested brackets, so the scan tracks depth.
+    /// nested brackets.
     /// </remarks>
-    private (int Consumed, string Source, MathNotation Notation)? ParseMathMacro(string text, int pos)
+    private (int Consumed, string Source, MathNotation Notation)? ParseMathMacro(string text, int pos, AsciiDocMacros macros)
     {
         string? name = null;
         MathNotation notation = MathNotation.Latex;
@@ -331,17 +356,8 @@ internal sealed class AsciiDocParser
         if (name is null) return null;
 
         int open = pos + name.Length + 2;
-        int depth = 1;
-        for (int i = open; i < text.Length; i++)
-        {
-            if (text[i] == '[') depth++;
-            else if (text[i] == ']')
-            {
-                depth--;
-                if (depth == 0) return (i + 1 - pos, text[open..i], notation);
-            }
-        }
-        return null;
+        int close = macros.MatchingBracket(open);
+        return close < 0 ? null : (close + 1 - pos, text[open..close], notation);
     }
 
     /// <summary>A <c>----</c> listing block or a <c>....</c> literal block: verbatim code.</summary>
@@ -424,34 +440,44 @@ internal sealed class AsciiDocParser
         _pendingTitle = null;
         _index++;
 
-        var cells = new List<string>();
-        int firstRowWidth = 0;
-        bool terminated = false;
+        var cells = new List<AsciiDocCell>();
+        int firstRow = 0;
+        bool terminated = false, dropped = false, full = false;
         while (_index < _lines.Length)
         {
             Cancel.ThrowIfRequested();
             string trimmed = _lines[_index].Trim();
             _index++;
             if (trimmed.StartsWith("|===", StringComparison.Ordinal)) { terminated = true; break; }
-            if (trimmed.Length == 0) continue;
-            if (trimmed.StartsWith('|'))
+            if (trimmed.Length == 0 || full) continue;
+            if (AsciiDocTable.StartsRow(trimmed))
             {
-                var row = SplitTableRow(trimmed);
-                if (firstRowWidth == 0) firstRowWidth = row.Count;
-                foreach (string cell in row) cells.Add(ParseInline(cell).Text);
+                var row = AsciiDocTable.SplitRow(trimmed);
+                if (!AsciiDocTable.Charge(_budget, row.Count)) { dropped = full = true; continue; }
+                foreach (var cell in row)
+                {
+                    string text = ParseInline(cell.Text.ToString()).Text;
+                    cell.Text.Clear().Append(text);
+                }
+                if (firstRow == 0) firstRow = row.Count;
+                cells.AddRange(row);
             }
             else if (cells.Count > 0)
             {
                 // A cell's text may run over several lines; it belongs to the cell above it.
-                cells[^1] = cells[^1] + " " + trimmed;
+                cells[^1].Text.Append(' ').Append(trimmed);
             }
         }
         if (!terminated) Warn("unterminated table block closed at end of input");
 
-        int columns = Math.Max(expectedColumns ?? firstRowWidth, 1);
-        var grid = new List<List<string>>();
-        for (int i = 0; i < cells.Count; i += columns)
-            grid.Add(cells.GetRange(i, Math.Min(columns, cells.Count - i)));
+        var (firstRowWidth, widthDropped) = AsciiDocTable.FirstRowWidth(cells.Take(firstRow), _budget.RemainingTableCells);
+        var (grid, layoutDropped) = AsciiDocTable.LayOut(cells, Math.Max(expectedColumns ?? firstRowWidth, 1), _budget);
+        if ((dropped || layoutDropped || (expectedColumns is null && widthDropped)) && !_warnedTableCells)
+        {
+            _warnedTableCells = true;
+            Warn($"Table cells exceeded the {_maxTableCells}-cell limit (`SecurityLimits.MaxTableCells`); the table stopped "
+                + "at the limit and remaining cells or span positions were dropped");
+        }
         if (grid.Count == 0) { _pendingAttrs.Clear(); return; }
 
         uint idx = _builder.PushTableFromCells(grid, null, null);
@@ -462,6 +488,8 @@ internal sealed class AsciiDocParser
     private void ParseListItem(int depth, bool ordered, string trimmed)
     {
         OpenLists(depth, ordered);
+        string? label = NumberedListLabel(trimmed);
+        _inNumberedList |= label is not null;
         int space = trimmed.IndexOfAny(new[] { ' ', '\t' });
         var text = new StringBuilder(space < 0 ? "" : trimmed[(space + 1)..].Trim());
         _index++;
@@ -470,12 +498,15 @@ internal sealed class AsciiDocParser
         {
             Cancel.ThrowIfRequested();
             string next = _lines[_index].Trim();
-            if (next.Length == 0 || ListMarker(next) is not null || SectionLevel(next) is not null) break;
+            // Outside a numbered list, a wrapped line such as `2024. It grew.` is item text.
+            if (next.Length == 0 || ListMarker(next) is not null || SectionLevel(next) is not null
+                || (_inNumberedList && NumberedListLabel(next) is not null)) break;
             text.Append(' ').Append(next);
             _index++;
         }
         var (itemText, annotations) = ParseInline(text.ToString());
-        _builder.PushListItem(itemText, ordered, annotations, null, null);
+        uint idx = _builder.PushListItem(itemText, ordered, annotations, null, null);
+        if (label is not null) _builder.SetListItemSourceLabel(idx, label);
         ClearPending();
     }
 
@@ -488,13 +519,16 @@ internal sealed class AsciiDocParser
             Cancel.ThrowIfRequested();
             string trimmed = _lines[_index].Trim();
             if (trimmed.Length == 0 || StartsNewBlock(trimmed)) break;
-            if (text.Length > 0) text.Append(' ');
-            text.Append(trimmed);
+            if (text.Length > 0 && text[^1] != '\n') text.Append(' ');
+            // A line ending in ` +` ends with a hard line break.
+            if (trimmed.EndsWith(" +", StringComparison.Ordinal)) text.Append(trimmed, 0, trimmed.Length - 2).Append('\n');
+            else text.Append(trimmed);
             _index++;
         }
-        if (text.Length == 0) { _index++; return; }
+        string joined = text.ToString().TrimEnd('\n');
+        if (joined.Length == 0) { _index++; return; }
 
-        var (paragraphText, annotations) = ParseInline(text.ToString());
+        var (paragraphText, annotations) = ParseInline(joined);
         _builder.PushParagraph(paragraphText, annotations, null, null);
         ClearPending();
     }
@@ -563,6 +597,7 @@ internal sealed class AsciiDocParser
     private void CloseLists()
     {
         while (_listStack.Count > 0) { _builder.EndList(); _listStack.RemoveAt(_listStack.Count - 1); }
+        _inNumberedList = false;
     }
 
     // ── pending block attributes ─────────────────────────────────────────────
@@ -594,7 +629,7 @@ internal sealed class AsciiDocParser
         foreach (string attr in _pendingAttrs)
         {
             if (!attr.StartsWith("cols=", StringComparison.Ordinal)) continue;
-            int count = CountColumns(attr[5..].Trim('"'));
+            int count = AsciiDocTable.CountColumns(attr[5..].Trim('"'));
             if (count > 0) return count;
         }
         return null;
@@ -614,86 +649,148 @@ internal sealed class AsciiDocParser
     {
         if (!text.Contains('{') || _attributes.Count == 0) return text;
         var outBuf = new StringBuilder(text.Length);
-        ReadOnlySpan<char> rest = text;
-        while (true)
+        var macros = new AsciiDocMacros(text);
+        bool atBoundary = true;
+        for (int pos = 0; pos < text.Length;)
         {
-            int open = rest.IndexOf('{');
-            if (open < 0) break;
-            outBuf.Append(rest[..open]);
-            var after = rest[(open + 1)..];
-            int close = after.IndexOf('}');
-            if (close < 0) { outBuf.Append('{'); rest = after; break; }
-            string name = after[..close].ToString();
-            if (_attributes.TryGetValue(name, out string? value)) outBuf.Append(value);
-            else outBuf.Append('{').Append(name).Append('}');
-            rest = after[(close + 1)..];
+            Cancel.Every(pos, 0xFFFF);
+            // A passthrough keeps `{name}` unless it asks for attributes (`pass:a[...]`).
+            if (text[pos] is '+' or 'p' && macros.Passthrough(pos, atBoundary) is { } passthrough)
+            {
+                int end = pos + passthrough.Consumed;
+                if (passthrough.Attributes)
+                {
+                    outBuf.Append(text, pos, passthrough.Consumed - passthrough.Text.Length - 1);
+                    AppendSubstituted(outBuf, passthrough.Text);
+                    outBuf.Append(']');
+                }
+                else outBuf.Append(text, pos, passthrough.Consumed);
+                pos = end;
+                atBoundary = false;
+                continue;
+            }
+            // `\{name}` is an escaped reference; ParseInline drops the backslash.
+            if (text[pos] == '\\' && pos + 1 < text.Length && text[pos + 1] == '{')
+            {
+                outBuf.Append("\\{");
+                pos += 2;
+                atBoundary = false;
+                continue;
+            }
+            if (text[pos] == '{' && Reference(text, pos) is { } reference)
+            {
+                AppendValue(outBuf, reference.Value);
+                pos = reference.End;
+                atBoundary = false;
+                continue;
+            }
+            char ch = text[pos++];
+            outBuf.Append(ch);
+            atBoundary = IsBoundary(ch);
         }
-        outBuf.Append(rest);
         return outBuf.ToString();
     }
+
+    private void AppendSubstituted(StringBuilder outBuf, string text)
+    {
+        for (int pos = 0; pos < text.Length;)
+        {
+            if (text[pos] == '{' && Reference(text, pos) is { } reference)
+            {
+                AppendValue(outBuf, reference.Value);
+                pos = reference.End;
+            }
+            else outBuf.Append(text[pos++]);
+        }
+    }
+
+    /// <summary>Append an attribute's value, which a document may name any number of times.</summary>
+    private void AppendValue(StringBuilder outBuf, string value)
+    {
+        _budget.AccountText(value.Length);
+        outBuf.Append(value);
+    }
+
+    /// <summary>The value of the defined attribute a <c>{name}</c> at <paramref name="pos"/> refers to.</summary>
+    private (int End, string Value)? Reference(string text, int pos)
+    {
+        int end = pos + 1;
+        while (end < text.Length && (char.IsLetterOrDigit(text[end]) || text[end] is '_' or '-')) end++;
+        return end < text.Length && text[end] == '}' && _attributes.TryGetValue(text[(pos + 1)..end], out string? value)
+            ? (end + 1, value) : null;
+    }
+
+    /// <summary>Whether a constrained span or a word macro may open after this character.</summary>
+    private static bool IsBoundary(char ch) => char.IsWhiteSpace(ch) || ch is '(' or '[';
 
     /// <summary>Strip AsciiDoc inline markup, producing plain text plus annotations.</summary>
     private (string Text, List<TextAnnotation> Annotations) ParseInline(string raw)
     {
         string substituted = SubstituteAttributes(raw);
-        var outBuf = new StringBuilder(substituted.Length);
-        var annotations = new List<TextAnnotation>();
-        int pos = 0;
+        var result = new AnnotatedText();
+        var macros = new AsciiDocMacros(substituted);
+        int pos = 0, plain = 0;
         // A constrained span may only open at the start of the text or after whitespace or an
         // opening bracket, so `midword*not*bold` stays literal.
         bool atBoundary = true;
 
         while (pos < substituted.Length)
         {
+            Cancel.Every(pos, 0xFFFF);
+            int start = pos;
+            char ch = substituted[pos];
+            void Flush()
+            {
+                if (plain < start) result.Append(substituted[plain..start]);
+            }
+
             // An inline math macro stays in the sentence, as inline math does for markdown,
             // but reaches the text as LaTeX between `$` delimiters rather than as the raw macro.
-            if (ParseMathMacro(substituted, pos) is { } math)
+            if (ch is 'l' or 'a' or 's' && ParseMathMacro(substituted, pos, macros) is { } math)
             {
+                Flush();
                 string? latex = MathToLatex(math.Source, math.Notation);
-                if (latex is not null) outBuf.Append('$').Append(latex).Append('$');
+                if (latex is not null) result.Append("$" + latex + "$");
                 pos += math.Consumed;
-                atBoundary = false;
-                continue;
             }
-            if (ParseLinkMacro(substituted, pos) is { } link)
+            // A backslash before markup keeps the markup character literal: `\*not bold*`.
+            else if (ch == '\\' && pos + 1 < substituted.Length && "*_`#^~+<[{".Contains(substituted[pos + 1]))
             {
-                uint start = (uint)Utf8Length(outBuf);
-                outBuf.Append(link.Display);
-                annotations.Add(new TextAnnotation
-                {
-                    Start = start,
-                    End = (uint)Utf8Length(outBuf),
-                    Kind = new AnnotationKind { Which = AnnotationKind.Tag.Link, Url = link.Url },
-                });
+                Flush();
+                result.Append(substituted[(pos + 1)..(pos + 2)]);
+                pos += 2;
+            }
+            else if (macros.Parse(pos, atBoundary) is { } macro)
+            {
+                Flush();
+                result.Append(macro.Text);
+                pos += macro.Consumed;
+            }
+            else if (ch is 'l' or 'h' or 'm' && ParseLinkMacro(substituted, pos, macros) is { } link)
+            {
+                Flush();
+                result.Annotated(link.Display, new AnnotationKind { Which = AnnotationKind.Tag.Link, Url = link.Url });
                 Links.Add(new MarkdownLink { Text = link.Display, Url = link.Url });
                 pos += link.Consumed;
-                atBoundary = false;
-                continue;
             }
-            if (atBoundary && ParseConstrainedSpan(substituted, pos) is { } span)
+            else if (atBoundary && ParseConstrainedSpan(substituted, pos) is { } span)
             {
-                uint start = (uint)Utf8Length(outBuf);
-                outBuf.Append(span.Inner);
-                annotations.Add(new TextAnnotation
-                {
-                    Start = start,
-                    End = (uint)Utf8Length(outBuf),
-                    Kind = span.Kind,
-                });
+                Flush();
+                result.Annotated(span.Inner, span.Kind);
                 pos += span.Consumed;
-                atBoundary = false;
+            }
+            else
+            {
+                atBoundary = IsBoundary(ch);
+                pos++;
                 continue;
             }
-            char ch = substituted[pos];
-            outBuf.Append(ch);
-            atBoundary = char.IsWhiteSpace(ch) || ch == '(' || ch == '[';
-            pos++;
+            plain = pos;
+            atBoundary = false;
         }
-
-        return (outBuf.ToString(), annotations);
+        result.Append(substituted[plain..]);
+        return (result.ToString(), result.Annotations);
     }
-
-    private static int Utf8Length(StringBuilder sb) => Encoding.UTF8.GetByteCount(sb.ToString());
 
     // ── line-shape helpers ───────────────────────────────────────────────────
 
@@ -759,6 +856,26 @@ internal sealed class AsciiDocParser
         return null;
     }
 
+    /// <summary>
+    /// The list marker of a line that starts a block, where an ordered item may also be numbered explicitly
+    /// (<c>1. first</c>). Inside a paragraph, a line such as <c>2024. Then more.</c> continues it, so the paragraph
+    /// checks use <see cref="ListMarker"/>, which does not read numbers.
+    /// </summary>
+    private static (int Depth, bool Ordered)? BlockListMarker(string line) =>
+        NumberedListLabel(line) is not null ? (1, true) : ListMarker(line);
+
+    /// <summary>
+    /// The marker as written (<c>14.</c>) of an explicitly numbered item. It is kept as the item's label, because
+    /// prose such as <c>14. März 2024</c> reads as an item too and must not lose its number.
+    /// </summary>
+    private static string? NumberedListLabel(string line)
+    {
+        int digits = 0;
+        while (digits < line.Length && char.IsAsciiDigit(line[digits])) digits++;
+        return digits > 0 && string.CompareOrdinal(line, digits, ". ", 0, 2) == 0 && line.AsSpan(digits + 2).Trim().Length > 0
+            ? line[..(digits + 1)] : null;
+    }
+
     /// <summary>Nesting depth (one-based) and orderedness of a list marker.</summary>
     private static (int Depth, bool Ordered)? ListMarker(string line)
     {
@@ -779,62 +896,27 @@ internal sealed class AsciiDocParser
         return depth > 0 && rest.StartsWith(' ') && rest.Trim().Length > 0 ? (depth, ordered) : null;
     }
 
-    /// <summary>Count declared columns from a <c>cols</c> spec such as <c>"&gt;,&lt;,^"</c> or <c>"3*"</c>.</summary>
-    private static int CountColumns(string spec)
-    {
-        int total = 0;
-        foreach (string item in spec.Split(','))
-        {
-            string trimmed = item.Trim();
-            int star = trimmed.IndexOf('*');
-            if (star >= 0 && int.TryParse(trimmed[..star].Trim(), out int repeat)) total += repeat;
-            else total += 1;
-        }
-        return total;
-    }
-
-    /// <summary>Split a <c>|a |b |c</c> row into cells, discarding specifiers such as <c>2+</c>.</summary>
-    private static List<string> SplitTableRow(string line)
-    {
-        var cells = new List<string>();
-        var fragments = line.Split('|');
-        for (int i = 1; i < fragments.Length; i++)
-        {
-            string trimmed = fragments[i].Trim();
-            bool isSpec = trimmed.Length > 0 && trimmed.Length <= 4
-                && trimmed.All(c => CellSpecChars.Contains(c) || c == 'a');
-            if (isSpec && trimmed.Any(c => c is '+' or '*')) continue;
-            cells.Add(trimmed);
-        }
-        return cells;
-    }
-
     /// <summary>Parse <c>link:target[text]</c>, <c>https://url[text]</c> or a bare URL.</summary>
-    private static (int Consumed, string Display, string Url)? ParseLinkMacro(string text, int pos)
+    private static (int Consumed, string Display, string Url)? ParseLinkMacro(string text, int pos, AsciiDocMacros macros)
     {
         string[] schemes = { "link:", "https://", "http://", "mailto:" };
         string? scheme = schemes.FirstOrDefault(s => string.CompareOrdinal(text, pos, s, 0, s.Length) == 0);
         if (scheme is null) return null;
 
         int afterScheme = pos + scheme.Length;
-        int targetEnd = afterScheme;
-        while (targetEnd < text.Length && !char.IsWhiteSpace(text[targetEnd]) && text[targetEnd] != '[') targetEnd++;
+        int targetEnd = macros.TargetEnd(afterScheme);
+        bool bracketed = targetEnd < text.Length && text[targetEnd] == '[' && macros.Bracket(targetEnd + 1) >= 0;
+        // `link:` without a bracketed target is not a link macro.
+        if (targetEnd == afterScheme || (scheme == "link:" && !bracketed)) return null;
         string target = text[afterScheme..targetEnd];
-        if (target.Length == 0) return null;
         string url = scheme == "link:" ? target : scheme + target;
 
-        if (targetEnd < text.Length && text[targetEnd] == '[')
+        if (bracketed)
         {
-            int close = text.IndexOf(']', targetEnd + 1);
-            if (close >= 0)
-            {
-                string display = text[(targetEnd + 1)..close].Trim();
-                if (display.Length == 0) display = url;
-                return (close + 1 - pos, display, url);
-            }
+            int close = macros.Bracket(targetEnd + 1);
+            string display = text[(targetEnd + 1)..close].Trim();
+            return (close + 1 - pos, display.Length > 0 ? display : url, url);
         }
-        // `link:` without a bracketed target is not a link macro.
-        if (scheme == "link:") return null;
 
         // A bare URL displays itself; sentence punctuation at its end is not part of it.
         url = url.TrimEnd('.', ',', ';', ':', ')');

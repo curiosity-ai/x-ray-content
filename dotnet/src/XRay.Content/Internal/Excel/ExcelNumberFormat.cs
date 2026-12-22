@@ -39,7 +39,8 @@ internal static class ExcelNumberFormat
     /// </summary>
     /// <param name="formatCode">The number format code, e.g. <c>0.0%</c>.</param>
     /// <param name="value">The cell's numeric value.</param>
-    public static string? Apply(string? formatCode, double value)
+    /// <param name="date1904">The workbook counts its days from 1904-01-01 instead of 1900.</param>
+    public static string? Apply(string? formatCode, double value, bool date1904 = false)
     {
         if (formatCode is null || formatCode.Length == 0) return null;
         if (double.IsNaN(value) || double.IsInfinity(value)) return null;
@@ -55,7 +56,7 @@ internal static class ExcelNumberFormat
         if (tokens is null) return null;
 
         return tokens.Any(t => t.Kind == TokenKind.DatePart)
-            ? RenderDateTime(tokens, value)
+            ? RenderDateTime(tokens, value, date1904)
             : RenderNumber(tokens, value);
     }
 
@@ -72,6 +73,49 @@ internal static class ExcelNumberFormat
         var tokens = Tokenize(sections[0].Body);
         return tokens is not null && tokens.Any(t => t.Kind == TokenKind.DatePart);
     }
+
+    /// <summary>
+    /// A date or time in one shape whatever its format says, and <c>null</c> for any other number.
+    /// Port of <c>format_excel_datetime</c> (<c>extraction/excel/datetime.rs</c>).
+    /// </summary>
+    public static string? ApplyIsoDate(string? formatCode, double value, bool date1904)
+    {
+        if (formatCode is null || !double.IsFinite(value)) return null;
+        var sections = SplitSections(formatCode);
+        double magnitude = value;
+        var section = SelectSection(sections, ref magnitude) ?? sections[0].Body;
+        if ((Tokenize(section) ?? Tokenize(sections[0].Body)) is not { } tokens || !tokens.Any(t => t.Kind == TokenKind.DatePart)) return null;
+
+        if (tokens.Any(IsElapsed))
+        {
+            double seconds = Math.Round(value * 86_400);
+            if (Math.Abs(seconds) >= long.MaxValue) return null;
+            long total = Math.Abs((long)seconds);
+            return FormattableString.Invariant($"{(seconds < 0 ? "-" : "")}{total / 3600}:{total / 60 % 60:00}:{total % 60:00}");
+        }
+        bool timeOnly = value is >= 0 and < 1 && !(date1904 && value == 0 && tokens.Any(t => t.Kind == TokenKind.DatePart && t.Placeholder is 'y' or 'd'));
+        if (DateOf(value, date1904) is not { } when) return null;
+        return when.ToString(timeOnly ? "HH:mm:ss" : value == Math.Floor(value) ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>The moment a serial number stands for, or <c>null</c> outside the range of dates.</summary>
+    private static DateTime? DateOf(double serial, bool date1904)
+    {
+        // Day 1 is 1900-01-01, and the 1900 system counts a 29 February 1900 that never was; an OLE
+        // date runs through without it, so it agrees from day 61 on.
+        if (date1904) serial += DaysFrom1900To1904;
+        else if (serial is >= 1 and < 60) serial++;
+        try
+        {
+            return DateTime.FromOADate(serial);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private const int DaysFrom1900To1904 = 1462;
 
     // ── sections ──────────────────────────────────────────────────────────────
 
@@ -267,9 +311,9 @@ internal static class ExcelNumberFormat
                     }
                     else if (inner.Length > 0 && (inner[0] is 'h' or 'H' or 'm' or 'M' or 's' or 'S'))
                     {
-                        // [h]/[mm]/[ss]: elapsed time, which is not a clock reading and is not
-                        // reproduced here.
-                        return null;
+                        // [h]/[mm]/[ss]: elapsed time, which counts on past a day.
+                        if (inner.Any(x => char.ToLowerInvariant(x) != char.ToLowerInvariant(inner[0]))) return null;
+                        tokens.Add(new Token(TokenKind.DatePart, char.ToUpperInvariant(inner[0]), inner));
                     }
                     // Anything else in brackets is a colour, which has no text.
                     break;
@@ -282,6 +326,16 @@ internal static class ExcelNumberFormat
                     tokens.Add(new Token(
                         afterDecimalPoint ? TokenKind.DecimalDigit : TokenKind.IntegerDigit, c, ""));
                     break;
+                case '.' when tokens.Count > 0 && tokens[^1] is { Kind: TokenKind.DatePart, Placeholder: 's' or 'S' }
+                    && i + 1 < section.Length && section[i + 1] == '0':
+                {
+                    // Fractions of a second: ss.000.
+                    int run = 1;
+                    while (i + 1 + run < section.Length && section[i + 1 + run] == '0') run++;
+                    tokens.Add(new Token(TokenKind.DatePart, 'f', new string('0', run)));
+                    i += run;
+                    break;
+                }
                 case '.':
                     if (afterDecimalPoint) { tokens.Add(Literal(".")); break; }
                     afterDecimalPoint = true;
@@ -505,24 +559,30 @@ internal static class ExcelNumberFormat
 
     // ── dates ─────────────────────────────────────────────────────────────────
 
+    private static bool IsElapsed(Token token) => token.Kind == TokenKind.DatePart && token.Placeholder is 'H' or 'M' or 'S';
+
     /// <summary>
     /// Renders a date or time. A serial outside the range a date can hold is not a date, so the
     /// caller's own rendering stands.
     /// </summary>
-    private static string? RenderDateTime(List<Token> tokens, double serial)
+    private static string? RenderDateTime(List<Token> tokens, double serial, bool date1904)
     {
-        DateTime when;
-        try
+        string sign = "";
+        double elapsed = 0;
+        if (tokens.Any(IsElapsed))
         {
-            when = DateTime.FromOADate(serial);
+            // A length of time: no date, no clock, and it may be negative. Only the time of day of
+            // `when` is read below, for the units under the elapsed one.
+            if (tokens.Any(t => t.Kind == TokenKind.DatePart && t.Placeholder is 'y' or 'd')) return null;
+            if (serial < 0) (sign, serial) = ("-", -serial);
+            elapsed = Math.Round(serial * 86_400, 3);
+            serial = elapsed / 86_400 % 1;
+            date1904 = false;
         }
-        catch (ArgumentException)
-        {
-            return null;
-        }
+        if (DateOf(serial, date1904) is not { } when) return null;
 
         bool twelveHour = tokens.Any(t => t.Kind == TokenKind.DatePart && t.Placeholder == 'a');
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(sign);
 
         for (int i = 0; i < tokens.Count; i++)
         {
@@ -532,6 +592,14 @@ internal static class ExcelNumberFormat
             int width = token.Text.Length;
             switch (token.Placeholder)
             {
+                case 'H' or 'M' or 'S':
+                    double unit = token.Placeholder switch { 'H' => 3600, 'M' => 60, _ => 1 };
+                    sb.Append(Math.Floor(elapsed / unit).ToString("F0", CultureInfo.InvariantCulture).PadLeft(width, '0'));
+                    break;
+                case 'f':
+                    string fraction = (when.Ticks % TimeSpan.TicksPerSecond).ToString("D7", CultureInfo.InvariantCulture);
+                    sb.Append('.').Append(fraction.PadRight(width, '0'), 0, width);
+                    break;
                 case 'y':
                     sb.Append(width <= 2
                         ? (when.Year % 100).ToString("D2", CultureInfo.InvariantCulture)
@@ -600,13 +668,13 @@ internal static class ExcelNumberFormat
         for (int i = index - 1; i >= 0; i--)
         {
             if (tokens[i].Kind != TokenKind.DatePart) continue;
-            if (tokens[i].Placeholder == 'h') return true;
+            if (tokens[i].Placeholder is 'h' or 'H') return true;
             break;
         }
         for (int i = index + 1; i < tokens.Count; i++)
         {
             if (tokens[i].Kind != TokenKind.DatePart) continue;
-            if (tokens[i].Placeholder == 's') return true;
+            if (tokens[i].Placeholder is 's' or 'S') return true;
             break;
         }
         return false;

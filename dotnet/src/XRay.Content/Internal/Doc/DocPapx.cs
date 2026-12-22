@@ -4,15 +4,15 @@ namespace XRay.Content.Internal.Doc;
 
 /// <summary>
 /// Paragraph properties (<c>PAPX</c>) for legacy <c>.doc</c>: which paragraphs are bound to an
-/// automatic list, at what depth, and which carry a heading style.
+/// automatic list, at what depth, which carry a heading style, and which are in a table.
 /// </summary>
 /// <remarks>
 /// <para>
 /// [MS-DOC] stores paragraph formatting in <c>PAPX</c> grpprls held in 512-byte <c>PapxFkp</c>
 /// pages, indexed by byte offset (<c>FC</c>) through the FIB's <c>PlcfBtePapx</c>. This reads only
 /// what the element stream needs: list membership (<c>sprmPIlfo</c>), nesting depth
-/// (<c>sprmPIlvl</c>), and the paragraph's style index. Resolving the <em>number</em> Word paints
-/// needs a counter walk over <c>PlfLst</c>/<c>PlfLfo</c> and is deliberately out of scope.
+/// (<c>sprmPIlvl</c>), the paragraph's style index, and its place in a table. The <em>number</em>
+/// Word paints is counted by <see cref="DocListNumbers"/>.
 /// </para>
 /// <para>
 /// Ports upstream's <c>extraction/doc/papx.rs</c> (xberg-io/xberg#1550, #1553). PAPX is
@@ -31,39 +31,13 @@ internal static class DocPapx
     /// <summary><c>fcPlcfBtePapx</c> — the paragraph-property bin table.</summary>
     private const int FibFcLcbIdxPlcfBtePapx = 13;
 
-    /// <summary><c>fcPlfLst</c> — the list definition table.</summary>
-    private const int FibFcLcbIdxPlfLst = 73;
-
-    /// <summary><c>fcPlfLfo</c> — the list format overrides <c>ilfo</c> indexes into.</summary>
-    private const int FibFcLcbIdxPlfLfo = 74;
-
     // ── record sizes ──────────────────────────────────────────────────────────
-
-    /// <summary><c>LSTF</c> record size in the <c>PlfLst</c> array.</summary>
-    private const int LstfLen = 28;
-
-    /// <summary><c>LFO</c> record size in the <c>PlfLfo</c> array.</summary>
-    private const int LfoLen = 16;
-
-    /// <summary><c>LVLF</c> header size, before the two grpprls and the <c>Xst</c> after it.</summary>
-    private const int LvlfLen = 28;
 
     /// <summary>Every <c>PapxFkp</c> is exactly one 512-byte page; its entry count is the last byte.</summary>
     private const int FkpPageLen = 512;
 
     /// <summary><c>BxPap</c> in the Word 97 FKP layout: a 1-byte word offset then 12 reserved bytes.</summary>
     private const int BxPapLen = 13;
-
-    // ── numbering formats ─────────────────────────────────────────────────────
-
-    /// <summary>A level with this <c>nfc</c> paints a bullet glyph ([MS-DOC] 2.9.131 MSONFC).</summary>
-    private const byte NfcBullet = 23;
-
-    /// <summary>A level with this <c>nfc</c> paints nothing.</summary>
-    private const byte NfcNone = 255;
-
-    /// <summary>How many <c>LVL</c> records a non-simple list carries, one per outline level.</summary>
-    private const int LvlCountMultilevel = 9;
 
     // ── styles ────────────────────────────────────────────────────────────────
 
@@ -95,6 +69,42 @@ internal static class DocPapx
     /// <summary><c>sprmPIlvl</c> — zero-based nesting depth. <c>spra</c> 1, so a 1-byte operand.</summary>
     private const ushort SprmPIlvl = 0x260A;
 
+    private const ushort SprmPFInTable = 0x2416, SprmPFTtp = 0x2417, SprmPItap = 0x6649,
+        SprmPFInnerTableCell = 0x244B, SprmPFInnerTtp = 0x244C;
+
+    /// <summary>
+    /// A paragraph's place in a table. The cells and rows of a table inside a cell end with ordinary
+    /// paragraph marks that properties tell apart; <paramref name="InnerCellEnd"/> is set for those only.
+    /// </summary>
+    /// <param name="RowEnd">The paragraph holds only the mark that ends a row.</param>
+    /// <param name="InnerCellEnd">The paragraph ends a cell of a nested table.</param>
+    /// <param name="Depth">1 for an outermost table.</param>
+    internal readonly record struct TableParagraph(bool RowEnd, bool InnerCellEnd, byte Depth);
+
+    /// <summary>Read table membership from a <c>grpprl</c>; null when the paragraph is not in a table.</summary>
+    internal static TableParagraph? TableFromGrpprl(ReadOnlySpan<byte> grpprl)
+    {
+        bool inTable = false, rowEnd = false, innerRowEnd = false, innerCellEnd = false;
+        uint depth = 0;
+        var sprms = new DocSprms(grpprl);
+        while (sprms.Next())
+        {
+            bool set = sprms.Operand[0] != 0;
+            switch (sprms.Code)
+            {
+                case SprmPFInTable: inTable = set; break;
+                case SprmPFTtp: rowEnd = set; break;
+                case SprmPFInnerTtp: innerRowEnd = set; break;
+                case SprmPFInnerTableCell: innerCellEnd = set; break;
+                case SprmPItap: depth = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sprms.Operand); break;
+            }
+        }
+        rowEnd |= innerRowEnd;
+        return inTable || rowEnd || innerCellEnd || depth > 0
+            ? new TableParagraph(rowEnd, innerCellEnd, (byte)Math.Clamp(depth, 1, byte.MaxValue))
+            : null;
+    }
+
     /// <summary>A paragraph's binding to an automatic list.</summary>
     /// <param name="Ilfo">
     /// 1-based index into the list-format overrides. Never zero: a zero <c>ilfo</c> means "not in
@@ -123,30 +133,17 @@ internal static class DocPapx
     /// <summary>Scan a <c>grpprl</c> for the two sprms that describe list membership.</summary>
     internal static ListBinding? ListBindingFromGrpprl(ReadOnlySpan<byte> grpprl)
     {
-        ushort? ilfo = null;
+        int ilfo = 0;
         byte ilvl = 0;
-        int pos = 0;
-
-        while (pos + 2 <= grpprl.Length)
+        var sprms = new DocSprms(grpprl);
+        while (sprms.Next())
         {
-            Cancel.ThrowIfRequested();
-            ushort sprm = (ushort)(grpprl[pos] | (grpprl[pos + 1] << 8));
-            pos += 2;
-
-            int len;
-            if (SprmOperandLen(sprm) is { } fixedLen) len = fixedLen;
-            else if (sprm >> 13 == 6 && pos < grpprl.Length) len = grpprl[pos] + 1;
-            else break;
-
-            if (pos + len > grpprl.Length) break;
-            var operand = grpprl.Slice(pos, len);
-            pos += len;
-
-            if (sprm == SprmPIlfo && operand.Length >= 2) ilfo = (ushort)(operand[0] | (operand[1] << 8));
-            else if (sprm == SprmPIlvl && operand.Length >= 1) ilvl = operand[0];
+            if (sprms.Code == SprmPIlfo) ilfo = sprms.Operand[0] | (sprms.Operand[1] << 8);
+            else if (sprms.Code == SprmPIlvl) ilvl = sprms.Operand[0];
         }
 
-        return ilfo is { } value && value != 0 ? new ListBinding(value, ilvl) : null;
+        // 2047 and the negative values are how Word records a paragraph taken out of a list.
+        return ilfo is > 0 and < 0x8000 and not 0x07FF ? new ListBinding((ushort)ilfo, ilvl) : null;
     }
 
     /// <summary>
@@ -190,7 +187,7 @@ internal static class DocPapx
     }
 
     /// <summary>Read one <c>FibRgFcLcb97</c> pair, rejecting an absent or empty structure.</summary>
-    private static bool TryReadFcLcb(byte[] wordDoc, int rgFcLcbOffset, int index, out int fc, out int lcb)
+    internal static bool TryReadFcLcb(byte[] wordDoc, int rgFcLcbOffset, int index, out int fc, out int lcb)
     {
         fc = 0;
         lcb = 0;
@@ -201,113 +198,10 @@ internal static class DocPapx
         return lcb > 0 && fc >= 0;
     }
 
-    /// <summary>
-    /// Whether each list level paints numbers or bullets, resolved through
-    /// <c>ilfo</c> → <c>LFO</c> → <c>lsid</c> → <c>LSTF</c> → <c>LVL[ilvl]</c> → <c>nfc</c>.
-    /// </summary>
-    /// <remarks>
-    /// A list item carries an <c>ordered</c> flag, so this is not optional detail: emitting every
-    /// list-bound paragraph as ordered would mislabel every bulleted list. Resolving <c>nfc</c> is
-    /// a lookup, distinct from the counter walk that would paint the number itself.
-    /// </remarks>
-    internal sealed class ListFormats
-    {
-        private readonly Dictionary<(ushort Ilfo, byte Ilvl), bool> _orderedByLevel = new();
-
-        public static ListFormats Build(byte[] wordDoc, byte[] tableStream, int rgFcLcbOffset)
-        {
-            var formats = new ListFormats();
-            if (!TryReadFcLcb(wordDoc, rgFcLcbOffset, FibFcLcbIdxPlfLst, out int lstFc, out int lstLcb)) return formats;
-            if (!TryReadFcLcb(wordDoc, rgFcLcbOffset, FibFcLcbIdxPlfLfo, out int lfoFc, out int lfoLcb)) return formats;
-            if (lstFc >= tableStream.Length || lfoFc < 0 || lfoFc + lfoLcb > tableStream.Length) return formats;
-
-            // `lcbPlfLst` covers only the `cLst` count and the `LSTF` array; the variable-length
-            // `LVL` blocks follow immediately *after* it in the table stream. Slicing to `lcb`
-            // cuts every `LVL` off, which yields an empty map that `IsOrdered`'s default then
-            // papers over — a bulleted list would report as ordered.
-            var plfLst = tableStream.AsSpan(lstFc);
-            var plfLfo = tableStream.AsSpan(lfoFc, lfoLcb);
-
-            var nfcByLsid = ParsePlfLst(plfLst, lstLcb);
-
-            // PlfLfo: cLfo as u32, then that many 16-byte LFO records whose first field is the
-            // lsid of the list they override. `ilfo` is 1-based.
-            if (plfLfo.Length < 4) return formats;
-            long cLfo = (uint)(plfLfo[0] | (plfLfo[1] << 8) | (plfLfo[2] << 16) | (plfLfo[3] << 24));
-            for (long i = 0; i < cLfo; i++)
-            {
-                long at = 4 + i * LfoLen;
-                if (at + LfoLen > plfLfo.Length) break;
-                var record = plfLfo.Slice((int)at, LfoLen);
-                uint lsid = (uint)(record[0] | (record[1] << 8) | (record[2] << 16) | (record[3] << 24));
-                if (!nfcByLsid.TryGetValue(lsid, out var levels)) continue;
-
-                ushort ilfo = i + 1 > ushort.MaxValue ? ushort.MaxValue : (ushort)(i + 1);
-                for (int ilvl = 0; ilvl < levels.Count; ilvl++)
-                {
-                    byte level = ilvl > byte.MaxValue ? byte.MaxValue : (byte)ilvl;
-                    formats._orderedByLevel[(ilfo, level)] = levels[ilvl] != NfcBullet && levels[ilvl] != NfcNone;
-                }
-            }
-
-            return formats;
-        }
-
-        /// <summary>
-        /// Whether the level paints an ordered number. An unknown level defaults to ordered, which
-        /// matches the automatic numbering this exists for; a bulleted list whose tables could not
-        /// be read is the rarer case.
-        /// </summary>
-        public bool IsOrdered(ushort ilfo, byte ilvl) =>
-            !_orderedByLevel.TryGetValue((ilfo, ilvl), out bool ordered) || ordered;
-    }
-
-    /// <summary>Map each list's <c>lsid</c> to its per-level <c>nfc</c> values.</summary>
-    /// <remarks>
-    /// <c>PlfLst</c> is <c>cLst</c> as a 16-bit count, then that many fixed-size <c>LSTF</c>
-    /// records, then the variable-length <c>LVL</c> blocks for each list in the same order — one
-    /// for a simple list, nine otherwise. The <c>LVL</c>s must be walked in sequence because each
-    /// one's length depends on its own header.
-    /// </remarks>
-    private static Dictionary<uint, List<byte>> ParsePlfLst(ReadOnlySpan<byte> plfLst, int lcb)
-    {
-        var nfcByLsid = new Dictionary<uint, List<byte>>();
-        if (plfLst.Length < 2) return nfcByLsid;
-
-        int cLst = plfLst[0] | (plfLst[1] << 8);
-        // The declared lcb must actually hold the LSTF array it claims to.
-        if (2 + (long)cLst * LstfLen > lcb) return nfcByLsid;
-
-        var lists = new List<(uint Lsid, int LevelCount)>(cLst);
-        for (int i = 0; i < cLst; i++)
-        {
-            int at = 2 + i * LstfLen;
-            if (at + LstfLen > plfLst.Length) return nfcByLsid;
-            var lstf = plfLst.Slice(at, LstfLen);
-            uint lsid = (uint)(lstf[0] | (lstf[1] << 8) | (lstf[2] << 16) | (lstf[3] << 24));
-            bool simple = (lstf[26] & 0x01) != 0;
-            lists.Add((lsid, simple ? 1 : LvlCountMultilevel));
-        }
-
-        int pos = 2 + cLst * LstfLen;
-        foreach (var (lsid, levelCount) in lists)
-        {
-            var nfcs = new List<byte>(levelCount);
-            for (int i = 0; i < levelCount; i++)
-            {
-                if (pos + LvlfLen > plfLst.Length) return nfcByLsid;
-                var lvlf = plfLst.Slice(pos, LvlfLen);
-                nfcs.Add(lvlf[4]);
-                pos += LvlfLen + lvlf[25] + lvlf[24]; // cbGrpprlPapx + cbGrpprlChpx
-                // Xst: a 16-bit character count followed by that many UTF-16 units.
-                if (pos < 0 || pos + 2 > plfLst.Length) return nfcByLsid;
-                pos += 2 + (plfLst[pos] | (plfLst[pos + 1] << 8)) * 2;
-            }
-            nfcByLsid[lsid] = nfcs;
-        }
-
-        return nfcByLsid;
-    }
+    /// <summary>A structure of the table stream, or null when it is absent or does not fit.</summary>
+    internal static (int Start, int Length)? Pair(byte[] wordDoc, byte[] table, int rgFcLcbOffset, int index) =>
+        TryReadFcLcb(wordDoc, rgFcLcbOffset, index, out int start, out int length) && (long)start + length <= table.Length
+            ? (start, length) : null;
 
     /// <summary>
     /// The document's style sheet, reduced to the one question asked of it: does a given
@@ -329,8 +223,7 @@ internal static class DocPapx
         public static StyleSheet Build(byte[] wordDoc, byte[] tableStream, int rgFcLcbOffset)
         {
             var sheet = new StyleSheet();
-            if (!TryReadFcLcb(wordDoc, rgFcLcbOffset, FibFcLcbIdxStshf, out int fc, out int lcb)) return sheet;
-            if (fc < 0 || fc + lcb > tableStream.Length) return sheet;
+            if (Pair(wordDoc, tableStream, rgFcLcbOffset, FibFcLcbIdxStshf) is not var (fc, lcb)) return sheet;
             var stsh = tableStream.AsSpan(fc, lcb);
 
             // STSH: cbStshi, then STSHI (whose first field is cstd), then one LPStd per style —
@@ -394,6 +287,13 @@ internal static class DocPapx
         /// <summary>Style index for every paragraph carrying a <c>PAPX</c>, not only bound ones.</summary>
         private readonly Dictionary<uint, ushort> _styleByEndFc = new();
 
+        private readonly record struct Run<T>(uint Start, uint End, T Value);
+
+        /// <summary>Runs sorted by their end. One run covers every consecutive paragraph that shares its
+        /// properties, so they are looked up by range.</summary>
+        private readonly List<Run<ushort>> _styleRuns = new();
+        private readonly List<Run<TableParagraph>> _tableRuns = new();
+
         /// <summary>
         /// Build the index from the <c>PlcfBtePapx</c> plex and the FKP pages it names.
         /// </summary>
@@ -405,8 +305,7 @@ internal static class DocPapx
         public static ParagraphListIndex Build(byte[] wordDoc, byte[] tableStream, int rgFcLcbOffset)
         {
             var index = new ParagraphListIndex();
-            if (!TryReadFcLcb(wordDoc, rgFcLcbOffset, FibFcLcbIdxPlcfBtePapx, out int fc, out int lcb)) return index;
-            if (lcb < 4 || fc < 0 || fc + lcb > tableStream.Length) return index;
+            if (Pair(wordDoc, tableStream, rgFcLcbOffset, FibFcLcbIdxPlcfBtePapx) is not var (fc, lcb) || lcb < 4) return index;
             var plex = tableStream.AsSpan(fc, lcb);
 
             // PlcfBtePapx: (n+1) FCs then n 4-byte page numbers, whose low 22 bits are the FKP
@@ -420,6 +319,8 @@ internal static class DocPapx
                     | (plex[pnAt + 3] << 24)) & 0x003F_FFFF);
                 index.AbsorbFkpPage(wordDoc, pn);
             }
+            index._styleRuns.Sort((a, b) => a.End.CompareTo(b.End));
+            index._tableRuns.Sort((a, b) => a.End.CompareTo(b.End));
 
             return index;
         }
@@ -428,6 +329,7 @@ internal static class DocPapx
         {
             long start = (long)pn * FkpPageLen;
             if (start < 0 || start + FkpPageLen > wordDoc.Length) return;
+            Cancel.ThrowIfRequested();
             var page = new byte[FkpPageLen];
             Array.Copy(wordDoc, start, page, 0, FkpPageLen);
 
@@ -442,7 +344,7 @@ internal static class DocPapx
             {
                 // The FKP's rgfc entry i+1 is the FC one past the paragraph's last character,
                 // that is, just past its paragraph mark.
-                uint endFc = OleUtil.U32(page, (i + 1) * 4);
+                uint startFc = OleUtil.U32(page, i * 4), endFc = OleUtil.U32(page, (i + 1) * 4);
                 byte bOffset = page[rgbxAt + i * BxPapLen];
                 if (!TryStyleAndGrpprlAt(page, bOffset, out ushort istd, out int grpprlStart, out int grpprlLen))
                     continue;
@@ -450,8 +352,32 @@ internal static class DocPapx
                 _styleByEndFc[endFc] = istd;
                 if (ListBindingFromGrpprl(page.AsSpan(grpprlStart, grpprlLen)) is { } binding)
                     _byEndFc[endFc] = binding;
+                if (startFc >= endFc) continue;
+                _styleRuns.Add(new(startFc, endFc, istd));
+                if (TableFromGrpprl(page.AsSpan(grpprlStart, grpprlLen)) is { } table)
+                    _tableRuns.Add(new(startFc, endFc, table));
             }
         }
+
+        private static bool TryFind<T>(List<Run<T>> runs, uint endFc, out T value)
+        {
+            int low = 0, high = runs.Count;
+            while (low < high)
+            {
+                int middle = (low + high) / 2;
+                if (runs[middle].End < endFc) low = middle + 1;
+                else high = middle;
+            }
+            bool found = low < runs.Count && runs[low].Start < endFc;
+            value = found ? runs[low].Value : default!;
+            return found;
+        }
+
+        /// <summary>The place in a table of the paragraph that holds the character ending at an offset.</summary>
+        public TableParagraph? TableAt(uint endFc) => TryFind(_tableRuns, endFc, out var table) ? table : null;
+
+        /// <summary>The paragraph style of the character ending at an offset; 0 (Normal) when unknown.</summary>
+        public ushort StyleAt(uint endFc) => TryFind(_styleRuns, endFc, out ushort style) ? style : (ushort)0;
 
         public ListBinding? BindingForParagraphEnd(uint endFc) =>
             _byEndFc.TryGetValue(endFc, out var binding) ? binding : null;
@@ -461,19 +387,19 @@ internal static class DocPapx
     }
 
     /// <summary>
-    /// The three structures a paragraph needs: which paragraphs are bound to a list, whether each
-    /// level paints numbers or bullets, and which styles are headings.
+    /// The three structures a paragraph needs: which paragraphs are bound to a list, what each
+    /// level paints, and which styles are headings.
     /// </summary>
     internal sealed class ListTables
     {
         public required ParagraphListIndex Index { get; init; }
-        public required ListFormats Formats { get; init; }
+        public required DocListNumbers Numbers { get; init; }
         public required StyleSheet Styles { get; init; }
 
         public static ListTables Build(byte[] wordDoc, byte[] tableStream, int rgFcLcbOffset) => new()
         {
             Index = ParagraphListIndex.Build(wordDoc, tableStream, rgFcLcbOffset),
-            Formats = ListFormats.Build(wordDoc, tableStream, rgFcLcbOffset),
+            Numbers = DocListNumbers.Build(wordDoc, tableStream, rgFcLcbOffset),
             Styles = StyleSheet.Build(wordDoc, tableStream, rgFcLcbOffset),
         };
 
@@ -481,22 +407,11 @@ internal static class DocPapx
         public byte? HeadingLevelForParagraphEnd(uint endFc) =>
             Index.StyleForParagraphEnd(endFc) is { } istd ? Styles.HeadingLevel(istd) : null;
 
-        /// <summary>List membership for the paragraph whose mark ends at <paramref name="endFc"/>.</summary>
-        public (byte Level, bool Ordered)? MembershipForParagraphEnd(uint endFc) =>
-            Index.BindingForParagraphEnd(endFc) is { } binding
-                ? (binding.Ilvl, Formats.IsOrdered(binding.Ilfo, binding.Ilvl))
-                : null;
+        /// <summary>
+        /// List membership for the paragraph whose mark ends at <paramref name="endFc"/>, with the label Word
+        /// paints. Counts the paragraph, so it is asked once per paragraph in document order.
+        /// </summary>
+        public DocListMembership? CountParagraphEnd(uint endFc) =>
+            Index.BindingForParagraphEnd(endFc) is { } binding ? Numbers.Count(binding) : null;
     }
-}
-
-/// <summary>One Word paragraph: its normalized text, and what the document says it is.</summary>
-internal sealed class DocParagraph
-{
-    public required string Content { get; init; }
-
-    /// <summary>The automatic list this paragraph belongs to, if any.</summary>
-    public (byte Level, bool Ordered)? List { get; init; }
-
-    /// <summary>The heading level the paragraph's own style declares, if any.</summary>
-    public byte? HeadingLevel { get; init; }
 }

@@ -406,7 +406,7 @@ public sealed class MarkdownExtractor : IExtractor
                         }
                     }
                     if (inBlockText && imageElement is uint image)
-                        b.MergeAttribute(image, InternalElement.MarkdownImageReferenceAttribute, "true");
+                        b.SetAttribute(image, InternalElement.ImageReferenceAttribute, "true");
 
                     if (url is not null)
                         b.PushUri(new ExtractedUri
@@ -459,8 +459,8 @@ public sealed class MarkdownExtractor : IExtractor
                 case MdEventKind.Text:
                     if (blockQuoteStack is [.., { } alert] && MystMarkdown.TryReadAdmonition(e.Text, out var kind, out var admonitionTitle, out var rest))
                     {
-                        b.MergeAttribute(alert, "kind", kind);
-                        if (admonitionTitle.Length > 0) b.MergeAttribute(alert, "title", admonitionTitle);
+                        b.SetAttribute(alert, "kind", kind);
+                        if (admonitionTitle.Length > 0) b.SetAttribute(alert, "title", admonitionTitle);
                         if (rest.Length > 0) AppendText(rest);
                         break;
                     }
