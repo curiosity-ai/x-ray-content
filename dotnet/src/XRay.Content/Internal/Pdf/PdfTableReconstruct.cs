@@ -1731,18 +1731,7 @@ internal static partial class PdfTableReconstruct
 
         var rows = new List<List<HocrWord>>(rowPositions.Count);
         for (int i = 0; i < rowPositions.Count; i++) rows.Add(new List<HocrWord>());
-        foreach (var word in region)
-        {
-            uint yCenter = (uint)word.YCenter;
-            int best = 0;
-            uint bestDiff = AbsDiff(rowPositions[0], yCenter);
-            for (int i = 1; i < rowPositions.Count; i++)
-            {
-                uint d = AbsDiff(rowPositions[i], yCenter);
-                if (d < bestDiff) { best = i; bestDiff = d; }
-            }
-            rows[best].Add(word);
-        }
+        foreach (var word in region) rows[NearestRow(rowPositions, (uint)word.YCenter)].Add(word);
 
         int total = 0, straddled = 0;
         for (int b = 1; b < columnPositions.Count; b++)

@@ -146,22 +146,43 @@ internal static partial class PdfTableReconstruct
             (rows.Count * LabelHeavyFinancialMinTrackRowPercent + 99) / 100,
             LabelHeavyFinancialMinTrackRows);
 
-        var supported = rows
-            .SelectMany(row => row)
-            .Where(word => IsNumericWord(word.Text))
-            .Select(word => word.Left + word.Width / 2)
-            .Where(candidate => FinancialTrackSupport(rows, candidate, xTolerance) >= minimumSupport)
-            .OrderBy(center => center)
-            .ToList();
+        // The stretches of x each row supports, joined within the row, so that the rows supporting a centre are the
+        // stretches that began before it less those that ended.
+        var centers = new List<uint>();
+        List<long> starts = new(), ends = new();
+        foreach (var row in rows)
+        {
+            int first = centers.Count;
+            foreach (var word in row)
+                if (IsNumericWord(word.Text)) centers.Add(word.Left + word.Width / 2);
+            centers.Sort(first, centers.Count - first, null);
+            for (int i = first; i < centers.Count; i++)
+            {
+                if (i > first && centers[i] - centers[i - 1] <= 2L * xTolerance) ends[^1] = (long)centers[i] + xTolerance;
+                else
+                {
+                    starts.Add((long)centers[i] - xTolerance);
+                    ends.Add((long)centers[i] + xTolerance);
+                }
+            }
+        }
+        starts.Sort();
+        ends.Sort();
+        centers.Sort();
+        var supported = new List<uint>();
+        int begun = 0, ended = 0;
+        foreach (uint center in centers)
+        {
+            while (begun < starts.Count && starts[begun] <= center) begun++;
+            while (ended < ends.Count && ends[ended] < center) ended++;
+            if (begun - ended >= minimumSupport) supported.Add(center);
+        }
 
         var tracks = new List<uint>();
         foreach (uint center in supported)
             if (tracks.Count == 0 || AbsDiff(center, tracks[^1]) > xTolerance) tracks.Add(center);
         return tracks;
     }
-
-    private static int FinancialTrackSupport(List<List<HocrWord>> rows, uint candidate, uint xTolerance) =>
-        rows.Count(row => RowHasFinancialTrack(row, candidate, xTolerance));
 
     private static bool RowHasFinancialTrack(List<HocrWord> row, uint track, uint xTolerance) =>
         row.Any(word => IsNumericWord(word.Text) && AbsDiff(word.Left + word.Width / 2, track) <= xTolerance);

@@ -94,6 +94,24 @@ internal static class OxSpanCompare
         int n = items.Count;
         if (n < 2) return;
 
+        // Most lists sorted here are the few runs of one line, or are in order already.
+        if (n <= 16)
+        {
+            for (int i = 1; i < n; i++)
+            {
+                T item = items[i];
+                int at = i;
+                while (at > 0 && cmp(items[at - 1], item) > 0) at--;
+                if (at == i) continue;
+                for (int k = i; k > at; k--) items[k] = items[k - 1];
+                items[at] = item;
+            }
+            return;
+        }
+        int ordered = 1;
+        while (ordered < n && cmp(items[ordered - 1], items[ordered]) <= 0) ordered++;
+        if (ordered == n) return;
+
         // `OrderBy(...).ToList()` is a stable sort, but it allocated a comparer, the LINQ
         // ordering machinery, its internal buffer and a result list on every call — and this
         // is called tens of thousands of times per document from the reading-order and table
