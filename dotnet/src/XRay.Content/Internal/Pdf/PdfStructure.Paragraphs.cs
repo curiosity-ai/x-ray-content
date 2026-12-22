@@ -632,7 +632,8 @@ public static partial class PdfStructure
     private const float HEADING_WRAP_FONT_TOLERANCE = 0.5f;
     private const int MAX_HEADING_WRAP_WORDS = 12;
 
-    private static void MergeContinuationParagraphs(List<PdfParagraph> paragraphs, List<float> gapYs)
+    private static void MergeContinuationParagraphs(
+        List<PdfParagraph> paragraphs, List<float> gapYs, HashSet<(PdfParagraph, PdfParagraph)> rowBreaks)
     {
         if (paragraphs.Count < 2) return;
         var old = new List<PdfParagraph>(paragraphs);
@@ -644,7 +645,7 @@ public static partial class PdfStructure
         for (int idx = 1; idx < old.Count; idx++)
         {
             var next = old[idx];
-            if (IsContinuation(current, next, gaps, stacked[idx - 1]))
+            if (!rowBreaks.Contains((old[idx - 1], next)) && IsContinuation(current, next, gaps, stacked[idx - 1]))
             {
                 current.Text = "";
                 current.BlockBbox = UnionBlockBbox(current.BlockBbox, next.BlockBbox);

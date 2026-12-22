@@ -16,16 +16,16 @@ internal static class PdfScripts
     private const float InlineStyleBaselineTolerance = 0.5f;
     private const float EdgeMinSizeRatio = 0.5f;
     private const float EdgeMaxSizeRatio = 0.8f;
-    private const float EdgeMinShiftEm = 0.1f;
+    internal const float EdgeMinShiftEm = 0.1f;
     private const float EdgeMaxRaiseEm = 0.6f;
     private const float EdgeMaxDropEm = 0.35f;
-    private const float EdgeMaxOffsetEm = 0.25f;
+    internal const float EdgeMaxOffsetEm = 0.25f;
     private const int MinWordLetters = 3;
     private const float BaseMaxHeightFactor = 1.5f;
-    private const float PieceTolerance = 0.1f;
-    private const float PieceMaxGapEm = 0.25f;
-    private const float PieceMaxOverlapEm = 0.1f;
-    private const int UnitMaxRuns = 6;
+    internal const float PieceTolerance = 0.1f;
+    internal const float PieceMaxGapEm = 0.25f;
+    internal const float PieceMaxOverlapEm = 0.1f;
+    internal const int UnitMaxRuns = 6;
     private const int UnitMaxGlyphs = 8;
     private const float BracketOverBodySize = 1.05f;
     private const float RowMaxBaselineFontFactor = 0.5f;
@@ -119,16 +119,17 @@ internal static class PdfScripts
 
     private static bool IsUnitOf(IReadOnlyList<SegmentData> segments, SegmentData script, int index)
     {
-        if (UnitAround(segments, index) is not { } unit
-            || unit.End - unit.Start + 1 > UnitMaxRuns || !IsScriptBase(script)) return false;
-        var text = new StringBuilder();
-        for (int i = unit.Start; i <= unit.End; i++)
-        {
-            if (!IsSizedAndShifted(script, segments[i])) return false;
-            text.Append(segments[i].Text);
-        }
-        return IsUnitText(text.ToString());
+        if (UnitAround(segments, index) is not { } unit) return false;
+        var runs = new List<SegmentData>();
+        for (int i = unit.Start; i <= unit.End; i++) runs.Add(segments[i]);
+        return IsUnitOf(script, runs);
     }
+
+    /// <summary>Whether the runs together are one short script of <paramref name="script"/>.</summary>
+    public static bool IsUnitOf(SegmentData script, List<SegmentData> unit) =>
+        unit.Count <= UnitMaxRuns && IsScriptBase(script)
+        && unit.TrueForAll(run => IsSizedAndShifted(script, run))
+        && IsUnitText(string.Concat(unit.Select(run => run.Text)));
 
     private static bool IsUnitText(string text)
     {
@@ -204,7 +205,7 @@ internal static class PdfScripts
             || (-rise > size * EdgeMinShiftEm && -rise <= size * EdgeMaxDropEm);
     }
 
-    private static bool IsSizedAndShifted(SegmentData script, SegmentData run)
+    internal static bool IsSizedAndShifted(SegmentData script, SegmentData run)
     {
         float ratio = run.FontSize / script.FontSize;
         return !run.IsMonospace && script.AssignedRole == run.AssignedRole && script.HasSameRotation(run)
@@ -221,7 +222,7 @@ internal static class PdfScripts
             && IsScriptBase(script) && IsSizedAndShifted(script, run);
     }
 
-    private static bool OpensStack(SegmentData script, SegmentData run, SegmentData next)
+    internal static bool OpensStack(SegmentData script, SegmentData run, SegmentData next)
     {
         float line = script.UprightBaseline();
         return (run.UprightBaseline() - line) * (next.UprightBaseline() - line) > 0f
@@ -233,7 +234,7 @@ internal static class PdfScripts
                 <= script.FontSize * EdgeMaxOffsetEm;
     }
 
-    private static bool Abuts(SegmentData run, SegmentData next)
+    internal static bool Abuts(SegmentData run, SegmentData next)
     {
         if (run.IsMonospace || next.IsMonospace || run.AssignedRole != next.AssignedRole || !run.HasSameRotation(next))
             return false;

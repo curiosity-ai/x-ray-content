@@ -331,6 +331,7 @@ public static partial class PdfStructure
             var segs = OrderSegmentsInReadingFrames(
                 PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i])));
             var paras = BlocksToParagraphs(segs, headingMap, gapYs);
+            var rowBreaks = PdfStrayScripts.Join(paras);
             // Segment-level repair runs here, before paragraphs are merged, because the
             // continuation and dehyphenation rules read the last and first characters of
             // neighbouring segments — a trailing soft hyphen or control character left in place
@@ -342,7 +343,7 @@ public static partial class PdfStructure
             PdfEmbeddedLists.Split(paras, sourceBullets);
             SynchronizeParagraphTextMetadata(paras);
             ReattachDetachedListMarkers(paras);
-            MergeContinuationParagraphs(paras, gapYs);
+            MergeContinuationParagraphs(paras, gapYs, rowBreaks);
             SynchronizeParagraphTextMetadata(paras);
             DemoteStructureAnnotationHeadings(paras);
             RetainPageFurnitureSafely(paras);
@@ -1207,7 +1208,7 @@ public static partial class PdfStructure
             && float.IsFinite(bbox.R) && float.IsFinite(bbox.T) ? bbox : null;
     }
 
-    private static (float L, float B, float R, float T)? ParagraphGeometryBbox(PdfParagraph paragraph)
+    internal static (float L, float B, float R, float T)? ParagraphGeometryBbox(PdfParagraph paragraph)
     {
         if (paragraph.BlockBbox is { } blockBbox) return blockBbox;
         var segments = paragraph.Lines.SelectMany(line => line.Segments).ToList();
