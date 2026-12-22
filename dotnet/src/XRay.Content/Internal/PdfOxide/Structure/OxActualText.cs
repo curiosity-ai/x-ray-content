@@ -64,6 +64,7 @@ internal static class OxActualText
         public bool IndexLoaded;
         public OxActualTextIndex? Index;
         public Dictionary<int, List<(OxMcidScope Scope, int Mcid)>>? McidOrder;
+        public Dictionary<int, List<List<PdfTaggedTables.Row>>>? TableRows;
     }
 
     /// <summary>
@@ -148,7 +149,7 @@ internal static class OxActualText
         return cache.Index;
     }
 
-    private static OxStructTreeRoot? Tree(PdfDocument doc)
+    internal static OxStructTreeRoot? Tree(PdfDocument doc)
     {
         var cache = Caches.GetValue(doc, static _ => new Cache());
         if (cache.TreeLoaded) return cache.Tree;
@@ -156,6 +157,14 @@ internal static class OxActualText
         try { cache.Tree = OxStructTree.Parse(doc); }
         catch (Exception) when (Cancel.NotCancelling) { cache.Tree = null; }
         return cache.Tree;
+    }
+
+    /// <summary>The rows of the tables declared on a page (<see cref="PdfTaggedTables"/>), or null for none.</summary>
+    internal static List<List<PdfTaggedTables.Row>>? TableRowsForPage(PdfDocument doc, int pageIndex)
+    {
+        var cache = Caches.GetValue(doc, static _ => new Cache());
+        cache.TableRows ??= Tree(doc) is { } tree ? PdfTaggedTables.RowsByPage(tree) : new();
+        return cache.TableRows.GetValueOrDefault(pageIndex);
     }
 
     /// <summary>Pre-order `(scope, mcid)` sequence for one page, from the structure tree.</summary>

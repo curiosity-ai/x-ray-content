@@ -41,6 +41,10 @@ internal static class OxStructureOrder
         return order;
     }
 
+    /// <summary>The declared tables of a page, or null when the tree is not to be trusted or names none.</summary>
+    public static List<List<PdfTaggedTables.Row>>? TaggedTableRows(PdfDocument doc, int pageIndex) =>
+        Suspects(doc) ? null : OxActualText.TableRowsForPage(doc, pageIndex);
+
     /// <summary>`/MarkInfo /Suspects` (§14.7.1), false when absent or unreadable.</summary>
     private static bool Suspects(PdfDocument doc)
     {

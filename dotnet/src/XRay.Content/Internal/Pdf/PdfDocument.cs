@@ -648,6 +648,9 @@ public sealed partial class PdfDocument
     /// </summary>
     internal Dictionary<int, (int Glyphs, float AreaRatio)> NativeText { get; } = new();
 
+    /// <summary>The tables the structure tree declares, collected as the pages are read.</summary>
+    internal List<XRay.Content.Types.Table> TaggedTables { get; } = new();
+
     private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
     private long _decodedBytes;
 

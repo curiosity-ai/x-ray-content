@@ -114,6 +114,13 @@ public sealed class PdfExtractor : IExtractor
         var ruledPages = new HashSet<uint>(
             ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
         var (tables, continuations) = PdfTableContinuation.Join(ruled);
+        // A table the structure tree declares stands wherever no ruled one lies: the rules also show merged cells,
+        // which the tags are not read for.
+        int ruledCount = tables.Count;
+        foreach (var tagged in pdf.TaggedTables)
+            if (!tables.Take(ruledCount).Concat(continuations).Any(t => t.PageNumber == tagged.PageNumber && !Disjoint(t, tagged)))
+                tables.Add(tagged);
+
         // The heuristic tier keeps upstream's page-level skip for *new* tables — it is the
         // loosest of the three, and letting it loose on a page the ruled tiers have already
         // read turns running prose into tables. What it may still do on such a page is replace
@@ -510,6 +517,9 @@ public sealed class PdfExtractor : IExtractor
         }
     }
 
+    private static bool Disjoint(XRay.Content.Types.Table a, XRay.Content.Types.Table b) =>
+        a.BoundingBox is { } x && b.BoundingBox is { } y && (x.X1 < y.X0 || y.X1 < x.X0 || x.Y1 < y.Y0 || y.Y1 < x.Y0);
+
     private static double BoxArea(XRay.Content.Types.Table table) =>
         table.BoundingBox is { } b ? Math.Max((b.X1 - b.X0) * (b.Y1 - b.Y0), 0.0) : 0.0;
 
@@ -779,6 +789,7 @@ public sealed class PdfExtractor : IExtractor
                             (float)pageWidth);
                         pageText = assembly.Text;
                         lines = PdfPageText.LineSegsFromOx(assembly.Lines);
+                        if (PdfTaggedTables.Extract(pdf, i, oxSpans) is { Count: > 0 } tagged) pdf.TaggedTables.AddRange(tagged);
                         // Bridged AFTER assembly, so the word grid sees the column repairs' order.
                         spans = OxSpanBridge.ToPdfSpans(oxSpans);
                         // The structure pipeline runs its own span pipeline over the same page —
