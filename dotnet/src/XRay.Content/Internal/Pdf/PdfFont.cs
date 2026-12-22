@@ -151,6 +151,7 @@ public sealed class PdfFont
         }
 
         var enc = new string[256];
+        var glyphNamed = new bool[256]; // codes /Differences gives a known glyph name
         Array.Copy(baseEnc, enc, 256);
         if (diffs != null)
         {
@@ -161,7 +162,11 @@ public sealed class PdfFont
                 if (r is PdfNumber n) cur = (int)n.Value;
                 else if (r is PdfName gn)
                 {
-                    if (cur >= 0 && cur < 256) enc[cur] = PdfEncodings.GlyphNameToUnicode(gn.Value);
+                    if (cur >= 0 && cur < 256)
+                    {
+                        enc[cur] = PdfEncodings.GlyphNameToUnicode(gn.Value);
+                        glyphNamed[cur] = !string.IsNullOrEmpty(enc[cur]);
+                    }
                     cur++;
                 }
             }
@@ -175,7 +180,7 @@ public sealed class PdfFont
 
         // Symbolic standard fonts: per spec 9.6.6.1 (and pdf_oxide's priority order) a
         // symbolic font named *Symbol* / *Zapf* / *Dingbat* maps through its BUILT-IN
-        // encoding, overriding /Encoding and /Differences. Symbolic = descriptor flag
+        // encoding, overriding /Encoding (but not Symbol's /Differences). Symbolic = descriptor flag
         // bit 3 when present, else inferred from the base font name (standard-14
         // Symbol/ZapfDingbats often carry no descriptor).
         string bfLower = f.BaseFont.ToLowerInvariant();
@@ -183,11 +188,12 @@ public sealed class PdfFont
             ? (doc.Resolve(descriptor.Get("Flags")).AsLong() is long fl && (fl & 4) != 0)
             : bfLower.Contains("symbol") || bfLower.Contains("zapf") || bfLower.Contains("dingbat");
         string?[]? builtIn = null;
-        if (symbolicFont && bfLower.Contains("symbol")) builtIn = PdfEncodings.Symbol;
+        bool isSymbol = symbolicFont && Ooxml.SymbolFonts.IsSymbolFont(f.BaseFont);
+        if (isSymbol) builtIn = PdfEncodings.Symbol;
         else if (symbolicFont && (bfLower.Contains("zapf") || bfLower.Contains("dingbat"))) builtIn = PdfEncodings.ZapfDingbats;
         if (builtIn != null)
             for (int c = 0; c < 256; c++)
-                if (builtIn[c] is string s) enc[c] = s;
+                if (builtIn[c] is string s && !(isSymbol && glyphNamed[c])) enc[c] = s;
 
         f._encoding = enc;
 

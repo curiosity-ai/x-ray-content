@@ -435,7 +435,13 @@ public class OxFontEncodingTests
         Assert.Equal<char?>((char)0x03C1, OxEncodingTables.SymbolEncodingLookup(0x72)); // rho
         Assert.Equal<char?>((char)0x0391, OxEncodingTables.SymbolEncodingLookup(0x41)); // Alpha
         Assert.Equal<char?>((char)0x222B, OxEncodingTables.SymbolEncodingLookup(0xF2)); // integral
-        Assert.Equal<char?>((char)0x2211, OxEncodingTables.SymbolEncodingLookup(0xE1)); // summation
+        Assert.Equal<char?>((char)0x2211, OxEncodingTables.SymbolEncodingLookup(0xE5)); // summation
+        Assert.Equal<char?>((char)0x27E8, OxEncodingTables.SymbolEncodingLookup(0xE1)); // angleleft
+        Assert.Equal<char?>((char)0x00D7, OxEncodingTables.SymbolEncodingLookup(0xB4)); // multiply
+        Assert.Equal<char?>((char)0x00F7, OxEncodingTables.SymbolEncodingLookup(0xB8)); // divide
+        Assert.Equal<char?>((char)0x00B0, OxEncodingTables.SymbolEncodingLookup(0xB0)); // degree
+        Assert.Equal<char?>((char)0x00AC, OxEncodingTables.SymbolEncodingLookup(0xD8)); // logicalnot
+        Assert.Equal<char?>((char)0x2229, OxEncodingTables.SymbolEncodingLookup(0xC7)); // intersection
         Assert.Equal<char?>('5', OxEncodingTables.SymbolEncodingLookup(0x35));    // digits are identity
         Assert.Null(OxEncodingTables.SymbolEncodingLookup(0x00));
     }

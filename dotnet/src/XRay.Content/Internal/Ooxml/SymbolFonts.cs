@@ -61,7 +61,16 @@ internal static class SymbolFonts
         return (mapped ?? (char)code).ToString();
     }
 
-    private static char? Symbol(int code)
+    /// <summary>
+    /// Whether a PDF font of this name is encoded as Adobe's Symbol font. TeX's math symbol fonts
+    /// (<c>LMMathSymbols10-Regular</c>) only share the word: their codes mean something else.
+    /// </summary>
+    internal static bool IsSymbolFont(string baseFont) =>
+        baseFont.Contains("symbol", StringComparison.OrdinalIgnoreCase)
+        && !baseFont.Contains("mathsymbol", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The character of a Symbol code, or null for a code without one. The PDF reader uses it too.</summary>
+    internal static char? Symbol(int code)
     {
         char mapped = code switch
         {

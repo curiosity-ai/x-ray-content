@@ -998,6 +998,9 @@ Ported on the way: fifteen-digit rounding of numbers without a format (office-98
 - **A PDF that ran out of time says so** in a warning with the pages that are missing. Upstream has no such limit.
 - **Standard-14 metrics count as real widths** when the span merger decides on a space; upstream trusts `/Widths` only
   and splits words of producers that place every glyph.
+- **Codes of the Symbol font** in a PDF follow Adobe's encoding. Upstream's table is wrong from 0xB4 on: × reads ÷, ∑ reads ⊇.
+- **The Symbol encoding is for Symbol only.** Names in `/Differences` win over it, and TeX's `LMMathSymbols` fonts do not use
+  it. Upstream applies it to every font with "symbol" in its name, so `∈` in a LaTeX paper reads 2.
 - **Operating system files in an archive** (`__MACOSX/`, `._name`, `Thumbs.db`) are left out of the text as well as the
   children. Upstream leaves them out of the children only.
 
