@@ -348,6 +348,27 @@ public sealed class InternalDocumentBuilder
     /// The delimiter row follows the first row whether or not any rows follow, since a table with
     /// one row is still a table and without the delimiter it is not one at all.
     /// </remarks>
+    /// <summary>A cell stays on its row: a pipe is escaped and a line break written as one.
+    /// Ports <c>push_escaped_cell</c> (<c>rendering/common.rs</c>).</summary>
+    internal static void AppendMarkdownCell(StringBuilder sb, string cell)
+    {
+        if (cell.AsSpan().IndexOfAny("|\n\r") < 0)
+        {
+            sb.Append(cell);
+            return;
+        }
+        for (int i = 0; i < cell.Length; i++)
+        {
+            switch (cell[i])
+            {
+                case '|': sb.Append("\\|"); break;
+                case '\r' when i + 1 < cell.Length && cell[i + 1] == '\n': break;
+                case '\r' or '\n': sb.Append("<br>"); break;
+                default: sb.Append(cell[i]); break;
+            }
+        }
+    }
+
     internal static string CellsToMarkdown(IReadOnlyList<List<string>> cells)
     {
         if (cells.Count == 0) return "";
@@ -362,7 +383,7 @@ public sealed class InternalDocumentBuilder
             for (int col = 0; col < numCols; col++)
             {
                 md.Append(' ');
-                if (col < row.Count) md.Append(row[col]);
+                if (col < row.Count) AppendMarkdownCell(md, row[col]);
                 md.Append(" |");
             }
             md.Append('\n');

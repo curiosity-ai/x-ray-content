@@ -286,6 +286,12 @@ public sealed class SecurityBudget
         catch (SecurityException) { return false; }
     }
 
+    /// <summary>Table cells that can still be charged.</summary>
+    internal long RemainingTableCells => Math.Max(_maxTableCells - _cells, 0);
+
+    /// <summary>Give back cells that were charged and turned out not to exist.</summary>
+    internal void ReleaseTableCells(long count) => _cells = Math.Max(_cells - count, 0);
+
     /// <summary>The table-cell and text charges, which a part that is left out gives back.</summary>
     internal readonly record struct Charges(long Cells, long Text);
 
