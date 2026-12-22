@@ -476,16 +476,15 @@ internal static class OxTextDecoding
             // the same multi-byte codes, so the segmented value resolves directly.
             foreach ((uint code, _) in OxTextCharIter.Codes(bytes, font))
             {
-                string s = font.CharToUnicode(code) ?? FallbackCharToUnicode(code);
-                if (s != "�" || PreserveUnmappedGlyphs) raw.Append(s);
+                // A Type0 glyph without a Unicode value stays as U+FFFD (see PdfLostGlyphs).
+                raw.Append(font.CharToUnicode(code) ?? FallbackCharToUnicode(code));
             }
         }
         else
         {
             foreach ((uint charCode, _) in new OxTextCharIter(bytes, font))
             {
-                string s = font.CharToUnicode(charCode) ?? FallbackCharToUnicode(charCode);
-                if (s != "�" || PreserveUnmappedGlyphs) raw.Append(s);
+                raw.Append(font.CharToUnicode(charCode) ?? FallbackCharToUnicode(charCode));
             }
         }
 

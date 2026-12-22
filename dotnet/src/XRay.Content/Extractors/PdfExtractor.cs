@@ -67,6 +67,8 @@ public sealed class PdfExtractor : IExtractor
         pdf.KeepWhiteText = pdfOptions.KeepWhiteText;
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
             out var pageWords, out var pagePaths);
+        int lostGlyphs = 0;
+        nativeText = PdfLostGlyphs.Strip(nativeText, ref lostGlyphs);
 
         // --- Metadata ---
         var meta = PdfMetadataExtractor.Extract(pdf);
@@ -285,6 +287,10 @@ public sealed class PdfExtractor : IExtractor
         bool documentIsStructured = structured is not null && ReferenceEquals(doc, structured);
         InjectUnrepresentedTableElements(
             doc, documentIsStructured || !config.OutputFormat.Equals(OutputFormat.Plain));
+
+        lostGlyphs += PdfLostGlyphs.Strip(doc);
+        if (lostGlyphs > 0)
+            doc.ProcessingWarnings.Add(new ProcessingWarning { Source = "pdf", Message = PdfLostGlyphs.Warning });
 
         // Bookmarks are links: external URLs as hyperlinks, internal destinations as anchors.
         foreach (var uri in PdfBookmarks.ExtractBookmarkUris(outline)) doc.PushUri(uri);
@@ -910,16 +916,10 @@ public sealed class PdfExtractor : IExtractor
     /// <summary>
     /// An annotation entry read as the string the widget splice appends.
     /// </summary>
-    /// <remarks>
-    /// Deliberately not the text-string decoding of ISO 32000-1 §7.9.2.2: the annotation layer
-    /// reads the bytes as UTF-8 and replaces what does not decode, so a UTF-16BE value reaches
-    /// the page text with its byte-order mark as replacement characters. The document-level
-    /// AcroForm model (<see cref="PdfFormFields"/>) is the one that decodes properly, and the
-    /// two disagreeing is what leaves a UTF-16 value unrepresented for the injection pass.
-    /// </remarks>
+    /// <remarks>A text string of ISO 32000-1 §7.9.2.2 (`parse_string_value`, xberg-native-pdf annotations.rs).</remarks>
     private static string? AnnotationStringValue(PdfObject? value) => value switch
     {
-        PdfString s => System.Text.Encoding.UTF8.GetString(s.Bytes),
+        PdfString s => PdfFormFields.DecodeTextString(s.Bytes),
         PdfName n => n.Value,
         PdfNumber { IsInteger: true } n => ((long)n.Value).ToString(System.Globalization.CultureInfo.InvariantCulture),
         PdfNumber n => n.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture),

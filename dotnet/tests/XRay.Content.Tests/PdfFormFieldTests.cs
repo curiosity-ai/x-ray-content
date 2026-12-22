@@ -80,16 +80,14 @@ public class PdfFormFieldTests
     }
 
     [Fact]
-    public void Extract_SurfacesAUtf16ValueThePageTextSpliceMangles()
+    public void Extract_ReadsAUtf16ValueOnceInThePageText()
     {
         var doc = new PdfExtractor().Extract(
             BuildFormPdf("/FT/Tx/T(name)/V<FEFF00410042>"), "application/pdf",
             new ExtractionConfig { OutputFormat = OutputFormat.Plain });
 
-        // The annotation layer reads /V as UTF-8, so the byte-order mark reaches the page
-        // text as replacement characters and the decoded value is genuinely unrepresented.
-        Assert.Contains("\uFFFD\uFFFD\u0000A\u0000B", doc.Elements[^2].Text, StringComparison.Ordinal);
-        Assert.Equal("form1.name: AB", doc.Elements[^1].Text);
+        // The page text carries the decoded value, so the injection pass has nothing to add.
+        Assert.Equal("Label\nAB", Assert.Single(doc.Elements).Text);
     }
 
     /// <summary>One page, one widget annotation whose field dictionary is <paramref name="kidEntries"/>,
