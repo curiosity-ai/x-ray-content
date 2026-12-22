@@ -74,12 +74,13 @@ internal sealed partial class PdfRuledTables
         var real = tables.FindAll(t => !t.BelowThreshold);
         if (real.TrueForAll(t => t.Rows.Count < 2))
         {
-            var clustered = PdfSpatialTables.DetectTablesInClusters(_spans, lines.ConvertAll(static l => l.Source), _config).ConvertAll(FromCluster);
+            var clustered = PdfSpatialTables.DetectTablesInClusters(_spans, lines.ConvertAll(static l => l.Source), _config).ConvertAll(t => FromCluster(t, _spans));
             var body = HeaderOnlyBodyBounds(real, columnRules);
             bool Within(RuledGrid t) => t.Bbox is { } box && body is { } b ? box.Y >= b.Low && box.Bottom <= b.High : real.Count == 0;
             if (real.Count == 0 || (clustered.Count > 0 && clustered.TrueForAll(Within))) real = clustered;
         }
         real.RemoveAll(t => !IsValidTable(t));
+        real.AddRange(LeftoverRules(lines, real));
         real.AddRange(candidates);
         return real;
     }
@@ -158,7 +159,7 @@ internal sealed partial class PdfRuledTables
         return all is { } b ? (b.Low - MinOpenColumnWidth, b.High + MinOpenColumnWidth) : null;
     }
 
-    private RuledGrid FromCluster(GridTable table)
+    internal static RuledGrid FromCluster(GridTable table, List<TableSpan> spans)
     {
         static OxRect? Box(PathRect? b) => b is { } r ? new OxRect((float)r.X, (float)r.Y, (float)r.Width, (float)r.Height) : null;
         return new RuledGrid
@@ -168,7 +169,7 @@ internal sealed partial class PdfRuledTables
             {
                 Cells = row.Cells.ConvertAll(cell => new RuledCell(cell.Text, cell.IsHeader)
                 {
-                    Spans = cell.SpanIndices.ConvertAll(i => _spans[i]), Bbox = Box(cell.Bbox),
+                    Spans = cell.SpanIndices.ConvertAll(i => spans[i]), Bbox = Box(cell.Bbox),
                     Colspan = cell.Colspan, Rowspan = cell.Rowspan,
                 }),
             }),

@@ -32,6 +32,9 @@ internal sealed class OxWord
     public float RotationDegrees;
     public int CharCount;
 
+    /// <summary>Where the last decimal point of the word starts.</summary>
+    public float? PointX;
+
     /// <summary>The word's first glyph follows a white-space character of its own run.</summary>
     public bool SpaceBefore;
 
@@ -50,6 +53,7 @@ internal sealed class OxWord
         if (Mcid != word.Mcid) Mcid = null;
         Text += word.Text;
         CharCount += word.CharCount;
+        PointX = word.PointX ?? PointX;
     }
 }
 
@@ -439,6 +443,7 @@ internal static class OxWordExtraction
         float fontSum = 0.0f;
         var fontCounts = new Dictionary<string, int>();
         bool isBold = false, isItalic = false;
+        float? pointX = null;
         foreach (var c in chars)
         {
             bbox = bbox.Union(c.Bbox);
@@ -447,6 +452,7 @@ internal static class OxWordExtraction
             fontCounts[c.FontName] = n + 1;
             isBold |= c.FontWeight == OxFontWeight.Bold;
             isItalic |= c.IsItalic;
+            if (c.CodePoint == '.') pointX = c.Bbox.X;
         }
 
         string dominantFont = "";
@@ -476,6 +482,7 @@ internal static class OxWordExtraction
 
         return new OxWord
         {
+            PointX = pointX,
             Text = sb.ToString(),
             Bbox = bbox,
             AvgFontSize = fontSum / chars.Count,

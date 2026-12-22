@@ -496,6 +496,7 @@ internal static partial class PdfSpatialTables
                     var mergeInfo = DetectMergedCellsVisually(
                         grid, spans, cluster, allLines, protectedHeaderRows);
                     var table = GridToTable(grid, spans, mergeInfo);
+                    var roles = PdfRuledTables.FromCluster(table, spans).Rows;
 
                     double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
                     foreach (var r in grid.Rows)
@@ -518,6 +519,16 @@ internal static partial class PdfSpatialTables
                                 && rendered.Width > tableWidth * 0.8
                                 && Math.Abs(rendered.CenterY - rowBottom) < config.RowTolerance;
                         });
+                        // A row that reads on into the next one is a record, whatever rule lies under it.
+                        if (r > 0 && r + 1 < roles.Count && PdfRuledTables.ContinuesDecimalRecords(roles[r], roles[r + 1]))
+                        {
+                            if (r == 1 && PdfRuledTables.IsDecimalLeafRow(
+                                    roles, grid.Columns.ConvertAll(static c => ((float)c.XMin, (float)c.XMax)),
+                                    ((float)grid.Rows[0].YMax, (float)rowBottom, (float)grid.Rows[2].YMin),
+                                    cluster.Lines.ConvertAll(i => allLines[i]), (float)tableWidth, (float)config.RowTolerance, () => allLines))
+                                headerRowsDetected = 2;
+                            break;
+                        }
                         if (hasSeparator) headerRowsDetected = r + 1;
                         else if (r == 0 && RowHasColspan(mergeInfo[r])) headerRowsDetected = 1;
                         else break;
@@ -768,6 +779,84 @@ internal static partial class PdfSpatialTables
         return mergeInfo;
     }
 
+    /// <summary>
+    /// The words of a cell and of the cells it covers. A cell merged down only because no rule was found under it
+    /// takes nothing where it is empty itself: a figure's label is not the heading above it
+    /// (`merged_grid_span_indices`).
+    /// </summary>
+    private static List<int> MergedWords(GridStructure grid, CellMergeInfo[][] merges, int row, int column)
+    {
+        var own = new List<int>(grid.Cells[row][column]);
+        var merge = merges[row][column];
+        if ((merge.Rowspan <= 1 && merge.Colspan <= 1) || (merge.Rowspan > 1 && own.Count == 0)) return own;
+        for (int r = row; r < Math.Min(row + merge.Rowspan, grid.Cells.Count); r++)
+            for (int c = column; c < Math.Min(column + merge.Colspan, grid.Cells[r].Length); c++)
+                if ((r != row || c != column) && merges[r][c].Covered) own.AddRange(grid.Cells[r][c]);
+        return own;
+    }
+
+    // ── Columns and rows given by the text ───────────────────────────────────
+
+    /// <summary>The band whose centre lies nearest, to a thousandth of a point.</summary>
+    internal static int NearestBand(List<TextBand> bands, float at)
+    {
+        int best = 0, least = int.MaxValue;
+        for (int i = 0; i < bands.Count; i++)
+        {
+            int distance = PdfOxide.Layout.OxSpanCompare.SaturatingI32(MathF.Abs(at - bands[i].Center) * 1000f);
+            if (distance < least) (best, least) = (i, distance);
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// The words of a region put into the cells nearest them, or null where the rows do not make a table
+    /// (`assign_spans_to_cells`, `validate_table_structure_internal`, `grid_to_table`).
+    /// </summary>
+    internal static GridTable? TableOfBands(
+        List<TableSpan> words, List<TextBand> columns, List<TextBand> rows, TableDetectionConfig config)
+    {
+        var grid = new GridStructure
+        {
+            Columns = columns.ConvertAll(static c => new ColumnCluster { XCenter = c.Center, XMin = c.Low, XMax = c.High }),
+            Rows = rows.ConvertAll(static r => new RowCluster { YCenter = r.Center, YMin = r.Low, YMax = r.High }),
+            Cells = rows.ConvertAll(_ =>
+            {
+                var row = new List<int>[columns.Count];
+                for (int c = 0; c < row.Length; c++) row[c] = new List<int>();
+                return row;
+            }),
+        };
+        for (int i = 0; i < words.Count; i++)
+        {
+            var at = words[i].Box.Center;
+            grid.Cells[NearestBand(rows, at.Y)][NearestBand(columns, at.X)].Add(i);
+        }
+        return ValidateClusterGrid(grid, config) ? GridToTable(grid, words, CellsReachingOver(grid, words)) : null;
+    }
+
+    /// <summary>`detect_merged_cells`: a cell whose words run past the next column's centre covers it where it is empty.</summary>
+    private static CellMergeInfo[][] CellsReachingOver(GridStructure grid, List<TableSpan> words)
+    {
+        int columns = grid.Columns.Count;
+        var merges = new CellMergeInfo[grid.Cells.Count][];
+        for (int r = 0; r < merges.Length; r++)
+        {
+            var row = merges[r] = new CellMergeInfo[columns];
+            Array.Fill(row, new CellMergeInfo { Colspan = 1, Rowspan = 1 });
+            for (int c = 0; c < columns; c++)
+            {
+                if (grid.Cells[r][c].Count == 0) continue;
+                double right = grid.Cells[r][c].Max(i => words[i].Bbox.Right);
+                int next = c + 1;
+                while (next < columns && grid.Cells[r][next].Count == 0 && right > grid.Columns[next].XCenter)
+                    row[next++].Covered = true;
+                row[c].Colspan = next - c;
+            }
+        }
+        return merges;
+    }
+
     // ── Grid → table ─────────────────────────────────────────────────────────
 
     private static GridTable GridToTable(GridStructure grid, List<TableSpan> spans, CellMergeInfo[][] mergeInfo)
@@ -783,11 +872,10 @@ internal static partial class PdfSpatialTables
             var tableRow = new GridRow(isHeader);
             for (int colIdx = 0; colIdx < numCols && colIdx < row.Length; colIdx++)
             {
-                // A covered cell contributes nothing: its content already sits in the
-                // spanning cell that swallowed it.
+                // What a covered cell holds is read with the cell that covers it.
                 if (mergeInfo[rowIdx][colIdx].Covered) continue;
 
-                var cellSpanIndices = row[colIdx];
+                var cellSpanIndices = MergedWords(grid, mergeInfo, rowIdx, colIdx);
                 PathRect? cellBbox = null;
                 if (cellSpanIndices.Count > 0)
                 {
@@ -800,7 +888,7 @@ internal static partial class PdfSpatialTables
                 tableRow.Cells.Add(new GridCell
                 {
                     Text = PdfRuledTables.ExtractCellText(cellSpanIndices.ConvertAll(i => spans[i])),
-                    SpanIndices = new List<int>(cellSpanIndices),
+                    SpanIndices = cellSpanIndices,
                     Bbox = cellBbox,
                     IsHeader = isHeader,
                     Colspan = mergeInfo[rowIdx][colIdx].Colspan,

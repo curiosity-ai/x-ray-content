@@ -54,6 +54,9 @@ internal sealed class TableSpan
     public PathRect Bbox;
     public double FontSize;
     public bool IsBold;
+    public string Font = "";
+    /// <summary>Where the point of a decimal number starts, for a level word that has exactly one.</summary>
+    public float? PointX;
     public OxRect Box => new((float)Bbox.X, (float)Bbox.Y, (float)Bbox.Width, (float)Bbox.Height);
     public double CenterX => Bbox.CenterX;
     public double CenterY => Bbox.CenterY;
@@ -176,6 +179,9 @@ internal static partial class PdfSpatialTables
                 Bbox = new PathRect(w.Bbox.X, w.Bbox.Y, w.Bbox.Width, w.Bbox.Height),
                 FontSize = w.AvgFontSize,
                 IsBold = w.IsBold,
+                Font = w.DominantFont,
+                PointX = w.PointX is { } x && w.RotationDegrees == 0f && x >= w.Bbox.Left && x <= w.Bbox.Right
+                    && w.Text.IndexOf('.') == w.Text.LastIndexOf('.') ? x : null,
             });
         }
         return words;
