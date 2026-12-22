@@ -190,6 +190,7 @@ public static partial class PdfStructure
         if (current.Count > 0) Close();
 
         KeepAdjacentNumberedEntriesAsList(paragraphs);
+        DemoteSectionLabelCells(paragraphs);
         return paragraphs;
 
         bool StartsNewParagraph(int index, SegmentData line, bool isRowScript, bool inExtendedStack)

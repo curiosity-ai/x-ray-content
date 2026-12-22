@@ -1603,7 +1603,15 @@ public static partial class PdfStructure
             if (para.HeadingLevel is byte level && level >= 3) para.HeadingLevel = (byte)(level - 1);
     }
 
-    private static void RefineHeadingHierarchy(List<List<PdfParagraph>> allPages)
+    internal static void RefineHeadingHierarchy(List<List<PdfParagraph>> allPages)
+    {
+        if (!HasChangelogTitle(allPages)) { RefineTitleLevels(allPages); return; }
+        foreach (var page in allPages) SplitCombinedChangelogHeadings(page);
+        RefineTitleLevels(allPages);
+        foreach (var page in allPages) PromoteChangelogVersionHeadings(page);
+    }
+
+    private static void RefineTitleLevels(List<List<PdfParagraph>> allPages)
     {
         int H1Count() => allPages.SelectMany(p => p).Count(p => p.HeadingLevel == 1);
 
@@ -1633,7 +1641,8 @@ public static partial class PdfStructure
                 if (totalParagraphs >= MIN_BLOCKS_FOR_FONT_HEADING
                     && clearsFontGate
                     && firstP.DominantFontSize >= maxFont && firstWc <= 10 && firstWc > 0
-                    && !firstP.IsPageFurniture && !LooksLikeBareUrl(firstText))
+                    && !firstP.IsPageFurniture && !LooksLikeBareUrl(firstText)
+                    && !IsChangelogHierarchyMember(page0, 0))
                     page0[0].HeadingLevel = 1;
             }
         }
@@ -1712,7 +1721,8 @@ public static partial class PdfStructure
         if (allPages.Count == 0) return;
         var page = allPages[0];
         var headings = new List<(int idx, float fs)>();
-        for (int i = 0; i < page.Count; i++) if (page[i].HeadingLevel.HasValue) headings.Add((i, page[i].DominantFontSize));
+        for (int i = 0; i < page.Count; i++)
+            if (page[i].HeadingLevel.HasValue && !IsChangelogHierarchyMember(page, i)) headings.Add((i, page[i].DominantFontSize));
         if (headings.Count == 0) return;
         if (headings.Count == 1) { page[headings[0].idx].HeadingLevel = 1; return; }
         float maxSize = headings.Max(h => h.fs);
