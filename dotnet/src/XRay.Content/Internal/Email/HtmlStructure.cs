@@ -784,8 +784,7 @@ internal sealed class HtmlWalker
                 if (_figure is { } fig)
                 {
                     _figure = null;
-                    string? desc = fig.Caption?.ToString().Trim();
-                    if (string.IsNullOrEmpty(desc)) desc = fig.ImgAlt;
+                    string? desc = Markup.MarkupHelpers.FigureText(fig.ImgAlt, fig.Caption?.ToString());
                     uint idx = _builder.PushImageWithSrc(desc, fig.ImgSrc);
                     if (fig.ImgWidth is not null || fig.ImgHeight is not null)
                     {
@@ -820,7 +819,6 @@ internal sealed class HtmlWalker
     private void EmitTableWithSpans(List<List<CellMeta>> rows)
     {
         uint numRows = (uint)rows.Count;
-        uint numCols = rows.Count == 0 ? 0 : (uint)rows.Max(r => r.Sum(c => (int)c.ColSpan));
         bool hasSpans = rows.Any(r => r.Any(c => c.ColSpan > 1 || c.RowSpan > 1));
 
         if (!hasSpans)
@@ -830,25 +828,18 @@ internal sealed class HtmlWalker
             return;
         }
 
-        var grid = new TableGrid { Rows = numRows, Cols = numCols };
-        for (int r = 0; r < rows.Count; r++)
-        {
-            uint colOffset = 0;
-            foreach (var cell in rows[r])
+        var cells = new List<GridCell>();
+        int cols = GridFlatten.ResolveSpanGrid(rows, c => (int)c.ColSpan, c => (int)c.RowSpan, (row, col, cell) =>
+            cells.Add(new GridCell
             {
-                grid.Cells.Add(new GridCell
-                {
-                    Content = cell.Text,
-                    Row = (uint)r,
-                    Col = colOffset,
-                    RowSpan = cell.RowSpan,
-                    ColSpan = cell.ColSpan,
-                    IsHeader = cell.IsHeader,
-                });
-                colOffset += cell.ColSpan;
-            }
-        }
-        _builder.PushTable(grid);
+                Content = cell.Text,
+                Row = (uint)row,
+                Col = (uint)col,
+                RowSpan = cell.RowSpan,
+                ColSpan = cell.ColSpan,
+                IsHeader = cell.IsHeader,
+            }));
+        _builder.PushTable(new TableGrid { Rows = numRows, Cols = (uint)cols, Cells = cells });
     }
 
     // --- inline helpers ---

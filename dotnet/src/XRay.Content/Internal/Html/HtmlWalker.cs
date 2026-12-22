@@ -63,45 +63,12 @@ public sealed class HtmlWalker
         _budget = new SecurityBudget(limits ?? new SecurityLimits());
     }
 
-    /// <summary>
-    /// The index just past the end of the comment that starts at <paramref name="start"/>, or
-    /// the end of the input when it is never closed.
-    /// </summary>
-    /// <remarks>
-    /// A comment normally ends at <c>--&gt;</c>. Upstream's converter ends it early when the
-    /// comment reads like a self-closing tag: for a comment whose content opens with whitespace
-    /// or a slash, it scans quote-aware to the first <c>&gt;</c>, and if that <c>&gt;</c> is
-    /// preceded by <c>/</c> the comment stops there — leaking the rest of it into the document
-    /// as text. A <c>&gt;</c> that is not preceded by a slash ends the scan without truncating,
-    /// which is why a comment holding <c>&lt;a href="…"&gt;…&lt;img … /&gt;</c> survives intact
-    /// while one holding <c>&lt;br /&gt;</c> does not.
-    ///
-    /// This is neither html5ever's behaviour nor `tl`'s — both were probed directly and parse
-    /// such comments correctly — so it comes from the converter's own preprocessing. The rule was
-    /// characterised by differential testing against the real converter: 243 generated shapes,
-    /// including quoted attributes, conditional comments and multiple <c>/&gt;</c>, all agree.
-    /// Eleven fixtures in the corpus contain a comment this applies to.
-    /// </remarks>
+    /// <summary>The index just past the comment opening at <paramref name="start"/>: its first <c>--&gt;</c>, whatever markup it holds.</summary>
     internal static int CommentEnd(string src, int start)
     {
-        int contentStart = start + 4;
-        int normalEnd = src.IndexOf("-->", contentStart, StringComparison.Ordinal);
-        int end = normalEnd < 0 ? src.Length : normalEnd + 3;
-
-        if (contentStart >= src.Length) return end;
-        char first = src[contentStart];
-        if (!char.IsWhiteSpace(first) && first != '/') return end;
-
-        char quote = '\0';
-        for (int i = contentStart; i < src.Length; i++)
-        {
-            char c = src[i];
-            if (quote != '\0') { if (c == quote) quote = '\0'; continue; }
-            if (c == '"' || c == '\'') { quote = c; continue; }
-            // The first unquoted `>` settles it either way.
-            if (c == '>') return i > contentStart && src[i - 1] == '/' ? i + 1 : end;
-        }
-        return end;
+        // `<!-->` and `<!--->` are whole comments.
+        int end = src.IndexOf("-->", start + 2, StringComparison.Ordinal);
+        return end < 0 ? src.Length : end + 3;
     }
 
     public void Walk()
@@ -1112,18 +1079,6 @@ public sealed class HtmlWalker
         return null;
     }
 
-    /// <summary>
-    /// Attribute lookup by exact name, for the markdown converter — the crate it ports matches
-    /// attribute names case-sensitively, so an uppercase <c>HREF</c> or <c>SRC</c> is simply not
-    /// there as far as its handlers are concerned.
-    /// </summary>
-    internal static string? ExtractAttrExact(string attrs, string name)
-    {
-        foreach (var (key, value) in EnumerateAttributes(attrs))
-            if (key.Equals(name, StringComparison.Ordinal)) return value ?? "";
-        return null;
-    }
-
     private static string? ExtractLanguageFromClass(string? cls)
     {
         if (cls is null) return null;
@@ -1201,6 +1156,8 @@ public sealed class HtmlWalker
         [0x97] = 0x2014, [0x98] = 0x02DC, [0x99] = 0x2122, [0x9A] = 0x0161, [0x9B] = 0x203A,
         [0x9C] = 0x0153, [0x9E] = 0x017E, [0x9F] = 0x0178,
     };
+
+    internal static int ReplaceNumericReference(int code) => Html5NumericReplacements.GetValueOrDefault(code, code);
 
     private static string? DecodeNumericReference(string name, bool html5NumericTable = false)
     {
