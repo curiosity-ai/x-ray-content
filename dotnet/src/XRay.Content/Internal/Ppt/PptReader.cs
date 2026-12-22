@@ -361,8 +361,9 @@ internal sealed class PptReader
 
         // A block no shape names is text of the slide all the same, unless a shape holds its own copy. It is
         // placeholder text, so it goes where the placeholders do, ahead of the text boxes.
+        var held = blocks.Select(b => b.Text).ToHashSet(StringComparer.Ordinal);
         var unplaced = outline
-            .Where((block, i) => !shown[i] && block.Text.Length > 0 && !blocks.Any(b => b.Text == block.Text))
+            .Where((block, i) => !shown[i] && block.Text.Length > 0 && !held.Contains(block.Text))
             .ToList();
         blocks.InsertRange(0, unplaced);
 
