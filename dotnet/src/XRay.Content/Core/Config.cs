@@ -81,6 +81,15 @@ public sealed class OutputFormatConverter : JsonConverter<OutputFormat>
 /// <summary>Trimmed, native-only extraction configuration.</summary>
 public sealed class ExtractionConfig
 {
+    /// <summary>Which parts of a notebook's code cells are extracted. Upstream's <c>jupyter_cell_rendering</c>.</summary>
+    public JupyterCellRendering JupyterCellRendering { get; set; } = JupyterCellRendering.Both;
+
+    /// <summary>
+    /// Whether a notebook cell's visibility tags are obeyed: <c>hide-input</c>, <c>hide-output</c>, <c>hide-cell</c> and
+    /// their <c>remove-</c> forms leave that part out, as Jupyter Book does. On, as upstream's <c>apply_notebook_cell_tags</c>.
+    /// </summary>
+    public bool ApplyNotebookCellTags { get; set; } = true;
+
     public ResultFormat ResultFormat { get; set; } = ResultFormat.Unified;
     public OutputFormat OutputFormat { get; set; } = OutputFormat.Plain;
     public bool IncludeDocumentStructure { get; set; }
@@ -214,6 +223,17 @@ public sealed class ExtractionConfig
     /// </summary>
     [JsonIgnore]
     public XRayOptions Options { get; set; } = XRayOptions.Default;
+}
+
+/// <summary>Which parts of a notebook's code cells are extracted.</summary>
+public enum JupyterCellRendering
+{
+    /// <summary>The source and the saved outputs.</summary>
+    Both,
+    /// <summary>The source alone.</summary>
+    Source,
+    /// <summary>The saved outputs alone.</summary>
+    Outputs,
 }
 
 /// <summary>Kind of extraction input. Serialized as bare snake_case string.</summary>

@@ -45,7 +45,8 @@ public sealed class MarkdownExtractor : IExtractor
         // Upstream's one-line growth guard: the input's own size is charged against
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
-        SecurityBudget.FromConfig(config).AccountText(content.Length);
+        var budget = SecurityBudget.FromConfig(config);
+        budget.AccountText(content.Length);
         var decoded = SourceText.Decode(content);
         string text = decoded.Text;
         var (yaml, remaining, warning) = ExtractFrontmatter(text);
@@ -57,7 +58,17 @@ public sealed class MarkdownExtractor : IExtractor
             if (title is not null) metadata.Title = title;
         }
 
-        var events = MarkdownParser.Parse(remaining);
+        if (MystMarkdown.ParseNotebook(yaml, remaining, budget) is { } notebook)
+        {
+            var cells = JupyterExtractor.RenderTextNotebook(notebook, mimeType, config, budget);
+            foreach (var (key, value) in cells.Metadata.Additional) metadata.Additional[key] = value;
+            cells.Metadata = metadata;
+            if (warning is not null) cells.ProcessingWarnings.Add(warning);
+            SourceText.WarnIfLossy(cells.ProcessingWarnings, decoded, "markdown", "Markdown source");
+            return cells;
+        }
+
+        var events = MarkdownParser.Parse(MystMarkdown.Preprocess(remaining, budget));
         // Front matter is metadata: it reaches the caller as such, and is not repeated in the body.
         var doc = BuildInternalDocument(events, null);
         doc.Metadata = metadata;
@@ -125,7 +136,10 @@ public sealed class MarkdownExtractor : IExtractor
         bool inDefTitle = false;
         bool inDefDesc = false;
         var defBuf = new StringBuilder();
-        var blockQuoteStack = new List<bool>();
+        // The admonition each open quote is, when it is one.
+        var blockQuoteStack = new List<uint?>();
+        // The MyST target that names the next block.
+        string? pendingAnchor = null;
         var footnoteRefs = new PendingFootnoteRefs();
         var inlineImages = new PendingInlineImages();
 
@@ -140,6 +154,13 @@ public sealed class MarkdownExtractor : IExtractor
             else if (footnoteDefLabel is not null) footnoteDefText.Append(text);
             else if (inDefTitle || inDefDesc) defBuf.Append(text);
             else if (inParagraph) paragraph.Append(text);
+        }
+
+        void Anchor(uint index)
+        {
+            if (pendingAnchor is null) return;
+            b.SetAnchor(index, pendingAnchor);
+            pendingAnchor = null;
         }
 
         void PushItemText()
@@ -188,6 +209,7 @@ public sealed class MarkdownExtractor : IExtractor
                     if (trimmed.Length > 0)
                     {
                         uint idx = b.PushHeading(headingLevel, trimmed, null, null);
+                        Anchor(idx);
                         var anns = AdjustAnnotationsForTrim(heading.Annotations, raw, trimmed);
                         if (anns.Count > 0) b.SetAnnotations(idx, anns);
                     }
@@ -216,6 +238,7 @@ public sealed class MarkdownExtractor : IExtractor
                             uint idx = b.PushParagraph(
                                 trimmed, AdjustAnnotationsForTrim(paragraph.Annotations, raw, trimmed), null, null);
                             inlineImages.Flush(b, FootnoteRefHolder.Paragraph, idx, raw);
+                            Anchor(idx);
                         }
                         footnoteRefs.Flush(b, FootnoteRefHolder.Paragraph);
                         paragraph.Clear();
@@ -259,7 +282,7 @@ public sealed class MarkdownExtractor : IExtractor
                 {
                     inCodeBlock = false;
                     string trimmed = codeText.ToString().TrimEnd();
-                    if (trimmed.Length > 0) b.PushCode(trimmed, codeLang, null, null);
+                    if (trimmed.Length > 0) Anchor(b.PushCode(trimmed, codeLang, null, null));
                     codeText.Clear(); codeLang = null;
                     break;
                 }
@@ -267,12 +290,17 @@ public sealed class MarkdownExtractor : IExtractor
                 // A GFM alert is an admonition, not a quote: it carries no quote container at
                 // all, so its body renders as ordinary blocks alongside the kind marker.
                 case MdEventKind.StartBlockQuote:
-                    if (e.Text.Length > 0) { b.PushAdmonition(e.Text, null, null); blockQuoteStack.Add(true); }
-                    else { b.PushQuoteStart(); blockQuoteStack.Add(false); }
+                    if (e.Text.Length > 0)
+                    {
+                        uint admonition = b.PushAdmonition(e.Text, null, null);
+                        Anchor(admonition);
+                        blockQuoteStack.Add(admonition);
+                    }
+                    else { b.PushQuoteStart(); blockQuoteStack.Add(null); }
                     break;
                 case MdEventKind.EndBlockQuote:
                 {
-                    bool wasAlert = blockQuoteStack.Count > 0 && blockQuoteStack[^1];
+                    bool wasAlert = blockQuoteStack.Count > 0 && blockQuoteStack[^1] is not null;
                     if (blockQuoteStack.Count > 0) blockQuoteStack.RemoveAt(blockQuoteStack.Count - 1);
                     if (!wasAlert) b.PushQuoteEnd();
                     break;
@@ -311,7 +339,7 @@ public sealed class MarkdownExtractor : IExtractor
                     {
                         string md = CellsToMarkdown(tableRows);
                         var table = new Table { Cells = tableRows, Markdown = md, PageNumber = 1, Columns = new List<string>(tableRows[0]) };
-                        b.PushTable(table, null, null);
+                        Anchor(b.PushTable(table, null, null));
                     }
                     tableRows = new List<List<string>>();
                     footnoteRefs.Flush(b, FootnoteRefHolder.Table);
@@ -371,7 +399,11 @@ public sealed class MarkdownExtractor : IExtractor
                             (null, not null) => $"[Image: {desc}]",
                             _ => "",
                         };
-                        if (display.Length > 0) imageElement = b.PushParagraph(display, new(), null, null);
+                        if (display.Length > 0)
+                        {
+                            imageElement = b.PushParagraph(display, new(), null, null);
+                            Anchor(imageElement.Value);
+                        }
                     }
                     if (inBlockText && imageElement is uint image)
                         b.MergeAttribute(image, InternalElement.MarkdownImageReferenceAttribute, "true");
@@ -421,10 +453,17 @@ public sealed class MarkdownExtractor : IExtractor
                 {
                     FlushItemText(block: true);
                     string formula = e.Text.Trim();
-                    if (formula.Length > 0) b.PushFormula(formula, null, null);
+                    if (formula.Length > 0) Anchor(b.PushFormula(formula, null, null));
                     break;
                 }
                 case MdEventKind.Text:
+                    if (blockQuoteStack is [.., { } alert] && MystMarkdown.TryReadAdmonition(e.Text, out var kind, out var admonitionTitle, out var rest))
+                    {
+                        b.MergeAttribute(alert, "kind", kind);
+                        if (admonitionTitle.Length > 0) b.MergeAttribute(alert, "title", admonitionTitle);
+                        if (rest.Length > 0) AppendText(rest);
+                        break;
+                    }
                     if (inCodeBlock) codeText.Append(e.Text);
                     else if (inImage && !inHeading) imageAlt.Append(e.Text);
                     else AppendText(e.Text);
@@ -455,6 +494,7 @@ public sealed class MarkdownExtractor : IExtractor
                 // bare `<div>…</div>` or an `<!-- image -->` comment between blank lines) arrives
                 // with no block open at all; record it as a raw block instead of dropping it.
                 case MdEventKind.Html:
+                    if (MystMarkdown.ReadTarget(e.Text) is { } target) { pendingAnchor = target; break; }
                     if (inHeading || inTableCell || itemDepth > 0 || footnoteDefLabel is not null
                         || inDefTitle || inDefDesc || inParagraph)
                         AppendText(e.Text);
