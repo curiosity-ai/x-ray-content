@@ -110,6 +110,16 @@ public sealed class PdfColumnOrderTests
     }
 
     [Fact]
+    public void EqualValuesInTwoRowsOfATurnedTableAreBothKept()
+    {
+        // Lines of text turned by 90 degrees stack along the page's x axis, nine points apart here.
+        var first = Span("-71.680", 310, 666, 30);
+        var second = Span("-71.680", 319, 666, 30);
+        first.RotationDegrees = second.RotationDegrees = 90;
+        Assert.Equal(2, Read([first, second]).Length);
+    }
+
+    [Fact]
     public void AnIdentifierUpTheMarginIsReadAfterTheText()
     {
         var stamp = Span("arXiv:2001.09113v1", 20, 200, 300);

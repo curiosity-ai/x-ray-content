@@ -444,8 +444,11 @@ public static partial class PdfStructure
                 var p = kept[i];
                 float dxTol = Math.Max(Math.Min(p.Width, seg.Width) * 0.5f, REDRAWN_MIN_TOLERANCE_PTS);
                 float dyTol = Math.Max(Math.Min(p.Height, seg.Height) * 0.5f, REDRAWN_MIN_TOLERANCE_PTS);
-                if (p.HasSameRotation(seg)
-                    && p.Text == seg.Text && Math.Abs(p.X - seg.X) <= dxTol && Math.Abs(p.Y - seg.Y) <= dyTol)
+                if (!p.HasSameRotation(seg) || p.Text != seg.Text) continue;
+                // Width and height run along the text's own axes, so the offsets are taken in that frame.
+                var (advance, cross) = p.UprightOrigin();
+                var (segAdvance, segCross) = seg.UprightOrigin();
+                if (Math.Abs(advance - segAdvance) <= dxTol && Math.Abs(cross - segCross) <= dyTol)
                 {
                     prev = p; break;
                 }
