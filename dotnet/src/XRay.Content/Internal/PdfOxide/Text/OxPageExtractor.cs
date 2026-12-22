@@ -91,6 +91,7 @@ internal static class OxPageExtractor
         };
 
         var (spans, mcWins, placedPdfKeep) = ExtractSpans(doc, pageIndex, page, painted);
+        doc.NativeText[pageIndex] = TextCoverage(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         if (spans.Count == 0) return result;
 
         var chars = ExtractChars(doc, pageIndex, page, painted, placedPdfKeep);
@@ -150,6 +151,23 @@ internal static class OxPageExtractor
         // `PageText.chars` is left empty: the per-glyph list is consumed by the stamp above
         // and nothing downstream asks for it whole.
         return result;
+    }
+
+    private static (int Glyphs, float AreaRatio) TextCoverage(
+        List<OxTextSpan> spans, float llx, float lly, float urx, float ury)
+    {
+        float left = MathF.Min(llx, urx), right = MathF.Max(llx, urx), bottom = MathF.Min(lly, ury), top = MathF.Max(lly, ury);
+        int glyphs = 0;
+        float area = 0.0f;
+        foreach (var span in spans)
+        {
+            if (span.ArtifactType is not null || span.Text.Length == 0) continue;
+            glyphs += span.Text.EnumerateRunes().Count();
+            float width = MathF.Min(span.Bbox.X + span.Bbox.Width, right) - MathF.Max(span.Bbox.X, left);
+            float height = MathF.Min(span.Bbox.Y + span.Bbox.Height, top) - MathF.Max(span.Bbox.Y, bottom);
+            if (width > 0.0f && height > 0.0f) area += width * height;
+        }
+        return (glyphs, Math.Clamp(area / MathF.Max((right - left) * (top - bottom), 1.0f), 0.0f, 1.0f));
     }
 
     /// <summary>

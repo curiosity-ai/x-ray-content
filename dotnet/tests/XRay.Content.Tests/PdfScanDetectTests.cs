@@ -13,11 +13,12 @@ public class PdfScanDetectTests
     private static PageScanSignals Signals(
         double coverage, int glyphs = 100, double invisible = 0.0,
         ImageCodecClass codec = ImageCodecClass.Other,
-        ProducerPrior prior = ProducerPrior.Unknown) =>
+        ProducerPrior prior = ProducerPrior.Unknown, double textArea = 0.3) =>
         new()
         {
             ImageCoverage = coverage,
             GlyphCount = glyphs,
+            TextAreaRatio = textArea,
             InvisibleTextRatio = invisible,
             Codec = codec,
             ProducerPrior = prior,
@@ -37,8 +38,20 @@ public class PdfScanDetectTests
         // A page with a figure is text with a figure, never a scan — no other signal can
         // lift it, so the codec and producer are deliberately the most incriminating ones.
         AssertScore(0.0, PdfScanDetect.ScorePage(
-            Signals(0.79, glyphs: 0, codec: ImageCodecClass.Ccitt, prior: ProducerPrior.Scanner)));
+            Signals(0.14, glyphs: 0, codec: ImageCodecClass.Ccitt, prior: ProducerPrior.Scanner)));
     }
+
+    [Fact]
+    public void PartialRaster_IsAScanOnlyUnderHeaderSizedText()
+    {
+        AssertScore(0.0, PdfScanDetect.ScorePage(Signals(0.5, codec: ImageCodecClass.Ccitt)));
+        AssertScore(0.85, PdfScanDetect.ScorePage(Signals(0.22, glyphs: 60, textArea: 0.01)));
+        AssertScore(0.85, PdfScanDetect.ScorePage(Signals(0.22, glyphs: 0)));
+    }
+
+    [Fact]
+    public void FullPageRasterUnderAStampedLabel_IsAScan() =>
+        AssertScore(0.85, PdfScanDetect.ScorePage(Signals(1.0, glyphs: 60, textArea: 0.02)));
 
     [Fact]
     public void FullPageRasterWithVisibleText_ScoresExactlyTheRasterFloor()

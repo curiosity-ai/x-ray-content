@@ -642,6 +642,12 @@ public sealed partial class PdfDocument
     /// <summary>White text spans left out, by page index.</summary>
     internal SortedDictionary<int, int> DroppedWhiteText { get; } = new();
 
+    /// <summary>
+    /// What each page read so far shows as text: its characters and the share of the page their boxes cover
+    /// (Rust `text_glyphs_and_area`). The scan detector grades by it.
+    /// </summary>
+    internal Dictionary<int, (int Glyphs, float AreaRatio)> NativeText { get; } = new();
+
     private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
     private long _decodedBytes;
 
