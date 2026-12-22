@@ -196,6 +196,10 @@ public sealed class InternalDocumentBuilder
         PushContainerStart(ElementKind.GroupStart, page, attrs);
     }
 
+    /// <summary>Start one entry of a repeated collection, such as an item of a JSON array. Markdown separates
+    /// consecutive ones with a thematic break. Close it with <see cref="PushGroupEnd"/>.</summary>
+    internal void PushRecordStart() => PushGroupStart(InternalElement.RecordGroupLabel, null);
+
     public void PushGroupEnd() => PushContainerEnd(ElementKind.GroupEnd);
 
     public void PushRelationship(uint source, RelationshipTarget target, RelationshipKind kind) =>

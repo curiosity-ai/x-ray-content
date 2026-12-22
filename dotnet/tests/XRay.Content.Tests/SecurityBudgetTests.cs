@@ -148,10 +148,15 @@ public class SecurityBudgetTests
     {
         var text = new StringBuilder();
         for (int row = 0; row < 40; row++) text.Append(string.Join(',', Enumerable.Repeat("x", 40))).Append('\n');
-        var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxTableCells = 100) };
+        var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxTableCells = 100), StrictParse = true };
+        var input = ExtractInput.FromBytes(Encoding.UTF8.GetBytes(text.ToString()), "text/csv", "wide.csv");
 
-        var result = new Extractor().Extract(
-            ExtractInput.FromBytes(Encoding.UTF8.GetBytes(text.ToString()), "text/csv", "wide.csv"), config);
+        // By default the content is read as plain text instead, which builds no table.
+        config.StrictParse = false;
+        Assert.Contains("table cells", Assert.Single(Assert.Single(new Extractor().Extract(input, config).Results).ProcessingWarnings).Message);
+
+        config.StrictParse = true;
+        var result = new Extractor().Extract(input, config);
 
         var error = Assert.Single(result.Errors);
         Assert.Equal("security", error.ErrorType);

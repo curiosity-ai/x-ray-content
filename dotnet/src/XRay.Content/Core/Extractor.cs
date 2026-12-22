@@ -88,7 +88,12 @@ public sealed class Extractor
             }
             else
             {
-                var internalDoc = extractor.Extract(bytes, mimeType, config);
+                InternalDocument internalDoc;
+                try { internalDoc = extractor.Extract(bytes, mimeType, config); }
+                catch (Exception e) when (Cancel.NotCancelling && ParseFallback.Reason(e, mimeType, config) is { } reason)
+                {
+                    internalDoc = ParseFallback.ExtractPlainText(bytes, mimeType, config, reason);
+                }
                 Cancel.ThrowIfRequested();
                 // Before derive, unlike the QR pass: working on the element stream lets an
                 // image's recognised text be inserted where the image sits, so every renderer
