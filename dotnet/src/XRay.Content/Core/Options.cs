@@ -70,6 +70,19 @@ public sealed class XRayOptions
     public bool ExcelNumberFormats { get; init; } = true;
 
     /// <summary>
+    /// Whether the time limits built into extraction apply: the PDF guard set by
+    /// <see cref="PdfBaseSeconds"/>, <see cref="PdfMillisecondsPerPage"/> and
+    /// <see cref="PdfMaxSecondsPerDocument"/>, and <see cref="OcrOptions.PerImageTimeout"/>.
+    /// On by default.
+    /// </summary>
+    /// <remarks>
+    /// Turn it off when a <see cref="CancellationToken"/> passed to the extraction already bounds
+    /// it: the result then does not depend on how fast the machine is, and only the token stops a
+    /// slow document. The limits on size and count in <see cref="SecurityLimits"/> stay in force.
+    /// </remarks>
+    public bool EnforceTimeLimits { get; init; } = true;
+
+    /// <summary>
     /// Fixed part of the per-document wall-clock guard for PDF extraction, in seconds. Also the
     /// floor: a one-page document still gets this long.
     /// </summary>
@@ -136,12 +149,12 @@ public sealed class XRayOptions
 
     /// <summary>
     /// Absolute tick deadline for a document of <paramref name="pageCount"/> pages starting now,
-    /// or <see cref="long.MaxValue"/> when <see cref="PdfMaxSecondsPerDocument"/> disables the
-    /// guard.
+    /// or <see cref="long.MaxValue"/> when <see cref="PdfMaxSecondsPerDocument"/> or
+    /// <see cref="EnforceTimeLimits"/> disables the guard.
     /// </summary>
     internal long PdfDeadlineFromNow(int pageCount)
     {
-        if (PdfMaxSecondsPerDocument <= 0) return long.MaxValue;
+        if (!EnforceTimeLimits || PdfMaxSecondsPerDocument <= 0) return long.MaxValue;
         double seconds = PdfBudgetSeconds(pageCount);
         return DateTime.UtcNow.Ticks + (long)(seconds * TimeSpan.TicksPerSecond);
     }
@@ -176,6 +189,8 @@ public sealed class XRayOptions
                 Flag(Own("OXIDE_SPANS")) ?? defaults.UsePortedPdfSpans,
             ExcelNumberFormats =
                 Flag(Own("EXCEL_NUMBER_FORMATS")) ?? defaults.ExcelNumberFormats,
+            EnforceTimeLimits =
+                Flag(Own("TIME_LIMITS")) ?? defaults.EnforceTimeLimits,
             PdfBaseSeconds =
                 Integer(Own("PDF_BASE_SECONDS")) ?? defaults.PdfBaseSeconds,
             PdfMillisecondsPerPage =

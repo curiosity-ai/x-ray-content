@@ -157,6 +157,11 @@ document, image decoding, `X-Ray.Psd`'s load, PDFium's page render), so the late
 that one call. The lower-level APIs have cancellable counterparts in `CancellableApi`
 (`IExtractor.Extract(..., token)`, `RenderMarkdown`, `DeriveExtractionResult`, ...).
 
+Extraction also has two time limits of its own, on by default: a PDF gets 25 seconds plus 50 ms per
+page, and OCR gets two minutes per image. If your token already bounds the call, turn them off with
+`Options = new XRayOptions { EnforceTimeLimits = false }` on the config, or once for the process
+through `XRayOptions.Default`. The size and count limits in `SecurityLimits` stay in force.
+
 ## Optional OCR
 
 Off by default. Turning it on is the only way this package loads native code:

@@ -49,6 +49,7 @@ internal static class OcrProcessor
         // Resolved once, here, because this is the only place that can see both the OCR settings
         // and the format the document is being rendered to.
         var options = configured.WithTextFormat(ResolveTextFormat(configured, config.OutputFormat));
+        if (!config.Options.EnforceTimeLimits) options.PerImageTimeout = Timeout.InfiniteTimeSpan;
 
         // Work out what there is to do before loading any weights: a document with no scanned
         // page and no image must not pay for a checkpoint it will not use.
@@ -336,7 +337,7 @@ internal static class OcrProcessor
         // Linked to the call's own token: the per-image budget abandons one image, the caller's
         // cancellation abandons the whole extraction, and only the first becomes a warning.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Cancel.Token);
-        timeout.CancelAfter(options.PerImageTimeout);
+        if (options.PerImageTimeout > TimeSpan.Zero) timeout.CancelAfter(options.PerImageTimeout);
         try
         {
             result = engine.Recognize(bytes, timeout.Token);

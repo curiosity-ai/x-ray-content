@@ -164,6 +164,7 @@ public sealed class OcrOptions
     /// <summary>
     /// A per-image ceiling on recognition time. Exceeding it records a warning and leaves the
     /// remaining images unrecognised rather than letting one pathological input run unbounded.
+    /// Zero, a negative value or <see cref="XRayOptions.EnforceTimeLimits"/> off means no ceiling.
     /// </summary>
     public TimeSpan PerImageTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
