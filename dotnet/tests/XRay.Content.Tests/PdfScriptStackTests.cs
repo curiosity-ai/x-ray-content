@@ -37,6 +37,21 @@ public class PdfScriptStackTests
             .Select(a => $"{a.Kind.Which}:{Encoding.UTF8.GetString(utf8, (int)a.Start, (int)(a.End - a.Start)).Replace(" ", "")}").ToArray());
     }
 
+    /// <summary>Two scripts of one line are spaced by the gap between them, whatever their baselines.</summary>
+    [Theory]
+    [InlineData(124f, "4in per cent")]
+    [InlineData(125.5f, "4i n per cent")]
+    public void ALoweredScriptAndTheRaisedOneAfterItAreSpacedByTheirGap(float raisedX, string expected)
+    {
+        var page = new List<SegmentData>
+        {
+            Seg("bought at 4", 60f, 60f, 12f, 100f), Seg("i", 120f, 4f, 7f, 98.5f), Seg("n", raisedX, 4f, 7f, 102.5f),
+            Seg(" per cent", 131f, 40f, 12f, 100f),
+        };
+        var element = Assert.Single(PdfStructure.Build(new List<List<SegmentData>> { page })!.Elements, e => e.Text.Length > 0);
+        Assert.Equal("bought at " + expected, element.Text);
+    }
+
     [Fact]
     public void FindsEveryMemberOfATwoSizeStackPastASingleMarksReach() =>
         Assert.Equal(new[] { 1, 2, 3 }, StackAt(0,
