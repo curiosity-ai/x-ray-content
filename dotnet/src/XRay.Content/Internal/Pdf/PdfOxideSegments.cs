@@ -64,18 +64,10 @@ internal static class PdfOxideSegments
     {
         if (spans.Count == 0) return new List<SegmentData>();
 
-        // The caller supplies `TopToBottom` spans — the order upstream's structure path asks
-        // for, and not the ColumnAware order the text assembler gets. The row-band sort is
-        // re-imposed anyway so the repairs below always start from the order they were
-        // written against; on an already-sorted list it is a no-op, the comparator being a
-        // total order on (Y band, X) and the sort stable.
         var work = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) work.Add(s.Clone());
-        void Order(List<OxTextSpan> list)
-        {
-            OxSpanCompare.SortSpansRowAware(list);
-            ReorderPageReadingOrder(list, pageWidth, pageHeight);
-        }
+        void Order(List<OxTextSpan> list) => ReorderPageReadingOrder(list, pageWidth, pageHeight);
+        SortByVisualRows(work);
         if (preserveScripts) PdfScriptOrder.OrderOnBaseLines(work, Order);
         else Order(work);
         PdfArtifactTyping.ResolveUntypedPagination(work, view ?? PdfPageView.Upright(pageWidth, pageHeight));
@@ -143,6 +135,41 @@ internal static class PdfOxideSegments
             else other += chars;
         }
         return oblique > 0 && oblique < other;
+    }
+
+    /// <summary>
+    /// Sorts spans into the rows they are printed on, each left to right. A row is measured from its topmost
+    /// span, not on a fixed grid, so runs of different sizes stay on one row wherever it lies on the page.
+    /// Port of <c>sort_by_visual_rows</c> (<c>xberg-native-pdf/src/lib.rs</c>), the <c>TopToBottom</c> order.
+    /// </summary>
+    internal static void SortByVisualRows(List<OxTextSpan> spans)
+    {
+        static float Scale(OxTextSpan span) => Math.Abs(Math.Max(span.FontSize, span.Bbox.Height));
+        if (spans.Exists(s => !float.IsFinite(s.Bbox.Y) || !float.IsFinite(s.Bbox.X) || !float.IsFinite(Scale(s))))
+        {
+            OxSpanCompare.SortSpansRowAware(spans);
+            return;
+        }
+        OxSpanCompare.SortStable(spans, (a, b) =>
+            b.Bbox.Y.CompareTo(a.Bbox.Y) is var c and not 0 ? c : a.Bbox.X.CompareTo(b.Bbox.X));
+        for (int start = 0; start < spans.Count;)
+        {
+            float anchor = spans[start].Bbox.Y, scale = Scale(spans[start]);
+            int end = start + 1;
+            for (; end < spans.Count; end++)
+            {
+                float candidate = Math.Max(scale, Scale(spans[end]));
+                if (anchor - spans[end].Bbox.Y > Math.Min(candidate * 0.25f, OxSpanCompare.RowBandTolerancePt)) break;
+                scale = candidate;
+            }
+            if (end - start > 1)
+            {
+                var row = spans.GetRange(start, end - start);
+                OxSpanCompare.SortStable(row, (a, b) => a.Bbox.X.CompareTo(b.Bbox.X));
+                for (int i = 0; i < row.Count; i++) spans[start + i] = row[i];
+            }
+            start = end;
+        }
     }
 
     // ── reading order ───────────────────────────────────────────────────────────────
