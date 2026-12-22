@@ -18,6 +18,9 @@ internal static class ScriptMarks
     public static char Open(bool super) => super ? SupOpen : SubOpen;
     public static char Close(bool super) => super ? SupClose : SubClose;
 
+    /// <summary>How long the tag a mark stands for is, 0 for any other character.</summary>
+    public static int TagLength(char mark) => mark is SupOpen or SubOpen ? 5 : mark is SupClose or SubClose ? 6 : 0;
+
     public static string Drop(string text) =>
         text.IndexOfAny(All) < 0 ? text : string.Concat(text.Split(All));
 

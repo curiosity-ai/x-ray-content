@@ -87,7 +87,7 @@ public static class HtmlMeta
         public void AddLink(HNode node, string href, string label, string? title)
         {
             var attributes = ParseAttrs(node.AttrString, "href", node.CanonicalAttrs, out var rel);
-            _metadata.Links.Add(new Link { Href = href, Text = ScriptMarks.Drop(label).Replace("  \n", "\\\n"), Title = title, LinkType = ClassifyLink(href), Rel = rel, Attributes = attributes });
+            _metadata.Links.Add(new Link { Href = href, Text = ScriptMarks.Drop(label), Title = title, LinkType = ClassifyLink(href), Rel = rel, Attributes = attributes });
         }
 
         public void AddImage(HNode node, string src, string alt, string? title)
