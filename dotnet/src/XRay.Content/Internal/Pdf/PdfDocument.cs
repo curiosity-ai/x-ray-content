@@ -605,18 +605,27 @@ public sealed partial class PdfDocument
     }
 
     /// <summary>Concatenated, decoded content stream bytes for a page.</summary>
+    /// <remarks>
+    /// Several passes read the same page one after the other, so the last page read is kept. Callers must not write to it.
+    /// </remarks>
     public byte[] GetPageContent(int pageIndex)
+    {
+        if (_lastContent is { } last && last.Item1 == pageIndex) return last.Item2;
+        byte[] content = ReadPageContent(pageIndex);
+        _lastContent = Tuple.Create(pageIndex, content);
+        return content;
+    }
+
+    private Tuple<int, byte[]>? _lastContent;
+
+    private byte[] ReadPageContent(int pageIndex)
     {
         if (pageIndex < 0 || pageIndex >= Pages.Count) return Array.Empty<byte>();
         var contents = Pages[pageIndex].Get("Contents");
         var resolved = Resolve(contents);
+        if (resolved is PdfStream st) return PdfFilters.Decode(st, this);
         using var ms = new MemoryStream();
-        if (resolved is PdfStream st)
-        {
-            var d = PdfFilters.Decode(st, this);
-            ms.Write(d, 0, d.Length);
-        }
-        else if (resolved is PdfArray arr)
+        if (resolved is PdfArray arr)
         {
             foreach (var it in arr.Items)
             {

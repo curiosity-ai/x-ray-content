@@ -82,10 +82,10 @@ internal sealed class OxGraphicsState
     /// them. Empty means no explicit fill colour has been set yet — the implicit
     /// PDF default is DeviceGray black, recorded as FillColorRgb = (0,0,0).
     /// </summary>
-    internal List<float> FillColorComponents = new();
+    internal IReadOnlyList<float> FillColorComponents = [];
 
     /// <summary>Raw stroke-colour components from the most recent SC/SCN/G/RG/K.</summary>
-    internal List<float> StrokeColorComponents = new();
+    internal IReadOnlyList<float> StrokeColorComponents = [];
 
     // ── Line style ────────────────────────────────────────────────────────
 
@@ -93,7 +93,7 @@ internal sealed class OxGraphicsState
     internal float LineWidth = 1f;
 
     /// <summary>Dash pattern [on1, off1, …]; empty means a solid line.</summary>
-    internal List<float> DashArray = new();
+    internal IReadOnlyList<float> DashArray = [];
 
     /// <summary>Dash phase (offset into the pattern).</summary>
     internal float DashPhase;
@@ -142,10 +142,10 @@ internal sealed class OxGraphicsState
     /// reserved-name branch can dispatch on them. Empty means the fill came from
     /// a Device-family, CIE-based or Indexed source.
     /// </summary>
-    internal List<(string Ink, float Tint)> FillSpotInks = new();
+    internal IReadOnlyList<(string Ink, float Tint)> FillSpotInks = [];
 
     /// <summary>Stroke-side counterpart of <see cref="FillSpotInks"/> (§8.6.5.1).</summary>
-    internal List<(string Ink, float Tint)> StrokeSpotInks = new();
+    internal IReadOnlyList<(string Ink, float Tint)> StrokeSpotInks = [];
 
     /// <summary>
     /// Pattern selected by the most recent scn while the fill colour space is
@@ -155,18 +155,11 @@ internal sealed class OxGraphicsState
     /// </summary>
     internal string? FillPatternName;
 
-    /// <summary>Deep-enough copy for q/Q: the mutable collections are cloned so
-    /// a restored state never observes writes made inside the saved scope.</summary>
-    internal OxGraphicsState Clone()
-    {
-        var copy = (OxGraphicsState)MemberwiseClone();
-        copy.FillColorComponents = new List<float>(FillColorComponents);
-        copy.StrokeColorComponents = new List<float>(StrokeColorComponents);
-        copy.DashArray = new List<float>(DashArray);
-        copy.FillSpotInks = new List<(string, float)>(FillSpotInks);
-        copy.StrokeSpotInks = new List<(string, float)>(StrokeSpotInks);
-        return copy;
-    }
+    /// <summary>
+    /// The copy q saves. The collections are read-only and replaced as a whole, so the copies share them: a page saves
+    /// its state thousands of times.
+    /// </summary>
+    internal OxGraphicsState Clone() => (OxGraphicsState)MemberwiseClone();
 
     /// <summary>
     /// Apply a text-space displacement to the text matrix on the active writing

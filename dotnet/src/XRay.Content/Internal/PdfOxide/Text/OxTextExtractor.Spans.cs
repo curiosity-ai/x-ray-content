@@ -143,12 +143,13 @@ internal sealed partial class OxTextExtractor
     /// markers as a row preceding the author names they annotate. Snapping each
     /// candidate's Y onto its matched base puts them back in one Y-band.
     /// </remarks>
-    internal void SnapSuperscriptBaselines(Dictionary<(float X, float Y, float Size), float>? rawBaselines = null)
+    /// <returns>Whether a span moved.</returns>
+    internal bool SnapSuperscriptBaselines(Dictionary<(float X, float Y, float Size), float>? rawBaselines = null)
     {
         int n = Spans.Count;
         if (n < 2)
         {
-            return;
+            return false;
         }
 
         // (x, y, width, fontSize) snapshot: reads must not see the Y values this loop writes.
@@ -169,6 +170,9 @@ internal sealed partial class OxTextExtractor
         {
             maxFs = MathF.Max(maxFs, snapshot[i].Fs);
         }
+        // A base is at least 1.15 times the size of its script.
+        if (!Array.Exists(snapshot, s => s.Fs > 0.0f && maxFs >= s.Fs * 1.15f)) return false;
+        bool any = false;
         float maxHalfEm = maxFs * 0.5f;
 
         var byOrder = new List<int>(n);
@@ -191,6 +195,7 @@ internal sealed partial class OxTextExtractor
             {
                 continue;
             }
+            if (maxFs < sfs * 1.15f) continue;
 
             // Closest base in Y wins, so a candidate sandwiched between two body lines
             // snaps onto the nearer one.
@@ -243,9 +248,11 @@ internal sealed partial class OxTextExtractor
             if (bestBaseY is float baseY)
             {
                 rawBaselines?.TryAdd((sx, baseY, sfs), sy);
+                any |= !Spans[i].Bbox.Y.Equals(baseY);
                 Spans[i].Bbox = WithY(Spans[i].Bbox, baseY);
             }
         }
+        return any;
     }
 
     /// <summary>Sort spans into reading order, top-to-bottom then left-to-right (text.rs:4105).</summary>

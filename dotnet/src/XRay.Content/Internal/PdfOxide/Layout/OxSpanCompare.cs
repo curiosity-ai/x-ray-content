@@ -7,7 +7,7 @@
 // `sort_by` is stable and the pipeline leans on that: two spans that compare
 // equal keep extraction (sequence) order, which is the documented tie-breaker
 // for same-baseline runs. `List<T>.Sort` is NOT stable, so every sort here goes
-// through <see cref="SortStable"/> (LINQ `OrderBy`, a stable merge sort).
+// through <see cref="SortStable"/>, a stable merge sort.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -112,33 +112,42 @@ internal static class OxSpanCompare
         while (ordered < n && cmp(items[ordered - 1], items[ordered]) <= 0) ordered++;
         if (ordered == n) return;
 
-        // `OrderBy(...).ToList()` is a stable sort, but it allocated a comparer, the LINQ
-        // ordering machinery, its internal buffer and a result list on every call — and this
-        // is called tens of thousands of times per document from the reading-order and table
-        // paths. Sorting an index permutation with the index itself as the tie-break gives
-        // the same ordering guarantee over rented buffers.
-        var ipool = System.Buffers.ArrayPool<int>.Shared;
-        var tpool = System.Buffers.ArrayPool<T>.Shared;
-        var idx = ipool.Rent(n);
-        var buf = tpool.Rent(n);
-        try
+        // A bottom-up merge sort: stable by itself, so an equal pair costs no second comparison, and close to the fewest
+        // comparisons possible, which is what this costs. Reading order and the table detectors sort tens of thousands
+        // of lists per document.
+        var data = items.ToArray();
+        var spare = new T[n];
+        for (int start = 0; start < n; start += MERGE_RUN)
         {
-            items.CopyTo(0, buf, 0, n);
-            for (int i = 0; i < n; i++) idx[i] = i;
-            idx.AsSpan(0, n).Sort((a, b) =>
+            int end = Math.Min(start + MERGE_RUN, n);
+            for (int i = start + 1; i < end; i++)
             {
-                int c = cmp(buf[a], buf[b]);
-                return c != 0 ? c : a.CompareTo(b);
-            });
-            for (int i = 0; i < n; i++) items[i] = buf[idx[i]];
+                T item = data[i];
+                int at = i;
+                while (at > start && cmp(data[at - 1], item) > 0) { data[at] = data[at - 1]; at--; }
+                data[at] = item;
+            }
         }
-        finally
+        for (int width = MERGE_RUN; width < n; width *= 2)
         {
-            ipool.Return(idx);
-            // Reference elements must not be kept alive by the pooled array.
-            tpool.Return(buf, clearArray: System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+            for (int start = 0; start < n; start += 2 * width)
+            {
+                int mid = Math.Min(start + width, n), end = Math.Min(start + 2 * width, n);
+                if (mid == end || cmp(data[mid - 1], data[mid]) <= 0)
+                {
+                    Array.Copy(data, start, spare, start, end - start);
+                    continue;
+                }
+                int left = start, right = mid;
+                for (int to = start; to < end; to++)
+                    spare[to] = right == end || (left < mid && cmp(data[left], data[right]) <= 0) ? data[left++] : data[right++];
+            }
+            (data, spare) = (spare, data);
         }
+        for (int i = 0; i < n; i++) items[i] = data[i];
     }
+
+    private const int MERGE_RUN = 8;
 
     /// <summary>
     /// Sorts spans into the rows the page shows, each left to right (Rust `utils::sort_by_visual_rows`, the

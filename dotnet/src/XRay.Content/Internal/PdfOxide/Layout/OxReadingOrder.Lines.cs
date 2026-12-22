@@ -23,12 +23,18 @@ internal static partial class OxReadingOrder
     private static List<List<int>> GroupLines(IReadOnlyList<OxTextSpan> all, List<int> indices, bool bridgeScripts)
     {
         if (SourceSteppedProseLines(all, indices) is { } stepped) return stepped;
-        var order = new List<int>(indices);
-        OxSpanCompare.SortStable(order, (a, b) =>
+        var placed = new List<(float Y, float Left, int Index)>(indices.Count);
+        foreach (int i in indices)
         {
-            int y = OxSpanCompare.SafeFloatCmp(all[b].Bbox.Y, all[a].Bbox.Y);
-            return y != 0 ? y : OxSpanCompare.SafeFloatCmp(all[a].Bbox.Left, all[b].Bbox.Left);
+            var box = all[i].Bbox;
+            placed.Add((box.Y, box.Left, i));
+        }
+        OxSpanCompare.SortStable(placed, static (a, b) =>
+        {
+            int y = OxSpanCompare.SafeFloatCmp(b.Y, a.Y);
+            return y != 0 ? y : OxSpanCompare.SafeFloatCmp(a.Left, b.Left);
         });
+        var order = placed.ConvertAll(static p => p.Index);
 
         var lines = new List<List<int>>();
         List<int>? scripts = null;
@@ -65,6 +71,19 @@ internal static partial class OxReadingOrder
             if (run.Count > 0) lines.Add(run);
         }
         return lines;
+    }
+
+    /// <summary>Whether a span of the region is small enough beside its largest to be a script.</summary>
+    private static bool HasScriptSizedSpans(IReadOnlyList<OxTextSpan> all, List<int> indices)
+    {
+        float largest = float.NegativeInfinity, smallest = float.PositiveInfinity;
+        foreach (int i in indices)
+        {
+            float size = all[i].FontSize;
+            largest = MathF.Max(largest, size);
+            if (size > 0.0f) smallest = MathF.Min(smallest, size);
+        }
+        return !(smallest > largest * ScriptFontRatio);
     }
 
     // Keeps the order it is given, top to bottom, so a line's scripts are found by their height.
