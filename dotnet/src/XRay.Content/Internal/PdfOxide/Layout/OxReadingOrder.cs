@@ -15,7 +15,7 @@ using System.Text;
 
 namespace XRay.Content.Internal.PdfOxide.Layout;
 
-internal static class OxReadingOrder
+internal static partial class OxReadingOrder
 {
     /// <summary>Reading-order mode for span extraction (`document::ReadingOrder`).</summary>
     internal enum Mode
@@ -47,7 +47,6 @@ internal static class OxReadingOrder
     // machinery orders prose columns and table cells, so sensitivity cannot be raised
     // without a prose-vs-table classifier gating it (which is what RegionKind is).
     private const float MinValleyWidth = 15.0f;
-    private const bool PreferHorizontal = true;
 
     /// <summary>
     /// A degenerate CTM can hand us a bbox spanning astronomically many points; the cap
@@ -159,7 +158,7 @@ internal static class OxReadingOrder
         // Multi-line heading runs are routed through synthetic-span space so the
         // splitter treats a wrapped heading as one atomic block. With no headings the
         // index-only path avoids the substitution entirely.
-        var headingRuns = FindHeadingRuns(all);
+        var headingRuns = FindHeadingRuns(all, new Lazy<float?>(() => OxColumnGutter.Detect(all), isThreadSafe: false));
         List<List<int>> indexGroups;
         if (headingRuns.Count == 0)
         {
@@ -299,7 +298,7 @@ internal static class OxReadingOrder
     /// paragraph, the rest orphaned — and a markdown converter then promotes the orphan
     /// tail to a phantom heading in the wrong place.
     /// </remarks>
-    private static List<HeadingRun> FindHeadingRuns(IReadOnlyList<OxTextSpan> spans)
+    private static List<HeadingRun> FindHeadingRuns(IReadOnlyList<OxTextSpan> spans, Lazy<float?> columnGutter)
     {
         var result = new List<HeadingRun>();
         if (spans.Count < 2) return result;
@@ -341,6 +340,7 @@ internal static class OxReadingOrder
         foreach (int idx in order)
         {
             var span = spans[idx];
+            if (string.IsNullOrWhiteSpace(span.Text)) continue;
             if (!IsHeadingLike(span))
             {
                 if (current.Count > 0) { runs.Add(current); current = new List<int>(); }
@@ -355,6 +355,12 @@ internal static class OxReadingOrder
             // Same line (two bold Tj segments of one wrapped line): fold without the
             // indent / leading checks, which only make sense across lines.
             bool sameLine = MathF.Abs(span.Bbox.Top - last.Bbox.Top) <= 1.0f;
+            // A heading that opens the other column on the same line is not a piece of this one.
+            if (sameLine && columnGutter.Value is { } gutter)
+            {
+                var (leftBox, rightBox) = span.Bbox.Left <= last.Bbox.Left ? (span.Bbox, last.Bbox) : (last.Bbox, span.Bbox);
+                if (leftBox.Right <= gutter && rightBox.Left >= gutter) continue;
+            }
             if (sizeOk && boldOk && sameLine) { current.Add(idx); continue; }
 
             // The font-size floor covers ascender-only / descender-only glyphs whose
@@ -379,6 +385,9 @@ internal static class OxReadingOrder
             var distinctLines = new SortedSet<int>();
             foreach (int i in spanIndices) distinctLines.Add(OxSpanCompare.RoundToI32(spans[i].Bbox.Top));
             if (distinctLines.Count < 2) continue;
+            if (spanIndices.Count <= MaxLegendRows && columnGutter.Value is { } gutter
+                && IsPairedLegendRun(spans, order, spanIndices, gutter, headingSizeFloor))
+                continue;
             result.Add(new HeadingRun { SpanIndices = spanIndices, CombinedBbox = UnionBboxes(spans, spanIndices) });
         }
         return result;
@@ -441,11 +450,31 @@ internal static class OxReadingOrder
     private static List<List<int>> PartitionIndexed(IReadOnlyList<OxTextSpan> all, List<int> indices) =>
         PartitionIndexedDepth(all, indices, 0);
 
-    private static List<List<int>> PartitionIndexedDepth(IReadOnlyList<OxTextSpan> all, List<int> indices, uint depth)
+    private static List<List<int>> PartitionIndexedDepth(
+        IReadOnlyList<OxTextSpan> all, List<int> indices, uint depth, bool inHeader = false)
     {
+        Cancel.ThrowIfRequested();
         if (indices.Count == 0) return new List<List<int>>();
-        if (indices.Count < MinSpansForSplit) return new List<List<int>> { SortIndices(all, indices) };
+        if (indices.Count < MinSpansForSplit)
+        {
+            // Too few spans to order the two columns they form: the drawing order is the better witness.
+            if (FindColumnCut(all, indices, null, inHeader: false) is not null)
+            {
+                var drawn = new List<int>(indices);
+                OxSpanCompare.SortStable(drawn, (a, b) => all[a].Sequence.CompareTo(all[b].Sequence));
+                return new List<List<int>> { drawn };
+            }
+            return new List<List<int>> { SortIndices(all, indices) };
+        }
         if (depth >= MaxPartitionDepth) return new List<List<int>> { SortIndices(all, indices) };
+
+        List<List<int>> InTurn(bool header, params List<int>[] parts)
+        {
+            var groups = new List<List<int>>();
+            foreach (var part in parts) groups.AddRange(PartitionIndexedDepth(all, part, depth + 1, header));
+            return groups;
+        }
+
         var regionKind = ClassifyRegionKind(all, indices);
 
         // Two-column-prose probe BEFORE the single-column short-circuit: a tight
@@ -454,26 +483,24 @@ internal static class OxReadingOrder
         // body one column. The probe only fires when every signal agrees, and the Prose
         // gate is what keeps it off a two-column sub-region of a table.
         float? twoColumnGutter = DetectTwoColumnProse(all, indices, regionKind);
+        float? narrowGutter = twoColumnGutter is null ? DetectNarrowGutterProse(all, indices, regionKind) : null;
+        if ((twoColumnGutter ?? narrowGutter) is { } anyGutter
+            && SplitColumnSetTail(all, indices, anyGutter) is { } tailSplit)
+        {
+            var res = InTurn(inHeader, tailSplit.Above);
+            res.Add(SortIndices(all, tailSplit.Tail));
+            return res;
+        }
         if (twoColumnGutter is { } gutterX)
         {
             // Band-separation first: a full-width header/footer row that spans the
             // gutter would otherwise be absorbed into one column half and end up
             // mid-page in reading order.
-            var band = FindVerticalSplitIndexed(all, indices);
-            if (band is { } bandSplit)
-            {
-                var res = PartitionIndexedDepth(all, bandSplit.Above, depth + 1);
-                res.AddRange(PartitionIndexedDepth(all, bandSplit.Below, depth + 1));
-                return res;
-            }
-            var left = indices.Where(i => all[i].Bbox.Left < gutterX).ToList();
-            var right = indices.Where(i => !(all[i].Bbox.Left < gutterX)).ToList();
-            if (left.Count > 0 && right.Count > 0)
-            {
-                var res = PartitionIndexedDepth(all, left, depth + 1);
-                res.AddRange(PartitionIndexedDepth(all, right, depth + 1));
-                return res;
-            }
+            if (FindVerticalSplitIndexed(all, indices) is { } band) return InTurn(inHeader, band.Above, band.Below);
+            var (left, right) = SplitBy(indices, i => all[i].Bbox.Left < gutterX);
+            if (left.Count > 0 && right.Count > 0 && !RightSideSitsAboveLeftSide(all, left, right))
+                return PartitionProseColumns(all, indices, left, right, depth, inHeader);
+            narrowGutter = DetectNarrowGutterProse(all, indices, regionKind);
         }
 
         // Second pass for layouts whose line-start cluster shape is masked by outlier
@@ -481,17 +508,11 @@ internal static class OxReadingOrder
         // WITHOUT peeling a band first: on these pages the vertical split fires on a
         // mid-body paragraph gap and bisects the body, after which neither half keeps
         // enough gutter signal for the column cut to reach it on recursion.
-        float? narrowGutter = DetectNarrowGutterProse(all, indices, regionKind);
         if (narrowGutter is { } narrowX)
         {
-            var left = indices.Where(i => all[i].Bbox.Left < narrowX).ToList();
-            var right = indices.Where(i => !(all[i].Bbox.Left < narrowX)).ToList();
+            var (left, right) = SplitBy(indices, i => all[i].Bbox.Left < narrowX);
             if (left.Count > 0 && right.Count > 0)
-            {
-                var res = PartitionIndexedDepth(all, left, depth + 1);
-                res.AddRange(PartitionIndexedDepth(all, right, depth + 1));
-                return res;
-            }
+                return PartitionProseColumns(all, indices, left, right, depth, inHeader);
         }
 
         // Real body text has density dips — indented code, short last lines, paragraph
@@ -499,29 +520,41 @@ internal static class OxReadingOrder
         // block already gets the row order right.
         if (IsSingleColumnRegion(all, indices)) return new List<List<int>> { SortIndices(all, indices) };
 
+        var lines = GroupLines(all, indices, bridgeScripts: false);
+        if (PeelFullWidthLineBands(all, indices, lines) is { } bands) return InTurn(inHeader, bands.ToArray());
+
         // Horizontal-first (a vertical cut line) splits columns before rows, which is
         // what makes XY-cut a column detector for Western top-down-left-to-right
         // reading order (ISO 32000-1 §14.8.4).
-        var firstSplit = PreferHorizontal
-            ? FindHorizontalSplitIndexed(all, indices)
-            : FindVerticalSplitIndexed(all, indices);
-        if (firstSplit is { } fs)
+        if (FindColumnCut(all, indices, lines, inHeader) is { } cut)
         {
-            var res = PartitionIndexedDepth(all, fs.Above, depth + 1);
-            res.AddRange(PartitionIndexedDepth(all, fs.Below, depth + 1));
+            var res = cut.HeaderInRows && cut.Header.Count > 0
+                ? new List<List<int>> { cut.Header }
+                : InTurn(true, cut.Header);
+            res.AddRange(InTurn(inHeader && cut.HeaderIsLeadingRow, cut.Left, cut.Right));
             return res;
         }
-        var secondSplit = PreferHorizontal
-            ? FindVerticalSplitIndexed(all, indices)
-            : FindHorizontalSplitIndexed(all, indices);
-        if (secondSplit is { } ss)
-        {
-            var res = PartitionIndexedDepth(all, ss.Above, depth + 1);
-            res.AddRange(PartitionIndexedDepth(all, ss.Below, depth + 1));
-            return res;
-        }
+        if (FindVerticalSplitIndexed(all, indices) is { } rows) return InTurn(inHeader, rows.Above, rows.Below);
 
         return new List<List<int>> { SortIndices(all, indices) };
+    }
+
+    /// <summary>The left column and then the right one, after a title that reaches over both.</summary>
+    private static List<List<int>> PartitionProseColumns(
+        IReadOnlyList<OxTextSpan> all, List<int> indices, List<int> left, List<int> right, uint depth, bool inHeader)
+    {
+        var res = new List<List<int>>();
+        var title = MergedTitleOverColumns(all, indices, left, right);
+        if (title.Count > 0)
+        {
+            var inTitle = new HashSet<int>(title);
+            left.RemoveAll(inTitle.Contains);
+            right.RemoveAll(inTitle.Contains);
+            res.Add(title);
+        }
+        res.AddRange(PartitionIndexedDepth(all, left, depth + 1, inHeader));
+        res.AddRange(PartitionIndexedDepth(all, right, depth + 1, inHeader));
+        return res;
     }
 
     /// <summary>The two sides of a split, in reading order.</summary>
@@ -701,7 +734,7 @@ internal static class OxReadingOrder
     /// </summary>
     private static float? DetectTwoColumnProse(IReadOnlyList<OxTextSpan> all, List<int> indices, RegionKind regionKind)
     {
-        if (indices.Count < 8) return null;
+        if (regionKind != RegionKind.Prose || indices.Count < 8) return null;
 
         float xMin = float.MaxValue, xMax = float.MinValue;
         foreach (int i in indices)
@@ -805,7 +838,7 @@ internal static class OxReadingOrder
     /// </summary>
     private static float? DetectNarrowGutterProse(IReadOnlyList<OxTextSpan> all, List<int> indices, RegionKind regionKind)
     {
-        if (indices.Count < 24) return null;
+        if (regionKind != RegionKind.Prose || indices.Count < 24) return null;
 
         float xMin = float.MaxValue, xMax = float.MinValue;
         foreach (int i in indices)
@@ -828,6 +861,7 @@ internal static class OxReadingOrder
 
         const float minGapPt = 6.0f;
         var gapPositions = new List<float>();
+        var tableRowGaps = new List<float>();
         foreach (var lineSpans in lines.Values)
         {
             if (lineSpans.Count < 2) continue;
@@ -839,7 +873,17 @@ internal static class OxReadingOrder
                 float gap = sorted[k + 1].Left - sorted[k].Right;
                 if (gap > largestGap) { largestGap = gap; largestMid = (sorted[k].Right + sorted[k + 1].Left) * 0.5f; }
             }
-            if (largestGap >= minGapPt) gapPositions.Add(largestMid);
+            if (largestGap < minGapPt) continue;
+            gapPositions.Add(largestMid);
+
+            // More than two gaps about as wide as the widest are cell boundaries, not a gutter.
+            int comparable = 0;
+            for (int k = 0; k + 1 < sorted.Count; k++)
+            {
+                float gap = sorted[k + 1].Left - sorted[k].Right;
+                if (gap >= minGapPt && gap >= largestGap * 0.5f) comparable++;
+            }
+            if (comparable > 2) tableRowGaps.Add(largestMid);
         }
         // Fewer gap-bearing lines than this is statistical noise.
         if (gapPositions.Count < 12) return null;
@@ -869,6 +913,7 @@ internal static class OxReadingOrder
         if (bestSize * 10 < gapPositions.Count * 7) return null;
         if (bestSize < 12) return null;
         if (bestSize * 5 < lines.Count) return null;
+        if (tableRowGaps.Count(mid => MathF.Abs(mid - bestCenter) <= clusterRadiusPt) * 2 >= bestSize) return null;
 
         float gutterOffset = bestCenter - xMin;
         if (gutterOffset < regionWidth * 0.2f || gutterOffset > regionWidth * 0.8f) return null;
@@ -1097,87 +1142,6 @@ internal static class OxReadingOrder
     // ── Splits ──────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Vertical cut line (X axis) separating columns, left side first.
-    /// </summary>
-    private static Split? FindHorizontalSplitIndexed(IReadOnlyList<OxTextSpan> all, List<int> indices)
-    {
-        var profile = HorizontalProjectionIndexed(all, indices);
-        if (profile is null) return null;
-        var p = profile.Value;
-
-        float splitX;
-        var valley = FindValley(p);
-        if (valley is { } v)
-        {
-            if (v.Width < MinValleyWidth) return null;
-            splitX = p.XMin + (v.Start + v.End) / 2.0f;
-        }
-        else
-        {
-            var between = FindSplitBetweenPeaks(p);
-            if (between is null) return null;
-            splitX = between.Value;
-        }
-
-        // Without a floor on the resulting column width the recursion sub-splits one
-        // body column into slivers at internal whitespace valleys (paragraph
-        // indentation, justified trailing gaps, isolated short words), turning a clean
-        // column-major emit into a band-chunked stream. A real body column holds at
-        // least ~6 characters at 10pt.
-        const float minResultWidthPt = 60.0f;
-        float leftXMin = float.MaxValue, leftXMax = float.MinValue;
-        float rightXMin = float.MaxValue, rightXMax = float.MinValue;
-        foreach (int i in indices)
-        {
-            float l = all[i].Bbox.Left, r = all[i].Bbox.Right;
-            if (l < splitX) { leftXMin = MathF.Min(leftXMin, l); leftXMax = MathF.Max(leftXMax, r); }
-            else { rightXMin = MathF.Min(rightXMin, l); rightXMax = MathF.Max(rightXMax, r); }
-        }
-        if (leftXMax - leftXMin < minResultWidthPt || rightXMax - rightXMin < minResultWidthPt) return null;
-
-        // Partition by LEFT edge, where the glyphs actually start: extractor bboxes
-        // overreach to the right, and for wide spans even the centre can drift past the
-        // split.
-        var left = indices.Where(i => all[i].Bbox.Left < splitX).ToList();
-        var right = indices.Where(i => !(all[i].Bbox.Left < splitX)).ToList();
-        if (left.Count == 0 || right.Count == 0) return null;
-
-        // A 95/5 split is edge dips or stray content, not a column.
-        int minSide = Math.Max(indices.Count / 10, 2);
-        if (left.Count < minSide || right.Count < minSide) return null;
-
-        // Table-row guard. A genuine gutter is a corridor: the left column's glyphs end
-        // before it and the right column's begin after it, so the sides are X-disjoint.
-        // A data table's rows start at the left margin but run the full width, so
-        // bucketing by left edge throws whole rows into `left` while their right-hand
-        // cells land in `right`, and taking the cut shreds the table. Requiring three
-        // such rows isolates a real table from a single wide mis-split line, and makes
-        // the guard purely subtractive: it only ever rejects a cut, after which the
-        // recursion falls back to a row split and reads the table row-major.
-        float rightEdgeMax = float.MinValue;
-        float maxFont = 0.0f;
-        foreach (int i in right)
-        {
-            rightEdgeMax = MathF.Max(rightEdgeMax, all[i].Bbox.Right);
-            maxFont = MathF.Max(maxFont, MathF.Abs(all[i].Bbox.Height));
-        }
-        // One body em of slack lets a single straddling glyph pass.
-        float overlapTol = MathF.Max(maxFont, 10.0f);
-        int fullWidthLeftRows = left.Count(i =>
-        {
-            var s = all[i];
-            // core width, not bbox.right, so a real left column's last word is not
-            // mistaken for a glyph crossing the gutter.
-            float nonWs = Math.Max(1, NonWhitespaceCount(s.Text));
-            float approxCharWidth = MathF.Max(s.FontSize * 0.45f, 2.5f);
-            return s.Bbox.Left + nonWs * approxCharWidth >= rightEdgeMax - overlapTol;
-        });
-        if (fullWidthLeftRows >= 3) return null;
-
-        return new Split(left, right);
-    }
-
-    /// <summary>
     /// Fallback column split when valley detection fails because narrow table-cell spans
     /// partially fill the gutter: the deepest trough between the two strongest density
     /// peaks, accepted only when it is at most half the weaker peak.
@@ -1244,7 +1208,11 @@ internal static class OxReadingOrder
         if (valley is not { } v) return null;
         if (v.Width < MinValleyWidth) return null;
 
-        float splitY = p.YMin + (v.Start + v.End) / 2.0f;
+        float splitY = p.YMin + DeepestValleyPoint(p.Density, v.Start, v.End, offset =>
+        {
+            float y = p.YMin + offset;
+            return !indices.Exists(i => all[i].Bbox.Top < y && y < all[i].Bbox.Bottom);
+        });
 
         // `Top` is the span's LOWER edge in PDF terms, so this puts a span in `above`
         // only when its lowest point already clears the cut. The cut is the midpoint of
@@ -1425,12 +1393,10 @@ internal static class OxReadingOrder
     /// <summary>Sort a block's indices into reading order: top-to-bottom, left-to-right.</summary>
     private static List<int> SortIndices(IReadOnlyList<OxTextSpan> all, List<int> indices)
     {
+        if (SourceSteppedProseLines(all, indices) is { } lines) return lines.SelectMany(line => line).ToList();
         var sorted = new List<int>(indices);
         OxSpanCompare.SortStable(sorted, (a, b) =>
-        {
-            int yc = OxSpanCompare.SafeFloatCmp(all[b].Bbox.Top, all[a].Bbox.Top);
-            return yc != 0 ? yc : OxSpanCompare.SafeFloatCmp(all[a].Bbox.Left, all[b].Bbox.Left);
-        });
+            OxSpanCompare.RowAwareSpanCmp(all[a].Bbox.Y, all[a].Bbox.X, all[b].Bbox.Y, all[b].Bbox.X));
         return sorted;
     }
 

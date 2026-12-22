@@ -220,6 +220,10 @@ public sealed class InternalDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PdfAnnotation>? Annotations { get; set; }
 
+    /// <summary>Annotations the result carries and no renderer lists (<c>PdfOptions.AnnotationsInContent</c> off).</summary>
+    [JsonIgnore]
+    internal List<PdfAnnotation>? UnlistedAnnotations { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PageContent>? PrebuiltPages { get; set; }
 

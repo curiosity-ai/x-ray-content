@@ -68,7 +68,7 @@ public static class Derive
             Children = doc.Children,
             Attachments = doc.Attachments,
             FormFields = doc.FormFields,
-            Annotations = doc.Annotations,
+            Annotations = doc.Annotations ?? doc.UnlistedAnnotations,
             Uris = uris,
             FormattedContent = formatted,
             PlainContent = content,

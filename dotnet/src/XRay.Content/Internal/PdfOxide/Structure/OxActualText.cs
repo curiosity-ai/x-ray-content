@@ -118,6 +118,7 @@ internal static class OxActualText
             if (action.Replacement is { } repl && emitUsed.Add(key))
             {
                 s.Text = repl;
+                s.InferredSpaceOffsets.Clear();
                 kept.Add(s);
             }
         }
@@ -289,18 +290,26 @@ internal static class OxActualText
     /// <summary>
     /// §14.9.4 conformance test. The spec calls /ActualText "text that is equivalent to what
     /// a person would see", and §14.8.2.4 NOTE 2 leaves it to the reader whether to use it,
-    /// so a replacement that would swallow letters or digits while carrying none itself —
-    /// a producer tagging whole words with " " or "-" — is declined and the rendered glyphs
-    /// kept. A legitimate replacement (the spec's own hyphenation example, a ligature or
-    /// soft-hyphen substitution) is alphanumeric and passes.
+    /// so a replacement with fewer letters, fewer hyphens or fewer of any digit than the
+    /// glyphs it covers — a word tagged " ", a digit tagged with another digit — is declined
+    /// and the rendered glyphs kept (Rust `actual_text_is_destructive`). Letters count as one
+    /// kind, so a legitimate respelling (the spec's own hyphenation example, a ligature) passes.
     /// </summary>
     internal static bool ActualTextIsDestructive(string replacement, string coveredGlyphs)
     {
-        bool glyphsAlnum = false;
-        foreach (char c in coveredGlyphs) if (char.IsLetterOrDigit(c)) { glyphsAlnum = true; break; }
-        if (!glyphsAlnum) return false;
-        foreach (char c in replacement) if (char.IsLetterOrDigit(c)) return false;
-        return true;
+        var shown = new Dictionary<int, int>();
+        foreach (Rune r in coveredGlyphs.EnumerateRunes())
+            if (MarkOf(r) is int mark) shown[mark] = shown.GetValueOrDefault(mark) + 1;
+        if (shown.Count == 0) return false;
+        foreach (Rune r in replacement.EnumerateRunes())
+            if (MarkOf(r) is int mark && shown.TryGetValue(mark, out int left)) shown[mark] = left - 1;
+        foreach (int left in shown.Values) if (left > 0) return true;
+        return false;
+
+        static int? MarkOf(Rune r) => r.Value is '-' or 0xAD or 0x2010 ? '-'
+            : Rune.IsLetter(r) ? 'a'
+            : Rune.IsLetterOrDigit(r) || Rune.IsNumber(r) ? r.Value
+            : null;
     }
 
     internal static Dictionary<(OxMcidScope Scope, int Mcid), OxActualTextAction> ActionsForPage(

@@ -576,6 +576,17 @@ public sealed partial class PdfDocument
 
     public int PageCount => Pages.Count;
 
+    /// <summary>
+    /// Leaves the pages past <paramref name="count"/> out of everything read from here on. A destination on one of them
+    /// resolves to no page.
+    /// </summary>
+    internal void LimitPages(int count)
+    {
+        if (Pages.Count <= count) return;
+        _pages!.RemoveRange(count, _pages.Count - count);
+        if (_pageRefs!.Count > count) _pageRefs.RemoveRange(count, _pageRefs.Count - count);
+    }
+
     /// <summary>MediaBox of a page as (llx, lly, urx, ury). Defaults to US Letter.</summary>
     public (double llx, double lly, double urx, double ury) GetPageMediaBox(int pageIndex)
     {

@@ -83,7 +83,9 @@ internal static class OxSpanCompare
         int bandA = RoundToI32(aY / RowBandTolerancePt);
         int bandB = RoundToI32(bY / RowBandTolerancePt);
         int c = bandB.CompareTo(bandA);
-        return c != 0 ? c : SafeFloatCmp(aX, bX);
+        if (c == 0) c = SafeFloatCmp(aX, bX);
+        // Two spans at one x within a band: the higher baseline is read first.
+        return c != 0 ? c : SafeFloatCmp(bY, aY);
     }
 
     /// <summary>Stable sort in place — the tie-breaking behaviour Rust's `sort_by` has.</summary>

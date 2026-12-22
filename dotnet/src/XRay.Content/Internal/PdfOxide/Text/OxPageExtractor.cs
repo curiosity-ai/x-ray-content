@@ -119,6 +119,7 @@ internal static class OxPageExtractor
 
         OxReadingOrder.DropOffpageSpans(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         result.Text.Spans = OxReadingOrder.OrderSpansColumnAware(spans);
+        OxKeyValueRows.Reorder(result.Text.Spans);
 
         // Struct-tree-scope /ActualText (§14.9.4) is applied last, on the ordered list, the
         // way `extract_spans_filtered_with_reading_order` closes. The word path does not get
