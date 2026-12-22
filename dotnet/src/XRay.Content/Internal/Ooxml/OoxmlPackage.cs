@@ -52,7 +52,7 @@ public sealed class OoxmlPackage : IDisposable
     {
         var text = ReadString(partName);
         if (text is null) return null;
-        try { return XmlLimits.Parse(text, LoadOptions.PreserveWhitespace, _limits); }
+        try { return XmlLimits.Parse(StrictNamespaces.ToTransitional(text), LoadOptions.PreserveWhitespace, _limits); }
         catch (Exception e) when (e is not SecurityException && Cancel.NotCancelling) { return null; }
     }
 
