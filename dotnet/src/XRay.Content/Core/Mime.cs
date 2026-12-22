@@ -491,6 +491,8 @@ public static class Mime
         // no extractor for it; here it routes to PsdExtractor, an X-Ray addition.
         if (b.Length >= 4 && b[0] == 0x38 && b[1] == 0x42 && b[2] == 0x50 && b[3] == 0x53)
             return "image/vnd.adobe.photoshop";
+        // CGM, binary or clear text, routed to CgmExtractor, an X-Ray addition; neither has a fixed magic number.
+        if (XRay.Cgm.CgmDocument.IsCgm(b)) return "image/cgm";
         // OLE2 / CFB compound file (doc/xls/ppt/msg/hwp). The container magic names only the
         // container, so `DetectMimeTypeFromBytes` follows up with the root storage's CLSID;
         // `application/msword` is what a caller sees when that read cannot settle it.
@@ -645,6 +647,8 @@ public static class Mime
         // nothing extracts it); added for PsdExtractor, an X-Ray addition. `.psb` is the large
         // document variant of the same format.
         Add("image/vnd.adobe.photoshop", "psd", "psb");
+        // Not in upstream's table; added for CgmExtractor, an X-Ray addition.
+        Add("image/cgm", "cgm");
         Add("text/csv", "csv");
         Add("text/tab-separated-values", "tsv");
         Add("application/json", "json");

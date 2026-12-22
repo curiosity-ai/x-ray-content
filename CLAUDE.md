@@ -525,6 +525,18 @@ build against an unpublished one, pack the library and pass `-p:XRayPsdVersion=<
 
 ---
 
+## Addition: Computer Graphics Metafiles (CGM)
+
+Upstream has no extractor for CGM, so there are no goldens. `Extractors/CgmExtractor.cs` reads it through the
+**`X-Ray.Cgm`** NuGet package (curiosity-ai/x-ray-others, no dependencies): the file name as title, each line of
+text as a paragraph on the page of its picture, then the named layers and objects (name, tooltip, description) as a
+list. Links become `Uris`; the metafile's own name, description, version and fonts go into `Metadata.Additional`,
+because that name is usually the program that wrote the file. Nothing is rendered: a caller who wants the SVG uses
+X-Ray.Cgm. A binary CGM has no magic number, so `Mime.SniffMagic` asks `CgmDocument.IsCgm`, which checks that
+the element after the name is a metafile descriptor. The version is `XRayCgmVersion` in `XRay.Content.csproj`.
+
+---
+
 ## Deviation: formatted Excel cells
 
 Small, and unlike OCR it changes a default rather than adding an opt-in pass, so it is worth

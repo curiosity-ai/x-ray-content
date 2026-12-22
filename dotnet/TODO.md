@@ -951,6 +951,9 @@ counts their output as "rust failed, C# produced output".
       depth, EXIF, XMP/IPTC, channel/path names, slices, fonts, layer comps) as metadata. Never
       decodes pixels. `8BPS` sniffing and the `psd`/`psb` extensions route to it. See
       "Addition: Photoshop documents" in `../CLAUDE.md`.
+- [x] **CGM** (`Extractors/CgmExtractor.cs`), read through the **X-Ray.Cgm** package (pure managed, no
+      dependencies): text of each picture, named layers and objects as a list, links as URIs.
+- [ ] **Set `XRayCgmVersion`** to the first X-Ray.Cgm version published on nuget.org.
 - [ ] **Set `XRayPsdVersion`** (`src/XRay.Content/XRay.Content.csproj`) to the first X-Ray.Psd
       version published on nuget.org. Until then it is `0.1.0-local`, which restores only from a
       local feed, and the publishing pipeline cannot restore.
