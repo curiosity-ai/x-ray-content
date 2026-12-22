@@ -1202,6 +1202,8 @@ public sealed class HtmlWalker
         [0x9C] = 0x0153, [0x9E] = 0x017E, [0x9F] = 0x0178,
     };
 
+    internal static int ReplaceNumericReference(int code) => Html5NumericReplacements.GetValueOrDefault(code, code);
+
     private static string? DecodeNumericReference(string name, bool html5NumericTable = false)
     {
         string num = name[1..];

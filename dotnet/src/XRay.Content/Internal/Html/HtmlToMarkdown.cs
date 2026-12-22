@@ -92,7 +92,7 @@ internal static class HtmlToMarkdown
         ContentFilterConfig? filter = null)
     {
         html = NormalizeInput(html);
-        string prepared = StripHiddenElements(StripScriptAndStyleTags(html));
+        string prepared = StripHiddenElements(StripBogusComments(StripScriptAndStyleTags(html)));
         var root = HtmlDom.Parse(prepared, out bool flattened);
         if (structure is not null) structure.DepthLimitReached = flattened;
         if (filter is not null) DropFurniture(root, filter);
@@ -128,9 +128,13 @@ internal static class HtmlToMarkdown
         string front = ExtractFrontmatter(root);
         sb.Append(front);
 
-        var ctx = new Ctx { Structure = structure, Options = options ?? new HtmlConversionOptions() };
+        var ctx = new Ctx
+        {
+            Structure = structure, Options = options ?? new HtmlConversionOptions(), PlainText = plainText, BlockOutput = sb,
+        };
         foreach (var child in root.Children)
             WalkNode(child, sb, ctx);
+        structure?.EndLooseParagraph();
 
         if (plainText) return HtmlPlainText.Extract(root);
 
@@ -280,7 +284,7 @@ internal static class HtmlToMarkdown
     /// </summary>
     internal static string CanonicalizeText(string value)
     {
-        string decoded = HtmlWalker.DecodeEntitiesFull(value, true);
+        string decoded = HtmlReferences.Text(value);
         int i = decoded.AsSpan().IndexOfAny("&<>\u00a0");
         if (i < 0) return decoded;
         var sb = new StringBuilder(decoded.Length + 8);
@@ -301,7 +305,7 @@ internal static class HtmlToMarkdown
 
     internal static string CanonicalizeAttrValue(string value)
     {
-        string decoded = HtmlWalker.DecodeEntitiesFull(value, true);
+        string decoded = HtmlReferences.Attribute(value);
         int i = decoded.AsSpan().IndexOfAny("&<>\"\u00a0");
         if (i < 0) return decoded;
         var sb = new StringBuilder(decoded.Length + 8);
@@ -469,6 +473,47 @@ internal static class HtmlToMarkdown
     /// quoted value that happens to contain the word (a category link titled "…with hidden
     /// wikidata") takes its element with it.
     /// </summary>
+    /// <summary>
+    /// Takes out what HTML reads as a comment though it is not written as one: an XML declaration or another
+    /// <c>&lt;?…&gt;</c>, a <c>&lt;!…&gt;</c> that is no doctype, and an end tag without a name (<c>strip_bogus_comments</c>).
+    /// </summary>
+    internal static string StripBogusComments(string html)
+    {
+        StringBuilder? output = null;
+        int last = 0, idx = 0, n = html.Length;
+        while (idx < n && (idx = html.IndexOf('<', idx)) >= 0 && idx + 1 < n)
+        {
+            Cancel.ThrowIfRequested();
+            char next = html[idx + 1];
+            var rest = html.AsSpan(idx + 2);
+            if (next == '!' && rest.StartsWith("--"))
+            {
+                int end = html.IndexOf("-->", idx + 4, StringComparison.Ordinal);
+                idx = end < 0 ? n : end + 3;
+            }
+            else if (next == '!' && rest.StartsWith("[CDATA["))
+            {
+                int end = html.IndexOf("]]>", idx + 9, StringComparison.Ordinal);
+                idx = end < 0 ? n : end + 3;
+            }
+            else if (next == '?' || next == '!' && !rest.StartsWith("DOCTYPE", StringComparison.OrdinalIgnoreCase)
+                || next == '/' && (rest.Length == 0 || !char.IsAsciiLetter(rest[0])))
+            {
+                int end = html.IndexOf('>', idx + 1);
+                (output ??= new StringBuilder(n)).Append(html, last, idx - last);
+                last = idx = end < 0 ? n : end + 1;
+            }
+            else if (char.IsAsciiLetter(next))
+            {
+                int end = FindTagEndQuoted(html, idx + 1);
+                if (end < 0) break;
+                idx = end;
+            }
+            else idx++;
+        }
+        return output is null ? html : output.Append(html, last, n - last).ToString();
+    }
+
     internal static string StripHiddenElements(string html)
     {
         if (html.IndexOf('<') < 0) return html;
@@ -694,6 +739,20 @@ internal static class HtmlToMarkdown
         public int InlineDepth { get; init; }
         public bool InStrong { get; init; }
         public bool InLink { get; init; }
+        /// <summary>Inside <c>&lt;pre&gt;</c>, where line breaks are text.</summary>
+        public bool InCodeBlock { get; init; }
+        /// <summary>Inside a cell of a table written as a list of its rows.</summary>
+        public bool InLayoutCell { get; init; }
+        /// <summary>A table directly in this cell is written as a table, because it is moved out of the cell.</summary>
+        public bool AllowNestedTable { get; init; }
+        /// <summary>The cell is read for the document structure rather than for the output.</summary>
+        public bool CaptureCellText { get; init; }
+        /// <summary>The caller asked for plain text, so a cell's text carries no markup.</summary>
+        public bool PlainText { get; init; }
+        /// <summary>The buffer the enclosing block writes to; inline elements write to one of their own.</summary>
+        public StringBuilder? BlockOutput { get; init; }
+        /// <summary>Whether the document has written any text yet: white space before the first is nothing.</summary>
+        public TextState State { get; init; } = new();
         public bool MeasureWidthOnly { get; init; }
         // When set, every <table> handled contributes a 2D cell grid to this sink (mirrors the
         // crate's structure collector `push_table_data`): nested tables are emitted before their
@@ -706,6 +765,8 @@ internal static class HtmlToMarkdown
         // which is how a node's text comes to be the markdown that block produced.
         public HtmlStructureCollector? Structure { get; init; }
     }
+
+    internal sealed class TextState { public bool Written; }
 
     // ── table grid emission (structure collector) ────────────────────────────
     /// <summary>
@@ -739,7 +800,8 @@ internal static class HtmlToMarkdown
             foreach (var cell in CollectTableCells(row))
             {
                 var (colspan, rowspan) = GetColspanRowspan(cell);
-                cells.Add(new GridCellSpan(RenderCellForGrid(cell, ctx), colspan, rowspan, cell.Tag == "th"));
+                string content = ctx.PlainText ? CaptureText(cell, ctx) : RenderCellForGrid(cell, ctx);
+                cells.Add(new GridCellSpan(content, colspan, rowspan, cell.Tag == "th"));
             }
             rows.Add(cells);
         }
@@ -760,6 +822,17 @@ internal static class HtmlToMarkdown
     }
 
     private readonly record struct GridCellSpan(string Content, int ColSpan, int RowSpan, bool IsHeader);
+
+    /// <summary>What a cell or a caption says, without markup (<c>collect_grid_cell</c>).</summary>
+    private static string CaptureText(HNode cell, Ctx ctx)
+    {
+        var scratch = new HtmlStructureCollector();
+        var capture = scratch.BeginCapture(HtmlStructureCollector.CaptureKind.Paragraph);
+        var buf = new StringBuilder();
+        var cctx = ctx with { InTableCell = true, CaptureCellText = true, Structure = scratch, ImageEmit = null, TableEmit = null };
+        foreach (var c in cell.Children) WalkNode(c, buf, cctx);
+        return scratch.EndCapture(capture).Text;
+    }
 
     // Cell content for the grid: walk children under in-cell context, normalize (keep newlines),
     // trim. Mirrors collect_grid_row's `normalize_whitespace(walk_node(children)).trim()`.
@@ -895,6 +968,7 @@ internal static class HtmlToMarkdown
         if (node.IsComment) return;
         if (node.Tag is null)
         {
+            SeparateFromBlock(node, output, ctx);
             ProcessTextNode(node, output, ctx);
             return;
         }
@@ -911,6 +985,143 @@ internal static class HtmlToMarkdown
         // hidden attribute stripping (strip_hidden_elements runs pre-parse in Rust)
         if (node.Attr("hidden") is not null) return;
 
+        SeparateFromBlock(node, output, ctx);
+        if (ctx.Structure is not { } structure) { Dispatch(tag, node, output, ctx); return; }
+
+        // structure_capture.rs::begin_element / finish_element
+        bool endsLoose = !ctx.ConvertAsInline && IsBlockElement(tag);
+        if (endsLoose) structure.EndLooseParagraph();
+        else BeginLooseParagraph(ctx);
+        var suspended = tag is "ul" or "ol" ? structure.SuspendListItems() : null;
+        HtmlStructureCollector.Capture? block = tag switch
+        {
+            "p" when !ctx.InTableCell && !ctx.InListItem && !ctx.ConvertAsInline => structure.BeginCapture(HtmlStructureCollector.CaptureKind.Paragraph),
+            "h1" or "h2" or "h3" or "h4" or "h5" or "h6" when !ctx.InTableCell => structure.BeginCapture(HtmlStructureCollector.CaptureKind.Heading),
+            "li" when !ctx.InTableCell => structure.BeginCapture(HtmlStructureCollector.CaptureKind.ListItem),
+            _ => null,
+        };
+        int? annotation = AnnotationOf(node) is { } kind ? structure.BeginElement(kind) : null;
+
+        Dispatch(tag, node, output, ctx);
+
+        if (annotation is { } token) structure.EndElement(token);
+        if (suspended is not null) foreach (var capture in suspended) capture.Suspended = false;
+        if (block is not null)
+        {
+            var (text, annotations) = structure.EndCapture(block);
+            switch (block.Kind)
+            {
+                case HtmlStructureCollector.CaptureKind.Heading:
+                    if (text.Length > 0) structure.PushHeading((byte)(tag[1] - '0'), text, annotations);
+                    break;
+                case HtmlStructureCollector.CaptureKind.ListItem: structure.PushListItem(text, annotations); break;
+                default: structure.PushParagraph(text, annotations); break;
+            }
+        }
+        if (endsLoose) structure.EndLooseParagraph();
+    }
+
+    private static void BeginLooseParagraph(Ctx ctx)
+    {
+        if (!ctx.InTableCell && !ctx.InCodeBlock && !ctx.ConvertAsInline) ctx.Structure?.BeginLooseParagraph();
+    }
+
+    /// <summary>The inline markup an element stands for (<c>structure_text.rs::annotation_kind_for_tag</c>).</summary>
+    private static AnnotationKind? AnnotationOf(HNode node) => node.Tag switch
+    {
+        "strong" or "b" => new() { Which = AnnotationKind.Tag.Bold },
+        "em" or "i" => new() { Which = AnnotationKind.Tag.Italic },
+        "u" or "ins" => new() { Which = AnnotationKind.Tag.Underline },
+        "s" or "del" or "strike" => new() { Which = AnnotationKind.Tag.Strikethrough },
+        "code" or "kbd" or "samp" => new() { Which = AnnotationKind.Tag.Code },
+        "sub" => new() { Which = AnnotationKind.Tag.Subscript },
+        "sup" => new() { Which = AnnotationKind.Tag.Superscript },
+        "mark" => new() { Which = AnnotationKind.Tag.Highlight },
+        "a" => new()
+        {
+            Which = AnnotationKind.Tag.Link,
+            Url = DecodedAttr(node, "href") ?? "",
+            Title = DecodedAttr(node, "title"),
+        },
+        _ => null,
+    };
+
+    /// <summary>Elements that start a block (<c>utility/escaping/block.rs::is_block_level_name</c>).</summary>
+    private static bool IsBlockElement(string? tag) => tag is
+        "address" or "article" or "aside" or "blockquote" or "canvas" or "center" or "dd" or "details" or "dialog"
+        or "div" or "dl" or "dt" or "fieldset" or "figcaption" or "figure" or "footer" or "form"
+        or "h1" or "h2" or "h3" or "h4" or "h5" or "h6" or "header" or "hgroup" or "hr" or "legend" or "li" or "main"
+        or "menu" or "nav" or "ol" or "p" or "pre" or "search" or "section" or "summary" or "table" or "tfoot" or "ul";
+
+    // ── text beside blocks (converter/main/block_boundary.rs) ────────────────
+    /// <summary>Keeps the words of a block apart from what stands beside it where no line break does.</summary>
+    private static void SeparateFromBlock(HNode node, StringBuilder output, Ctx ctx)
+    {
+        if (output.Length == 0 || ctx.InCode) return;
+        if (ctx.ConvertAsInline && !ctx.InTableCell)
+        {
+            if (char.IsWhiteSpace(output[^1])) return;
+            if (!StartsWithBlock(node, ctx.InLink) && !(IsInlineContent(node) && PreviousContentBlock(node, ctx.InLink) is not null)) return;
+            output.Append(' ');
+            AppendSemantic(" ", ctx);
+            return;
+        }
+        if (ctx.InTableCell)
+        {
+            if (node.Tag == "br" || !IsInlineContent(node)) return;
+            if (node.Tag is null && node.Text.Length > 0 && char.IsWhiteSpace(node.Text[0])) return;
+            if (PreviousContentBlock(node, false) is not { } block || block == "table") return;
+            while (output.Length > 0 && output[^1] is ' ' or '\t' or '\n') output.Length--;
+            EmitTableCellBreak(output, ctx);
+            return;
+        }
+        if (!ctx.InListItem && !ctx.InList && output.Length >= 2 && output[^1] == '\n' && output[^2] != '\n'
+            && IsInlineContent(node) && PreviousContentBlock(node, false) is not null)
+            output.Append('\n');
+    }
+
+    private static bool IsInlineContent(HNode node) =>
+        !node.IsComment && (node.Tag is null ? !string.IsNullOrWhiteSpace(node.Text) : IsInlineElement(node.Tag));
+
+    /// <summary>Whether the first content of a node, inside the inline elements around it, is a block.</summary>
+    private static bool StartsWithBlock(HNode node, bool intoCode)
+    {
+        for (var at = node; at is not null; at = at.Children.Find(c => !c.IsComment && (c.Tag is not null || !string.IsNullOrWhiteSpace(c.Text))))
+        {
+            if (IsBlockElement(at.Tag)) return true;
+            if (at.Tag is "code" or "kbd" or "samp" && !intoCode) return false;
+        }
+        return false;
+    }
+
+    /// <summary>The block that directly precedes a node's content, looking into inline elements; null after text.</summary>
+    private static string? PreviousContentBlock(HNode node, bool intoCode)
+    {
+        if (node.Parent is not { } parent) return null;
+        var siblings = parent.Children;
+        int i = node.Index - 1;
+        while (i >= 0)
+        {
+            var s = siblings[i--];
+            if (s.IsComment || s.Tag is null && string.IsNullOrWhiteSpace(s.Text)) continue;
+            if (IsBlockElement(s.Tag)) return s.Tag;
+            if (s.Tag is null || !IsInlineElement(s.Tag) || s.Children.Count == 0) return null;
+            if (s.Tag is "code" or "kbd" or "samp" && !intoCode) return null;
+            siblings = s.Children;
+            i = siblings.Count - 1;
+        }
+        return null;
+    }
+
+    private static void AppendSemantic(string text, Ctx ctx)
+    {
+        if (ctx.Structure is not { } structure) return;
+        if (ctx.InHeading && !ctx.InCode) structure.AppendHeadingText(text);
+        else structure.AppendText(text);
+    }
+
+    private static void Dispatch(string tag, HNode node, StringBuilder output, Ctx ctx)
+    {
         switch (tag)
         {
             case "h1": case "h2": case "h3": case "h4": case "h5": case "h6":
@@ -1132,114 +1343,165 @@ internal static class HtmlToMarkdown
     }
 
     // ── text node (converter/text_node.rs, Normalized whitespace mode, no escaping) ─
+    private static bool IsCollapsible(char c) => c is ' ' or '\t' or '\n' or '\r';
+
+    private static bool SpaceIsOwed(StringBuilder output) => output.Length == 0 || output[^1] is not (' ' or '\n');
+
+    /// <summary>Only white space, a form feed apart, which is a character of the text.</summary>
+    private static bool IsBlankText(string text)
+    {
+        foreach (char c in text) if (!char.IsWhiteSpace(c) || c == '\f') return false;
+        return true;
+    }
+
     private static void ProcessTextNode(HNode node, StringBuilder output, Ctx ctx)
     {
-        string text = HtmlWalker.DecodeEntitiesFull(node.Text, node.CanonicalAttrs);
+        string text = HtmlReferences.Text(node.Text);
         if (text.Length == 0) return;
+        if (!ctx.InCode && text.Contains('\r')) text = text.Replace("\r\n", "\n").Replace('\r', '\n');
 
-        bool hadNewlines = text.Contains('\n');
-
-        if (text.Trim().Length == 0)
+        bool fresh = !ctx.State.Written && !ctx.ConvertAsInline && !ctx.InTableCell && !ctx.InListItem;
+        if (IsBlankText(text))
         {
-            if (ctx.InCode) { output.Append(text); return; }
-
-            if (hadNewlines)
-            {
-                if (output.Length == 0) return;
-                if (!EndsWith(output, "\n\n"))
-                {
-                    string? nextTag = NextSiblingTag(node);
-                    if (nextTag is not null && IsInlineElement(nextTag))
-                    {
-                        if (!EndsWith(output, " ") && !EndsWith(output, "\n")) output.Append(' ');
-                    }
-                }
-                return;
-            }
-
-            if (PrevSiblingIsInlineTag(node) && NextSiblingIsInlineTag(node))
-            {
-                if (HasMoreThanOneChar(text))
-                {
-                    if (!EndsWith(output, " ")) output.Append(' ');
-                }
-                else output.Append(text);
-            }
-            else output.Append(text);
+            int start = output.Length;
+            EmitWhitespace(node, text, output, ctx, fresh);
+            if (output.Length > start) AppendSemantic(output.ToString(start, output.Length - start), ctx);
             return;
         }
 
-        string processed;
+        BeginLooseParagraph(ctx);
+        string semantic, written;
         if (ctx.InCode)
         {
-            processed = text;
+            semantic = written = ctx.InCodeBlock ? text : text.Replace('\n', ' ').Replace('\r', ' ');
         }
         else if (ctx.InTableCell)
         {
-            // A table cell cannot hold a hard line break, so unlike the block-level
-            // normalizer this folds `\n` and `\r` into the run before collapsing.
-            string normalized = NormalizeCellWhitespace(text);
-            processed = EscapeCellText(normalized);
+            semantic = NormalizeCellWhitespace(text);
+            if (semantic.StartsWith(' ') && !SpaceIsOwed(output)) semantic = semantic[1..];
+            written = semantic.Replace("|", "\\|");
+            if (ctx.InStrong) written = written.Replace("*", "\\*");
         }
-        else
-        {
-            bool hasDoubleNewline = text.Contains("\n\n");
-            bool hasTrailingSingleNewline = text.EndsWith('\n') && !text.EndsWith("\n\n");
+        else semantic = written = ProcessNormalized(node, text, output, ctx, fresh);
 
-            string normalized = NormalizeWhitespaceKeepNewlines(text);
-            var (prefix, suffix, core) = Chomp(normalized);
-
-            bool skipPrefix = EndsWith(output, "\n\n")
-                || EndsWith(output, "* ")
-                || EndsWith(output, "- ")
-                || EndsWith(output, ". ")
-                || EndsWith(output, "] ")
-                || (EndsWith(output, "\n") && prefix == " ")
-                || (EndsWith(output, " ") && prefix == " " && !PrevSiblingIsInlineTag(node));
-
-            var final = new StringBuilder();
-            if (!skipPrefix && prefix.Length > 0) final.Append(prefix);
-            final.Append(core); // no escaping with default options
-            if (suffix.Length > 0) final.Append(suffix);
-            else if (hasTrailingSingleNewline)
-            {
-                int safeStart = Math.Min(ctx.BlockContentStart, output.Length);
-                bool atParagraphBreak = EndsWithAt(output, safeStart, "\n\n");
-                if (!atParagraphBreak)
-                {
-                    if (hasDoubleNewline) final.Append('\n');
-                    else
-                    {
-                        string? nextTag = NextSiblingTag(node);
-                        if (nextTag == "span") { }
-                        else if (ctx.InlineDepth > 0 || ctx.ConvertAsInline || ctx.InParagraph) final.Append(' ');
-                        else final.Append('\n');
-                    }
-                }
-            }
-            processed = final.ToString();
-        }
-
-        if (ctx.InListItem && processed.Contains("\n\n"))
-        {
-            string indent = new string(' ', 4 * ctx.ListDepth);
-            bool first = true;
-            foreach (var part in processed.Split("\n\n"))
-            {
-                if (!first) { output.Append("\n\n"); output.Append(indent); }
-                first = false;
-                output.Append(part.Trim());
-            }
-        }
-        else output.Append(processed);
+        if (!ctx.MeasureWidthOnly) ctx.State.Written = true;
+        EmitRunningText(written, output, ctx);
+        AppendSemantic(semantic, ctx);
     }
 
-    // did the current block (starting at blockStart) end with pattern?
-    private static bool EndsWithAt(StringBuilder sb, int blockStart, string pattern)
+    /// <summary>The indentation of a source line is not text (<c>text.rs::normalize_block_whitespace</c>).</summary>
+    private static string DropLineIndents(string text) => text.Replace("\n ", "\n");
+
+    private static void EmitRunningText(string text, StringBuilder output, Ctx ctx)
     {
-        int len = sb.Length - blockStart;
-        if (len < pattern.Length) return false;
-        return EndsWith(sb, pattern);
+        if (!ctx.InListItem || ctx.InCode || ctx.InTableCell) { output.Append(text); return; }
+        IndentListLine(output, ctx);
+        if (!text.Contains('\n')) { output.Append(text); return; }
+        if (!text.Contains("\n\n"))
+        {
+            for (int at = 0; at < text.Length;)
+            {
+                int end = text.IndexOf('\n', at);
+                end = end < 0 ? text.Length : end + 1;
+                output.Append(text, at, end - at);
+                at = end;
+                if (at < text.Length) IndentListLine(output, ctx);
+            }
+            return;
+        }
+        var parts = text.Split("\n\n");
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (i > 0) output.Append("\n\n").Append(' ', 4 * ctx.ListDepth);
+            string part = parts[i];
+            if (i > 0) part = part.TrimStart();
+            if (i < parts.Length - 1) part = part.TrimEnd();
+            output.Append(part);
+        }
+    }
+
+    /// <summary>A line of a list item starts at the column of the item's content (<c>indent_list_item_line_start</c>).</summary>
+    private static void IndentListLine(StringBuilder output, Ctx ctx)
+    {
+        if (!ctx.ConvertAsInline && EndsWith(output, "\n") && !EndsWith(output, "\n\n")) output.Append(' ', ctx.ListIndentColumns);
+    }
+
+    private static void EmitWhitespace(HNode node, string text, StringBuilder output, Ctx ctx, bool fresh)
+    {
+        if (ctx.InCode) { output.Append(text); return; }
+        bool own = ReferenceEquals(output, ctx.BlockOutput);
+        if (ctx.InParagraph && own && output.Length == ctx.BlockContentStart) return;
+
+        bool newline = text.Contains('\n');
+        string? next = NextSiblingTag(node);
+        if (next == "img" && PrevSiblingTag(node) == "img") { output.Append(newline ? '\n' : ' '); return; }
+        if (fresh) return;
+
+        if (newline)
+        {
+            if (output.Length == 0)
+            {
+                if (ctx.State.Written && ctx.InlineDepth > 0) output.Append(' ');
+                return;
+            }
+            if (EndsWith(output, "\n\n") || next is not null && !IsInlineElement(next)) return;
+            if ((next is not null || SpaceFollowsEnclosing(node)) && SpaceIsOwed(output)) output.Append(' ');
+        }
+        else if (text.AsSpan().ContainsAnyExcept(" \t\r"))
+            output.Append(SpaceIsOwed(output) ? text : text.TrimStart(' ', '\t', '\r'));
+        else if (!(own && (output.Length == 0 || output[^1] == '\n')) && !EndsWith(output, " ") && !EndsWith(output, "  \n"))
+            output.Append(' ');
+    }
+
+    /// <summary>Whether inline content follows the inline elements a node ends (<c>newline_span_needs_separating_space</c>).</summary>
+    private static bool SpaceFollowsEnclosing(HNode node)
+    {
+        for (var at = node.Parent; at is { Tag: { } tag, Parent: { } parent } && IsInlineElement(tag); at = parent)
+            for (int i = at.Index + 1; i < parent.Children.Count; i++)
+            {
+                var s = parent.Children[i];
+                if (s.IsComment || s.Tag is null && string.IsNullOrWhiteSpace(s.Text)) continue;
+                return s.Tag is null || IsInlineElement(s.Tag);
+            }
+        return false;
+    }
+
+    /// <summary>Whether a <c>br</c> comes next once the elements a node ends are closed.</summary>
+    private static bool BreakFollowsEnclosing(HNode node)
+    {
+        for (var at = node.Parent; at is { Parent: { } parent }; at = parent)
+            for (int i = at.Index + 1; i < parent.Children.Count; i++)
+            {
+                var s = parent.Children[i];
+                if (s.IsComment || s.Tag is null && string.IsNullOrWhiteSpace(s.Text)) continue;
+                return s.Tag == "br";
+            }
+        return false;
+    }
+
+    private static string ProcessNormalized(HNode node, string text, StringBuilder output, Ctx ctx, bool fresh)
+    {
+        bool blankLine = text.EndsWith("\n\n", StringComparison.Ordinal);
+        var final = new StringBuilder(text.Length + 2);
+        if (char.IsWhiteSpace(text[0]) && text[0] != '\f' && !fresh && SpaceIsOwed(output)) final.Append(' ');
+        final.Append(DropLineIndents(NormalizeWhitespaceKeepNewlines(text.Trim())));
+
+        if (blankLine) final.Append("\n\n");
+        else if (text[^1] is ' ' or '\t' || IsUnicodeSpace(text[^1])) final.Append(' ');
+        else if (text[^1] == '\n')
+        {
+            if (output.Length - Math.Min(ctx.BlockContentStart, output.Length) >= 2 && EndsWith(output, "\n\n")) { }
+            else if (text.Contains("\n\n", StringComparison.Ordinal)) final.Append('\n');
+            else
+            {
+                bool running = ctx.InlineDepth > 0 || ctx.ConvertAsInline || ctx.InParagraph;
+                string? next = NextSiblingTag(node);
+                if (next == "br") { }
+                else if (running || next is not null && IsInlineElement(next)) final.Append(' ');
+                else if (next is not null || !BreakFollowsEnclosing(node)) final.Append('\n');
+            }
+        }
+        return final.ToString();
     }
 
     // ── heading (block/heading.rs) ────────────────────────────────────────────
@@ -1256,6 +1518,8 @@ internal static class HtmlToMarkdown
             output.Append("\n\n");
         }
 
+        if (ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+
         var text = new StringBuilder();
         var hctx = ctx with { InHeading = true, ConvertAsInline = true };
         foreach (var c in node.Children) WalkNode(c, text, hctx);
@@ -1264,9 +1528,6 @@ internal static class HtmlToMarkdown
         if (trimmed.Length == 0) return;
         string normalized = NormalizeHeadingText(trimmed);
         PushHeading(output, ctx, level, normalized);
-
-        // A heading in a table cell is part of the cell's content, not a heading of the document.
-        if (!ctx.InTableCell) ctx.Structure?.PushHeading((byte)level, normalized);
     }
 
     private static string NormalizeHeadingText(string text)
@@ -1297,7 +1558,7 @@ internal static class HtmlToMarkdown
         if (ctx.ConvertAsInline) { output.Append(text); return; }
         if (ctx.InTableCell)
         {
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output);
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
             output.Append(text);
             return;
         }
@@ -1341,7 +1602,7 @@ internal static class HtmlToMarkdown
 
         if (isTableContinuation)
         {
-            EmitTableCellBreak(output);
+            EmitTableCellBreak(output, ctx);
         }
         else if (isListContinuation)
         {
@@ -1356,7 +1617,7 @@ internal static class HtmlToMarkdown
             output.Append("\n\n");
         }
 
-        var pctx = ctx with { InParagraph = true, BlockContentStart = output.Length };
+        var pctx = ctx with { InParagraph = true, BlockContentStart = output.Length, BlockOutput = output };
 
         var children = node.Children;
         for (int i = 0; i < children.Count; i++)
@@ -1372,9 +1633,6 @@ internal static class HtmlToMarkdown
         bool hasContent = output.Length > contentStart;
         if (hasContent && !ctx.ConvertAsInline && !ctx.InTableCell)
             output.Append("\n\n");
-
-        if (hasContent && !ctx.InTableCell && !ctx.InListItem && !ctx.ConvertAsInline)
-            ctx.Structure?.PushParagraph(output.ToString(contentStart, output.Length - contentStart).Trim());
     }
 
     private static bool IsEmptyInlineElement(HNode n) =>
@@ -1395,7 +1653,7 @@ internal static class HtmlToMarkdown
 
         if (isTableContinuation)
         {
-            EmitTableCellBreak(output);
+            EmitTableCellBreak(output, ctx);
         }
         else if (isListContinuation)
         {
@@ -1408,7 +1666,7 @@ internal static class HtmlToMarkdown
             output.Append("\n\n");
         }
 
-        WalkChildren(node, output, ctx);
+        WalkChildren(node, output, ctx with { BlockContentStart = output.Length, BlockOutput = output });
 
         bool hasContent = output.Length > contentStart;
         if (!hasContent) return;
@@ -1681,10 +1939,15 @@ internal static class HtmlToMarkdown
     }
 
     // ── link (handlers/link.rs) ──────────────────────────────────────────────
+    /// <summary>An attribute's value with its character references resolved (<c>utility/attributes.rs::decoded_attribute</c>).</summary>
+    private static string? DecodedAttr(HNode node, string name) => node.Attr(name) is { } value ? HtmlReferences.Attribute(value) : null;
+
+    private static string? TitleOf(HNode node) => DecodedAttr(node, "title") is { Length: > 0 } title ? title : null;
+
     private static void HandleLink(HNode node, StringBuilder output, Ctx ctx)
     {
         string? hrefRaw = node.Attr("href");
-        string? title = node.Attr("title");
+        string? title = TitleOf(node);
 
         if (hrefRaw is null)
         {
@@ -1692,7 +1955,7 @@ internal static class HtmlToMarkdown
             return;
         }
 
-        string href = SanitizeMarkdownUrl(HtmlWalker.DecodeEntitiesFull(hrefRaw));
+        string href = SanitizeMarkdownUrl(HtmlReferences.Attribute(hrefRaw));
 
         if (ctx.InLink) { WalkChildren(node, output, ctx); return; }
 
@@ -1791,7 +2054,7 @@ internal static class HtmlToMarkdown
     private static bool IsEmptyTextWrapper(HNode node, int depth)
     {
         if (node.IsComment) return true;
-        if (node.Tag is null) return HtmlWalker.DecodeEntitiesFull(node.Text, node.CanonicalAttrs).Trim().Length == 0;
+        if (node.Tag is null) return HtmlReferences.Text(node.Text).Trim().Length == 0;
         return depth < 32
             && (node.Tag is "span" or "b" or "strong" or "em" or "mark" or "del" or "s" or "strike" or "ins" or "u" or "small"
                     or "sub" or "sup" or "code" or "kbd" or "samp"
@@ -1914,7 +2177,7 @@ internal static class HtmlToMarkdown
         {
             var n = stack.Pop();
             if (n.IsComment) continue;
-            if (n.Tag is null) { text.Append(HtmlWalker.DecodeEntitiesFull(n.Text, n.CanonicalAttrs)); continue; }
+            if (n.Tag is null) { text.Append(HtmlReferences.Text(n.Text)); continue; }
             if (BlockLevelForLabel.Contains(n.Tag)) { sawBlock = true; continue; }
             for (int i = n.Children.Count - 1; i >= 0; i--) stack.Push(n.Children[i]);
         }
@@ -1980,8 +2243,12 @@ internal static class HtmlToMarkdown
     /// </summary>
     private static void HandleMath(HNode node, StringBuilder output, Ctx ctx)
     {
-        string textContent = CollectRawText(node).Trim();
+        string textContent = MathText(node);
         if (textContent.Length == 0) return;
+
+        // Inside a text, the formula's characters stay in it; one that stands alone is recovered from the source.
+        if (ctx.Structure is { } structure && (ctx.InParagraph || ctx.InHeading || ctx.InListItem || ctx.InTableCell || structure.HasActiveCaptureWithContent))
+            AppendSemantic(textContent, ctx);
 
         bool isDisplayBlock = node.Attr("display") == "block";
         bool separated = isDisplayBlock && !ctx.InParagraph && !ctx.ConvertAsInline;
@@ -1989,6 +2256,73 @@ internal static class HtmlToMarkdown
         if (separated) output.Append("\n\n");
         output.Append("<!-- MathML: ").Append(SerializeElement(node)).Append(" --> ").Append(textContent);
         if (separated) output.Append("\n\n");
+    }
+
+    /// <summary>
+    /// What a formula says on one line (<c>utility/math.rs::text_content</c>): the source's line breaks separate
+    /// nothing, a fraction is <c>a/b</c>, a power <c>x^2</c>, with brackets around an operand of several parts, and
+    /// <c>semantics</c> gives its presentation, not its annotations.
+    /// </summary>
+    private static string MathText(HNode math)
+    {
+        var sb = new StringBuilder();
+        var steps = new Stack<(HNode? Node, string Mark, bool InMath)>();
+        steps.Push((math, "", true));
+        while (steps.TryPop(out var step))
+        {
+            if (step.Node is not { } node) { sb.Append(step.Mark); continue; }
+            if (node.IsComment) continue;
+            if (node.Tag is not { } tag) { AppendWords(sb, HtmlReferences.Text(node.Text)); continue; }
+
+            bool inMath = step.InMath || tag == "math";
+            if (inMath && IsMathToken(tag)) { AppendWords(sb, TextContent(node)); continue; }
+            var elements = node.Children.FindAll(c => c.Tag is not null);
+            if (inMath && tag is "mfrac" or "msup" && elements.Count == 2
+                && !node.Children.Exists(c => !c.IsComment && c.Tag is null && HtmlReferences.Text(c.Text).AsSpan().Trim().Length > 0))
+            {
+                Operand(elements[1]);
+                steps.Push((null, tag == "mfrac" ? "/" : "^", true));
+                Operand(elements[0]);
+                continue;
+            }
+            if (inMath && tag == "semantics")
+            {
+                if (elements.Count > 0) steps.Push((elements[0], "", inMath));
+                continue;
+            }
+            bool html = tag == "annotation-xml" && node.Attr("encoding")?.ToLowerInvariant() is "text/html" or "application/xhtml+xml";
+            for (int i = node.Children.Count - 1; i >= 0; i--) steps.Push((node.Children[i], "", inMath && !html));
+        }
+        return sb.ToString().Trim();
+
+        void Operand(HNode node)
+        {
+            bool atomic = node.Tag is { } tag && IsMathToken(tag) && IsAtomic(TextContent(node).Trim());
+            if (!atomic) steps.Push((null, ")", true));
+            steps.Push((node, "", true));
+            if (!atomic) steps.Push((null, "(", true));
+        }
+    }
+
+    private static bool IsMathToken(string tag) => tag is "mi" or "mo" or "mn" or "mtext" or "ms";
+
+    /// <summary>One letter or digit, or a number.</summary>
+    private static bool IsAtomic(string token)
+    {
+        if (token.Length == 0) return false;
+        if (new System.Globalization.StringInfo(token).LengthInTextElements == 1 && token.EnumerateRunes().All(Rune.IsLetterOrDigit)) return true;
+        return token.Any(char.IsAsciiDigit) && token.All(c => char.IsAsciiDigit(c) || c == '.') && token.Count(c => c == '.') <= 1;
+    }
+
+    private static void AppendWords(StringBuilder sb, string text)
+    {
+        bool first = true;
+        foreach (string word in text.Split((char[])[' ', '\t', '\n', '\r', '\f'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!first) sb.Append(' ');
+            sb.Append(word);
+            first = false;
+        }
     }
 
     /// <summary>
@@ -2002,7 +2336,7 @@ internal static class HtmlToMarkdown
         string trimmed = content.ToString().Trim();
         if (trimmed.Length == 0) return;
         output.Append(trimmed);
-        string title = (node.Attr("title") ?? "").Trim();
+        string title = (DecodedAttr(node, "title") ?? "").Trim();
         if (title.Length > 0) output.Append(" (").Append(title).Append(')');
     }
 
@@ -2187,22 +2521,6 @@ internal static class HtmlToMarkdown
     }
 
     /// <summary>The concatenated text of a node's descendants, entity references resolved.</summary>
-    private static string CollectRawText(HNode node)
-    {
-        var sb = new StringBuilder();
-        void Walk(HNode n)
-        {
-            foreach (var c in n.Children)
-            {
-                if (c.IsComment) continue;
-                if (c.Tag is null) sb.Append(HtmlWalker.DecodeEntitiesFull(c.Text, c.CanonicalAttrs));
-                else Walk(c);
-            }
-        }
-        Walk(node);
-        return sb.ToString();
-    }
-
     /// <summary>
     /// Re-escape a serialized text node: `&amp;`, a no-break space, `&lt;` and `&gt;` are written
     /// back as references, everything else verbatim. Quotes are left alone.
@@ -2244,7 +2562,7 @@ internal static class HtmlToMarkdown
         // re-escaped: the four characters that would otherwise change the markup's shape go
         // back out as references, so `&#x3E;` and a literal `>` both serialize as `&gt;`.
         if (node.Tag is null)
-            return node.IsComment ? "" : EscapeSerializedText(HtmlWalker.DecodeEntitiesFull(node.Text, node.CanonicalAttrs));
+            return node.IsComment ? "" : EscapeSerializedText(HtmlReferences.Text(node.Text));
 
         var sb = new StringBuilder(256);
         sb.Append('<').Append(node.Tag);
@@ -2270,13 +2588,47 @@ internal static class HtmlToMarkdown
     }
 
     // ── image (handlers/image.rs) ────────────────────────────────────────────
+    private static readonly string[] LazySources = ["data-src", "data-lazy-src", "data-original"];
+
+    /// <summary>
+    /// The address of a picture: its <c>src</c>, or, when that is missing or a placeholder, one of the attributes a
+    /// script loads it from (<c>handlers/image.rs::resolve_effective_src</c>).
+    /// </summary>
+    private static string ImageSource(HNode node, Ctx ctx)
+    {
+        string src = DecodedAttr(node, "src") ?? "";
+        bool skipInline = ctx.Options.InlineDataMedia != InlineDataMedia.Keep;
+        if (src.AsSpan().Trim().Length > 0 && !IsInlineData(src)) return src;
+        return (skipInline ? FallbackSource(node, true) : null) ?? (FallbackSource(node, false) ?? src);
+    }
+
+    private static string? FallbackSource(HNode node, bool skipInline)
+    {
+        foreach (string name in LazySources)
+            if (DecodedAttr(node, name) is { } value && Usable(value.Trim())) return value.Trim();
+        foreach (string name in (string[])["data-srcset", "srcset"])
+            if (DecodedAttr(node, name)?.Trim() is { Length: > 0 } set)
+            {
+                int end = 0;
+                while (end < set.Length && !char.IsWhiteSpace(set[end])) end++;
+                string first = set[..end].TrimEnd(',');
+                if (Usable(first)) return first;
+            }
+        return null;
+
+        bool Usable(string value) => value.Length > 0 && !(skipInline && IsInlineData(value));
+    }
+
+    private static bool IsInlineData(string address) => address.AsSpan().TrimStart().StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+
     private static void HandleImg(HNode node, StringBuilder output, Ctx ctx)
     {
-        string src = SanitizeMarkdownUrl(node.Attr("src") ?? "");
-        string alt = node.Attr("alt") ?? "";
-        string? title = node.Attr("title");
+        string source = ImageSource(node, ctx);
+        string src = source.AsSpan().Trim().Length == 0 ? "" : SanitizeMarkdownUrl(source);
+        string alt = DecodedAttr(node, "alt") ?? "";
+        string? title = TitleOf(node);
 
-        var inlineData = InlineDataTreatment(ctx, node.Attr("src") ?? "");
+        var inlineData = InlineDataTreatment(ctx, source);
         if (inlineData != InlineDataMedia.Keep)
         {
             if (inlineData == InlineDataMedia.AltTextOnly) output.Append(alt);
@@ -2288,8 +2640,9 @@ internal static class HtmlToMarkdown
         ctx.ImageEmit?.Invoke(alt.Length == 0 ? null : alt, src);
         ctx.Structure?.PushImage(src, alt);
 
-        bool shouldUseAltText = ctx.ConvertAsInline || ctx.InHeading;
-        if (shouldUseAltText) { output.Append(alt); return; }
+        // A picture in the cell of a table laid out as a list, or in a link there, is part of the page.
+        bool altOnly = src.Length == 0 && alt.Length == 0 || (ctx.ConvertAsInline || ctx.InHeading) && !ctx.InLayoutCell;
+        if (ctx.InCode || altOnly) { output.Append(alt); return; }
 
         // The alt text is escaped like a link label: an inert `alt` holding `]` and `(` would
         // otherwise close the image early and open a second, attacker-controlled link.
@@ -2313,8 +2666,9 @@ internal static class HtmlToMarkdown
     /// leave <c>br_in_tables</c> off). The emptiness guard suppresses a leading space when the
     /// continuation is the cell's first content.
     /// </summary>
-    private static void EmitTableCellBreak(StringBuilder output)
+    private static void EmitTableCellBreak(StringBuilder output, Ctx ctx)
     {
+        ctx.Structure?.SeparateWords();
         TrimTrailingWhitespace(output);
         if (output.Length > 0) output.Append(' ');
     }
@@ -2322,18 +2676,37 @@ internal static class HtmlToMarkdown
     // ── br / hr ──────────────────────────────────────────────────────────────
     private static void HandleBr(StringBuilder output, Ctx ctx)
     {
+        RecordBreak(ctx);
         if (ctx.InHeading)
         {
             TrimTrailingWhitespace(output);
-            output.Append("  ");
+            output.Append(' ');
         }
-        else if (ctx.InTableCell)
+        else if (ctx.InTableCell && ctx.InCode && !ctx.InCodeBlock)
         {
-            // Shared with div/p continuations inside a cell.
-            EmitTableCellBreak(output);
+            TrimTrailingWhitespace(output);
+            output.Append(' ');
         }
-        else if (output.Length == 0 || EndsWith(output, "\n")) output.Append('\n');
+        else if (ctx.InCode) output.Append('\n');
+        else if (ctx.InTableCell || ctx.InLayoutCell)
+        {
+            TrimTrailingWhitespace(output);
+            output.Append(' ');
+        }
+        else if (output.Length == 0 && !ctx.InParagraph
+            || ReferenceEquals(output, ctx.BlockOutput) && output.Length == ctx.BlockContentStart)
+        {
+            if (!ctx.InParagraph) output.Append('\n');
+        }
         else output.Append("  \n");
+    }
+
+    /// <summary>The break in the text of the enclosing block (<c>line_break.rs::record_structure_break</c>).</summary>
+    private static void RecordBreak(Ctx ctx)
+    {
+        if (ctx.Structure is not { } structure || ctx.InCodeBlock || ctx.InLayoutCell || ctx.InTableCell && !ctx.CaptureCellText) return;
+        if (ctx.InHeading && !ctx.InCode) structure.AppendHeadingBreak();
+        else structure.AppendText(ctx.InHeading ? " " : "\n");
     }
 
     private static void HandleHr(HNode node, StringBuilder output, Ctx ctx)
@@ -2384,7 +2757,7 @@ internal static class HtmlToMarkdown
     // nothing dispatches to it — `converter/main.rs` routes `<pre>` to `handlers::handle_pre`.
     private static void HandlePre(HNode node, StringBuilder output, Ctx ctx)
     {
-        var cctx = ctx with { InCode = true };
+        var cctx = ctx with { InCode = true, InCodeBlock = true };
         string? language = ExtractLanguageFromPre(node);
 
         var content = new StringBuilder();
@@ -2392,21 +2765,8 @@ internal static class HtmlToMarkdown
         string s = content.ToString();
         if (s.Length == 0) return;
 
-        int leading = 0; while (leading < s.Length && s[leading] == '\n') leading++;
-        int trailing = 0; while (trailing < s.Length && s[s.Length - 1 - trailing] == '\n') trailing++;
-        string core = s.Trim('\n');
-        bool whitespaceOnly = core.Trim().Length == 0;
-
-        string coreText = DedentCodeBlock(core);
-        string processed;
-        if (whitespaceOnly)
-        {
-            processed = new string('\n', leading) + coreText + new string('\n', trailing);
-        }
-        else
-        {
-            processed = coreText + new string('\n', trailing);
-        }
+        // The line break after the tag belongs to the markup (`handlers/code_block.rs::process_pre_content`).
+        string processed = s[0] == '\n' ? s[1..] : s;
 
         // Backticks style
         if (!ctx.ConvertAsInline && output.Length > 0 && !EndsWith(output, "\n\n"))
@@ -2562,7 +2922,7 @@ internal static class HtmlToMarkdown
     {
         if (ctx.InTableCell)
         {
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output);
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
             return;
         }
         if (output.Length > 0 && !ctx.InList)
@@ -2641,14 +3001,12 @@ internal static class HtmlToMarkdown
             ListDepth = ctx.ListDepth + 1,
             ListIndentColumns = ctx.ListIndentColumns + ownMarkerWidth,
         };
-        int itemStart;
         if (checkbox is not null)
         {
             output.Append("- ").Append(checkbox.Value.check ? "[x]" : "[ ]");
             var taskText = new StringBuilder();
             RenderLiContentSkippingCheckbox(node, taskText, liCtx, checkbox.Value.node);
             output.Append(' ');
-            itemStart = output.Length;
             string trimmedTask = taskText.ToString().Trim();
             if (trimmedTask.Length > 0) output.Append(trimmedTask);
         }
@@ -2671,15 +3029,11 @@ internal static class HtmlToMarkdown
                 output.Append(bullets[idx]).Append(' ');
             }
 
-            itemStart = output.Length;
             foreach (var child in node.Children)
                 WalkNode(child, output, liCtx);
 
             TrimTrailingWhitespace(output);
         }
-
-        if (!ctx.InTableCell && itemStart <= output.Length)
-            ctx.Structure?.PushListItem(output.ToString(itemStart, output.Length - itemStart).Trim());
 
         if (!ctx.InTableCell)
         {
@@ -2920,7 +3274,7 @@ internal static class HtmlToMarkdown
         if (node.IsComment) return;
         if (node.Tag is null)
         {
-            if (!scan.HasText && HtmlWalker.DecodeEntitiesFull(node.Text, node.CanonicalAttrs).Trim().Length > 0)
+            if (!scan.HasText && HtmlReferences.Text(node.Text).Trim().Length > 0)
                 scan.HasText = true;
             return;
         }
@@ -2929,8 +3283,11 @@ internal static class HtmlToMarkdown
             case "a": scan.LinkCount++; break;
             case "caption": scan.HasCaption = true; break;
             case "th": scan.HasHeader = true; break;
-            case "img":
-                if (node.Attr("src") is not null || node.Attr("alt") is not null) scan.HasText = true;
+            case "img" or "graphic" when node.Attr("src") is not null || node.Attr("alt") is not null:
+            case "svg" or "hr":
+            case "iframe" or "audio" or "video" when node.Attr("src") is { Length: > 0 }:
+            case "input" when node.Attr("type")?.ToLowerInvariant() == "checkbox":
+                scan.HasText = true;
                 break;
         }
         foreach (var c in node.Children) AccumulateContent(c, scan);
@@ -2975,18 +3332,21 @@ internal static class HtmlToMarkdown
     private static void HandleTableWithContext(HNode node, StringBuilder output, Ctx ctx)
     {
         var tableOutput = new StringBuilder();
+        if (ctx.CaptureCellText) ctx.Structure!.NestedTables++;
+        else ctx.Structure?.BeginTable(TableRows(node).Any() || node.Children.Exists(c => c.Tag == "caption"));
         HandleTable(node, tableOutput, ctx);
 
-        // Structure-collector side effect: after rendering (which already emitted any nested
-        // tables encountered in cells), collect this table's grid (re-walking cells emits those
-        // nested tables a second time), then emit this table — nested-before-parent order.
+        // The e-mail and e-book walker gets a nested table before the table around it; the document structure
+        // has the outer one first.
         if (ctx.TableEmit is not null)
         {
             var grid = CollectGrid(node, ctx);
             ctx.TableEmit(grid);
         }
-        if (ctx.Structure is not null) ctx.Structure.PushTable(CollectGrid(node, ctx));
+        if (ctx.CaptureCellText) ctx.Structure!.NestedTables--;
+        else ctx.Structure?.EndTable(CollectGrid(node, ctx));
 
+        if (tableOutput.Length == 0) return;
         if (ctx.InListItem)
         {
             bool hasCaption = StartsWith(tableOutput, "*");
@@ -2995,7 +3355,7 @@ internal static class HtmlToMarkdown
                 TrimTrailingWhitespace(output);
                 if (output.Length > 0 && !EndsWith(output, "\n")) output.Append('\n');
             }
-            output.Append(IndentTableForList(tableOutput.ToString(), ctx.ListDepth));
+            output.Append(IndentTableForList(tableOutput.ToString(), ctx.ListIndentColumns));
         }
         else
         {
@@ -3010,19 +3370,8 @@ internal static class HtmlToMarkdown
         if (!EndsWith(output, "\n")) output.Append('\n');
     }
 
-    private static string IndentTableForList(string table, int listDepth)
-    {
-        string indent = new string(' ', 2 * (listDepth > 0 ? 2 * listDepth - 1 : 0));
-        var sb = new StringBuilder();
-        foreach (var line in table.Split('\n'))
-        {
-            if (line.Length > 0) sb.Append(indent).Append(line);
-            sb.Append('\n');
-        }
-        // Remove the final extra newline that Split introduced
-        if (sb.Length > 0 && sb[^1] == '\n') sb.Length--;
-        return sb.ToString();
-    }
+    private static string IndentTableForList(string table, int columns) =>
+        string.Join('\n', table.Split('\n').Select(line => line.StartsWith('|') ? new string(' ', Math.Max(columns, 4)) + line : line));
 
     /// <summary>
     /// Whether the handler renders this table as a list of its rows rather than as a Markdown
@@ -3031,12 +3380,11 @@ internal static class HtmlToMarkdown
     /// </summary>
     internal static bool RendersAsLayoutList(HNode node, TableScan scan)
     {
-        var distinctCounts = scan.RowCounts.Where(c => c > 0).Distinct().ToList();
         bool hasBorderZero = node.Attr("border") == "0";
-        bool looksLikeLayout = scan.NestedTableCount > 1 || distinctCounts.Count > 1 || (scan.HasSpan && hasBorderZero);
+        bool looksLikeLayout = scan.NestedTableCount > 1 || (scan.HasSpan && hasBorderZero);
         bool isBlankTable = !scan.HasText;
         int rowCount = scan.RowCounts.Count;
-        return !scan.HasHeader && !scan.HasCaption
+        return !scan.HasHeader && !scan.HasCaption && WrapperCell(node, scan) is null
             && (looksLikeLayout || isBlankTable || (rowCount <= 2 && scan.LinkCount >= 3));
     }
 
@@ -3055,14 +3403,34 @@ internal static class HtmlToMarkdown
         return null;
     }
 
+    /// <summary>
+    /// The one cell of a table that is only a frame around other tables: its content is written as if the table were
+    /// not there (<c>builder.rs::nested_table_wrapper_cell</c>).
+    /// </summary>
+    private static HNode? WrapperCell(HNode table, TableScan scan)
+    {
+        if (scan.RowCounts is not [1] || scan.NestedTableCount == 0 || scan.HasSpan || !scan.HasText) return null;
+        HNode? cell = null;
+        var pending = new Stack<HNode>(table.Children);
+        while (pending.TryPop(out var node))
+        {
+            if (node.IsComment || node.Tag is null) continue;
+            if (node.Tag == "td" && cell is null) cell = node;
+            else if (node.Tag is "thead" or "tbody" or "tfoot" or "tr") foreach (var child in node.Children) pending.Push(child);
+            else return null;
+        }
+        return cell;
+    }
+
     private static void HandleTable(HNode node, StringBuilder output, Ctx ctx)
     {
-        var scan = ScanTable(node);
-        bool isBlankTable = !scan.HasText;
+        if (ctx.InTableCell && !ctx.InLayoutCell && !ctx.AllowNestedTable) { WriteFlatTable(node, output, ctx); return; }
+        ctx = ctx with { AllowNestedTable = false };
 
+        var scan = ScanTable(node);
         if (RendersAsLayoutList(node, scan))
         {
-            if (isBlankTable && scan.LinkCount == 0) return;
+            if (!scan.HasText && scan.LinkCount == 0) return;
             foreach (var child in node.Children)
             {
                 if (child.Tag is "thead" or "tbody" or "tfoot")
@@ -3071,10 +3439,14 @@ internal static class HtmlToMarkdown
                         if (row.Tag == "tr") AppendLayoutRow(row, output, ctx);
                 }
                 else if (child.Tag == "tr") AppendLayoutRow(child, output, ctx);
-                else if (child.Tag is "colgroup" or "col") { }
-                else if (child.Tag is not null) WalkNode(child, output, ctx);
+                else if (child.Tag is not (null or "colgroup" or "col")) WalkNode(child, output, ctx);
             }
-            if (!EndsWith(output, "\n")) output.Append('\n');
+            if (output.Length > 0 && !EndsWith(output, "\n")) output.Append('\n');
+            return;
+        }
+        if (WrapperCell(node, scan) is { } wrapper)
+        {
+            foreach (var child in wrapper.Children) WalkNode(child, output, ctx);
             return;
         }
 
@@ -3083,10 +3455,7 @@ internal static class HtmlToMarkdown
         // width pre-pass
         var colWidths = new List<int>();
         var prepassRowspan = new int?[totalCols];
-        // The pre-pass runs with its collectors detached: measuring a column's width is an
-        // internal detail and must not show up in the result. Upstream keeps them here only when
-        // it can reuse this pass's markdown verbatim in the render, which it cannot while a
-        // structure collector is installed — and this port's options always install one.
+        // Measuring a column shows in none of the collected results.
         var prepassCtx = ctx with
         {
             MeasureWidthOnly = true,
@@ -3097,61 +3466,87 @@ internal static class HtmlToMarkdown
         foreach (var row in TableRows(node))
             CollectRowCellWidths(row, prepassCtx, colWidths, prepassRowspan);
 
-        var rowspanTracker = new int?[totalCols];
-        int rowIndex = 0;
-        int? firstRowCols = null;
-
+        var state = new TableState(totalCols, scan.HasSpan, colWidths, new int?[totalCols]);
+        int start = output.Length;
         foreach (var child in node.Children)
         {
             switch (child.Tag)
             {
+                case null or "colgroup" or "col": break;
                 case "caption":
                 {
                     var text = new StringBuilder();
-                    foreach (var gc in child.Children) WalkNode(gc, text, ctx);
+                    foreach (var gc in child.Children) WalkNode(gc, text, ctx with { Structure = null });
                     string trimmedCap = text.ToString().Trim();
-                    if (trimmedCap.Length > 0)
-                    {
-                        output.Append('*').Append(trimmedCap.Replace("-", "\\-")).Append("*\n\n");
-                    }
+                    if (trimmedCap.Length > 0) output.Append('*').Append(trimmedCap.Replace("-", "\\-")).Append("*\n\n");
                     break;
                 }
-                case "thead": case "tbody": case "tfoot":
-                {
+                case "thead" or "tbody" or "tfoot":
                     foreach (var row in child.Children)
-                    {
-                        if (row.Tag != "tr") continue;
-                        if (firstRowCols is null)
-                        {
-                            int cols = CollectTableCells(row).Sum(GetColspan);
-                            firstRowCols = Math.Clamp(cols, 1, 1000);
-                        }
-                        ConvertTableRow(row, output, ctx, rowIndex, scan.HasSpan, rowspanTracker,
-                            totalCols, firstRowCols.Value, colWidths);
-                        rowIndex++;
-                    }
+                        if (row.Tag == "tr") ConvertTableRow(row, output, ctx, state);
                     break;
-                }
-                case "tr":
-                {
-                    if (firstRowCols is null)
-                    {
-                        int cols = CollectTableCells(child).Sum(GetColspan);
-                        firstRowCols = Math.Clamp(cols, 1, 1000);
-                    }
-                    ConvertTableRow(child, output, ctx, rowIndex, scan.HasSpan, rowspanTracker,
-                        totalCols, firstRowCols.Value, colWidths);
-                    rowIndex++;
-                    break;
-                }
-                case "colgroup": case "col":
-                    break;
-                default:
-                    if (child.Tag is not null) WalkNode(child, output, ctx);
-                    break;
+                case "tr": ConvertTableRow(child, output, ctx, state); break;
+                default: WalkNode(child, output, ctx); break;
             }
         }
+        if (!state.HasContent && !scan.HasHeader && !scan.HasCaption && scan.NestedTableCount == 0)
+        {
+            output.Length = start;
+            return;
+        }
+        // The tables of a row that is one cell wide come after the table instead of inside a cell.
+        foreach (string nested in state.Deferred)
+        {
+            if (!EndsWith(output, "\n")) output.Append('\n');
+            if (!EndsWith(output, "\n\n")) output.Append('\n');
+            output.Append(nested).Append('\n');
+        }
     }
+
+    private sealed record TableState(int TotalCols, bool HasSpan, List<int> ColWidths, int?[] Rowspan)
+    {
+        public int RowIndex;
+        public bool HasContent;
+        public List<string> Deferred { get; } = [];
+    }
+
+    /// <summary>A table inside a cell, as text: its rows and their cells one after the other (<c>table/flatten.rs</c>).</summary>
+    private static void WriteFlatTable(HNode table, StringBuilder output, Ctx ctx)
+    {
+        foreach (var child in table.Children)
+        {
+            if (child.Tag == "tr") Row(child);
+            else if (child.Tag is "thead" or "tbody" or "tfoot") foreach (var row in child.Children) { if (row.Tag == "tr") Row(row); }
+            else if (child.Tag == "caption") Append(() => output.Append(CellTextContent(child, ctx)));
+        }
+
+        void Row(HNode row)
+        {
+            var cells = CollectTableCells(row);
+            Append(() =>
+            {
+                int start = output.Length;
+                foreach (var cell in cells)
+                {
+                    string text = CellTextContent(cell, ctx);
+                    if (text.Length > 0) output.Append(output.Length > start ? " " : "").Append(text);
+                    ctx.Structure?.SeparateWords();
+                }
+            });
+        }
+
+        void Append(Action write)
+        {
+            ctx.Structure?.SeparateWords();
+            int before = output.Length;
+            if (before > 0) EmitTableCellBreak(output, ctx);
+            int start = output.Length;
+            write();
+            if (output.Length == start) output.Length = Math.Min(before, output.Length);
+        }
+    }
+
+    private static bool HoldsTable(HNode node) => node.Tag == "table" || Descendants(node).Any(n => n.Tag == "table");
 
     private static int TableTotalColumns(HNode table)
     {
@@ -3167,24 +3562,69 @@ internal static class HtmlToMarkdown
     private static void AppendLayoutRow(HNode row, StringBuilder output, Ctx ctx)
     {
         var rowText = new StringBuilder();
+        var cellText = new StringBuilder();
+        var cellCtx = ctx with { ConvertAsInline = true, InLayoutCell = true };
         foreach (var cell in row.Children)
         {
             if (cell.Tag is not ("td" or "th")) continue;
-            var cellText = new StringBuilder();
-            var cellCtx = ctx with { ConvertAsInline = true };
-            foreach (var c in cell.Children) WalkNode(c, cellText, cellCtx);
-            string content = NormalizeWhitespaceKeepNewlines(cellText.ToString());
-            if (content.Trim().Length > 0)
+            foreach (var c in cell.Children)
             {
-                if (rowText.Length > 0) rowText.Append(' ');
-                rowText.Append(content.Trim());
+                if (!IsDataTable(c)) { WalkNode(c, cellText, cellCtx); continue; }
+
+                // A real table stands by itself between the lines of the list.
+                var nested = new StringBuilder();
+                WalkNode(c, nested, cellCtx);
+                string table = nested.ToString().Trim();
+                if (table.Length == 0) continue;
+                EndCell();
+                EndRow();
+                if (output.Length > 0 && !EndsWith(output, "\n\n")) output.Append('\n');
+                output.Append(table).Append('\n');
             }
+            EndCell();
         }
-        string trimmed = rowText.ToString().Trim();
-        if (trimmed.Length == 0) return;
-        if (output.Length > 0 && !EndsWith(output, "\n")) output.Append('\n');
-        string formatted = trimmed.StartsWith("- ", StringComparison.Ordinal) ? trimmed[2..].TrimStart() : trimmed;
-        output.Append("- ").Append(formatted).Append('\n');
+        EndRow();
+
+        void EndCell()
+        {
+            string content = NormalizeWhitespaceKeepNewlines(cellText.ToString()).Trim();
+            cellText.Clear();
+            if (content.Length > 0) rowText.Append(rowText.Length > 0 ? " " : "").Append(content);
+        }
+
+        void EndRow()
+        {
+            string trimmed = rowText.ToString().Trim();
+            rowText.Clear();
+            if (trimmed.Length == 0) return;
+            if (output.Length > 0 && !EndsWith(output, "\n")) output.Append('\n');
+            if (trimmed is ['-' or '*' or '+', ' ', ..]) trimmed = trimmed[2..].TrimStart();
+            output.Append(Bullets[ctx.UlDepth % Bullets.Length]).Append(' ');
+
+            // The lines of a fenced block stay inside the item.
+            bool fenced = false, first = true;
+            foreach (string line in trimmed.Split('\n'))
+            {
+                if (!first)
+                {
+                    output.Append('\n');
+                    fenced |= line.AsSpan().TrimStart(" \t").StartsWith("```") || line.AsSpan().TrimStart(" \t").StartsWith("~~~");
+                    if (fenced && line.Length > 0) output.Append("  ");
+                }
+                output.Append(line);
+                first = false;
+            }
+            output.Append('\n');
+        }
+    }
+
+    private const string Bullets = "-*+";
+
+    private static bool IsDataTable(HNode node)
+    {
+        if (node.Tag != "table") return false;
+        var scan = ScanTable(node);
+        return WrapperCell(node, scan) is null && !RendersAsLayoutList(node, scan);
     }
 
     private static void CollectRowCellWidths(HNode row, Ctx ctx, List<int> colWidths, int?[] rowspanTracker)
@@ -3202,7 +3642,7 @@ internal static class HtmlToMarkdown
             if (cellIdx >= cells.Count) break;
             var cell = cells[cellIdx++];
             string text = CellTextContent(cell, ctx);
-            int width = Math.Min(text.Length, 200); // char count
+            int width = Math.Min(CharCount(text), 200);
             while (colWidths.Count <= col) colWidths.Add(0);
             if (width > colWidths[col]) colWidths[col] = width;
             var (colspan, rowspan) = GetColspanRowspan(cell);
@@ -3212,22 +3652,62 @@ internal static class HtmlToMarkdown
         }
     }
 
-    private static string CellTextContent(HNode cell, Ctx ctx)
+    private static int CharCount(string text)
     {
-        string text = RenderCellContent(cell, ctx);
-        text = text.Trim();
-        return text.Contains('\n') ? text.Replace('\n', ' ') : text;
+        int count = text.Length;
+        foreach (char c in text) if (char.IsLowSurrogate(c)) count--;
+        return count;
     }
 
-    private static string RenderCellContent(HNode cell, Ctx ctx)
+    private static string CellTextContent(HNode cell, Ctx ctx) => FinishCellText(RenderCellContent(cell, ctx, null));
+
+    /// <summary>A cell is one line, and no <c>|</c> in it ends the column (<c>finalize_cell_text</c>).</summary>
+    private static string FinishCellText(string text)
     {
-        // Always walk children under an in-cell context (mirrors the crate's convert_table_cell,
-        // which routes every cell through walk_node). Text nodes decode entities and escape
-        // *_| there, so `&nbsp;`-only cells collapse to empty exactly like the grid path.
+        text = text.Trim().Replace('\n', ' ');
+        if (!text.Contains('|')) return text;
+        var sb = new StringBuilder(text.Length + 4);
+        int backslashes = 0;
+        foreach (char c in text)
+        {
+            if (c == '|' && backslashes % 2 == 0) sb.Append('\\');
+            backslashes = c == '\\' ? backslashes + 1 : 0;
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static string RenderCellContent(HNode cell, Ctx ctx, List<string>? deferred)
+    {
         var buf = new StringBuilder();
         var cctx = ctx with { InTableCell = true };
-        foreach (var c in cell.Children) WalkNode(c, buf, cctx);
+        foreach (var c in cell.Children)
+        {
+            if (!HoldsTable(c)) { WalkNode(c, buf, cctx); continue; }
+
+            var nested = new StringBuilder();
+            WalkNode(c, nested, cctx with { AllowNestedTable = deferred is not null });
+            if (deferred is not null)
+            {
+                string table = nested.ToString().Trim();
+                if (table.Length > 0) deferred.Add(table);
+                continue;
+            }
+            string text = string.Join(' ', nested.ToString().Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+            if (text.Length == 0) continue;
+            if (buf.ToString().AsSpan().Trim().Length > 0) EmitTableCellBreak(buf, cctx);
+            buf.Append(text);
+            ctx.Structure?.SeparateWords();
+            if (NextSiblingHasContent(c)) buf.Append(' ');
+        }
         return buf.ToString();
+    }
+
+    private static bool NextSiblingHasContent(HNode node)
+    {
+        if (node.Parent is not { } parent || node.Index + 1 >= parent.Children.Count) return false;
+        var next = parent.Children[node.Index + 1];
+        return next.Tag is not null || next.Text.Length > 0 && !char.IsWhiteSpace(next.Text[0]);
     }
 
     internal static string EscapeCellText(string text)
@@ -3242,75 +3722,60 @@ internal static class HtmlToMarkdown
         return sb.ToString();
     }
 
-    private static void ConvertTableRow(HNode row, StringBuilder output, Ctx ctx, int rowIndex,
-        bool hasSpan, int?[] rowspanTracker, int totalCols, int headerCols, List<int> colWidths)
+    private static void ConvertTableRow(HNode row, StringBuilder output, Ctx ctx, TableState state)
     {
-        var rowText = new StringBuilder();
         var cells = CollectTableCells(row);
+        if (cells.Count == 0) return;
+        var rowText = new StringBuilder();
         var cellCtx = ctx with { InTableCell = true };
+        var deferred = cells.Count == 1 ? state.Deferred : null;
 
-        if (hasSpan)
+        int column = 0;
+        if (!state.HasSpan)
         {
-            int colIndex = 0;
-            int cellIdx = 0;
-            while (true)
-            {
-                if (colIndex < totalCols && rowspanTracker[colIndex] is int remaining && remaining > 0)
-                {
-                    rowText.Append(' ');
-                    if (colIndex < colWidths.Count) rowText.Append(' ', colWidths[colIndex]);
-                    rowText.Append(" |");
-                    rowspanTracker[colIndex] = remaining - 1 == 0 ? null : remaining - 1;
-                    colIndex++;
-                    continue;
-                }
-                if (cellIdx >= cells.Count) break;
-                var cell = cells[cellIdx++];
-                int? colWidth = colIndex < colWidths.Count ? colWidths[colIndex] : null;
-                ConvertTableCell(cell, rowText, cellCtx, colWidth);
-                var (colspan, rowspan) = GetColspanRowspan(cell);
-                if (rowspan > 1 && colIndex < totalCols)
-                    rowspanTracker[colIndex] = rowspan - 1;
-                colIndex += colspan;
-            }
+            foreach (var cell in cells) ConvertTableCell(cell, rowText, cellCtx, Width(column++), deferred);
         }
         else
         {
-            for (int i = 0; i < cells.Count; i++)
+            for (int next = 0; ;)
             {
-                int? colWidth = i < colWidths.Count ? colWidths[i] : null;
-                ConvertTableCell(cells[i], rowText, cellCtx, colWidth);
+                if (column < state.TotalCols && state.Rowspan[column] is > 0 and int remaining)
+                {
+                    Empty(column);
+                    state.Rowspan[column] = remaining == 1 ? null : remaining - 1;
+                    column++;
+                    continue;
+                }
+                if (next >= cells.Count) break;
+                var cell = cells[next++];
+                ConvertTableCell(cell, rowText, cellCtx, Width(column), deferred);
+                var (colspan, rowspan) = GetColspanRowspan(cell);
+                if (rowspan > 1 && column < state.TotalCols) state.Rowspan[column] = rowspan - 1;
+                column += colspan;
             }
         }
+        if (!state.HasContent)
+            foreach (var chunk in rowText.GetChunks())
+                state.HasContent |= chunk.Span.ContainsAnyExcept('|', ' ');
+        for (; column < state.TotalCols; column++) Empty(column);
 
         output.Append('|').Append(rowText).Append('\n');
+        if (state.RowIndex++ > 0) return;
 
-        if (rowIndex == 0)
-        {
-            int cols = Math.Clamp(headerCols, 1, 1000);
-            output.Append("| ");
-            for (int i = 0; i < cols; i++)
-            {
-                if (i > 0) output.Append(" | ");
-                int dashCount = Math.Max(i < colWidths.Count ? colWidths[i] : 0, 3);
-                output.Append('-', dashCount);
-            }
-            output.Append(" |\n");
-        }
+        output.Append("| ");
+        for (int i = 0; i < state.TotalCols; i++)
+            output.Append(i > 0 ? " | " : "").Append('-', Math.Max(Width(i) ?? 0, 3));
+        output.Append(" |\n");
+
+        int? Width(int at) => at < state.ColWidths.Count ? state.ColWidths[at] : null;
+        void Empty(int at) => rowText.Append(' ').Append(' ', Width(at) ?? 0).Append(" |");
     }
 
-    private static void ConvertTableCell(HNode cell, StringBuilder output, Ctx cellCtx, int? colWidth)
+    private static void ConvertTableCell(HNode cell, StringBuilder output, Ctx cellCtx, int? colWidth, List<string>? deferred)
     {
-        string text = RenderCellContent(cell, cellCtx).Trim();
-        string textForOutput = text.Contains('\n') ? text.Replace('\n', ' ') : text;
-        int colspan = GetColspan(cell);
-        output.Append(' ').Append(textForOutput);
-        if (colWidth is int w)
-        {
-            int len = textForOutput.Length;
-            if (len < w) output.Append(' ', w - len);
-        }
-        for (int i = 0; i < colspan; i++) output.Append(" |");
+        string text = FinishCellText(RenderCellContent(cell, cellCtx, deferred));
+        output.Append(' ').Append(text).Append(' ', Math.Max(0, (colWidth ?? 0) - CharCount(text)));
+        for (int i = GetColspan(cell); i > 0; i--) output.Append(" |");
     }
 
     // ── sibling helpers ──────────────────────────────────────────────────────
@@ -3412,7 +3877,7 @@ internal static class HtmlToMarkdown
     {
         var sb = new StringBuilder();
         AppendTextContent(node, sb);
-        return HtmlWalker.DecodeEntitiesFull(sb.ToString());
+        return HtmlReferences.Text(sb.ToString());
     }
 
     private static void AppendTextContent(HNode node, StringBuilder sb)
