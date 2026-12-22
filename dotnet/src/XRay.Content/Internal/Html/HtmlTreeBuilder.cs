@@ -527,7 +527,7 @@ internal sealed class HtmlTreeBuilder
     }
 
     // ── foreign content ──────────────────────────────────────────────────────
-    private bool InForeign()
+    internal bool InForeign()
     {
         if (Current.Tag is "foreignobject" or "desc" or "title" or "mi" or "mo" or "mn" or "ms" or "mtext" or "annotation-xml") return false;
         for (int i = _open.Count - 1; i >= 1; i--)

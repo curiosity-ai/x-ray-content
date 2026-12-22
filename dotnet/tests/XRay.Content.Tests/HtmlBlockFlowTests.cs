@@ -103,4 +103,46 @@ public class HtmlBlockFlowTests
     [Fact]
     public void ALinkAroundAScriptKeepsWhatItSays() =>
         Assert.Equal("ab", Markdown("<p>a<script>x()</script>b</p>"));
+
+    [Fact]
+    public void ADrawingKeepsItsPictureAndItsStyle()
+    {
+        string markdown = Markdown("<svg><style><![CDATA[.a>b{}]]></style><image xlink:href=\"c.jpg\"/><rect x=\"1\"/></svg>");
+        string data = markdown[(markdown.IndexOf("base64,", StringComparison.Ordinal) + 7)..markdown.LastIndexOf(')')];
+        Assert.Equal("<svg><style>.a&gt;b{}</style><image xlink:href=\"c.jpg\" /><rect x=\"1\" /></svg>",
+            System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(data)));
+    }
+
+    private static string Mail(string headers, string html) =>
+        new Extractor().Extract(ExtractInput.FromBytes(System.Text.Encoding.ASCII.GetBytes(
+            "From: a@example.com\r\n" + headers + "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + html), "message/rfc822"),
+            new ExtractionConfig { OutputFormat = OutputFormat.Json }).Results[0].Content;
+
+    [Fact]
+    public void ACellBesideARowspanOfAMailKeepsItsColumn()
+    {
+        string json = Mail("Subject: t\r\n", "<table><tr><td rowspan=2>a</td><td>b</td></tr><tr><td>c</td></tr></table>");
+        Assert.Contains("[\"\",\"c\"]", json);
+    }
+
+    [Fact]
+    public void AHeaderCutInsideACharacterIsDecodedWhole() =>
+        Assert.Contains("caf\u00e9 bar", Mail("Subject: =?UTF-8?Q?caf=C3?=\r\n =?utf-8?Q?=A9_bar?=\r\n", "<p>x</p>"));
+
+    [Theory]
+    [InlineData("alt", "caption", "alt. caption")]
+    [InlineData("same", " same ", "same")]
+    [InlineData(null, "caption", "caption")]
+    [InlineData(" ", "", null)]
+    public void AFigureSaysItsAlternativeTextAndItsCaption(string? alt, string? caption, string? expected) =>
+        Assert.Equal(expected, Internal.Markup.MarkupHelpers.FigureText(alt, caption));
+
+    [Fact]
+    public void ANestedTableOfABookStaysInItsCell()
+    {
+        var nodes = Internal.Epub.EpubHtmlStructure.BuildDocumentStructure(
+            "<body><table><tr><td>a<table><tr><td>i</td><td>j</td></tr></table>b</td><td>c</td></tr></table><p>after</p></body>");
+        var cells = nodes.Single(n => n.Content.Grid is not null).Content.Grid!.Cells;
+        Assert.Equal(["a  i jb", "c"], cells.Select(c => c.Content));
+    }
 }

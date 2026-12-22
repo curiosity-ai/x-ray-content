@@ -11,6 +11,18 @@ namespace XRay.Content.Internal.Markup;
 /// </summary>
 internal static class MarkupHelpers
 {
+    /// <summary>
+    /// What a figure says: its picture's alternative text and its caption, which are different things, so both unless
+    /// they are the same words (<c>tag_handlers.rs::handle_close_figure</c>).
+    /// </summary>
+    internal static string? FigureText(string? alt, string? caption)
+    {
+        alt = alt?.Trim();
+        caption = caption?.Trim();
+        if (string.IsNullOrEmpty(caption)) return string.IsNullOrEmpty(alt) ? null : alt;
+        return string.IsNullOrEmpty(alt) || alt == caption ? caption : $"{alt}. {caption}";
+    }
+
     public static AnnotationKind Bold => new() { Which = AnnotationKind.Tag.Bold };
     public static AnnotationKind Italic => new() { Which = AnnotationKind.Tag.Italic };
     public static AnnotationKind Underline => new() { Which = AnnotationKind.Tag.Underline };

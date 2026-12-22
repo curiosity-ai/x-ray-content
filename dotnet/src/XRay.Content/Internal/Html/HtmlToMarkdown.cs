@@ -5086,7 +5086,8 @@ internal static class HtmlDom
                 continue;
             }
 
-            if (tag == "image") tag = "img";
+            bool inDrawing = tag is "image" or "style" && tree.InForeign();
+            if (tag == "image" && !inDrawing) tag = "img";
             var node = tree.StartTag(tag, attrs, VoidTags.Contains(tag) || selfClosing || RawTextTags.Contains(tag));
             if (selfClosing) continue;
 
@@ -5105,9 +5106,12 @@ internal static class HtmlDom
                     if (k < n && src[k] == '>') break;
                     searchFrom = close + 1;
                 }
-                if (tag == "textarea" && close > pos && node is not null)
+                if ((tag == "textarea" || inDrawing) && close > pos && node is not null)
                 {
-                    var text = new HNode { Tag = null, Text = src[pos..Math.Min(close, n)] };
+                    // The style of a drawing goes out with it.
+                    string raw = src[pos..close];
+                    if (inDrawing) raw = raw.Replace("<![CDATA[", "").Replace("]]>", "");
+                    var text = new HNode { Tag = null, Text = raw };
                     text.Parent = node;
                     text.Index = 0;
                     node.Children.Add(text);
