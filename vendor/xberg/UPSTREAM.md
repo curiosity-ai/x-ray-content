@@ -2,12 +2,12 @@
 
 Everything in this directory is a verbatim copy of
 [**xberg-io/xberg**](https://github.com/xberg-io/xberg), the project this repository was
-forked from. `X-Ray.Content` under `../dotnet/` is a native C# port of its extraction engine;
+forked from. `X-Ray.Content` under `../../dotnet/` is a native C# port of its extraction engine;
 this tree is kept so that port can be re-derived against the Rust it came from.
 
 **Nothing here is built, published, or edited.** It is not part of the `X-Ray.Content`
 package. Keeping it byte-identical to upstream is what makes the next sync mechanical; see
-[`.claude/skills/sync-upstream-reference`](../.claude/skills/sync-upstream-reference/SKILL.md).
+[`.claude/skills/sync-upstream-reference`](../../.claude/skills/sync-upstream-reference/SKILL.md).
 
 ## Sync state
 
@@ -29,4 +29,4 @@ to start.
   the root, and an entry here with no mapping in the root `.gitmodules` breaks `git submodule update`.
 - Nothing else. If you must edit a file here, record it in this list.
 
-`git diff --stat <upstream commit>: HEAD:.reference` must list exactly those two paths.
+`git diff --stat <upstream commit>: HEAD:vendor/xberg` must list exactly those two paths.

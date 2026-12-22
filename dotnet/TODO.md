@@ -967,7 +967,7 @@ counts their output as "rust failed, C# produced output".
 
 ## Upstream sync, 2026-12-22
 
-`.reference/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
+`vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
 yet.** The candidate list is [`UPSTREAM-GAPS.md`](UPSTREAM-GAPS.md).
 
 ### Measured
@@ -2374,7 +2374,7 @@ reverted in turn and the test watched to fail.
 
 ### Corpus effect, and every fixture that moved checked against the page itself
 
-Measured over 398 PDF fixtures against goldens regenerated from the current `.reference` tree:
+Measured over 398 PDF fixtures against goldens regenerated from the current `vendor/xberg` tree:
 
     before  pdf  398  299  331/397 187/397 185/397 325/397 376/397 336/397
     after   pdf  398  287  331/397 184/397 182/397 320/397 376/397 325/397

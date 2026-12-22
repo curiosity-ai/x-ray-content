@@ -190,7 +190,7 @@ scanned pages; a caller that never sets `Ocr` loads neither. Nothing is download
 dotnet/
   src/XRay.Content/   the content-extraction package
   tests/, tools/      unit tests, the corpus parity runner, dev helpers
-.reference/           the upstream Xberg tree, verbatim — not built, not published
+vendor/xberg/           the upstream Xberg tree, verbatim — not built, not published
 test_documents/       the fixture corpus (submodule; binaries fetched separately)
 CLAUDE.md             architecture, scope, porting conventions
 .devops/              the Azure Pipelines job that publishes X-Ray.Content
@@ -233,10 +233,10 @@ document-intelligence framework with a Rust core. `X-Ray.Content` is a **native 
 extraction engine — every extractor, type and renderer reimplemented in managed C#, not a
 wrapper over the Rust library or a binding to it.
 
-The whole upstream tree is retained under [`.reference/`](.reference), byte-identical and
+The whole upstream tree is retained under [`vendor/xberg/`](vendor/xberg), byte-identical and
 deliberately untouched, so upstream work can be pulled in and the port re-derived against it.
 Nothing there is built, published, or part of this package — see
-[`.reference/UPSTREAM.md`](.reference/UPSTREAM.md) for its sync state, and
+[`vendor/xberg/UPSTREAM.md`](vendor/xberg/UPSTREAM.md) for its sync state, and
 [`.claude/skills/sync-upstream-reference`](.claude/skills/sync-upstream-reference/SKILL.md) for how
 upstream commits are replayed onto it. For the Rust engine, its CLI and server, and its bindings
 for Python, Node, Go, Java, C# and others, use the upstream project itself and

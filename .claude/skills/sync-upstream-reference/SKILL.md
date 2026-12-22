@@ -1,19 +1,19 @@
 ---
 name: sync-upstream-reference
-description: Pull new work from the forked-from upstream (xberg-io/xberg) into .reference/ by replaying its commits with git am --directory=.reference, then re-derive the C# port against it. Use when asked to sync, update, or catch up with upstream, to merge upstream changes, or to bring .reference/ to a newer upstream revision.
+description: Pull new work from the forked-from upstream (xberg-io/xberg) into vendor/xberg/ by replaying its commits with git am --directory=vendor/xberg, then re-derive the C# port against it. Use when asked to sync, update, or catch up with upstream, to merge upstream changes, or to bring vendor/xberg/ to a newer upstream revision.
 ---
 
-# Syncing `.reference/` with upstream
+# Syncing `vendor/xberg/` with upstream
 
-`.reference/` is a verbatim copy of [xberg-io/xberg](https://github.com/xberg-io/xberg), the
+`vendor/xberg/` is a verbatim copy of [xberg-io/xberg](https://github.com/xberg-io/xberg), the
 project this repository was forked from. `X-Ray.Content` under `dotnet/` is a native C# port of
 its extraction engine, and the only reason this tree exists is so the port can be re-derived
 against the Rust it came from.
 
 **Why this is not a merge.** Before the reorganisation, upstream's files sat at the repository
-root and syncing was `git merge upstream/main`. They now live under `.reference/`, so every
+root and syncing was `git merge upstream/main`. They now live under `vendor/xberg/`, so every
 upstream commit touches a path this tree does not have — a commit against `crates/xberg/src/x.rs`
-has to land on `.reference/crates/xberg/src/x.rs`. A merge cannot do that. Replaying the commits
+has to land on `vendor/xberg/crates/xberg/src/x.rs`. A merge cannot do that. Replaying the commits
 with a path prefix can, and `git am --directory=` exists for exactly this.
 
 Do not "fix" this by rewriting upstream history with `filter-repo --to-subdirectory-filter` and
@@ -22,11 +22,11 @@ common ancestor with this repository and the merge degenerates into a whole-tree
 
 ## Before you start
 
-Read `.reference/UPSTREAM.md`. It records the last replayed upstream commit, and that is where
+Read `vendor/xberg/UPSTREAM.md`. It records the last replayed upstream commit, and that is where
 this sync begins. If it is missing or stale, stop and establish it (see **Recovering the base**)
 rather than guessing — replaying from the wrong base either duplicates work or silently skips it.
 
-Confirm the tree is clean and that `.reference/` has no local edits beyond the deltas
+Confirm the tree is clean and that `vendor/xberg/` has no local edits beyond the deltas
 `UPSTREAM.md` lists:
 
 ```sh
@@ -69,18 +69,18 @@ ls /tmp/upstream-sync | wc -l
 tree. This is expected when upstream merges PRs rather than rebasing. Do not ignore it: the
 verification step below is what catches the resulting drift, and **step 6 is not optional**.
 
-**4. Replay onto `.reference/`.** The `--directory` flag prefixes every path in every patch:
+**4. Replay onto `vendor/xberg/`.** The `--directory` flag prefixes every path in every patch:
 
 ```sh
-git am --directory=.reference --keep-non-patch --whitespace=nowarn /tmp/upstream-sync/*.patch
+git am --directory=vendor/xberg --keep-non-patch --whitespace=nowarn /tmp/upstream-sync/*.patch
 ```
 
 `--keep-non-patch` stops `git am` from mangling subject lines that start with `[…]`. Commit
-messages, authors and dates are preserved, so `git log .reference/` stays a faithful record of
+messages, authors and dates are preserved, so `git log vendor/xberg/` stays a faithful record of
 upstream's history.
 
 This has been checked end to end against a scratch pair of repositories: a text edit, a binary
-file change and a `git mv` in one upstream commit all land correctly under `.reference/`, the
+file change and a `git mv` in one upstream commit all land correctly under `vendor/xberg/`, the
 fork's own `dotnet/` tree is untouched, and subject/author/date survive.
 
 **5. When a patch fails.** `git am` stops and tells you which one. Options, in order of preference:
@@ -99,27 +99,27 @@ fork's own `dotnet/` tree is untouched, and subject/author/date survive.
 Never resolve a conflict by editing files under `dotnet/` — those are the port, not upstream.
 
 **6. Verify the end state — always.** This is the step that catches dropped merge commits, and
-skipping it means shipping a `.reference/` that silently does not match any upstream revision:
+skipping it means shipping a `vendor/xberg/` that silently does not match any upstream revision:
 
 ```sh
-git diff --stat "$HEAD_REV": HEAD:.reference
+git diff --stat "$HEAD_REV": HEAD:vendor/xberg
 ```
 
 Note the bare `:` — it names the whole tree at that revision, and comparing it against
-`HEAD:.reference` compares upstream's root against our subtree. Empty output means `.reference/`
+`HEAD:vendor/xberg` compares upstream's root against our subtree. Empty output means `vendor/xberg/`
 is exactly upstream at `HEAD_REV`; anything else is drift, listed file by file.
 
 Reconcile by lifting the affected paths straight out of upstream into place:
 
 ```sh
-git archive "$HEAD_REV" <path> | tar -x -C .reference
+git archive "$HEAD_REV" <path> | tar -x -C vendor/xberg
 ```
 
-`git archive` writes upstream's paths relative to `.reference/`, so nothing needs moving
+`git archive` writes upstream's paths relative to `vendor/xberg/`, so nothing needs moving
 afterwards. Re-run the diff until it is empty, then commit — and say plainly in the message that
 the tree was reconciled this way, and which paths.
 
-**7. Record the new base.** Update the sync table in `.reference/UPSTREAM.md` to the new commit,
+**7. Record the new base.** Update the sync table in `vendor/xberg/UPSTREAM.md` to the new commit,
 in the same commit as the replay. Without this the next sync has no starting point.
 
 ## Fallback: snapshot instead of replay
@@ -129,9 +129,9 @@ verifiable and clearly labelled:
 
 ```sh
 git am --abort
-git rm -r --quiet .reference && mkdir .reference
-git archive "$HEAD_REV" | tar -x -C .reference
-git add -A .reference
+git rm -r --quiet vendor/xberg && mkdir vendor/xberg
+git archive "$HEAD_REV" | tar -x -C vendor/xberg
+git add -A vendor/xberg
 ```
 
 Then re-apply the deltas from `UPSTREAM.md`, verify with the `git diff --stat` above (it must come
@@ -140,7 +140,7 @@ the replay failed.
 
 ## Then re-derive the port — the sync is not the job
 
-Bringing `.reference/` up to date changes nothing about the shipped package. The work is
+Bringing `vendor/xberg/` up to date changes nothing about the shipped package. The work is
 re-deriving the C# port against the new Rust, and `CLAUDE.md` ("Re-syncing after an upstream
 merge") is the authority on how. In outline:
 
@@ -169,6 +169,6 @@ If `UPSTREAM.md` has no usable commit, find one rather than guessing:
 - `git log --oneline --all --grep="upstream" -i` — past syncs and merges in this repository.
 - `grep -n "was merged at" dotnet/TODO.md` — the port's own running log records each sync.
 - Last resort, identify it by content: pick a distinctive upstream file and find the upstream
-  commit whose blob matches the one in `.reference/`.
+  commit whose blob matches the one in `vendor/xberg/`.
 
 Write what you found, and how you established it, into `UPSTREAM.md`.

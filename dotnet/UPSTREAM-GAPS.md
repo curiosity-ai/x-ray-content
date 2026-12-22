@@ -9,7 +9,7 @@ measurements and the order to work in. This is the list behind it.
   fixing it. Several entries often share one cause.
 - Entry ids number the entries of four working lists and mean nothing outside this file; the C# and Rust locations are what to use.
 - Entries about limits on hostile input are not listed here. They belong with the security work.
-- C# paths are under `dotnet/src/XRay.Content/`, Rust paths under `.reference/crates/`.
+- C# paths are under `dotnet/src/XRay.Content/`, Rust paths under `vendor/xberg/crates/`.
 
 ## Value H (93)
 
