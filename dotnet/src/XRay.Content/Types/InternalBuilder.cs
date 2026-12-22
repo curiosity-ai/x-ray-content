@@ -172,6 +172,17 @@ public sealed class InternalDocumentBuilder
         return PushSimple(ElementKind.Admonition, title ?? kind, page, null, new(), attrs, null);
     }
 
+    /// <summary>
+    /// Give an admonition its body, in place of the label <see cref="PushAdmonition"/> stored as its text, and record
+    /// that it has one, so a body equal to the label is still a body. An empty body leaves the label.
+    /// </summary>
+    internal void SetAdmonitionBody(uint index, string text)
+    {
+        if (text.Length == 0) return;
+        SetText(index, text);
+        MergeAttribute(index, InternalElement.AdmonitionBodyAttribute, "");
+    }
+
     public uint PushRawBlock(string format, string content, uint? page) =>
         PushSimple(ElementKind.RawBlock, content, page, null, new(), SingleAttr("format", format), null);
 
