@@ -3,6 +3,7 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
 using XRay.Content.Internal.Ooxml;
+using XRay.Content.Rendering;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -108,7 +109,9 @@ public sealed class PptxExtractor : IExtractor
             PushSlide(builder, slides[i], number, plain, budget);
             // The start and end of a list belong to the slide as well.
             for (int e = first; e < doc.Elements.Count; e++) doc.Elements[e].Page = number;
-            pages.Add(Page(doc, first, slides[i], number, budget));
+            var page = Page(doc, first, slides[i], number, budget);
+            pages.Add(page);
+            if (page.SpeakerNotes is { } notes) builder.PushRawBlock(SpeakerNotes.Format, notes, number);
         }
         // A deck with no title at all is marked as slides once.
         if (slides.Count > 0 && slides.TrueForAll(slide => slide.Title is null)) builder.PushSlide(1, null, 1);
@@ -120,7 +123,8 @@ public sealed class PptxExtractor : IExtractor
     }
 
     /// <summary>
-    /// A slide is a page. Its speaker notes are on the page, not in the text of the slide, as upstream has it.
+    /// A slide is a page. Its speaker notes stand beside the page's text, not in it, as upstream has it; the
+    /// document has them after the slide.
     /// </summary>
     private static PageContent Page(InternalDocument doc, int firstElement, PptxSlide slide, uint number, SecurityBudget budget)
     {

@@ -225,7 +225,7 @@ public class PptExtractorTests
 
         Assert.Equal(new[] { "Slide one" }, TextOf(doc, 1));
         Assert.Equal(new[] { "Slide two", "Say this aloud" }, TextOf(doc, 2));
-        Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.FootnoteDefinition && e.Text == "Say this aloud");
+        Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.RawBlock && e.Text == "Say this aloud");
         Assert.DoesNotContain(doc.Elements, e => e.Text.StartsWith("Click to edit"));
     }
 
@@ -239,12 +239,21 @@ public class PptExtractorTests
             (9, Notes(256, Shape(Text(NotesText, "Say this aloud")))),
         });
 
-        foreach (var format in new[] { OutputFormat.Plain, OutputFormat.Markdown, OutputFormat.Html })
+        foreach (var (format, expected) in new[]
+        {
+            (OutputFormat.Plain, "Say this aloud"),
+            (OutputFormat.Markdown, "<!-- Speaker notes:\nSay this aloud\n-->"),
+            (OutputFormat.Html, "<aside class=\"notes\">\n<p>Say this aloud</p>\n</aside>"),
+            (OutputFormat.Djot, "::: notes\nSay this aloud\n:::"),
+        })
         {
             var result = new Extractor().Extract(
                 ExtractInput.FromBytes(file, "application/vnd.ms-powerpoint"),
-                new ExtractionConfig { OutputFormat = format });
-            Assert.Contains("Say this aloud", result.Results[0].Content);
+                new ExtractionConfig { OutputFormat = format }).Results[0];
+            Assert.Contains(expected, result.Content);
+            var page = Assert.Single(result.Pages!);
+            Assert.Equal("Say this aloud", page.SpeakerNotes);
+            Assert.DoesNotContain("Say this aloud", page.Content);
         }
     }
 

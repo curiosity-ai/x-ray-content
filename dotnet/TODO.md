@@ -1077,8 +1077,10 @@ independent reading of the same files (their XML, or LibreOffice for `.ppt`).
   one too), a line of text that begins "1. " is not a list, nested lists stay nested, and formatting is an
   annotation, never markers in the text. Bold lines of a slide stay separate lines in Markdown.
 - **Speaker notes go with the slide whose relationship (`.pptx`) or `NotesAtom` (`.ppt`) names them,** without the notes
-  page's slide number, date, header and footer. Where they are written follows upstream 2.0.0: a `.pptx` has them on the
-  page (`PageContent.SpeakerNotes`) and not in the text, a `.ppt` as a footnote of its slide.
+  page's slide number, date, header and footer. They follow their slide in the text of the document, `.odp` included: a
+  Markdown comment, `<aside class="notes">` in HTML, `::: notes` in Djot (`Rendering/SpeakerNotes`). They are also on its
+  page, beside the page's text (`PageContent.SpeakerNotes`). Upstream 2.0.0 leaves those of a `.pptx` out of the text and
+  writes those of a `.ppt` as a footnote.
 - **PPT placeholder text is matched to its shape by `OutlineTextRefAtom`,** not by comparing lines, and a deck whose
   persist chain is damaged is read in stream order.
 - **Limits of amount keep what was read and warn** in Word, PowerPoint and RTF: table cells, text, steps, pictures.

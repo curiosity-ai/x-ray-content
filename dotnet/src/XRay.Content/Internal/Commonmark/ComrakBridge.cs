@@ -423,6 +423,15 @@ internal static class ComrakBridge
                     }
                     break;
                 }
+                case ElementKindTag.RawBlock when SpeakerNotes.Is(elemKind, elemAttributes):
+                    parent.Append(output == Target.Markdown
+                        ? new MdNode(NodeType.Raw)
+                        {
+                            Literal = LiteralSpan.Mark(LiteralSpan.WithoutMarkers(SpeakerNotes.Markdown(elemText))) + RawSeparator,
+                            IsLiteralSpan = true,
+                        }
+                        : new MdNode(NodeType.HtmlBlock) { Literal = SpeakerNotes.Html(elemText) });
+                    break;
                 case ElementKindTag.RawBlock:
                 {
                     // Consecutive raw blocks form one run, a block to a line, and a blank line ends the run, so

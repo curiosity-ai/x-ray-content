@@ -68,7 +68,7 @@ internal static class OdfPresentationParser
 
             var notes = page.Elements().FirstOrDefault(n => n.Name.LocalName == "notes");
             if (notes is not null && ExtractNotesText(notes) is { } notesText)
-                builder.PushRawBlock("odp-speaker-notes", notesText, slideNumber);
+                builder.PushRawBlock(Rendering.SpeakerNotes.OdpFormat, notesText, slideNumber);
         }
 
         if (!budget.Stopped) ExtractMasterPageText(archive, builder, limits);

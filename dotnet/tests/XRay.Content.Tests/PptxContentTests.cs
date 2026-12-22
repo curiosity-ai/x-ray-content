@@ -99,7 +99,7 @@ public class PptxContentTests
         var document = Extract(pptx, OutputFormat.Plain);
 
         Assert.Equal(new[] { "About one", "About two\nMore" }, document.Pages!.Select(page => page.SpeakerNotes));
-        Assert.Equal(new[] { "One", "Two" }, Lines(document.Content));
+        Assert.Equal(new[] { "One", "About one", "Two", "About two", "More" }, Lines(document.Content));
     }
 
     [Fact]
@@ -111,7 +111,32 @@ public class PptxContentTests
 
         foreach (var format in new[] { OutputFormat.Plain, OutputFormat.Markdown })
             Assert.Equal("Speak up", Assert.Single(Extract(pptx, format).Pages!).SpeakerNotes);
-        Assert.Equal("## Title\n\nBody", Extract(pptx, OutputFormat.Markdown).Content.Trim());
+        Assert.Equal("## Title\n\nBody\n\n<!-- Speaker notes:\nSpeak up\n-->", Extract(pptx, OutputFormat.Markdown).Content.Trim());
+    }
+
+    [Fact]
+    public void NotesCannotEndTheirCommentAndKeepTheirCharacters()
+    {
+        var pptx = Deck([(1, Shape(Para("One"), "title")), (2, Shape(Para("Two"), "title"))],
+            ("ppt/slides/_rels/slide1.xml.rels", Rels(("rId9", "notesSlide", "../notesSlides/notesSlide1.xml"))),
+            ("ppt/notesSlides/notesSlide1.xml", NotesPage(Para("A --&gt; B, a_b and *c*") + Para("&lt;!-- x --&gt;"))));
+
+        Assert.Equal(
+            "## One\n\n<!-- Speaker notes:\nA --&gt; B, a_b and *c*\n<!-- x --&gt;\n-->\n\n## Two",
+            Extract(pptx, OutputFormat.Markdown).Content.Trim());
+    }
+
+    [Fact]
+    public void ASlideWithNothingButNotesIsABlankPage()
+    {
+        var pptx = OneSlide("",
+            ("ppt/slides/_rels/slide1.xml.rels", Rels(("rId9", "notesSlide", "../notesSlides/notesSlide1.xml"))),
+            ("ppt/notesSlides/notesSlide1.xml", NotesPage(Para("Speak up"))));
+
+        var page = Assert.Single(Extract(pptx, OutputFormat.Plain).Pages!);
+        Assert.Equal("", page.Content.Trim());
+        Assert.True(page.IsBlank);
+        Assert.Equal("Speak up", page.SpeakerNotes);
     }
 
     [Theory]

@@ -112,7 +112,11 @@ public static class Derive
     private static void RenderPagesPlain(InternalDocument doc, List<PageContent> pages)
     {
         foreach (var (page, slice) in PageSlices(doc, pages))
-            if (page.Content.Length == 0) page.Content = PlainRenderer.Render(slice);
+        {
+            if (page.Content.Length != 0) continue;
+            slice.Elements.RemoveAll(SpeakerNotes.Is);
+            page.Content = PlainRenderer.Render(slice);
+        }
     }
 
     private static IEnumerable<(PageContent Page, InternalDocument Slice)> PageSlices(InternalDocument doc, List<PageContent> pages)
@@ -328,8 +332,14 @@ public static class Derive
             var content = new System.Text.StringBuilder();
             var tables = new List<Table>();
             var imageIndices = new List<uint>();
+            string? notes = null;
             foreach (var elem in elems)
             {
+                if (SpeakerNotes.Is(elem))
+                {
+                    notes = notes is null ? elem.Text : notes + "\n" + elem.Text;
+                    continue;
+                }
                 if (elem.Kind.IsContainerStart || elem.Kind.IsContainerEnd) continue;
                 if (elem.Kind.Tag == ElementKindTag.Table)
                 {
@@ -352,6 +362,7 @@ public static class Derive
                 Content = content.ToString(),
                 Tables = tables,
                 ImageIndices = imageIndices,
+                SpeakerNotes = notes,
                 Viewports = doc.PageViewports?.GetValueOrDefault(pageNum),
             });
         }

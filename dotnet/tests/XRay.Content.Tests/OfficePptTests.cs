@@ -101,11 +101,11 @@ public sealed class OfficePptTests
         string plain = OfficeTestFiles.Extract(deck, Mime, OutputFormat.Plain).Content;
         string markdown = OfficeTestFiles.Extract(deck, Mime, OutputFormat.Markdown).Content;
 
-        var definition = Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.FootnoteDefinition);
-        Assert.Equal(("Say this", "slide-2-notes"), (definition.Text, definition.Anchor));
+        var notes = Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.RawBlock);
+        Assert.Equal(("Say this", 2u), (notes.Text, notes.Page!.Value));
         Assert.DoesNotContain("Click to edit", plain, StringComparison.Ordinal);
         Assert.DoesNotContain("Stale", plain, StringComparison.Ordinal);
-        Assert.Contains("b[^1]\n\n[^1]:\n    Say this", markdown, StringComparison.Ordinal);
+        Assert.Contains("b\n\n<!-- Speaker notes:\nSay this\n-->", markdown, StringComparison.Ordinal);
     }
 
     private static byte[] CellShape(int left, int top, string text, int kind = 1) => Container(0xF004,

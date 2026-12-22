@@ -266,6 +266,9 @@ public sealed class StyledHtmlRenderer
                     break;
                 }
 
+                case ElementKindTag.RawBlock when SpeakerNotes.Is(elem):
+                    buf.Append(SpeakerNotes.Html(elem.Text, p));
+                    break;
                 case ElementKindTag.RawBlock:
                 {
                     // Only a block that says it is HTML goes through verbatim. Most producers of

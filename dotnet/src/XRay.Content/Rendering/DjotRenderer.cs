@@ -184,6 +184,8 @@ public static class DjotRenderer
                 if (text.Length > 0) block.Append(text).Append('\n');
                 return block.Append(":::\n\n").ToString();
             }
+            case ElementKindTag.RawBlock when SpeakerNotes.Is(elem):
+                return SpeakerNotes.Djot(elem.Text);
             case ElementKindTag.RawBlock:
                 return elem.Text + (elem.Text.EndsWith('\n') ? "\n" : "\n\n");
             case ElementKindTag.MetadataBlock:

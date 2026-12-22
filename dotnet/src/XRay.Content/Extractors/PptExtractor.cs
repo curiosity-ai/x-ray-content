@@ -4,6 +4,7 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Internal.Cfb;
 using XRay.Content.Internal.Ppt;
+using XRay.Content.Rendering;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -104,17 +105,13 @@ public sealed class PptExtractor : IExtractor
             b.PushSlide(slide.Number, title, slide.Number);
             foreach (var line in lines) b.PushParagraph(line, new(), slide.Number, null);
 
-            // The reference ties the notes to their slide: Markdown shows no definition without one.
-            string notesKey = $"slide-{slide.Number}-notes";
-            if (slide.Notes is not null)
-                b.PushFootnoteRef(slide.Number.ToString(CultureInfo.InvariantCulture), notesKey, null);
             foreach (var table in slide.Tables)
             {
                 var cells = budget.Cells.Fit(table, $"a table on slide {slide.Number}");
                 if (cells.Count > 0) b.PushTableFromCells(cells, slide.Number, null);
             }
             foreach (var image in bySlide[slide.Number]) b.PushImage(null, image, image.PageNumber, null);
-            if (slide.Notes is { } notes) b.PushFootnoteDefinition(notes, notesKey, slide.Number);
+            if (slide.Notes is { } notes) b.PushRawBlock(SpeakerNotes.Format, notes, slide.Number);
         }
         // A picture no slide shows comes last.
         foreach (var image in bySlide[null]) b.PushImage(null, image, null, null);

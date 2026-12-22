@@ -96,7 +96,7 @@ public class OfficePptxTests
             ("ppt/presentation.xml", $"<p:presentation {Namespaces}><p:sldIdLst><p:sldId id=\"256\"/><p:sldId id=\"257\"/></p:sldIdLst>"
                 + "<p:extLst><p:ext><p14:sectionLst><p14:section name=\"End\"><p14:sectionSldIdLst><p14:sldId id=\"257\"/></p14:sectionSldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>"));
         var document = Read(deck, OutputFormat.Plain);
-        Assert.DoesNotContain("Say this", document.Content);
+        Assert.EndsWith("Two\nSay this", document.Content.Trim());
         Assert.Equal([null, "Say this"], document.Pages!.Select(page => page.SpeakerNotes));
         Assert.Equal([null, "End"], document.Pages!.Select(page => page.SectionName));
         Assert.Equal(["One", "Two"], document.Pages!.Select(page => page.Content));

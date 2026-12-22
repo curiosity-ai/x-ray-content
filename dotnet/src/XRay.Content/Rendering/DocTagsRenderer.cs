@@ -147,6 +147,10 @@ public static class DocTagsRenderer
                     break;
                 }
 
+                case ElementKindTag.RawBlock when SpeakerNotes.Is(elem):
+                    PushTextElement(output, elem.Layer, loc, RenderCommon.NormalizeInlineText(elem.Text));
+                    break;
+
                 case ElementKindTag.RawBlock:
                     PushElement(output, "code", loc, CodeBody(null, elem.Text), null);
                     break;

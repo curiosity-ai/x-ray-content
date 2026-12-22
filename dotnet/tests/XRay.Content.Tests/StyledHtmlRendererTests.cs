@@ -186,7 +186,7 @@ public class StyledHtmlRendererTests
 
     /// <summary>
     /// Only a raw block that declares itself HTML goes through verbatim. Most producers do not —
-    /// ODP pushes speaker notes, Org pushes Org source — and writing those unescaped puts
+    /// ODP pushes the text of its master pages, Org pushes Org source — and writing those unescaped puts
     /// author-typed text into the output as markup.
     /// </summary>
     [Fact]
@@ -195,11 +195,21 @@ public class StyledHtmlRendererTests
         var html = InternalElement.TextElement(ElementKind.RawBlock, "<b>bold</b>", 0);
         html.Attributes = new Dictionary<string, string> { ["format"] = "html" };
         var notes = InternalElement.TextElement(ElementKind.RawBlock, "<number>", 0);
-        notes.Attributes = new Dictionary<string, string> { ["format"] = "odp-speaker-notes" };
+        notes.Attributes = new Dictionary<string, string> { ["format"] = "odp-master-page" };
 
         string rendered = Render(new HtmlOutputConfig(), DocOf(html, notes));
         Assert.Contains("<b>bold</b>", rendered);
         Assert.Contains("<pre class=\"kb-pre kb-raw\">&lt;number&gt;</pre>", rendered);
+    }
+
+    [Fact]
+    public void SpeakerNotesAreAnAsideAndNeverMarkup()
+    {
+        var notes = InternalElement.TextElement(ElementKind.RawBlock, "Say <b>\nthen stop", 0);
+        notes.Attributes = new Dictionary<string, string> { ["format"] = "speaker-notes" };
+
+        Assert.Contains("<aside class=\"kb-notes\">\n<p>Say &lt;b&gt;</p>\n<p>then stop</p>\n</aside>",
+            Render(new HtmlOutputConfig(), DocOf(notes)));
     }
 
     [Fact]
