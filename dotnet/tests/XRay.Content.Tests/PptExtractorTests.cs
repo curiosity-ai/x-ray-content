@@ -102,6 +102,22 @@ public class PptExtractorTests
     // ── tests ──────────────────────────────────────────────────────────────────
 
     [Fact]
+    public void ShapesGroupedTooDeepAreReported()
+    {
+        byte[] deep = Shape(Text(OtherText, "lost"));
+        for (int i = 0; i < 70; i++) deep = Container(0xF003, deep);
+        var file = Deck(1, new (uint, byte[])[]
+        {
+            (1, Container(0x03E8, List(0, Persist(2, 256)))),
+            (2, Slide(Shape(Text(OtherText, "kept")), deep)),
+        });
+        var doc = Assert.Single(new Extractor().Extract(ExtractInput.FromBytes(file, "application/vnd.ms-powerpoint"), new ExtractionConfig()).Results);
+        Assert.Contains("kept", doc.Content);
+        Assert.DoesNotContain("lost", doc.Content);
+        Assert.Single(doc.ProcessingWarnings, w => w.Message.Contains("Shapes grouped more than 64 levels"));
+    }
+
+    [Fact]
     public void PlaceholderTextIsReadFromTheOutline()
     {
         var file = Deck(1, new (uint, byte[])[]

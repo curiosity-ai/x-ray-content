@@ -11,7 +11,7 @@ namespace XRay.Content.Internal.Tables;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This limit truncates where every other one refuses: a workbook one row past it is still a
+/// This limit truncates rather than refuses: a workbook one row past it is still a
 /// workbook its reader wants, so extraction keeps the cells in reading order up to the limit, stops
 /// there, and says so in a <see cref="ProcessingWarning"/>. Upstream arrived at the same rule
 /// (<c>extraction/excel/table_budget.rs</c>) at row granularity; here the last row may be partial.
@@ -218,6 +218,8 @@ internal sealed class CellAllowance
     /// <summary>Add the warnings that say what was left out, naming it. Adds none when nothing was.</summary>
     public void Report(List<ProcessingWarning> warnings, string source)
     {
+        // So that a document this one is inside of can pass it on.
+        if (_cut.Count > 0 || _leftOut.Count > 0 || _tooSparse.Count > 0) LimitWarnings.MarkReached("max_table_cells");
         if (_cut.Count > 0 || _leftOut.Count > 0)
         {
             var sb = new StringBuilder();
@@ -277,6 +279,9 @@ internal sealed class SheetCells
     private int _firstRow = int.MaxValue, _lastRow = -1, _firstCol = int.MaxValue, _lastCol = -1;
     private bool _ordered = true;
 
+    /// <summary>The text limit stopped the sheet and not the cell limit; it has a warning of its own.</summary>
+    private bool _outOfText;
+
     public SheetCells(SecurityBudget budget, string sheetName)
     {
         _budget = budget;
@@ -310,7 +315,13 @@ internal sealed class SheetCells
             }
             // Per cell and not per distinct string: one shared string cited by every cell is
             // stored once and written out a million times.
-            _budget.AccountText(Encoding.UTF8.GetByteCount(text));
+            text = _budget.Fit(text);
+            if (_budget.Stopped)
+            {
+                Truncated = true;
+                _outOfText = true;
+                if (text.Length == 0) return false;
+            }
             if (_cells.Count > 0)
             {
                 var last = _cells[^1];
@@ -330,13 +341,13 @@ internal sealed class SheetCells
     {
         if (LeftOut)
         {
-            _allowance.NoteLeftOut(_what);
+            if (!_outOfText) _allowance.NoteLeftOut(_what);
             return null;
         }
         if (_lastRow < 0) return null;
 
         if (!_ordered) SortAndMerge();
-        if (Truncated)
+        if (Truncated && !_outOfText)
         {
             var last = _cells[^1];
             _allowance.NoteCut($"{_what} (after cell {CellReference.Format(last.Row, last.Col)})");

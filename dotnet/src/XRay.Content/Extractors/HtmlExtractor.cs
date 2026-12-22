@@ -38,7 +38,7 @@ public sealed class HtmlExtractor : IExtractor
         // walk collects is the same either way, so only the fallback text changes.
         bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
         string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure);
-        var doc = MapStructure(structure, contentText, config.SecurityLimits, out bool tablesCut);
+        var doc = MapStructure(structure, contentText, config.SecurityLimits, out bool cut, out bool textCut);
 
         // Upstream normalizes the input once, before anything reads it, so the metadata collector
         // — which runs inside its conversion — never sees a carriage return. This port collects
@@ -62,14 +62,15 @@ public sealed class HtmlExtractor : IExtractor
         if (config.OutputFormat.Which == OutputFormat.Kind.Markdown)
         {
             metadata.OutputFormat = "markdown";
-            // The conversion holds every table whole. Where the table-cell limit cut one, the
-            // markdown is rendered from the document instead, so both say the same.
-            if (!tablesCut) doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(contentText);
+            // The conversion holds everything. Where a limit cut a table or the text, the markdown is
+            // rendered from the document instead, so both say the same.
+            if (!cut) doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(contentText);
         }
 
         doc.Metadata = metadata;
         doc.MimeType = mimeType;
-        RecoverMathmlFormulas(html, doc);
+        // Formulas go at the end, which a document that ran out of text does not reach.
+        if (!textCut) RecoverMathmlFormulas(html, doc);
         RecoverTableCaptions(html, doc);
         return doc;
     }
@@ -204,7 +205,7 @@ public sealed class HtmlExtractor : IExtractor
     /// with content but no recognised blocks.
     /// </summary>
     private static InternalDocument MapStructure(
-        HtmlStructureCollector structure, string content, SecurityLimits? limits, out bool tablesCut)
+        HtmlStructureCollector structure, string content, SecurityLimits? limits, out bool cut, out bool textCut)
     {
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
         var builder = new InternalDocumentBuilder("html");
@@ -213,7 +214,8 @@ public sealed class HtmlExtractor : IExtractor
             if (structure.Nodes[i].Parent < 0) roots.Add(i);
         WalkStructure(structure, roots, builder, budget);
         budget.Cells.Report(builder.Warnings, "html");
-        tablesCut = budget.Cells.Exhausted;
+        textCut = budget.Stopped;
+        cut = budget.Cells.Exhausted || textCut;
         var doc = builder.Build();
 
         // Upstream pushes the conversion text verbatim, trailing newline and all — the html and
@@ -221,7 +223,8 @@ public sealed class HtmlExtractor : IExtractor
         if (doc.Elements.Count == 0 && content.Length > 0)
         {
             var fallback = new InternalDocumentBuilder("html");
-            fallback.PushParagraph(content, new(), null, null);
+            fallback.Warnings.AddRange(builder.Warnings);
+            fallback.PushParagraph(budget.Fit(content), new(), null, null);
             return fallback.Build();
         }
         return doc;
@@ -232,7 +235,7 @@ public sealed class HtmlExtractor : IExtractor
     {
         foreach (int idx in indices)
         {
-            budget.Step();
+            if (!budget.Continue()) return;
             var node = s.Nodes[idx];
             switch (node.Kind)
             {
@@ -244,12 +247,12 @@ public sealed class HtmlExtractor : IExtractor
                     budget.Leave();
                     break;
                 case StructureKind.Heading:
-                    budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    b.PushHeading(node.Level, node.Text, null, null);
+                    if (!budget.TryFit(node.Text, out string heading)) return;
+                    b.PushHeading(node.Level, heading, null, null);
                     break;
                 case StructureKind.Paragraph:
-                    budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    b.PushParagraph(node.Text, new(), null, null);
+                    if (!budget.TryFit(node.Text, out string paragraph)) return;
+                    b.PushParagraph(paragraph, new(), null, null);
                     break;
                 case StructureKind.List:
                     budget.Enter();
@@ -262,8 +265,8 @@ public sealed class HtmlExtractor : IExtractor
                 {
                     bool ordered = node.Parent >= 0
                         && s.Nodes[node.Parent] is { Kind: StructureKind.List, Ordered: true };
-                    budget.AccountText(Encoding.UTF8.GetByteCount(node.Text));
-                    b.PushListItem(node.Text, ordered, new(), null, null);
+                    if (!budget.TryFit(node.Text, out string item)) return;
+                    b.PushListItem(item, ordered, new(), null, null);
                     WalkStructure(s, node.Children, b, budget);
                     break;
                 }
@@ -282,7 +285,8 @@ public sealed class HtmlExtractor : IExtractor
                         string display = node.Src is { } src
                             ? (text.Length == 0 ? $"![]({src})" : $"![{text}]({src})")
                             : text;
-                        budget.AccountText(Encoding.UTF8.GetByteCount(display));
+                        // Half a picture's markup is no use, so it goes in whole or not at all.
+                        if (budget.Fit(display).Length < display.Length) return;
                         b.PushParagraph(display, new(), null, null);
                     }
                     if (node.Src is { Length: > 0 } imageSrc)

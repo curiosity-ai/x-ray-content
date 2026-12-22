@@ -1,3 +1,4 @@
+using XRay.Content.Core;
 using System.Text;
 using XRay.Content.Internal.Tables;
 
@@ -27,11 +28,17 @@ internal sealed class FormulaSummary
     /// Record a formula cell. A formula with no text of its own (a shared formula defined in
     /// another cell) is not listed and still counts towards the origin.
     /// </summary>
-    public void Add(int row, int col, string text)
+    /// <param name="text">Null for a formula that was not decoded because <see cref="WantsText"/> is false.</param>
+    public void Add(int row, int col, string? text)
     {
         _firstRow = Math.Min(_firstRow, row);
         _firstCol = Math.Min(_firstCol, col);
-        if (text.Length > 0 && WantsText) _entries.Add(new PlacedCell(row, col, text));
+        if (text is "") return;
+        if (WantsText) _entries.Add(new PlacedCell(row, col, text ?? ""));
+        else
+            LimitWarnings.Note("max_formulas", "excel",
+                $"Only the first {MaxEntries} formulas of a sheet are listed in the metadata. The values of all cells were "
+                + "extracted.");
     }
 
     /// <summary>The list, or null when the sheet has no formula with text.</summary>

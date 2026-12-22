@@ -282,7 +282,13 @@ internal static class MimeParser
         {
             var (value, ps) = HeaderDecoder.ParseParameterized(ctRaw);
             if (value.Length > 0) part.ContentType = value;
-            if (ps.TryGetValue("boundary", out var b) && b.Length > 0 && depth < MaxPartDepth) part.Boundary = b;
+            if (ps.TryGetValue("boundary", out var b) && b.Length > 0)
+            {
+                if (depth < MaxPartDepth) part.Boundary = b;
+                else
+                    LimitWarnings.Note("max_part_depth", "email",
+                        $"Message parts nested more than {MaxPartDepth} levels deep were not taken apart, so their text may be missing.");
+            }
             if (ps.TryGetValue("charset", out var cs)) part.Charset = cs;
             if (ps.TryGetValue("name", out var nm)) part.ContentTypeName = ParameterText(nm, part.Charset);
         }

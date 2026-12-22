@@ -1,4 +1,4 @@
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using XRay.Content.Types;
 
 namespace XRay.Content.Core.Ocr;
@@ -75,21 +75,15 @@ internal static class OcrImageSource
 
         try
         {
-            using var archive = new ZipArchive(new MemoryStream(content.ToArray()), ZipArchiveMode.Read);
+            using var archive = new ZipPackage(content.ToArray(), config.SecurityLimits);
             foreach (var entry in archive.Entries.OrderBy(e => e.FullName, StringComparer.Ordinal))
             {
                 if (already.Contains(entry.FullName)) continue;
                 if (!folders.Any(f => entry.FullName.StartsWith(f, StringComparison.OrdinalIgnoreCase))) continue;
                 if (!IsRecognisableImage(entry.FullName)) continue;
 
-                byte[] bytes;
-                using (var stream = entry.Open())
-                using (var buffer = new MemoryStream())
-                {
-                    stream.CopyTo(buffer);
-                    bytes = buffer.ToArray();
-                }
-                if (bytes.Length == 0) continue;
+                // A picture over a limit is skipped, which a warning says.
+                if (entry.TryReadAll() is not { Length: > 0 } bytes) continue;
 
                 doc.Images.Add(new ExtractedImage
                 {

@@ -88,6 +88,7 @@ public sealed class Extractor
             }
             else
             {
+                using var limits = LimitWarnings.Begin();
                 var internalDoc = extractor.Extract(bytes, mimeType, config);
                 Cancel.ThrowIfRequested();
                 // Before derive, unlike the QR pass: working on the element stream lets an
@@ -106,6 +107,7 @@ public sealed class Extractor
                 // Runs after the content is rendered, because the payloads are appended to that
                 // rendered text and not just recorded per image.
                 QrPostProcessor.Process(extracted, config);
+                limits.MoveTo(extracted);
                 result.Results.Add(extracted);
             }
         }

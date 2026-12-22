@@ -97,12 +97,36 @@ currency), and errors as `#DIV/0!`, `#N/A` and so on. Besides the cells of XLSX,
 **Large tables are cut, not refused.** `SecurityLimits.MaxTableCells` (1,000,000 by default) counts the filled cells of a
 document's tables. Past it, extraction keeps the cells in reading order up to the limit, succeeds, and adds a
 `ProcessingWarning` that names the limit, how many cells were kept, and which sheets or tables were cut short or left
-out. Sheet names and counts still describe the whole workbook. Every other limit in `SecurityLimits` refuses the
-document instead.
+out. Sheet names and counts still describe the whole workbook.
 
 ```csharp
 var config = new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxTableCells = 5_000_000 } };
 ```
+
+## Limits
+
+`SecurityLimits` bounds what one file may cost. Reaching one of these keeps what was read up to there and adds a
+`ProcessingWarning` that names the limit, once per document:
+
+| Limit | Default | Past it |
+|---|---|---|
+| `MaxContentSize` | 100 MiB of text (not counted for plain text, DOCX, EPUB and e-mail) | the rest of the text is left out |
+| `MaxIterations` | 10,000,000 processing steps | reading stops |
+| `MaxTableCells` | 1,000,000 filled cells | the rest of the cells are left out |
+| `MaxArchiveSize` | 2 GiB unpacked | entries that do not fit are left out; a gzip keeps its start |
+| `MaxFilesInArchive` | 100,000 entries | the rest are left out |
+| `MaxCompressionRatio` | 100:1, for entries of 1 MiB or more | the entry is skipped |
+
+The archive limits count the bytes really unpacked and include archives nested in the archive. They also hold for the
+formats that are ZIP files inside (Office, OpenDocument, EPUB, HWPX, iWork), where a part may compress to 500:1, or
+to anything below 256 MiB. There a picture, a chart or a slide over a limit is skipped with a warning; a file whose
+main part is over it fails with a `security` error, because nothing could be read without that part.
+
+`MaxPages` (none by default), the nesting limits and `MaxEntityLength` refuse the document instead.
+
+Some limits are fixed, among them 10,000 bookmarks, 1,000,000 instructions in a PDF page's content, archives and
+attachments nested three deep, 500 MiB of text from the files of one archive, and 100,000 listed links. They add a warning in the same way. A document inside an
+archive has warnings of its own, in `Children[i].Result`, and the archive's warnings name each child that was cut.
 
 ## PDF features
 

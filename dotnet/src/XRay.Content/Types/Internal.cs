@@ -1,3 +1,4 @@
+using XRay.Content.Core;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
@@ -273,5 +274,8 @@ public sealed class InternalDocument
     {
         if (Uris.Count < MaxUris)
             Uris.Add(uri);
+        else
+            LimitWarnings.Note("max_uris", "uris",
+                $"Only the first {LimitWarnings.Number(MaxUris)} links were listed. The text of the others was still extracted.");
     }
 }

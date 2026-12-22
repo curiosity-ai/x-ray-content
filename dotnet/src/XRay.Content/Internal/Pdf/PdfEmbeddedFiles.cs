@@ -54,9 +54,9 @@ internal static class PdfEmbeddedFiles
 
         void Add(PdfObject? filespecRef, string treeName, string source, uint? page)
         {
-            if (files.Count >= Math.Min(MaxFiles, limits.MaxFilesInArchive)) return;
             Cancel.ThrowIfRequested();
-            var file = ReadFileSpec(pdf, filespecRef, treeName, source, page, limits, options, ref totalBytes, seenStreams, warnings);
+            long left = Math.Min(MaxFiles, limits.MaxFilesInArchive) - files.Count;
+            var file = ReadFileSpec(pdf, filespecRef, treeName, source, page, left, limits, options, ref totalBytes, seenStreams, warnings);
             if (file is not null) files.Add(file);
         }
 
@@ -97,7 +97,7 @@ internal static class PdfEmbeddedFiles
         PdfDocument pdf, PdfObject node, int depth, ref int nodes, HashSet<PdfRef> visited,
         Action<string, PdfObject> onPair)
     {
-        if (depth > MaxNameTreeDepth || nodes >= MaxNameTreeNodes) return;
+        if (depth > MaxNameTreeDepth || nodes >= MaxNameTreeNodes) { NoteTreeCut(); return; }
         nodes++;
         if (node is PdfRef r && !visited.Add(r)) return;
         var dict = pdf.Resolve(node).AsDict();
@@ -113,13 +113,18 @@ internal static class PdfEmbeddedFiles
         if (pdf.Resolve(dict.Get("Kids")).AsArray() is { } kids)
             foreach (var kid in kids.Items)
             {
-                if (nodes >= MaxNameTreeNodes) break;
+                if (nodes >= MaxNameTreeNodes) { NoteTreeCut(); break; }
                 WalkNameTree(pdf, kid, depth + 1, ref nodes, visited, onPair);
             }
     }
 
+    private static void NoteTreeCut() =>
+        LimitWarnings.Note("pdf_embedded_file_names", "pdf_embedded_files",
+            $"Only the first {MaxNameTreeNodes} nodes of the list of embedded files were read (to {MaxNameTreeDepth} "
+            + "levels), so some embedded files are missing.");
+
     private static PdfEmbeddedFile? ReadFileSpec(
-        PdfDocument pdf, PdfObject? specObject, string treeName, string source, uint? page,
+        PdfDocument pdf, PdfObject? specObject, string treeName, string source, uint? page, long left,
         SecurityLimits limits, PdfOptions options, ref long totalBytes, HashSet<int> seenStreams,
         List<ProcessingWarning> warnings)
     {
@@ -134,6 +139,14 @@ internal static class PdfEmbeddedFiles
         int? streamNumber = (streamObject as PdfRef)?.Number;
         if (streamNumber is { } n && !seenStreams.Add(n)) return null; // already listed
         if (pdf.Resolve(streamObject) is not PdfStream stream) return null;
+        if (left <= 0)
+        {
+            LimitWarnings.NoteItem("max_files_in_archive", "pdf_embedded_files",
+                $"Only the first {LimitWarnings.Number(Math.Min(MaxFiles, limits.MaxFilesInArchive))} embedded files were "
+                + "extracted (MaxFilesInArchive, and never more than "
+                + $"{LimitWarnings.Number(MaxFiles)}). Left out", name.Length == 0 ? "attachment" : name);
+            return null;
+        }
 
         var file = new PdfEmbeddedFile
         {

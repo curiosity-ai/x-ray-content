@@ -2,8 +2,9 @@
 // of the Numbers schema needed for sheet and table names, string dictionaries, tiles, rows
 // and cells, plus the flat-text fallback used when that walk finds nothing.
 
+using XRay.Content.Core;
 using System.Globalization;
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using XRay.Content.Types;
 
 namespace XRay.Content.Internal.IWork;
@@ -169,7 +170,7 @@ internal static class NumbersParser
     /// Parse a Numbers package: the schema-aware walk first, the flat-text fallback when it
     /// yields no tables or fails for a non-security reason.
     /// </summary>
-    public static NumbersData Parse(ZipArchive archive)
+    public static NumbersData Parse(ZipPackage archive)
     {
         try
         {
@@ -183,7 +184,7 @@ internal static class NumbersParser
         return ParseLegacy(archive);
     }
 
-    private static NumbersData ParseStructured(ZipArchive archive)
+    private static NumbersData ParseStructured(ZipPackage archive)
     {
         var data = new NumbersData();
         var objects = ReadIwaObjects(archive, data.Warnings);
@@ -206,7 +207,7 @@ internal static class NumbersParser
         return data;
     }
 
-    private static NumbersData ParseLegacy(ZipArchive archive)
+    private static NumbersData ParseLegacy(ZipPackage archive)
     {
         var data = new NumbersData { Metadata = IwaContainer.ExtractMetadataFromZip(archive) };
         var tableCells = new List<List<string>>();
@@ -222,7 +223,7 @@ internal static class NumbersParser
             {
                 decompressed = IwaContainer.ReadIwaFile(archive, path);
             }
-            catch (Exception error) when (error is IwaFormatException or InvalidDataException)
+            catch (Exception error) when (error is IwaFormatException or InvalidDataException or SecurityException)
             {
                 IwaContainer.PushMemberParseWarning(data.Warnings, path, error);
                 continue;
@@ -250,7 +251,7 @@ internal static class NumbersParser
     }
 
     private static Dictionary<ulong, List<IwaObject>> ReadIwaObjects(
-        ZipArchive archive, List<ProcessingWarning> warnings)
+        ZipPackage archive, List<ProcessingWarning> warnings)
     {
         var objects = new Dictionary<ulong, List<IwaObject>>();
         foreach (var path in IwaContainer.CollectIwaPaths(archive))
@@ -261,7 +262,7 @@ internal static class NumbersParser
             {
                 decompressed = IwaContainer.ReadIwaFile(archive, path);
             }
-            catch (Exception error) when (error is IwaFormatException or InvalidDataException)
+            catch (Exception error) when (error is IwaFormatException or InvalidDataException or SecurityException)
             {
                 IwaContainer.PushMemberParseWarning(warnings, path, error);
                 continue;

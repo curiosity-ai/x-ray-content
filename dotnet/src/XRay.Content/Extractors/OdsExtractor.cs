@@ -2,7 +2,7 @@
 // branch). The sheets themselves are read by Internal/Odf/OdsReader.cs.
 
 using System.Globalization;
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Text.Json;
 using XRay.Content.Core;
@@ -26,9 +26,9 @@ public sealed class OdsExtractor : IExtractor
         byte[] bytes = content.ToArray();
         var budget = SecurityBudget.FromConfig(config);
         var warnings = new List<ProcessingWarning>();
-        var sheets = OdsReader.Read(bytes, budget, warnings);
+        var sheets = OdsReader.Read(bytes, config.SecurityLimits, budget, warnings);
 
-        var props = ReadOfficeProperties(bytes);
+        var props = ReadOfficeProperties(bytes, config.SecurityLimits);
 
         var doc = SheetDocument.Build(sheets, NoHiddenSheets, budget);
         doc.ProcessingWarnings.AddRange(warnings);
@@ -90,12 +90,11 @@ public sealed class OdsExtractor : IExtractor
     /// `meta.xml`, which the OOXML reader does not look at, so without this every ODS came
     /// back with no title, author or dates.
     /// </summary>
-    private static OdtProperties? ReadOfficeProperties(byte[] bytes)
+    private static OdtProperties? ReadOfficeProperties(byte[] bytes, SecurityLimits? limits)
     {
         try
         {
-            using var stream = new MemoryStream(bytes, writable: false);
-            using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+            using var archive = new ZipPackage(bytes, limits);
             return XRay.Content.Internal.Odf.OdfMetadata.Extract(archive);
         }
         catch (Exception) when (Cancel.NotCancelling)

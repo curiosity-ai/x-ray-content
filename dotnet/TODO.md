@@ -1006,6 +1006,25 @@ Ported on the way: fifteen-digit rounding of numbers without a format (office-98
 
 Not ported with `TableCoverage`: `carried_where_printed`, split numbers and formulas.
 
+## Deliberate deviations from upstream: limits (2026-12-22)
+
+- **Limits on amount cut, they do not refuse.** `max_content_size`, `max_iterations`, `max_archive_size`,
+  `max_files_in_archive` and `max_compression_ratio` keep what was read up to them and add one warning per document
+  naming the limit (`Core/LimitWarnings.cs`). Upstream fails the document, and fails a whole ZIP for one entry. Nesting
+  depth, `max_entity_length` and `max_pages` still refuse, as upstream does.
+- **`max_files_in_archive` is 100,000 and `max_archive_size` 2 GiB** (upstream 10,000 and 500 MiB). Both are shared by
+  nested archives, counted on the bytes really unpacked, and hold for tar, 7z and gzip. Entries are read one at a time.
+  The ratio is not applied to gzip and 7z, as upstream does not either.
+- **Office, OpenDocument, EPUB, HWPX and iWork files are held to the archive limits** (`Internal/Archive/ZipPackage.cs`,
+  where the numbers are justified), with five times the ratio and no ratio below 256 MiB. Upstream checks some of them,
+  with the archive ratio. A main part over a limit is a `security` error, any other part a warning.
+- **`max_content_size` also holds for the text listed from an archive's own members.** Each child has the limit to
+  itself, and the documents of one archive together 500 MiB of text (or five times the limit), since all of them stay
+  in memory. Plain text, DOCX, EPUB and e-mail bodies are not counted against it, as they are not upstream.
+- **PDF bookmarks: 10,000 items, 500,000 named destinations in 100,000 tree nodes** (upstream 500, 2,000 and 500).
+- **Every fixed limit that leaves content out warns** (`SilentCutTests`). Limits that only bound a heuristic (table
+  detection, projection, scan detection, font tables) do not.
+
 ## Upstream sync, 2026-12-22
 
 `vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
@@ -2203,7 +2222,8 @@ hand-written ONNX runtime instead of a binding. See `tools/onnx-parity/README.md
 - [x] Document-structure tree derivation (for the structured object output).
 - [x] **Security limits** (`extractors/security.rs`). Ported 2026-08-26: `SecurityLimits` with
       upstream's defaults value for value, the five validators, the zip central-directory check
-      and the path-traversal predicate, threaded where upstream threads them. A refusal carries
+      and the path-traversal predicate, threaded where upstream threads them. (Limits on amount cut instead since
+      2026-12-22, see *Deliberate deviations from upstream: limits*.) A refusal carries
       upstream's `security`/1006 error item, or `validation`/1002 where the archive and HWPX
       extractors deliberately downgrade it. `--no-security` on the test runner lifts every limit
       so any difference can be attributed to them in one A/B.

@@ -1,4 +1,5 @@
 using System.Text;
+using XRay.Content.Core;
 using System.Xml.Linq;
 
 namespace XRay.Content.Internal.Ooxml;
@@ -136,7 +137,7 @@ public static class DocxReader
         doc.NumberingOrdered = ReadNumbering(pkg);
 
         doc.ImageRelationships = rels;
-        var mainXml = pkg.ReadXml("word/document.xml");
+        var mainXml = pkg.ReadMainXml("word/document.xml");
         var body = mainXml?.Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "body");
         if (body is not null)
         {
@@ -669,7 +670,13 @@ public static class DocxReader
         foreach (var p in Paragraphs(container))
         {
             paragraphs.Add(ParseParagraph(p, rels));
-            if (nesting == MaxBoxNesting) continue;
+            if (nesting == MaxBoxNesting)
+            {
+                if (BoxContents(p).Any())
+                    LimitWarnings.Note("max_box_depth", "docx",
+                        $"Text boxes nested more than {MaxBoxNesting} levels deep in a table cell were not read.");
+                continue;
+            }
             foreach (var box in BoxContents(p)) AddCellParagraphs(box, paragraphs, rels, nesting + 1);
         }
     }

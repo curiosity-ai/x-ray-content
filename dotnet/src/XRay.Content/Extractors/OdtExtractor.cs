@@ -2,7 +2,7 @@
 // Tracked-changes/revisions are omitted (the C# port's
 // InternalDocument.Revisions is [JsonIgnore]); image_kind::classify is skipped.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
@@ -26,8 +26,7 @@ public sealed class OdtExtractor : IExtractor
         byte[] bytes = content.ToArray();
 
         InternalDocument doc;
-        using (var archiveStream = new MemoryStream(bytes, writable: false))
-        using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read))
+        using (var archive = new ZipPackage(bytes, config.SecurityLimits))
         {
             doc = OdfContentParser.BuildInternalDocument(archive, config.SecurityLimits);
         }
@@ -35,8 +34,7 @@ public sealed class OdtExtractor : IExtractor
 
         // Metadata from meta.xml.
         OdtProperties props;
-        using (var metaStream = new MemoryStream(bytes, writable: false))
-        using (var metaArchive = new ZipArchive(metaStream, ZipArchiveMode.Read))
+        using (var metaArchive = new ZipPackage(bytes, config.SecurityLimits))
         {
             props = OdfMetadata.Extract(metaArchive);
         }

@@ -5,7 +5,8 @@
 // this port has no budget layer. The one limit kept is the 64 MiB decompression cap, which
 // upstream applies as a fixed constant rather than a configured limit.
 
-using System.IO.Compression;
+using XRay.Content.Core;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using XRay.Content.Types;
 
@@ -39,27 +40,20 @@ internal static class IwaContainer
     }
 
     /// <summary>Every archive entry whose path ends with <c>.iwa</c>, in archive order.</summary>
-    public static List<string> CollectIwaPaths(ZipArchive archive) =>
+    public static List<string> CollectIwaPaths(ZipPackage archive) =>
         archive.Entries
             .Select(e => e.FullName)
             .Where(name => name.EndsWith(".iwa", StringComparison.Ordinal))
             .ToList();
 
     /// <summary>Read and Snappy-decompress a single <c>.iwa</c> member.</summary>
-    public static byte[] ReadIwaFile(ZipArchive archive, string path)
+    public static byte[] ReadIwaFile(ZipPackage archive, string path)
     {
         var entry = archive.GetEntry(path) ?? throw new IwaFormatException($"IWA file not found in archive: {path}");
         if (entry.Length > MaxDecompressedSize)
             throw new IwaFormatException($"IWA file {path} is larger than the {MaxDecompressedSize} byte limit");
 
-        byte[] raw;
-        using (var stream = entry.Open())
-        using (var buffer = new MemoryStream())
-        {
-            stream.CopyTo(buffer);
-            raw = buffer.ToArray();
-        }
-        return DecodeIwaStream(raw);
+        return DecodeIwaStream(entry.ReadAll());
     }
 
     /// <summary>
@@ -143,7 +137,12 @@ internal static class IwaContainer
 
     private static void ExtractProtoFields(ReadOnlySpan<byte> data, List<string> texts, int depth)
     {
-        if (depth >= MaxNestingDepth) return;
+        if (depth >= MaxNestingDepth)
+        {
+            LimitWarnings.Note("max_nesting_depth", "iwork",
+                $"Data nested more than {LimitWarnings.Number(MaxNestingDepth)} levels deep was not read.");
+            return;
+        }
 
         int position = 0;
         while (position < data.Length)
@@ -276,7 +275,7 @@ internal static class IwaContainer
     /// Metadata from <c>Metadata/Properties.plist</c> and <c>Metadata/DocumentIdentifier</c>.
     /// An unreadable or absent member simply leaves the field unset.
     /// </summary>
-    public static Metadata ExtractMetadataFromZip(ZipArchive archive)
+    public static Metadata ExtractMetadataFromZip(ZipPackage archive)
     {
         var metadata = new Metadata();
 
@@ -292,16 +291,13 @@ internal static class IwaContainer
         return metadata;
     }
 
-    private static string? ReadEntryText(ZipArchive archive, string name)
+    private static string? ReadEntryText(ZipPackage archive, string name)
     {
         var entry = archive.GetEntry(name);
         if (entry is null) return null;
         try
         {
-            using var stream = entry.Open();
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
-            return TryDecodeUtf8(buffer.ToArray(), out string text) ? text : null;
+            return entry.TryReadAll() is { } bytes && TryDecodeUtf8(bytes, out string text) ? text : null;
         }
         catch (InvalidDataException)
         {

@@ -605,7 +605,12 @@ public sealed class PdfContentExtractor
     {
         var xobj = _doc.Resolve(xobjects?.Get(name));
         if (xobj is not PdfStream st) return;
-        if (_doc.Resolve(st.Dict.Get("Subtype")).AsName() != "Form" || !_forms.TryEnter(st)) return;
+        if (_doc.Resolve(st.Dict.Get("Subtype")).AsName() != "Form") return;
+        if (!_forms.TryEnter(st))
+        {
+            if (_forms.Spent) PdfFormBudget.NoteSpent();
+            return;
+        }
         // Save state, apply form Matrix, run form content with its resources.
         _stack.Push(_gs.Clone());
         // A Form XObject is path-isolated at both boundaries: pdf_oxide discards whatever

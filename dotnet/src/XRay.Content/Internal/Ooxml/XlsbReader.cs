@@ -53,7 +53,7 @@ public static class XlsbReader
 
     internal static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats, SecurityBudget budget)
     {
-        using var pkg = new OoxmlPackage(content);
+        using var pkg = new OoxmlPackage(content, budget.Limits);
         var wb = new ExcelWorkbook();
 
         var shared = ReadSharedStrings(pkg);
@@ -83,7 +83,7 @@ public static class XlsbReader
     private static List<(string Name, string Target)> ReadSheetOrder(OoxmlPackage pkg)
     {
         var result = new List<(string, string)>();
-        var bin = pkg.ReadBytes("xl/workbook.bin");
+        var bin = pkg.ReadMainBytes("xl/workbook.bin");
         if (bin is null) return result;
 
         // rId → target (relative to xl/), from the sibling XML rels part.

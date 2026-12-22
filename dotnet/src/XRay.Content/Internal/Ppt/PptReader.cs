@@ -211,6 +211,9 @@ internal sealed class PptReader
             long previous = U32(atom.Start + 8);
             if (previous == 0 || previous >= edit) break;
             edit = previous;
+            if (hop == MaxUserEdits - 1)
+                LimitWarnings.Note("max_user_edits", "ppt",
+                    $"Only the last {LimitWarnings.Number(MaxUserEdits)} saves of the file were read; what was last changed before them may be missing.");
         }
 
         if (LiveRecord(persist, documentId, RtDocument) is not { } document) return null;
@@ -273,8 +276,13 @@ internal sealed class PptReader
                 string text = ReadText(record);
                 if (text.Length > 0) texts.Add(text);
             }
-            else if ((_data[record.Offset] & 0x0F) == 0x0F && depth < MaxDepth)
+            else if ((_data[record.Offset] & 0x0F) == 0x0F)
             {
+                if (depth >= MaxDepth)
+                {
+                    LimitWarnings.Note("max_record_depth", "ppt", $"Records nested more than {MaxDepth} levels deep were not read.");
+                    continue;
+                }
                 CollectLooseText(Children(record.Start, record.End), texts, depth + 1);
             }
         }
@@ -384,7 +392,11 @@ internal sealed class PptReader
     private void CollectShapes(
         Record container, List<TextBlock> outline, bool[] shown, List<TextBlock> blocks, bool notesPage, int depth)
     {
-        if (depth > MaxDepth) return;
+        if (depth > MaxDepth)
+        {
+            LimitWarnings.Note("max_shape_depth", "ppt", $"Shapes grouped more than {MaxDepth} levels deep were not read.");
+            return;
+        }
         foreach (var child in Children(container.Start, container.End))
         {
             if (child.Type is RtArtDrawing or RtArtGroup)

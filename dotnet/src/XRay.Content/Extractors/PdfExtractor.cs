@@ -309,14 +309,9 @@ public sealed class PdfExtractor : IExtractor
                 Message = $"{pdf.SkippedStreams} stream read(s) skipped: the data expands far past what the size of the file can justify.",
             });
 
-        // The growth guard runs over the finished elements rather than the input: a PDF's own
-        // byte count says nothing about how much text it decompresses to, so the total is only
-        // knowable once the pages are read.
-        {
-            var budget = SecurityBudget.FromConfig(config);
-            foreach (var elem in doc.Elements)
-                budget.AccountText(System.Text.Encoding.UTF8.GetByteCount(elem.Text));
-        }
+        // Over the finished elements rather than the input: a PDF's own byte count says nothing about
+        // how much text it decompresses to, so the total is only knowable once the pages are read.
+        ContentLimit.Apply(doc, config.SecurityLimits);
 
         return doc;
     }

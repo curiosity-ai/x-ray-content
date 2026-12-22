@@ -36,8 +36,6 @@ internal static class AttachmentInlining
         IReadOnlyList<EmailAttachment> attachments,
         ExtractionConfig config)
     {
-        if (_depth >= MaxDepth || attachments.Count == 0) return;
-
         for (int idx = 0; idx < attachments.Count; idx++)
         {
             Cancel.ThrowIfRequested();
@@ -62,12 +60,21 @@ internal static class AttachmentInlining
             // nothing at all under plain — which is content in neither case.
             if (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) continue;
 
+            if (_depth >= MaxDepth)
+            {
+                LimitWarnings.NoteItem("max_archive_depth", "email",
+                    $"Attachments nested more than {MaxDepth} levels deep were not extracted", filename);
+                continue;
+            }
+
             _depth++;
             try
             {
                 var result = Extractor.Shared.Extract(ExtractInput.FromBytes(bytes, mime, filename), config);
                 if (result.Errors.Count > 0) continue;
 
+                // Only the attachment's text goes into the message, so what it was cut by has to be said here.
+                if (result.Results.FirstOrDefault() is { } child) LimitWarnings.NoteChild("email", filename, child);
                 string content = (result.Results.FirstOrDefault()?.Content ?? "").Trim();
                 if (content.Length == 0) continue;
 

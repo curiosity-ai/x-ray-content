@@ -27,7 +27,7 @@ public sealed class DocxExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var pkg = new OoxmlPackage(content);
+        using var pkg = new OoxmlPackage(content, config.SecurityLimits);
         var doc = DocxReader.Parse(pkg);
         var internalDoc = BuildInternalDocument(doc);
         PopulateImages(doc, internalDoc);

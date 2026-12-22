@@ -80,17 +80,22 @@ internal sealed class SheetChart
         // the part on its own: a thousand one-point series at a thousand places is a million cells.
         const long MaxCells = 100_000;
         int columns = (int)Math.Min(own.Count, 256);
+        if (columns < own.Count) NoteCut();
 
         var table = new List<List<string>> { new() { "" } };
         for (int c = 0; c < columns; c++) table[0].Add(own[c].Name);
         foreach (long at in points)
         {
-            if ((long)table.Count * columns > MaxCells) break;
+            if ((long)table.Count * columns > MaxCells) { NoteCut(); break; }
             var row = new List<string>(columns + 1) { categories.GetValueOrDefault(at, "") };
             for (int c = 0; c < columns; c++) row.Add(own[c].Values.GetValueOrDefault(at, ""));
             table.Add(row);
         }
         return table;
+
+        static void NoteCut() =>
+            LimitWarnings.Note("max_chart_cells", "excel",
+                $"The data of a chart was cut at {LimitWarnings.Number(MaxCells)} values or 256 series.");
     }
 }
 
@@ -162,16 +167,16 @@ internal static class SheetDocument
 
             foreach (string shape in extras.Shapes)
             {
-                budget.AccountText(Encoding.UTF8.GetByteCount(shape));
-                builder.PushParagraph(shape, new(), page, null);
-                AppendBlock(content, shape);
+                if (!budget.TryFit(shape, out string kept)) break;
+                builder.PushParagraph(kept, new(), page, null);
+                AppendBlock(content, kept);
             }
             foreach (var chart in extras.Charts)
             {
                 Cancel.ThrowIfRequested();
-                if (chart.Describe() is { } words)
+                if (budget.Stopped) break;
+                if (chart.Describe() is { } described && budget.TryFit(described, out string words))
                 {
-                    budget.AccountText(Encoding.UTF8.GetByteCount(words));
                     builder.PushParagraph(words, new(), page, null);
                     AppendBlock(content, words);
                 }
@@ -188,7 +193,7 @@ internal static class SheetDocument
                 string text = comment.Author is { Length: > 0 } author
                     ? $"{where} ({author}): {comment.Text}"
                     : $"{where}: {comment.Text}";
-                budget.AccountText(Encoding.UTF8.GetByteCount(text));
+                if (!budget.TryFit(text, out text)) break;
                 comments.Add((text, page));
                 AppendBlock(content, text);
             }

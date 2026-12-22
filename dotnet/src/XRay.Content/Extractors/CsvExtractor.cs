@@ -30,15 +30,20 @@ public sealed partial class CsvExtractor : IExtractor
         var budget = SecurityBudget.FromConfig(config);
         var rows = ParseCsv(text, delimiter, budget.Cells.Remaining, out int rowCount, out int colCount);
         rows = budget.Cells.Fit(rows, "the table");
-        foreach (var row in rows)
+        for (int r = 0; r < rows.Count; r++)
         {
             Cancel.ThrowIfRequested();
-            budget.Step();
-            foreach (var cell in row)
+            var row = rows[r];
+            for (int c = budget.Continue() ? 0 : -1; c >= 0 && c < row.Count && !budget.Stopped; c++)
             {
-                budget.CheckEntity(cell);
-                budget.AccountText(Encoding.UTF8.GetByteCount(cell));
+                budget.CheckEntity(row[c]);
+                row[c] = budget.Fit(row[c]);
+                if (budget.Stopped) row.RemoveRange(c + 1, row.Count - c - 1);
             }
+            if (!budget.Stopped) continue;
+            // A row the step limit stopped at was not read at all.
+            bool started = row.Count > 0 && budget.RanOutOfText;
+            rows.RemoveRange(started ? r + 1 : r, rows.Count - (started ? r + 1 : r));
         }
 
         Cancel.ThrowIfRequested();

@@ -20,10 +20,6 @@ public sealed class JupyterExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Upstream's one-line growth guard: the input's own size is charged against
-        // `max_content_size` before parsing, so a document too large to render is refused
-        // rather than rendered and then found to be too large.
-        SecurityBudget.FromConfig(config).AccountText(content.Length);
         var node = JsonNode.Parse(content.ToArray()) ?? throw new JsonException("invalid notebook");
         var notebook = node.AsObject();
 
@@ -88,6 +84,9 @@ public sealed class JupyterExtractor : IExtractor
         doc.Metadata = new Metadata { Language = languageName };
         foreach (var (k, v) in additional)
             doc.Metadata.Additional[k] = JsonSerializer.SerializeToElement(v, Json.Options);
+        // Upstream charges the size of the file against `max_content_size` and refuses one over it.
+        // Most of a large one is pictures, so it is the text that is charged here, and cut.
+        ContentLimit.Apply(doc, config.SecurityLimits);
         return doc;
     }
 

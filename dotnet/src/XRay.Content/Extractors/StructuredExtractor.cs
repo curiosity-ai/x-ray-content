@@ -76,7 +76,8 @@ public sealed class StructuredExtractor : IExtractor
             _ => null,
         };
 
-        var doc = BuildInternalDocument(result, sourceFormat, language, config.SecurityLimits);
+        var budget = SecurityBudget.FromConfig(config);
+        var doc = BuildInternalDocument(result, sourceFormat, language, budget);
         doc.MimeType = mimeType;
 
         // Assemble metadata.additional: field_count, data_format, plus text-field entries.
@@ -88,10 +89,15 @@ public sealed class StructuredExtractor : IExtractor
         // Surface the full flattened `path: value` view: the structured renderer only emits
         // headings/lists for a subset of shapes, so this is the one place a consumer can always
         // get every leaf field as text, regardless of source format or nesting.
-        if (result.Flattened.Count > 0)
-            additional["flattened_fields"] = JsonSerializer.SerializeToElement(result.Flattened);
+        // A document that was cut would otherwise be here in full, so this view gets as much again.
+        var flattened = result.Flattened;
+        var again = SecurityBudget.FromConfig(config);
+        if (budget.Stopped) flattened = flattened.TakeWhile(field => again.Fit(field).Length == field.Length).ToList();
+        if (flattened.Count > 0)
+            additional["flattened_fields"] = JsonSerializer.SerializeToElement(flattened);
         foreach (var (key, value) in result.Metadata)
-            additional[key] = JsonSerializer.SerializeToElement(value);
+            if (!budget.Stopped || again.Fit(value).Length == value.Length)
+                additional[key] = JsonSerializer.SerializeToElement(value);
 
         doc.Metadata = new Metadata { Additional = additional };
         return doc;
@@ -100,11 +106,10 @@ public sealed class StructuredExtractor : IExtractor
     // ── document building ───────────────────────────────────────────────────
 
     private static InternalDocument BuildInternalDocument(
-        StructuredResult result, string sourceFormat, string? language, SecurityLimits? limits)
+        StructuredResult result, string sourceFormat, string? language, SecurityBudget budget)
     {
         // Structured input is where nesting is cheapest to write and most expensive to walk:
-        // a few kilobytes of `[[[[...]]]]` is a recursion the depth counter is here to stop.
-        var budget = new SecurityBudget(limits ?? new SecurityLimits());
+        // a few kilobytes of `[[[[...]]]]` is a recursion the depth counter in the budget stops.
         // Render document structure (headings, sub-headings, lists) from the parsed value for
         // every structured format, not just JSON objects: YAML, TOML and JSONL parse into the
         // same shape, and a top-level array (JSONL's natural shape, and valid JSON on its own)
@@ -127,8 +132,7 @@ public sealed class StructuredExtractor : IExtractor
 
         // Fallback: a single code block with the raw content.
         var fallback = new InternalDocumentBuilder(sourceFormat);
-        budget.AccountText(Encoding.UTF8.GetByteCount(result.Content));
-        fallback.PushCode(result.Content, language, null, null);
+        fallback.PushCode(budget.Fit(result.Content), language, null, null);
         return fallback.Build();
     }
 
@@ -142,7 +146,7 @@ public sealed class StructuredExtractor : IExtractor
                 budget.Enter();
                 foreach (var prop in value.EnumerateObject())
                 {
-                    budget.Step();
+                    if (!budget.Continue()) break;
                     budget.CheckEntity(prop.Name);
                     var val = prop.Value;
                     switch (val.ValueKind)
@@ -160,14 +164,14 @@ public sealed class StructuredExtractor : IExtractor
                             string str = val.GetString()!;
                             budget.CheckEntity(str);
                             string rendered = $"{prop.Name}: {str}";
-                            budget.AccountText(Encoding.UTF8.GetByteCount(rendered));
+                            if (!budget.TryFit(rendered, out rendered)) break;
                             builder.PushParagraph(rendered, new(), null, null);
                             break;
                         }
                         default:
                         {
                             string rendered = $"{prop.Name}: {SerdeJson.Compact(val)}";
-                            budget.AccountText(Encoding.UTF8.GetByteCount(rendered));
+                            if (!budget.TryFit(rendered, out rendered)) break;
                             builder.PushParagraph(rendered, new(), null, null);
                             break;
                         }
@@ -202,7 +206,7 @@ public sealed class StructuredExtractor : IExtractor
         int index = 0;
         foreach (var value in values.EnumerateArray())
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             index++;
             if (value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
@@ -215,7 +219,7 @@ public sealed class StructuredExtractor : IExtractor
                 string text = value.ValueKind == JsonValueKind.String
                     ? value.GetString()!
                     : SerdeJson.Compact(value);
-                budget.AccountText(Encoding.UTF8.GetByteCount(text));
+                if (!budget.TryFit(text, out text)) break;
                 if (!listIsOpen) { builder.PushList(false); listIsOpen = true; }
                 builder.PushListItem(text, false, new(), null, null);
             }

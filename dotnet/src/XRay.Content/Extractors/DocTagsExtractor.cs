@@ -18,7 +18,7 @@ public sealed class DocTagsExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        SecurityBudget.FromConfig(config).AccountText(content.Length);
+        content = SecurityBudget.FromConfig(config).FitInput(content);
         var doc = DocTagsParser.Parse(Encoding.UTF8.GetString(content));
         doc.MimeType = mimeType;
         return doc;

@@ -8,8 +8,7 @@ using static XRay.Content.Tests.SyntheticSheets;
 namespace XRay.Content.Tests;
 
 /// <summary>
-/// <see cref="SecurityLimits.MaxTableCells"/> stops extraction at the limit and says so, where every
-/// other limit refuses the document.
+/// <see cref="SecurityLimits.MaxTableCells"/> stops extraction at the limit and says so.
 /// </summary>
 public class TableCellLimitTests
 {
@@ -239,16 +238,19 @@ public class TableCellLimitTests
         Assert.Equal(20_000, Filled(Extract(bytes, OdsMime, "a.ods", 20_000)).Count);
     }
 
-    /// <summary>The other limits still refuse: here, the text of the cells kept.</summary>
+    /// <summary>The text of the cells has a limit of its own, which cuts the same way.</summary>
     [Fact]
-    public void TheContentLimitStillThrows()
+    public void TheContentLimitCutsToo()
     {
         var (bytes, mime, file) = Document("xlsx");
         var result = new Extractor().Extract(ExtractInput.FromBytes(bytes, mime, file), new ExtractionConfig
         {
             SecurityLimits = new SecurityLimits { MaxContentSize = 30 },
         });
-        Assert.Equal("security", Assert.Single(result.Errors).ErrorType);
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.Equal(Expected(10), Filled(doc));
+        Assert.Contains("max_content_size", Assert.Single(doc.ProcessingWarnings).Message);
     }
 
     [Fact]

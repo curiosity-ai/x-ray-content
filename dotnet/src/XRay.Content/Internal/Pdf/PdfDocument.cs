@@ -1,6 +1,7 @@
 // Pure-managed PDF document reader: header, xref (table + stream), trailer, object
 // streams, indirect-object resolution, page tree. Ports the parts of pdf_oxide/lopdf
 // (crates/xberg/src/pdf/**) needed for text + metadata extraction.
+using XRay.Content.Core;
 using System.Text;
 
 namespace XRay.Content.Internal.Pdf;
@@ -520,11 +521,21 @@ public sealed class PdfDocument
         }
     }
 
+    private const int MaxPageTreeDepth = 100;
+    private const int MaxPageCount = 100_000;
+
     private static readonly string[] InheritableKeys = { "Resources", "MediaBox", "CropBox", "Rotate" };
 
     private void CollectPages(PdfDict node, PdfDict inherited, HashSet<PdfDict> visited, int depth, PdfRef? nodeRef)
     {
-        if (depth > 100 || _pages!.Count > 100000) return;
+        if (depth > MaxPageTreeDepth || _pages!.Count > MaxPageCount)
+        {
+            if (!visited.Contains(node))
+                LimitWarnings.Note("pdf_pages", "pdf",
+                    $"Only the first {LimitWarnings.Number(MaxPageCount)} pages, to {MaxPageTreeDepth} levels of the page "
+                    + "tree, are read, and the document has more.");
+            return;
+        }
         if (!visited.Add(node)) return;
         string? type = node.Get("Type").AsName();
         // Build effective inherited attributes. When two Pages nodes on the same root path both
