@@ -209,11 +209,10 @@ whose version is the `XRayPsdVersion` property in `src/XRay.Content/XRay.Content
 that version is on nuget.org, pack the library into a local feed and point restore at it with
 `-p:RestoreAdditionalProjectSources=<feed>`; the csproj comment has the commands.
 
-A handful of tests read binary fixtures from the `test_documents` corpus, which is not in git:
+A handful of tests read binary fixtures from the `test_documents` corpus, a submodule:
 
 ```sh
 git submodule update --init --depth 1 test_documents
-python3 test_documents/scripts/fetch_corpus.py     # ~580 MiB, re-runnable
 ```
 
 `tools/XRay.Content.TestRunner` runs the whole corpus and diffs each fixture against a golden

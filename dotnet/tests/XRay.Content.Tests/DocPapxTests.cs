@@ -28,7 +28,7 @@ public sealed class DocPapxTests
             AppContext.BaseDirectory, "../../../../../../test_documents", relative);
         Assert.True(File.Exists(path),
             $"corpus fixture missing at {relative}; run `git submodule update --init test_documents` "
-            + "and `python3 test_documents/scripts/fetch_corpus.py` rather than skipping");
+            + "rather than skipping");
         return new DocExtractor().Extract(File.ReadAllBytes(path), DocMime, new ExtractionConfig());
     }
 

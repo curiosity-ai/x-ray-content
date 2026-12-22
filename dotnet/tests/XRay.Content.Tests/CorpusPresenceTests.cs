@@ -27,7 +27,7 @@ public sealed class CorpusPresenceTests
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../test_documents"));
 
     /// <summary>A fixture only the binary fetch provides, so a bare submodule checkout is caught
-    /// as well as a missing one — the text fixtures are in git, the binaries are not.</summary>
+    /// as well as a missing one.</summary>
     private const string BinaryFixture = "doc/unit_test_lists.doc";
 
     [Fact]
@@ -36,13 +36,11 @@ public sealed class CorpusPresenceTests
         Assert.True(Directory.Exists(CorpusRoot),
             $"the fixture corpus is not checked out at {CorpusRoot}. Every fixture-backed test in "
             + "this suite will pass without asserting anything. Run:\n"
-            + "    git submodule update --init --depth 1 test_documents\n"
-            + "    python3 test_documents/scripts/fetch_corpus.py");
+            + "    git submodule update --init --depth 1 test_documents");
 
         Assert.True(File.Exists(Path.Combine(CorpusRoot, BinaryFixture)),
-            $"the corpus is checked out but its binaries are not: {BinaryFixture} is missing. The "
-            + "submodule holds only the text fixtures; every office, PDF, epub and image fixture "
-            + "comes from the bucket. Run:\n"
-            + "    python3 test_documents/scripts/fetch_corpus.py");
+            $"the corpus is checked out but {BinaryFixture} is missing. The submodule has to be "
+            + "curiosity-ai/test_documents, which commits its binaries. Run:\n"
+            + "    git submodule sync test_documents && git submodule update --init --depth 1 test_documents");
     }
 }
