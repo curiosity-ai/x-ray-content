@@ -147,7 +147,7 @@ internal static class OxActualText
         return cache.Index;
     }
 
-    private static OxStructTreeRoot? Tree(PdfDocument doc)
+    internal static OxStructTreeRoot? Tree(PdfDocument doc)
     {
         var cache = Caches.GetValue(doc, static _ => new Cache());
         if (cache.TreeLoaded) return cache.Tree;

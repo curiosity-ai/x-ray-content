@@ -58,9 +58,10 @@ internal static class PdfOxideSegments
     /// structure pipeline can mark it (<c>ScriptGeometry::Preserve</c>). Tables read their words
     /// with scripts folded into the base line.
     /// </param>
+    /// <param name="headingRoles">The heading levels the page's marked content declares (<see cref="PdfTaggedHeadings"/>).</param>
     public static List<SegmentData> FromPage(
         IReadOnlyList<OxTextSpan> spans, float pageWidth, float pageHeight, PdfPageView? view = null,
-        bool preserveScripts = false)
+        bool preserveScripts = false, Dictionary<int, byte>? headingRoles = null)
     {
         if (spans.Count == 0) return new List<SegmentData>();
 
@@ -97,6 +98,8 @@ internal static class PdfOxideSegments
                 IsMonospace = span.IsMonospace,
                 BaselineY = baseline,
                 RotationDegrees = span.RotationDegrees,
+                AssignedRole = span.Mcid is { } mcid && headingRoles is not null
+                    && headingRoles.TryGetValue(mcid, out byte level) ? level : null,
             });
         }
         return PdfStructure.DedupeRedrawnSegments(WithoutObliqueWatermarks(segments));

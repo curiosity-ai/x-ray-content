@@ -162,7 +162,7 @@ public sealed class PdfExtractor : IExtractor
                 }
                 structured = PdfStructure.BuildWithFrames(
                     structureSegments, frames, ruledTables: tables, outlineEntries: outline, ruledCoverage: coverage,
-                    tableSegments: pageSegments);
+                    tableSegments: pageSegments, taggedHeadings: PdfTaggedHeadings.RolesByPage(pdf) is not null);
             }
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }
@@ -684,6 +684,7 @@ public sealed class PdfExtractor : IExtractor
         pageWords = new List<List<TableSpan>>(pageCount);
         pagePaths = new List<List<PdfPath>>(pageCount);
         var sb = new System.Text.StringBuilder();
+        var headingRoles = PdfTaggedHeadings.RolesByPage(pdf);
 
         for (int i = 0; i < pageCount; i++)
         {
@@ -749,7 +750,7 @@ public sealed class PdfExtractor : IExtractor
                     if (preservedSpans is not null)
                         marked = PdfOxideSegments.FromPage(
                             preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
-                            preserveScripts: true);
+                            preserveScripts: true, headingRoles?.GetValueOrDefault(i));
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word
                     // path's spans are post-processed and ordered by `page_reading_order`,

@@ -474,7 +474,7 @@ public static partial class PdfStructure
         bool pageNumberLike = wordCount <= MAX_PAGE_NUMBER_WORD_COUNT
             && PdfPageNumber.ClassifyPageNumberText(trimmed) is not null;
 
-        byte? headingLevel = first.AssignedRole
+        byte? headingLevel = PdfTaggedHeadings.MostFrequentLevel(lines.Select(l => l.AssignedRole))?.Level
             ?? HeadingLevelOf(trimmed, wordCount, first.FontSize, bodyFont,
                 FindHeadingLevel(first.FontSize, headingMap, avgGap), isBold, lines.Count, pdfLines.Count,
                 isListCandidate, pageNumberLike);

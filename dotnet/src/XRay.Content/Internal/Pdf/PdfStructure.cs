@@ -244,7 +244,7 @@ public static partial class PdfStructure
     internal static InternalDocument? BuildWithFrames(
         List<List<SegmentData>> allPageSegments, List<PageBandFrame>? pageFrames, int kClusters = 4,
         List<Table>? ruledTables = null, List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null,
-        List<List<SegmentData>>? tableSegments = null)
+        List<List<SegmentData>>? tableSegments = null, bool taggedHeadings = false)
     {
         tableSegments ??= allPageSegments;
         int pageCount = allPageSegments.Count;
@@ -265,8 +265,13 @@ public static partial class PdfStructure
         // decision on another.
         var witnesses = PdfTextRepairWitnesses.Collect(allPageSegments);
 
-        var headingMap = BuildHeadingMap(allPageSegments, kClusters);
-        float? docBodyFontSize = BodyClusterFontSize(headingMap, allPageSegments);
+        // A tagged document says which text is a heading, so its sizes need no clustering.
+        var headingMap = taggedHeadings
+            ? PdfTaggedHeadings.HeadingMap(allPageSegments)
+            : BuildHeadingMap(allPageSegments, kClusters);
+        float? docBodyFontSize = taggedHeadings
+            ? headingMap.FindIndex(entry => entry.level is null) is >= 0 and var body ? headingMap[body].centroid : null
+            : BodyClusterFontSize(headingMap, allPageSegments);
 
         var pageHeights = new float[pageCount];
         for (int i = 0; i < pageCount; i++)
@@ -350,14 +355,14 @@ public static partial class PdfStructure
             allPageParagraphs.Add(paras);
         }
 
-        if (outlineEntries is not { Count: > 0 }) RefineExistingFontHeadingTiers(allPageParagraphs);
+        if (!taggedHeadings && outlineEntries is not { Count: > 0 }) RefineExistingFontHeadingTiers(allPageParagraphs);
         RefineHeadingHierarchy(allPageParagraphs);
         DemoteUnnumberedSubsections(allPageParagraphs);
         DemoteHeadingRuns(allPageParagraphs);
         SplitColonSemicolonRunInLists(allPageParagraphs);
 
         // strip_repeating_text default true
-        ClassifyRunningMarginRegions(allPageParagraphs, frames);
+        if (!taggedHeadings) ClassifyRunningMarginRegions(allPageParagraphs, frames);
         MarkCrossPageRepeatingText(allPageParagraphs, frames);
         MarkCrossPageRepeatingShortText(allPageParagraphs);
         PdfArxivStamp.MarkNoise(allPageParagraphs, ParagraphPlainText);
@@ -369,8 +374,11 @@ public static partial class PdfStructure
         DeduplicateParagraphs(allPageParagraphs, coverageByPage);
         CompactFinalHeadingHierarchy(allPageParagraphs);
         PdfBodySizeBoldHeadings.Promote(allPageParagraphs, docBodyFontSize);
-        LevelNumberedHeadingsByDepth(allPageParagraphs);
-        LevelOutlineEnumeratedHeadings(allPageParagraphs, docBodyFontSize);
+        if (!taggedHeadings)
+        {
+            LevelNumberedHeadingsByDepth(allPageParagraphs);
+            LevelOutlineEnumeratedHeadings(allPageParagraphs, docBodyFontSize);
+        }
 
         PdfDisplayMath.Split(allPageParagraphs);
         var doc = AssembleInternalDocument(allPageParagraphs, tablesByPage, witnesses);
