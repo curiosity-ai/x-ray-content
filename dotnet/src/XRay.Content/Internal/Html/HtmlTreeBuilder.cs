@@ -121,7 +121,12 @@ internal sealed class HtmlTreeBuilder
                 if (_head is not null || _bodyStarted) { Repaired = true; return null; }
                 return _head = Insert(tag, attributes, false);
             case "body":
-                if (_body is not null || _bodyStarted) return null;
+                if (_body is not null || _bodyStarted)
+                {
+                    // Something in the head opened the body early. Its own tag holds nothing then, but still names the language.
+                    if (_body is null) Append(_root.Children.Find(child => child.Tag == "html") ?? _root, _body = new HNode { Tag = tag, AttrString = attributes });
+                    return null;
+                }
                 CloseHead();
                 _bodyStarted = true;
                 return _body = Insert(tag, attributes, false);

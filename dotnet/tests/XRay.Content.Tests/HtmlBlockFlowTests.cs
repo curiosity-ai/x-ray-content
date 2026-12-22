@@ -145,4 +145,10 @@ public class HtmlBlockFlowTests
         var cells = nodes.Single(n => n.Content.Grid is not null).Content.Grid!.Cells;
         Assert.Equal(["a  i jb", "c"], cells.Select(c => c.Content));
     }
+
+    [Fact]
+    public void TheLanguageOfABodyOpenedEarlyIsKept() =>
+        Assert.Equal("EN-US", new Extractor().Extract(ExtractInput.FromBytes(System.Text.Encoding.UTF8.GetBytes(
+            "<html><head><o:SmartTagType name=\"place\"/></head><body lang=EN-US><p>a</p></body></html>"), "text/html"),
+            new ExtractionConfig()).Results[0].Metadata.Language);
 }
