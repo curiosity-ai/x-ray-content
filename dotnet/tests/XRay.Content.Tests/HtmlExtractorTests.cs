@@ -20,7 +20,7 @@ public class HtmlExtractorTests
     {
         // The HTML5 tree builder ignores whitespace before the first content, so the text that
         // follows an opening comment starts at its first non-whitespace character.
-        Assert.Equal("## Heading\n\nbody\n", HtmlToMarkdown.Convert("<!-- image -->\n\n## Heading\n\nbody\n"));
+        Assert.Equal("\\## Heading\n\nbody\n", HtmlToMarkdown.Convert("<!-- image -->\n\n## Heading\n\nbody\n"));
         Assert.Equal("AA\n", HtmlToMarkdown.Convert("\n\n<!-- c -->\n\nAA\n"));
         Assert.Equal("AA\n", HtmlToMarkdown.Convert("  <!-- c -->  AA\n"));
     }
@@ -791,7 +791,7 @@ public class HtmlExtractorTests
         string md = HtmlToMarkdown.Convert(
             "<html><body><video controls=\"controls\"><source src=\"/v.mp4\" type=\"video/mp4\"/>" +
             "<p>no video</p></video></body></html>");
-        Assert.Contains("[/v.mp4](/v.mp4)", md);
+        Assert.Contains("[video](/v.mp4)", md);
         Assert.Contains("no video", md);
 
         Assert.Equal("![logo](/l.svg)\n",
@@ -808,7 +808,7 @@ public class HtmlExtractorTests
     {
         string md = HtmlToMarkdown.Convert(
             "<html><body><svg width=\"10\" viewBox=\"0 0 1 1\" height=\"10\"><path d=\"M 0 0\"/></svg></body></html>");
-        Assert.StartsWith("![SVG Image](data:image/svg+xml;base64,", md);
+        Assert.StartsWith("![](data:image/svg+xml;base64,", md);
         int start = md.IndexOf("base64,", StringComparison.Ordinal) + "base64,".Length;
         int end = md.IndexOf(')', start);
         string svg = Encoding.UTF8.GetString(Convert.FromBase64String(md[start..end]));
@@ -897,11 +897,11 @@ public class HtmlExtractorTests
     }
 
     /// <summary>
-    /// A `<title>` written in the body is content, not head metadata, and renders as its text.
+    /// A `<title>` names the document wherever it stands, so it writes nothing.
     /// </summary>
     [Fact]
-    public void ATitleOutsideTheHeadIsRendered()
-        => Assert.Equal("a\n\nStray\n\nb\n", HtmlToMarkdown.Convert("<body><p>a</p><title>Stray</title><p>b</p></body>"));
+    public void ATitleOutsideTheHeadNamesTheDocumentAndIsNotItsText()
+        => Assert.Equal("a\n\nb\n", HtmlToMarkdown.Convert("<body><p>a</p><title>Stray</title><p>b</p></body>"));
 
     /// <summary>
     /// `strip_hidden_elements` walks name=value pairs rather than scanning the tag's text for
