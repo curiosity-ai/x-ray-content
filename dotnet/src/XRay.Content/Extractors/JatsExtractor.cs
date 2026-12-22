@@ -10,10 +10,6 @@ namespace XRay.Content.Extractors;
 /// Two passes over the shared lenient XML pull reader: a metadata pass (title, authors,
 /// affiliations, DOI/PII, keywords, dates, journal info, abstract) and a content pass
 /// building headings/paragraphs/tables/references into an InternalDocument.
-///
-/// Gap: the C# <see cref="JatsMetadata"/> payload is an empty stub, so the typed
-/// format-metadata fields (copyright/license/contributor_roles) cannot be emitted;
-/// only <c>format_type: "jats"</c> is produced.
 /// </summary>
 public sealed class JatsExtractor : IExtractor
 {
@@ -89,7 +85,7 @@ public sealed class JatsExtractor : IExtractor
         var currentTable = new List<List<string>>();
         var currentRow = new List<string>();
         uint secDepth = 0;
-        bool refListOpened = false;
+        bool refListOpened = false, backListOpened = false;
 
         while (true)
         {
@@ -197,10 +193,27 @@ public sealed class JatsExtractor : IExtractor
                         foreach (var latex in paraFormulas) builder.PushFormula(latex, null, null);
                         break;
                     }
+                    case "term" when inBack && !inRefList:
+                    {
+                        string t = ExtractText(reader);
+                        if (t.Length > 0) builder.PushDefinitionTerm(t, null);
+                        break;
+                    }
+                    case "list-item" when inBack && !inRefList:
+                    {
+                        var (t, anns, itemFormulas) = ExtractParaWithAnnotations(reader);
+                        if (t.Length > 0)
+                        {
+                            if (!backListOpened) { builder.PushList(false); backListOpened = true; }
+                            builder.PushListItem(t, false, anns, null, null);
+                        }
+                        foreach (var latex in itemFormulas) builder.PushFormula(latex, null, null);
+                        break;
+                    }
                     case "table": inTable = true; currentTable.Clear(); break;
                     case "thead" when inTable: inThead = true; break;
                     case "tbody" when inTable: inTbody = true; break;
-                    case "tr" when (inThead || inTbody) && inTable: inRow = true; currentRow.Clear(); break;
+                    case "tr" when inTable: inRow = true; currentRow.Clear(); break;
                     case "td" when inRow:
                     case "th" when inRow:
                         currentRow.Add(ExtractText(reader)); break;
@@ -233,6 +246,7 @@ public sealed class JatsExtractor : IExtractor
                     case "body": inBody = false; break;
                     case "sec": if (inBody && secDepth > 0) secDepth--; break;
                     case "back": inBack = false; break;
+                    case "list" when backListOpened: builder.EndList(); backListOpened = false; break;
                     case "ref-list":
                         if (refListOpened) { builder.EndList(); refListOpened = false; }
                         inRefList = false; break;
@@ -248,6 +262,13 @@ public sealed class JatsExtractor : IExtractor
     }
 
     // ── extract_text_content (parser.rs) ─────────────────────────────────────
+    /// <summary>
+    /// Elements that are blocks of their own inside the element whose text is read; a space sets their text
+    /// apart. Any other element is inline, and its text joins the text around it as written.
+    /// </summary>
+    private static bool IsBlock(string name) => name is "p" or "title" or "label" or "caption" or "list-item"
+        or "tr" or "td" or "th" or "sec" or "term" or "def" or "break";
+
     internal static string ExtractText(XmlPullReader reader)
     {
         var text = new StringBuilder();
@@ -256,24 +277,20 @@ public sealed class JatsExtractor : IExtractor
         {
             var ev = reader.Read();
             if (ev.Kind == XmlEv.Eof) break;
-            if (ev.Kind == XmlEv.Start) depth++;
-            else if (ev.Kind == XmlEv.End)
+            switch (ev.Kind)
             {
-                if (depth == 0) break;
-                depth--;
-                if (text.Length > 0 && text[^1] != '\n') text.Append(' ');
+                case XmlEv.Start: depth++; break;
+                case XmlEv.End when depth-- == 0: return CollapseWhitespace(text.ToString());
+                case XmlEv.Text: text.Append(ev.Text); continue;
+                case XmlEv.CData when ev.Text.Trim().Length > 0: text.Append(ev.Text).Append(' '); continue;
             }
-            else if (ev.Kind == XmlEv.Text)
-            {
-                if (ev.Text.Trim().Length > 0) { text.Append(ev.Text); text.Append(' '); }
-            }
-            else if (ev.Kind == XmlEv.CData)
-            {
-                if (ev.Text.Trim().Length > 0) { text.Append(ev.Text); text.Append('\n'); }
-            }
+            if ((ev.Kind is XmlEv.Start or XmlEv.End or XmlEv.Empty) && IsBlock(ev.Name)) text.Append(' ');
         }
-        return text.ToString().Trim();
+        return CollapseWhitespace(text.ToString());
     }
+
+    private static string CollapseWhitespace(string text) =>
+        string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     // ── extract_citation_text (parser.rs) ────────────────────────────────────
     private static string ExtractCitationText(XmlPullReader reader)
@@ -479,16 +496,20 @@ public sealed class JatsExtractor : IExtractor
 
     private static (string text, List<TextAnnotation> anns, List<string> formulas) ExtractParaWithAnnotations(XmlPullReader reader)
     {
-        var text = new StringBuilder();
+        var text = new CollapsedText();
         var anns = new List<TextAnnotation>();
         var formulas = new List<string>();
         int depth = 0;
-        var stack = new List<(string Kind, int OpenDepth, int Start, string? Href)>();
+        var stack = new Stack<(string Kind, int OpenDepth, int Start, uint StartByte, string? Href)>();
+
+        void Open(string kind, string? href = null) => stack.Push((kind, depth, text.Length, text.Bytes, href));
 
         while (true)
         {
             var ev = reader.Read();
             if (ev.Kind == XmlEv.Eof) break;
+            if ((ev.Kind is XmlEv.Start or XmlEv.Empty or XmlEv.End) && IsBlock(ev.Name)
+                && !(ev.Kind == XmlEv.End && depth == 0)) text.Append(" ");
             if (ev.Kind == XmlEv.Start)
             {
                 depth++;
@@ -505,56 +526,81 @@ public sealed class JatsExtractor : IExtractor
                         if (latex.Trim().Length > 0) formulas.Add(latex.Trim());
                         break;
                     }
-                    case "italic": stack.Add(("italic", depth, Utf8Len(text), null)); break;
-                    case "bold": stack.Add(("bold", depth, Utf8Len(text), null)); break;
-                    case "underline": stack.Add(("underline", depth, Utf8Len(text), null)); break;
-                    case "sub": stack.Add(("subscript", depth, Utf8Len(text), null)); break;
-                    case "sup": stack.Add(("superscript", depth, Utf8Len(text), null)); break;
+                    case "italic" or "bold" or "underline": Open(ev.Name); break;
+                    case "sub": Open("subscript"); break;
+                    case "sup": Open("superscript"); break;
                     case "ext-link":
                     {
                         string? href = null;
                         if (ev.Attrs is not null)
                             foreach (var (k, v) in ev.Attrs)
                                 if (k == "xlink:href" || k.EndsWith(":href", StringComparison.Ordinal) || k == "href") href = v;
-                        stack.Add(("link", depth, Utf8Len(text), href)); break;
+                        Open("link", href);
+                        break;
                     }
                 }
             }
             else if (ev.Kind == XmlEv.End)
             {
                 if (depth == 0) break;
-                if (stack.Count > 0)
+                if (stack.TryPeek(out var top) && top.OpenDepth == depth)
                 {
-                    var top = stack[^1];
-                    if (top.OpenDepth == depth)
-                    {
-                        int end = Utf8Len(text);
-                        int actualStart = top.Start;
-                        string span = Utf8Substring(text.ToString(), top.Start, end);
-                        if (span.Length != span.TrimStart().Length)
-                            actualStart = end - Encoding.UTF8.GetByteCount(span.TrimStart());
-                        if (end > actualStart) anns.Add(MakeAnnotation(top.Kind, (uint)actualStart, (uint)end, top.Href));
-                        stack.RemoveAt(stack.Count - 1);
-                    }
+                    // The span without the whitespace around it, which is only ever single spaces.
+                    var (start, end) = text.Trim(top.Start, top.StartByte);
+                    if (end > start) anns.Add(MakeAnnotation(top.Kind, start, end, top.Href));
+                    stack.Pop();
                 }
                 depth--;
             }
-            else if (ev.Kind == XmlEv.Text)
-            {
-                string trimmed = ev.Text.Trim();
-                if (trimmed.Length > 0)
-                {
-                    if (text.Length > 0 && text[^1] != ' ' && text[^1] != '\n') text.Append(' ');
-                    text.Append(trimmed);
-                }
-            }
-            else if (ev.Kind == XmlEv.CData)
-            {
-                string trimmed = ev.Text.Trim();
-                if (trimmed.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(trimmed); }
-            }
+            else if (ev.Kind == XmlEv.Text) text.Append(ev.Text);
+            else if (ev.Kind == XmlEv.CData && ev.Text.Trim() is { Length: > 0 } verbatim) text.AppendVerbatim(verbatim);
         }
-        return (text.ToString().Trim(), anns, formulas);
+        return (text.ToString().TrimEnd(), anns, formulas);
+    }
+
+    /// <summary>Text whose runs of whitespace are one space, with its length in UTF-8 bytes (<c>push_collapsed</c>).</summary>
+    private sealed class CollapsedText
+    {
+        private readonly StringBuilder _text = new();
+
+        public int Length => _text.Length;
+        public uint Bytes { get; private set; }
+
+        private bool Separated => _text.Length == 0 || _text[^1] is ' ' or '\n';
+
+        private void Push(string text)
+        {
+            _text.Append(text);
+            Bytes += (uint)Encoding.UTF8.GetByteCount(text);
+        }
+
+        public void Append(string fragment)
+        {
+            if (fragment.Length == 0) return;
+            if (char.IsWhiteSpace(fragment[0]) && !Separated) Push(" ");
+            string words = CollapseWhitespace(fragment);
+            if (words.Length == 0) return;
+            Push(words);
+            if (char.IsWhiteSpace(fragment[^1])) Push(" ");
+        }
+
+        public void AppendVerbatim(string text)
+        {
+            if (_text.Length > 0) Push(" ");
+            Push(text);
+        }
+
+        /// <summary>The byte range of the text from here to the end, without its outer spaces.</summary>
+        public (uint Start, uint End) Trim(int start, uint startByte)
+        {
+            uint end = Bytes;
+            int last = _text.Length;
+            while (start < last && _text[start] == ' ') { start++; startByte++; }
+            while (last > start && _text[last - 1] == ' ') { last--; end--; }
+            return (startByte, end);
+        }
+
+        public override string ToString() => _text.ToString();
     }
 
     private static TextAnnotation MakeAnnotation(string kind, uint start, uint end, string? href) => kind switch
@@ -568,7 +614,6 @@ public sealed class JatsExtractor : IExtractor
         _ => new TextAnnotation { Start = start, End = end, Kind = AnnotationKind.Bold },
     };
 
-    private static int Utf8Len(StringBuilder sb) => Encoding.UTF8.GetByteCount(sb.ToString());
     private static string Utf8Substring(string s, int startByte, int endByte)
     {
         var bytes = Encoding.UTF8.GetBytes(s);
