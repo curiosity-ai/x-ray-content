@@ -363,6 +363,15 @@ internal static class OxEncodingTables
     internal static char? PdfDocEncodingLookup(byte code) => code switch
     {
         // ASCII range (0-127)
+        0x18 => '\u02D8', // breve
+        0x19 => '\u02C7', // caron
+        0x1A => '\u02C6', // modifier circumflex
+        0x1B => '\u02D9', // dot above
+        0x1C => '\u02DD', // double acute
+        0x1D => '\u02DB', // ogonek
+        0x1E => '\u02DA', // ring above
+        0x1F => '\u02DC', // small tilde
+        0xA0 => '\u20AC', // Euro
         <= 0x7F => (char)code,
 
         // PDFDocEncoding special range (128-159)

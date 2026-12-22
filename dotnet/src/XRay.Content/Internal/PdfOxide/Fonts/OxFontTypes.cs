@@ -335,6 +335,15 @@ internal static class OxFontTables
     /// </summary>
     public static char? PdfDocEncodingLookup(byte code) => code switch
     {
+        0x18 => '\u02D8', // breve
+        0x19 => '\u02C7', // caron
+        0x1A => '\u02C6', // modifier circumflex
+        0x1B => '\u02D9', // dot above
+        0x1C => '\u02DD', // double acute
+        0x1D => '\u02DB', // ogonek
+        0x1E => '\u02DA', // ring above
+        0x1F => '\u02DC', // small tilde
+        0xA0 => '\u20AC', // Euro
         <= 0x7F => (char)code,
         0x80 => '•',  // bullet
         0x81 => '†',  // dagger

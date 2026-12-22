@@ -170,6 +170,42 @@ public class PdfTextFontTests
     public void SymbolBracketPiecesLeaveThePrivateUseArea(char from, char to) =>
         Assert.Equal(to, OxFontTables.SymbolBracket(from));
 
+    private static OxCMap CMap(string body) => OxCMap.ParseToUnicodeCMap(Encoding.ASCII.GetBytes(body));
+
+    [Fact]
+    public void ABfRangeArrayMayRunOverSeveralLines()
+    {
+        OxCMap map = CMap("2 beginbfrange\n<01> <03> [\n<0061>\n<0062> % second\n<0063> ] <05> <05> <0065>\n<07> <07> <0067>\nendbfrange");
+        Assert.Equal("abc", map.Get(1) + map.Get(2) + map.Get(3));
+        Assert.Equal("e", map.Get(5));
+        Assert.Equal("g", map.Get(7));
+    }
+
+    [Fact]
+    public void AnInvalidBfRangeArrayEntryKeepsItsPlace()
+    {
+        OxCMap map = CMap("1 beginbfrange\n<01> <03> [<0061> <zz> <0063>]\nendbfrange");
+        Assert.Equal("a", map.Get(1));
+        Assert.Null(map.Get(2));
+        Assert.Equal("c", map.Get(3));
+    }
+
+    [Fact]
+    public void ACMapSectionInACommentIsNotRead()
+    {
+        OxCMap map = CMap("% beginbfchar\n1 beginbfchar\n<01> <0061>\n% <01> <0062>\nendbfchar\n");
+        Assert.Equal("a", map.Get(1));
+    }
+
+    [Fact]
+    public void PdfDocEncodingHasItsAccentsAndTheEuro()
+    {
+        Assert.Equal('\u20AC', OxEncodingTables.PdfDocEncodingLookup(0xA0));
+        Assert.Equal('\u02D8', OxFontTables.PdfDocEncodingLookup(0x18));
+        Assert.Equal('\u02DC', OxFontTables.PdfDocEncodingLookup(0x1F));
+        Assert.Equal('\n', OxFontTables.PdfDocEncodingLookup(0x0A));
+    }
+
     [Fact]
     public void AToUnicodeControlCharacterYieldsToTheGlyphName() =>
         Assert.Equal("a-b", Text(
