@@ -392,4 +392,31 @@ internal sealed partial class OxFontInfo
     /// and collapse the real gaps between Tj-positioned words.
     /// </summary>
     public bool HasExplicitWidths() => Widths is not null || CidWidths is not null || HasExplicitDw;
+
+    // ---- what the name and the widths say about the pitch (extractors/text/font_provenance.rs, adaptive_spacing.rs)
+
+    private bool? _isGlyphless, _hasMonospaceName, _hasOneGlyphAdvance;
+
+    /// <summary>The synthetic font of an OCR text layer.</summary>
+    internal bool IsGlyphless => _isGlyphless ??= BaseFont.Contains("GLYPHLESS", StringComparison.OrdinalIgnoreCase);
+
+    internal bool HasMonospaceName => _hasMonospaceName ??= Text.OxTextHelpers.IsMonospaceFont(BaseFont);
+
+    /// <summary>At least 32 glyphs, all of one advance: a fixed-pitch font whatever its flags say.</summary>
+    internal bool HasOneGlyphAdvance => _hasOneGlyphAdvance ??= ComputeHasOneGlyphAdvance();
+
+    private bool ComputeHasOneGlyphAdvance()
+    {
+        if (Widths is null) return false;
+        float first = 0.0f;
+        int count = 0;
+        foreach (float width in Widths)
+        {
+            if (!(width > 0.0f)) continue;
+            if (count == 0) first = width;
+            else if (MathF.Abs(width - first) > 0.5f) return false;
+            count++;
+        }
+        return count >= 32;
+    }
 }

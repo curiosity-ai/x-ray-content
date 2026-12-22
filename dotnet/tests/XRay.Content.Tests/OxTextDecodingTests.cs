@@ -354,7 +354,7 @@ public sealed class OxTextDecodingTests : IDisposable
             WordSpace = 1.5f,
             HorizontalScaling = 90.0f,
             FontName = "F1",
-            RenderMode = 3,
+            RenderMode = 2,
             TextWMode = 1,
         };
         var font = new OxFontInfo { BaseFont = "Courier-BoldOblique", Subtype = "Type1" };
@@ -374,7 +374,11 @@ public sealed class OxTextDecodingTests : IDisposable
         Assert.Equal(OxFontWeight.Bold, buffer.FontWeight);
         Assert.True(buffer.IsItalic);
         Assert.True(buffer.IsMonospace);
-        Assert.Equal((byte)3, buffer.RenderMode);
+        Assert.Equal((byte)2, buffer.RenderMode);
+
+        // The font of an invisible layer says nothing about the pitch of the page's own text.
+        state.RenderMode = 3;
+        Assert.False(OxTextDecoding.NewTjBuffer(state, mcid: 7, cachedFont: font).IsMonospace);
         Assert.Equal((byte)1, buffer.Wmode);
     }
 
@@ -434,11 +438,10 @@ public sealed class OxTextDecodingTests : IDisposable
     }
 
     [Fact]
-    public void HalfTurnsWithNoSkewTakeTheHorizontalFastPath()
+    public void AHalfTurnWithNoSkewIsNotUpright()
     {
-        // A clean 180 turn has b = c = 0, so it is indistinguishable from upright text by
-        // the fast path — upstream reports 0, and reading order treats the run as horizontal.
-        Assert.Equal(0.0f, OxTextDecoding.SnapRunRotation(new OxMatrix(-1, 0, 0, -1, 0, 0)));
+        // b = c = 0 for upright text and for a clean half turn alike; the sign of a tells them apart.
+        Assert.Equal(180.0f, OxTextDecoding.SnapRunRotation(new OxMatrix(-1, 0, 0, -1, 0, 0)));
         Assert.Equal(0.0f, OxTextDecoding.SnapRunRotation(OxMatrix.Identity));
         Assert.Equal(0.0f, OxTextDecoding.SnapRunRotation(OxMatrix.Scaling(3.0f, 3.0f)));
     }

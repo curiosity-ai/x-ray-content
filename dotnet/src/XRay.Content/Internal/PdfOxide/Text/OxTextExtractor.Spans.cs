@@ -45,7 +45,8 @@ internal delegate OxSpaceDecision OxShouldInsertSpaceFn(
     OxRect? prevBbox,
     OxRect? nextBbox,
     float prevFontSize,
-    float nextFontSize);
+    float nextFontSize,
+    bool expandedLigatureEdge);
 
 /// <summary>
 /// Per-page facts the merger needs that <see cref="IOxSpanFonts"/> does not carry:
@@ -61,6 +62,9 @@ internal interface IOxSpanMergeContext
     /// counts as reliable.
     /// </summary>
     bool HasExplicitWidths(string fontName);
+
+    /// <summary>Whether a page font is one of the standard 14, whose advances are known without /Widths.</summary>
+    bool HasStandardFontMetrics(string fontName) => false;
 
     /// <summary>True when the page drew RTL glyphs under /ReversedChars (§14.8.2.3.3).</summary>
     bool SawReversedChars { get; }
@@ -780,7 +784,26 @@ internal sealed partial class OxTextExtractor
             return;
         }
 
-        List<OxTextSpan> spans = Spans;
+        List<List<OxTextSpan>> runs = TurnedRuns(Spans);
+        if (runs.Count == 0)
+        {
+            Spans = FoldLineSpans(Spans);
+            return;
+        }
+
+        var inRun = new HashSet<OxTextSpan>(ReferenceEqualityComparer.Instance);
+        foreach (List<OxTextSpan> run in runs) inRun.UnionWith(run);
+        List<OxTextSpan> folded = FoldLineSpans(Spans.FindAll(span => !inRun.Contains(span)));
+        foreach (List<OxTextSpan> run in runs) folded.AddRange(FoldTurnedRun(run));
+        Spans = folded;
+    }
+
+    /// <summary>
+    /// Fold the spans of upright lines into words and phrases (extractors/text/span_merging.rs,
+    /// <c>fold_line_spans</c>).
+    /// </summary>
+    private List<OxTextSpan> FoldLineSpans(List<OxTextSpan> spans)
+    {
         int oldLen = spans.Count;
         // Geometry of every drawn (non-whitespace) run, captured before the fold consumes
         // the list. The decimal-merge branch needs it: a separator glyph between two digit
@@ -798,12 +821,18 @@ internal sealed partial class OxTextExtractor
         // Per-line bimodal word-gap thresholds, indexed to `spans`, used below to rescue
         // a narrow word gap the fixed kerning guard suppressed.
         List<float?> lineThresholds = BimodalLineGapThresholds(spans);
+        var inkRows = new OxInkRows(inkBoxes);
         var merged = new List<OxTextSpan>(oldLen);
         OxTextSpan? currentSpan = null;
+        bool tailIsExpandedLigature = false;
+        bool tailIsOcrLayer = false;
 
         for (int spanIdx = 0; spanIdx < spans.Count; spanIdx++)
         {
             OxTextSpan span = spans[spanIdx];
+            bool spanIsExpandedLigature = span.IsExpandedLigature;
+            (bool precedingIsExpandedLigature, tailIsExpandedLigature) = (tailIsExpandedLigature, spanIsExpandedLigature);
+            (bool precedingIsOcrLayer, tailIsOcrLayer) = (tailIsOcrLayer, span.OcrLayer);
             if (currentSpan is null)
             {
                 currentSpan = span;
@@ -830,7 +859,7 @@ internal sealed partial class OxTextExtractor
             bool rotationCompatible = !QuadrantVertical(current.RotationDegrees)
                 && !QuadrantVertical(span.RotationDegrees);
             float yDiff = MathF.Abs(span.Bbox.Y - current.Bbox.Y);
-            bool sameLine = yDiff < 1.0f && wmodeCompatible && rotationCompatible;
+            bool sameLine = yDiff < SameLineTolerancePt && wmodeCompatible && rotationCompatible;
 
             float currentEndX = current.Bbox.X + current.Bbox.Width;
             float gap = span.Bbox.X - currentEndX;
@@ -845,9 +874,19 @@ internal sealed partial class OxTextExtractor
             // still drives the merge-vs-column decision, the decimal-merge heuristic and
             // every branch reasoning about actual layout, so fallback-width fonts merge
             // exactly as before and only the separator question sees the honest gap.
-            bool reliableWidths = MergeContext.HasExplicitWidths(current.FontName);
+            //
+            // A run that starts where a TJ array left the pen follows measured advances whatever the font says, and a
+            // standard font's metrics are as good as declared widths, except at a capital after a lower-case letter and
+            // between the words of an OCR layer, where a missing space is likelier than a tight one.
+            bool ocrLayerPair = precedingIsOcrLayer && span.OcrLayer && BreaksOcrLayerWord(current.Text, span.Text);
+            bool startsNewWord = LastRune(current.Text) is Rune tail && Rune.IsLower(tail)
+                && FirstRune(span.Text) is Rune head && Rune.IsUpper(head);
+            bool reliableWidths = span.ContinuesPen
+                || MergeContext.HasExplicitWidths(current.FontName)
+                || (!startsNewWord && !ocrLayerPair && MergeContext.HasStandardFontMetrics(current.FontName));
             float spaceGap = OxTextHelpers.CorrectedSpaceGap(
-                gap, reliableWidths, current.Bbox.Width, current.Text.Length == 0);
+                gap, reliableWidths, current.Bbox.Width, current.Text.Length == 0,
+                MathF.Max(MathF.Abs(currentEndX), MathF.Abs(span.Bbox.X)));
 
             // Column-boundary gap, font-size aware: the same 6pt gap is a gutter at 11pt
             // body text but ordinary kerning at a 36pt title, so 0.5em floors the
@@ -929,6 +968,9 @@ internal sealed partial class OxTextExtractor
                 && prevTailRune is Rune ps && IsAlphabetic(ps)
                 && currHeadRune is Rune cs && IsAlphabetic(cs);
 
+            bool smallCapsSizeStep = MathF.Abs(current.FontSize - span.FontSize)
+                > 0.1f * MathF.Max(current.FontSize, span.FontSize);
+
             // Same-font spans merge aggressively to reconstruct words; different fonts
             // merge only when effectively overlapping, to absorb kerning/rounding noise.
             float mergeThresholdPt = isSameFont ? MathF.Max(columnThreshold, 3.0f) : 0.5f;
@@ -938,7 +980,8 @@ internal sealed partial class OxTextExtractor
                     && sameMcid
                     && gap >= MergingConfig.SevereOverlapThresholdPt
                     && gap < mergeThresholdPt
-                    && !largeGapIndicatesColumn)
+                    && !largeGapIndicatesColumn
+                    && !inkRows.HasScriptInGap(current.Bbox, span.Bbox))
                 || (sameLine && hasSplitBoundary && sameMcid)
                 || (crossFontWordGlue && sameMcid)
                 || (smallCapsGlue && sameMcid);
@@ -994,13 +1037,14 @@ internal sealed partial class OxTextExtractor
 
             if (decimalMerge)
             {
-                current.Text = current.Text + "." + span.Text;
+                current.Text += ".";
+                AppendSpanText(current, span);
             }
-            else if (crossFontWordGlue)
+            else if (crossFontWordGlue || (smallCapsGlue && smallCapsSizeStep && sameMcid))
             {
                 // Mid-word font/weight change: concatenate with no space and no space
                 // heuristic — these are same-word character runs.
-                current.Text += span.Text;
+                AppendSpanText(current, span);
             }
             else if (shouldMerge)
             {
@@ -1011,7 +1055,7 @@ internal sealed partial class OxTextExtractor
 
                 if (nextIsWhitespaceOnly)
                 {
-                    current.Text += span.Text;
+                    AppendSpanText(current, span);
                 }
                 else
                 {
@@ -1028,7 +1072,8 @@ internal sealed partial class OxTextExtractor
                         current.Bbox,
                         span.Bbox,
                         current.FontSize,
-                        span.FontSize);
+                        span.FontSize,
+                        precedingIsExpandedLigature || spanIsExpandedLigature);
 
                     // Narrow-word-gap rescue. The fixed intra-word kerning guard
                     // suppresses genuine word gaps on condensed/tracked lines with no
@@ -1070,6 +1115,16 @@ internal sealed partial class OxTextExtractor
                         }
                     }
 
+                    // A recogniser sets each word of its layer on its own and leaves only a hair between them.
+                    if (!spaceDecision.InsertSpace
+                        && spaceDecision.Source is OxSpaceSource.IntraWordKerning or OxSpaceSource.NoSpace
+                        && precedingIsOcrLayer && span.OcrLayer && sameLine
+                        && gap >= OcrLayerMinWordGapEm * fontSizeRef
+                        && BreaksOcrLayerWord(current.Text, span.Text))
+                    {
+                        spaceDecision = OxSpaceDecision.Insert(OxSpaceSource.GeometricGap, 0.85f);
+                    }
+
                     // ReversedChars Arabic word-shatter guard (§14.8.2.3.3). On a page
                     // that draws RTL glyphs individually under /ReversedChars, real word
                     // boundaries carry explicit space glyphs (preserved above as
@@ -1092,7 +1147,7 @@ internal sealed partial class OxTextExtractor
                         if (nextIsOffsetSemanticSpace)
                         {
                             // Already a TJ-offset space: inserting another would double it.
-                            current.Text += span.Text;
+                            AppendSpanText(current, span);
                         }
                         else
                         {
@@ -1101,17 +1156,19 @@ internal sealed partial class OxTextExtractor
 
                             if (wouldCreateDoubleSpace)
                             {
-                                current.Text += span.Text;
+                                AppendSpanText(current, span);
                             }
                             else
                             {
-                                current.Text = current.Text + " " + span.Text;
+                                current.InferredSpaceOffsets.Add(current.Text.Length);
+                                current.Text += " ";
+                                AppendSpanText(current, span);
                             }
                         }
                     }
                     else
                     {
-                        current.Text += span.Text;
+                        AppendSpanText(current, span);
                     }
                 }
             }
@@ -1121,9 +1178,14 @@ internal sealed partial class OxTextExtractor
                 // A merged span is logical-draw RTL if any of its runs was drawn
                 // right-to-left (see DetectRtlDrawDirection).
                 current.RtlDrawLogical |= span.RtlDrawLogical;
+                current.Sheared |= span.Sheared;
+                current.PaintsWhite &= span.PaintsWhite;
+                current.LigatureGlyph = false;
+                (float, float)? mergedInk = MergedInkXRange(current, span, currentCharsBefore);
                 float newWidth = (span.Bbox.X + span.Bbox.Width) - current.Bbox.X;
                 float newHeight = MathF.Max(current.Bbox.Height, span.Bbox.Height);
                 current.Bbox = WithExtents(current.Bbox, newWidth, newHeight);
+                current.InkXRange = mergedInk;
 
                 // Keep char_widths in POSITIONAL lockstep with the merged text. The
                 // downstream width-based splitters fire when char_widths is shorter than
@@ -1235,7 +1297,7 @@ internal sealed partial class OxTextExtractor
             merged.Add(last);
         }
 
-        Spans = merged;
+        return merged;
     }
 
     /// <summary>

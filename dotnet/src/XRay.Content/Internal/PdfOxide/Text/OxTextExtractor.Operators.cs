@@ -69,6 +69,8 @@ internal sealed partial class OxTextExtractor
     internal void ExecuteOperator(OxOperator op)
     {
         Cancel.Every(_cancelTick++, 0xFF);
+        PenSeam seam = _penSeam;
+        _penSeam = PenSeam.None;
         switch (op)
         {
             // ── Text state ────────────────────────────────────────────────────
@@ -80,6 +82,10 @@ internal sealed partial class OxTextExtractor
                 var current = StateStack.Current;
                 bool sameFont = current.FontSize == tf.Size && current.FontName == tf.Font
                     && ReferenceEquals(CachedCurrentFont, Fonts.GetValueOrDefault(tf.Font));
+                if (sameFont && TjSpanBuffer?.EndsAtContinuingTm() is not null)
+                {
+                    FlushTjSpanBuffer();
+                }
                 if (!sameFont)
                 {
                     // The open buffer decodes its bytes with the font it was created under, so
@@ -105,67 +111,34 @@ internal sealed partial class OxTextExtractor
 
             case OxOperator.Tm tm:
             {
-                // Many producers position every glyph with its own Tm+Tj, which would emit
-                // thousands of one-character spans per page. A Tm that stays on the same line
-                // under the same transform keeps the open buffer instead of flushing it.
-                //
-                // The baseline tolerance is scale-relative rather than a rounded compare:
-                // Word emits each glyph in its own BT/Tm/Tj block with a few points of
-                // sinusoidal baseline jitter, and §9.4 leaves logical reading order to the
-                // extractor, so a delta far below the line's own height is the same visual
-                // line. Only a delta on the order of the font size is a real line break.
-                float curFontSize = StateStack.Current.FontSize;
-                bool isContinuation = false;
-                if (MergingConfig.MergeTmTjRuns && TjSpanBuffer is { } buffer && !buffer.IsEmpty)
-                {
-                    var start = buffer.StartMatrix;
-                    float tolerance = MathF.Max(MathF.Abs(curFontSize * start.D) * 0.5f, 0.5f);
-                    if (MathF.Abs(tm.F - start.F) <= tolerance
-                        && tm.A == start.A
-                        && tm.B == start.B
-                        && tm.C == start.C
-                        && tm.D == start.D
-                        && tm.E >= start.E)
-                    {
-                        // Same line, same transform, left-to-right progression: the buffer's
-                        // width becomes the run's actual visual extent.
-                        buffer.AccumulatedWidth = tm.E - start.E;
-                        isContinuation = true;
-                    }
-                }
-
-                if (!isContinuation)
+                if (!ContinuesUnderTm(tm))
                 {
                     FlushTjSpanBuffer();
                 }
-
-                var state = StateStack.Current;
-                state.TextMatrix = new OxMatrix(tm.A, tm.B, tm.C, tm.D, tm.E, tm.F);
-                state.TextLineMatrix = state.TextMatrix;
+                SpanSequenceCounter += 1;
+                PositionPen(new OxMatrix(tm.A, tm.B, tm.C, tm.D, tm.E, tm.F));
                 break;
             }
 
             case OxOperator.Td td:
             {
                 FlushTjSpanBuffer();
-                var state = StateStack.Current;
+                CarryPenSeam(seam, td.Ty);
 
                 // §9.4.2 Table 108: Tlm' = T(tx,ty) × Tlm. The translation is in text-line
                 // space, so it is pre-multiplied and picks up the existing Tlm transform.
-                state.TextLineMatrix = OxMatrix.Translation(td.Tx, td.Ty).Multiply(state.TextLineMatrix);
-                state.TextMatrix = state.TextLineMatrix;
+                PositionPen(OxMatrix.Translation(td.Tx, td.Ty).Multiply(StateStack.Current.TextLineMatrix));
                 break;
             }
 
             case OxOperator.TD tdl:
             {
                 FlushTjSpanBuffer();
+                CarryPenSeam(seam, tdl.Ty);
 
                 // TD is Td plus the leading it implies.
-                var state = StateStack.Current;
-                state.Leading = -tdl.Ty;
-                state.TextLineMatrix = OxMatrix.Translation(tdl.Tx, tdl.Ty).Multiply(state.TextLineMatrix);
-                state.TextMatrix = state.TextLineMatrix;
+                StateStack.Current.Leading = -tdl.Ty;
+                PositionPen(OxMatrix.Translation(tdl.Tx, tdl.Ty).Multiply(StateStack.Current.TextLineMatrix));
                 break;
             }
 
@@ -173,10 +146,7 @@ internal sealed partial class OxTextExtractor
             {
                 FlushTjSpanBuffer();
 
-                float leading = StateStack.Current.Leading;
-                var state = StateStack.Current;
-                state.TextLineMatrix = OxMatrix.Translation(0.0f, -leading).Multiply(state.TextLineMatrix);
-                state.TextMatrix = state.TextLineMatrix;
+                PositionPen(OxMatrix.Translation(0.0f, -StateStack.Current.Leading).Multiply(StateStack.Current.TextLineMatrix));
                 break;
             }
 
@@ -190,16 +160,15 @@ internal sealed partial class OxTextExtractor
                 (string? currentAt, bool alreadyEmitted) = PeekCurrentActualText();
                 if (currentAt is { } actualText)
                 {
+                    // A blank replacement stands for nothing, so it has no extent either.
+                    bool measured = !string.IsNullOrWhiteSpace(actualText);
                     if (alreadyEmitted)
                     {
                         // A later showing operator in the same scope: its glyphs are already
                         // covered by the one replacement the first one emitted. Positioning
                         // still advances so outer-scope text lands correctly.
                         float w = AdvancePositionForString(tj.Text);
-                        if (TjSpanBuffer is { } buffer)
-                        {
-                            buffer.AccumulatedWidth += w;
-                        }
+                        if (measured) TjSpanBuffer?.AddWidth(w);
                     }
                     else
                     {
@@ -210,7 +179,7 @@ internal sealed partial class OxTextExtractor
                             // buffer rather than through font character mapping.
                             TjSpanBuffer ??= OxTextDecoding.NewTjBuffer(
                                 StateStack.Current, CurrentMcid, CachedCurrentFont);
-                            TjSpanBuffer.Unicode.Append(actualText);
+                            TjSpanBuffer.PushActualText(actualText);
                         }
                         else
                         {
@@ -221,10 +190,7 @@ internal sealed partial class OxTextExtractor
 
                         // The original text still sets the advance, so layout is unchanged.
                         float w = AdvancePositionForString(tj.Text);
-                        if (TjSpanBuffer is { } buffer)
-                        {
-                            buffer.AccumulatedWidth += w;
-                        }
+                        if (measured) TjSpanBuffer?.AddWidth(w);
                     }
                 }
                 else if (ExtractSpans)
@@ -239,6 +205,7 @@ internal sealed partial class OxTextExtractor
                 {
                     ShowText(tj.Text);
                 }
+                NoteTjEnd(tj.Text);
                 break;
             }
 
@@ -247,15 +214,16 @@ internal sealed partial class OxTextExtractor
                 (string? currentAt, bool alreadyEmitted) = PeekCurrentActualText();
                 if (currentAt is { } actualText)
                 {
+                    _tjPullCarry = null;
+                    bool measured = !string.IsNullOrWhiteSpace(actualText);
+                    OxTjBuffer? replacement = null;
                     if (!alreadyEmitted)
                     {
                         MarkActualTextEmitted();
                         if (ExtractSpans)
                         {
-                            var buffer = OxTextDecoding.NewTjBuffer(
-                                StateStack.Current, CurrentMcid, CachedCurrentFont);
-                            buffer.Unicode.Append(actualText);
-                            FlushTjBuffer(buffer);
+                            replacement = OxTextDecoding.NewTjBuffer(StateStack.Current, CurrentMcid, CachedCurrentFont);
+                            replacement.PushActualText(actualText);
                         }
                         else
                         {
@@ -263,32 +231,37 @@ internal sealed partial class OxTextExtractor
                         }
                     }
 
-                    // First or later, the whole array still advances the position.
+                    // First or later, the whole array still advances the position, and the replacement spans what the
+                    // glyphs it stands for span, offsets included.
                     foreach (var element in tjArray.Array)
                     {
+                        float w = 0.0f;
                         switch (element)
                         {
                             case OxTextElement.Str s:
-                            {
-                                float w = AdvancePositionForString(s.Bytes);
-                                if (TjSpanBuffer is { } buffer)
-                                {
-                                    buffer.AccumulatedWidth += w;
-                                }
+                                w = AdvancePositionForString(s.Bytes);
                                 break;
-                            }
 
                             case OxTextElement.Offset offset:
+                                w = TjOffsetAdvance(offset.Value);
                                 AdvancePositionForOffset(offset.Value);
                                 break;
                         }
+                        if (measured) (replacement ?? TjSpanBuffer)?.AddWidth(w);
+                    }
+
+                    if (replacement is not null)
+                    {
+                        FlushTjSpanBuffer();
+                        TjSpanBuffer = replacement;
                     }
                 }
                 else if (ExtractSpans)
                 {
                     // One span per logical text unit rather than one per array element
                     // (§9.4.4 NOTE 6).
-                    ProcessTjArray(tjArray.Array);
+                    bool wordGap = ProcessTjArray(tjArray.Array, seam == PenSeam.ContinuesPen);
+                    if (wordGap && CurrentFontGivesWidths()) _penSeam = PenSeam.TjArrayEnd;
                 }
                 else
                 {
@@ -306,6 +279,7 @@ internal sealed partial class OxTextExtractor
                         }
                     }
                 }
+                NoteShowEnd(TjEndsWithGlyph(tjArray.Array));
                 break;
             }
 
@@ -314,12 +288,7 @@ internal sealed partial class OxTextExtractor
                 // ' is T* followed by Tj, so the pending run ends at the line break.
                 FlushTjSpanBuffer();
 
-                float leading = StateStack.Current.Leading;
-                {
-                    var state = StateStack.Current;
-                    state.TextLineMatrix = OxMatrix.Translation(0.0f, -leading).Multiply(state.TextLineMatrix);
-                    state.TextMatrix = state.TextLineMatrix;
-                }
+                PositionPen(OxMatrix.Translation(0.0f, -StateStack.Current.Leading).Multiply(StateStack.Current.TextLineMatrix));
 
                 if (ExtractSpans)
                 {
@@ -331,6 +300,7 @@ internal sealed partial class OxTextExtractor
                 {
                     ShowText(quote.Text);
                 }
+                NoteTjEnd(quote.Text);
                 break;
             }
 
@@ -343,9 +313,7 @@ internal sealed partial class OxTextExtractor
                     var state = StateStack.Current;
                     state.WordSpace = dq.WordSpace;
                     state.CharSpace = dq.CharSpace;
-                    float leading = state.Leading;
-                    state.TextLineMatrix = OxMatrix.Translation(0.0f, -leading).Multiply(state.TextLineMatrix);
-                    state.TextMatrix = state.TextLineMatrix;
+                    PositionPen(OxMatrix.Translation(0.0f, -state.Leading).Multiply(state.TextLineMatrix));
                 }
 
                 if (ExtractSpans)
@@ -358,6 +326,7 @@ internal sealed partial class OxTextExtractor
                 {
                     ShowText(dq.Text);
                 }
+                NoteTjEnd(dq.Text);
                 break;
             }
 
@@ -401,6 +370,7 @@ internal sealed partial class OxTextExtractor
             {
                 FlushTjSpanBuffer();
                 StateStack.Restore();
+                ForgetDrawnEnd();
 
                 var restored = StateStack.Current;
                 CachedCurrentFont = restored.FontName is { } fontName && Fonts.TryGetValue(fontName, out var font)
@@ -429,6 +399,7 @@ internal sealed partial class OxTextExtractor
 
                 // §8.3.4: cm concatenates as M_cm × CTM.
                 state.Ctm = new OxMatrix(cm.A, cm.B, cm.C, cm.D, cm.E, cm.F).Multiply(state.Ctm);
+                ForgetDrawnEnd();
                 break;
             }
 
@@ -437,6 +408,7 @@ internal sealed partial class OxTextExtractor
             case OxOperator.SetFillRgb rgb:
                 // rg implicitly selects DeviceRGB, a process colour.
                 InsideExcludedInk = false;
+                StateStack.Current.FillColorSpace = "DeviceRGB";
                 StateStack.Current.FillColorRgb = (rgb.R, rgb.G, rgb.B);
                 break;
 
@@ -447,6 +419,7 @@ internal sealed partial class OxTextExtractor
             case OxOperator.SetFillGray gray:
                 // g implicitly selects DeviceGray, so any active ink exclusion is cleared.
                 InsideExcludedInk = false;
+                StateStack.Current.FillColorSpace = "DeviceGray";
                 StateStack.Current.FillColorRgb = (gray.Gray, gray.Gray, gray.Gray);
                 break;
 
@@ -459,6 +432,7 @@ internal sealed partial class OxTextExtractor
                 // k implicitly selects DeviceCMYK, a process colour.
                 InsideExcludedInk = false;
                 var state = StateStack.Current;
+                state.FillColorSpace = "DeviceCMYK";
                 state.FillColorCmyk = (cmyk.C, cmyk.M, cmyk.Y, cmyk.K);
                 state.FillColorRgb = CmykToRgb(cmyk.C, cmyk.M, cmyk.Y, cmyk.K);
                 break;
@@ -554,9 +528,11 @@ internal sealed partial class OxTextExtractor
             case OxOperator.BeginText:
             {
                 // §9.4.1: Tm and Tlm are the identity at the start of a text object.
-                var state = StateStack.Current;
-                state.TextMatrix = OxMatrix.Identity;
-                state.TextLineMatrix = OxMatrix.Identity;
+                FlushTjSpanBuffer();
+                SpanSequenceCounter += 1;
+                PositionPen(OxMatrix.Identity);
+                _tjPullCarry = null;
+                _glyphPen = null;
                 break;
             }
 
@@ -697,7 +673,12 @@ internal sealed partial class OxTextExtractor
                 // cm/Tm inside the form, so the position the buffer captured would no longer
                 // match the CTM the form's text is emitted under.
                 FlushTjSpanBuffer();
+                ForgetDrawnEnd();
+                // Each invocation is apart from the caller's own runs.
+                SpanSequenceCounter += 1;
                 ProcessXObject(doOp.Name);
+                ForgetDrawnEnd();
+                SpanSequenceCounter += 1;
                 break;
 
             // Everything else — path construction and painting, inline images, gs and sh —

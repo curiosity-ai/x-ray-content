@@ -383,7 +383,9 @@ public class OxTextShowingTests
         // With the adaptive threshold on, the gap that ends a run is a fraction of the
         // font's own space advance rather than the fixed -120: 500 units * 10pt * 0.1 / 1000
         // is -0.5, so even a tiny offset becomes a word gap.
-        var ex = Extractor(SimpleFont());
+        var font = SimpleFont();
+        font.Widths![(int)'i'] = 250.0f; // not a fixed-pitch font, whose small gaps are letter spacing
+        var ex = Extractor(font);
         ex.Config = OxTextExtractionConfig.WithWordMarginRatio(0.1f);
 
         ex.ProcessTjArray(new List<OxTextElement> { Str("AB"), Off(-10.0f), Str("CD") });
@@ -592,6 +594,7 @@ public class OxTextShowingTests
         font.Encoding = OxEncoding.Custom(new Dictionary<byte, char> { [0x01] = 'ﬁ', [0x41] = 'A' });
         var ex = Extractor(font);
 
+        ex.WordBoundaryMode = WordBoundaryMode.Primary; // the only mode that reads the array
         ex.ProcessTjArray(new List<OxTextElement> { new OxTextElement.Str(new byte[] { 0x01, 0x41 }) });
 
         Assert.Equal(2, ex.TjCharacterArray.Count);
