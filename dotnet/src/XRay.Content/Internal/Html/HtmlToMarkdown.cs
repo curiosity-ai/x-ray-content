@@ -1297,8 +1297,7 @@ internal static class HtmlToMarkdown
         if (ctx.ConvertAsInline) { output.Append(text); return; }
         if (ctx.InTableCell)
         {
-            bool isTableContinuation = output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ") && !EndsWith(output, "<br>");
-            if (isTableContinuation) output.Append("<br>");
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output);
             output.Append(text);
             return;
         }
@@ -1326,7 +1325,7 @@ internal static class HtmlToMarkdown
     {
         int contentStart = output.Length;
 
-        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, "<br>");
+        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|");
         bool isListContinuation = ctx.InListItem && output.Length > 0
             && !EndsWith(output, "* ") && !EndsWith(output, "- ") && !EndsWith(output, ". ");
         bool afterCodeBlock = EndsWith(output, "```\n");
@@ -1388,7 +1387,7 @@ internal static class HtmlToMarkdown
 
         int contentStart = output.Length;
 
-        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, "<br>");
+        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|");
         bool isListContinuation = ctx.InListItem && output.Length > 0
             && !EndsWith(output, "* ") && !EndsWith(output, "- ") && !EndsWith(output, ". ");
         bool needsLeadingSep = !ctx.InTableCell && !ctx.InListItem && !ctx.ConvertAsInline
@@ -2563,8 +2562,7 @@ internal static class HtmlToMarkdown
     {
         if (ctx.InTableCell)
         {
-            bool isTableContinuation = output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ") && !EndsWith(output, "<br>");
-            if (isTableContinuation) output.Append("<br>");
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output);
             return;
         }
         if (output.Length > 0 && !ctx.InList)
@@ -2661,8 +2659,8 @@ internal static class HtmlToMarkdown
                 // A GFM pipe cell cannot hold block content, so sibling `<li>`s inside one lose
                 // their marker (below) and would otherwise run together with no separator at
                 // all. The same leading-separator helper that runs before the enclosing
-                // `<ul>`/`<ol>` gives each item the `<br>` boundary already established for
-                // `<p>`/`<div>` siblings in a cell.
+                // `<ul>`/`<ol>` gives each item the same boundary
+                // as `<p>`/`<div>` siblings in a cell: a space.
                 AddListLeadingSeparator(output, ctx);
             }
             else if (ctx.InOrderedList) output.Append(ctx.ListCounter).Append(". ");
