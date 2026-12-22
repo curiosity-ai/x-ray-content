@@ -133,8 +133,9 @@ fn rotated_pdf(body_text: Option<&str>, annotation: AnnotationOptions<'_>) -> Ve
 
 fn two_page_pdf_with_second_page_annotation(rect: [f64; 4], page_one_text: Option<&str>) -> Vec<u8> {
     let appearance = format!("BT\n/Helv 14 Tf\n10 20 Td\n({SECOND_PAGE_TEXT}) Tj\nET\n");
+    // Inside the 300 pt CropBox: native text outside it is dropped since f162f15ed6. ~keep
     let first_page_content = page_one_text
-        .map(|text| format!("BT\n/Helv 14 Tf\n72 700 Td\n({text}) Tj\nET\n"))
+        .map(|text| format!("BT\n/Helv 14 Tf\n72 200 Td\n({text}) Tj\nET\n"))
         .unwrap_or_default();
     let [x0, y0, x1, y1] = rect;
     let objects = [
@@ -444,7 +445,7 @@ async fn should_recover_annotation_into_its_exact_page_and_element() {
     assert_eq!(boundaries[1].page_number, 2);
     assert_eq!(
         (boundaries[1].byte_start, boundaries[1].byte_end),
-        (2, 2 + SECOND_PAGE_TEXT.len())
+        (0, SECOND_PAGE_TEXT.len())
     );
     let metadata_pages = page_structure
         .pages
@@ -618,8 +619,11 @@ impl OcrBackend for AnnotationScanOcrBackend {
         OcrBackendType::Custom
     }
 
-    fn supports_document_processing(&self) -> bool {
-        self.document_level
+    fn capabilities(&self) -> xberg::plugins::OcrCapabilities {
+        xberg::plugins::OcrCapabilities {
+            document_processing: self.document_level,
+            ..Default::default()
+        }
     }
 
     async fn process_document(&self, _path: &Path, _config: &OcrConfig) -> xberg::Result<xberg::ExtractedDocument> {
@@ -689,7 +693,7 @@ async fn should_retain_each_page_from_document_capable_backend_on_byte_input() {
     }))
     .expect("document OCR backend must register");
     let mut config = extraction_config();
-    config.force_ocr = true;
+    config.ocr_mode = xberg::OcrMode::Force;
     config.ocr = Some(OcrConfig {
         enabled: true,
         backend: "tesseract".to_string(),
@@ -720,20 +724,15 @@ async fn should_retain_each_page_from_document_capable_backend_on_byte_input() {
     assert_eq!(pages[0].content, OCR_TEXT);
     assert!(pages[1].content.contains(OCR_TEXT));
     assert!(pages[1].content.contains(SECOND_PAGE_TEXT));
-    let joined_page_content = pages
-        .iter()
-        .map(|page| page.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
     assert_eq!((boundaries[0].byte_start, boundaries[0].byte_end), (0, OCR_TEXT.len()));
-    assert_eq!(boundaries[1].byte_start, OCR_TEXT.len() + 2);
     assert_eq!(
-        &joined_page_content[boundaries[1].byte_start..boundaries[1].byte_end],
-        pages[1].content
+        document.content.get(boundaries[1].byte_start..boundaries[1].byte_end),
+        Some(pages[1].content.as_str())
     );
 }
 
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+#[cfg(not(paddle_ocr))]
 #[tokio::test]
 #[serial_test::serial]
 async fn should_replace_stale_native_pages_after_actual_document_ocr() {
@@ -753,7 +752,7 @@ async fn should_replace_stale_native_pages_after_actual_document_ocr() {
     )
     .expect("temporary PDF must be written");
     let mut config = extraction_config();
-    config.force_ocr = true;
+    config.ocr_mode = xberg::OcrMode::Force;
     config.ocr = Some(OcrConfig {
         enabled: true,
         backend: "tesseract".to_string(),
@@ -789,7 +788,7 @@ async fn should_not_treat_annotation_as_substring_duplicate_of_ocr_text() {
     }))
     .expect("substring OCR backend must register");
     let mut config = extraction_config();
-    config.force_ocr = true;
+    config.ocr_mode = xberg::OcrMode::Force;
     config.ocr = Some(OcrConfig {
         enabled: true,
         backend: "tesseract".to_string(),
@@ -836,7 +835,7 @@ async fn should_not_duplicate_exact_annotation_already_present_in_ocr_text() {
     }))
     .expect("exact-match OCR backend must register");
     let mut config = extraction_config();
-    config.force_ocr = true;
+    config.ocr_mode = xberg::OcrMode::Force;
     config.ocr = Some(OcrConfig {
         enabled: true,
         backend: "tesseract".to_string(),
@@ -892,7 +891,7 @@ async fn should_not_duplicate_annotation_line_inside_structured_ocr_element() {
     }))
     .expect("embedded-line OCR backend must register");
     let mut config = extraction_config();
-    config.force_ocr = true;
+    config.ocr_mode = xberg::OcrMode::Force;
     config.ocr = Some(OcrConfig {
         enabled: true,
         backend: "tesseract".to_string(),

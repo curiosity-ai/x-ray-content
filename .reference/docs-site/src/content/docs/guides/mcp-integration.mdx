@@ -34,7 +34,7 @@ If you install the [Xberg coding-agent plugin](/guides/ai-coding-assistants/), y
 }
 ```
 
-`mcp-launch.sh` resolves the CLI at runtime — a cached or on-`PATH` `xberg` first, then `npx -y @xberg-io/xberg-cli@latest`, `uvx --from xberg-cli xberg`, Homebrew, or a prebuilt release archive — so the server runs with no manual install. Override the strategy with `XBERG_LAUNCHER` (`auto` default, or `npx`, `uvx`, `brew`, `download`).
+`mcp-launch.sh` resolves the CLI at runtime, in this order, so the server runs with no manual install: a cached `xberg` in the plugin directory, an `xberg` on `PATH` at or above the plugin's pinned version, `npx --yes @xberg-io/xberg-cli@<pinned version>` when `node` and `npx` are available (the only tier that works in a sandbox with an npm registry mirror but no GitHub access), and finally the prebuilt GitHub release archive for the pinned version. Homebrew is never tried automatically. Override the strategy with `XBERG_LAUNCHER` (`auto` default, or `npx`, `brew`, `download`).
 
 To wire the same launcher into a client yourself without the CLI on `PATH`, point at either package directly:
 
@@ -140,6 +140,17 @@ xberg mcp --transport http --host 0.0.0.0 --port 8001
 allowed_hosts = ["xberg.internal.example.com", "xberg.internal.example.com:8001"]
 ```
 
+#### Local file inputs
+
+The HTTP transport rejects local paths and `file://` URIs: `extract` and `extract_batch` accept only bytes and HTTP(S) URLs, and `detect_mime_type` is unavailable. Set `XBERG_MCP_ALLOW_LOCAL_URI_INPUTS=1` to let HTTP clients read files from the server's filesystem. The stdio transport always accepts local paths.
+
+Over HTTP the server also keeps its filesystem layout private: file I/O and cache errors in tool errors and per-input extraction results get a fixed message such as `IO error: file not found`, other messages show `<path>` in place of a server path (the full error is logged), and `cache_stats`, `cache_clear` and `cache_warm` report the cache directory as `<path>`. A request config that adds an LLM stage, changes any setting of one the server config defines, or changes a setting that decides whether it runs, is rejected unless `XBERG_ALLOW_CALLER_LLM_ENV_CREDENTIALS=1` is set. stdio is unaffected.
+
+```bash title="Terminal (env var)"
+export XBERG_MCP_ALLOW_LOCAL_URI_INPUTS=1
+xberg mcp --transport http --host 127.0.0.1 --port 8001
+```
+
 ---
 
 ## Tools
@@ -150,7 +161,7 @@ Xberg exposes MCP tools for extraction, cache operations, and metadata. All extr
 **Cache:** `cache_stats`, `cache_clear`, `cache_manifest`, `cache_warm`
 **Metadata:** `list_formats`, `get_version`
 
-`extract` takes a unified `input` object — `{"kind": "uri", "uri": "<path-or-url>"}` for a local path, `file://` URI, or HTTP(S) URL, or `{"kind": "bytes", "bytes": [...], "mime_type": "<mime>"}` for raw bytes. `extract_batch` takes an `inputs` array of the same objects. Both also accept optional `pdf_password` and `response_format` (`"json"` default, or `"toon"`). `detect_mime_type` takes a `path` string.
+`extract` takes a unified `input` object — `{"kind": "uri", "uri": "<path-or-url>"}` for a local path, `file://` URI, or HTTP(S) URL, or `{"kind": "bytes", "bytes": [...], "mime_type": "<mime>"}` for raw bytes. `extract_batch` takes an `inputs` array of the same objects; `XBERG_MAX_INPUTS_PER_REQUEST` caps how many, matching the REST API. Both also accept optional `pdf_password` and `response_format` (`"json"` default, or `"toon"`). `detect_mime_type` takes a `path` string.
 
 Full parameter schemas are discoverable at runtime via the MCP client's `list_tools` call.
 
@@ -162,7 +173,7 @@ The server registers three guided-workflow prompts, discoverable via `list_promp
 
 - `extract_document` — build an `extract` call for a document. Arguments: `path` (required), `output_format` (`json` default, or `toon`).
 - `extract_with_ocr` — extract with explicit OCR configuration. Arguments: `path` (required), `languages` (comma-separated ISO 639 codes, e.g. `eng,deu`), `force_ocr` (`true` to force OCR even when native text exists).
-- `semantic_search` — prepare a document for semantic search. Arguments: `path` (required), `preset` (`speed`, `balanced` default, or `quality`), `chunker_type` (`text` default, `markdown`, `yaml`, or `semantic`), `max_characters` (default `2000`).
+- `semantic_search` — prepare a document for semantic search. Arguments: `path` (required), `preset` (`speed`, `balanced` default, or `quality`), `chunker_type` (`text` default, `markdown`, `yaml`, or `semantic`), `max_size` (default `2000`).
 
 ---
 

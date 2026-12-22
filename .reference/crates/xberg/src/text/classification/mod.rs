@@ -13,7 +13,10 @@ pub mod chunk_classifier;
 pub mod page_classifier;
 
 pub use chunk_classifier::{classify_chunks, classify_chunks_owned};
-pub use page_classifier::{classify_pages, classify_text};
+pub use page_classifier::{
+    PreparedTextClassification, classify_pages, classify_text, prepare_text_classification,
+    prepare_text_classification_with_abstention,
+};
 
 /// Classify a single document (as multiple pages or a single text block).
 ///
@@ -169,7 +172,7 @@ fn finalize_document_labels(
         let best = aggregated.into_iter().max_by(|a, b| {
             let a_score = a.confidence.unwrap_or(0.0);
             let b_score = b.confidence.unwrap_or(0.0);
-            a_score.partial_cmp(&b_score).unwrap_or(std::cmp::Ordering::Equal)
+            crate::utils::cmp_nan_lowest(a_score, b_score)
         });
         best.into_iter().collect()
     }

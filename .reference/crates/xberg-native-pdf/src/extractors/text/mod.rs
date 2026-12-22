@@ -12,17 +12,23 @@ use crate::content::graphics_state::{GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
 use crate::content::parse_and_execute_text_only;
 use crate::content::parse_content_stream;
+use crate::content::parser::parse_and_execute_text_only_with_fonts;
 use crate::error::Result;
 use crate::extract_log_debug;
 use crate::fonts::FontInfo;
+#[cfg(test)]
+use crate::fonts::unicode_decode::fallback_char_to_unicode;
 use crate::fonts::unicode_decode::{
-    DecodePolicy, TextCharIter, decode_text_to_unicode, fallback_char_to_unicode, strip_subset_prefix,
+    DecodePolicy, TextCharIter, decode_text_to_unicode, marks_symbol_font_losses, strip_subset_prefix,
+    with_fallback_extraction_char_to_unicode, without_symbol_marker,
 };
 use crate::geometry::Rect;
-use crate::layout::{Color, FontWeight, TextChar, TextSpan};
+use crate::layout::font_name::intern_font_name;
+use crate::layout::{Color, FontName, FontWeight, TextChar, TextSpan};
 use crate::object::{Object, ObjectRef};
 use crate::pipeline::config::WordBoundaryMode;
 use crate::text::{BoundaryContext, CharacterInfo, DocumentScript, WordBoundaryDetector};
+use ahash::{AHashMap, AHashSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +37,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// (REPLACEMENT CHARACTER) into `extract_text` / `extract_words` /
 /// `extract_spans` output.
 ///
-/// The historical default is to silently drop `U+FFFD` chars, which
-/// is preserved here for back-compat. Setting `true` makes the
+/// Simple fonts retain the historical default of dropping `U+FFFD`.
+/// Type0 extraction always keeps one marker per unmapped glyph so OCR
+/// routing can detect the loss. Setting `true` makes the
 /// high-level accessors consistent with `extract_chars` (which
 /// always preserves FFFD) so callers can detect unmapped-glyph
 /// pages without diffing the two accessors' outputs.
@@ -65,6 +72,38 @@ pub fn set_preserve_unmapped_glyphs(preserve: bool) -> bool {
 #[inline]
 pub(crate) fn preserve_unmapped_glyphs() -> bool {
     PRESERVE_UNMAPPED_GLYPHS.load(Ordering::Relaxed)
+}
+
+/// Appends the decode of byte `code` of a simple font the byte-to-char table does not map: the
+/// font's own mapping, else the shared fallback. A preserved loss of a symbol font is marked the
+/// way the Type0 decoder marks it (`marks_symbol_font_losses` decides); control characters other than tab, LF and CR are dropped. Nothing is allocated
+/// per glyph. ~keep
+fn push_unmapped_simple_glyph(out: &mut String, font: &FontInfo, code: u32, unmapped_type3: bool) {
+    let preserve = preserve_unmapped_glyphs();
+    let mut push = |text: &str| {
+        if text == "\u{FFFD}" && !preserve {
+            return;
+        }
+        let policy = DecodePolicy {
+            preserve_unmapped: preserve,
+            ..DecodePolicy::default()
+        };
+        let mark_loss = marks_symbol_font_losses(text, Some(font), policy);
+        for ch in text.chars() {
+            let ch = if mark_loss && ch == '\u{FFFD}' {
+                crate::LOST_SYMBOL_GLYPH_MARKER
+            } else {
+                ch
+            };
+            if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
+                out.push(ch);
+            }
+        }
+    };
+    font.with_char_to_unicode(code, |mapped| match mapped {
+        Some(text) => push(text),
+        None => with_fallback_extraction_char_to_unicode(unmapped_type3, code, push),
+    });
 }
 
 /// Source of a space decision in the unified pipeline.
@@ -243,7 +282,7 @@ pub struct TextExtractionConfig {
     ///
     /// Controls whether WordBoundaryDetector is used as:
     /// - Tiebreaker: Only when TJ and geometric signals conflict (default)
-    /// - Primary: Before creating TextSpans from tj_character_array
+    /// - Primary: Judges the TJ offsets between an array's glyphs
     ///
     /// **Default**: WordBoundaryMode::Tiebreaker (backward compatible)
     pub word_boundary_mode: WordBoundaryMode,
@@ -922,46 +961,65 @@ impl SpanMergingConfig {
 /// "SalesF" + "orce" with `raw_gap == 0` would otherwise be torn into
 /// "SalesF orce". (`bbox.width × (1 − 1/1.22)` is the algebraic form of
 /// `next.x − (prev.x + width/1.22)` once `raw_gap` is substituted in.)
-fn corrected_space_gap(raw_gap: f32, reliable_widths: bool, bbox_width: f32, text_empty: bool) -> f32 {
-    if !reliable_widths && raw_gap < 0.0 && bbox_width > 0.0 && !text_empty {
+fn corrected_space_gap(
+    raw_gap: f32,
+    reliable_widths: bool,
+    bbox_width: f32,
+    text_empty: bool,
+    position_magnitude: f32,
+) -> f32 {
+    // Two rounded edge coordinates can differ by a couple of ULPs even when
+    // source glyph advances touch. Do not amplify that uncertainty into a word gap. ~keep
+    let rounding_error = edge_rounding_error(position_magnitude);
+    if !reliable_widths && raw_gap < -rounding_error && bbox_width > 0.0 && !text_empty {
         raw_gap + bbox_width * (1.0 - 1.0 / 1.22)
     } else {
         raw_gap
     }
 }
 
-/// detect whether a glyph's mapped text
-/// represents an AGL Latin ligature (`/ff` / `/fi` / `/fl` / `/ffi` /
-/// `/ffl`). When the upstream space-emission heuristic processes a
-/// glyph adjacent to a ligature, the small intra-word kerning that
-/// surrounds the ligature glyph can trigger spurious space
-/// insertion (producing `di ff cult` for `difficult`). The detection
-/// here lets the heuristic suppress space insertion at ligature
-/// boundaries.
+/// Whether the text is one ligature code point of the Latin Ligatures block
+/// (U+FB00..U+FB06), such as `ﬀ` or `ﬁ`. The space-emission heuristic inflates its
+/// threshold at the boundary of such a run, because the small intra-word kerning
+/// around the glyph would otherwise produce `di ff cult` for `difficult`.
 ///
-/// Returns true when the text *is* a bare AGL ligature glyph — a
-/// single codepoint in the Latin Ligatures block (U+FB00..U+FB06) or
-/// the multi-char ASCII fallback ("ff"/"fi"/"fl"/"ffi"/"ffl"). The
-/// suppression at the call site targets the pdfTeX-style emission
-/// pattern where the ligature is its own cluster between two
-/// intra-word fragments (e.g. "di"→"ﬃ"→"cult" or "di"→"ffi"→"cult").
-/// A multi-char cluster that merely starts with a ligature
-/// (e.g. "ﬂuid" or "ffective") is a full word whose boundary with the
-/// previous span is a legitimate space, so we return false in that
-/// case.
+/// The test reads the code point only. A ligature that the font decoded to letters
+/// (`ff`, `fi`) is not recognised by its text, since real words contain those
+/// letters; the decoder marks such a span with `TextSpan::ligature_glyph` and the
+/// callers read that mark. A multi-character run that merely starts with a ligature
+/// (`ﬂuid`) is a full word whose boundary with the previous span is a legitimate
+/// space, so it returns false.
 #[inline]
 pub(crate) fn starts_with_agl_ligature(text: &str) -> bool {
     let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if ('\u{FB00}'..='\u{FB06}').contains(&first) && chars.next().is_none() {
-        return true;
-    }
-    // Multi-character AGL outputs from non-PUA fallbacks — match only
-    // when the cluster IS the ligature, never when it just begins
-    // with one. ~keep
-    matches!(text, "ff" | "fi" | "fl" | "ffi" | "ffl")
+    chars
+        .next()
+        .is_some_and(|first| ('\u{FB00}'..='\u{FB06}').contains(&first) && chars.next().is_none())
+}
+
+/// Whether the text is the letters that one ligature code point of the Latin Ligatures block
+/// (U+FB00..U+FB06) stands for under Unicode compatibility decomposition: `ff`, `fi`, `fl`, `ffi`,
+/// `ffl` or `st`. A short word that a font draws as one glyph (`to`, `of`) is not a ligature.
+pub(crate) fn is_ligature_expansion(text: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    ('\u{FB00}'..='\u{FB06}').any(|ligature| ligature.nfkd().eq(text.chars()))
+}
+
+/// How much wider a gap must be to separate words when one side is a ligature glyph.
+pub(crate) const LIGATURE_BOUNDARY_GAP_FACTOR: f32 = 1.5;
+
+/// Whether the boundary between two adjacent runs touches a ligature glyph: the
+/// following run is a bare ligature, or the preceding run ends in one.
+/// `expanded_edge` is true when the preceding run ends in, or the following run is, a
+/// ligature that the decoder expanded to letters (`TextSpan::ligature_glyph`).
+#[inline]
+pub(crate) fn is_ligature_boundary(preceding: &str, following: &str, expanded_edge: bool) -> bool {
+    expanded_edge
+        || starts_with_agl_ligature(following)
+        || preceding
+            .chars()
+            .next_back()
+            .is_some_and(|c| ('\u{FB00}'..='\u{FB06}').contains(&c))
 }
 
 /// detect monospace fonts by name.
@@ -995,15 +1053,38 @@ pub(crate) fn is_monospace_font(font_name: &str) -> bool {
         "consolas",
         "menlo",
         "fira code", // does NOT match "Fira Sans" (proportional) ~keep
+        "firacode",
         "source code",
+        "sourcecode",
         "inconsolata",
         "cmtt", // pdfTeX Computer Modern Typewriter ~keep
+        "texgyrecursor",
+        "tex gyre cursor",
+        "monaco",
+        "lucidaconsole",
+        "lucida console",
+        "lucidasanstypewriter",
+        "lucida sans typewriter",
         "letter gothic",
         "ocr ", // OCR-A, OCR-B ~keep
         "fixedsys",
         "terminal",
     ];
-    MONO_MARKERS.iter().any(|m| lower.contains(m))
+    MONO_MARKERS.iter().any(|m| lower.contains(m)) || is_ec_typewriter(&lower)
+}
+
+/// Whether `lower`, a lowercased base font name, is an EC typewriter face: cm-super's `SFTT1000`
+/// or the EC fonts' `ECTT1000`, after an optional `ABCDEF+` subset tag. The prefix and the digit
+/// after it are anchored, since `sftt` and `ectt` also occur inside words (`ProjectTitle`).
+fn is_ec_typewriter(lower: &str) -> bool {
+    let base = match lower.split_once('+') {
+        Some((tag, base)) if tag.len() == 6 && tag.chars().all(|ch| ch.is_ascii_alphabetic()) => base,
+        _ => lower,
+    };
+    ["sftt", "ectt"].iter().any(|family| {
+        base.strip_prefix(family)
+            .is_some_and(|size| size.starts_with(|ch: char| ch.is_ascii_digit()))
+    })
 }
 
 /// True for codepoints in the main emoji / pictographic blocks.
@@ -1178,6 +1259,7 @@ fn should_insert_space(
     next_bbox: Option<&crate::geometry::Rect>,
     prev_font_size: f32,
     next_font_size: f32,
+    ligature_edge: bool,
 ) -> SpaceDecision {
     if has_boundary_space(preceding_text, following_text) {
         return SpaceDecision::no_space(SpaceSource::AlreadyPresent, 1.0);
@@ -1357,22 +1439,10 @@ fn should_insert_space(
         font_size * 0.25
     };
 
-    // suppress space insertion at AGL-
-    // ligature boundaries. When the preceding or following text
-    // starts with one of the Latin ligature codepoints (U+FB00..U+FB04)
-    // or matches the multi-char AGL ligature names, the small kerning
-    // gap that surrounds the ligature glyph is NOT a word boundary —
-    // it's an intra-word position artefact from pdfTeX-style ligature
-    // emission. Inflating the threshold by 1.5× at these positions
-    // catches the `di ff cult` → `difficult` repro. ~keep
-    let ligature_boundary = starts_with_agl_ligature(following_text)
-        || preceding_text
-            .chars()
-            .last()
-            .map(|c| ('\u{FB00}'..='\u{FB06}').contains(&c))
-            .unwrap_or(false);
-    let geometric_threshold = if ligature_boundary {
-        geometric_threshold * 1.5
+    // The small kerning gap around a ligature glyph is an intra-word position artefact
+    // of pdfTeX-style ligature emission, not a word boundary (`di ff cult`). ~keep
+    let geometric_threshold = if is_ligature_boundary(preceding_text, following_text, ligature_edge) {
+        geometric_threshold * LIGATURE_BOUNDARY_GAP_FACTOR
     } else {
         geometric_threshold
     };
@@ -1715,11 +1785,7 @@ fn is_email_context(preceding_text: &str, following_text: &str) -> bool {
         }
     }
 
-    if prev.ends_with('@') && next.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
-        return true;
-    }
-
-    false
+    prev.ends_with('@') && next.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// Detect if bounding boxes indicate citation marker context.
@@ -1765,8 +1831,11 @@ fn is_citation_context(
 /// a single logical text span, only breaking on explicit word boundaries.
 #[derive(Debug)]
 struct TjBuffer {
+    cmsy_v_slot: bool,
     /// Accumulated Unicode text
     unicode: String,
+    /// Byte offsets in `unicode` of spaces synthesized from positioning rather than decoded.
+    inferred_space_offsets: Vec<usize>,
     /// Text matrix at the start of this buffer
     start_matrix: Matrix,
     /// Font name when buffer started
@@ -1787,6 +1856,7 @@ struct TjBuffer {
     /// Cached font reference — avoids per-Tj HashMap lookup in append.
     /// Set once at buffer creation, never changes (font change flushes buffer).
     cached_font: Option<Arc<FontInfo>>,
+    unmapped_type3: bool,
     /// Pre-computed effective font size (CTM × text_matrix scaling × font_size).
     /// Computed once at buffer creation to avoid matrix multiply + sqrt per flush.
     effective_font_size: f32,
@@ -1805,6 +1875,8 @@ struct TjBuffer {
     /// Pre-computed horizontal scale factor (CTM × text_matrix).
     /// Used to convert accumulated_width from text space to user space for bbox.
     user_h_scale: f32,
+    /// The run keeps a horizontal baseline and slants its glyphs (see `Matrix::shears_upright_run`).
+    sheared: bool,
     /// Display rotation of this run in degrees, snapped to a quadrant when near
     /// one; `0.0` for ordinary horizontal text (see `snap_run_rotation`).
     rotation_degrees: f32,
@@ -1831,7 +1903,117 @@ struct TjBuffer {
     /// producer would, so the geometric visual/logical detector's ascending-
     /// x signal is uninformative here — see `bidi::apply_rtl_verdict`.
     render_mode: u8,
+    /// Whether the run is white text ([`paints_invisible_text`]).
+    invisible: bool,
+    /// How far, in text-space units, the pen sits left of the right edge of the last glyph
+    /// because a `TJ` offset pulled it back. A glyph that starts here has no room of its own.
+    pullback: f32,
+    /// Whether the last glyph stood for more than one letter (a ligature). Only such a glyph has a
+    /// box that a space can start inside of.
+    ligature_tail: bool,
+    /// Whether this run starts where the previous `TJ` array left the pen (see [`PenSeam`]). The span
+    /// it flushes to is recorded in `TextExtractor::pen_continuations`.
+    pen_continuation: bool,
+    /// The length of `unicode` after its first decode when that decode was one character code that
+    /// the font expanded to a ligature's letters, else 0. The buffer is a lone ligature while its
+    /// length still equals this: any later text ends the mark. Read by `is_lone_ligature`.
+    ligature_len: usize,
+    /// Set by a `Tm` that continues the run past its last glyph: the length of `unicode` and the width
+    /// the run had before it. Read by `ends_at_continuing_tm`; `add_width` ends it.
+    tm_extension: Option<TmExtension>,
+    /// Where the run's visible glyphs lie along its pen, in the text-space units of
+    /// `accumulated_width`. Read by `user_ink_range`.
+    ink: PenInk,
+    /// How many `Tm` jumps continued the run, and the sum of their gaps past the pen, in the text-space
+    /// units of `accumulated_width`. Read by `tm_parts_words`. ~keep
+    tm_jumps: u32,
+    tm_gap_sum: f32,
+    /// One mark for each continuing `Tm`, read at flush by `drop_redrawn_draws`.
+    draws: Vec<redraw::DrawMark>,
+    /// A matrix that restates the run's unit (GH#2664) makes the marks unreadable.
+    draws_ruled_out: bool,
 }
+
+/// The pen range of a run's visible glyphs: none drawn yet, the range from the first one's origin to
+/// the end of the last one's own width, or not known because a glyph was shown on a path that does
+/// not measure it. ~keep
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PenInk {
+    Blank,
+    Spans(f32, f32),
+    Unknown,
+}
+
+/// The pen move of a `Tm` that continues a run, kept until the next show that moves the pen. A show
+/// adds its width through `add_width`, which ends the record, text or not: a later show inside an
+/// `ActualText` scope and a glyph with no text end it as a glyph with text does; an empty show does
+/// not. A `Tm` that restates the run under a new horizontal scale rescales it; a `TJ` lead that marks
+/// the gap clears it. ~keep
+#[derive(Clone, Copy, Debug)]
+struct TmExtension {
+    text_len: usize,
+    width_before: f32,
+}
+
+/// The seam between a `TJ` array and the text after it, kept for one operator only (GH#2664).
+///
+/// A producer that marks its word spaces with `TJ` offsets writes a long line as several arrays, each
+/// placed by a `Td` with no line move back to the pen the previous array left. The merge would read
+/// that seam through the fallback-width correction and tear the word. The `TJ` arm sets
+/// `TjArrayEnd` when the array flushed a word boundary and the font gives its glyph widths; the
+/// `Td` or `TD` arm with `ty == 0` turns it into `ContinuesPen`; the next `TJ` arm consumes it. Any
+/// other operator in between drops it, so a `BT`, a `Tj` or a line move ends the chain. ~keep
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PenSeam {
+    TjArrayEnd,
+    ContinuesPen,
+}
+
+/// The identity of a span before the merge: its sequence number and the bits of its x and y coordinates.
+///
+/// Cached Forms rebase the sequence in this key along with the span. The script snap moves the mark
+/// of a span it rewrites to the span's snapped y. ~keep
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SpanKey {
+    sequence: usize,
+    x_bits: u32,
+    y_bits: u32,
+}
+
+impl SpanKey {
+    fn at(sequence: usize, x: f32, y: f32) -> Self {
+        SpanKey {
+            sequence,
+            x_bits: x.to_bits(),
+            y_bits: y.to_bits(),
+        }
+    }
+
+    pub(crate) fn shift_sequence(self, from: usize, to: usize) -> Self {
+        Self {
+            sequence: self.sequence - from + to,
+            ..self
+        }
+    }
+
+    fn of(span: &TextSpan) -> Self {
+        Self::at(span.sequence, span.bbox.x, span.bbox.y)
+    }
+}
+
+/// How far two rounded edge coordinates of size `coordinate` can differ when the source glyph
+/// advances touch: two ULPs at that magnitude. Gaps inside this error are no gap at all. ~keep
+fn edge_rounding_error(coordinate: f32) -> f32 {
+    const EDGE_ROUNDING_ULPS: f32 = 2.0;
+    let coordinate = coordinate.abs();
+    EDGE_ROUNDING_ULPS * (coordinate.next_up() - coordinate)
+}
+
+/// The share of a space glyph that must lie inside the previous glyph's box before the space
+/// takes no room. The value is chosen, not measured: a producer that joins a ligature pulls the pen
+/// back by the whole space, and a pull-back of half the space leaves a word gap. Tests pin 60% (kept)
+/// and 96% (dropped). ~keep
+const ROOMLESS_SPACE_OVERLAP: f32 = 0.9;
 
 /// Snap a run's display rotation (from the composed `CTM × T_m` rotation block,
 /// `θ = atan2(b, a)`) to the nearest of `0 / 90 / 180 / -90` when it is within
@@ -1878,15 +2060,28 @@ fn run_is_mirrored(combined: &Matrix) -> bool {
 }
 
 impl TjBuffer {
-    /// Create a new empty buffer with current state.
+    #[cfg(test)]
     fn new(
         state: &crate::content::graphics_state::GraphicsState,
         mcid: Option<u32>,
         cached_font: Option<Arc<FontInfo>>,
     ) -> Self {
+        Self::new_with_provenance_cache(state, mcid, cached_font, &Default::default())
+    }
+
+    /// Create a new empty buffer with current state.
+    fn new_with_provenance_cache(
+        state: &crate::content::graphics_state::GraphicsState,
+        mcid: Option<u32>,
+        cached_font: Option<Arc<FontInfo>>,
+        provenance_cache: &font_provenance::FontProvenanceCache,
+    ) -> Self {
+        let unmapped_type3 = cached_font.as_ref().is_some_and(|font| {
+            font.subtype == "Type3" && provenance_cache.resolve(font) == crate::fonts::MappingProvenance::Fallback
+        });
+        let (user_h_scale, size_scale) = Matrix::text_scales(&state.text_matrix, &state.ctm);
+        let effective_font_size = state.font_size * size_scale;
         let combined = state.ctm.multiply(&state.text_matrix);
-        let effective_font_size = state.font_size * (combined.d * combined.d + combined.b * combined.b).sqrt();
-        let user_h_scale = (combined.a * combined.a + combined.c * combined.c).sqrt();
         let font_weight = match &cached_font {
             Some(f) if f.is_bold() => FontWeight::Bold,
             _ => FontWeight::Normal,
@@ -1907,16 +2102,18 @@ impl TjBuffer {
             || state.render_mode == 7
             || cached_font
                 .as_ref()
-                .is_some_and(|f| f.base_font.to_uppercase().contains("GLYPHLESS"));
+                .is_some_and(|f| provenance_cache.name_traits(f).glyphless);
         let is_monospace = !is_invisible_or_glyphless
-            && cached_font
-                .as_ref()
-                .is_some_and(|f| f.flags.is_some_and(|flags| flags & 1 != 0) || is_monospace_font(&f.base_font));
+            && cached_font.as_ref().is_some_and(|f| {
+                f.flags.is_some_and(|flags| flags & 1 != 0) || provenance_cache.name_traits(f).monospace
+            });
         let rotation_degrees = snap_run_rotation(&combined);
         let text_pos = state.text_matrix.transform_point(0.0, 0.0);
         let user_pos = state.ctm.transform_point(text_pos.x, text_pos.y);
         Self {
+            cmsy_v_slot: false,
             unicode: String::new(),
+            inferred_space_offsets: Vec::new(),
             start_matrix: state.text_matrix,
             font_name: state.font_name.clone(),
             fill_color_rgb: state.fill_color_rgb,
@@ -1926,6 +2123,7 @@ impl TjBuffer {
             mcid,
             accumulated_width: 0.0,
             cached_font,
+            unmapped_type3,
             effective_font_size,
             font_weight,
             is_italic,
@@ -1934,6 +2132,7 @@ impl TjBuffer {
             user_pos_x: user_pos.x,
             user_pos_y: user_pos.y,
             user_h_scale,
+            sheared: Matrix::shears_upright_run(&state.text_matrix, &state.ctm),
             rotation_degrees,
             mirrored: run_is_mirrored(&combined),
             wmode: state.text_wmode,
@@ -1943,6 +2142,179 @@ impl TjBuffer {
                 0.0
             },
             render_mode: state.render_mode,
+            invisible: paints_invisible_text(state),
+            pullback: 0.0,
+            ligature_tail: false,
+            pen_continuation: false,
+            ligature_len: 0,
+            tm_extension: None,
+            ink: PenInk::Blank,
+            tm_jumps: 0,
+            tm_gap_sum: 0.0,
+            draws: Vec::new(),
+            draws_ruled_out: false,
+        }
+    }
+
+    /// Notes a visible glyph drawn at pen `pen` with its own width `glyph_width`, both in text space.
+    fn note_ink(&mut self, pen: f32, glyph_width: f32) {
+        let end = pen + glyph_width.max(0.0);
+        self.ink = match self.ink {
+            PenInk::Blank => PenInk::Spans(pen, end),
+            PenInk::Spans(start, last) => PenInk::Spans(start.min(pen), last.max(end)),
+            PenInk::Unknown => PenInk::Unknown,
+        };
+    }
+
+    /// Notes a glyph shown on a path that does not measure its ink.
+    fn ink_unknown(&mut self) {
+        self.ink = PenInk::Unknown;
+    }
+
+    /// The user-space x range of the run's visible glyphs, in the frame of the flushed span's bbox
+    /// (`user_pos_x` plus the pen scaled by `user_h_scale`). `None` when the run drew none or a
+    /// glyph's ink was not measured.
+    fn user_ink_range(&self) -> Option<(f32, f32)> {
+        match self.ink {
+            PenInk::Spans(start, end) => Some((
+                self.user_pos_x + start * self.user_h_scale,
+                self.user_pos_x + end * self.user_h_scale,
+            )),
+            PenInk::Blank | PenInk::Unknown => None,
+        }
+    }
+
+    /// Decide whether a space glyph of advance `width` takes no room on the line: it follows a
+    /// ligature and the pen was pulled back over at least `ROOMLESS_SPACE_OVERLAP` of the space.
+    /// If so, the space stays out of the text and its advance goes to the previous glyph, so the
+    /// gap test between the real neighbours decides. A smaller pull-back keeps the space, because
+    /// part of the space then stands between the two words. A glyph of one letter keeps its space
+    /// too, because a producer may pull the pen back there to place a word gap. ~keep
+    fn absorb_roomless_space(&mut self, width: f32) -> bool {
+        if !self.ligature_tail || self.pullback < width * ROOMLESS_SPACE_OVERLAP {
+            return false;
+        }
+        let Some(last) = self.char_widths.last_mut() else {
+            return false;
+        };
+        *last += width;
+        self.pullback = (self.pullback - width).max(0.0);
+        true
+    }
+
+    /// Whether text shown under `state` continues this run: every setting the buffer captured at its
+    /// start is unchanged, so the run can go on without a span of its own. The font and the writing mode
+    /// need no comparison: `Tf` and `Q` flush the run before they change either. ~keep
+    fn continues_under(&self, state: &crate::content::graphics_state::GraphicsState) -> bool {
+        let text_rise = if state.font_size > 0.0 {
+            state.text_rise / state.font_size
+        } else {
+            0.0
+        };
+        self.fill_color_rgb == state.fill_color_rgb
+            && self.char_space == state.char_space
+            && self.word_space == state.word_space
+            && self.horizontal_scaling == state.horizontal_scaling
+            && self.render_mode == state.render_mode
+            && self.invisible == paints_invisible_text(state)
+            && self.text_rise == text_rise
+    }
+
+    /// Push one width for each output letter of a code, so `char_widths` and the text stay equal in length.
+    fn push_letter_widths(&mut self, letter_count: usize, width: f32) {
+        for _ in 0..letter_count {
+            self.char_widths.push(width / letter_count as f32);
+        }
+    }
+
+    /// Note a decode into the buffer: when the buffer was empty, the string held one character code,
+    /// and that code gave a ligature's letters, the buffer is a lone ligature until more text follows.
+    /// A path that cannot give such letters (the UTF-8 repair keeps a code point above U+00FF) skips it.
+    fn record_decode(&mut self, len_before: usize, single_code: impl FnOnce() -> bool) {
+        Self::note_decode(&self.unicode, &mut self.ligature_len, len_before, single_code);
+    }
+
+    /// The field-wise form of `record_decode`, for a caller that holds a borrow of `cached_font`. ~keep
+    fn note_decode(unicode: &str, ligature_len: &mut usize, len_before: usize, single_code: impl FnOnce() -> bool) {
+        if len_before == 0 && single_code() && is_ligature_expansion(unicode) {
+            *ligature_len = unicode.len();
+        }
+    }
+
+    /// Push the `/ActualText` that replaces a marked-content sequence. Replacement text that is a
+    /// ligature's letters stands for one ligature glyph, so an empty buffer becomes a lone ligature.
+    fn push_actual_text(&mut self, actual_text: &str) {
+        let len_before = self.unicode.len();
+        self.unicode.push_str(&without_symbol_marker(actual_text));
+        self.record_decode(len_before, || true);
+    }
+
+    /// Whether the whole buffer is still the one ligature glyph that `record_decode` noted.
+    fn is_lone_ligature(&self) -> bool {
+        self.ligature_len != 0 && self.ligature_len == self.unicode.len()
+    }
+
+    /// Moves the run's width to the pen of a continuing `Tm` and, when that pen lies past the run's last
+    /// glyph, records the width before it. `text_len` is the length of `unicode` before the `Tm` added
+    /// anything, so a space the `Tm` inserted ends the record. A second continuing `Tm` with no glyph in
+    /// between keeps the first record, so the run still ends at its last glyph. A `Tm` set back into the
+    /// run records nothing: the run keeps the pen move as its width (GH#2690).
+    fn extend_to_continuing_tm(&mut self, advance: f32, text_len: usize) {
+        let before = self.ends_at_continuing_tm().unwrap_or(self.accumulated_width);
+        self.accumulated_width = advance;
+        self.tm_extension = (advance > before).then_some(TmExtension {
+            text_len,
+            width_before: before,
+        });
+    }
+
+    /// Adds the width of a show to the run and, when the show moved the pen, ends the record a
+    /// continuing `Tm` left: the run reaches the pen again. Every show adds its width here, with text
+    /// (a glyph) or without (a later show inside an `ActualText` scope, a glyph the font gives no
+    /// text, an offset in a `TJ` array). A show of no width, an empty string, draws nothing and moves
+    /// nothing, so the record stays.
+    fn add_width(&mut self, width: f32) {
+        self.accumulated_width += width;
+        if width != 0.0 {
+            self.tm_extension = None;
+        }
+    }
+
+    /// Keeps the width that a continuing `Tm` set, for a `TJ` whose leading offset marks the word gap
+    /// at that pen: the offset, not the run's width, then carries the gap.
+    fn keep_continuing_tm_width(&mut self) {
+        self.tm_extension = None;
+    }
+
+    /// Restates the run under a stretched `Tm` (GH#2664): the run's width becomes `pen`, the pen read
+    /// under the new matrix, and the record a continuing `Tm` left and the ink range scale by `ratio`, the
+    /// same ratio as the glyph widths, so the run still ends at its last glyph in the new unit.
+    fn restate_width_under_stretched_tm(&mut self, ratio: f32, pen: f32) {
+        self.accumulated_width = pen;
+        if let PenInk::Spans(start, end) = &mut self.ink {
+            *start *= ratio;
+            *end *= ratio;
+        }
+        if let Some(mark) = &mut self.tm_extension {
+            mark.width_before *= ratio;
+        }
+    }
+
+    /// The width at the run's last glyph when a continuing `Tm` moved the pen and no show came after
+    /// it. That `Tm`'s width covers the gap to the next show, which is not the run's. A show ends the
+    /// record in `add_width`; a space the `Tm` inserted ends it here, by the text length.
+    fn ends_at_continuing_tm(&self) -> Option<f32> {
+        self.tm_extension
+            .filter(|mark| mark.text_len == self.unicode.len())
+            .map(|mark| mark.width_before)
+    }
+
+    /// Push a space the extractor inferred from positioning, recording its provenance.
+    fn push_inferred_space(&mut self) {
+        let offset = self.unicode.len();
+        self.unicode.push(' ');
+        if let Err(index) = self.inferred_space_offsets.binary_search(&offset) {
+            self.inferred_space_offsets.insert(index, offset);
         }
     }
 
@@ -1952,12 +2324,22 @@ impl TjBuffer {
     }
 
     /// Append a text string to the buffer.
+    fn note_cmsy_slot(&mut self, bytes: &[u8]) {
+        if self.unicode.is_empty() && bytes == b"V" {
+            self.cmsy_v_slot = true;
+        } else if !bytes.is_empty() {
+            self.cmsy_v_slot = false;
+        }
+    }
+
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        self.note_cmsy_slot(bytes);
         // PDF spec Section 7.3.4.2: implementation limit of 32,767 bytes per string.
         // Malformed PDFs may exceed this, causing text blowup. ~keep
         let bytes = if bytes.len() > 32_767 { &bytes[..32_767] } else { bytes };
 
         let font = self.cached_font.as_deref();
+        let len_before = self.unicode.len();
 
         // Fast path: OneByte fonts push chars directly into buffer via lookup table.
         // Avoids String allocation in decode_text_to_unicode (2 allocations per call). ~keep
@@ -1978,9 +2360,7 @@ impl TjBuffer {
                     && let Ok(decoded) = std::str::from_utf8(bytes)
                     && decoded.chars().any(|c| c as u32 > 0xFF)
                 {
-                    for ch in decoded.chars() {
-                        self.unicode.push(ch);
-                    }
+                    self.unicode.push_str(&without_symbol_marker(decoded));
                     return Ok(());
                 }
             }
@@ -1991,26 +2371,10 @@ impl TjBuffer {
                 if c != '\0' {
                     self.unicode.push(c);
                 } else {
-                    if let Some(s) = font.char_to_unicode(byte as u32) {
-                        if s != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                            for ch in s.chars() {
-                                if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                    self.unicode.push(ch);
-                                }
-                            }
-                        }
-                    } else {
-                        let fb = fallback_char_to_unicode(byte as u32);
-                        if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                            for ch in fb.chars() {
-                                if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                    self.unicode.push(ch);
-                                }
-                            }
-                        }
-                    }
+                    push_unmapped_simple_glyph(&mut self.unicode, font, byte as u32, self.unmapped_type3);
                 }
             }
+            self.record_decode(len_before, || bytes.len() == 1);
             return Ok(());
         }
 
@@ -2018,13 +2382,18 @@ impl TjBuffer {
             bytes,
             font,
             DecodePolicy {
-                preserve_unmapped: preserve_unmapped_glyphs(),
+                // A Type0 glyph with no Unicode value stays as U+FFFD, so the routing gates
+                // that count U+FFFD see the loss. A simple font keeps its historical drop. ~keep
+                preserve_unmapped: preserve_unmapped_glyphs() || font.is_some_and(|f| f.subtype == "Type0"),
                 decompose_ligatures: false,
                 question_mark_for_invalid: true,
             },
             None,
         );
         self.unicode.push_str(&unicode_text);
+        Self::note_decode(&self.unicode, &mut self.ligature_len, len_before, || {
+            advance::shown_codes(bytes, font).take(2).count() == 1
+        });
 
         Ok(())
     }
@@ -2129,31 +2498,53 @@ struct MarkedContentContext {
 /// - **Character mode**: Extracts individual characters (for special use cases)
 #[derive(Debug)]
 pub struct TextExtractor<'doc> {
+    pub(crate) cmsy_witnesses: Option<Vec<TextSpan>>,
+    /// `(origin x, font size, snapped baseline, raw baseline)` of each script span a flattened-geometry read
+    /// snapped onto its base's baseline.
+    pub(crate) raw_script_baselines: Vec<(f32, f32, f32, f32)>,
+    cmsy_proof_budget: usize,
     /// Graphics state stack for handling q/Q operators
     state_stack: GraphicsStateStack,
     /// Loaded fonts (name -> FontInfo). Arc-wrapped to avoid deep cloning across pages.
     fonts: HashMap<String, Arc<FontInfo>>,
+    font_provenance_cache: font_provenance::FontProvenanceCache,
     /// Extracted text spans (complete strings from Tj/TJ operators)
     spans: Vec<TextSpan>,
+    pub(crate) preserve_script_baselines: bool,
+    pub(crate) skip_nonpainting_text: bool,
+    /// The page whose white text ([`paints_invisible_text`]) is dropped unless painted content lies
+    /// under it; `None` keeps all text.
+    pub(crate) invisible_text_page: Option<usize>,
+    /// Sequence number and bounds of each emitted white span.
+    invisible_spans: Vec<(usize, Rect)>,
+    /// Painted regions of `invisible_text_page`, read at the first white glyph of a char run
+    /// (`None` until then).
+    char_painted_regions: Option<Option<Arc<Vec<Rect>>>>,
     /// Extracted characters (for backward compatibility)
     chars: Vec<TextChar>,
+    /// Whether the last glyph that was not a space stood for more than one letter (a ligature).
+    after_ligature: bool,
     /// Resources dictionary (for accessing XObjects and fonts)
-    resources: Option<Object>,
+    resources: Option<Arc<Object>>,
     /// Reference to the document (for loading XObjects)
     document: Option<&'doc crate::document::PdfDocument>,
     /// Set of processed XObject references to avoid duplicates.
-    /// Key is `(ObjectRef, ctm_key)` where `ctm_key` is the CTM at the time of
+    /// The key includes the object, the filtered nonpainting state, and the CTM at the time of
     /// the `Do` operator call, encoded as 6 millipoint-rounded i64 values.
     /// Using the CTM as part of the key allows the same Form XObject to be
     /// processed multiple times when invoked with different transformation
     /// matrices (e.g., the same XObject stamped at different positions on a page),
     /// while still preventing infinite recursion (same ref + same CTM).
-    processed_xobjects: HashSet<(ObjectRef, [i64; 6])>,
+    processed_xobjects: HashSet<crate::document::XObjectPlacement>,
+    /// Placements visited below the current top-level invocation, in walk order.
+    nested_xobject_placements: Vec<crate::document::XObjectPlacement>,
     /// Cached XObject name → ObjectRef mapping for current resources context.
     /// Avoids expensive repeated resolution of the resources/XObject dict chain.
     cached_xobject_refs: HashMap<String, Option<ObjectRef>>,
     /// Current XObject recursion depth (0 = page level)
     xobject_depth: u32,
+    /// Required nesting below this scope; None means a descendant hit the depth limit.
+    xobject_subtree_depth: Option<u32>,
     /// Number of XObjects decoded on this page (for budget limiting)
     xobject_decode_count: u32,
     /// Configuration for text extraction heuristics
@@ -2220,6 +2611,30 @@ pub struct TextExtractor<'doc> {
     /// flips this on only when the placed text dominates and the non-placed text
     /// is negligible. pymupdf/pdftotext likewise extract the body in that case.
     placed_pdf_keep: bool,
+    /// Group of the form that holds `/PlacedPDF` text back now, or 0. When the
+    /// page verdict drops placed text, a form with its own `/PlacedPDF` tag holds
+    /// its placed text instead, and the page judges the group once it is done.
+    placed_hold: u32,
+    /// First marked-content stack entry belonging to the form that opened the hold.
+    placed_hold_scope_start: usize,
+    /// Number of hold groups opened on this page.
+    placed_hold_groups: u32,
+    /// Group that holds the page's own `/PlacedPDF` text, or 0. Opened when the
+    /// page scan finds no ASCII word in the placed operands, so the decoded text
+    /// decides whether the region copies the text beside it.
+    placed_page_group: u32,
+    /// This span run only reads verdicts for a char run: it skips the form span
+    /// cache, so it opens the groups of the char run, which has no cache.
+    verdict_run: bool,
+    /// Hold group of each entry in `spans`, or 0 for text that is not held.
+    /// Empty while the page holds nothing.
+    span_holds: Vec<u32>,
+    /// Hold group of each entry in `chars`, as `span_holds` is for `spans`.
+    char_holds: Vec<u32>,
+    /// Count of form paints whose result depends on the page that painted them: a
+    /// form that carries a `/PlacedPDF` tag, or a form that the processed guard
+    /// skipped. A form whose run moved this count is not cached.
+    page_bound_forms: u32,
     /// Ink / separation names to exclude from extraction.
     ///
     /// When a `cs` operator sets a Separation or DeviceN color space whose ink name(s)
@@ -2243,6 +2658,17 @@ pub struct TextExtractor<'doc> {
     /// Used as a tie-breaker when sorting spans by Y-coordinate. Ensures
     /// that spans with identical Y-coordinates maintain extraction order.
     span_sequence_counter: usize,
+    /// The seam the last operator left, if it was a `TJ` array or a `Td` right after one.
+    pen_seam: Option<PenSeam>,
+    /// The spans that start where the previous `TJ` array left the pen. The merge reads their gap
+    /// raw, without the fallback-width correction. Reset with `span_sequence_counter`. ~keep
+    pen_continuations: AHashSet<SpanKey>,
+    /// The page-level spans drawn in render mode 3, the invisible text an OCR layer is drawn in. The
+    /// merge breaks words between such spans (see `merge_adjacent_spans`), and a layer that sizes its
+    /// words by their boxes is leveled per line first (`level_ocr_layer_rows`). Form XObject text is not
+    /// noted, so a cached form replays the same merge as its first walk. Reset with
+    /// `span_sequence_counter`. ~keep
+    ocr_layer_spans: AHashSet<SpanKey>,
     /// History of TJ array offsets for statistical analysis
     ///
     /// Tracks TJ offset values to detect justified vs. normal text through
@@ -2263,23 +2689,44 @@ pub struct TextExtractor<'doc> {
     /// to WordBoundaryDetector for primary word boundary detection.
     /// Per ISO 32000-1:2008 Section 9.4.4, character-level analysis improves accuracy.
     tj_character_array: Vec<CharacterInfo>,
+    /// Whether the `TJ` gaps recorded in `tj_character_array` took back the pull of a negative `Tc`. ~keep
+    tj_character_pull_taken_back: bool,
     /// Current X position in text space for character tracking
     ///
     /// Updated as each character in a TJ array is processed. Used to calculate
     /// x_position for CharacterInfo entries (not used after character collection).
     current_x_position: f32,
+    /// The text matrix that the last `BT`, `Tm`, `Td`, `TD` or `T*` set. While the current text matrix
+    /// still equals it, no glyph and no offset has moved the pen since that operator. ~keep
+    positioned_pen: Option<Matrix>,
+    /// The text matrix where the pen stood when a positioning operator moved it away from a place that a
+    /// glyph or an offset reached: the end of what the content stream drew last. ~keep
+    drawn_end: Option<Matrix>,
+    /// The word-boundary threshold that classified the lead of the `TJ` array in progress, so that the run
+    /// truncation and the offset handling read the same value. ~keep
+    lead_threshold: Option<f32>,
+    /// The negative-`Tc` pull the last `TJ` array of the current `BT` took back, with the text state it
+    /// was taken back under (#3967). ~keep
+    tj_pull_carry: Option<adaptive_spacing::TjPullCarry>,
+    /// The text matrix right after the last glyph a `Tj` or `TJ` drew, when no offset followed it, and
+    /// the `Tc` that glyph moved the pen by. ~keep
+    glyph_pen: Option<(Matrix, f32)>,
     /// Word boundary detection mode
     ///
     /// Controls whether WordBoundaryDetector is used as:
     /// - Tiebreaker: Only when TJ and geometric signals conflict (default)
-    /// - Primary: Before creating TextSpans from tj_character_array
+    /// - Primary: Judges the TJ offsets between an array's glyphs
     word_boundary_mode: WordBoundaryMode,
     /// Cached current font (updated on Tf). Avoids per-Tj HashMap lookup
     /// in advance_position_for_string.
     cached_current_font: Option<Arc<FontInfo>>,
+    /// `/BaseFont` of `cached_current_font`, shared by every glyph drawn in it. ~keep
+    glyph_font_name: FontName,
+    /// Font names this extractor handed out, so glyphs and spans of one font share an allocation. ~keep
+    font_names: AHashSet<FontName>,
     /// Extraction-only simple-font width tables, keyed by stable `Arc` identity.
     /// Each embedded font is parsed at most once per extractor. ~keep
-    extraction_width_tables: HashMap<usize, (Arc<FontInfo>, Arc<[f32; 256]>)>,
+    extraction_width_tables: AHashMap<usize, (Arc<FontInfo>, Arc<[f32; 256]>)>,
     /// Width table paired with `cached_current_font` for the text hot path. ~keep
     cached_extraction_widths: Option<Arc<[f32; 256]>>,
     /// Stack of MCID content-stream scopes (ISO 32000-1:2008 §14.7.4.3).
@@ -2294,6 +2741,13 @@ pub struct TextExtractor<'doc> {
     /// covers `Pattern(_)` in the data model so future pattern-content
     /// walks can populate it.
     mcid_scope_stack: Vec<crate::structure::McidScope>,
+    /// Page index and media-box area of the last page a Form XObject `Do` asked about. The page
+    /// lookup behind it copies the page dictionary, and a page paints many forms. ~keep
+    page_area: Option<(usize, Option<f32>)>,
+    /// The `(left, right, bottom, top)` a span must overlap to be on the page being read, as
+    /// `PdfDocument::offpage_span_bounds` gives it; `None` keeps every span. The fold of a turned
+    /// run reads it to judge each piece before the pieces join. ~keep
+    offpage_bounds: Option<(f32, f32, f32, f32)>,
 }
 
 /// Tracing target for every event raised under `extractors::text`, pinned to the
@@ -2305,7 +2759,101 @@ pub struct TextExtractor<'doc> {
 /// `…::text::<child>`, breaking consumer `EnvFilter`s that name the old target. ~keep
 pub(super) const LOG_TARGET: &str = module_path!();
 
+/// Largest CMYK component of a white fill.
+const WHITE_CMYK_MAX: f32 = 0.001;
+
+/// Whether text shown under `state` is filled white in a device or calibrated colour space with a
+/// fill-only render mode, so it paints no ink on a white page. White in another space (ICCBased,
+/// Indexed, Separation, DeviceN, a named resource) is not resolved here and never counts. Render
+/// modes 3 and 7 do not count either: an OCR text layer is drawn that way and is the page's text
+/// even where its scan is drawn by means this check cannot see. ~keep
+pub(super) fn paints_invisible_text(state: &crate::content::graphics_state::GraphicsState) -> bool {
+    if !matches!(state.render_mode, 0 | 4) {
+        return false;
+    }
+    let (r, g, b) = state.fill_color_rgb;
+    match state.fill_color_space.as_str() {
+        "DeviceCMYK" => state
+            .fill_color_cmyk
+            .is_some_and(|(c, m, y, k)| [c, m, y, k].iter().all(|component| *component <= WHITE_CMYK_MAX)),
+        space if crate::document::painted::is_resolved_colour_space(space) => [r, g, b]
+            .iter()
+            .all(|channel| *channel >= crate::document::painted::WHITE_PAINT_MIN),
+        _ => false,
+    }
+}
+
 impl<'doc> TextExtractor<'doc> {
+    fn capture_cmsy_witness(&mut self, span: &TextSpan, buffer: &TjBuffer, resource: Option<&str>) {
+        if self.cmsy_witnesses.as_ref().is_none_or(|items| items.len() >= 32)
+            || self.cmsy_proof_budget == 0
+            || !buffer.cmsy_v_slot
+            || span.text != "V"
+            || buffer.render_mode != 0
+            || !matches!(self.current_mcid_scope(), crate::structure::McidScope::Page(_))
+        {
+            return;
+        }
+        let Some(font) = buffer.cached_font.as_ref() else {
+            return;
+        };
+        let base = font.base_font.as_str();
+        let cmsy = base == "CMSY10"
+            || base.split_once('+').is_some_and(|(tag, name)| {
+                tag.len() == 6 && tag.bytes().all(|byte| byte.is_ascii_uppercase()) && name == "CMSY10"
+            });
+        if cmsy {
+            tracing::trace!(target: "xberg::pdf::cmsy", sequence = span.sequence, "checking source font");
+        }
+        if !cmsy || font.subtype != "Type1" {
+            return;
+        }
+        self.cmsy_proof_budget -= 1;
+        let Some((doc, resources, resource)) = self
+            .document
+            .zip(self.resources.as_deref())
+            .zip(resource)
+            .map(|((doc, resources), resource)| (doc, resources, resource))
+        else {
+            return;
+        };
+        let resolve = |object: &Object| {
+            doc.resolve_object_for_proof(object, 64 * 1024)
+                .ok()
+                .flatten()
+                .map(|(object, _)| object)
+        };
+        let Some(raw) = (|| {
+            let resources = resolve(resources)?;
+            let fonts = resolve(resources.as_dict()?.get("Font")?)?;
+            resolve(fonts.as_dict()?.get(resource)?)
+        })() else {
+            tracing::trace!(target: "xberg::pdf::cmsy", sequence = span.sequence, "bounded resource proof unavailable");
+
+            return;
+        };
+        let Some(dict) = raw.as_dict() else { return };
+        if dict.contains_key("Encoding")
+            || dict.get("BaseFont").and_then(Object::as_name) != Some(base)
+            || dict.get("Subtype").and_then(Object::as_name) != Some("Type1")
+            || (dict.contains_key("ToUnicode")
+                && font
+                    .to_unicode
+                    .as_ref()
+                    .and_then(|map| map.get())
+                    .is_none_or(|map| map.get(&0x56).as_deref() != Some("V")))
+        {
+            return;
+        }
+        tracing::trace!(target: "xberg::pdf::cmsy", sequence = span.sequence, "captured glyph witness");
+        if let Some(witnesses) = &mut self.cmsy_witnesses {
+            let mut witness = span.clone();
+            // Retained spans resolve the resource alias to /BaseFont after merging. ~keep
+            witness.font_name = base.into();
+            witnesses.push(witness);
+        }
+    }
+
     /// Fraction of a glyph's advance width considered "overlap" for
     /// duplicate detection. Used by both `deduplicate_overlapping_chars`
     /// and `deduplicate_overlapping_spans`.
@@ -2323,6 +2871,13 @@ impl<'doc> TextExtractor<'doc> {
     /// oversized advance values (drop-caps, large display text) where
     /// 30 % of the advance would swallow legitimate neighbours.
     const DEDUP_OVERLAP_CAP_PT: f32 = 2.0;
+
+    /// Whether two glyphs of one character on one line, `dx` points apart along it, are one glyph drawn
+    /// twice: closer than the overlap bar of the glyph's advance `advance`. The character-level dedup and
+    /// the second-draw drop of a run both ask this. ~keep
+    pub(super) fn overlaps_as_one_glyph(advance: f32, dx: f32) -> bool {
+        dx.abs() < (advance * Self::DEDUP_OVERLAP_RATIO).min(Self::DEDUP_OVERLAP_CAP_PT)
+    }
 
     // ========================================================================
     // Debug/profiling helpers — exposed for examples/debug_katalog.rs
@@ -2384,11 +2939,21 @@ mod config_tests;
 mod adaptive_spacing;
 mod advance;
 mod clustering;
+mod font_provenance;
 mod marked_content;
+mod ocr_layer_rows;
 mod operators;
+pub(crate) use operators::ext_g_state_font;
+mod ordering_snap;
+mod redraw;
 mod run;
+mod script_stack;
 mod setup;
 mod span_merging;
 mod span_ordering;
+pub use ordering_snap::script_stacks;
+pub(crate) use ordering_snap::{OrderingSpan, ordering_script_bases};
+pub use script_stack::{MAX_STACK_MEMBERS, StackSpan, script_stack, stack_parents, stack_reading_order};
 mod tj_arrays;
+mod turned_runs;
 mod xobjects;

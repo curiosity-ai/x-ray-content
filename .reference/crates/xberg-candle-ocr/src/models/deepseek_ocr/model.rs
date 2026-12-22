@@ -1,6 +1,7 @@
 //! DeepSeek-OCR vision-language model.
 //!
 //! Vendored from jhqxxx/aha (Apache-2.0). See repo-root ATTRIBUTIONS.md § jhqxxx/aha.
+//! Modified by Xberg; changes are listed in repo-root ATTRIBUTIONS.md § jhqxxx/aha (Modifications).
 //!
 //! Combines a SAM-based vision encoder, CLIP embeddings, and a Qwen2/DeepSeek V2
 //! language decoder for optical character recognition with vision-language understanding.
@@ -11,8 +12,6 @@
 //! 2. **Vision Embedding**: ViT or Qwen2 (v2) refines vision features with cross-modal grounding.
 //! 3. **Projector**: Linear layer adapts vision embeddings to language model dimension.
 //! 4. **Language Decoder**: Qwen2 or DeepSeek V2 processes fused vision+text embeddings.
-
-use std::f32;
 
 use candle_core::{D, IndexOp, Tensor};
 use candle_nn::{

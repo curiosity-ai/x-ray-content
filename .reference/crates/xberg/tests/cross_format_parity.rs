@@ -10,10 +10,19 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)] // ~keep: test/bench binaries print by design; org logging policy exempts tests
 
+#[path = "cross_format_parity/front_matter.rs"]
+mod front_matter;
 mod helpers;
+#[path = "cross_format_parity/html.rs"]
+mod html;
+#[path = "cross_format_parity/markdown.rs"]
+mod markdown;
+use front_matter::markdown_body_start;
 use helpers::extract_uri_document_blocking;
+use html::strip_html;
+use markdown::SourceRanges;
 
-use helpers::{get_test_file_path, test_documents_available};
+use helpers::{get_test_file_path, skip_if_missing, test_documents_available};
 use std::collections::HashMap;
 use std::path::Path;
 use xberg::core::config::{ExtractionConfig, OutputFormat};
@@ -21,11 +30,22 @@ use xberg::core::config::{ExtractionConfig, OutputFormat};
 /// Strip markdown markup to recover approximate plain text.
 fn strip_markdown(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
+    let ranges = SourceRanges::new(text);
+    let mut offset = 0;
 
-    for line in text.lines() {
+    for line in text.split_inclusive('\n') {
+        let span = offset..offset + line.len();
+        offset = span.end;
         let trimmed = line.trim();
 
-        if trimmed.starts_with("```") {
+        if ranges.code_block(&span).is_some() {
+            if ranges.is_code_text(&span) {
+                result.push_str(line.trim_end_matches(['\r', '\n']));
+                result.push('\n');
+            }
+            continue;
+        }
+        if trimmed == "<!-- end list -->" && ranges.is_boundary_comment(&span) {
             continue;
         }
 
@@ -57,33 +77,6 @@ fn strip_markdown(text: &str) -> String {
     }
 
     result
-}
-
-/// Strip HTML tags and decode common entities.
-fn strip_html(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut in_tag = false;
-
-    for ch in text.chars() {
-        if ch == '<' {
-            in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-            result.push(' ');
-        } else if !in_tag {
-            result.push(ch);
-        }
-    }
-
-    let result = result.replace("&amp;", "&");
-    let result = result.replace("&lt;", "<");
-    let result = result.replace("&gt;", ">");
-    let result = result.replace("&quot;", "\"");
-    let result = result.replace("&apos;", "'");
-    let result = result.replace("&#39;", "'");
-    let result = result.replace("&nbsp;", " ");
-
-    decode_numeric_entities(&result)
 }
 
 /// Strip djot markup (similar to markdown with minor differences).
@@ -231,44 +224,6 @@ fn strip_images(text: &str) -> String {
     result
 }
 
-/// Decode numeric HTML entities (&#NNN;) to characters.
-fn decode_numeric_entities(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '&' && chars.peek() == Some(&'#') {
-            chars.next();
-            let mut num_str = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == ';' {
-                    chars.next();
-                    break;
-                }
-                if c.is_ascii_digit() {
-                    num_str.push(c);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            if let Ok(code) = num_str.parse::<u32>()
-                && let Some(decoded) = char::from_u32(code)
-            {
-                result.push(decoded);
-                continue;
-            }
-            result.push('&');
-            result.push('#');
-            result.push_str(&num_str);
-        } else {
-            result.push(ch);
-        }
-    }
-
-    result
-}
-
 /// Validate basic GFM (GitHub Flavored Markdown) lint rules.
 ///
 /// Returns a list of violation descriptions. An empty list means the markdown
@@ -277,15 +232,16 @@ fn decode_numeric_entities(text: &str) -> String {
 fn validate_gfm_basics(markdown: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let lines: Vec<&str> = markdown.lines().collect();
+    let body_start = markdown_body_start(&lines);
 
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate().skip(body_start) {
         let line_num = i + 1;
 
         if line.ends_with(' ') || line.ends_with('\t') {
             violations.push(format!("line {}: trailing whitespace", line_num));
         }
 
-        if i > 0 {
+        if i > body_start {
             let prev = lines[i - 1].trim();
             if !prev.is_empty() && (line.chars().all(|c| c == '=') && line.len() >= 2) {
                 violations.push(format!(
@@ -301,7 +257,7 @@ fn validate_gfm_basics(markdown: &str) -> Vec<String> {
             }
         }
 
-        if line.starts_with('#') && i > 0 && !lines[i - 1].trim().is_empty() {
+        if line.starts_with('#') && i > body_start && !lines[i - 1].trim().is_empty() {
             violations.push(format!("line {}: missing blank line before heading", line_num));
         }
 
@@ -320,7 +276,7 @@ fn validate_gfm_basics(markdown: &str) -> Vec<String> {
     }
 
     let mut in_fenced_block = false;
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate().skip(body_start) {
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             in_fenced_block = !in_fenced_block;
@@ -340,7 +296,7 @@ fn validate_gfm_basics(markdown: &str) -> Vec<String> {
     }
 
     let mut in_code = false;
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate().skip(body_start) {
         if line.trim().starts_with("```") {
             in_code = !in_code;
             continue;
@@ -351,7 +307,8 @@ fn validate_gfm_basics(markdown: &str) -> Vec<String> {
 
         let trimmed = line.trim();
         if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() > 2 && !is_table_separator(trimmed) {
-            let is_first_table_row = i == 0 || lines[i - 1].trim().is_empty() || !lines[i - 1].trim().starts_with('|');
+            let is_first_table_row =
+                i == body_start || lines[i - 1].trim().is_empty() || !lines[i - 1].trim().starts_with('|');
             if is_first_table_row && (i + 1 >= lines.len() || !is_table_separator(lines[i + 1].trim())) {
                 violations.push(format!(
                     "line {}: pipe table header row not followed by separator row",
@@ -397,21 +354,23 @@ fn strip_inline_code(line: &str) -> String {
 /// Returns a map of block type name to count.
 fn count_blocks(content: &str) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let lines: Vec<&str> = content.lines().collect();
-    let mut in_code_block = false;
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let ranges = SourceRanges::new(content);
+    let mut offset = 0;
 
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        let span = offset..offset + line.len();
+        offset = span.end;
 
-        if trimmed.starts_with("```") {
-            if !in_code_block {
+        if let Some(block) = ranges.code_block(&span) {
+            if span.contains(&block.start) {
                 *counts.entry("code_blocks".to_string()).or_insert(0) += 1;
             }
-            in_code_block = !in_code_block;
             continue;
         }
 
-        if in_code_block {
+        if trimmed == "<!-- end list -->" && ranges.is_boundary_comment(&span) {
             continue;
         }
 
@@ -436,24 +395,22 @@ fn count_blocks(content: &str) -> HashMap<String, usize> {
 }
 
 /// Extract a document in the given output format.
-fn extract_with_format(path: &Path, format: OutputFormat) -> Option<String> {
+fn extract_with_format(path: &Path, format: OutputFormat) -> String {
     let config = ExtractionConfig {
         output_format: format.clone(),
         ..Default::default()
     };
 
-    match extract_uri_document_blocking(path, None, &config) {
-        Ok(result) => Some(result.content),
-        Err(err) => {
-            eprintln!(
-                "  [WARN] extraction failed for {} with format {}: {}",
+    extract_uri_document_blocking(path, None, &config)
+        .unwrap_or_else(|err| {
+            panic!(
+                "extraction failed for {} with format {}: {}",
                 path.display(),
                 format,
                 err
-            );
-            None
-        }
-    }
+            )
+        })
+        .content
 }
 
 /// Strip markup from content based on its format.
@@ -606,27 +563,25 @@ fn cross_format_parity_all_documents() {
             continue;
         }
 
-        let path = get_test_file_path(doc.relative_path);
-        if !path.exists() {
-            eprintln!("  [SKIP] {} — file not found: {}", doc.label, path.display());
+        if skip_if_missing(doc.relative_path) {
             continue;
         }
+        let path = get_test_file_path(doc.relative_path);
 
         eprintln!("\n--- {} ---", doc.label);
 
         let mut outputs: HashMap<String, String> = HashMap::new();
         for format in &formats {
-            if let Some(content) = extract_with_format(&path, format.clone()) {
-                let stripped = strip_markup(&content, format);
-                let format_name = format.to_string();
-                eprintln!(
-                    "  {}: {} chars raw, {} chars stripped",
-                    format_name,
-                    content.len(),
-                    stripped.len()
-                );
-                outputs.insert(format_name, stripped);
-            }
+            let content = extract_with_format(&path, format.clone());
+            let stripped = strip_markup(&content, format);
+            let format_name = format.to_string();
+            eprintln!(
+                "  {}: {} chars raw, {} chars stripped",
+                format_name,
+                content.len(),
+                stripped.len()
+            );
+            outputs.insert(format_name, stripped);
         }
 
         let md_tokens = match outputs.get("markdown") {
@@ -747,36 +702,35 @@ fn cross_format_table_content_parity() {
             continue;
         }
 
-        let path = get_test_file_path(relative_path);
-        if !path.exists() {
-            eprintln!("  [SKIP] {} — file not found", relative_path);
+        if skip_if_missing(relative_path) {
             continue;
         }
+        let path = get_test_file_path(relative_path);
 
         eprintln!("\n--- table test: {} ---", relative_path);
         tested += 1;
 
         for (format_name, format) in &formats {
-            if let Some(content) = extract_with_format(&path, format.clone()) {
-                let lower = content.to_lowercase();
+            let content = extract_with_format(&path, format.clone());
+            let lower = content.to_lowercase();
 
-                for &cell in expected_cells {
-                    if !lower.contains(&cell.to_lowercase()) {
-                        failures.push(format!(
-                            "{} [{}]: missing expected table cell '{}'",
-                            relative_path, format_name, cell
-                        ));
-                    }
+            for &cell in expected_cells {
+                if !lower.contains(&cell.to_lowercase()) {
+                    failures.push(format!(
+                        "{} [{}]: missing expected table cell '{}'",
+                        relative_path, format_name, cell
+                    ));
                 }
+            }
 
-                if content.trim().is_empty() {
-                    failures.push(format!("{} [{}]: produced empty content", relative_path, format_name));
-                }
+            if content.trim().is_empty() {
+                failures.push(format!("{} [{}]: produced empty content", relative_path, format_name));
             }
         }
     }
 
     eprintln!("\n=== Table parity: tested {} documents ===", tested);
+    assert!(tested > 0, "Expected at least one document to be tested");
 
     if !failures.is_empty() {
         panic!("Table content parity failures:\n  - {}", failures.join("\n  - "));
@@ -804,32 +758,30 @@ fn markdown_gfm_lint_validation() {
             continue;
         }
 
-        let path = get_test_file_path(doc.relative_path);
-        if !path.exists() {
-            eprintln!("  [SKIP] {} — file not found: {}", doc.label, path.display());
+        if skip_if_missing(doc.relative_path) {
             continue;
         }
+        let path = get_test_file_path(doc.relative_path);
 
-        if let Some(md_content) = extract_with_format(&path, OutputFormat::Markdown) {
-            tested += 1;
-            let violations = validate_gfm_basics(&md_content);
-            if !violations.is_empty() {
-                let shown: Vec<_> = violations.iter().take(5).collect();
-                let suffix = if violations.len() > 5 {
-                    format!(" ... and {} more", violations.len() - 5)
-                } else {
-                    String::new()
-                };
-                failures.push(format!(
-                    "{}: {} GFM violations: [{}]{}",
-                    doc.label,
-                    violations.len(),
-                    shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-                    suffix,
-                ));
+        let md_content = extract_with_format(&path, OutputFormat::Markdown);
+        tested += 1;
+        let violations = validate_gfm_basics(&md_content);
+        if !violations.is_empty() {
+            let shown: Vec<_> = violations.iter().take(5).collect();
+            let suffix = if violations.len() > 5 {
+                format!(" ... and {} more", violations.len() - 5)
             } else {
-                eprintln!("  [OK] {} — GFM lint clean", doc.label);
-            }
+                String::new()
+            };
+            failures.push(format!(
+                "{}: {} GFM violations: [{}]{}",
+                doc.label,
+                violations.len(),
+                shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                suffix,
+            ));
+        } else {
+            eprintln!("  [OK] {} — GFM lint clean", doc.label);
         }
     }
 
@@ -867,35 +819,33 @@ fn structural_block_comparison() {
             continue;
         }
 
-        let path = get_test_file_path(doc.relative_path);
-        if !path.exists() {
+        if skip_if_missing(doc.relative_path) {
             continue;
         }
+        let path = get_test_file_path(doc.relative_path);
 
-        let md_content = extract_with_format(&path, OutputFormat::Markdown);
-        let djot_content = extract_with_format(&path, OutputFormat::Djot);
+        let md = extract_with_format(&path, OutputFormat::Markdown);
+        let djot = extract_with_format(&path, OutputFormat::Djot);
 
-        if let (Some(md), Some(djot)) = (md_content, djot_content) {
-            tested += 1;
-            let md_blocks = count_blocks(&md);
-            let djot_blocks = count_blocks(&djot);
+        tested += 1;
+        let md_blocks = count_blocks(&md);
+        let djot_blocks = count_blocks(&djot);
 
-            eprintln!("\n--- structural blocks: {} ---", doc.label);
+        eprintln!("\n--- structural blocks: {} ---", doc.label);
 
-            let block_types = ["headings", "paragraphs", "table_rows", "list_items", "code_blocks"];
-            for block_type in &block_types {
-                let md_count = *md_blocks.get(*block_type).unwrap_or(&0) as i64;
-                let djot_count = *djot_blocks.get(*block_type).unwrap_or(&0) as i64;
-                let diff = (md_count - djot_count).abs();
+        let block_types = ["headings", "paragraphs", "table_rows", "list_items", "code_blocks"];
+        for block_type in &block_types {
+            let md_count = *md_blocks.get(*block_type).unwrap_or(&0) as i64;
+            let djot_count = *djot_blocks.get(*block_type).unwrap_or(&0) as i64;
+            let diff = (md_count - djot_count).abs();
 
-                eprintln!("  {}: md={}, djot={}, diff={}", block_type, md_count, djot_count, diff);
+            eprintln!("  {}: md={}, djot={}, diff={}", block_type, md_count, djot_count, diff);
 
-                if diff > tolerance {
-                    failures.push(format!(
-                        "{}: {} count differs by {} (md={}, djot={}, tolerance={})",
-                        doc.label, block_type, diff, md_count, djot_count, tolerance
-                    ));
-                }
+            if diff > tolerance {
+                failures.push(format!(
+                    "{}: {} count differs by {} (md={}, djot={}, tolerance={})",
+                    doc.label, block_type, diff, md_count, djot_count, tolerance
+                ));
             }
         }
     }
@@ -940,41 +890,39 @@ fn no_escaped_brackets_in_markdown() {
             continue;
         }
 
-        let path = get_test_file_path(relative_path);
-        if !path.exists() {
-            eprintln!("  [SKIP] {} — file not found", relative_path);
+        if skip_if_missing(relative_path) {
             continue;
         }
+        let path = get_test_file_path(relative_path);
 
-        if let Some(md_content) = extract_with_format(&path, OutputFormat::Markdown) {
-            tested += 1;
+        let md_content = extract_with_format(&path, OutputFormat::Markdown);
+        tested += 1;
 
-            let mut in_fenced_block = false;
-            for (i, line) in md_content.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("```") {
-                    in_fenced_block = !in_fenced_block;
-                    continue;
-                }
-                if in_fenced_block {
-                    continue;
-                }
-
-                let without_code = strip_inline_code(line);
-                if without_code.contains("\\[") || without_code.contains("\\]") {
-                    failures.push(format!(
-                        "{} line {}: escaped bracket found: '{}'",
-                        relative_path,
-                        i + 1,
-                        line.trim()
-                    ));
-                    break;
-                }
+        let mut in_fenced_block = false;
+        for (i, line) in md_content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                in_fenced_block = !in_fenced_block;
+                continue;
+            }
+            if in_fenced_block {
+                continue;
             }
 
-            if !failures.iter().any(|f| f.starts_with(relative_path)) {
-                eprintln!("  [OK] {} — no escaped brackets", relative_path);
+            let without_code = strip_inline_code(line);
+            if without_code.contains("\\[") || without_code.contains("\\]") {
+                failures.push(format!(
+                    "{} line {}: escaped bracket found: '{}'",
+                    relative_path,
+                    i + 1,
+                    line.trim()
+                ));
+                break;
             }
+        }
+
+        if !failures.iter().any(|f| f.starts_with(relative_path)) {
+            eprintln!("  [OK] {} — no escaped brackets", relative_path);
         }
     }
 
@@ -988,245 +936,5 @@ fn no_escaped_brackets_in_markdown() {
 }
 
 #[cfg(test)]
-mod helper_tests {
-    use super::*;
-
-    #[test]
-    fn test_strip_markdown_headings() {
-        let input = "# Heading 1\n## Heading 2\nPlain text\n";
-        let stripped = strip_markdown(input);
-        assert!(stripped.contains("Heading 1"));
-        assert!(stripped.contains("Heading 2"));
-        assert!(stripped.contains("Plain text"));
-        assert!(!stripped.contains('#'));
-    }
-
-    #[test]
-    fn test_strip_markdown_links() {
-        let input = "See [link text](https://example.com) for details.\n";
-        let stripped = strip_markdown(input);
-        assert!(stripped.contains("link text"));
-        assert!(!stripped.contains("https://example.com"));
-        assert!(!stripped.contains('['));
-        assert!(!stripped.contains(']'));
-    }
-
-    #[test]
-    fn test_strip_markdown_bold_italic() {
-        let input = "This is **bold** and *italic* text.\n";
-        let stripped = strip_markdown(input);
-        assert!(stripped.contains("bold"));
-        assert!(stripped.contains("italic"));
-    }
-
-    #[test]
-    fn test_strip_markdown_list() {
-        let input = "- item one\n* item two\n1. item three\n";
-        let stripped = strip_markdown(input);
-        assert!(stripped.contains("item one"));
-        assert!(stripped.contains("item two"));
-        assert!(stripped.contains("item three"));
-    }
-
-    #[test]
-    fn test_strip_html_tags() {
-        let input = "<h1>Title</h1><p>Hello &amp; goodbye</p>";
-        let stripped = strip_html(input);
-        assert!(stripped.contains("Title"));
-        assert!(stripped.contains("Hello & goodbye"));
-        assert!(!stripped.contains('<'));
-        assert!(!stripped.contains('>'));
-    }
-
-    #[test]
-    fn test_strip_html_numeric_entity() {
-        let input = "A&#65;B";
-        let stripped = strip_html(input);
-        assert!(stripped.contains("AAB"));
-    }
-
-    #[test]
-    fn test_tokenize() {
-        let input = "Hello, World! This is a TEST.";
-        let tokens = tokenize(input);
-        assert!(tokens.contains(&"hello".to_string()));
-        assert!(tokens.contains(&"world".to_string()));
-        assert!(tokens.contains(&"test".to_string()));
-    }
-
-    #[test]
-    fn test_token_f1_identical() {
-        let a = vec!["hello".to_string(), "world".to_string()];
-        let f1 = token_f1(&a, &a);
-        assert!((f1 - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_token_f1_no_overlap() {
-        let a = vec!["hello".to_string()];
-        let b = vec!["world".to_string()];
-        let f1 = token_f1(&a, &b);
-        assert!(f1.abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_token_f1_partial_overlap() {
-        let a = vec![
-            "the".to_string(),
-            "quick".to_string(),
-            "brown".to_string(),
-            "fox".to_string(),
-        ];
-        let b = vec![
-            "the".to_string(),
-            "quick".to_string(),
-            "red".to_string(),
-            "fox".to_string(),
-        ];
-        let f1 = token_f1(&a, &b);
-        assert!((f1 - 0.75).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_token_f1_empty() {
-        let empty: Vec<String> = vec![];
-        assert!((token_f1(&empty, &empty) - 1.0).abs() < f64::EPSILON);
-        assert!(token_f1(&empty, &["a".to_string()]).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_strip_images() {
-        let input = "Before ![alt text](image.png) after";
-        let stripped = strip_images(input);
-        assert!(stripped.contains("alt text"));
-        assert!(!stripped.contains("image.png"));
-    }
-
-    #[test]
-    fn test_gfm_trailing_whitespace() {
-        let md = "Hello world  \nNext line\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("trailing whitespace")));
-    }
-
-    #[test]
-    fn test_gfm_no_trailing_newline() {
-        let md = "Hello world";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("does not end with a newline")));
-    }
-
-    #[test]
-    fn test_gfm_multiple_trailing_newlines() {
-        let md = "Hello world\n\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("multiple trailing newlines")));
-    }
-
-    #[test]
-    fn test_gfm_setext_heading() {
-        let md = "Title\n=====\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("setext heading")));
-    }
-
-    #[test]
-    fn test_gfm_missing_blank_before_heading() {
-        let md = "Some text\n# Heading\n";
-        let violations = validate_gfm_basics(md);
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.contains("missing blank line before heading"))
-        );
-    }
-
-    #[test]
-    fn test_gfm_escaped_brackets() {
-        let md = "Text with \\[escaped\\] brackets\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("escaped bracket")));
-    }
-
-    #[test]
-    fn test_gfm_escaped_brackets_in_code_ok() {
-        let md = "Text with `\\[code\\]` is fine\n";
-        let violations = validate_gfm_basics(md);
-        assert!(!violations.iter().any(|v| v.contains("escaped bracket")));
-    }
-
-    #[test]
-    fn test_gfm_indented_code_fence() {
-        let md = "  ```rust\ncode\n```\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("indented fenced code block")));
-    }
-
-    #[test]
-    fn test_gfm_valid_markdown() {
-        let md = "# Heading\n\nSome text here.\n\n## Sub heading\n\nMore text.\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.is_empty(), "Expected no violations, got: {:?}", violations);
-    }
-
-    #[test]
-    fn test_gfm_valid_table() {
-        let md = "# Table\n\n| Header | Col |\n| --- | --- |\n| A | B |\n";
-        let violations = validate_gfm_basics(md);
-        assert!(
-            !violations.iter().any(|v| v.contains("table header")),
-            "Valid table flagged: {:?}",
-            violations
-        );
-    }
-
-    #[test]
-    fn test_gfm_table_missing_separator() {
-        let md = "# Table\n\n| Header | Col |\n| A | B |\n";
-        let violations = validate_gfm_basics(md);
-        assert!(violations.iter().any(|v| v.contains("separator row")));
-    }
-
-    #[test]
-    fn test_count_blocks_headings() {
-        let md = "# H1\n\n## H2\n\n### H3\n\nSome text.\n";
-        let counts = count_blocks(md);
-        assert_eq!(*counts.get("headings").unwrap_or(&0), 3);
-    }
-
-    #[test]
-    fn test_count_blocks_list_items() {
-        let md = "- one\n- two\n- three\n";
-        let counts = count_blocks(md);
-        assert_eq!(*counts.get("list_items").unwrap_or(&0), 3);
-    }
-
-    #[test]
-    fn test_count_blocks_code_blocks() {
-        let md = "```rust\nfn main() {}\n```\n\n```\nplain\n```\n";
-        let counts = count_blocks(md);
-        assert_eq!(*counts.get("code_blocks").unwrap_or(&0), 2);
-    }
-
-    #[test]
-    fn test_count_blocks_table_rows() {
-        let md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
-        let counts = count_blocks(md);
-        assert_eq!(*counts.get("table_rows").unwrap_or(&0), 3);
-    }
-
-    #[test]
-    fn test_is_table_separator() {
-        assert!(is_table_separator("| --- | --- |"));
-        assert!(is_table_separator("|---|---|"));
-        assert!(is_table_separator("| :---: | ---: |"));
-        assert!(!is_table_separator("| data | here |"));
-    }
-
-    #[test]
-    fn test_strip_inline_code() {
-        assert_eq!(strip_inline_code("hello `world` foo"), "hello  foo");
-        assert_eq!(strip_inline_code("no code here"), "no code here");
-        assert_eq!(strip_inline_code("`all code`"), "");
-    }
-}
+#[path = "cross_format_parity/helper_tests.rs"]
+mod helper_tests;

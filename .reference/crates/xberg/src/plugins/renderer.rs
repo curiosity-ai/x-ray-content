@@ -10,6 +10,34 @@ use crate::plugins::Plugin;
 use crate::types::ExtractedDocument;
 use crate::types::internal::InternalDocument;
 
+/// What the output of a [`Renderer`] keeps of a document.
+///
+/// The extraction pipeline reads this to decide whether the OCR text of an embedded picture
+/// goes into the document `content` and the page content. The default is what the plain
+/// rendering keeps: the text of paragraphs and of pictures. A field left out of the JSON form
+/// takes its default; an unknown field is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct RendererCapabilities {
+    /// The output holds the text of the paragraphs of the document.
+    pub paragraph_text: bool,
+    /// The output holds the OCR text of a picture that has an image element.
+    pub picture_text: bool,
+    /// The output is written from the content of the pages of the document.
+    pub page_content: bool,
+}
+
+impl Default for RendererCapabilities {
+    fn default() -> Self {
+        Self {
+            paragraph_text: true,
+            picture_text: true,
+            page_content: false,
+        }
+    }
+}
+
 /// Trait for document renderers that convert extraction results to output strings.
 ///
 /// Renderers are typically stateless converters that transform extracted
@@ -51,12 +79,35 @@ pub trait Renderer: Plugin {
     fn render_result(&self, result: &ExtractedDocument) -> Result<String> {
         Ok(result.content.clone())
     }
+
+    /// State what the output of this renderer keeps of a document.
+    ///
+    /// Override this when the output leaves out the text of paragraphs or of pictures. A renderer
+    /// that writes the content of the pages and declares either as left out must also set
+    /// [`page_content`](RendererCapabilities::page_content), or those pages can miss the picture
+    /// words.
+    fn capabilities(&self) -> RendererCapabilities {
+        RendererCapabilities::default()
+    }
 }
 
 /// Crate-private rendering capability used by native Rust renderers.
 pub(crate) trait InternalRenderer: Plugin {
     /// Render the pipeline representation to the output format.
     fn render(&self, doc: &InternalDocument) -> Result<String>;
+
+    /// Turn what [`render`](Self::render) produced into the final output.
+    ///
+    /// The pipeline calls this after every post-processor has run. A binary format
+    /// renders text there that redaction can still rewrite, and encodes it here.
+    fn finish(&self, rendered: String) -> Result<String> {
+        Ok(rendered)
+    }
+
+    /// See [`Renderer::capabilities`].
+    fn capabilities(&self) -> RendererCapabilities {
+        RendererCapabilities::default()
+    }
 }
 
 impl<T> Renderer for T
@@ -70,9 +121,13 @@ where
         // `internal_document` when the caller supplied one; otherwise fall back to the
         // `Renderer` default of returning the already-rendered text verbatim. ~keep
         match result.internal_document.as_ref() {
-            Some(doc) => InternalRenderer::render(self, doc),
+            Some(doc) => self.finish(InternalRenderer::render(self, doc)?),
             None => Ok(result.content.clone()),
         }
+    }
+
+    fn capabilities(&self) -> RendererCapabilities {
+        InternalRenderer::capabilities(self)
     }
 }
 
@@ -189,6 +244,40 @@ mod tests {
         fn render(&self, doc: &crate::types::internal::InternalDocument) -> crate::Result<String> {
             Ok(format!("mock-{}-{}", self.format, doc.elements.len()))
         }
+    }
+
+    /// Host-language bridges pass the declaration as JSON. A renderer that names one field keeps
+    /// that declaration instead of losing it to the full default.
+    #[test]
+    fn capabilities_json_keeps_the_declared_field_and_defaults_the_rest() {
+        let parse = |json| serde_json::from_str::<RendererCapabilities>(json).expect("a partial declaration parses");
+
+        assert_eq!(
+            parse(r#"{"picture_text": false}"#),
+            RendererCapabilities {
+                paragraph_text: true,
+                picture_text: false,
+                page_content: false,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"page_content": true}"#),
+            RendererCapabilities {
+                paragraph_text: true,
+                picture_text: true,
+                page_content: true,
+            }
+        );
+        assert_eq!(parse("{}"), RendererCapabilities::default());
+    }
+
+    /// With every field optional, a misspelled name would otherwise read as "declares nothing".
+    #[test]
+    fn capabilities_json_rejects_an_unknown_field() {
+        let error = serde_json::from_str::<RendererCapabilities>(r#"{"pictureText": false}"#)
+            .expect_err("a misspelled field is not a declaration");
+
+        assert!(error.to_string().contains("pictureText"), "{error}");
     }
 
     #[test]

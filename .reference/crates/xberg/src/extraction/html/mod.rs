@@ -34,6 +34,7 @@
 //! ```
 
 mod converter;
+mod element_cap;
 mod stack_management;
 #[cfg(any(feature = "office", feature = "email"))]
 pub(crate) mod structure;
@@ -41,11 +42,21 @@ mod types;
 
 pub use converter::convert_html_to_markdown;
 #[cfg(feature = "office")]
-pub(crate) use converter::convert_html_to_markdown_with_metadata;
+pub(crate) use converter::convert_html_to_markdown_text;
+#[cfg(test)]
 pub(crate) use converter::convert_html_to_markdown_with_tables;
-pub(crate) use converter::extract_html_inline_images;
+#[cfg(feature = "email")]
+pub(crate) use converter::convert_html_to_text;
+#[cfg(feature = "office")]
+pub(crate) use converter::convert_html_to_text_checking_images;
 #[cfg(feature = "url-ingestion")]
 pub(crate) use converter::extract_html_metadata_only;
+pub(crate) use converter::push_conversion_warnings;
+pub(crate) use converter::resolve_conversion_options;
+pub(crate) use converter::{StructuredParts, convert_html_structured};
+#[cfg(feature = "office")]
+pub(crate) use element_cap::HtmlElementCap;
+pub(crate) use element_cap::enforce_html_element_cap;
 pub use types::{
     CodeBlockStyle, HeadingStyle, HighlightStyle, ListIndentType, NewlineStyle, PreprocessingOptions,
     PreprocessingPreset, WhitespaceMode,

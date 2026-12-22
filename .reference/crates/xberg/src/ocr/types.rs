@@ -126,8 +126,11 @@ pub struct TesseractConfig {
     pub tessedit_use_primary_params_model: bool,
     /// Tesseract `textord_space_size_is_variable` variable.
     pub textord_space_size_is_variable: bool,
-    /// Use adaptive thresholding (`true`) instead of Otsu (`false`).
-    pub thresholding_method: bool,
+    /// Tesseract `thresholding_method` engine variable (0-2): 0 = Otsu, 1 = LeptonicaOtsu,
+    /// 2 = Sauvola. Sent to Tesseract as a decimal integer string — see GH#1784: this used to
+    /// be a `bool` sent as `"true"`/`"false"`, which Tesseract's integer parameter parser
+    /// (`stream >> intval`) silently failed to read, so the setting had no effect.
+    pub thresholding_method: u8,
 
     /// Enable automatic page rotation based on orientation detection.
     ///
@@ -147,6 +150,12 @@ pub struct TesseractConfig {
     /// before consulting `TESSDATA_PREFIX`, cache, or system locations.
     pub tessdata_path: Option<std::path::PathBuf>,
 
+    /// Tesseract model set the directories xberg manages are resolved for; copied from
+    /// `OcrConfig::tessdata_model`. Does not apply to a directory found through `tessdata_path`
+    /// or `TESSDATA_PREFIX`.
+    #[serde(default)]
+    pub tessdata_model: crate::core::config::TessdataModel,
+
     /// True resolution, in DPI, of the image bytes accompanying this config, when the caller
     /// knows it.
     ///
@@ -164,6 +173,28 @@ pub struct TesseractConfig {
     #[serde(default)]
     pub source_dpi: Option<f64>,
 
+    /// Whether the caller already knows this image is a whole-page scan, when true.
+    ///
+    /// Like `source_dpi`, this is *not* a user-facing knob and has no counterpart on the public
+    /// [`crate::types::TesseractConfig`]: it is a per-call fact about one image, set by the PDF
+    /// OCR route from
+    /// [`crate::core::config::ocr::KNOWN_FULL_PAGE_SCAN_BACKEND_OPTION`] because that route
+    /// already runs the scan-detection density check to decide the page's default PSM. Every
+    /// other caller leaves it `false`.
+    ///
+    /// `false` means "unknown, judge from the pixels": `ocr_preprocessing_decision` then falls back to
+    /// `should_apply_default_preprocessing`'s brightness heuristic, as it always has. `true`
+    /// skips that heuristic and applies the default preprocessing (resample, binarisation,
+    /// deskew) unconditionally -- a known scan page must not lose it just because shaded table
+    /// rows or a grey background make it read as dark (GH#1894).
+    #[serde(default)]
+    pub known_full_page_scan: bool,
+
+    /// The page may be read a second time in automatic page segmentation when the first read is
+    /// poor. Internal, set from `backend_options` only: the public config has no counterpart. ~keep
+    #[serde(default)]
+    pub automatic_segmentation_retry: bool,
+
     /// The true, 1-indexed page number of the source document that `image_bytes` came
     /// from, when the caller knows it.
     ///
@@ -178,6 +209,31 @@ pub struct TesseractConfig {
     /// (or don't need) the true page number leave it at the default, `1`.
     #[serde(default = "default_page_number")]
     pub page_number: u32,
+
+    /// Security limits for the image decode this OCR call performs.
+    ///
+    /// Carried from `OcrConfig::security_limits`, which the caller's `ExtractionConfig`
+    /// populates before dispatch. Before GH#1651 this type had no such field, so
+    /// `config_to_tesseract` had nothing to copy into and every Tesseract decode ran under
+    /// `SecurityLimits::default()` on every route -- a caller who raised the limit to admit
+    /// a large scan was still refused at 100 MiB.
+    ///
+    /// `#[serde(skip)]` because it is injected at runtime and never read from a config file.
+    ///
+    /// These ARE part of the OCR cache key (`hash_security_limits` in
+    /// `ocr::processor::config`), and must stay there. This doc previously argued the opposite
+    /// -- that limits only gate whether a decode is attempted and never change the text
+    /// Tesseract produces, so hashing them would split entries identical in content. The first
+    /// half is true and the conclusion still does not follow: the gate lives inside
+    /// `perform_ocr`, which runs only on a cache MISS, so a request carrying a strict limit was
+    /// served an earlier permissive request's cached result and the limit never applied at all.
+    /// That is a silent policy bypass, and it made `issue_1651_ocr_security_limits` flaky --
+    /// whichever sibling test populated the entry first decided the outcome. Ordinary callers
+    /// share one default `SecurityLimits`, so cache reuse is unaffected in practice.
+    ///
+    /// `None` means `SecurityLimits::default()`, never "disable the check". ~keep
+    #[serde(skip)]
+    pub security_limits: Option<crate::extractors::security::SecurityLimits>,
 }
 
 /// Default for [`TesseractConfig::page_number`]: page 1, matching Tesseract's own
@@ -236,11 +292,15 @@ impl Default for TesseractConfig {
             tessedit_char_blacklist: String::new(),
             tessedit_use_primary_params_model: true,
             textord_space_size_is_variable: true,
-            thresholding_method: false,
+            thresholding_method: 0,
             auto_rotate: false,
             tessdata_path: None,
+            tessdata_model: crate::core::config::TessdataModel::default(),
             source_dpi: None,
+            known_full_page_scan: false,
+            automatic_segmentation_retry: false,
             page_number: default_page_number(),
+            security_limits: None,
         }
     }
 }
@@ -295,18 +355,24 @@ impl From<&crate::types::TesseractConfig> for TesseractConfig {
             tessedit_char_blacklist: config.tessedit_char_blacklist.clone(),
             tessedit_use_primary_params_model: config.tessedit_use_primary_params_model,
             textord_space_size_is_variable: config.textord_space_size_is_variable,
-            thresholding_method: config.thresholding_method,
+            thresholding_method: config.thresholding_method as u8,
             auto_rotate: config.preprocessing.as_ref().map(|p| p.auto_rotate).unwrap_or(false),
             tessdata_path: None,
+            tessdata_model: crate::core::config::TessdataModel::default(),
             // The public config is a user-supplied document-wide setting and cannot know the
             // resolution of any one image; only the per-call `backend_options` hint can.
             source_dpi: None,
+            // Same rationale as `source_dpi`: a document-wide public config cannot know whether
+            // any one image is a whole-page scan; only the per-call `backend_options` hint can.
+            known_full_page_scan: false,
+            automatic_segmentation_retry: false,
             // Same rationale as `source_dpi`: the public config has no notion of which page
             // of a document this one call is for. Unlike `source_dpi`, no caller currently
             // threads a per-call value in through `backend_options`, so this always resolves
             // to the default; direct callers of the internal `TesseractConfig`/`perform_ocr`
             // API can still set it explicitly.
             page_number: default_page_number(),
+            security_limits: None,
         }
     }
 }
@@ -534,6 +600,8 @@ mod tests {
             tables: vec![],
             ocr_elements: None,
             internal_document: None,
+            raw_ocr_source_frame: None,
+            retained_hocr_read: None,
         };
 
         let batch_result = BatchItemResult {
@@ -587,7 +655,7 @@ mod tests {
             tessedit_char_blacklist: "!@#$".to_string(),
             tessedit_use_primary_params_model: false,
             textord_space_size_is_variable: false,
-            thresholding_method: true,
+            thresholding_method: 2,
         };
 
         let internal_config: TesseractConfig = (&public_config).into();
@@ -612,6 +680,6 @@ mod tests {
         assert_eq!(internal_config.tessedit_char_blacklist, "!@#$");
         assert!(!internal_config.tessedit_use_primary_params_model);
         assert!(!internal_config.textord_space_size_is_variable);
-        assert!(internal_config.thresholding_method);
+        assert_eq!(internal_config.thresholding_method, 2);
     }
 }

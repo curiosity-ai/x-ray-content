@@ -28,8 +28,8 @@ language = "eng"
 backend = "tesseract"
 
 [chunking]
-max_chars = 2000
-max_overlap = 300
+max_size = 2000
+overlap = 300
 ```
 
 ## API Server Configuration
@@ -73,16 +73,37 @@ export XBERG_PORT=8080
 XBERG_PORT must be a valid u16 number, got 'invalid': invalid digit found in string
 ```
 
+### XBERG_API_TOKEN
+
+**Type**: `String`
+**Default**: Unset (no authentication)
+
+Bearer token for the REST API. When set, every route except `GET /health` and `GET /ready` requires either `Authorization: Bearer <token>` or `X-Api-Key: <token>`; the comparison is constant-time. Repeated or conflicting credential headers are rejected. A blank value counts as unset. The token must be printable ASCII so it can be sent in either header. The MCP HTTP transport (`xberg mcp --transport http`) uses the same token and the same startup check. When unset, the server refuses to bind a non-loopback host unless `XBERG_ALLOW_UNAUTHENTICATED` is set.
+
+```bash title="API token"
+export XBERG_API_TOKEN="$(openssl rand -hex 32)"
+```
+
+### XBERG_ALLOW_UNAUTHENTICATED
+
+**Type**: `bool` (`1`, `true`, `yes`, `on`)
+**Default**: `false`
+
+Allows the server to start on a non-loopback host (such as `0.0.0.0`) without `XBERG_API_TOKEN`. It assumes the network in front of the server is trusted: use it only when access is already restricted, for example by a reverse proxy or a private network.
+
 ### XBERG_CORS_ORIGINS
 
 **Type**: `String` (comma-separated list)
-**Default**: Empty (allows all origins)
+**Default**: Empty (denies cross-origin requests)
 
-Whitelist of allowed CORS origins. When empty, the server accepts requests from any origin.
+Whitelist of allowed CORS origins. When empty, cross-origin browser requests are denied. The entry `*` allows every origin.
 
 ```bash title="CORS Origins Configuration"
-# Allow all origins (default)
+# Deny cross-origin requests (default)
 # unset XBERG_CORS_ORIGINS
+
+# Allow every origin
+export XBERG_CORS_ORIGINS="*"
 
 # Allow specific origins
 export XBERG_CORS_ORIGINS="https://api.example.com, https://app.example.com"
@@ -91,7 +112,7 @@ export XBERG_CORS_ORIGINS="https://api.example.com, https://app.example.com"
 export XBERG_CORS_ORIGINS="https://trusted.com"
 ```
 
-**Security Warning**: Be explicit with CORS origins in production. Allowing all origins (`*`) means any website can call your API on behalf of users. In Xberg, an empty list allows all origins - be intentional about this choice.
+**Security Warning**: Be explicit with CORS origins in production. Allowing all origins (`*`) means any website can call your API on behalf of users. In Xberg, `*` must be set explicitly - be intentional about this choice.
 
 ```bash title="CORS Security Best Practices"
 # Production: Restrict to known origins
@@ -152,6 +173,33 @@ export XBERG_API_ALLOW_LOCAL_URI_INPUTS=1
 ```
 
 **Security Warning**: Enabling this lets API clients read files from the server's local filesystem. Leave disabled unless the server is trusted and isolated.
+
+### XBERG_ALLOW_CALLER_LLM_ENV_CREDENTIALS
+
+**Type**: `Boolean` (`1`, `true`, or `yes` to enable; case-insensitive)
+**Default**: Disabled (unset)
+
+Allow a REST API or MCP-over-HTTP request config to add or change an LLM stage (for example `structured_extraction.llm` or `ocr.vlm_config`) that authenticates with the server's environment credentials: provider API-key variables such as `OPENAI_API_KEY`, the AWS credential chain, or Vertex AI application default credentials. When unset, such a request is rejected with a validation error. Without it, a request may only send an LLM stage that the server config defines at the same place, unchanged in every setting, and may not change the settings that decide whether that stage runs (such as `ocr.backend`, `ocr.vlm_fallback`, `ocr.pipeline`, `disable_ocr`, `ner.backend`, `summarization.strategy`, `chunking`, `images.extract_images` or `postprocessor`); any added, changed or newly enabled stage is rejected. MCP over stdio runs as the operator and is not affected, nor are the library and CLI.
+
+```bash title="Allow Caller LLM Stages"
+# Let REST and MCP HTTP callers run LLM stages billed to the server's credentials
+export XBERG_ALLOW_CALLER_LLM_ENV_CREDENTIALS=1
+```
+
+**Security Warning**: Enabling this lets any client that can reach the server spend the server's LLM provider quota.
+
+### XBERG_MCP_ALLOW_LOCAL_URI_INPUTS
+
+**Type**: `Boolean` (`1`, `true`, or `yes` to enable; case-insensitive)
+**Default**: Disabled (unset)
+
+Allow the MCP server's HTTP transport to accept local file paths and `file://` URIs as extraction inputs and to run `detect_mime_type`. When unset, the HTTP transport rejects them and only accepts bytes and remote (`http`/`https`) URIs. The stdio transport always accepts local paths.
+
+```bash title="Allow Local File Inputs over MCP HTTP"
+export XBERG_MCP_ALLOW_LOCAL_URI_INPUTS=1
+```
+
+**Security Warning**: Enabling this lets MCP HTTP clients read files from the server's local filesystem. Leave disabled unless every client that can reach the server is trusted.
 
 ## Extraction Configuration
 
@@ -234,6 +282,19 @@ export XBERG_DISABLE_OCR=true
 export XBERG_DISABLE_OCR=false
 ```
 
+### XBERG_STRICT_PARSE
+
+**Type**: `Boolean` (`true`/`1` or `false`/`0`, case-insensitive)
+**Default**: `false`
+
+Return an error when a YAML, JSON, TOML or XML document cannot be parsed, or when the XML entity-length or table-cell
+limit trips on a text-like input. When `false`, such input is extracted as plain text and the reason is recorded in
+`processing_warnings`.
+
+```bash title="Keep parse errors"
+export XBERG_STRICT_PARSE=true
+```
+
 ### XBERG_CHUNKING_MAX_CHARS
 
 **Type**: `usize` (positive integer)
@@ -283,7 +344,7 @@ export XBERG_CHUNKING_MAX_OVERLAP=500
 **Example Error**:
 
 ```text
-Chunking overlap (500) cannot be greater than or equal to max_chars (1000)
+overlap (500) must be less than max_size (1000)
 ```
 
 ### XBERG_CHUNKING_TOKENIZER
@@ -444,6 +505,33 @@ $XBERG_CACHE_DIR/
   ocr/                    # OCR result cache
   embeddings/             # Chunk embedding cache
   extractions/            # Full extraction cache
+  ort-optimized/          # Saved ONNX Runtime graphs for CPU layout models
+```
+
+### XBERG_MODEL_PATH
+
+**Type**: `String` (platform path list: `:` on Unix, `;` on Windows)
+**Default**: Unset
+
+Ordered, read-only Hugging Face cache roots (the `models--<owner>--<name>/snapshots/<revision>/` layout) searched before the writable cache. Point every replica at one root-owned directory baked into the image or mounted read-only, so the nodes share one page-cache copy of the models instead of copying them into each pod. Pinned SHA-256 digests are still checked; a corrupt store file is never rewritten or moved, so offline it is an error and online a fresh copy goes to the writable cache. Unreadable roots are skipped with a warning. Unset, model resolution is unchanged.
+
+`xberg cache seal-model-store <root>`, run as root, writes `<root>/.xberg-store-manifest` with each file's device, inode, size, timestamps and SHA-256. A process that is not root then skips hashing a file whose identity still matches, but only while the file, its directories and the manifest are root-owned and not group- or world-writable. Seal on the filesystem the store is served from; a different mount hashes as before. A manifest written while a container image is built records identities that do not survive the image being unpacked, so it matches nothing there.
+
+Each root is also searched for Tesseract language packs at `<root>/tessdata/<model>` (`fast` or `best`) before the writable cache. The full container image sets `XBERG_MODEL_PATH=/usr/share/xberg/models` and ships its PaddleOCR and layout models and warmed Tesseract `tessdata_fast` data in that store, unsealed.
+
+```bash title="Share a Read-Only Model Store"
+export XBERG_MODEL_PATH=/usr/share/xberg/models
+```
+
+### XBERG_ORT_OPTIMIZED_CACHE
+
+**Type**: `Boolean` (`0`, `false`, `off` or `no` disables, case-insensitive)
+**Default**: Enabled
+
+Reuse ONNX Runtime's optimised graph for CPU-only layout and inference sessions across processes, so a cold start skips graph optimisation. The graph is saved under `$XBERG_CACHE_DIR/ort-optimized/` only for a model verified against its pinned SHA-256 in the same process, and its own SHA-256 is checked before every load. The directory must be owned by the current user and not writable by group or others; otherwise the cache is skipped with a warning. GPU and CoreML sessions never use it.
+
+```bash title="Disable the Saved-Graph Cache"
+export XBERG_ORT_OPTIMIZED_CACHE=0
 ```
 
 ### XBERG_CI_DEBUG
@@ -532,6 +620,17 @@ export XBERG_ENCODING_CACHE_MAX_BYTES=524288000  # 500 MB
 
 # Smaller cache for memory-constrained environments
 export XBERG_ENCODING_CACHE_MAX_BYTES=10485760   # 10 MB
+```
+
+### XBERG_PDF_FONT_CACHE_ENTRIES
+
+**Type**: `usize` (non-negative integer)
+**Default**: `1024`
+
+Maximum number of parsed fonts the process-wide PDF font cache keeps across documents. The cache is also capped at 128 MB of embedded font programs. `0` disables it. An unparseable value is ignored with a warning. Read once, when the first PDF is opened.
+
+```bash title="PDF Font Cache Entry Limit"
+export XBERG_PDF_FONT_CACHE_ENTRIES=4096
 ```
 
 ## LLM Integration
@@ -843,6 +942,8 @@ volumes:
 
 Path to a custom ONNX Runtime shared library. Set this to use a GPU-enabled ONNX Runtime instead of the bundled CPU-only version.
 
+From 2.0 the library must be ONNX Runtime 1.24 or newer; v1.5.5 artifacts need 1.18 or newer.
+
 Required for GPU acceleration (`cuda`, `tensorrt`) with PaddleOCR, layout detection, embeddings, and document orientation detection.
 
 ```bash title="GPU Acceleration Setup"
@@ -859,7 +960,15 @@ export ORT_DYLIB_PATH=/opt/homebrew/lib/libonnxruntime.dylib
 set ORT_DYLIB_PATH=C:\path\to\onnxruntime.dll
 ```
 
-When not set, Xberg auto-discovers system-installed ONNX Runtime on common paths. If no system library is found, the bundled CPU-only version is used.
+Builds that link ONNX Runtime (the language packages, `cargo install xberg-cli`, the Windows CLI) use the linked CPU runtime when this is not set.
+
+Builds that load ONNX Runtime dynamically (the Linux glibc and macOS CLI release archives, and the `core`/`full` Docker images) load it the first time a model runs, never at startup, from the first of:
+
+1. `ORT_DYLIB_PATH`, when set and non-empty. A path that does not load is an error; Xberg does not fall back to another library. The CLI and Docker images require an absolute path.
+2. `libonnxruntime.so` (or `libonnxruntime.so.1`) / `libonnxruntime.dylib` / `onnxruntime.dll` in the directory of the `xberg` executable (the CLI), symlinks resolved, then in `<prefix>/lib` when that directory is `<prefix>/bin`.
+3. The system locations `/usr/lib`, `/usr/local/lib`, `/usr/lib/{x86_64,aarch64}-linux-gnu` (Linux), `/opt/homebrew/lib`, `/usr/local/lib` (macOS), `C:\Program Files\onnxruntime\bin`, `C:\Windows\System32` (Windows).
+
+A file found in steps 2 and 3 is loaded only if it and its directory are owned by root or the current user and are not writable by other users (group write is accepted only through your own private group, as umask 002 systems create files); a file that fails this check, or does not load, is skipped. If nothing loads, the model operation fails with an error listing every path searched and every file skipped. The CLI and Docker images never consult the current directory or the dynamic loader's search path.
 
 ### XBERG_ORT_EP
 
@@ -878,6 +987,20 @@ export XBERG_ORT_EP=coreml
 ```
 
 Non-CPU providers require an ONNX Runtime build that includes the provider (see `ORT_DYLIB_PATH`).
+
+### XBERG_ORT_SESSIONS_PER_MODEL
+
+**Type**: `integer`
+**Default**: `1`
+**Valid Values**: `1` to `16` (values below 1, negative ones included, are raised to 1; values above 16 are clamped to 16)
+
+Number of ONNX Runtime sessions each pooled model (dense embedding, reranker, sparse embedding, late interaction or Whisper transcription) is served by. Concurrent requests for one model run in parallel across its sessions instead of queueing on one. The sessions of a model share one `PrepackedWeights` container and the model initializers they can share (raw or external tensor data of the supported numeric types), so those weights exist once; each session still holds its own model graph and any remaining initializers, so resident memory grows with the count. The default of `1` is the historical single session per model.
+
+The count is read when a model is loaded. Changing it clears the engine caches, so loaded engines rebuild on next use; a caller still holding an engine keeps its old sessions. In Rust and every language binding, `set_ort_sessions_per_model` overrides this variable for the rest of the process.
+
+```bash title="Two sessions per embedding model"
+export XBERG_ORT_SESSIONS_PER_MODEL=2
+```
 
 ### XBERG_COREML_FORMAT
 
@@ -903,6 +1026,34 @@ Select the CoreML compute units when the CoreML execution provider is active. Un
 # CPU and Neural Engine only
 export XBERG_COREML_UNITS=cpu_and_ne
 ```
+
+## PDF Backend Configuration
+
+### PDFIUM_DYNAMIC_LIB_PATH
+
+**Type**: `String` (directory path)
+**Default**: Not set (the system library search path is used)
+
+Directory containing the platform `libpdfium` shared library, read when
+`PdfBackend::Pdfium` is selected. Xberg compiles the pdfium engine into the Python, Node,
+PHP, Ruby and Elixir packages for Linux and Apple Silicon but never bundles the library
+itself, so this is how you supply it.
+
+```bash title="Pdfium Setup"
+# Linux / macOS — directory, not the file itself
+export PDFIUM_DYNAMIC_LIB_PATH=/usr/local/lib
+
+# Windows
+set PDFIUM_DYNAMIC_LIB_PATH=C:\path\to\pdfium\bin
+```
+
+Use pdfium release **7678**, the release Xberg's bindings were generated against. Symbols
+are resolved at `dlopen` time, so a mismatched library can abort the process rather than
+raise an error. `PDFIUM_STATIC_LIB_PATH` is the build-time alternative: set it when
+building from source to link pdfium statically instead of loading it at run time.
+
+See [Pdfium PDF backend](/getting-started/installation/#pdfium-pdf-backend) for the full
+setup and the platforms it is unavailable on.
 
 ## See Also
 

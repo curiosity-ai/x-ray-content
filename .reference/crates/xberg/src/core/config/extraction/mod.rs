@@ -13,16 +13,23 @@ mod core;
 mod env;
 mod file_config;
 mod loaders;
+mod ocr_switches;
 mod types;
+mod wire;
+
+#[cfg(test)]
+mod ocr_mode_tests;
 
 pub use self::core::ExtractionConfig;
 pub use self::file_config::FileExtractionConfig;
+pub(crate) use self::file_config::LegacyOcrSwitches;
+pub use self::ocr_switches::OcrSwitches;
 #[cfg(feature = "svg")]
 pub use self::types::SvgOptions;
 pub use self::types::{
-    ExtractInput, ExtractInputKind, ExtractionErrorItem, ExtractionResult, ExtractionSummary, ImageExtractionConfig,
-    ImageOutputFormat, LanguageDetectionConfig, MimeDetectionPolicy, TokenReductionOptions, UrlExtractionConfig,
-    UrlExtractionMode,
+    ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionErrorItem, ExtractionResult, ExtractionSummary,
+    ImageExtractionConfig, ImageOutputFormat, LanguageDetectionConfig, MimeDetectionPolicy, SpreadsheetConfig,
+    TextLayerImagePolicy, TokenReductionOptions, UrlExtractionConfig, UrlExtractionMode,
 };
 
 #[cfg(test)]

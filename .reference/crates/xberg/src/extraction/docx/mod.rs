@@ -7,7 +7,9 @@
 //! in the document XML. This does not account for automatic pagination based on content reflowing.
 
 pub mod drawing;
+pub(crate) mod hidden_text;
 pub mod math;
+pub(crate) mod namespace;
 pub mod parser;
 pub mod section;
 pub mod styles;

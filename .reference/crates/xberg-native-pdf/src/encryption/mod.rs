@@ -164,6 +164,49 @@ pub struct EncryptDict {
     /// Stream crypt filter method (CFM from /CF dictionary, for V=4).
     /// "V2" = RC4-128, "AESV2" = AES-128. None means not specified (defaults to AES-128).
     pub stream_crypt_method: Option<String>,
+    /// String crypt filter method (CFM of /StrF, for V=4/5). `"Identity"` and `"None"` mean strings are
+    /// stored unencrypted; None means not specified (follows the stream algorithm).
+    pub string_crypt_method: Option<String>,
+}
+
+type PdfDictionary = std::collections::HashMap<String, Object>;
+
+fn required_integer(dict: &PdfDictionary, key: &str) -> Result<i64> {
+    match dict.get(key) {
+        Some(Object::Integer(value)) => Ok(*value),
+        _ => Err(Error::InvalidPdf(format!("Encrypt dictionary missing /{key}"))),
+    }
+}
+
+fn required_string(dict: &PdfDictionary, key: &str) -> Result<Vec<u8>> {
+    dict.get(key)
+        .and_then(|o| o.as_string())
+        .map(|s| s.to_vec())
+        .ok_or_else(|| Error::InvalidPdf(format!("Encrypt dictionary missing /{key}")))
+}
+
+/// V=4/5: /StmF and /StrF each name a crypt filter whose /CFM selects the cipher (PDF Spec Table 25):
+/// "V2" = RC4-128, "AESV2" = AES-128, "AESV3" = AES-256, "None" = unencrypted. A name of /Identity
+/// means no encryption, and an absent or null name defaults to it (ISO 32000-2 Table 21),
+/// independently of the other entry.
+fn crypt_filter_method(dict: &PdfDictionary, version: u32, key: &str) -> Option<String> {
+    if version != 4 && version != 5 {
+        return None;
+    }
+    let filter_name = match dict.get(key) {
+        None | Some(Object::Null) => return Some("Identity".to_string()),
+        Some(entry) => entry.as_name()?,
+    };
+    if filter_name == "Identity" {
+        return Some("Identity".to_string());
+    }
+    dict.get("CF")
+        .and_then(|cf| cf.as_dict())
+        .and_then(|cf_dict| cf_dict.get(filter_name))
+        .and_then(|filter_obj| filter_obj.as_dict())
+        .and_then(|filter_dict| filter_dict.get("CFM"))
+        .and_then(|cfm| cfm.as_name())
+        .map(|s| s.to_string())
 }
 
 impl EncryptDict {
@@ -181,41 +224,11 @@ impl EncryptDict {
             .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /Filter".to_string()))?
             .to_string();
 
-        let version = dict
-            .get("V")
-            .and_then(|o| match o {
-                Object::Integer(i) => Some(*i as u32),
-                _ => None,
-            })
-            .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /V".to_string()))?;
-
-        let revision = dict
-            .get("R")
-            .and_then(|o| match o {
-                Object::Integer(i) => Some(*i as u32),
-                _ => None,
-            })
-            .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /R".to_string()))?;
-
-        let owner_password = dict
-            .get("O")
-            .and_then(|o| o.as_string())
-            .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /O".to_string()))?
-            .to_vec();
-
-        let user_password = dict
-            .get("U")
-            .and_then(|o| o.as_string())
-            .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /U".to_string()))?
-            .to_vec();
-
-        let permissions = dict
-            .get("P")
-            .and_then(|o| match o {
-                Object::Integer(i) => Some(*i as i32),
-                _ => None,
-            })
-            .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /P".to_string()))?;
+        let version = required_integer(dict, "V")? as u32;
+        let revision = required_integer(dict, "R")? as u32;
+        let owner_password = required_string(dict, "O")?;
+        let user_password = required_string(dict, "U")?;
+        let permissions = required_integer(dict, "P")? as i32;
 
         let sub_filter = dict.get("SubFilter").and_then(|o| o.as_name()).map(|s| s.to_string());
 
@@ -238,21 +251,8 @@ impl EncryptDict {
 
         let perms = dict.get("Perms").and_then(|o| o.as_string()).map(|s| s.to_vec());
 
-        // V=4: Parse /CF crypt filter dictionary to determine the actual algorithm.
-        // /StmF names the crypt filter for streams; look up its /CFM entry.
-        // CFM "V2" = RC4-128, "AESV2" = AES-128 (PDF Spec Table 25). ~keep
-        let stream_crypt_method = if version == 4 {
-            let stm_filter_name = dict.get("StmF").and_then(|o| o.as_name()).unwrap_or("Identity");
-            dict.get("CF")
-                .and_then(|cf| cf.as_dict())
-                .and_then(|cf_dict| cf_dict.get(stm_filter_name))
-                .and_then(|filter_obj| filter_obj.as_dict())
-                .and_then(|filter_dict| filter_dict.get("CFM"))
-                .and_then(|cfm| cfm.as_name())
-                .map(|s| s.to_string())
-        } else {
-            None
-        };
+        let stream_crypt_method = crypt_filter_method(dict, version, "StmF");
+        let string_crypt_method = crypt_filter_method(dict, version, "StrF");
 
         Ok(EncryptDict {
             filter,
@@ -268,6 +268,7 @@ impl EncryptDict {
             user_encryption,
             perms,
             stream_crypt_method,
+            string_crypt_method,
         })
     }
 
@@ -275,6 +276,19 @@ impl EncryptDict {
     ///
     /// PDF Spec: Table 20 - Encryption dictionary entries
     pub fn algorithm(&self) -> Result<Algorithm> {
+        self.algorithm_for_method(self.stream_crypt_method.as_deref())
+    }
+
+    /// Determine the algorithm that protects strings (the /StrF crypt filter), which may differ from the
+    /// stream algorithm.
+    pub fn string_algorithm(&self) -> Result<Algorithm> {
+        match self.string_crypt_method.as_deref() {
+            None => self.algorithm(),
+            method => self.algorithm_for_method(method),
+        }
+    }
+
+    fn algorithm_for_method(&self, method: Option<&str>) -> Result<Algorithm> {
         match (self.version, self.revision) {
             (1, 2) => Ok(Algorithm::RC4_40),
             (2, 3) => Ok(Algorithm::Rc4_128),
@@ -283,7 +297,7 @@ impl EncryptDict {
                 // is determined by /CFM in the /CF dictionary (PDF Spec Table 25):
                 //   "V2" = RC4-128
                 //   "AESV2" = AES-128 ~keep
-                match self.stream_crypt_method.as_deref() {
+                match method {
                     Some("V2") => {
                         tracing::debug!(
                             revision = self.revision,
@@ -292,6 +306,7 @@ impl EncryptDict {
                         );
                         Ok(Algorithm::Rc4_128)
                     }
+                    Some("Identity") | Some("None") => Ok(Algorithm::None),
                     Some("AESV2") | None => {
                         // None: /CF missing or unparseable — default to AES-128
                         // for backward compatibility. ~keep
@@ -307,6 +322,7 @@ impl EncryptDict {
                     }
                 }
             }
+            (5, 5) | (5, 6) if matches!(method, Some("Identity") | Some("None")) => Ok(Algorithm::None),
             (5, 5) | (5, 6) => Ok(Algorithm::Aes256),
             // Lenient: V determines algorithm, R may be non-standard ~keep
             (1, r) => {
@@ -472,42 +488,7 @@ impl EncryptDictBuilder {
             Algorithm::Aes256 => (5, 6),
         };
 
-        // FIPS gate: the FIPS-validated `AwsLcProvider`
-        // refuses MD5 / RC4 entirely, so writing an R≤4 dict under it
-        // would produce ciphertext that the same provider can't read
-        // back. Reject up front with a clear error rather than letting
-        // the deeper RC4 path return AlgorithmNotPermitted. ~keep
-        if revision > 0 && revision <= 4 && !crate::crypto::active().is_legacy_allowed() {
-            return Err(crate::Error::InvalidPdf(format!(
-                "active CryptoProvider '{}' rejects PDF Standard Security R={} \
-                 (R≤4 requires MD5 + RC4; FIPS 140-3 forbids both). \
-                 Use Algorithm::Aes256 (R=6) or build xberg-native-pdf \
-                 without the 'fips' feature.",
-                crate::crypto::active().name(),
-                revision
-            )));
-        }
-
-        // Runtime crypto-governance policy (#230). No-op under the
-        // default `compat` policy (byte-stable); `strict`/`fips-strict`
-        // forbid *writing* legacy R≤4 (it fundamentally needs the MD5
-        // KDF, ISO 32000-1 §7.6.3) while still allowing legacy reads. ~keep
-        if revision > 0 && revision <= 4 {
-            crate::crypto::record_algorithm_use(crate::crypto::AlgorithmId::HashMd5);
-        }
-        if revision > 0
-            && revision <= 4
-            && !crate::crypto::active_policy()
-                .allows(crate::crypto::AlgorithmId::HashMd5, crate::crypto::AlgorithmUse::Write)
-        {
-            return Err(crate::Error::InvalidPdf(format!(
-                "active crypto SecurityPolicy (mode={}) forbids writing PDF \
-                 Standard Security R={} (R≤4 requires MD5; denied for write). \
-                 Use Algorithm::Aes256 (R=6) or set a 'compat' crypto policy.",
-                crate::crypto::active_policy().mode().token(),
-                revision
-            )));
-        }
+        ensure_revision_writable(revision)?;
 
         let key_length = self.algorithm.key_length();
 
@@ -526,19 +507,9 @@ impl EncryptDictBuilder {
             let (owner_hash, owner_encryption) =
                 algorithms::compute_o_and_oe(&owner_pass, &self.user_password, &file_key, &user_hash, revision)?;
             return Ok(EncryptDict {
-                filter: "Standard".to_string(),
-                sub_filter: None,
-                version,
-                length: Some((key_length * 8) as u32),
-                revision,
-                owner_password: owner_hash,
-                user_password: user_hash,
-                permissions: self.permissions,
-                encrypt_metadata: self.encrypt_metadata,
                 owner_encryption: Some(owner_encryption),
                 user_encryption: Some(user_encryption),
-                perms: None,
-                stream_crypt_method: None,
+                ..self.standard_dict(version, revision, owner_hash, user_hash)
             });
         }
 
@@ -557,11 +528,16 @@ impl EncryptDictBuilder {
 
         let user_hash = algorithms::compute_user_password_hash(&encryption_key, file_id, revision)?;
 
-        Ok(EncryptDict {
+        Ok(self.standard_dict(version, revision, owner_hash, user_hash))
+    }
+
+    /// The Standard security handler dictionary for the computed password hashes.
+    fn standard_dict(&self, version: u32, revision: u32, owner_hash: Vec<u8>, user_hash: Vec<u8>) -> EncryptDict {
+        EncryptDict {
             filter: "Standard".to_string(),
             sub_filter: None,
             version,
-            length: Some((key_length * 8) as u32),
+            length: Some((self.algorithm.key_length() * 8) as u32),
             revision,
             owner_password: owner_hash,
             user_password: user_hash,
@@ -571,8 +547,50 @@ impl EncryptDictBuilder {
             user_encryption: None,
             perms: None,
             stream_crypt_method: None,
-        })
+            string_crypt_method: None,
+        }
     }
+}
+
+/// Refuse to write a dictionary of `revision` when the crypto provider or policy forbids it.
+fn ensure_revision_writable(revision: u32) -> Result<()> {
+    // Revision 0 is no encryption, and R≥5 uses neither MD5 nor RC4. ~keep
+    if revision == 0 || revision > 4 {
+        return Ok(());
+    }
+
+    // FIPS gate: the FIPS-validated `AwsLcProvider`
+    // refuses MD5 / RC4 entirely, so writing an R≤4 dict under it
+    // would produce ciphertext that the same provider can't read
+    // back. Reject up front with a clear error rather than letting
+    // the deeper RC4 path return AlgorithmNotPermitted. ~keep
+    if !crate::crypto::active().is_legacy_allowed() {
+        return Err(crate::Error::InvalidPdf(format!(
+            "active CryptoProvider '{}' rejects PDF Standard Security R={} \
+             (R≤4 requires MD5 + RC4; FIPS 140-3 forbids both). \
+             Use Algorithm::Aes256 (R=6) or build xberg-native-pdf \
+             without the 'fips' feature.",
+            crate::crypto::active().name(),
+            revision
+        )));
+    }
+
+    // Runtime crypto-governance policy (#230). No-op under the
+    // default `compat` policy (byte-stable); `strict`/`fips-strict`
+    // forbid *writing* legacy R≤4 (it fundamentally needs the MD5
+    // KDF, ISO 32000-1 §7.6.3) while still allowing legacy reads. ~keep
+    crate::crypto::record_algorithm_use(crate::crypto::AlgorithmId::HashMd5);
+    if !crate::crypto::active_policy().allows(crate::crypto::AlgorithmId::HashMd5, crate::crypto::AlgorithmUse::Write) {
+        return Err(crate::Error::InvalidPdf(format!(
+            "active crypto SecurityPolicy (mode={}) forbids writing PDF \
+             Standard Security R={} (R≤4 requires MD5; denied for write). \
+             Use Algorithm::Aes256 (R=6) or set a 'compat' crypto policy.",
+            crate::crypto::active_policy().mode().token(),
+            revision
+        )));
+    }
+
+    Ok(())
 }
 
 /// PDF encryption permissions (P field).
@@ -691,764 +709,4 @@ pub fn generate_file_id() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::object::Object;
-    use std::collections::HashMap;
-
-    #[test]
-    fn test_algorithm_key_length_none() {
-        assert_eq!(Algorithm::None.key_length(), 0);
-    }
-
-    #[test]
-    fn test_algorithm_key_length_rc4_40() {
-        assert_eq!(Algorithm::RC4_40.key_length(), 5);
-    }
-
-    #[test]
-    fn test_algorithm_key_length_rc4_128() {
-        assert_eq!(Algorithm::Rc4_128.key_length(), 16);
-    }
-
-    #[test]
-    fn test_algorithm_key_length_aes128() {
-        assert_eq!(Algorithm::Aes128.key_length(), 16);
-    }
-
-    #[test]
-    fn test_algorithm_key_length_aes256() {
-        assert_eq!(Algorithm::Aes256.key_length(), 32);
-    }
-
-    #[test]
-    fn test_algorithm_is_aes() {
-        assert!(!Algorithm::None.is_aes());
-        assert!(!Algorithm::RC4_40.is_aes());
-        assert!(!Algorithm::Rc4_128.is_aes());
-        assert!(Algorithm::Aes128.is_aes());
-        assert!(Algorithm::Aes256.is_aes());
-    }
-
-    #[test]
-    fn test_algorithm_is_rc4() {
-        assert!(!Algorithm::None.is_rc4());
-        assert!(Algorithm::RC4_40.is_rc4());
-        assert!(Algorithm::Rc4_128.is_rc4());
-        assert!(!Algorithm::Aes128.is_rc4());
-        assert!(!Algorithm::Aes256.is_rc4());
-    }
-
-    #[test]
-    fn test_algorithm_none_not_aes_not_rc4() {
-        assert!(!Algorithm::None.is_aes());
-        assert!(!Algorithm::None.is_rc4());
-    }
-
-    #[test]
-    fn test_algorithm_equality() {
-        assert_eq!(Algorithm::RC4_40, Algorithm::RC4_40);
-        assert_eq!(Algorithm::Aes256, Algorithm::Aes256);
-        assert_ne!(Algorithm::RC4_40, Algorithm::Rc4_128);
-        assert_ne!(Algorithm::Aes128, Algorithm::Aes256);
-    }
-
-    #[test]
-    fn test_algorithm_clone_copy() {
-        let a = Algorithm::Aes128;
-        let b = a;
-        let c = a;
-        assert_eq!(a, b);
-        assert_eq!(a, c);
-    }
-
-    fn make_encrypt_dict_obj(filter: &str, v: i64, r: i64, owner: &[u8], user: &[u8], p: i64) -> Object {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name(filter.to_string()));
-        dict.insert("V".to_string(), Object::Integer(v));
-        dict.insert("R".to_string(), Object::Integer(r));
-        dict.insert("O".to_string(), Object::String(owner.to_vec()));
-        dict.insert("U".to_string(), Object::String(user.to_vec()));
-        dict.insert("P".to_string(), Object::Integer(p));
-        Object::Dictionary(dict)
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_rc4_40() {
-        let obj = make_encrypt_dict_obj("Standard", 1, 2, &[0u8; 32], &[0u8; 32], -4);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.filter, "Standard");
-        assert_eq!(ed.version, 1);
-        assert_eq!(ed.revision, 2);
-        assert_eq!(ed.permissions, -4);
-        assert!(ed.encrypt_metadata);
-        assert!(ed.sub_filter.is_none());
-        assert!(ed.length.is_none());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_rc4_128() {
-        let obj = make_encrypt_dict_obj("Standard", 2, 3, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.version, 2);
-        assert_eq!(ed.revision, 3);
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_aes128() {
-        let obj = make_encrypt_dict_obj("Standard", 4, 4, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.version, 4);
-        assert_eq!(ed.revision, 4);
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_aes256() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("V".to_string(), Object::Integer(5));
-        dict.insert("R".to_string(), Object::Integer(6));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 48]));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 48]));
-        dict.insert("P".to_string(), Object::Integer(-1));
-        dict.insert("OE".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("UE".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("Perms".to_string(), Object::String(vec![0u8; 16]));
-        let obj = Object::Dictionary(dict);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.version, 5);
-        assert_eq!(ed.revision, 6);
-        assert!(ed.owner_encryption.is_some());
-        assert!(ed.user_encryption.is_some());
-        assert!(ed.perms.is_some());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_with_optional_fields() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("SubFilter".to_string(), Object::Name("adbe.pkcs7.s4".to_string()));
-        dict.insert("V".to_string(), Object::Integer(2));
-        dict.insert("R".to_string(), Object::Integer(3));
-        dict.insert("Length".to_string(), Object::Integer(128));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("P".to_string(), Object::Integer(-3904));
-        dict.insert("EncryptMetadata".to_string(), Object::Boolean(false));
-        let obj = Object::Dictionary(dict);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.sub_filter.as_deref(), Some("adbe.pkcs7.s4"));
-        assert_eq!(ed.length, Some(128));
-        assert!(!ed.encrypt_metadata);
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_not_dict() {
-        let obj = Object::Integer(42);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_missing_filter() {
-        let mut dict = HashMap::new();
-        dict.insert("V".to_string(), Object::Integer(1));
-        dict.insert("R".to_string(), Object::Integer(2));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("P".to_string(), Object::Integer(-1));
-        let obj = Object::Dictionary(dict);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_missing_v() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("R".to_string(), Object::Integer(2));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("P".to_string(), Object::Integer(-1));
-        let obj = Object::Dictionary(dict);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_missing_r() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("V".to_string(), Object::Integer(1));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("P".to_string(), Object::Integer(-1));
-        let obj = Object::Dictionary(dict);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_missing_o() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("V".to_string(), Object::Integer(1));
-        dict.insert("R".to_string(), Object::Integer(2));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("P".to_string(), Object::Integer(-1));
-        let obj = Object::Dictionary(dict);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_missing_u() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("V".to_string(), Object::Integer(1));
-        dict.insert("R".to_string(), Object::Integer(2));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("P".to_string(), Object::Integer(-1));
-        let obj = Object::Dictionary(dict);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_encrypt_dict_from_object_missing_p() {
-        let mut dict = HashMap::new();
-        dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
-        dict.insert("V".to_string(), Object::Integer(1));
-        dict.insert("R".to_string(), Object::Integer(2));
-        dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
-        dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
-        let obj = Object::Dictionary(dict);
-        let result = EncryptDict::from_object(&obj);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_algorithm_detection_v1_r2() {
-        let obj = make_encrypt_dict_obj("Standard", 1, 2, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::RC4_40);
-    }
-
-    #[test]
-    fn test_algorithm_detection_v2_r3() {
-        let obj = make_encrypt_dict_obj("Standard", 2, 3, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Rc4_128);
-    }
-
-    #[test]
-    fn test_algorithm_detection_v4_r4() {
-        let obj = make_encrypt_dict_obj("Standard", 4, 4, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Aes128);
-    }
-
-    #[test]
-    fn test_algorithm_detection_v5_r5() {
-        let obj = make_encrypt_dict_obj("Standard", 5, 5, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Aes256);
-    }
-
-    #[test]
-    fn test_algorithm_detection_v5_r6() {
-        let obj = make_encrypt_dict_obj("Standard", 5, 6, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Aes256);
-    }
-
-    #[test]
-    fn test_algorithm_detection_lenient_v1_r3() {
-        // Non-standard R for V=1 should still return RC4_40 ~keep
-        let obj = make_encrypt_dict_obj("Standard", 1, 3, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::RC4_40);
-    }
-
-    #[test]
-    fn test_algorithm_detection_lenient_v2_r4() {
-        // Non-standard R for V=2 should still return Rc4_128 ~keep
-        let obj = make_encrypt_dict_obj("Standard", 2, 4, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Rc4_128);
-    }
-
-    #[test]
-    fn test_algorithm_detection_lenient_v4_r5() {
-        // Non-standard R for V=4 should still return Aes128 ~keep
-        let obj = make_encrypt_dict_obj("Standard", 4, 5, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Aes128);
-    }
-
-    #[test]
-    fn test_algorithm_detection_unsupported() {
-        let obj = make_encrypt_dict_obj("Standard", 99, 99, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        let result = ed.algorithm();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_key_length_bytes_with_length() {
-        let obj = make_encrypt_dict_obj("Standard", 2, 3, &[0u8; 32], &[0u8; 32], -1);
-        let mut ed = EncryptDict::from_object(&obj).unwrap();
-        ed.length = Some(128);
-        assert_eq!(ed.key_length_bytes(), 16);
-    }
-
-    #[test]
-    fn test_key_length_bytes_with_length_40() {
-        let obj = make_encrypt_dict_obj("Standard", 1, 2, &[0u8; 32], &[0u8; 32], -1);
-        let mut ed = EncryptDict::from_object(&obj).unwrap();
-        ed.length = Some(40);
-        assert_eq!(ed.key_length_bytes(), 5);
-    }
-
-    #[test]
-    fn test_key_length_bytes_default_v1() {
-        let obj = make_encrypt_dict_obj("Standard", 1, 2, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.key_length_bytes(), 5);
-    }
-
-    #[test]
-    fn test_key_length_bytes_default_v2() {
-        let obj = make_encrypt_dict_obj("Standard", 2, 3, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.key_length_bytes(), 16);
-    }
-
-    #[test]
-    fn test_key_length_bytes_default_v4() {
-        let obj = make_encrypt_dict_obj("Standard", 4, 4, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.key_length_bytes(), 16);
-    }
-
-    #[test]
-    fn test_key_length_bytes_default_v5() {
-        let obj = make_encrypt_dict_obj("Standard", 5, 6, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.key_length_bytes(), 32);
-    }
-
-    #[test]
-    fn test_key_length_bytes_default_unknown_v() {
-        let obj = make_encrypt_dict_obj("Standard", 3, 3, &[0u8; 32], &[0u8; 32], -1);
-        let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.key_length_bytes(), 16);
-    }
-
-    #[test]
-    fn test_to_object_basic() {
-        let ed = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 1,
-            length: None,
-            revision: 2,
-            owner_password: vec![0u8; 32],
-            user_password: vec![0u8; 32],
-            permissions: -4,
-            encrypt_metadata: true,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: None,
-        };
-        let obj = ed.to_object();
-        let dict = obj.as_dict().unwrap();
-        assert!(dict.contains_key("Filter"));
-        assert!(dict.contains_key("V"));
-        assert!(dict.contains_key("R"));
-        assert!(dict.contains_key("O"));
-        assert!(dict.contains_key("U"));
-        assert!(dict.contains_key("P"));
-        // EncryptMetadata is true (default), should NOT be written ~keep
-        assert!(!dict.contains_key("EncryptMetadata"));
-    }
-
-    #[test]
-    fn test_to_object_with_sub_filter() {
-        let ed = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: Some("adbe.pkcs7.s4".to_string()),
-            version: 2,
-            length: Some(128),
-            revision: 3,
-            owner_password: vec![0u8; 32],
-            user_password: vec![0u8; 32],
-            permissions: -1,
-            encrypt_metadata: false,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: None,
-        };
-        let obj = ed.to_object();
-        let dict = obj.as_dict().unwrap();
-        assert!(dict.contains_key("SubFilter"));
-        assert!(dict.contains_key("Length"));
-        assert!(dict.contains_key("EncryptMetadata"));
-    }
-
-    #[test]
-    fn test_to_object_v4_has_crypt_filters() {
-        let ed = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 4,
-            length: None,
-            revision: 4,
-            owner_password: vec![0u8; 32],
-            user_password: vec![0u8; 32],
-            permissions: -1,
-            encrypt_metadata: true,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: None,
-        };
-        let obj = ed.to_object();
-        let dict = obj.as_dict().unwrap();
-        assert!(dict.contains_key("CF"));
-        assert!(dict.contains_key("StmF"));
-        assert!(dict.contains_key("StrF"));
-    }
-
-    #[test]
-    fn test_to_object_v5_has_crypt_filters() {
-        let ed = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 5,
-            length: None,
-            revision: 6,
-            owner_password: vec![0u8; 48],
-            user_password: vec![0u8; 48],
-            permissions: -1,
-            encrypt_metadata: true,
-            owner_encryption: Some(vec![0u8; 32]),
-            user_encryption: Some(vec![0u8; 32]),
-            perms: Some(vec![0u8; 16]),
-            stream_crypt_method: None,
-        };
-        let obj = ed.to_object();
-        let dict = obj.as_dict().unwrap();
-        assert!(dict.contains_key("CF"));
-        assert!(dict.contains_key("StmF"));
-        assert!(dict.contains_key("StrF"));
-        assert!(dict.contains_key("OE"));
-        assert!(dict.contains_key("UE"));
-        assert!(dict.contains_key("Perms"));
-    }
-
-    #[test]
-    fn test_permissions_all_granted() {
-        let perms = Permissions::from_bits(-1i32);
-        assert!(perms.can_print());
-        assert!(perms.can_modify());
-        assert!(perms.can_copy());
-        assert!(perms.can_annotate());
-        assert!(perms.can_fill_forms());
-        assert!(perms.can_extract_accessibility());
-        assert!(perms.can_assemble());
-        assert!(perms.can_print_high_quality());
-    }
-
-    #[test]
-    fn test_permissions_none_granted() {
-        let perms = Permissions::from_bits(0);
-        assert!(!perms.can_print());
-        assert!(!perms.can_modify());
-        assert!(!perms.can_copy());
-        assert!(!perms.can_annotate());
-        assert!(!perms.can_fill_forms());
-        assert!(!perms.can_extract_accessibility());
-        assert!(!perms.can_assemble());
-        assert!(!perms.can_print_high_quality());
-    }
-
-    #[test]
-    fn test_permissions_print_only() {
-        let perms = Permissions::from_bits(1 << 2);
-        assert!(perms.can_print());
-        assert!(!perms.can_modify());
-        assert!(!perms.can_copy());
-    }
-
-    #[test]
-    fn test_permissions_modify_only() {
-        let perms = Permissions::from_bits(1 << 3);
-        assert!(!perms.can_print());
-        assert!(perms.can_modify());
-        assert!(!perms.can_copy());
-    }
-
-    #[test]
-    fn test_permissions_copy_only() {
-        let perms = Permissions::from_bits(1 << 4);
-        assert!(perms.can_copy());
-        assert!(!perms.can_print());
-        assert!(!perms.can_modify());
-    }
-
-    #[test]
-    fn test_permissions_annotate_only() {
-        let perms = Permissions::from_bits(1 << 5);
-        assert!(perms.can_annotate());
-    }
-
-    #[test]
-    fn test_permissions_fill_forms_only() {
-        let perms = Permissions::from_bits(1 << 8);
-        assert!(perms.can_fill_forms());
-    }
-
-    #[test]
-    fn test_permissions_extract_accessibility_only() {
-        let perms = Permissions::from_bits(1 << 9);
-        assert!(perms.can_extract_accessibility());
-    }
-
-    #[test]
-    fn test_permissions_assemble_only() {
-        let perms = Permissions::from_bits(1 << 10);
-        assert!(perms.can_assemble());
-    }
-
-    #[test]
-    fn test_permissions_high_quality_print_only() {
-        let perms = Permissions::from_bits(1 << 11);
-        assert!(perms.can_print_high_quality());
-    }
-
-    #[test]
-    fn test_permissions_combined() {
-        // Print + Copy + Fill Forms ~keep
-        let bits = (1 << 2) | (1 << 4) | (1 << 8);
-        let perms = Permissions::from_bits(bits);
-        assert!(perms.can_print());
-        assert!(!perms.can_modify());
-        assert!(perms.can_copy());
-        assert!(!perms.can_annotate());
-        assert!(perms.can_fill_forms());
-    }
-
-    #[test]
-    fn test_permissions_clone_copy() {
-        let p = Permissions::from_bits(-1);
-        let p2 = p;
-        let p3 = p;
-        assert!(p2.can_print());
-        assert!(p3.can_print());
-    }
-
-    #[test]
-    fn test_builder_rc4_40() {
-        let file_id = vec![0u8; 16];
-        let ed = EncryptDictBuilder::new(Algorithm::RC4_40)
-            .user_password(b"user")
-            .owner_password(b"owner")
-            .permissions(-4)
-            .build(&file_id)
-            .unwrap();
-        assert_eq!(ed.filter, "Standard");
-        assert_eq!(ed.version, 1);
-        assert_eq!(ed.revision, 2);
-        assert_eq!(ed.permissions, -4);
-        assert_eq!(ed.length, Some(40));
-        assert!(ed.encrypt_metadata);
-    }
-
-    #[test]
-    fn test_builder_rc4_128() {
-        let file_id = vec![0u8; 16];
-        let ed = EncryptDictBuilder::new(Algorithm::Rc4_128)
-            .user_password(b"pass")
-            .build(&file_id)
-            .unwrap();
-        assert_eq!(ed.version, 2);
-        assert_eq!(ed.revision, 3);
-        assert_eq!(ed.length, Some(128));
-    }
-
-    #[test]
-    fn test_builder_aes128() {
-        let file_id = vec![0u8; 16];
-        let ed = EncryptDictBuilder::new(Algorithm::Aes128)
-            .user_password(b"pass")
-            .encrypt_metadata(false)
-            .build(&file_id)
-            .unwrap();
-        assert_eq!(ed.version, 4);
-        assert_eq!(ed.revision, 4);
-        assert!(!ed.encrypt_metadata);
-    }
-
-    #[test]
-    fn test_builder_aes256() {
-        let file_id = vec![0u8; 16];
-        let ed = EncryptDictBuilder::new(Algorithm::Aes256)
-            .user_password(b"user")
-            .owner_password(b"owner")
-            .build(&file_id)
-            .unwrap();
-        assert_eq!(ed.version, 5);
-        assert_eq!(ed.revision, 6);
-        assert_eq!(ed.length, Some(256));
-    }
-
-    #[test]
-    fn test_builder_owner_password_defaults_to_user() {
-        let file_id = vec![0u8; 16];
-        let ed = EncryptDictBuilder::new(Algorithm::RC4_40)
-            .user_password(b"user_pass")
-            .build(&file_id)
-            .unwrap();
-        assert_eq!(ed.filter, "Standard");
-        assert!(!ed.owner_password.is_empty());
-    }
-
-    #[test]
-    fn test_builder_default_permissions() {
-        let file_id = vec![0u8; 16];
-        let ed = EncryptDictBuilder::new(Algorithm::RC4_40)
-            .user_password(b"pass")
-            .build(&file_id)
-            .unwrap();
-        assert_eq!(ed.permissions, -1);
-    }
-
-    #[test]
-    fn test_generate_file_id_returns_16_bytes() {
-        let (id1, id2) = generate_file_id();
-        assert_eq!(id1.len(), 16);
-        assert_eq!(id2.len(), 16);
-    }
-
-    #[test]
-    fn test_generate_file_id_both_equal() {
-        let (id1, id2) = generate_file_id();
-        assert_eq!(id1, id2);
-    }
-
-    #[test]
-    fn test_generate_file_id_unique() {
-        let (id1, _) = generate_file_id();
-        let (id2, _) = generate_file_id();
-        // It's extremely unlikely these would be equal ~keep
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn test_generate_file_id_uniqueness() {
-        let id1 = generate_file_id();
-        let id2 = generate_file_id();
-        assert_ne!(id1, id2, "file IDs must be unique across calls");
-    }
-
-    #[test]
-    fn test_encrypt_dict_roundtrip_v1() {
-        let original = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 1,
-            length: Some(40),
-            revision: 2,
-            owner_password: vec![1u8; 32],
-            user_password: vec![2u8; 32],
-            permissions: -4,
-            encrypt_metadata: true,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: None,
-        };
-        let obj = original.to_object();
-        let parsed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(parsed.filter, original.filter);
-        assert_eq!(parsed.version, original.version);
-        assert_eq!(parsed.revision, original.revision);
-        assert_eq!(parsed.permissions, original.permissions);
-        assert_eq!(parsed.owner_password, original.owner_password);
-        assert_eq!(parsed.user_password, original.user_password);
-    }
-
-    #[test]
-    fn test_encrypt_dict_roundtrip_v4() {
-        let original = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 4,
-            length: None,
-            revision: 4,
-            owner_password: vec![3u8; 32],
-            user_password: vec![4u8; 32],
-            permissions: -1,
-            encrypt_metadata: true,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: None,
-        };
-        let obj = original.to_object();
-        let parsed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(parsed.version, 4);
-        assert_eq!(parsed.revision, 4);
-        assert_eq!(parsed.algorithm().unwrap(), Algorithm::Aes128);
-        assert_eq!(parsed.stream_crypt_method.as_deref(), Some("AESV2"));
-    }
-
-    #[test]
-    fn test_v4_cfm_v2_selects_rc4_128() {
-        // V=4 with CFM=V2 means RC4-128, NOT AES-128.
-        // This is the exact case from issue #202 (OpenPDF 1.3.26). ~keep
-        let ed = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 4,
-            length: Some(128),
-            revision: 4,
-            owner_password: vec![0u8; 32],
-            user_password: vec![0u8; 32],
-            permissions: -1580,
-            encrypt_metadata: false,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: Some("V2".to_string()),
-        };
-        assert_eq!(ed.algorithm().unwrap(), Algorithm::Rc4_128);
-    }
-
-    #[test]
-    fn test_v4_cfm_v2_roundtrip() {
-        let original = EncryptDict {
-            filter: "Standard".to_string(),
-            sub_filter: None,
-            version: 4,
-            length: Some(128),
-            revision: 4,
-            owner_password: vec![5u8; 32],
-            user_password: vec![6u8; 32],
-            permissions: -1580,
-            encrypt_metadata: false,
-            owner_encryption: None,
-            user_encryption: None,
-            perms: None,
-            stream_crypt_method: Some("V2".to_string()),
-        };
-        let obj = original.to_object();
-        let parsed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(parsed.version, 4);
-        assert_eq!(parsed.stream_crypt_method.as_deref(), Some("V2"));
-        assert_eq!(parsed.algorithm().unwrap(), Algorithm::Rc4_128);
-    }
-}
+mod tests;

@@ -1,6 +1,15 @@
 ---
-name: wasm-constraints
-description: WASM build constraints for the crates/xberg-wasm crate — the wasm-target feature set, no-tokio sync-only internal APIs, the crate-private SyncExtractor trait, the 2 MB HTML size limit, size-optimized build config (opt-level="z"), and the async-wrapper/sync-internal API pattern. Load when building for wasm32, adding or modifying a WASM-compatible extractor, or debugging WASM build/runtime failures.
+type: Playbook
+title: Wasm Constraints
+description: "Diagnose wasm32 builds/runtime: feature limits, sync APIs and size constraints."
+paths:
+  - "crates/xberg-wasm/**"
+  - "e2e/wasm/**"
+x-ai-rulez:
+  kind: skill
+  id: wasm-constraints
+  metadata:
+    name: wasm-constraints
 ---
 
 # WASM Build Constraints
@@ -82,10 +91,6 @@ pub async fn extract(input: JsValue, config: JsValue) -> Result<WasmExtractionRe
 
 Functions can be `async` for JS ergonomics; extraction underneath is synchronous.
 
-## Critical Rules
+## Gating
 
-1. **No tokio** — all operations synchronous.
-2. **Implement `SyncExtractor`** for every WASM-compatible in-crate extractor.
-3. **HTML capped at `MAX_HTML_SIZE_BYTES` (2 MB)** due to stack constraints.
-4. **Size optimization** via `opt-level = "z"` on the package profile only.
-5. **Gate WASM-specific code** with `#[cfg(target_arch = "wasm32")]`, and use the two-arm `cfg_attr` `async_trait` form on any plugin trait impl.
+**Gate WASM-specific code** with `#[cfg(target_arch = "wasm32")]`, and use the two-arm `cfg_attr` `async_trait` form on any plugin trait impl.

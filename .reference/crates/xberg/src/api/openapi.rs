@@ -16,7 +16,7 @@ use utoipa::OpenApi;
     info(
         title = "Xberg API",
         version = env!("CARGO_PKG_VERSION"),
-        description = "High-performance document intelligence API for extracting text, metadata, and structured data from PDFs, Office documents, images, and 107 formats.",
+        description = "High-performance document intelligence API for extracting text, metadata, and structured data from PDFs, Office documents, images, and 116 formats.",
         contact(
             name = "Xberg",
             url = "https://xberg.io"
@@ -31,6 +31,7 @@ use utoipa::OpenApi;
     ),
     paths(
         crate::api::handlers::health_handler,
+        crate::api::readiness::ready_handler,
         crate::api::handlers::info_handler,
         crate::api::handlers::extract_handler,
         crate::api::handlers::extract_async_handler,
@@ -45,10 +46,14 @@ use utoipa::OpenApi;
         crate::api::handlers::version_handler,
         crate::api::openweb::openweb_external_handler,
         crate::api::openweb::openweb_docling_handler,
+        crate::api::openweb::openweb_docling_async_handler,
+        crate::api::openweb::openweb_docling_status_handler,
+        crate::api::openweb::openweb_docling_result_handler,
     ),
     components(
         schemas(
             crate::api::types::HealthResponse,
+            crate::api::readiness::ReadyResponse,
             crate::api::types::PluginStatus,
             crate::api::types::InfoResponse,
             crate::api::types::ErrorResponse,
@@ -85,6 +90,10 @@ use utoipa::OpenApi;
             crate::types::metadata::Metadata,
             crate::types::tables::Table,
             crate::types::page::PageContent,
+            crate::types::coordinate_frame::CoordinateOrigin,
+            crate::types::coordinate_frame::CoordinateUnit,
+            crate::types::coordinate_frame::OcrPageCoordinateFrame,
+            crate::types::coordinate_frame::PdfPageCoordinateFrame,
             crate::types::djot::DjotContent,
             crate::types::djot::DjotAttributeGroup,
             // Nested schemas reachable from the types above. utoipa emits a `$ref`
@@ -95,6 +104,7 @@ use utoipa::OpenApi;
             crate::types::extraction::LanguageConfidence,
             crate::types::extraction::ExtractionMethod,
             crate::types::extraction::LlmUsage,
+            crate::types::extraction::OcrPageFailure,
             crate::types::extraction::ProcessingWarning,
             crate::types::djot::DjotImage,
             crate::types::djot::DjotLink,
@@ -111,9 +121,12 @@ use utoipa::OpenApi;
             crate::types::summary::DocumentSummary,
             crate::types::translation::Translation,
             crate::types::uri::ExtractedUri,
-            // Transitive closure of the above. `NodeIndex` is deliberately absent:
-            // it carries `schema(value_type = u32)`, so utoipa inlines it as a
-            // primitive rather than emitting a `$ref`. ~keep
+            // Transitive closure of the above. `NodeIndex` is deliberately absent: utoipa
+            // registers it anyway through `<NodeIndex as ToSchema>::schemas(..)` when it
+            // walks `DocumentNode`, so listing it here would be redundant. It is NOT
+            // inlined — a container-level `schema(value_type = u32)` changes `NodeIndex`'s
+            // own schema body, not how a referring field is typed, so `DocumentNode::parent`
+            // is still emitted as a `$ref`. ~keep
             crate::types::djot::BlockType,
             crate::types::djot::InlineElement,
             crate::types::djot::InlineType,
@@ -131,6 +144,8 @@ use utoipa::OpenApi;
             crate::api::types::OpenWebDocumentMetadata,
             crate::api::types::DoclingCompatResponse,
             crate::api::types::DoclingCompatDocument,
+            crate::api::types::DoclingCompatError,
+            crate::api::types::DoclingTaskStatusResponse,
             // Second-order nested schemas: reachable only through fields on the
             // "transitive closure" types above (`Metadata::pages`/`::format`,
             // `PageContent::layout_regions`/`::hierarchy`, `ExtractedImage::qr_codes`,
@@ -506,6 +521,124 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(feature = "api")]
+    fn should_document_docling_async_endpoints_in_openapi() {
+        let document: serde_json::Value =
+            serde_json::from_str(&openapi_json()).expect("OpenAPI document must be valid JSON");
+        let paths = &document["paths"];
+
+        let mut accepted_refs = Vec::new();
+        collect_refs(
+            &paths["/v1/convert/file/async"]["post"]["responses"]["200"],
+            &mut accepted_refs,
+        );
+        assert_eq!(
+            accepted_refs,
+            vec!["#/components/schemas/DoclingTaskStatusResponse"],
+            "POST /v1/convert/file/async must return DoclingTaskStatusResponse"
+        );
+
+        for (operation, path) in [
+            ("post", "/v1/convert/file/async"),
+            ("get", "/v1/status/poll/{task_id}"),
+            ("get", "/v1/result/{task_id}"),
+        ] {
+            let responses = &paths[path][operation]["responses"];
+            let mut server_error_refs = Vec::new();
+            collect_refs(&responses["500"], &mut server_error_refs);
+            assert_eq!(
+                server_error_refs,
+                vec!["#/components/schemas/ErrorResponse"],
+                "{operation} {path} must declare its 500 ErrorResponse"
+            );
+        }
+
+        for path in ["/v1/status/poll/{task_id}", "/v1/result/{task_id}"] {
+            let mut not_found_refs = Vec::new();
+            collect_refs(&paths[path]["get"]["responses"]["404"], &mut not_found_refs);
+            assert_eq!(
+                not_found_refs,
+                vec!["#/components/schemas/ErrorResponse"],
+                "GET {path} must declare its 404 ErrorResponse"
+            );
+        }
+
+        let result_refs = &paths["/v1/result/{task_id}"]["get"]["responses"]["200"];
+        let mut result_schema_refs = Vec::new();
+        collect_refs(result_refs, &mut result_schema_refs);
+        assert_eq!(
+            result_schema_refs,
+            vec!["#/components/schemas/DoclingCompatResponse"],
+            "GET /v1/result/{{task_id}} must return the unified DoclingCompatResponse shape"
+        );
+
+        let schemas = document["components"]["schemas"]
+            .as_object()
+            .expect("document must have component schemas");
+        let result_schema = &schemas["DoclingCompatResponse"];
+        assert!(
+            result_schema["properties"]["errors"].is_object(),
+            "DoclingCompatResponse must expose the optional errors collection"
+        );
+        assert!(
+            result_schema["required"]
+                .as_array()
+                .is_none_or(|required| !required.iter().any(|field| field == "errors")),
+            "DoclingCompatResponse.errors must be optional in the schema"
+        );
+        assert!(
+            schemas.contains_key("DoclingCompatError"),
+            "DoclingCompatError must be a defined schema"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "api")]
+    fn should_declare_422_499_501_504_on_the_openweb_extraction_operations() {
+        let document: serde_json::Value =
+            serde_json::from_str(&openapi_json()).expect("OpenAPI document must be valid JSON");
+
+        for (path, method) in [("/process", "put"), ("/v1/convert/file", "post")] {
+            let responses = &document["paths"][path][method]["responses"];
+            for status in ["422", "499", "501", "504"] {
+                let mut refs = Vec::new();
+                collect_refs(&responses[status], &mut refs);
+                assert_eq!(
+                    refs,
+                    vec!["#/components/schemas/ErrorResponse"],
+                    "{method} {path} must declare {status} with an ErrorResponse body"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "api")]
+    fn should_declare_503_and_504_on_every_admission_limited_operation() {
+        let document: serde_json::Value =
+            serde_json::from_str(&openapi_json()).expect("OpenAPI document must be valid JSON");
+
+        for (path, method) in [
+            ("/extract", "post"),
+            ("/extract-async", "post"),
+            ("/process", "put"),
+            ("/v1/convert/file", "post"),
+            ("/v1/convert/file/async", "post"),
+        ] {
+            let responses = &document["paths"][path][method]["responses"];
+            for status in ["503", "504"] {
+                let mut refs = Vec::new();
+                collect_refs(&responses[status], &mut refs);
+                assert_eq!(
+                    refs,
+                    vec!["#/components/schemas/ErrorResponse"],
+                    "{method} {path} must declare {status} with an ErrorResponse body"
+                );
+            }
+        }
+    }
+
     /// Every `$ref` in the document must resolve to a node that actually exists.
     ///
     /// utoipa only emits a component schema for a type listed in `components(schemas(..))`.
@@ -550,6 +683,74 @@ mod tests {
         );
     }
 
+    /// The concrete second-order nested types from #1424, named so a regression fails
+    /// with a readable diff instead of a list of raw `$ref` strings. ~keep
+    #[cfg(feature = "api")]
+    const SECOND_ORDER_COMPONENTS_FROM_ISSUE_1424: &[&str] = &[
+        "PageStructure",
+        "PageUnitType",
+        "PageBoundary",
+        "PageInfo",
+        "LayoutRegion",
+        "PageHierarchy",
+        "HierarchicalBlock",
+        "ChunkType",
+        "HeadingContext",
+        "HeadingLevel",
+        "PageSpan",
+        "ImageKind",
+        "QrCode",
+        "QrBoundingBox",
+        "ClassificationLabel",
+        "EntityCategory",
+        "FormFieldType",
+        "RedactionFinding",
+        "RedactionStrategy",
+        "PiiCategory",
+        "DiffLine",
+        "CellChange",
+        "PropertyChange",
+        "RevisionKind",
+        "RevisionAnchor",
+        "RevisionDelta",
+        "PdfAnnotationType",
+        "UriKind",
+        "SummaryStrategy",
+        "ImagePreprocessingMetadata",
+        "SparseEmbedding",
+        "MultiVectorEmbedding",
+        "FormatMetadata",
+        "ExcelMetadata",
+        "EmailMetadata",
+        "PptxMetadata",
+        "ArchiveMetadata",
+        "ImageMetadata",
+        "XmlMetadata",
+        "TextMetadata",
+        "TextDirection",
+        "HeaderMetadata",
+        "LinkMetadata",
+        "LinkType",
+        "ImageMetadataType",
+        "ImageType",
+        "StructuredData",
+        "StructuredDataType",
+        "HtmlMetadata",
+        "OcrMetadata",
+        "CsvMetadata",
+        "PstMetadata",
+        "ErrorMetadata",
+        "BibtexMetadata",
+        "CitationMetadata",
+        "YearRange",
+        "FictionBookMetadata",
+        "DbfMetadata",
+        "DbfFieldInfo",
+        "JatsMetadata",
+        "ContributorRole",
+        "EpubMetadata",
+    ];
+
     /// Second-order nested types were reachable only through a field on an
     /// already-registered type (e.g. `Metadata::pages` -> `PageStructure`,
     /// `Metadata::format` -> `FormatMetadata` -> `ExcelMetadata`, `ExtractedDocument::
@@ -568,73 +769,9 @@ mod tests {
             .as_object()
             .expect("document must have component schemas");
 
-        let expected_components = [
-            "PageStructure",
-            "PageUnitType",
-            "PageBoundary",
-            "PageInfo",
-            "LayoutRegion",
-            "PageHierarchy",
-            "HierarchicalBlock",
-            "ChunkType",
-            "HeadingContext",
-            "HeadingLevel",
-            "PageSpan",
-            "ImageKind",
-            "QrCode",
-            "QrBoundingBox",
-            "ClassificationLabel",
-            "EntityCategory",
-            "FormFieldType",
-            "RedactionFinding",
-            "RedactionStrategy",
-            "PiiCategory",
-            "DiffLine",
-            "CellChange",
-            "PropertyChange",
-            "RevisionKind",
-            "RevisionAnchor",
-            "RevisionDelta",
-            "PdfAnnotationType",
-            "UriKind",
-            "SummaryStrategy",
-            "ImagePreprocessingMetadata",
-            "SparseEmbedding",
-            "MultiVectorEmbedding",
-            "FormatMetadata",
-            "ExcelMetadata",
-            "EmailMetadata",
-            "PptxMetadata",
-            "ArchiveMetadata",
-            "ImageMetadata",
-            "XmlMetadata",
-            "TextMetadata",
-            "TextDirection",
-            "HeaderMetadata",
-            "LinkMetadata",
-            "LinkType",
-            "ImageMetadataType",
-            "ImageType",
-            "StructuredData",
-            "StructuredDataType",
-            "HtmlMetadata",
-            "OcrMetadata",
-            "CsvMetadata",
-            "PstMetadata",
-            "ErrorMetadata",
-            "BibtexMetadata",
-            "CitationMetadata",
-            "YearRange",
-            "FictionBookMetadata",
-            "DbfMetadata",
-            "DbfFieldInfo",
-            "JatsMetadata",
-            "ContributorRole",
-            "EpubMetadata",
-        ];
-
-        let missing: Vec<&str> = expected_components
-            .into_iter()
+        let missing: Vec<&str> = SECOND_ORDER_COMPONENTS_FROM_ISSUE_1424
+            .iter()
+            .copied()
             .filter(|name| !schemas.contains_key(*name))
             .collect();
 

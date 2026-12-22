@@ -3,6 +3,7 @@
 pub mod annotations;
 pub(crate) mod builder;
 pub mod classification;
+pub mod coordinate_frame;
 pub mod diagram;
 pub mod djot;
 pub mod document_structure;
@@ -11,6 +12,7 @@ pub mod extraction;
 pub mod form_field;
 pub mod formats;
 pub mod formula;
+pub mod geometry;
 pub mod internal;
 pub mod internal_builder;
 pub mod metadata;
@@ -28,6 +30,7 @@ pub mod uri;
 
 pub use annotations::*;
 pub use classification::{ClassificationLabel, PageClassification};
+pub use coordinate_frame::*;
 pub use djot::*;
 pub use document_structure::{
     AnnotationKind, ContentLayer, DocumentNode, DocumentRelationship, DocumentStructure, GridCell, NodeContent, NodeId,
@@ -38,6 +41,7 @@ pub use extraction::*;
 pub use form_field::{FormFieldType, PdfFormField};
 pub use formats::*;
 pub use formula::Formula;
+pub use geometry::*;
 pub use metadata::*;
 pub use ocr_elements::*;
 pub use page::*;
@@ -94,7 +98,6 @@ mod tests {
     fn test_arc_table_serialization_format() {
         let table = Table {
             cells: vec![vec!["A".to_string(), "B".to_string()]],
-            markdown: "| A | B |\n|---|---|\n".to_string(),
             page_number: 1,
             bounding_box: None,
             ..Default::default()
@@ -103,7 +106,7 @@ mod tests {
         let json = serde_json::to_value(&table).unwrap();
 
         assert_eq!(json.get("cells").unwrap()[0][0], "A");
-        assert_eq!(json.get("markdown").unwrap(), "| A | B |\n|---|---|\n");
+        assert!(json.get("markdown").is_none());
         assert_eq!(json.get("page_number").unwrap(), 1);
     }
 
@@ -114,7 +117,6 @@ mod tests {
                 vec!["X".to_string(), "Y".to_string()],
                 vec!["1".to_string(), "2".to_string()],
             ],
-            markdown: "| X | Y |\n|---|---|\n| 1 | 2 |\n".to_string(),
             page_number: 5,
             bounding_box: None,
             ..Default::default()
@@ -124,7 +126,6 @@ mod tests {
         let deserialized: Table = serde_json::from_str(&json).unwrap();
 
         assert_eq!(deserialized.cells, original.cells);
-        assert_eq!(deserialized.markdown, original.markdown);
         assert_eq!(deserialized.page_number, original.page_number);
     }
 
@@ -132,7 +133,6 @@ mod tests {
     fn test_arc_sharing_preserved_before_serialization() {
         let shared_table = Arc::new(Table {
             cells: vec![vec!["shared".to_string()]],
-            markdown: "| shared |".to_string(),
             page_number: 1,
             bounding_box: None,
             ..Default::default()
@@ -149,14 +149,12 @@ mod tests {
         let tables = vec![
             Table {
                 cells: vec![vec!["A".to_string()]],
-                markdown: "| A |".to_string(),
                 page_number: 1,
                 bounding_box: None,
                 ..Default::default()
             },
             Table {
                 cells: vec![vec!["B".to_string()]],
-                markdown: "| B |".to_string(),
                 page_number: 2,
                 bounding_box: None,
                 ..Default::default()
@@ -180,14 +178,12 @@ mod tests {
             tables: vec![
                 Arc::new(Table {
                     cells: vec![vec!["Table1".to_string()]],
-                    markdown: "| Table1 |".to_string(),
                     page_number: 3,
                     bounding_box: None,
                     ..Default::default()
                 }),
                 Arc::new(Table {
                     cells: vec![vec!["Table2".to_string()]],
-                    markdown: "| Table2 |".to_string(),
                     page_number: 3,
                     bounding_box: None,
                     ..Default::default()
@@ -202,6 +198,9 @@ mod tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         };
 
         let json = serde_json::to_string(&page).unwrap();
@@ -229,6 +228,9 @@ mod tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         };
 
         let json = serde_json::to_string(&page).unwrap();
@@ -245,7 +247,6 @@ mod tests {
     fn test_arc_sharing_loss_with_page_content() {
         let shared_table = Arc::new(Table {
             cells: vec![vec!["shared across pages".to_string()]],
-            markdown: "| shared across pages |".to_string(),
             page_number: 0,
             bounding_box: None,
             ..Default::default()
@@ -264,6 +265,9 @@ mod tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         };
 
         let page2 = PageContent {
@@ -279,6 +283,9 @@ mod tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         };
 
         assert!(Arc::ptr_eq(&page1.tables[0], &page2.tables[0]));
@@ -307,6 +314,9 @@ mod tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         };
 
         let json = serde_json::to_string(&page).unwrap();
@@ -321,7 +331,6 @@ mod tests {
     fn test_serde_vec_arc_module_behavior() {
         let table1 = Table {
             cells: vec![vec!["A".to_string()]],
-            markdown: "| A |".to_string(),
             page_number: 1,
             bounding_box: None,
             ..Default::default()
@@ -329,7 +338,6 @@ mod tests {
 
         let table2 = Table {
             cells: vec![vec!["B".to_string()]],
-            markdown: "| B |".to_string(),
             page_number: 2,
             bounding_box: None,
             ..Default::default()
@@ -366,7 +374,6 @@ mod tests {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         };
 
         let json = serde_json::to_string(&image).unwrap();
@@ -407,7 +414,6 @@ mod tests {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         };
 
         let json = serde_json::to_string(&image).unwrap();
@@ -433,6 +439,7 @@ mod tests {
         let image: ExtractedImage = serde_json::from_str(json).unwrap();
         assert_eq!(image.image_index, 5);
         assert_eq!(image.page_number, Some(2));
+        assert_eq!(image.data.as_ref(), b"Foo");
         assert!(image.bounding_box.is_none());
     }
 
@@ -462,7 +469,6 @@ mod tests {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         };
 
         let json_value = serde_json::to_value(&image).unwrap();
@@ -509,7 +515,6 @@ mod tests {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         };
 
         let cloned = image.clone();
@@ -521,38 +526,124 @@ mod tests {
     }
 
     #[test]
-    fn extracted_image_data_base64_absent_by_default() {
-        let image = ExtractedImage::default();
-        let json = serde_json::to_string(&image).unwrap();
-        assert!(
-            !json.contains("data_base64"),
-            "data_base64 must not appear when None: {json}"
-        );
+    fn extracted_image_serializes_data_as_standard_padded_base64() {
+        let image = ExtractedImage {
+            data: Bytes::from_static(&[0xFB, 0xFF]),
+            format: Cow::Borrowed("png"),
+            image_index: 0,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&image).unwrap();
+        assert_eq!(value["data"], "+/8=");
+        assert!(value.get("data_base64").is_none(), "{value}");
     }
 
     #[test]
-    fn extracted_image_data_base64_round_trips() {
-        use base64::Engine as _;
-        let raw = b"hello image";
-        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    fn extracted_image_empty_data_serializes_as_empty_string() {
+        let value = serde_json::to_value(ExtractedImage::default()).unwrap();
+        assert_eq!(value["data"], "");
+        assert!(value.get("data_base64").is_none(), "{value}");
+    }
+
+    #[test]
+    fn extracted_image_deserializes_base64_data() {
+        let json = r#"{"data":"+/8=","format":"png","image_index":0}"#;
+        let image: ExtractedImage = serde_json::from_str(json).unwrap();
+        assert_eq!(image.data.as_ref(), &[0xFB, 0xFF]);
+    }
+
+    #[test]
+    fn extracted_image_deserializes_legacy_integer_array_data() {
+        let json = r#"{"data":[251,255],"format":"png","image_index":0}"#;
+        let image: ExtractedImage = serde_json::from_str(json).unwrap();
+        assert_eq!(image.data.as_ref(), &[0xFB, 0xFF]);
+    }
+
+    #[test]
+    fn extracted_image_deserializes_empty_legacy_integer_array_data() {
+        let json = r#"{"data":[],"format":"png","image_index":0,"is_mask":false}"#;
+        let image: ExtractedImage = serde_json::from_str(json).unwrap();
+        assert!(image.data.is_empty());
+    }
+
+    #[test]
+    fn extracted_image_round_trips_base64_wire_data() {
         let image = ExtractedImage {
-            data: bytes::Bytes::from_static(raw),
-            data_base64: Some(b64.clone()),
+            data: Bytes::from_static(b"hello image"),
+            format: Cow::Borrowed("png"),
+            image_index: 2,
             ..Default::default()
         };
         let json = serde_json::to_string(&image).unwrap();
-        assert!(json.contains("data_base64"), "data_base64 must appear when Some");
         let back: ExtractedImage = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.data_base64.as_deref(), Some(b64.as_str()));
+        assert_eq!(back.data, image.data);
+        assert!(!json.contains("data_base64"));
     }
 
     #[test]
-    fn extracted_image_old_json_without_data_base64_deserializes_cleanly() {
-        let json = r#"{"data":[],"format":"png","image_index":0,"is_mask":false}"#;
-        let image: ExtractedImage = serde_json::from_str(json).unwrap();
-        assert!(
-            image.data_base64.is_none(),
-            "absent data_base64 must deserialize to None"
+    fn extracted_image_round_trips_binary_serde_data() {
+        let image = ExtractedImage {
+            data: Bytes::from_static(&[0x00, 0xFF, 0x2A]),
+            format: Cow::Borrowed("png"),
+            image_index: 1,
+            ..Default::default()
+        };
+        let encoded = rmp_serde::to_vec_named(&image).unwrap();
+        let back: ExtractedImage = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(back.data, image.data);
+    }
+
+    #[test]
+    fn extracted_image_with_ocr_result_round_trips_base64_data() {
+        let image = ExtractedImage {
+            data: Bytes::from_static(&[0x89, 0x50]),
+            format: Cow::Borrowed("png"),
+            ocr_result: Some(Box::new(ExtractedDocument {
+                content: "recognized text".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&image).unwrap();
+        assert_eq!(value["data"], "iVA=");
+        assert_eq!(value["ocr_result"]["content"], "recognized text");
+        let back: ExtractedImage = serde_json::from_value(value).unwrap();
+        assert_eq!(back.data.as_ref(), &[0x89, 0x50]);
+        assert_eq!(
+            back.ocr_result.as_ref().map(|ocr| ocr.content.as_str()),
+            Some("recognized text")
         );
+    }
+
+    #[test]
+    fn extracted_image_ignores_legacy_data_base64_property() {
+        let json = r#"{
+            "data":[251,255],
+            "data_base64":"AQID",
+            "format":"png",
+            "image_index":0
+        }"#;
+        let image: ExtractedImage = serde_json::from_str(json).unwrap();
+        assert_eq!(image.data.as_ref(), &[0xFB, 0xFF]);
+        let reserialized = serde_json::to_value(&image).unwrap();
+        assert!(reserialized.get("data_base64").is_none(), "{reserialized}");
+        assert_eq!(reserialized["data"], "+/8=");
+    }
+
+    #[test]
+    fn extracted_image_rejects_invalid_or_missing_data() {
+        for json in [
+            r#"{"format":"png","image_index":0}"#,
+            r#"{"data":null,"format":"png","image_index":0}"#,
+            r#"{"data":42,"format":"png","image_index":0}"#,
+            r#"{"data":"not base64!","format":"png","image_index":0}"#,
+            r#"{"data":[256],"format":"png","image_index":0}"#,
+            r#"{"data":[-1],"format":"png","image_index":0}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ExtractedImage>(json).is_err(),
+                "invalid image data must be rejected: {json}"
+            );
+        }
     }
 }

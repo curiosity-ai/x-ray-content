@@ -1,15 +1,23 @@
 ---
-description: >-
-  Change or diagnose Xberg's core extraction orchestration, cache semantics, extractor fallback,
-  post-processing, concurrency defaults, or format-wide quality invariants. Load for pipeline work,
-  not a single parser's syntax.
-name: extraction-pipeline-patterns
-priority: critical
+type: Playbook
+title: Extraction Pipeline Patterns
+description: "Change extraction orchestration: cache, fallback, processing and concurrency."
+paths:
+  - "crates/xberg/src/core/**"
+  - "crates/xberg/src/extraction/**"
+  - "crates/xberg/src/extractors/**"
+  - "crates/xberg/src/plugins/**"
+x-ai-rulez:
+  kind: skill
+  id: extraction-pipeline-patterns
+  metadata:
+    priority: critical
+    name: extraction-pipeline-patterns
 ---
 
 # Extraction Pipeline Patterns
 
-**Format detection → extractor routing → post-processing, across 106 formats / 140 file extensions**
+**Format detection → extractor routing → post-processing over the `FORMATS` registry**
 
 The full-registry counts are verified against published claims by
 `scripts/sync_supported_counts.py verify`. Runtime `SUPPORTED_FORMAT_COUNT` and
@@ -46,7 +54,7 @@ The full-registry counts are verified against published claims by
 - PDF: text, encrypted-document, and OCR-fallback handling under `extractors/pdf/`.
 - Images: PNG, JPEG, TIFF, WebP, HEIC, SVG, and QR under `extractors/` and `extraction/`.
 - Web: HTML, XHTML, XML, and MDX under `extractors/` and `extraction/html/`.
-- Email: EML, MSG, and PST under `extractors/` and `extraction/email.rs`.
+- Email: EML, MSG, and PST under `extractors/` and `extraction/email/`.
 - Archives: ZIP, TAR, GZIP, and 7z under `extractors/archive.rs` and `extraction/archive/`.
 - Structured: JSON, GeoJSON, YAML, TOML, CSV, DBF, SQLite, and GeoPackage under `extractors/`.
 
@@ -55,7 +63,7 @@ The full-registry counts are verified against published claims by
 - **Password-protected PDFs** — try the configured password, then the secondary list; on
   failure report `is_encrypted` in metadata rather than erroring out.
 - **OCR fallback** — a PDF page with no extractable text routes to the OCR pipeline;
-  `config.force_ocr` and `config.force_ocr_pages` force it.
+  `config.ocr_mode` (`OcrMode::Force`, `OcrMode::ForcePages`) forces it.
 - **Nested archives** — recursive with a depth limit from `SecurityLimits`.
 - **Corrupted input** — emit what parsed and attach the error location; never panic.
 
@@ -66,11 +74,16 @@ chain. A successful fallback records an `extractor-fallback` processing warning.
 ## Cache and concurrency
 
 - Extraction keys are `<cache_version_tag>-<content_hash>-<config_hash>`, never path-based.
-  The tag comes only from `CARGO_PKG_VERSION` and `CACHE_SCHEMA_VERSION` in
-  `cache/version.rs`; it is not a build fingerprint.
-- Separate binaries at the same crate and schema versions share cache entries. When behavior
-  can change without a crate version bump, bump `CACHE_SCHEMA_VERSION`. For A/B or revert
-  checks, bump the schema or disable the cache so the experiment cannot replay the control.
+  The tag hashes `CARGO_PKG_VERSION`, `CACHE_SCHEMA_VERSION`, `env!("XBERG_BUILD_ID")` and the
+  debug/release bit (`cache/version.rs`); `XBERG_BUILD_ID` is the commit SHA plus a hash of any
+  uncommitted diff (`build.rs`), so it IS a build fingerprint.
+- Two builds from different commits therefore get different entries with no schema bump needed.
+  The exception is a build that cannot reach git metadata and gets `XBERG_BUILD_ID = ""` -- a
+  crates.io/docs.rs tarball (safe: immutable source per version) or a Docker build (`.dockerignore`
+  excludes `**/.git/`, and nothing passes the `--build-arg` escape hatch). Bump
+  `CACHE_SCHEMA_VERSION` when behavior can change and those builds must not collide. For A/B or
+  revert checks, disable the cache or export distinct `XBERG_BUILD_ID` values per arm, so the
+  experiment cannot replay the control.
 - Configuration that affects output belongs in the config hash. Check the cache before
   extraction so a hit skips processing.
 - Default batch concurrency uses host CPU count capped by any detected Linux cgroup quota via
@@ -99,17 +112,12 @@ All features live in `crates/xberg/Cargo.toml`; there is no `FEATURE_MATRIX.md`.
 
 Bindings are separate crates, not features of `crates/xberg`. The one mutually-exclusive pair
 is `ort-bundled` / `ort-dynamic`. WASM excludes ORT-backed `embeddings`, but **does** carry
-`ocr-wasm`, `keywords` and `static-embeddings`. Full detail in `feature-flag-policy`.
+`ocr-wasm`, `keywords` and `static-embeddings`. Full detail in `feature-flag-conventions`.
 
 ## Critical Rules
 
-1. **Detect before routing** — never dispatch on a caller-supplied extension alone.
-2. **Post-processing is mandatory** — all results flow through `run_pipeline` / `run_pipeline_sync`.
-3. **Selection is by priority, not registration order** — the registry returns the highest `priority()` for a MIME
-   type.
-4. **Do not claim streaming** — current file extraction reads the whole input into memory.
-5. **Apply `SecurityLimits` to user content** — archive size, compression ratio, file count, nesting depth.
-6. **Fail gracefully** — malformed input returns partial content plus error context, never a panic.
+- **Detect before routing** — never dispatch on a caller-supplied extension alone.
+- **Apply `SecurityLimits` to user content** — archive size, compression ratio, file count, nesting depth.
 
 ## Verification
 

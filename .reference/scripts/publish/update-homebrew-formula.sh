@@ -31,8 +31,7 @@ echo "Updating Homebrew formula for xberg ${version} (tag ${tag})"
 
 if [[ "$dry_run" == "true" ]]; then
   echo "[dry-run] target formula: $formula"
-  echo "[dry-run] would download $github_archive once"
-  echo "[dry-run] would upload it as release asset $asset_name on $tag"
+  echo "[dry-run] would reuse release asset $asset_name on $tag, or download $github_archive once and upload it"
   echo "[dry-run] would set url to: $tarball_url and pin its sha256"
   echo "[dry-run] would drop the stale bottle DSL block (homebrew-merge-bottles re-adds a fresh one)"
   exit 0
@@ -41,12 +40,50 @@ fi
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
-echo "Fetching source tarball from ${github_archive}..."
-curl -fsSL "$github_archive" -o "${workdir}/${asset_name}"
-sha256=$(shasum -a 256 "${workdir}/${asset_name}" | awk '{print $1}')
+# A retried release can delete and recreate the tag (v1.3.10: the tag moved between a
+# cancelled run and its retry, leaving the formula pinned to the OLD archive's sha256).
+# Resolve the tag's commit before and after, and refuse to pin if it moved or if it is
+# not the commit this run checked out. ~keep
+tag_commit() { gh api "repos/xberg-io/xberg/commits/${tag}" --jq .sha; }
+commit_before="$(tag_commit)"
+[[ -n "$commit_before" ]] || {
+  echo "Could not resolve tag ${tag}" >&2
+  exit 1
+}
+checked_out="$(git rev-parse HEAD 2>/dev/null || true)"
+if [[ -n "$checked_out" && "$commit_before" != "$checked_out" ]]; then
+  echo "Tag ${tag} resolves to ${commit_before}, but this run checked out ${checked_out}" >&2
+  exit 1
+fi
 
-echo "Publishing stable source tarball as release asset ${asset_name}..."
-gh release upload "$tag" "${workdir}/${asset_name}" --repo xberg-io/xberg --clobber
+# Once published, the asset's bytes are pinned elsewhere (homebrew-core), so a retried run
+# reuses them; replacing the asset would break every pinned sha256. ~keep
+local_sha=""
+if gh release view "$tag" --repo xberg-io/xberg --json assets --jq '.assets[].name' | grep -qxF "$asset_name"; then
+  echo "Reusing existing release asset ${asset_name}"
+else
+  echo "Fetching source tarball from ${github_archive}..."
+  curl -fsSL "$github_archive" -o "${workdir}/${asset_name}"
+  local_sha=$(shasum -a 256 "${workdir}/${asset_name}" | awk '{print $1}')
+
+  echo "Publishing stable source tarball as release asset ${asset_name}..."
+  gh release upload "$tag" "${workdir}/${asset_name}" --repo xberg-io/xberg
+fi
+
+# Pin the sha256 of the asset as it now exists on the release (that is what the formula
+# url serves), not of the pre-upload download. ~keep
+mkdir "${workdir}/published"
+gh release download "$tag" --repo xberg-io/xberg --pattern "$asset_name" --dir "${workdir}/published"
+sha256=$(shasum -a 256 "${workdir}/published/${asset_name}" | awk '{print $1}')
+if [[ -n "$local_sha" && "$sha256" != "$local_sha" ]]; then
+  echo "Published asset sha256 ${sha256} differs from uploaded ${local_sha}" >&2
+  exit 1
+fi
+commit_after="$(tag_commit)"
+if [[ "$commit_after" != "$commit_before" ]]; then
+  echo "Tag ${tag} moved during the formula update (${commit_before} -> ${commit_after})" >&2
+  exit 1
+fi
 
 echo "  url:    $tarball_url"
 echo "  sha256: $sha256"
@@ -73,16 +110,8 @@ head = re.sub(r"\n{3,}", "\n\n", head)
 head = re.sub(r'^(\s*url\s+)"[^"]*"', rf'\1"{new_url}"', head, count=1, flags=re.MULTILINE)
 head = re.sub(r'^(\s*sha256\s+)"[^"]*"', rf'\1"{new_sha}"', head, count=1, flags=re.MULTILINE)
 
-required_deps = ['"libheif"']
-for dep in required_deps:
-    if f"depends_on {dep}" not in head:
-        head = re.sub(
-            r'(^(\s*)depends_on\s+"rust"\s+=>\s+:build)([ \t]*$)',
-            rf'\1\3\n\2depends_on {dep}',
-            head,
-            count=1,
-            flags=re.MULTILINE,
-        )
+# heifer decodes HEIC/HEIF/AVIF in Rust; drop the libheif dependency older formulas declared.
+head = re.sub(r'^[ \t]*depends_on\s+"libheif"[ \t]*\n', "", head, flags=re.MULTILINE)
 
 with open(formula_path, "w") as f:
     f.write(head)

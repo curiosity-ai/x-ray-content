@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
+use crate::cancellation::ExtractOptions;
 use crate::core::config::{ExtractInput, ExtractionConfig};
 use crate::error::XbergError;
 use crate::types::{Chunk, DocumentCounts, ExtractedDocument, ProcessingWarning};
@@ -75,6 +76,20 @@ pub struct SplitSegment {
 ///   `Auto` requested without the `heuristics` feature.
 /// - Any error propagated from the underlying single-document extraction.
 pub async fn split_and_extract(bytes: &[u8], config: &SplitConfig) -> Result<Vec<SplitSegment>> {
+    split_and_extract_with_options(bytes, config, &ExtractOptions::default()).await
+}
+
+/// [`split_and_extract`] with per-call [`ExtractOptions`].
+///
+/// # Errors
+///
+/// The errors of [`split_and_extract`], plus [`XbergError::Cancelled`] when `options.cancel` is cancelled.
+#[cfg_attr(alef, alef(skip))]
+pub async fn split_and_extract_with_options(
+    bytes: &[u8],
+    config: &SplitConfig,
+    options: &ExtractOptions,
+) -> Result<Vec<SplitSegment>> {
     let mime = core::mime::detect_mime_type_from_bytes(bytes)?;
     if mime != "application/pdf" {
         return Err(XbergError::UnsupportedFormat(format!(
@@ -89,7 +104,7 @@ pub async fn split_and_extract(bytes: &[u8], config: &SplitConfig) -> Result<Vec
         .extract_pages = true;
 
     let input = ExtractInput::from_bytes(bytes.to_vec(), mime, None);
-    let result = crate::extract(input, &extraction).await?;
+    let result = crate::extract_with_options(input, &extraction, options).await?;
     let doc = result
         .results
         .into_iter()
@@ -147,7 +162,7 @@ fn ranges_from_page_ranges(ranges: &[RangeInclusive<u32>], total_pages: u32) -> 
 fn auto_ranges(doc: &ExtractedDocument, total_pages: u32) -> Result<Vec<RangeInclusive<u32>>> {
     use crate::heuristics::multidoc::{MultidocThresholds, boundaries_from_extraction_result};
 
-    let boundaries = boundaries_from_extraction_result(doc, &MultidocThresholds::default());
+    let boundaries = boundaries_from_extraction_result(doc, &MultidocThresholds::default())?;
     Ok(fold_boundaries_into_ranges(&boundaries, total_pages))
 }
 
@@ -208,8 +223,8 @@ fn auto_ranges(_doc: &ExtractedDocument, _total_pages: u32) -> Result<Vec<RangeI
 /// whole-document result should be distributed across `N` segments:
 ///
 /// - **Page-attributed collections** (`tables`, `images`, `annotations`, `formulas`,
-///   `ocr_elements`, `page_classifications`, `chunks`, `elements`, `uris`,
-///   `form_fields`) are filtered to the items whose page falls in `range`, mirroring
+///   `ocr_elements`, `ocr_page_failures`, `page_classifications`, `chunks`, `elements`,
+///   `uris`, `form_fields`) are filtered to the items whose page falls in `range`, mirroring
 ///   the pre-existing `tables`/`images` behaviour. Items whose page attribution is
 ///   optional and unset (e.g. a `form_field` with `page: None`) cannot be excluded
 ///   safely, so they are included in *every* segment rather than dropped.
@@ -311,6 +326,16 @@ fn sub_document_for_range(
         // Page-attributed collections: filtered to `range`.
         images,
         pages: source.pages.is_some().then_some(pages),
+        pdf_page_coordinate_frames: source
+            .pdf_page_coordinate_frames
+            .as_ref()
+            .map(|frames| filter_by_page(frames, start, end, |frame| frame.page_number))
+            .filter(|frames| !frames.is_empty()),
+        ocr_page_coordinate_frames: source
+            .ocr_page_coordinate_frames
+            .as_ref()
+            .map(|frames| filter_by_page(frames, start, end, |frame| frame.page_number))
+            .filter(|frames| !frames.is_empty()),
         elements: source
             .elements
             .as_ref()
@@ -333,6 +358,11 @@ fn sub_document_for_range(
             .map(|items| filter_by_page(items, start, end, |item| item.page_number)),
         formulas: filter_by_optional_page(&source.formulas, start, end, |formula| formula.page),
         form_fields: filter_by_optional_page(&source.form_fields, start, end, |field| field.page),
+        ocr_page_failures: source
+            .ocr_page_failures
+            .as_ref()
+            .map(|items| filter_by_page(items, start, end, |failure| failure.page))
+            .filter(|items| !items.is_empty()),
         chunks: source
             .chunks
             .as_ref()
@@ -465,6 +495,9 @@ mod tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         }
     }
 
@@ -497,7 +530,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
-            tables: vec![table(1), table(4)],
+            tables: vec![std::sync::Arc::new(table(1)), std::sync::Arc::new(table(4))],
             images: Some(vec![image(2), image(5)]),
             pages: Some((1..=5).map(|n| page(n, &format!("page {n} text"))).collect()),
             ..Default::default()
@@ -507,9 +540,18 @@ mod tests {
     #[test]
     #[allow(clippy::reversed_empty_ranges)]
     fn page_ranges_validation_rejects_out_of_bounds() {
-        assert!(ranges_from_page_ranges(&[1..=6], 5).is_err(), "end beyond page count");
-        assert!(ranges_from_page_ranges(&[0..=2], 5).is_err(), "start below 1");
-        assert!(ranges_from_page_ranges(&[3..=2], 5).is_err(), "start after end");
+        assert!(
+            ranges_from_page_ranges(std::slice::from_ref(&(1..=6)), 5).is_err(),
+            "end beyond page count"
+        );
+        assert!(
+            ranges_from_page_ranges(std::slice::from_ref(&(0..=2)), 5).is_err(),
+            "start below 1"
+        );
+        assert!(
+            ranges_from_page_ranges(std::slice::from_ref(&(3..=2)), 5).is_err(),
+            "start after end"
+        );
         assert!(ranges_from_page_ranges(&[], 5).is_err(), "empty range list");
         assert!(ranges_from_page_ranges(&[1..=3, 4..=5], 5).is_ok());
     }
@@ -535,6 +577,20 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_carries_the_kept_text_layer_of_its_pages() {
+        let mut doc = sample_doc();
+        doc.pages.as_mut().expect("the sample has pages")[1].native_content = Some("Ref KX-204".to_string());
+
+        let segment = sub_document_for_range(&doc, &(1..=3), true, &[]);
+
+        let pages = segment.document.pages.as_ref().expect("the segment has pages");
+        assert_eq!(pages[1].page_number, 2);
+        assert_eq!(pages[1].native_content.as_deref(), Some("Ref KX-204"));
+        assert_eq!(pages[0].native_content, None);
+        assert_eq!(pages[0].content, "page 1 text");
+    }
+
+    #[test]
     fn sub_document_second_segment_covers_remaining_pages() {
         let doc = sample_doc();
         let segment = sub_document_for_range(&doc, &(4..=5), false, &[]);
@@ -549,7 +605,7 @@ mod tests {
     fn auto_ranges_single_document_yields_one_full_range() {
         let doc = sample_doc();
         let ranges = auto_ranges(&doc, 5).unwrap();
-        assert_eq!(ranges, vec![1..=5]);
+        assert_eq!(ranges, std::iter::once(1..=5).collect::<Vec<_>>());
     }
 
     #[cfg(feature = "heuristics")]
@@ -622,7 +678,7 @@ mod enrichment_preservation_tests {
     use crate::types::summary::{DocumentSummary, SummaryStrategy};
     use crate::types::translation::Translation;
     use crate::types::uri::{ExtractedUri, UriKind};
-    use crate::types::{ExtractedImage, Metadata, Table};
+    use crate::types::{ExtractedImage, Metadata, OcrPageFailure, Table};
 
     fn page(page_number: u32) -> PageContent {
         PageContent {
@@ -638,6 +694,9 @@ mod enrichment_preservation_tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         }
     }
 
@@ -691,6 +750,9 @@ mod enrichment_preservation_tests {
             subject: None,
             quad_points: None,
             marked_text: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
         }
     }
 
@@ -792,7 +854,7 @@ mod enrichment_preservation_tests {
                 ..Default::default()
             },
             extraction_method: Some(ExtractionMethod::Native),
-            tables: vec![table(1), table(6)],
+            tables: vec![std::sync::Arc::new(table(1)), std::sync::Arc::new(table(6))],
             counts: DocumentCounts {
                 pages: 6,
                 tables: 2,
@@ -906,11 +968,25 @@ mod enrichment_preservation_tests {
                     category: PiiCategory::Email,
                     strategy: RedactionStrategy::Mask,
                     replacement_token: "[REDACTED]".to_string(),
+                    country: None,
+                    identifier: None,
                 }],
                 total_redacted: 1,
             }),
             formulas: vec![formula("e=mc^2", 2), formula("a+b", 6)],
             form_fields: vec![form_field("f3", Some(3)), form_field("fnone", None)],
+            ocr_page_failures: Some(vec![
+                OcrPageFailure {
+                    page: 2,
+                    error: "backend timed out".to_string(),
+                    recovered: true,
+                },
+                OcrPageFailure {
+                    page: 5,
+                    error: "recognition failed".to_string(),
+                    recovered: false,
+                },
+            ]),
             ..Default::default()
         }
     }
@@ -1437,6 +1513,7 @@ mod enrichment_preservation_tests {
         assert_eq!(out.structured_output, Some(serde_json::json!({ "invoice_total": 42 })));
         assert_eq!(out.children.as_ref().expect("children").len(), 1);
         assert_eq!(out.processing_warnings.len(), 2);
+        assert_eq!(out.ocr_page_failures.as_ref().expect("ocr page failures").len(), 2);
         #[cfg(any(feature = "keywords-yake", feature = "keywords-rake"))]
         assert_eq!(out.extracted_keywords.as_ref().expect("keywords").len(), 1);
     }
@@ -1482,6 +1559,17 @@ mod enrichment_preservation_tests {
         assert_eq!(out.quality_score, Some(0.75));
         assert_eq!(out.summary.as_ref().expect("summary").text, "a summary");
         assert_eq!(out.processing_warnings.len(), 2);
+        assert!(!out.metadata.additional.contains_key("ocr_page_failures"));
+        assert_eq!(
+            out.ocr_page_failures,
+            Some(vec![OcrPageFailure {
+                page: 5,
+                error: "recognition failed".to_string(),
+                recovered: false,
+            }])
+        );
+        let without_failures = segment(&source, 3..=4, false);
+        assert_eq!(without_failures.document.ocr_page_failures, None);
         assert_eq!(out.entities, None);
         assert!(out.llm_usage.is_none());
     }

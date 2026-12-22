@@ -12,10 +12,10 @@
 use image::RgbImage;
 use ndarray::{Array2, Array4};
 use ort::inputs;
-use ort::session::Session;
 use ort::value::{Tensor, TensorRef};
 
 use crate::core::config::AccelerationConfig;
+use crate::fork_safety::PidSession;
 use crate::layout::error::LayoutError;
 #[cfg(not(paddle_ocr))]
 use crate::layout::model_manager::ModelManifestEntry;
@@ -63,9 +63,50 @@ const BOS_TOKEN: i64 = 1;
 const EOS_TOKEN: i64 = 2;
 const FIRST_CONTENT_TOKEN: i64 = 4;
 const MAX_SEQ_LEN: usize = 512;
-/// Break the decode when this many consecutive identical tokens appear:
-/// the model has degenerated and further steps only repeat.
+/// Reject the decode after this many consecutive identical tokens.
 const REPETITION_CUTOFF: usize = 8;
+
+/// Why a formula crop produced no answer.
+#[derive(Debug)]
+pub(crate) enum FormulaError {
+    /// The extraction was cancelled or hit its time limit while the crop was waiting or decoding.
+    Cancelled,
+    /// Model download, load or inference failed; callers degrade to the plain OCR text.
+    Failed(String),
+}
+
+impl std::fmt::Display for FormulaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("formula recognition cancelled"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for FormulaError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+/// A recognizer run that failed, or that a stop request ended between decode steps.
+#[derive(Debug)]
+pub(crate) enum RecognizeError {
+    Stopped,
+    Layout(LayoutError),
+}
+
+impl From<LayoutError> for RecognizeError {
+    fn from(error: LayoutError) -> Self {
+        Self::Layout(error)
+    }
+}
+
+/// Whether the extraction owning `token` was cancelled or ran out of time.
+fn stop_requested(token: Option<&crate::cancellation::CancellationToken>) -> bool {
+    token.is_some_and(|token| token.is_cancelled() || token.time_limit_reached())
+}
 
 /// Grayscale normalization from the upstream preprocessing, applied after
 /// min-max contrast normalization.
@@ -89,9 +130,11 @@ pub struct FormulaModelPaths {
     pub tokenizer: std::path::PathBuf,
 }
 
-/// Default cache directory. The layout model manager uses the same root.
+/// Prefer the deployment cache override, retaining the Hugging Face cache fallback.
 fn default_cache_dir() -> std::path::PathBuf {
-    hf_hub::resolve_cache_dir().join("formula-recognition")
+    std::env::var("XBERG_CACHE_DIR")
+        .map_or_else(|_| hf_hub::resolve_cache_dir(), std::path::PathBuf::from)
+        .join("formula-recognition")
 }
 
 /// The manifest for `cache manifest` / MCP model listings.
@@ -235,112 +278,352 @@ pub fn ensure_models() -> Result<FormulaModelPaths, String> {
     ensure_models_in(None)
 }
 
-/// Pool state: the loaded recognizer plus the acceleration it was built with,
-/// so a changed acceleration config rebuilds the sessions, like the layout
-/// engine's `matches_config`.
-struct PooledRecognizer {
-    recognizer: FormulaRecognizer,
-    acceleration: Option<AccelerationConfig>,
+/// What a failed model download, session build, or automatic provider run stops.
+/// A download is shared, but session failures apply only to their pool keys.
+#[derive(Debug, Clone, PartialEq)]
+enum FailureScope {
+    Models,
+    Acceleration(Option<AccelerationConfig>),
+    AutoInference(Option<AccelerationConfig>),
 }
 
-/// Process-wide recognizer pool and the failure cooldown timestamp. Lock
-/// poisoning recovers via `into_inner`: the recognizer holds no cross-call
-/// state, so a panic mid-recognition leaves nothing inconsistent behind.
-static RECOGNIZER: std::sync::Mutex<Option<PooledRecognizer>> = std::sync::Mutex::new(None);
-static LAST_INIT_FAILURE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// One cooldown entry per failure scope. In particular, keep the automatic provider failure
+/// after CPU recovery so the next crop can reuse the CPU sessions in the one-slot pool.
+static INIT_FAILURES: std::sync::Mutex<Vec<(web_time::Instant, FailureScope)>> = std::sync::Mutex::new(Vec::new());
+
+use pool::acquire_recognizer;
+
+/// Answers every crop in place of the model while set, so tests can drive the PDF routes
+/// without the model weights.
+#[cfg(test)]
+pub(crate) static STUB_RECOGNIZER: std::sync::Mutex<Option<StubRecognizer>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) type StubRecognizer = fn(&RgbImage) -> Option<String>;
+
+/// Answers the crops it recognizes, with the acceleration the call asked for, so a test can fail
+/// one provider and not another. It returns `None` for a crop it does not own, which then falls
+/// through to [`STUB_RECOGNIZER`] and the real model.
+#[cfg(test)]
+pub(crate) static STUB_ACCELERATED_RECOGNIZER: std::sync::Mutex<Option<StubAcceleratedRecognizer>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) type StubAcceleratedRecognizer =
+    fn(&RgbImage, Option<&AccelerationConfig>) -> Option<Result<Option<String>, String>>;
+
+/// Answers the model download step of the pool in place of [`ensure_models`], so a test can fail
+/// the download, or hand the pool paths that do not load, without the network or the weights.
+#[cfg(test)]
+pub(crate) type StubModels = fn() -> Result<FormulaModelPaths, String>;
+
+#[cfg(test)]
+pub(crate) static STUB_MODELS: std::sync::Mutex<Option<StubModels>> = std::sync::Mutex::new(None);
+
+/// The model files for a load: [`ensure_models`], or the test stub.
+fn models_for_load() -> Result<FormulaModelPaths, String> {
+    #[cfg(test)]
+    if let Some(stub) = *STUB_MODELS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return stub();
+    }
+    ensure_models()
+}
 
 /// Recognize one region crop with the pooled recognizer, initializing (model
 /// download included) or rebuilding it as needed. Errors are strings so
 /// callers can degrade to plain OCR text with a warning.
 ///
-/// The pool lock is held for the whole recognition; callers on an async
-/// runtime must wrap this in `spawn_blocking`.
-pub(crate) fn recognize_crop(crop: &RgbImage, accel: Option<&AccelerationConfig>) -> Result<Option<String>, String> {
+/// The recognizer is borrowed out of the process-wide pool for the decode, so
+/// the pool lock never spans inference. Callers on an async runtime must still
+/// wrap this in `spawn_blocking`.
+///
+/// `stop` is checked before the crop and before every decode step; a cancelled or timed-out
+/// extraction fails with [`FormulaError::Cancelled`] instead of decoding up to `MAX_SEQ_LEN` steps.
+pub(crate) fn recognize_crop(
+    crop: &RgbImage,
+    accel: Option<&AccelerationConfig>,
+    stop: Option<&crate::cancellation::CancellationToken>,
+) -> Result<Option<String>, FormulaError> {
+    if stop_requested(stop) {
+        return Err(FormulaError::Cancelled);
+    }
+    #[cfg(test)]
+    if let Some(stub) = *STUB_ACCELERATED_RECOGNIZER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        && let Some(answer) = stub(crop, accel)
     {
-        let last = LAST_INIT_FAILURE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(at) = *last
-            && at.elapsed() < INIT_RETRY_COOLDOWN
-        {
-            return Err("formula recognizer initialization failed recently; retry later".to_string());
-        }
+        return answer.map_err(FormulaError::Failed);
     }
-
-    let mut pool = RECOGNIZER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rebuild = match pool.as_ref() {
-        None => true,
-        Some(pooled) => pooled.acceleration.as_ref() != accel,
-    };
-    if rebuild {
-        let init = ensure_models().and_then(|paths| {
-            FormulaRecognizer::load(&paths, accel).map_err(|e| format!("formula model load failed: {e}"))
-        });
-        match init {
-            Ok(recognizer) => {
-                *pool = Some(PooledRecognizer {
-                    recognizer,
-                    acceleration: accel.cloned(),
-                });
-                *LAST_INIT_FAILURE
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-            Err(e) => {
-                *LAST_INIT_FAILURE
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
-                return Err(e);
-            }
-        }
+    #[cfg(test)]
+    if let Some(stub) = *STUB_RECOGNIZER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Ok(stub(crop));
     }
-    let pooled = pool.as_mut().expect("initialized above");
-    pooled
-        .recognizer
-        .recognize(crop)
-        .map_err(|e| format!("formula recognition failed: {e}"))
+    recognize_crop_pooled(crop, accel, stop)
 }
 
-/// Recognize a crop off the async executor: the recognizer holds a
-/// process-wide lock for the whole multi-step decode, so it must not park a
-/// runtime worker. The inline arm is unreachable today (the feature implies
-/// `tokio-runtime` and cannot be enabled on wasm32); it exists so the
-/// function stays total if either implication ever changes.
+/// [`recognize_crop`] without the test stubs: the cooldown check, then the pooled recognizer.
+fn recognize_crop_pooled(
+    crop: &RgbImage,
+    accel: Option<&AccelerationConfig>,
+    stop: Option<&crate::cancellation::CancellationToken>,
+) -> Result<Option<String>, FormulaError> {
+    recognize_crop_pooled_with(crop, accel, |recognizer, crop| {
+        recognizer.recognize(crop, &|| stop_requested(stop))
+    })
+}
+
+fn recognize_crop_pooled_with(
+    crop: &RgbImage,
+    accel: Option<&AccelerationConfig>,
+    recognize: impl FnOnce(&mut FormulaRecognizer, &RgbImage) -> Result<Option<String>, RecognizeError>,
+) -> Result<Option<String>, FormulaError> {
+    if let Some(reason) = cooldown_reason(accel) {
+        return Err(FormulaError::Failed(reason.to_owned()));
+    }
+
+    let mut lease = acquire_recognizer(accel)?;
+    recognize(lease.recognizer(), crop).map_err(|error| match error {
+        RecognizeError::Stopped => FormulaError::Cancelled,
+        RecognizeError::Layout(error) => {
+            if provider_inference_failure(&error) && uses_automatic_provider(accel) {
+                record_init_failure(FailureScope::AutoInference(accel.cloned()));
+            }
+            FormulaError::Failed(format!("formula recognition failed: {error}"))
+        }
+    })
+}
+
+fn uses_automatic_provider(accel: Option<&AccelerationConfig>) -> bool {
+    use crate::core::config::acceleration::ExecutionProviderType::Auto;
+
+    accel.is_none_or(|config| config.provider == Auto) && crate::ort_discovery::execution_provider_override().is_none()
+}
+
+fn provider_inference_failure(error: &LayoutError) -> bool {
+    let LayoutError::Ort(error) = error else {
+        return false;
+    };
+    provider_inference_status(error.code(), error.message())
+}
+
+fn provider_inference_status(code: ort::ErrorCode, message: &str) -> bool {
+    match code {
+        ort::ErrorCode::ExecutionProviderFailure | ort::ErrorCode::DeviceReset => true,
+        // ~keep ORT reports Core ML's prediction error as generic failure inside a generated provider node.
+        ort::ErrorCode::GenericFailure => message
+            .strip_prefix("Non-zero status code returned while running ")
+            .and_then(|status| status.split_once(" node. "))
+            .is_some_and(|(node, detail)| {
+                (node.starts_with("CoreML_") || node.contains("_CoreML_"))
+                    && detail.contains(" Status Message: Error executing model: ")
+            }),
+        _ => false,
+    }
+}
+
+/// An unexpired failure that stops a load with exactly this acceleration.
+fn cooldown_reason(accel: Option<&AccelerationConfig>) -> Option<&'static str> {
+    const INITIALIZATION: &str = "formula recognizer initialization failed recently; retry later";
+    INIT_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(at, _)| at.elapsed() < INIT_RETRY_COOLDOWN)
+        .find_map(|(_, scope)| match scope {
+            FailureScope::Models => Some(INITIALIZATION),
+            FailureScope::Acceleration(failed) if failed.as_ref() == accel => Some(INITIALIZATION),
+            FailureScope::AutoInference(failed) if failed.as_ref() == accel && uses_automatic_provider(accel) => {
+                Some("automatic formula provider failed recently; retry later")
+            }
+            _ => None,
+        })
+}
+
+/// A working load with `accel` proves the models are present and ends the cooldown of `accel` and
+/// of the download. It leaves the cooldown of another acceleration: a CPU load that works keeps the
+/// Core ML cooldown in place, so the next crop does not pay the failed Core ML load again. Two
+/// callers can pass the cooldown check before either loads, so the load that works can come after
+/// the load that failed, and its entry must not keep refusing the recognizer it just built.
+fn record_init_success(accel: Option<&AccelerationConfig>) {
+    INIT_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(_, scope)| match scope {
+            FailureScope::Models => false,
+            FailureScope::Acceleration(failed) => failed.as_ref() != accel,
+            FailureScope::AutoInference(_) => true,
+        });
+}
+
+/// Record the outcome of a session build with `accel`.
+fn record_session_outcome(accel: Option<&AccelerationConfig>, loaded: bool) {
+    if loaded {
+        record_init_success(accel);
+    } else {
+        record_init_failure(FailureScope::Acceleration(accel.cloned()));
+    }
+}
+
+/// Record a failure of `scope`. It replaces the entry of the same scope, leaves the other live
+/// entries and drops the expired ones. A load that works records nothing: an entry ends by expiry.
+fn record_init_failure(scope: FailureScope) {
+    let mut failures = INIT_FAILURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    failures.retain(|(at, recorded)| at.elapsed() < INIT_RETRY_COOLDOWN && *recorded != scope);
+    failures.push((web_time::Instant::now(), scope));
+}
+
+/// Recognize a crop off the async executor. Wait for the shared formula worker
+/// before entering the blocking pool so queued crops leave workers free for other
+/// tasks. Admitted work can wait for its runtime's blocking pool while its
+/// caller is live. The inline arm is unreachable today (the feature implies `tokio-runtime`
+/// and cannot be enabled on wasm32).
 ///
-/// Both callers are themselves feature-gated entry points -- the PDF layout route
-/// (`extractors::pdf`, so `pdf`) and the image route (`any(ocr, ocr-wasm)`). With
-/// `formula-recognition` alone the recognizer has no entry point at all, so without this
-/// gate the wrapper is dead code. `recognize_crop` stays live either way via
-/// `recognize_for_test`. ~keep
-#[cfg(any(feature = "pdf", feature = "ocr", feature = "ocr-wasm"))]
+/// The only caller is the PDF layout route (`extractors::pdf`, so `pdf`); the image route uses
+/// [`recognize_crop_recovering_blocking`]. Without `pdf` the wrapper is dead code, while
+/// `recognize_crop` stays live via `recognize_for_test`. ~keep
+#[cfg(feature = "pdf")]
 pub(crate) async fn recognize_crop_blocking(
     crop: RgbImage,
     accel: Option<AccelerationConfig>,
-) -> Result<Option<String>, String> {
+    stop: Option<crate::cancellation::CancellationToken>,
+) -> Result<Option<String>, FormulaError> {
+    in_formula_slot(move || recognize_crop(&crop, accel.as_ref(), stop.as_ref())).await?
+}
+
+/// [`recognize_crop_blocking`] that recovers a failure under the automatic provider on CPU.
+///
+/// The whole recognition (model load and decode) runs again on CPU, because the Core ML
+/// failure is at load for one model of the set and at the first decode for another. The result
+/// carries a processing warning when the CPU run recovered. An explicit provider never retries.
+#[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+pub(crate) async fn recognize_crop_recovering_blocking(
+    crop: RgbImage,
+    accel: Option<AccelerationConfig>,
+    stop: Option<crate::cancellation::CancellationToken>,
+) -> Result<(Option<String>, Option<crate::types::ProcessingWarning>), FormulaError> {
+    in_formula_slot(move || recognize_crop_with_cpu_retry(&crop, accel.as_ref(), stop.as_ref())).await?
+}
+
+#[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+fn recognize_crop_with_cpu_retry(
+    crop: &RgbImage,
+    accel: Option<&AccelerationConfig>,
+    stop: Option<&crate::cancellation::CancellationToken>,
+) -> Result<(Option<String>, Option<crate::types::ProcessingWarning>), FormulaError> {
+    recognize_with_cpu_retry(accel, |attempt| recognize_crop(crop, attempt, stop))
+}
+
+/// Run `recognize` with `accel` and, under the automatic provider only, once more on CPU. The
+/// `XBERG_ORT_EP` override is read here, so every caller honours it.
+#[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+fn recognize_with_cpu_retry(
+    accel: Option<&AccelerationConfig>,
+    recognize: impl FnMut(Option<&AccelerationConfig>) -> Result<Option<String>, FormulaError>,
+) -> Result<(Option<String>, Option<crate::types::ProcessingWarning>), FormulaError> {
+    use crate::ort_discovery::{CpuRetryFailure, cpu_recovery_warning, execution_provider_override};
+
+    crate::ort_discovery::run_with_auto_cpu_retry(
+        accel,
+        execution_provider_override().is_some(),
+        |error| !matches!(error, FormulaError::Cancelled),
+        recognize,
+    )
+    .map(|(latex, recovered)| {
+        let warning = recovered.map(|error| cpu_recovery_warning("formula_recognition", "formula recognition", &error));
+        (latex, warning)
+    })
+    .map_err(|failure| match failure {
+        CpuRetryFailure::Initial(error) => error,
+        CpuRetryFailure::Retried {
+            cpu: FormulaError::Cancelled,
+            ..
+        } => FormulaError::Cancelled,
+        CpuRetryFailure::Retried { initial, cpu } => {
+            FormulaError::Failed(format!("{initial}; CPU retry failed: {cpu}"))
+        }
+    })
+}
+
+/// Run `work` on the shared formula worker, off the async executor.
+#[cfg(any(feature = "pdf", feature = "ocr", feature = "ocr-wasm"))]
+async fn in_formula_slot<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, FormulaError> {
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     {
-        tokio::task::spawn_blocking(move || recognize_crop(&crop, accel.as_ref()))
+        use std::sync::{Arc, LazyLock};
+        use tokio::sync::Semaphore;
+        // One permit matches the single recognizer slot in RECOGNIZERS. ~keep
+        static SLOT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+        run_with_formula_slot(Arc::clone(&SLOT), work)
             .await
-            .map_err(|e| format!("formula recognition task failed: {e}"))?
+            .map_err(FormulaError::Failed)
     }
     #[cfg(any(not(feature = "tokio-runtime"), target_arch = "wasm32"))]
     {
-        recognize_crop(&crop, accel.as_ref())
+        Ok(work())
     }
 }
+
+#[cfg(all(
+    feature = "tokio-runtime",
+    not(target_arch = "wasm32"),
+    any(test, feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+async fn run_with_formula_slot<T: Send + 'static>(
+    slot: std::sync::Arc<tokio::sync::Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use tokio::sync::OwnedSemaphorePermit;
+
+    type Admission<W> = Arc<Mutex<Option<(OwnedSemaphorePermit, W)>>>;
+    struct Pending<W>(Admission<W>);
+
+    impl<W> Drop for Pending<W> {
+        fn drop(&mut self) {
+            let withdrawn = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(withdrawn);
+        }
+    }
+
+    let permit = slot
+        .acquire_owned()
+        .await
+        .map_err(|e| format!("formula recognition admission failed: {e}"))?;
+    let admission = Arc::new(Mutex::new(Some((permit, work))));
+    let _pending = Pending(Arc::clone(&admission));
+    tokio::task::spawn_blocking(move || {
+        // Once claimed, the actual decode holds the permit until completion. ~keep
+        let claimed = admission.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let (_permit, work) = claimed?;
+        Some(work())
+    })
+    .await
+    .map_err(|e| format!("formula recognition task failed: {e}"))?
+    .ok_or_else(|| "formula recognition admission was withdrawn".to_string())
+}
+
+#[cfg(all(test, feature = "tokio-runtime", not(target_arch = "wasm32")))]
+mod worker_tests;
+
+mod pool;
 
 /// Test-only public entry: the integration test exercises the full
 /// download-load-recognize pipeline through this.
 #[cfg_attr(alef, alef(skip))]
 pub fn recognize_for_test(crop: &RgbImage) -> Result<Option<String>, String> {
-    recognize_crop(crop, None)
+    recognize_crop(crop, None, None).map_err(|error| error.to_string())
 }
 
 /// A loaded recognizer: three ONNX sessions plus the BPE tokenizer.
 pub(crate) struct FormulaRecognizer {
-    resizer: Session,
-    encoder: Session,
-    decoder: Session,
+    resizer: PidSession,
+    encoder: PidSession,
+    decoder: PidSession,
     tokenizer: tokenizers::Tokenizer,
 }
 
@@ -371,14 +654,21 @@ impl FormulaRecognizer {
     /// Recognize the LaTeX for one formula region crop.
     ///
     /// Returns `Ok(None)` when the crop carries no ink or the model produces
-    /// no tokens.
-    pub(crate) fn recognize(&mut self, crop: &RgbImage) -> Result<Option<String>, LayoutError> {
+    /// no complete formula.
+    ///
+    /// `should_stop` is asked before every decode step; once it returns `true` the run fails with
+    /// [`RecognizeError::Stopped`].
+    pub(crate) fn recognize(
+        &mut self,
+        crop: &RgbImage,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, RecognizeError> {
         let Some(gray) = preprocess_gray(crop) else {
             return Ok(None);
         };
         let sized = self.resize_to_model_width(&gray)?;
         let context = self.encode(&sized)?;
-        let ids = self.greedy_decode(&context)?;
+        let ids = self.greedy_decode(&context, should_stop)?;
         if ids.is_empty() {
             return Ok(None);
         }
@@ -433,12 +723,12 @@ impl FormulaRecognizer {
 
     /// Greedy decode without KV cache: each step feeds the full prefix. The
     /// encoder context is passed as a zero-copy view each step.
-    fn greedy_decode(&mut self, context: &ndarray::Array3<f32>) -> Result<Vec<i64>, LayoutError> {
-        let mut out: Vec<i64> = vec![BOS_TOKEN];
-        let mut repeats = 1usize;
-
-        for _ in 0..MAX_SEQ_LEN {
-            let window = &out[out.len().saturating_sub(MAX_SEQ_LEN)..];
+    fn greedy_decode(
+        &mut self,
+        context: &ndarray::Array3<f32>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<i64>, RecognizeError> {
+        decode_tokens(should_stop, |window| {
             let len = window.len();
             let x = Array2::from_shape_vec((1, len), window.to_vec())
                 .map_err(|e| LayoutError::InvalidOutput(format!("decoder input build failed: {e}")))?;
@@ -452,22 +742,37 @@ impl FormulaRecognizer {
                 .run(inputs!["x" => x_t, "mask" => mask_t, "context" => ctx_t])
                 .map_err(LayoutError::Ort)?;
             let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(LayoutError::Ort)?;
-            let next = argmax_last_row(shape, data)? as i64;
-            if next == EOS_TOKEN {
-                break;
-            }
-            repeats = if Some(&next) == out.last() { repeats + 1 } else { 1 };
-            out.push(next);
-            if repeats >= REPETITION_CUTOFF {
-                // Degenerated output: drop the repeated tail and stop.
-                let keep = out.len() - repeats;
-                out.truncate(keep);
-                break;
-            }
-        }
-
-        Ok(out.into_iter().skip(1).filter(|&t| t >= FIRST_CONTENT_TOKEN).collect())
+            Ok(argmax_last_row(shape, data)? as i64)
+        })
     }
+}
+
+fn decode_tokens(
+    should_stop: &dyn Fn() -> bool,
+    mut next_token: impl FnMut(&[i64]) -> Result<i64, LayoutError>,
+) -> Result<Vec<i64>, RecognizeError> {
+    let mut out = vec![BOS_TOKEN];
+    let mut repeats = 1;
+
+    for _ in 0..MAX_SEQ_LEN {
+        if should_stop() {
+            return Err(RecognizeError::Stopped);
+        }
+        let window = &out[out.len().saturating_sub(MAX_SEQ_LEN)..];
+        let next = next_token(window)?;
+        if next == EOS_TOKEN {
+            return Ok(out.into_iter().skip(1).filter(|&t| t >= FIRST_CONTENT_TOKEN).collect());
+        }
+        repeats = if Some(&next) == out.last() { repeats + 1 } else { 1 };
+        if repeats >= REPETITION_CUTOFF {
+            tracing::debug!("formula decoder hit repetition cutoff; discarding unfinished prediction");
+            return Ok(Vec::new());
+        }
+        out.push(next);
+    }
+
+    tracing::debug!("formula decoder hit token limit; discarding unfinished prediction");
+    Ok(Vec::new())
 }
 
 /// A contrast-normalized, polarity-corrected, ink-cropped grayscale copy of
@@ -640,6 +945,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_cache_honors_xberg_root_and_hf_fallbacks() {
+        const EXPECTED: &str = "XBERG_FORMULA_CACHE_TEST_EXPECTED";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(default_cache_dir(), std::path::PathBuf::from(expected));
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let xberg = root.path().join("xberg");
+        let hub = root.path().join("hub");
+        let home = root.path().join("hf-home");
+        for mode in ["xberg", "hub", "home"] {
+            let expected = match mode {
+                "xberg" => xberg.clone(),
+                "hub" => hub.clone(),
+                _ => home.join("hub"),
+            }
+            .join("formula-recognition");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "formula_recognition::tests::default_cache_honors_xberg_root_and_hf_fallbacks",
+                    "--nocapture",
+                ])
+                .env(EXPECTED, &expected)
+                .env("HF_HOME", &home)
+                .env_remove("XBERG_CACHE_DIR")
+                .env_remove("HF_HUB_CACHE")
+                .env_remove("HUGGINGFACE_HUB_CACHE");
+            if mode != "home" {
+                child.env("HF_HUB_CACHE", &hub);
+            }
+            if mode == "xberg" {
+                child.env("XBERG_CACHE_DIR", &xberg);
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "mode={mode}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored;"));
+        }
+    }
+
+    #[test]
     fn pad_up_rounds_to_divisor() {
         assert_eq!(pad_up(1, 32), 32);
         assert_eq!(pad_up(32, 32), 32);
@@ -657,6 +1005,80 @@ mod tests {
     fn argmax_on_empty_output_errors_instead_of_panicking() {
         assert!(argmax_last_row(&[0], &[]).is_err());
         assert!(argmax_last_row(&[1, 4], &[0.0]).is_err());
+    }
+
+    #[test]
+    fn formula_decode_rejects_prefix_at_token_limit() {
+        let mut calls = 0;
+        let tokens = decode_tokens(&|| false, |_| {
+            calls += 1;
+            Ok(FIRST_CONTENT_TOKEN + (calls % 2) as i64)
+        })
+        .unwrap();
+        assert_eq!(calls, MAX_SEQ_LEN);
+        assert!(
+            tokens.is_empty(),
+            "an unfinished equation must not replace extracted text"
+        );
+    }
+
+    #[test]
+    fn formula_decode_rejects_prefix_before_runaway_repetition() {
+        let mut calls = 0;
+        let tokens = decode_tokens(&|| false, |_| {
+            calls += 1;
+            Ok(FIRST_CONTENT_TOKEN + i64::from(calls > 1))
+        })
+        .unwrap();
+        assert_eq!(calls, 1 + REPETITION_CUTOFF);
+        assert!(
+            tokens.is_empty(),
+            "a degenerate equation must not replace extracted text"
+        );
+    }
+
+    #[test]
+    fn formula_decode_stops_between_steps_once_asked() {
+        let mut calls = 0;
+        let stop_after_three = std::cell::Cell::new(false);
+        let result = decode_tokens(&|| stop_after_three.get(), |_| {
+            calls += 1;
+            stop_after_three.set(calls == 3);
+            Ok(FIRST_CONTENT_TOKEN + (calls % 2) as i64)
+        });
+        assert!(matches!(result, Err(RecognizeError::Stopped)));
+        assert_eq!(calls, 3, "no decode step runs after the stop request");
+    }
+
+    #[test]
+    fn a_cancelled_token_fails_the_crop_before_any_recognizer_work() {
+        let token = crate::cancellation::CancellationToken::new();
+        token.cancel();
+        let crop = RgbImage::from_pixel(32, 32, image::Rgb([255; 3]));
+        assert!(matches!(
+            recognize_crop(&crop, None, Some(&token)),
+            Err(FormulaError::Cancelled)
+        ));
+    }
+
+    #[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+    #[test]
+    fn a_cancelled_crop_is_not_retried_on_cpu() {
+        let mut attempts = 0;
+        let outcome = recognize_with_cpu_retry(None, |_| {
+            attempts += 1;
+            Err(FormulaError::Cancelled)
+        });
+        assert!(matches!(outcome, Err(FormulaError::Cancelled)));
+        assert_eq!(attempts, 1, "a stopped extraction must not start a second decode");
+    }
+
+    #[test]
+    fn formula_decode_keeps_completed_equation() {
+        let expected = [FIRST_CONTENT_TOKEN, FIRST_CONTENT_TOKEN + 1];
+        let mut next = expected.into_iter().chain([EOS_TOKEN]);
+        let tokens = decode_tokens(&|| false, |_| Ok(next.next().expect("decode must stop at EOS"))).unwrap();
+        assert_eq!(tokens, expected);
     }
 
     #[test]
@@ -768,5 +1190,258 @@ mod tests {
         // After polarity correction the majority background is light.
         let light = canvas.pixels.pixels().filter(|p| p.0[0] > 128).count();
         assert!(light * 2 > canvas.pixels.len());
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "tokio-runtime",
+    not(target_arch = "wasm32"),
+    any(feature = "ocr", feature = "ocr-wasm")
+))]
+#[path = "../../tests/support/formula_crop.rs"]
+mod formula_crop;
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::{
+        AccelerationConfig, FailureScope, FormulaModelPaths, INIT_FAILURES, STUB_MODELS, cooldown_reason,
+        recognize_crop_pooled, record_init_failure, record_session_outcome,
+    };
+    use crate::core::config::acceleration::ExecutionProviderType;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The tests share the failure record and the model stub, so each holds this lock.
+    static RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn accel(provider: ExecutionProviderType) -> Option<AccelerationConfig> {
+        Some(AccelerationConfig {
+            provider,
+            ..Default::default()
+        })
+    }
+
+    fn crop() -> image::RgbImage {
+        image::RgbImage::new(8, 8)
+    }
+
+    /// Start a test with no recorded failure and the given model stub; the guard resets both.
+    pub(super) struct Fixture {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Fixture {
+        pub(super) fn new(stub: fn() -> Result<FormulaModelPaths, String>) -> Self {
+            let guard = RECORD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            INIT_FAILURES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            *STUB_MODELS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stub);
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            INIT_FAILURES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            *STUB_MODELS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    fn init_cooling_down(accel: Option<&AccelerationConfig>) -> bool {
+        cooldown_reason(accel).is_some()
+    }
+
+    #[test]
+    fn automatic_inference_cooldown_requires_a_provider_failure() {
+        use ort::ErrorCode;
+
+        let coreml = "Non-zero status code returned while running graph_CoreML_0 node. \
+                      Name:'CoreML_0' Status Message: Error executing model: provider stopped";
+        let generic = "Non-zero status code returned while running Conv node. \
+                       Name:'Conv' Status Message: incompatible shape";
+        for (code, message, expected) in [
+            (ErrorCode::ExecutionProviderFailure, "provider failed", true),
+            (ErrorCode::DeviceReset, "reset", true),
+            (ErrorCode::GenericFailure, coreml, true),
+            (ErrorCode::GenericFailure, generic, false),
+            (ErrorCode::InvalidArgument, coreml, false),
+            (ErrorCode::ModelLoadCanceled, coreml, false),
+        ] {
+            assert_eq!(
+                super::provider_inference_status(code, message),
+                expected,
+                "{code:?}: {message}"
+            );
+        }
+        assert!(!super::provider_inference_failure(&super::LayoutError::InvalidOutput(
+            "bad tensor".into()
+        )));
+    }
+
+    static DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+    fn download_fails() -> Result<FormulaModelPaths, String> {
+        DOWNLOADS.fetch_add(1, Ordering::SeqCst);
+        Err("model download timed out".to_string())
+    }
+
+    #[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+    #[test]
+    fn a_failed_download_is_tried_once_per_window_even_with_the_cpu_retry() {
+        let _fixture = Fixture::new(download_fails);
+        DOWNLOADS.store(0, Ordering::SeqCst);
+
+        // Three regions, each with the automatic provider and its CPU retry.
+        for region in 1..=3 {
+            let outcome =
+                super::recognize_with_cpu_retry(None, |attempt| recognize_crop_pooled(&crop(), attempt, None));
+            assert!(outcome.is_err(), "region {region} cannot recognize without the models");
+        }
+        assert_eq!(
+            DOWNLOADS.load(Ordering::SeqCst),
+            1,
+            "one download attempt in the window, as without the CPU retry"
+        );
+
+        // The window ends: the next call tries the download again.
+        for (at, _) in INIT_FAILURES.lock().unwrap().iter_mut() {
+            *at = web_time::Instant::now() - super::INIT_RETRY_COOLDOWN - std::time::Duration::from_secs(1);
+        }
+        assert!(recognize_crop_pooled(&crop(), None, None).is_err());
+        assert_eq!(DOWNLOADS.load(Ordering::SeqCst), 2, "the cooldown ends");
+    }
+
+    static LOADS: AtomicUsize = AtomicUsize::new(0);
+
+    fn models_that_do_not_load() -> Result<FormulaModelPaths, String> {
+        LOADS.fetch_add(1, Ordering::SeqCst);
+        let missing = std::path::PathBuf::from("/nonexistent-formula-models");
+        Ok(FormulaModelPaths {
+            resizer: missing.join("image_resizer.onnx"),
+            encoder: missing.join("encoder.onnx"),
+            decoder: missing.join("decoder.onnx"),
+            tokenizer: missing.join("tokenizer.json"),
+        })
+    }
+
+    #[test]
+    fn a_failed_session_build_stops_only_the_acceleration_it_failed_with() {
+        let _fixture = Fixture::new(models_that_do_not_load);
+        LOADS.store(0, Ordering::SeqCst);
+        let coreml = accel(ExecutionProviderType::CoreMl);
+        let cpu = accel(ExecutionProviderType::Cpu);
+
+        let first = recognize_crop_pooled(&crop(), coreml.as_ref(), None)
+            .expect_err("the load fails")
+            .to_string();
+        assert!(first.contains("formula model load failed"), "{first}");
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1);
+
+        let again = recognize_crop_pooled(&crop(), coreml.as_ref(), None)
+            .expect_err("Core ML waits")
+            .to_string();
+        assert!(again.contains("failed recently"), "{again}");
+        assert_eq!(
+            LOADS.load(Ordering::SeqCst),
+            1,
+            "Core ML does not load again inside the window"
+        );
+
+        let retry = recognize_crop_pooled(&crop(), cpu.as_ref(), None)
+            .expect_err("the stub models do not load")
+            .to_string();
+        assert!(retry.contains("formula model load failed"), "{retry}");
+        assert_eq!(
+            LOADS.load(Ordering::SeqCst),
+            2,
+            "a CPU retry is not refused by the Core ML failure"
+        );
+
+        assert!(
+            init_cooling_down(coreml.as_ref()),
+            "the CPU attempt leaves the Core ML record in place"
+        );
+        assert!(init_cooling_down(cpu.as_ref()));
+        assert!(!init_cooling_down(None), "automatic is a different acceleration");
+    }
+
+    #[test]
+    fn a_failure_entry_replaces_only_its_own_scope() {
+        let _fixture = Fixture::new(download_fails);
+        let coreml = accel(ExecutionProviderType::CoreMl);
+        let cpu = accel(ExecutionProviderType::Cpu);
+
+        record_init_failure(FailureScope::Acceleration(coreml.clone()));
+        record_init_failure(FailureScope::Acceleration(cpu.clone()));
+        assert!(
+            init_cooling_down(coreml.as_ref()),
+            "a CPU failure does not replace the Core ML entry"
+        );
+        assert!(init_cooling_down(cpu.as_ref()));
+
+        record_init_failure(FailureScope::Models);
+        assert!(init_cooling_down(None), "a failed download stops every acceleration");
+        assert_eq!(INIT_FAILURES.lock().unwrap().len(), 3, "three scopes, one entry each");
+        record_init_failure(FailureScope::Models);
+        assert_eq!(
+            INIT_FAILURES.lock().unwrap().len(),
+            3,
+            "the same scope replaces its entry"
+        );
+    }
+
+    #[test]
+    fn a_session_that_loads_ends_only_its_own_cooldown() {
+        let _fixture = Fixture::new(download_fails);
+        let coreml = accel(ExecutionProviderType::CoreMl);
+        let cpu = accel(ExecutionProviderType::Cpu);
+        record_session_outcome(coreml.as_ref(), false);
+        record_session_outcome(cpu.as_ref(), false);
+
+        record_session_outcome(cpu.as_ref(), true);
+        assert!(
+            !init_cooling_down(cpu.as_ref()),
+            "a load that works after a load that failed ends the cooldown"
+        );
+        assert!(
+            init_cooling_down(coreml.as_ref()),
+            "a CPU success does not clear a Core ML failure"
+        );
+
+        record_session_outcome(None, false);
+        assert!(init_cooling_down(None), "a session that fails is recorded");
+        record_init_failure(FailureScope::Models);
+        record_session_outcome(coreml.as_ref(), true);
+        assert!(
+            !init_cooling_down(coreml.as_ref()),
+            "a working load proves the models are there"
+        );
+    }
+
+    #[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+    #[test]
+    #[serial_test::serial]
+    fn the_environment_override_stops_the_cpu_retry_at_the_formula_entry() {
+        let _fixture = Fixture::new(download_fails);
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("XBERG_ORT_EP", "auto");
+        }
+        let mut attempts = 0;
+        let outcome = super::recognize_with_cpu_retry(None, |_| {
+            attempts += 1;
+            Err(super::FormulaError::Failed("session failed".to_string()))
+        });
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::remove_var("XBERG_ORT_EP");
+        }
+        assert_eq!(outcome.expect_err("both fail").to_string(), "session failed");
+        assert_eq!(attempts, 1, "an override is an explicit provider: no CPU retry");
     }
 }

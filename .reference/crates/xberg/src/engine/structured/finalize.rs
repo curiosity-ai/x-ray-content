@@ -36,42 +36,97 @@ pub struct FinalizedOutput {
     pub per_batch_errors: Vec<String>,
 }
 
+/// Opt-in finalization result with strict output and a separate recovery candidate.
+pub struct FinalizationRecovery {
+    /// The unchanged validated and citation-fused finalization result.
+    pub strict: FinalizedOutput,
+    /// Merged parseable responses, explicitly NOT schema-validated or citation-fused.
+    ///
+    /// Required, cross-field and whole-document constraints may remain unsatisfied.
+    /// `None` means no response parsed; `Some(Value::Null)` represents a parsed
+    /// JSON null. A caller must explicitly decide whether to use this candidate.
+    pub unvalidated_candidate: Option<Value>,
+    /// Original responses and all validation errors in original batch order.
+    /// Pointers address their original batches, not positions in the candidate.
+    pub batches: Vec<schema::BatchValidationReport>,
+}
+
+/// The citation-fusion half of a [`merge_and_cite`] call: the extracted context
+/// a merged value is fused against, and the policy governing how.
+pub struct CitationInputs<'a> {
+    /// Extracted OCR elements used for citation fusion.
+    pub ocr_elements: &'a [Value],
+    /// Extracted element metadata used for citation fusion.
+    pub element_metadata: &'a [Value],
+    /// Whether to wrap fields in citation envelopes.
+    pub emit_citations: bool,
+    /// Minimum text-similarity score (`0.0`-`1.0`) for an OCR element to be
+    /// accepted as the source of a field value.
+    pub match_threshold: f64,
+    /// Confidence recorded on a successfully fused field.
+    pub fused_confidence: f64,
+}
+
 /// Validate and merge `raw_responses` against `schema_value`, then fuse the
-/// merged output with `ocr_elements` / `element_metadata`.
+/// merged output with the context and policy in `citation_inputs`.
 ///
 /// # Arguments
 /// * `raw_responses` - Vision-LLM JSON responses (already parsed as `serde_json::Value`)
 /// * `schema_value` - JSON Schema (Draft 2020-12) for validation
 /// * `merge_mode` - Merge strategy applied across validated batches
-/// * `ocr_elements` - Extracted OCR elements used for citation fusion
-/// * `element_metadata` - Extracted element metadata used for citation fusion
-/// * `emit_citations` - Whether to wrap fields in citation envelopes
-/// * `match_threshold` - Minimum text-similarity score (`0.0`-`1.0`) for an OCR
-///   element to be accepted as the source of a field value
-/// * `fused_confidence` - Confidence recorded on a successfully fused field
-#[allow(clippy::too_many_arguments)]
+/// * `citation_inputs` - Citation-fusion context and policy, see [`CitationInputs`]
 pub fn merge_and_cite(
     raw_responses: Vec<Value>,
     schema_value: &Value,
     merge_mode: MergeMode,
-    ocr_elements: &[Value],
-    element_metadata: &[Value],
-    emit_citations: bool,
-    match_threshold: f64,
-    fused_confidence: f64,
+    citation_inputs: CitationInputs<'_>,
 ) -> FinalizedOutput {
     let merged = schema::validate_and_merge(raw_responses, schema_value, merge_mode);
+    cite_validated(merged, citation_inputs)
+}
 
+/// Finalize strictly while also returning an explicitly unvalidated recovery candidate.
+///
+/// The `strict` result retains [`merge_and_cite`]'s outcome, validation errors and
+/// citation behavior. Parseable responses are separately aggregated using the
+/// caller's merge mode, including responses that fail schema validation. No
+/// schema is weakened, and no fields are pruned or declared independently valid.
+/// The candidate is never passed to citation fusion.
+///
+/// Candidate merging follows the existing merge modes: object merge considers
+/// object batches, array concatenation considers array batches, and take-first
+/// selects the first parseable response. JSON strings are normalized as in strict
+/// validation. Malformed strings remain in `batches` with parsing errors, but do
+/// not enter the candidate. Instance pointers remain relative to each original
+/// parsed batch; array offsets and overwritten object fields are not remapped to
+/// the merged candidate. Offline schema-reference restrictions remain enforced.
+pub fn finalize_with_recovery(
+    raw_responses: Vec<Value>,
+    schema_value: &Value,
+    merge_mode: MergeMode,
+    citation_inputs: CitationInputs<'_>,
+) -> FinalizationRecovery {
+    let schema::ValidationReport { validated, mut batches } =
+        schema::validate_and_report(raw_responses, schema_value, merge_mode);
+    let unvalidated_candidate = schema::merge_unvalidated_batches(&mut batches, merge_mode);
+    FinalizationRecovery {
+        strict: cite_validated(validated, citation_inputs),
+        unvalidated_candidate,
+        batches,
+    }
+}
+
+fn cite_validated(merged: schema::MergedOutput, citation_inputs: CitationInputs<'_>) -> FinalizedOutput {
     let CitationOutput {
         structured_output,
         structured_output_flat,
     } = citations::fuse(
         merged.merged,
-        ocr_elements,
-        element_metadata,
-        emit_citations,
-        match_threshold,
-        fused_confidence,
+        citation_inputs.ocr_elements,
+        citation_inputs.element_metadata,
+        citation_inputs.emit_citations,
+        citation_inputs.match_threshold,
+        citation_inputs.fused_confidence,
     );
 
     FinalizedOutput {
@@ -82,6 +137,10 @@ pub fn merge_and_cite(
         per_batch_errors: merged.per_batch_errors,
     }
 }
+
+#[cfg(test)]
+#[path = "finalize_recovery_tests.rs"]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -115,11 +174,13 @@ mod tests {
             vec![batch1, batch2],
             &schema,
             MergeMode::ObjectMerge,
-            &[ocr],
-            &[],
-            true,
-            MATCH_THRESHOLD,
-            FUSED_CONFIDENCE,
+            CitationInputs {
+                ocr_elements: &[ocr],
+                element_metadata: &[],
+                emit_citations: true,
+                match_threshold: MATCH_THRESHOLD,
+                fused_confidence: FUSED_CONFIDENCE,
+            },
         );
 
         assert_eq!(result.outcome, Outcome::Success);
@@ -160,11 +221,13 @@ mod tests {
             vec![batch1, batch2],
             &schema,
             MergeMode::ObjectMerge,
-            &[],
-            &[],
-            false,
-            MATCH_THRESHOLD,
-            FUSED_CONFIDENCE,
+            CitationInputs {
+                ocr_elements: &[],
+                element_metadata: &[],
+                emit_citations: false,
+                match_threshold: MATCH_THRESHOLD,
+                fused_confidence: FUSED_CONFIDENCE,
+            },
         );
 
         assert_eq!(result.outcome, Outcome::PartialSuccess);
@@ -197,11 +260,13 @@ mod tests {
             vec![batch1],
             &schema,
             MergeMode::ObjectMerge,
-            &[],
-            &[],
-            true,
-            MATCH_THRESHOLD,
-            FUSED_CONFIDENCE,
+            CitationInputs {
+                ocr_elements: &[],
+                element_metadata: &[],
+                emit_citations: true,
+                match_threshold: MATCH_THRESHOLD,
+                fused_confidence: FUSED_CONFIDENCE,
+            },
         );
 
         assert_eq!(result.outcome, Outcome::SchemaInvalid);

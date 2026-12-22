@@ -6,18 +6,66 @@
 //! items unchanged. ~keep
 
 use super::*;
+use crate::document::PdfDocument;
+use crate::rendering::ext_gstate::ExtGStateFont;
+
+/// The `/Font` entry of the named ExtGState in `resources`, if it has a usable one.
+/// Containers are read in place; only an indirect one is loaded, and only its `/Font` is parsed,
+/// so a page of thousands of states copies none of them.
+pub(crate) fn ext_g_state_font(doc: &PdfDocument, resources: &Object, dict_name: &str) -> Option<ExtGStateFont> {
+    let shared = |object: &Object| {
+        object
+            .as_reference()
+            .and_then(|reference| doc.load_object_shared(reference).ok())
+    };
+    let loaded_resources = shared(resources);
+    let resources = loaded_resources.as_deref().unwrap_or(resources);
+    let states = resources.as_dict()?.get("ExtGState")?;
+    let loaded_states = shared(states);
+    let states = loaded_states.as_deref().unwrap_or(states);
+    let state = states.as_dict()?.get(dict_name)?;
+    let loaded_state = shared(state);
+    let state = loaded_state.as_deref().unwrap_or(state).as_dict()?;
+    // Only `/Font` is read: the full state parse rebuilds `/D` on every call, which a scan that
+    // asks once per `gs` would repeat for every use of one large state. ~keep
+    let font = doc.resolve_borrowed(state.get("Font")?).ok()?;
+    crate::rendering::ext_gstate::parse_font(&font, doc)
+}
 
 impl<'doc> TextExtractor<'doc> {
     /// Execute a single operator.
     ///
     /// Updates the graphics state and extracts text as appropriate.
     pub(super) fn execute_operator(&mut self, op: Operator) -> Result<()> {
+        self.execute_operator_with_paint_restarts(op, None)
+    }
+
+    pub(crate) fn execute_operator_with_paint_restarts(
+        &mut self,
+        op: Operator,
+        mut paint_restarts: Option<&mut Vec<usize>>,
+    ) -> Result<()> {
+        // The seam of the previous `TJ` array reaches this operator only (see `PenSeam`). ~keep
+        let seam = self.pen_seam.take();
         match op {
             Operator::Tf { font, size } => {
                 let same_font = {
                     let state = self.state_stack.current();
-                    state.font_size == size && state.font_name.as_deref() == Some(font.as_str())
+                    state.font_size == size
+                        && state.font_name.as_deref() == Some(font.as_str())
+                        && self.cached_current_font.as_ref().map(Arc::as_ptr) == self.fonts.get(&font).map(Arc::as_ptr)
                 };
+                // A producer that writes `Tm /F Tf (word) Tj` for each word repeats the font at every
+                // word. After a continuing `Tm` and before any glyph, that `Tf` ends the run, so the
+                // word gap reaches the span merge as it does at a font change (#2675). ~keep
+                if same_font
+                    && self
+                        .tj_span_buffer
+                        .as_ref()
+                        .is_some_and(|buffer| buffer.ends_at_continuing_tm().is_some())
+                {
+                    self.flush_tj_span_buffer()?;
+                }
                 if !same_font {
                     // Flush Tj buffer before changing font — the buffer decodes bytes
                     // using the font set at creation time, so a font change requires a
@@ -66,6 +114,7 @@ impl<'doc> TextExtractor<'doc> {
                 // two axes swap. The added conjunct re-checks both along the
                 // run's own writing axis (ISO 32000-1 §9.4.4). ~keep
                 let cur_font_size = self.state_stack.current().font_size;
+                let severe_overlap_pt = self.merging_config.severe_overlap_threshold_pt;
                 let is_continuation = self.merging_config.merge_tm_tj_runs
                     && match self.tj_span_buffer {
                         Some(ref mut buffer)
@@ -77,17 +126,90 @@ impl<'doc> TextExtractor<'doc> {
                                 && c == buffer.start_matrix.c
                                 && d == buffer.start_matrix.d
                                 && e >= buffer.start_matrix.e
-                                && Self::advances_along_writing_axis(
+                                && Self::run_continuation_along(
                                     buffer.start_matrix,
                                     buffer.wmode,
                                     e,
                                     f,
                                     cur_font_size,
-                                ) =>
+                                    {
+                                        let axis = buffer.start_matrix.a.hypot(buffer.start_matrix.b);
+                                        if axis > 0.0 {
+                                            buffer.accumulated_width * axis
+                                        } else {
+                                            buffer.accumulated_width
+                                        }
+                                    },
+                                )
+                                .is_some()
+                                && !(self.xobject_depth == 0 && Self::tm_parts_ocr_layer_words(buffer, e))
+                                && !Self::tm_parts_words(buffer, e, cur_font_size) =>
                         {
+                            // Fixed-pitch word-gap recovery (GH#1770). This
+                            // continuation path glues consecutive Tm+Tj glyph
+                            // runs into one buffer purely on baseline/transform
+                            // geometry — no space-insertion heuristic runs here at
+                            // all, unlike the cross-span merge path in
+                            // `span_merging.rs`. A fixed-pitch form/receipt
+                            // producer that renders one glyph per Tm/Tj and marks
+                            // a word gap as a bare empty cell (no space glyph) was
+                            // therefore ALWAYS glued regardless of gap size.
+                            //
+                            // Scoped narrowly to monospace horizontal runs: a
+                            // fixed-pitch font's own space-glyph advance IS its
+                            // character-cell pitch, so a gap of at least half a
+                            // cell beyond the buffer's own accumulated advance can
+                            // only be an empty cell — no glyph, proportional or
+                            // otherwise, occupies less than its own cell in a
+                            // fixed-pitch layout. Left at wmode 0 and gated on
+                            // `is_monospace` so proportional-font Tm+Tj runs (a
+                            // separate, differently-shaped gap problem) are
+                            // untouched. ~keep
+                            // The pen's move in text space, the unit of the run's width. ~keep
+                            let advance = Self::text_space_advance(buffer.start_matrix, buffer.wmode, e, f);
+                            let raw_gap = advance - buffer.accumulated_width;
+                            let text_len = buffer.unicode.len();
+                            if buffer.wmode == 0
+                                && buffer.is_monospace
+                                && !buffer.unicode.ends_with(|c: char| c.is_whitespace())
+                                && let Some(font) = buffer.cached_font.as_ref()
+                            {
+                                let cell_pitch = (font.get_space_glyph_width() / 1000.0) * cur_font_size;
+                                if cell_pitch > 0.0 && raw_gap > cell_pitch * 0.5 {
+                                    tracing::trace!(target: LOG_TARGET,
+                                        "Fixed-pitch word gap: inserting space (gap={:.2}pt, cell_pitch={:.2}pt)",
+                                        raw_gap,
+                                        cell_pitch
+                                    );
+                                    buffer.push_inferred_space();
+                                    buffer.char_widths.push(raw_gap);
+                                }
+                            }
+
                             // Same line, same transform, LTR progression →
                             // update width to reflect actual visual extent ~keep
-                            buffer.accumulated_width = e - buffer.start_matrix.e;
+                            buffer.tm_jumps += 1;
+                            buffer.tm_gap_sum += raw_gap;
+                            buffer.mark_draw(e, f, advance);
+                            buffer.extend_to_continuing_tm(advance, text_len);
+                            // A new matrix sets the pen again: the pull-back after a ligature
+                            // no longer refers to the glyph that ends the run. ~keep
+                            buffer.ligature_tail = false;
+                            true
+                        }
+                        // A matrix that changes only the horizontal scale `a` and starts the show at
+                        // or just before the pen stretches the same word (GH#2664). The run goes on in
+                        // the new unit. ~keep
+                        Some(ref mut buffer)
+                            if (f - buffer.start_matrix.f).abs()
+                                <= ((cur_font_size * buffer.start_matrix.d).abs() * 0.5).max(0.5)
+                                && b == buffer.start_matrix.b
+                                && c == buffer.start_matrix.c
+                                && d == buffer.start_matrix.d
+                                && Self::stretched_tm_starts_at_the_pen(buffer, a, e, severe_overlap_pt) =>
+                        {
+                            Self::restate_run_under_stretched_tm(buffer, a, e);
+                            buffer.draws_ruled_out = true;
                             true
                         }
                         _ => false,
@@ -96,41 +218,38 @@ impl<'doc> TextExtractor<'doc> {
                 if !is_continuation {
                     self.flush_tj_span_buffer()?;
                 }
+                // An absolute repositioning starts a new source run, even if
+                // glyphs coalesce into one span. ~keep
+                self.span_sequence_counter += 1;
 
-                let state = self.state_stack.current_mut();
-                state.text_matrix = Matrix { a, b, c, d, e, f };
-                state.text_line_matrix = state.text_matrix;
+                self.position_pen(Matrix { a, b, c, d, e, f });
             }
             Operator::Td { tx, ty } => {
                 self.flush_tj_span_buffer()?;
-                let state = self.state_stack.current_mut();
+                self.carry_pen_seam(seam, ty);
                 // Per ISO 32000-1:2008 §9.4.2, Table 108:
                 // Tlm_new = T(tx,ty) × Tlm_old
                 // The translation is in text-line space, so it must be
                 // pre-multiplied to be scaled by the existing Tlm transform. ~keep
                 let tm = Matrix::translation(tx, ty);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
+                self.position_pen(tm.multiply(&self.state_stack.current().text_line_matrix));
             }
             Operator::TD { tx, ty } => {
                 self.flush_tj_span_buffer()?;
+                self.carry_pen_seam(seam, ty);
 
-                let state = self.state_stack.current_mut();
-                state.leading = -ty;
+                self.state_stack.current_mut().leading = -ty;
                 // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(tx,ty) × Tlm_old ~keep
                 let tm = Matrix::translation(tx, ty);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
+                self.position_pen(tm.multiply(&self.state_stack.current().text_line_matrix));
             }
             Operator::TStar => {
                 self.flush_tj_span_buffer()?;
 
                 let leading = self.state_stack.current().leading;
-                let state = self.state_stack.current_mut();
                 // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old ~keep
                 let tm = Matrix::translation(0.0, -leading);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
+                self.position_pen(tm.multiply(&self.state_stack.current().text_line_matrix));
             }
 
             Operator::Tj { text } => {
@@ -148,6 +267,7 @@ impl<'doc> TextExtractor<'doc> {
                 // advance only) cases. ~keep
                 let (current_at, already_emitted) = self.peek_current_actual_text();
                 if let Some(actual_text) = current_at {
+                    let measure_replacement = !actual_text.trim().is_empty();
                     if already_emitted {
                         // Subsequent show-text inside the same MC scope:
                         // glyphs are already covered by the one replacement
@@ -155,8 +275,8 @@ impl<'doc> TextExtractor<'doc> {
                         // any later, OUTER-scope show-text lands correctly,
                         // but emit nothing. ~keep
                         let w = self.advance_position_for_string(&text, true)?;
-                        if let Some(ref mut buffer) = self.tj_span_buffer {
-                            buffer.accumulated_width += w;
+                        if measure_replacement && let Some(ref mut buffer) = self.tj_span_buffer {
+                            buffer.add_width(w);
                         }
                     } else {
                         tracing::trace!(target: LOG_TARGET, "Tj operator: emitting MC-scope ActualText '{}'", actual_text);
@@ -166,14 +286,15 @@ impl<'doc> TextExtractor<'doc> {
                             // Unicode directly into the buffer, bypassing
                             // font character mapping. ~keep
                             if self.tj_span_buffer.is_none() {
-                                self.tj_span_buffer = Some(TjBuffer::new(
+                                self.tj_span_buffer = Some(TjBuffer::new_with_provenance_cache(
                                     self.state_stack.current(),
                                     self.current_mcid,
                                     self.cached_current_font.clone(),
+                                    &self.font_provenance_cache,
                                 ));
                             }
                             if let Some(ref mut buffer) = self.tj_span_buffer {
-                                buffer.unicode.push_str(&actual_text);
+                                buffer.push_actual_text(&actual_text);
                             }
                         } else {
                             // Character mode: show_text maps through font, but ActualText
@@ -182,8 +303,8 @@ impl<'doc> TextExtractor<'doc> {
                         }
                         // Advance position for the original text (to maintain layout) ~keep
                         let w = self.advance_position_for_string(&text, true)?;
-                        if let Some(ref mut buffer) = self.tj_span_buffer {
-                            buffer.accumulated_width += w;
+                        if measure_replacement && let Some(ref mut buffer) = self.tj_span_buffer {
+                            buffer.add_width(w);
                         }
                     }
                 } else {
@@ -193,10 +314,11 @@ impl<'doc> TextExtractor<'doc> {
                         // "text strings are as long as possible" ~keep
 
                         if self.tj_span_buffer.is_none() {
-                            self.tj_span_buffer = Some(TjBuffer::new(
+                            self.tj_span_buffer = Some(TjBuffer::new_with_provenance_cache(
                                 self.state_stack.current(),
                                 self.current_mcid,
                                 self.cached_current_font.clone(),
+                                &self.font_provenance_cache,
                             ));
                         }
 
@@ -205,6 +327,7 @@ impl<'doc> TextExtractor<'doc> {
                         self.show_text(&text, true)?;
                     }
                 }
+                self.note_tj_end(&text);
             }
             Operator::TJ { array } => {
                 // Note: We do NOT skip /Artifact content here.
@@ -220,6 +343,13 @@ impl<'doc> TextExtractor<'doc> {
                 // subsequent show-text operators inside the same scope. ~keep
                 let (current_at, already_emitted) = self.peek_current_actual_text();
                 if let Some(actual_text) = current_at {
+                    self.tj_pull_carry = None;
+                    // The replacement span, built before the array advances so that the width of the
+                    // glyphs it replaces lands on it and the gap after it is measured from its end. ~keep
+                    // A whitespace replacement is a separator. Advance the pen without
+                    // turning the covered glyphs into a wide separator span. ~keep
+                    let measure_replacement = !actual_text.trim().is_empty();
+                    let mut replacement = None;
                     if !already_emitted {
                         tracing::trace!(target: LOG_TARGET,
                             "TJ operator: emitting MC-scope ActualText '{}' (replacing {} elements)",
@@ -228,13 +358,14 @@ impl<'doc> TextExtractor<'doc> {
                         );
                         self.mark_actual_text_emitted();
                         if self.extract_spans {
-                            let mut buffer = TjBuffer::new(
+                            let mut buffer = TjBuffer::new_with_provenance_cache(
                                 self.state_stack.current(),
                                 self.current_mcid,
                                 self.cached_current_font.clone(),
+                                &self.font_provenance_cache,
                             );
-                            buffer.unicode.push_str(&actual_text);
-                            self.flush_tj_buffer(buffer)?;
+                            buffer.push_actual_text(&actual_text);
+                            replacement = Some(buffer);
                         } else {
                             self.show_text(actual_text.as_bytes(), true)?;
                         }
@@ -246,14 +377,34 @@ impl<'doc> TextExtractor<'doc> {
                             TextElement::String(s) => {
                                 let repair_zero_widths = !Self::has_following_tj_displacement(&array, index);
                                 let w = self.advance_position_for_string(s, repair_zero_widths)?;
-                                if let Some(ref mut buffer) = self.tj_span_buffer {
-                                    buffer.accumulated_width += w;
+                                if measure_replacement
+                                    && let Some(buffer) = replacement.as_mut().or(self.tj_span_buffer.as_mut())
+                                {
+                                    buffer.add_width(w);
                                 }
                             }
                             TextElement::Offset(offset) => {
                                 self.advance_position_for_offset(*offset)?;
+                                let state = self.state_stack.current();
+                                let scale = if state.text_wmode == 0 {
+                                    state.horizontal_scaling / 100.0
+                                } else {
+                                    1.0
+                                };
+                                let advance = -offset / 1000.0 * state.font_size * scale;
+                                if measure_replacement
+                                    && let Some(buffer) = replacement.as_mut().or(self.tj_span_buffer.as_mut())
+                                {
+                                    buffer.add_width(advance);
+                                }
                             }
                         }
+                    }
+                    if let Some(buffer) = replacement {
+                        // Left open like the Tj path leaves its run, so a later array in the same
+                        // scope adds its width here instead of to an unrelated buffer. ~keep
+                        self.flush_tj_span_buffer()?;
+                        self.tj_span_buffer = Some(buffer);
                     }
                 } else {
                     if self.extract_spans {
@@ -261,8 +412,13 @@ impl<'doc> TextExtractor<'doc> {
                         // Per PDF Spec ISO 32000-1:2008, Section 9.4.4 NOTE 6:
                         // "text strings are as long as possible"
                         // This creates one span per logical text unit instead of fragmenting ~keep
-                        self.process_tj_array(&array)?;
+                        let continues_pen = seam == Some(PenSeam::ContinuesPen);
+                        let word_boundary_flushed = self.process_tj_array(&array, continues_pen)?;
+                        if word_boundary_flushed && self.current_font_gives_widths() {
+                            self.pen_seam = Some(PenSeam::TjArrayEnd);
+                        }
                     } else {
+                        let pull = self.tj_compensated_pull(&array);
                         for (index, element) in array.iter().enumerate() {
                             match element {
                                 TextElement::String(s) => {
@@ -273,6 +429,11 @@ impl<'doc> TextExtractor<'doc> {
                                     // Adjust text position by offset (in thousandths of em) ~keep
                                     let state = self.state_stack.current();
                                     let tx = -offset / 1000.0 * state.font_size * state.horizontal_scaling / 100.0;
+                                    if tx != 0.0
+                                        && let Some(restarts) = paint_restarts.as_deref_mut()
+                                    {
+                                        restarts.push(self.chars.len());
+                                    }
 
                                     // HEURISTIC: Insert space character for significant negative offsets
                                     //
@@ -290,16 +451,16 @@ impl<'doc> TextExtractor<'doc> {
                                     // Fallback: static threshold if font unavailable or adaptive disabled.
                                     // ~keep
                                     let threshold = self.calculate_adaptive_tj_threshold();
-                                    if *offset < threshold {
+                                    let gap = Self::tj_offset_glyph_gap(&array, index, *offset, pull);
+                                    if gap < threshold && !self.is_monospace_letter_spacing(&array, index, gap) {
                                         let text_matrix = state.text_matrix;
                                         let ctm = state.ctm;
                                         let font_name = state.font_name.clone();
                                         let font_size = state.font_size;
                                         let fill_color_rgb = state.fill_color_rgb;
+                                        let white = super::paints_invisible_text(state);
 
-                                        let combined = ctm.multiply(&text_matrix);
-                                        let effective_font_size =
-                                            font_size * (combined.d * combined.d + combined.b * combined.b).sqrt();
+                                        let effective_font_size = font_size * Matrix::text_scales(&text_matrix, &ctm).1;
 
                                         let font = font_name.as_ref().and_then(|name| self.fonts.get(name));
                                         let font_weight = if let Some(font) = font {
@@ -327,7 +488,7 @@ impl<'doc> TextExtractor<'doc> {
                                         let space_char = TextChar {
                                             char: ' ',
                                             bbox: Rect::new(pos.x, pos.y, tx.abs(), effective_font_size),
-                                            font_name: font_name_str,
+                                            font_name: font_name_str.into(),
                                             font_size: effective_font_size,
                                             font_weight,
                                             color: Color::new(r, g, b),
@@ -350,8 +511,12 @@ impl<'doc> TextExtractor<'doc> {
                                                 final_matrix.f,
                                             ]),
                                         };
-                                        if !self.is_content_suppressed() {
-                                            self.chars.push(space_char);
+                                        let unpainted_white = white
+                                            && self.char_drop_regions().is_some_and(|painted| {
+                                                !painted.iter().any(|region| region.intersects(&space_char.bbox))
+                                            });
+                                        if !unpainted_white {
+                                            self.push_char(space_char);
                                         }
                                     }
 
@@ -366,6 +531,7 @@ impl<'doc> TextExtractor<'doc> {
                         }
                     }
                 }
+                self.note_show_end(adaptive_spacing::tj_ends_with_glyph(&array));
             }
             Operator::Quote { text } => {
                 // ' operator: Move to next line (T*) and show text (Tj) ~keep
@@ -373,25 +539,23 @@ impl<'doc> TextExtractor<'doc> {
                 self.flush_tj_span_buffer()?;
 
                 let leading = self.state_stack.current().leading;
-                {
-                    let state = self.state_stack.current_mut();
-                    let tm = Matrix::translation(0.0, -leading);
-                    state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                    state.text_matrix = state.text_line_matrix;
-                }
+                let tm = Matrix::translation(0.0, -leading);
+                self.position_pen(tm.multiply(&self.state_stack.current().text_line_matrix));
 
                 if self.extract_spans {
                     if self.tj_span_buffer.is_none() {
-                        self.tj_span_buffer = Some(TjBuffer::new(
+                        self.tj_span_buffer = Some(TjBuffer::new_with_provenance_cache(
                             self.state_stack.current(),
                             self.current_mcid,
                             self.cached_current_font.clone(),
+                            &self.font_provenance_cache,
                         ));
                     }
                     self.append_and_advance(&text)?;
                 } else {
                     self.show_text(&text, true)?;
                 }
+                self.note_tj_end(&text);
             }
             Operator::DoubleQuote {
                 word_space,
@@ -406,24 +570,25 @@ impl<'doc> TextExtractor<'doc> {
                     let state = self.state_stack.current_mut();
                     state.word_space = word_space;
                     state.char_space = char_space;
-                    let leading = state.leading;
-                    let tm = Matrix::translation(0.0, -leading);
-                    state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                    state.text_matrix = state.text_line_matrix;
                 }
+                let leading = self.state_stack.current().leading;
+                let tm = Matrix::translation(0.0, -leading);
+                self.position_pen(tm.multiply(&self.state_stack.current().text_line_matrix));
 
                 if self.extract_spans {
                     if self.tj_span_buffer.is_none() {
-                        self.tj_span_buffer = Some(TjBuffer::new(
+                        self.tj_span_buffer = Some(TjBuffer::new_with_provenance_cache(
                             self.state_stack.current(),
                             self.current_mcid,
                             self.cached_current_font.clone(),
+                            &self.font_provenance_cache,
                         ));
                     }
                     self.append_and_advance(&text)?;
                 } else {
                     self.show_text(&text, true)?;
                 }
+                self.note_tj_end(&text);
             }
 
             Operator::Tc { char_space } => {
@@ -458,14 +623,8 @@ impl<'doc> TextExtractor<'doc> {
             Operator::RestoreState => {
                 self.flush_tj_span_buffer()?;
                 self.state_stack.restore();
-                let current_font = self
-                    .state_stack
-                    .current()
-                    .font_name
-                    .as_ref()
-                    .and_then(|name| self.fonts.get(name))
-                    .cloned();
-                self.set_cached_current_font(current_font);
+                self.forget_drawn_end();
+                self.restore_cached_current_font();
                 if !self.excluded_inks.is_empty() {
                     let cs = self.state_stack.current().fill_color_space.clone();
                     self.inside_excluded_ink = self.is_excluded_ink_color_space(&cs);
@@ -494,12 +653,18 @@ impl<'doc> TextExtractor<'doc> {
                 let new_ctm = Matrix { a, b, c, d, e, f };
                 // PDF spec ISO 32000-1:2008 §8.3.4: cm concatenates as M_cm × CTM ~keep
                 state.ctm = new_ctm.multiply(&state.ctm);
+                self.forget_drawn_end();
             }
 
             Operator::SetFillRgb { r, g, b } => {
                 // rg operator implicitly sets DeviceRGB — a process color. ~keep
                 self.inside_excluded_ink = false;
-                self.state_stack.current_mut().fill_color_rgb = (r, g, b);
+                let state = self.state_stack.current_mut();
+                if state.fill_color_space != "DeviceRGB" {
+                    state.fill_color_space.clear();
+                    state.fill_color_space.push_str("DeviceRGB");
+                }
+                state.fill_color_rgb = (r, g, b);
             }
             Operator::SetStrokeRgb { r, g, b } => {
                 self.state_stack.current_mut().stroke_color_rgb = (r, g, b);
@@ -508,7 +673,12 @@ impl<'doc> TextExtractor<'doc> {
                 // g operator implicitly sets DeviceGray — a process color,
                 // so clear any active ink exclusion. ~keep
                 self.inside_excluded_ink = false;
-                self.state_stack.current_mut().fill_color_rgb = (gray, gray, gray);
+                let state = self.state_stack.current_mut();
+                if state.fill_color_space != "DeviceGray" {
+                    state.fill_color_space.clear();
+                    state.fill_color_space.push_str("DeviceGray");
+                }
+                state.fill_color_rgb = (gray, gray, gray);
             }
             Operator::SetStrokeGray { gray } => {
                 self.state_stack.current_mut().stroke_color_rgb = (gray, gray, gray);
@@ -517,6 +687,10 @@ impl<'doc> TextExtractor<'doc> {
                 // k operator implicitly sets DeviceCMYK — a process color. ~keep
                 self.inside_excluded_ink = false;
                 let state = self.state_stack.current_mut();
+                if state.fill_color_space != "DeviceCMYK" {
+                    state.fill_color_space.clear();
+                    state.fill_color_space.push_str("DeviceCMYK");
+                }
                 state.fill_color_cmyk = Some((c, m, y, k));
                 state.fill_color_rgb = cmyk_to_rgb(c, m, y, k);
             }
@@ -545,332 +719,13 @@ impl<'doc> TextExtractor<'doc> {
                 state.stroke_color_rgb = (0.0, 0.0, 0.0);
                 state.stroke_color_cmyk = None;
             }
-            Operator::SetFillColor { components } => {
-                let state = self.state_stack.current_mut();
-                match state.fill_color_space.as_str() {
-                    "DeviceGray" | "CalGray" if components.len() == 1 => {
-                        let gray = components[0];
-                        state.fill_color_rgb = (gray, gray, gray);
-                    }
-                    "DeviceRGB" | "CalRGB" if components.len() == 3 => {
-                        state.fill_color_rgb = (components[0], components[1], components[2]);
-                    }
-                    "Lab" if components.len() == 3 => {
-                        // CIE L*a*b* color space
-                        // For now, treat as RGB (proper conversion requires whitepoint)
-                        // L* is lightness (0-100), a* and b* are color opponents
-                        // Simplified conversion: normalize and treat as RGB ~keep
-                        let l = components[0] / 100.0;
-                        state.fill_color_rgb = (l, l, l);
-                        tracing::trace!(target: LOG_TARGET,
-                            "Lab color space simplified to grayscale (full conversion not yet implemented)"
-                        );
-                    }
-                    "DeviceCMYK" if components.len() == 4 => {
-                        state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
-                        state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                    }
-                    "ICCBased" => {
-                        // ICC profile-based color space
-                        // For now, assume RGB and use components directly ~keep
-                        if components.len() == 3 {
-                            state.fill_color_rgb = (components[0], components[1], components[2]);
-                        } else if components.len() == 1 {
-                            let gray = components[0];
-                            state.fill_color_rgb = (gray, gray, gray);
-                        } else if components.len() == 4 {
-                            state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
-                            state.fill_color_rgb =
-                                cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                        }
-                        tracing::trace!(target: LOG_TARGET, "ICCBased color space using simplified conversion (ICC profile not processed)");
-                    }
-                    "Separation" if components.len() == 1 => {
-                        // Separation color space (spot color)
-                        // Component is tint value (0.0 = no ink, 1.0 = full ink)
-                        // For now, treat as grayscale ~keep
-                        let tint = components[0];
-                        let gray = 1.0 - tint; // Inverted (0 tint = white, 1 tint = black) ~keep
-                        state.fill_color_rgb = (gray, gray, gray);
-                        tracing::trace!(target: LOG_TARGET, "Separation color space simplified to grayscale");
-                    }
-                    "DeviceN" if !components.is_empty() => {
-                        // DeviceN color space (multiple colorants)
-                        // For now, use simplified conversion ~keep
-                        if components.len() == 4 {
-                            state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
-                            state.fill_color_rgb =
-                                cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                        } else {
-                            let gray = 1.0 - components[0];
-                            state.fill_color_rgb = (gray, gray, gray);
-                        }
-                        tracing::trace!(target: LOG_TARGET, "DeviceN color space using simplified conversion");
-                    }
-                    _ => {
-                        // Named color space reference (e.g. "Cs1") or unknown —
-                        // fall back by component count to avoid warn spam. ~keep
-                        match components.len() {
-                            1 => {
-                                let gray = components[0];
-                                state.fill_color_rgb = (gray, gray, gray);
-                            }
-                            3 => {
-                                state.fill_color_rgb = (components[0], components[1], components[2]);
-                            }
-                            4 => {
-                                state.fill_color_cmyk =
-                                    Some((components[0], components[1], components[2], components[3]));
-                                state.fill_color_rgb =
-                                    cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                            }
-                            _ => {}
-                        }
-                        tracing::trace!(target: LOG_TARGET,
-                            "Unknown fill color space {:?} with {} components; \
-                             applied component-count fallback",
-                            state.fill_color_space,
-                            components.len()
-                        );
-                    }
-                }
-            }
-            Operator::SetStrokeColor { components } => {
-                let state = self.state_stack.current_mut();
-                match state.stroke_color_space.as_str() {
-                    "DeviceGray" | "CalGray" if components.len() == 1 => {
-                        let gray = components[0];
-                        state.stroke_color_rgb = (gray, gray, gray);
-                    }
-                    "DeviceRGB" | "CalRGB" if components.len() == 3 => {
-                        state.stroke_color_rgb = (components[0], components[1], components[2]);
-                    }
-                    "Lab" if components.len() == 3 => {
-                        let l = components[0] / 100.0;
-                        state.stroke_color_rgb = (l, l, l);
-                        tracing::trace!(target: LOG_TARGET, "Lab stroke color space simplified to grayscale");
-                    }
-                    "DeviceCMYK" if components.len() == 4 => {
-                        state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
-                        state.stroke_color_rgb =
-                            cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                    }
-                    "ICCBased" => {
-                        if components.len() == 3 {
-                            state.stroke_color_rgb = (components[0], components[1], components[2]);
-                        } else if components.len() == 1 {
-                            let gray = components[0];
-                            state.stroke_color_rgb = (gray, gray, gray);
-                        } else if components.len() == 4 {
-                            state.stroke_color_cmyk =
-                                Some((components[0], components[1], components[2], components[3]));
-                            state.stroke_color_rgb =
-                                cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                        }
-                        tracing::trace!(target: LOG_TARGET, "ICCBased stroke color using simplified conversion");
-                    }
-                    "Separation" if components.len() == 1 => {
-                        let tint = components[0];
-                        let gray = 1.0 - tint;
-                        state.stroke_color_rgb = (gray, gray, gray);
-                        tracing::trace!(target: LOG_TARGET, "Separation stroke color simplified to grayscale");
-                    }
-                    "DeviceN" if !components.is_empty() => {
-                        if components.len() == 4 {
-                            state.stroke_color_cmyk =
-                                Some((components[0], components[1], components[2], components[3]));
-                            state.stroke_color_rgb =
-                                cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                        } else {
-                            let gray = 1.0 - components[0];
-                            state.stroke_color_rgb = (gray, gray, gray);
-                        }
-                        tracing::trace!(target: LOG_TARGET, "DeviceN stroke color using simplified conversion");
-                    }
-                    _ => {
-                        match components.len() {
-                            1 => {
-                                let gray = components[0];
-                                state.stroke_color_rgb = (gray, gray, gray);
-                            }
-                            3 => {
-                                state.stroke_color_rgb = (components[0], components[1], components[2]);
-                            }
-                            4 => {
-                                state.stroke_color_cmyk =
-                                    Some((components[0], components[1], components[2], components[3]));
-                                state.stroke_color_rgb =
-                                    cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                            }
-                            _ => {}
-                        }
-                        tracing::trace!(target: LOG_TARGET,
-                            "Unknown stroke color space {:?} with {} components; \
-                             applied component-count fallback",
-                            state.stroke_color_space,
-                            components.len()
-                        );
-                    }
-                }
-            }
+            Operator::SetFillColor { components } => self.apply_set_fill_color(&components),
+            Operator::SetStrokeColor { components } => self.apply_set_stroke_color(&components),
             Operator::SetFillColorN { components, name } => {
-                if name.is_some() {
-                    // Pattern color space - for now, just log and ignore ~keep
-                    tracing::trace!(target: LOG_TARGET, "Pattern fill color not yet supported: {:?}", name);
-                } else {
-                    let state = self.state_stack.current_mut();
-                    match state.fill_color_space.as_str() {
-                        "DeviceGray" | "CalGray" if components.len() == 1 => {
-                            let gray = components[0];
-                            state.fill_color_rgb = (gray, gray, gray);
-                        }
-                        "DeviceRGB" | "CalRGB" if components.len() == 3 => {
-                            state.fill_color_rgb = (components[0], components[1], components[2]);
-                        }
-                        "Lab" if components.len() == 3 => {
-                            let l = components[0] / 100.0;
-                            state.fill_color_rgb = (l, l, l);
-                        }
-                        "DeviceCMYK" if components.len() == 4 => {
-                            state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
-                            state.fill_color_rgb =
-                                cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                        }
-                        "ICCBased" => {
-                            if components.len() == 3 {
-                                state.fill_color_rgb = (components[0], components[1], components[2]);
-                            } else if components.len() == 1 {
-                                let gray = components[0];
-                                state.fill_color_rgb = (gray, gray, gray);
-                            } else if components.len() == 4 {
-                                state.fill_color_cmyk =
-                                    Some((components[0], components[1], components[2], components[3]));
-                                state.fill_color_rgb =
-                                    cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                            }
-                        }
-                        "Separation" if components.len() == 1 => {
-                            let tint = components[0];
-                            let gray = 1.0 - tint;
-                            state.fill_color_rgb = (gray, gray, gray);
-                        }
-                        "DeviceN" if !components.is_empty() => {
-                            if components.len() == 4 {
-                                state.fill_color_cmyk =
-                                    Some((components[0], components[1], components[2], components[3]));
-                                state.fill_color_rgb =
-                                    cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                            } else {
-                                let gray = 1.0 - components[0];
-                                state.fill_color_rgb = (gray, gray, gray);
-                            }
-                        }
-                        _ => {
-                            match components.len() {
-                                1 => {
-                                    let gray = components[0];
-                                    state.fill_color_rgb = (gray, gray, gray);
-                                }
-                                3 => {
-                                    state.fill_color_rgb = (components[0], components[1], components[2]);
-                                }
-                                4 => {
-                                    state.fill_color_cmyk =
-                                        Some((components[0], components[1], components[2], components[3]));
-                                    state.fill_color_rgb =
-                                        cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                                }
-                                _ => {}
-                            }
-                            tracing::trace!(target: LOG_TARGET,
-                                "Unknown fill color space {:?} with {} components; \
-                                 applied component-count fallback",
-                                state.fill_color_space,
-                                components.len()
-                            );
-                        }
-                    }
-                }
+                self.apply_set_fill_color_n(&components, name.as_deref().map(String::as_str))
             }
             Operator::SetStrokeColorN { components, name } => {
-                if name.is_some() {
-                    // Pattern color space - for now, just log and ignore ~keep
-                    tracing::trace!(target: LOG_TARGET, "Pattern stroke color not yet supported: {:?}", name);
-                } else {
-                    let state = self.state_stack.current_mut();
-                    match state.stroke_color_space.as_str() {
-                        "DeviceGray" | "CalGray" if components.len() == 1 => {
-                            let gray = components[0];
-                            state.stroke_color_rgb = (gray, gray, gray);
-                        }
-                        "DeviceRGB" | "CalRGB" if components.len() == 3 => {
-                            state.stroke_color_rgb = (components[0], components[1], components[2]);
-                        }
-                        "Lab" if components.len() == 3 => {
-                            let l = components[0] / 100.0;
-                            state.stroke_color_rgb = (l, l, l);
-                        }
-                        "DeviceCMYK" if components.len() == 4 => {
-                            state.stroke_color_cmyk =
-                                Some((components[0], components[1], components[2], components[3]));
-                            state.stroke_color_rgb =
-                                cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                        }
-                        "ICCBased" => {
-                            if components.len() == 3 {
-                                state.stroke_color_rgb = (components[0], components[1], components[2]);
-                            } else if components.len() == 1 {
-                                let gray = components[0];
-                                state.stroke_color_rgb = (gray, gray, gray);
-                            } else if components.len() == 4 {
-                                state.stroke_color_cmyk =
-                                    Some((components[0], components[1], components[2], components[3]));
-                                state.stroke_color_rgb =
-                                    cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                            }
-                        }
-                        "Separation" if components.len() == 1 => {
-                            let tint = components[0];
-                            let gray = 1.0 - tint;
-                            state.stroke_color_rgb = (gray, gray, gray);
-                        }
-                        "DeviceN" if !components.is_empty() => {
-                            if components.len() == 4 {
-                                state.stroke_color_cmyk =
-                                    Some((components[0], components[1], components[2], components[3]));
-                                state.stroke_color_rgb =
-                                    cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                            } else {
-                                let gray = 1.0 - components[0];
-                                state.stroke_color_rgb = (gray, gray, gray);
-                            }
-                        }
-                        _ => {
-                            match components.len() {
-                                1 => {
-                                    let gray = components[0];
-                                    state.stroke_color_rgb = (gray, gray, gray);
-                                }
-                                3 => {
-                                    state.stroke_color_rgb = (components[0], components[1], components[2]);
-                                }
-                                4 => {
-                                    state.stroke_color_cmyk =
-                                        Some((components[0], components[1], components[2], components[3]));
-                                    state.stroke_color_rgb =
-                                        cmyk_to_rgb(components[0], components[1], components[2], components[3]);
-                                }
-                                _ => {}
-                            }
-                            tracing::trace!(target: LOG_TARGET,
-                                "Unknown stroke color space {:?} with {} components; \
-                                 applied component-count fallback",
-                                state.stroke_color_space,
-                                components.len()
-                            );
-                        }
-                    }
-                }
+                self.apply_set_stroke_color_n(&components, name.as_deref().map(String::as_str))
             }
 
             Operator::SetLineCap { cap_style } => {
@@ -889,23 +744,36 @@ impl<'doc> TextExtractor<'doc> {
                 self.state_stack.current_mut().flatness = tolerance;
             }
             Operator::SetExtGState { dict_name } => {
-                // ExtGState operator - set graphics state from resource dictionary
-                // PDF Spec: ISO 32000-1:2008, Section 8.4.5
-                //
-                // This operator references an ExtGState dictionary in the page resources
-                // that contains transparency, blend modes, and other graphics state parameters.
-                //
-                // For now, we log the usage. Full implementation would require:
-                // 1. Access to page resources (/ExtGState dictionary)
-                // 2. Loading the named dictionary
-                // 3. Extracting /CA (fill alpha), /ca (stroke alpha), /BM (blend mode), etc.
-                // 4. Updating graphics state accordingly
-                //
-                // Future enhancement: Pass resources to text extractor for full support ~keep
-                tracing::trace!(target: LOG_TARGET,
-                    "ExtGState '{}' referenced (transparency/blend modes not yet fully supported)",
-                    dict_name
-                );
+                // ISO 32000-1 §8.4.5: the only ExtGState entry that changes extracted text
+                // is `/Font`, which selects the font and size as `Tf` does (Table 58). ~keep
+                let font = self
+                    .document
+                    .zip(self.resources.as_deref())
+                    .and_then(|(doc, resources)| ext_g_state_font(doc, resources, &dict_name));
+                if let Some(font) = font {
+                    let loaded = self
+                        .document
+                        .map(|doc| doc.get_or_load_font_for_rendering(&font.reference));
+                    match loaded {
+                        Some(Ok(info)) => {
+                            if let Some((key, vacant)) = font.free_key(|key| self.fonts.get(key).cloned(), &info) {
+                                if vacant {
+                                    self.add_font_shared(key.clone(), info);
+                                }
+                                self.execute_operator_with_paint_restarts(
+                                    Operator::Tf {
+                                        font: key,
+                                        size: font.size,
+                                    },
+                                    paint_restarts,
+                                )?;
+                            }
+                        }
+                        _ => {
+                            tracing::debug!(target: LOG_TARGET, "ignoring an ExtGState /Font that cannot be loaded")
+                        }
+                    }
+                }
             }
             Operator::PaintShading { name } => {
                 // Shading operator - paint gradient/shading pattern
@@ -967,9 +835,11 @@ impl<'doc> TextExtractor<'doc> {
             // "At the beginning of a text object, Tm and Tlm shall be
             // initialized to the identity matrix." ~keep
             Operator::BeginText => {
-                let state = self.state_stack.current_mut();
-                state.text_matrix = Matrix::identity();
-                state.text_line_matrix = Matrix::identity();
+                self.flush_tj_span_buffer()?;
+                self.span_sequence_counter += 1;
+                self.position_pen(Matrix::identity());
+                self.tj_pull_carry = None;
+                self.glyph_pen = None;
             }
             Operator::EndText => {
                 self.flush_tj_span_buffer()?;
@@ -1144,6 +1014,10 @@ impl<'doc> TextExtractor<'doc> {
                 // the form's text is emitted, so subsequent Tj chars
                 // would be stitched into the wrong cluster. ~keep
                 self.flush_tj_span_buffer()?;
+                self.forget_drawn_end();
+
+                // Separate each invocation from the caller's source runs. ~keep
+                self.span_sequence_counter += 1;
 
                 // Process Form XObjects to extract text from reusable content.
                 // Form XObjects can contain text that is not duplicated in the main stream.
@@ -1156,11 +1030,331 @@ impl<'doc> TextExtractor<'doc> {
                         "failed to process XObject"
                     );
                 }
+                self.forget_drawn_end();
+                self.span_sequence_counter += 1;
             }
 
             _ => {}
         }
 
         Ok(())
+    }
+
+    /// `sc`/`SC` fill color. Split out of `execute_operator` unchanged, for
+    /// file size — see the `Operator::SetFillColor` doc comment for the
+    /// component-count-per-space rules. ~keep
+    fn apply_set_fill_color(&mut self, components: &[f32]) {
+        let state = self.state_stack.current_mut();
+        match state.fill_color_space.as_str() {
+            "DeviceGray" | "CalGray" if components.len() == 1 => {
+                let gray = components[0];
+                state.fill_color_rgb = (gray, gray, gray);
+            }
+            "DeviceRGB" | "CalRGB" if components.len() == 3 => {
+                state.fill_color_rgb = (components[0], components[1], components[2]);
+            }
+            "Lab" if components.len() == 3 => {
+                // CIE L*a*b* color space
+                // For now, treat as RGB (proper conversion requires whitepoint)
+                // L* is lightness (0-100), a* and b* are color opponents
+                // Simplified conversion: normalize and treat as RGB ~keep
+                let l = components[0] / 100.0;
+                state.fill_color_rgb = (l, l, l);
+                tracing::trace!(target: LOG_TARGET,
+                    "Lab color space simplified to grayscale (full conversion not yet implemented)"
+                );
+            }
+            "DeviceCMYK" if components.len() == 4 => {
+                state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+            }
+            "ICCBased" => {
+                // ICC profile-based color space
+                // For now, assume RGB and use components directly ~keep
+                if components.len() == 3 {
+                    state.fill_color_rgb = (components[0], components[1], components[2]);
+                } else if components.len() == 1 {
+                    let gray = components[0];
+                    state.fill_color_rgb = (gray, gray, gray);
+                } else if components.len() == 4 {
+                    state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                }
+                tracing::trace!(target: LOG_TARGET, "ICCBased color space using simplified conversion (ICC profile not processed)");
+            }
+            "Separation" if components.len() == 1 => {
+                // Separation color space (spot color)
+                // Component is tint value (0.0 = no ink, 1.0 = full ink)
+                // For now, treat as grayscale ~keep
+                let tint = components[0];
+                let gray = 1.0 - tint; // Inverted (0 tint = white, 1 tint = black) ~keep
+                state.fill_color_rgb = (gray, gray, gray);
+                tracing::trace!(target: LOG_TARGET, "Separation color space simplified to grayscale");
+            }
+            "DeviceN" if !components.is_empty() => {
+                // DeviceN color space (multiple colorants)
+                // For now, use simplified conversion ~keep
+                if components.len() == 4 {
+                    state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                } else {
+                    let gray = 1.0 - components[0];
+                    state.fill_color_rgb = (gray, gray, gray);
+                }
+                tracing::trace!(target: LOG_TARGET, "DeviceN color space using simplified conversion");
+            }
+            _ => {
+                // Named color space reference (e.g. "Cs1") or unknown —
+                // fall back by component count to avoid warn spam. ~keep
+                match components.len() {
+                    1 => {
+                        let gray = components[0];
+                        state.fill_color_rgb = (gray, gray, gray);
+                    }
+                    3 => {
+                        state.fill_color_rgb = (components[0], components[1], components[2]);
+                    }
+                    4 => {
+                        state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                        state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                    }
+                    _ => {}
+                }
+                tracing::trace!(target: LOG_TARGET,
+                    "Unknown fill color space {:?} with {} components; \
+                     applied component-count fallback",
+                    state.fill_color_space,
+                    components.len()
+                );
+            }
+        }
+    }
+
+    /// `SC` stroke color — mirrors [`Self::apply_set_fill_color`] on the
+    /// stroke fields. Split out of `execute_operator` unchanged, for file
+    /// size. ~keep
+    fn apply_set_stroke_color(&mut self, components: &[f32]) {
+        let state = self.state_stack.current_mut();
+        match state.stroke_color_space.as_str() {
+            "DeviceGray" | "CalGray" if components.len() == 1 => {
+                let gray = components[0];
+                state.stroke_color_rgb = (gray, gray, gray);
+            }
+            "DeviceRGB" | "CalRGB" if components.len() == 3 => {
+                state.stroke_color_rgb = (components[0], components[1], components[2]);
+            }
+            "Lab" if components.len() == 3 => {
+                let l = components[0] / 100.0;
+                state.stroke_color_rgb = (l, l, l);
+                tracing::trace!(target: LOG_TARGET, "Lab stroke color space simplified to grayscale");
+            }
+            "DeviceCMYK" if components.len() == 4 => {
+                state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                state.stroke_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+            }
+            "ICCBased" => {
+                if components.len() == 3 {
+                    state.stroke_color_rgb = (components[0], components[1], components[2]);
+                } else if components.len() == 1 {
+                    let gray = components[0];
+                    state.stroke_color_rgb = (gray, gray, gray);
+                } else if components.len() == 4 {
+                    state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.stroke_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                }
+                tracing::trace!(target: LOG_TARGET, "ICCBased stroke color using simplified conversion");
+            }
+            "Separation" if components.len() == 1 => {
+                let tint = components[0];
+                let gray = 1.0 - tint;
+                state.stroke_color_rgb = (gray, gray, gray);
+                tracing::trace!(target: LOG_TARGET, "Separation stroke color simplified to grayscale");
+            }
+            "DeviceN" if !components.is_empty() => {
+                if components.len() == 4 {
+                    state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.stroke_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                } else {
+                    let gray = 1.0 - components[0];
+                    state.stroke_color_rgb = (gray, gray, gray);
+                }
+                tracing::trace!(target: LOG_TARGET, "DeviceN stroke color using simplified conversion");
+            }
+            _ => {
+                match components.len() {
+                    1 => {
+                        let gray = components[0];
+                        state.stroke_color_rgb = (gray, gray, gray);
+                    }
+                    3 => {
+                        state.stroke_color_rgb = (components[0], components[1], components[2]);
+                    }
+                    4 => {
+                        state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                        state.stroke_color_rgb =
+                            cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                    }
+                    _ => {}
+                }
+                tracing::trace!(target: LOG_TARGET,
+                    "Unknown stroke color space {:?} with {} components; \
+                     applied component-count fallback",
+                    state.stroke_color_space,
+                    components.len()
+                );
+            }
+        }
+    }
+
+    /// `scn` fill color, with optional pattern name. Split out of
+    /// `execute_operator` unchanged, for file size. ~keep
+    fn apply_set_fill_color_n(&mut self, components: &[f32], name: Option<&str>) {
+        if name.is_some() {
+            // Pattern color space - for now, just log and ignore ~keep
+            tracing::trace!(target: LOG_TARGET, "Pattern fill color not yet supported: {:?}", name);
+            return;
+        }
+        let state = self.state_stack.current_mut();
+        match state.fill_color_space.as_str() {
+            "DeviceGray" | "CalGray" if components.len() == 1 => {
+                let gray = components[0];
+                state.fill_color_rgb = (gray, gray, gray);
+            }
+            "DeviceRGB" | "CalRGB" if components.len() == 3 => {
+                state.fill_color_rgb = (components[0], components[1], components[2]);
+            }
+            "Lab" if components.len() == 3 => {
+                let l = components[0] / 100.0;
+                state.fill_color_rgb = (l, l, l);
+            }
+            "DeviceCMYK" if components.len() == 4 => {
+                state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+            }
+            "ICCBased" => {
+                if components.len() == 3 {
+                    state.fill_color_rgb = (components[0], components[1], components[2]);
+                } else if components.len() == 1 {
+                    let gray = components[0];
+                    state.fill_color_rgb = (gray, gray, gray);
+                } else if components.len() == 4 {
+                    state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                }
+            }
+            "Separation" if components.len() == 1 => {
+                let tint = components[0];
+                let gray = 1.0 - tint;
+                state.fill_color_rgb = (gray, gray, gray);
+            }
+            "DeviceN" if !components.is_empty() => {
+                if components.len() == 4 {
+                    state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                } else {
+                    let gray = 1.0 - components[0];
+                    state.fill_color_rgb = (gray, gray, gray);
+                }
+            }
+            _ => {
+                match components.len() {
+                    1 => {
+                        let gray = components[0];
+                        state.fill_color_rgb = (gray, gray, gray);
+                    }
+                    3 => {
+                        state.fill_color_rgb = (components[0], components[1], components[2]);
+                    }
+                    4 => {
+                        state.fill_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                        state.fill_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                    }
+                    _ => {}
+                }
+                tracing::trace!(target: LOG_TARGET,
+                    "Unknown fill color space {:?} with {} components; \
+                     applied component-count fallback",
+                    state.fill_color_space,
+                    components.len()
+                );
+            }
+        }
+    }
+
+    /// `SCN` stroke color, with optional pattern name — mirrors
+    /// [`Self::apply_set_fill_color_n`] on the stroke fields. Split out of
+    /// `execute_operator` unchanged, for file size. ~keep
+    fn apply_set_stroke_color_n(&mut self, components: &[f32], name: Option<&str>) {
+        if name.is_some() {
+            // Pattern color space - for now, just log and ignore ~keep
+            tracing::trace!(target: LOG_TARGET, "Pattern stroke color not yet supported: {:?}", name);
+            return;
+        }
+        let state = self.state_stack.current_mut();
+        match state.stroke_color_space.as_str() {
+            "DeviceGray" | "CalGray" if components.len() == 1 => {
+                let gray = components[0];
+                state.stroke_color_rgb = (gray, gray, gray);
+            }
+            "DeviceRGB" | "CalRGB" if components.len() == 3 => {
+                state.stroke_color_rgb = (components[0], components[1], components[2]);
+            }
+            "Lab" if components.len() == 3 => {
+                let l = components[0] / 100.0;
+                state.stroke_color_rgb = (l, l, l);
+            }
+            "DeviceCMYK" if components.len() == 4 => {
+                state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                state.stroke_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+            }
+            "ICCBased" => {
+                if components.len() == 3 {
+                    state.stroke_color_rgb = (components[0], components[1], components[2]);
+                } else if components.len() == 1 {
+                    let gray = components[0];
+                    state.stroke_color_rgb = (gray, gray, gray);
+                } else if components.len() == 4 {
+                    state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.stroke_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                }
+            }
+            "Separation" if components.len() == 1 => {
+                let tint = components[0];
+                let gray = 1.0 - tint;
+                state.stroke_color_rgb = (gray, gray, gray);
+            }
+            "DeviceN" if !components.is_empty() => {
+                if components.len() == 4 {
+                    state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                    state.stroke_color_rgb = cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                } else {
+                    let gray = 1.0 - components[0];
+                    state.stroke_color_rgb = (gray, gray, gray);
+                }
+            }
+            _ => {
+                match components.len() {
+                    1 => {
+                        let gray = components[0];
+                        state.stroke_color_rgb = (gray, gray, gray);
+                    }
+                    3 => {
+                        state.stroke_color_rgb = (components[0], components[1], components[2]);
+                    }
+                    4 => {
+                        state.stroke_color_cmyk = Some((components[0], components[1], components[2], components[3]));
+                        state.stroke_color_rgb =
+                            cmyk_to_rgb(components[0], components[1], components[2], components[3]);
+                    }
+                    _ => {}
+                }
+                tracing::trace!(target: LOG_TARGET,
+                    "Unknown stroke color space {:?} with {} components; \
+                     applied component-count fallback",
+                    state.stroke_color_space,
+                    components.len()
+                );
+            }
+        }
     }
 }

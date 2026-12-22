@@ -11,8 +11,10 @@
 //!
 //! ## Original License
 //!
-//! The original paddle-ocr-rs is licensed under Apache-2.0.
-//! This vendored version is relicensed to MIT with the original author's copyright retained.
+//! The original paddle-ocr-rs is licensed under Apache-2.0. Files derived from it remain
+//! subject to Apache-2.0 and have been modified for Xberg; Xberg's own modifications and
+//! additions are offered under MIT (see the crate `LICENSE`). See the repository-root
+//! `ATTRIBUTIONS.md` section "paddle-ocr-rs" for the licensing status.
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
@@ -30,6 +32,8 @@ pub mod base_net;
 pub(crate) mod constants;
 pub mod crnn_net;
 pub mod db_net;
+#[cfg(feature = "ort")]
+mod fork_safety;
 pub(crate) mod inference;
 pub mod ocr_error;
 pub mod ocr_lite;
@@ -43,13 +47,13 @@ pub mod scale_param;
 /// `inference::default_backend`'s compile-time choice, which always prefers `ort` when the
 /// `ort` feature is on and so makes `tract` unreachable in a dual-engine build.
 pub use inference::Backend as InferenceBackend;
+#[cfg(feature = "ort")]
+pub use inference::ort_backend::{
+    adopt_environment as adopt_ort_environment, adopt_environment_with_shared_thread_pool, shared_thread_pool_active,
+};
 pub use ocr_error::OcrError;
 pub use ocr_lite::PaddleOcrEngine;
 pub use ocr_result::{
     Angle, DetailedOcrResult, DetailedTextBlock, DetailedTextLine, OcrResult, Point, RecognizedWord, TextBlock,
     TextBox, TextLine, WordBlock,
 };
-
-/// Backward-compatible name for [`PaddleOcrEngine`].
-#[deprecated(note = "use PaddleOcrEngine")]
-pub type OcrLite = PaddleOcrEngine;

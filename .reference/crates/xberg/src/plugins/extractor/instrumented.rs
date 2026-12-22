@@ -11,8 +11,8 @@ use crate::types::internal::InternalDocument;
 use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 use tracing::Instrument;
+use web_time::Instant;
 
 /// A wrapper around an internal extractor that adds tracing spans and
 /// metrics recording automatically.
@@ -76,6 +76,31 @@ impl InternalDocumentExtractor for InstrumentedExtractor {
         let result = self
             .inner
             .extract_content(content, mime_type, config)
+            .instrument(span.clone())
+            .await;
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_metrics(&extractor_name, mime_type, size_bytes, elapsed_ms, &result);
+        record_span_status(&span, &result);
+
+        result
+    }
+
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        let extractor_name = self.inner.name().to_owned();
+        let size_bytes = content.len();
+
+        let span = crate::telemetry::spans::extractor_span(&extractor_name, mime_type, size_bytes);
+        let start = Instant::now();
+
+        let result = self
+            .inner
+            .extract_shared(content, mime_type, config)
             .instrument(span.clone())
             .await;
 

@@ -288,6 +288,14 @@ struct WpdWalker<'a> {
     diversions: Vec<Diversion>,
     /// Shared counter for footnote and endnote anchor keys.
     note_counter: u32,
+    /// Header and footer paragraphs, pushed after the body so their text follows it.
+    furniture: Vec<FurnitureItem>,
+}
+
+/// A paragraph or table of a header or footer, kept in document order.
+enum FurnitureItem {
+    Paragraph(String, Vec<TextAnnotation>, ContentLayer),
+    Table(TableBuilder, ContentLayer),
 }
 
 impl<'a> WpdWalker<'a> {
@@ -302,6 +310,7 @@ impl<'a> WpdWalker<'a> {
             table_depth: 0,
             diversions: Vec::new(),
             note_counter: 0,
+            furniture: Vec::new(),
         }
     }
 
@@ -460,14 +469,14 @@ impl<'a> WpdWalker<'a> {
         match diversion.kind {
             DiversionKind::Header => {
                 if !text.trim().is_empty() {
-                    let idx = self.builder.push_paragraph(&text, annotations, None, None);
-                    self.builder.set_layer(idx, ContentLayer::Header);
+                    self.furniture
+                        .push(FurnitureItem::Paragraph(text, annotations, ContentLayer::Header));
                 }
             }
             DiversionKind::Footer => {
                 if !text.trim().is_empty() {
-                    let idx = self.builder.push_paragraph(&text, annotations, None, None);
-                    self.builder.set_layer(idx, ContentLayer::Footer);
+                    self.furniture
+                        .push(FurnitureItem::Paragraph(text, annotations, ContentLayer::Footer));
                 }
             }
             DiversionKind::Aside { kind } => {
@@ -479,7 +488,8 @@ impl<'a> WpdWalker<'a> {
                 }
             }
             DiversionKind::Note { key } => {
-                self.builder.push_footnote_definition(&text, &key, None);
+                let idx = self.builder.push_footnote_definition(&text, &key, None);
+                self.builder.set_layer(idx, ContentLayer::Footnote);
             }
             DiversionKind::InlineNote => {
                 // Fold the note body back into the surrounding text (the parent
@@ -496,6 +506,9 @@ impl<'a> WpdWalker<'a> {
 
     fn walk(&mut self, events: &[WpdEvent]) {
         for event in events {
+            if self.handle_table_event(event) {
+                continue;
+            }
             match event {
                 WpdEvent::Text(s) => self.append(s),
                 WpdEvent::Tab => self.append("\t"),
@@ -520,49 +533,6 @@ impl<'a> WpdWalker<'a> {
                 WpdEvent::LinkEnd => self.close_span(&SpanKind::Link(String::new())),
                 WpdEvent::ListItemStart { ordered, level, .. } => self.enter_list_item(*ordered, *level),
                 WpdEvent::ListItemEnd => self.exit_list_item(),
-                WpdEvent::TableStart => {
-                    if self.table.is_some() {
-                        // Table nested inside an open cell: keep the outer table,
-                        // let this inner table's text fold into the enclosing cell.
-                        self.table_depth += 1;
-                    } else {
-                        self.table = Some(TableBuilder::default());
-                    }
-                }
-                WpdEvent::RowStart { header } => {
-                    let header = *header;
-                    if let Some(t) = self.active_table() {
-                        t.start_row(header);
-                    }
-                }
-                WpdEvent::CellStart { col_span, .. } => {
-                    let col_span = *col_span;
-                    if let Some(t) = self.active_table() {
-                        t.start_cell(col_span);
-                    }
-                }
-                WpdEvent::CoveredCell { .. } => {
-                    if let Some(t) = self.active_table() {
-                        t.covered_cell();
-                    }
-                }
-                WpdEvent::CellEnd => {
-                    if let Some(t) = self.active_table() {
-                        t.end_cell();
-                    }
-                }
-                WpdEvent::RowEnd => {
-                    if let Some(t) = self.active_table() {
-                        t.end_row();
-                    }
-                }
-                WpdEvent::TableEnd => {
-                    if self.table_depth > 0 {
-                        self.table_depth -= 1;
-                    } else {
-                        self.end_table();
-                    }
-                }
                 WpdEvent::HeaderStart => self.enter_diversion(DiversionKind::Header),
                 WpdEvent::HeaderEnd => self.exit_diversion(),
                 WpdEvent::FooterStart => self.enter_diversion(DiversionKind::Footer),
@@ -571,6 +541,15 @@ impl<'a> WpdWalker<'a> {
                 WpdEvent::NoteEnd => self.exit_diversion(),
                 WpdEvent::AsideStart { kind } => self.enter_diversion(DiversionKind::Aside { kind: kind.clone() }),
                 WpdEvent::AsideEnd => self.exit_diversion(),
+                WpdEvent::TableStart
+                | WpdEvent::RowStart { .. }
+                | WpdEvent::CellStart { .. }
+                | WpdEvent::CoveredCell { .. }
+                | WpdEvent::CellEnd
+                | WpdEvent::RowEnd
+                | WpdEvent::TableEnd => {
+                    unreachable!("table events are intercepted by handle_table_event before this match")
+                }
             }
         }
 
@@ -578,6 +557,71 @@ impl<'a> WpdWalker<'a> {
         while self.list_stack.pop().is_some() {
             self.builder.end_list();
         }
+        let mut seen: std::collections::HashSet<(bool, String)> = std::collections::HashSet::new();
+        for item in std::mem::take(&mut self.furniture) {
+            match item {
+                FurnitureItem::Paragraph(text, annotations, layer) => {
+                    if !seen.insert((layer == ContentLayer::Header, text.trim().to_string())) {
+                        continue;
+                    }
+                    let idx = self.builder.push_paragraph(&text, annotations, None, None);
+                    self.builder.set_layer(idx, layer);
+                }
+                FurnitureItem::Table(table, layer) => self.push_table(&table, Some(layer)),
+            }
+        }
+    }
+
+    /// Handles the table-structure events (`TableStart`..`TableEnd`), returning `true` if
+    /// `event` was one of them. Split out of [`Self::walk`] purely to shorten that method.
+    fn handle_table_event(&mut self, event: &WpdEvent) -> bool {
+        match event {
+            WpdEvent::TableStart => {
+                if self.table.is_some() {
+                    // Table nested inside an open cell: keep the outer table,
+                    // let this inner table's text fold into the enclosing cell.
+                    self.table_depth += 1;
+                } else {
+                    self.table = Some(TableBuilder::default());
+                }
+            }
+            WpdEvent::RowStart { header } => {
+                let header = *header;
+                if let Some(t) = self.active_table() {
+                    t.start_row(header);
+                }
+            }
+            WpdEvent::CellStart { col_span, .. } => {
+                let col_span = *col_span;
+                if let Some(t) = self.active_table() {
+                    t.start_cell(col_span);
+                }
+            }
+            WpdEvent::CoveredCell { .. } => {
+                if let Some(t) = self.active_table() {
+                    t.covered_cell();
+                }
+            }
+            WpdEvent::CellEnd => {
+                if let Some(t) = self.active_table() {
+                    t.end_cell();
+                }
+            }
+            WpdEvent::RowEnd => {
+                if let Some(t) = self.active_table() {
+                    t.end_row();
+                }
+            }
+            WpdEvent::TableEnd => {
+                if self.table_depth > 0 {
+                    self.table_depth -= 1;
+                } else {
+                    self.end_table();
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn end_table(&mut self) {
@@ -587,7 +631,22 @@ impl<'a> WpdWalker<'a> {
         if t.rows.is_empty() {
             return;
         }
+        let furniture_layer = self.diversions.iter().rev().find_map(|d| match d.kind {
+            DiversionKind::Header => Some(ContentLayer::Header),
+            DiversionKind::Footer => Some(ContentLayer::Footer),
+            _ => None,
+        });
+        match furniture_layer {
+            Some(layer) => self.furniture.push(FurnitureItem::Table(t, layer)),
+            None => self.push_table(&t, None),
+        }
+    }
+
+    fn push_table(&mut self, t: &TableBuilder, layer: Option<ContentLayer>) {
         let idx = self.builder.push_table_from_cells(&t.rows, None, None);
+        if let Some(layer) = layer {
+            self.builder.set_layer(idx, layer);
+        }
         if !t.header_row_indices.is_empty() {
             let header_rows = t
                 .header_row_indices
@@ -726,27 +785,63 @@ fn build_wordperfect_internal_document(doc: &WpdDocument) -> InternalDocument {
     builder.build()
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-impl InternalDocumentExtractor for WordPerfectExtractor {
-    async fn extract_content(
+/// Build the document and apply the content filter. A document that yields nothing at all is
+/// an error; one whose only content is a header or footer the filter drops is not, since it
+/// has content that the caller chose to leave out.
+fn finish_wordperfect_document(
+    doc: &WpdDocument,
+    mime_type: &str,
+    config: &ExtractionConfig,
+) -> Result<InternalDocument> {
+    let mut internal_doc = build_wordperfect_internal_document(doc);
+    if internal_doc.elements.is_empty() {
+        return Err(crate::XbergError::parsing(
+            "WordPerfect document produced no extractable content".to_string(),
+        ));
+    }
+    internal_doc.mime_type = mime_type.to_string();
+    if let Some(filter) = &config.content_filter {
+        internal_doc.apply_furniture_filter(filter);
+    }
+    Ok(internal_doc)
+}
+
+/// Reject an oversized input and honour cancellation before the parser runs.
+fn check_wordperfect_input(len: usize, config: &ExtractionConfig) -> Result<()> {
+    let limits = config.security_limits.clone().unwrap_or_default();
+    if len > limits.max_content_size {
+        return Err(crate::XbergError::validation(format!(
+            "WordPerfect file exceeds size limit ({} > {} bytes)",
+            len, limits.max_content_size
+        )));
+    }
+    if config.cancel_token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
+        return Err(crate::XbergError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Parse and build a document on the calling thread, for a file read off a path.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+fn extract_wordperfect_sync(content: &[u8], mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+    check_wordperfect_input(content.len(), config)?;
+    let doc = xberg_libwpd::extract_document(content)
+        .map_err(|e| crate::XbergError::parsing(format!("Failed to read WordPerfect document: {e}")))?;
+    finish_wordperfect_document(&doc, mime_type, config)
+}
+
+impl WordPerfectExtractor {
+    /// Shared body of `extract_content` and `extract_shared`: `owned` is the caller's buffer when it
+    /// already has one, which a blocking task takes by handle instead of a copy.
+    #[cfg_attr(not(feature = "tokio-runtime"), allow(unused_variables))]
+    async fn extract_with_owner(
         &self,
         content: &[u8],
+        owned: Option<bytes::Bytes>,
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        let limits = config.security_limits.clone().unwrap_or_default();
-        if content.len() > limits.max_content_size {
-            return Err(crate::XbergError::validation(format!(
-                "WordPerfect file exceeds size limit ({} > {} bytes)",
-                content.len(),
-                limits.max_content_size
-            )));
-        }
-        if config.cancel_token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
-            return Err(crate::XbergError::Cancelled);
-        }
-
+        check_wordperfect_input(content.len(), config)?;
         // libwpd is a synchronous, non-yielding native C++ parser: run it on a
         // blocking thread so the async runtime's `extraction_timeout_secs`
         // timeout and worker-pool concurrency are not defeated by a slow or
@@ -754,7 +849,7 @@ impl InternalDocumentExtractor for WordPerfectExtractor {
         let doc = {
             #[cfg(feature = "tokio-runtime")]
             {
-                let content_owned = content.to_vec();
+                let content_owned = crate::core::io::owned_or_copy(owned, content);
                 let span = tracing::Span::current();
                 tokio::task::spawn_blocking(move || {
                     let _guard = span.entered();
@@ -770,14 +865,40 @@ impl InternalDocumentExtractor for WordPerfectExtractor {
         }
         .map_err(|e| crate::XbergError::parsing(format!("Failed to read WordPerfect document: {e}")))?;
 
-        let mut internal_doc = build_wordperfect_internal_document(&doc);
-        if internal_doc.elements.is_empty() {
-            return Err(crate::XbergError::parsing(
-                "WordPerfect document produced no extractable content".to_string(),
-            ));
-        }
-        internal_doc.mime_type = mime_type.to_string();
-        Ok(internal_doc)
+        finish_wordperfect_document(&doc, mime_type, config)
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl InternalDocumentExtractor for WordPerfectExtractor {
+    async fn extract_content(
+        &self,
+        content: &[u8],
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        self.extract_with_owner(content, None, mime_type, config).await
+    }
+
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        self.extract_with_owner(&content, Some(content.clone()), mime_type, config)
+            .await
+    }
+
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    async fn extract_path(
+        &self,
+        path: &std::path::Path,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_path_blocking(path, mime_type, config, extract_wordperfect_sync).await
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -790,481 +911,4 @@ impl InternalDocumentExtractor for WordPerfectExtractor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_wordperfect_extractor_plugin_interface() {
-        let extractor = WordPerfectExtractor::new();
-        assert_eq!(extractor.name(), "wordperfect-extractor");
-        assert_eq!(extractor.version(), env!("CARGO_PKG_VERSION"));
-        assert_eq!(extractor.priority(), 50);
-        assert_eq!(
-            extractor.supported_mime_types(),
-            &["application/vnd.wordperfect", "application/wordperfect"]
-        );
-    }
-
-    #[test]
-    fn test_wordperfect_extractor_initialize_shutdown() {
-        let extractor = WordPerfectExtractor::new();
-        assert!(extractor.initialize().is_ok());
-        assert!(extractor.shutdown().is_ok());
-    }
-
-    #[test]
-    fn test_wordperfect_extractor_default() {
-        let extractor = WordPerfectExtractor;
-        assert_eq!(extractor.name(), "wordperfect-extractor");
-    }
-
-    #[test]
-    fn test_build_document_simple_paragraph_with_bold() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::BoldStart,
-                WpdEvent::Text("Hello".to_string()),
-                WpdEvent::BoldEnd,
-                WpdEvent::Space,
-                WpdEvent::Text("world".to_string()),
-                WpdEvent::ParagraphEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        assert_eq!(internal_doc.elements.len(), 1);
-        let elem = &internal_doc.elements[0];
-        assert_eq!(elem.text, "Hello world");
-        assert_eq!(elem.kind, crate::types::internal::ElementKind::Paragraph);
-        assert_eq!(elem.annotations.len(), 1);
-        assert_eq!(elem.annotations[0].kind, AnnotationKind::Bold);
-        assert_eq!(elem.annotations[0].start, 0);
-        assert_eq!(elem.annotations[0].end, 5);
-    }
-
-    #[test]
-    fn test_build_document_heading() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::HeadingStart { level: 2 },
-                WpdEvent::Text("Title".to_string()),
-                WpdEvent::ParagraphEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        assert_eq!(internal_doc.elements.len(), 1);
-        assert_eq!(
-            internal_doc.elements[0].kind,
-            crate::types::internal::ElementKind::Heading { level: 2 }
-        );
-        assert_eq!(internal_doc.elements[0].text, "Title");
-    }
-
-    #[test]
-    fn test_build_document_list() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::ListItemStart {
-                    ordered: true,
-                    level: 1,
-                    counter: 1,
-                },
-                WpdEvent::Text("First".to_string()),
-                WpdEvent::ParagraphEnd,
-                WpdEvent::ListItemEnd,
-                WpdEvent::ListItemStart {
-                    ordered: true,
-                    level: 1,
-                    counter: 2,
-                },
-                WpdEvent::Text("Second".to_string()),
-                WpdEvent::ParagraphEnd,
-                WpdEvent::ListItemEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        use crate::types::internal::ElementKind;
-        assert_eq!(internal_doc.elements[0].kind, ElementKind::ListStart { ordered: true });
-        assert_eq!(internal_doc.elements[1].kind, ElementKind::ListItem { ordered: true });
-        assert_eq!(internal_doc.elements[1].text, "First");
-        assert_eq!(internal_doc.elements[2].kind, ElementKind::ListItem { ordered: true });
-        assert_eq!(internal_doc.elements[2].text, "Second");
-        assert_eq!(internal_doc.elements[3].kind, ElementKind::ListEnd);
-    }
-
-    #[test]
-    fn test_build_document_table() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::TableStart,
-                WpdEvent::RowStart { header: true },
-                WpdEvent::CellStart {
-                    column: 0,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("A".to_string()),
-                WpdEvent::CellEnd,
-                WpdEvent::CellStart {
-                    column: 1,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("B".to_string()),
-                WpdEvent::CellEnd,
-                WpdEvent::RowEnd,
-                WpdEvent::RowStart { header: false },
-                WpdEvent::CellStart {
-                    column: 0,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("1".to_string()),
-                WpdEvent::CellEnd,
-                WpdEvent::CellStart {
-                    column: 1,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("2".to_string()),
-                WpdEvent::CellEnd,
-                WpdEvent::RowEnd,
-                WpdEvent::TableEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        use crate::types::internal::ElementKind;
-        assert_eq!(internal_doc.elements.len(), 1);
-        assert!(matches!(internal_doc.elements[0].kind, ElementKind::Table { .. }));
-        assert_eq!(internal_doc.tables.len(), 1);
-        assert_eq!(
-            internal_doc.tables[0].cells,
-            vec![
-                vec!["A".to_string(), "B".to_string()],
-                vec!["1".to_string(), "2".to_string()],
-            ]
-        );
-        let attrs = internal_doc.elements[0].attributes.as_ref().unwrap();
-        assert_eq!(attrs.get("header_rows").unwrap(), "0");
-    }
-
-    #[test]
-    fn test_build_document_footnote() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::Text("See".to_string()),
-                WpdEvent::NoteStart { endnote: false },
-                WpdEvent::Text("A footnote body.".to_string()),
-                WpdEvent::NoteEnd,
-                WpdEvent::Text("here.".to_string()),
-                WpdEvent::ParagraphEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        use crate::types::internal::ElementKind;
-
-        let ref_elem = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.kind == ElementKind::FootnoteRef)
-            .expect("expected a FootnoteRef element");
-        assert_eq!(ref_elem.anchor.as_deref(), Some("fn1"));
-
-        let def_elem = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.kind == ElementKind::FootnoteDefinition)
-            .expect("expected a FootnoteDefinition element");
-        assert_eq!(def_elem.text, "A footnote body.");
-        assert_eq!(def_elem.anchor.as_deref(), Some("fn1"));
-
-        let trailing = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.kind == ElementKind::Paragraph && e.text == "here.");
-        assert!(trailing.is_some(), "text after NoteEnd should form its own paragraph");
-    }
-
-    #[test]
-    fn test_build_document_header_and_footer_are_bracketed() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::HeaderStart,
-                WpdEvent::Text("Running Header".to_string()),
-                WpdEvent::HeaderEnd,
-                WpdEvent::Text("Body text.".to_string()),
-                WpdEvent::ParagraphEnd,
-                WpdEvent::FooterStart,
-                WpdEvent::Text("Running Footer".to_string()),
-                WpdEvent::FooterEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-
-        let header = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text == "Running Header")
-            .unwrap();
-        assert_eq!(header.layer, ContentLayer::Header);
-
-        let footer = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text == "Running Footer")
-            .unwrap();
-        assert_eq!(footer.layer, ContentLayer::Footer);
-
-        let body = internal_doc.elements.iter().find(|e| e.text == "Body text.").unwrap();
-        assert_eq!(body.layer, ContentLayer::Body);
-    }
-
-    #[test]
-    fn test_build_document_aside_tagged_and_kept_separate() {
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::Text("Main text.".to_string()),
-                WpdEvent::AsideStart {
-                    kind: "comment".to_string(),
-                },
-                WpdEvent::Text("A reviewer comment.".to_string()),
-                WpdEvent::AsideEnd,
-                WpdEvent::ParagraphEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-
-        let aside = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text == "A reviewer comment.")
-            .expect("aside body pushed as its own element");
-        assert_eq!(aside.attributes.as_ref().unwrap().get("aside_kind").unwrap(), "comment");
-
-        let main = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text == "Main text.")
-            .expect("main text not spliced with aside content");
-        assert_ne!(main.text, "Main text.A reviewer comment.");
-    }
-
-    #[test]
-    fn test_build_document_metadata() {
-        let doc = WpdDocument {
-            events: vec![],
-            metadata: WpdMetadata {
-                title: Some("My Doc".to_string()),
-                author: Some("Jane Doe".to_string()),
-                subject: Some("A subject".to_string()),
-                keywords: Some("k1, k2".to_string()),
-                raw: vec![],
-            },
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        assert_eq!(internal_doc.metadata.title.as_deref(), Some("My Doc"));
-        assert_eq!(internal_doc.metadata.authors, Some(vec!["Jane Doe".to_string()]));
-        assert_eq!(internal_doc.metadata.subject.as_deref(), Some("A subject"));
-        assert_eq!(internal_doc.metadata.keywords, Some(vec!["k1, k2".to_string()]));
-    }
-
-    #[test]
-    fn test_formatting_spanning_a_footnote_anchor_is_preserved() {
-        // Regression: a bold run bracketing a footnote anchor must stay bold on
-        // both the pre-anchor and post-anchor text (the note flush must not drop
-        // the still-open span).
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::BoldStart,
-                WpdEvent::Text("before".to_string()),
-                WpdEvent::NoteStart { endnote: false },
-                WpdEvent::Text("note body".to_string()),
-                WpdEvent::NoteEnd,
-                WpdEvent::Text("after".to_string()),
-                WpdEvent::BoldEnd,
-                WpdEvent::ParagraphEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        let before = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text == "before")
-            .expect("pre-anchor paragraph");
-        assert_eq!(before.annotations.len(), 1);
-        assert_eq!(before.annotations[0].kind, AnnotationKind::Bold);
-        assert_eq!((before.annotations[0].start, before.annotations[0].end), (0, 6));
-
-        let after = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text == "after")
-            .expect("post-anchor paragraph");
-        assert_eq!(after.annotations.len(), 1, "formatting must continue after the note");
-        assert_eq!(after.annotations[0].kind, AnnotationKind::Bold);
-        assert_eq!((after.annotations[0].start, after.annotations[0].end), (0, 5));
-    }
-
-    #[test]
-    fn test_table_cell_inline_formatting_rendered_as_markdown() {
-        // Regression: bold/italic/link inside a cell were dropped entirely.
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::TableStart,
-                WpdEvent::RowStart { header: false },
-                WpdEvent::CellStart {
-                    column: 0,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::BoldStart,
-                WpdEvent::Text("Hi".to_string()),
-                WpdEvent::BoldEnd,
-                WpdEvent::CellEnd,
-                WpdEvent::RowEnd,
-                WpdEvent::TableEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        assert_eq!(internal_doc.tables.len(), 1);
-        assert_eq!(internal_doc.tables[0].cells, vec![vec!["**Hi**".to_string()]]);
-    }
-
-    #[test]
-    fn test_whitespace_list_item_does_not_leak_into_next_element() {
-        // Regression: a whitespace-only list item carrying a closed annotation
-        // must not leave stale text/annotation on `main` that leaks forward.
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::ListItemStart {
-                    ordered: true,
-                    level: 1,
-                    counter: 1,
-                },
-                WpdEvent::BoldStart,
-                WpdEvent::Text(" ".to_string()),
-                WpdEvent::BoldEnd,
-                WpdEvent::ListItemEnd,
-                WpdEvent::Text("Hello".to_string()),
-                WpdEvent::ParagraphEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        let hello = internal_doc
-            .elements
-            .iter()
-            .find(|e| e.text.trim() == "Hello")
-            .expect("Hello element");
-        assert_eq!(hello.text, "Hello", "leading whitespace must not leak in");
-        assert!(hello.annotations.is_empty(), "stray annotation must not leak in");
-    }
-
-    #[test]
-    fn test_nested_table_does_not_destroy_outer_table() {
-        // Regression: an inner table nested in a cell clobbered the outer
-        // TableBuilder; the outer table must survive and the inner text folds
-        // into the enclosing cell.
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::TableStart,
-                WpdEvent::RowStart { header: false },
-                WpdEvent::CellStart {
-                    column: 0,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("outer".to_string()),
-                WpdEvent::TableStart,
-                WpdEvent::RowStart { header: false },
-                WpdEvent::CellStart {
-                    column: 0,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("inner".to_string()),
-                WpdEvent::CellEnd,
-                WpdEvent::RowEnd,
-                WpdEvent::TableEnd,
-                WpdEvent::CellEnd,
-                WpdEvent::RowEnd,
-                WpdEvent::TableEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        assert_eq!(internal_doc.tables.len(), 1, "outer table must not be lost");
-        assert!(internal_doc.tables[0].cells[0][0].contains("outer"));
-    }
-
-    #[test]
-    fn test_footnote_inside_table_cell_does_not_reorder_before_table() {
-        // Regression: a note anchored in a cell pushed a standalone FootnoteRef
-        // ahead of the deferred Table element. It must fold inline instead.
-        use crate::types::internal::ElementKind;
-        let doc = WpdDocument {
-            events: vec![
-                WpdEvent::TableStart,
-                WpdEvent::RowStart { header: false },
-                WpdEvent::CellStart {
-                    column: 0,
-                    col_span: 1,
-                    row_span: 1,
-                },
-                WpdEvent::Text("cell".to_string()),
-                WpdEvent::NoteStart { endnote: false },
-                WpdEvent::Text("note".to_string()),
-                WpdEvent::NoteEnd,
-                WpdEvent::CellEnd,
-                WpdEvent::RowEnd,
-                WpdEvent::TableEnd,
-            ],
-            metadata: WpdMetadata::default(),
-        };
-
-        let internal_doc = build_wordperfect_internal_document(&doc);
-        assert_eq!(internal_doc.tables.len(), 1);
-        assert!(
-            !internal_doc.elements.iter().any(|e| e.kind == ElementKind::FootnoteRef),
-            "nested note must not emit a standalone FootnoteRef"
-        );
-        assert!(
-            internal_doc.tables[0].cells[0][0].contains("[1]"),
-            "inline marker folded into cell"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_extract_content_empty_document_errors() {
-        use crate::core::config::ExtractionConfig;
-
-        let extractor = WordPerfectExtractor::new();
-        let config = ExtractionConfig::default();
-        // Not a valid WordPerfect document; extract_document should fail fast
-        // rather than panicking on malformed/empty input.
-        let result = extractor
-            .extract_content(b"not a wordperfect document", "application/vnd.wordperfect", &config)
-            .await;
-        assert!(result.is_err());
-    }
-}
+mod tests;

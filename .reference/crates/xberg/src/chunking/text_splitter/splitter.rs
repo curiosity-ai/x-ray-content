@@ -1,6 +1,6 @@
 //! Vendored from text-splitter v0.30.1 (MIT, © 2023 Benjamin Brandt). See ATTRIBUTIONS.md.
 
-use std::{cmp::Ordering, fmt, iter::once, ops::Range};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, iter::once, ops::Range};
 
 use either::Either;
 use itertools::Itertools;
@@ -42,7 +42,22 @@ where
     where
         Sizer: 'splitter,
     {
-        TextChunks::<Sizer, Self::Level>::new(self.chunk_config(), text, self.parse(text), Self::TRIM)
+        TextChunks::<Sizer, Self::Level>::new(self.chunk_config(), text, self.parse(text), Self::TRIM, false)
+            .map(|(offset, chunk, _)| (offset, chunk))
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    /// Like [`Self::chunks`], pairing each chunk with the size the sizer measured for it while
+    /// splitting, so a caller needing the sizes does not measure every chunk a second time.
+    fn chunks_with_sizes<'splitter, 'text: 'splitter>(
+        &'splitter self,
+        text: &'text str,
+    ) -> impl Iterator<Item = (&'text str, usize)> + 'splitter
+    where
+        Sizer: 'splitter,
+    {
+        TextChunks::<Sizer, Self::Level>::new(self.chunk_config(), text, self.parse(text), Self::TRIM, true)
+            .map(|(_, chunk, size)| (chunk, size.expect("sizes are measured when requested")))
     }
 
     /// Generate a list of chunks from a given text.
@@ -109,8 +124,71 @@ where
     /// Current cursor in the ranges list, so that we can skip over items we've
     /// already processed.
     cursor: usize,
+    /// Indexes each level's occurrences so future chunks never rescan the remaining tail. ~keep
+    level_indices: BTreeMap<Level, Vec<usize>>,
+    /// Supports successor queries by minimum level without visiting lower-level ranges. ~keep
+    level_tree: LevelRangeTree<Level>,
     /// Range of each semantic item and its precalculated semantic level
     ranges: Vec<(Level, Range<usize>)>,
+}
+
+#[derive(Debug)]
+struct LevelRangeTree<Level>
+where
+    Level: SemanticLevel,
+{
+    leaf_count: usize,
+    levels: Vec<Option<Level>>,
+    range_count: usize,
+}
+
+impl<Level> LevelRangeTree<Level>
+where
+    Level: SemanticLevel,
+{
+    fn new(ranges: &[(Level, Range<usize>)]) -> Self {
+        let leaf_count = ranges.len().next_power_of_two().max(1);
+        let mut levels = vec![None; leaf_count * 2];
+        for (index, (level, _)) in ranges.iter().enumerate() {
+            levels[leaf_count + index] = Some(*level);
+        }
+        for index in (1..leaf_count).rev() {
+            levels[index] = levels[index * 2].max(levels[index * 2 + 1]);
+        }
+        Self {
+            leaf_count,
+            levels,
+            range_count: ranges.len(),
+        }
+    }
+
+    fn first_at_or_above(&self, start: usize, minimum: Level) -> Option<usize> {
+        if start >= self.range_count {
+            return None;
+        }
+        self.first_in_node(1, 0, self.leaf_count, start, minimum)
+            .filter(|index| *index < self.range_count)
+    }
+
+    fn first_in_node(
+        &self,
+        node: usize,
+        node_start: usize,
+        node_end: usize,
+        start: usize,
+        minimum: Level,
+    ) -> Option<usize> {
+        if node_end <= start || self.levels[node].is_none_or(|maximum| maximum < minimum) {
+            return None;
+        }
+        if node_end - node_start == 1 {
+            return Some(node_start);
+        }
+
+        let midpoint = node_start + (node_end - node_start) / 2;
+        self.first_in_node(node * 2, node_start, midpoint, start, minimum)
+            .or_else(|| self.first_in_node(node * 2 + 1, midpoint, node_end, start, minimum))
+    }
 }
 
 impl<Level> SemanticSplitRanges<Level>
@@ -119,14 +197,28 @@ where
 {
     fn new(mut ranges: Vec<(Level, Range<usize>)>) -> Self {
         ranges.sort_unstable_by(|(_, a), (_, b)| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
-        Self { cursor: 0, ranges }
+        let mut level_indices = BTreeMap::<Level, Vec<usize>>::new();
+        for (index, (level, _)) in ranges.iter().enumerate() {
+            level_indices.entry(*level).or_default().push(index);
+        }
+        let level_tree = LevelRangeTree::new(&ranges);
+        Self {
+            cursor: 0,
+            level_indices,
+            level_tree,
+            ranges,
+        }
+    }
+
+    fn index_after_offset(&self, offset: usize) -> usize {
+        self.cursor + self.ranges[self.cursor..].partition_point(|(_, range)| range.start < offset)
     }
 
     /// Retrieve ranges for all sections of a given level after an offset
+    #[cfg(test)]
     fn ranges_after_offset(&self, offset: usize) -> impl Iterator<Item = (Level, Range<usize>)> + '_ {
-        self.ranges[self.cursor..]
+        self.ranges[self.index_after_offset(offset)..]
             .iter()
-            .filter(move |(_, sep)| sep.start >= offset)
             .map(|(l, r)| (*l, r.start..r.end))
     }
     /// Retrieve ranges for all sections of a given level after an offset
@@ -135,34 +227,46 @@ where
         offset: usize,
         level: Level,
     ) -> impl Iterator<Item = (Level, Range<usize>)> + '_ {
-        let first_item = self
-            .ranges_after_offset(offset)
-            .position(|(l, _)| l == level)
-            .and_then(|i| {
-                self.ranges_after_offset(offset)
-                    .skip(i)
-                    .coalesce(|(a_level, a_range), (b_level, b_range)| {
-                        if a_level == b_level && a_range.start == b_range.start && i == 0 {
-                            Ok((b_level, b_range))
-                        } else {
-                            Err(((a_level, a_range), (b_level, b_range)))
-                        }
-                    })
-                    .next()
-            });
-        self.ranges_after_offset(offset)
-            .filter(move |(l, _)| l >= &level)
-            .skip_while(move |(l, r)| {
-                first_item.as_ref().is_some_and(|(_, fir)| {
-                    (l > &level && r.contains(&fir.start)) || (l == &level && r.start == fir.start && r.end > fir.end)
-                })
+        let start_index = self.index_after_offset(offset);
+        let first_item = self.level_indices.get(&level).and_then(|indices| {
+            let position = indices.partition_point(|index| *index < start_index);
+            let mut index = *indices.get(position)?;
+            if index == start_index {
+                let start = self.ranges[index].1.start;
+                while self
+                    .ranges
+                    .get(index + 1)
+                    .is_some_and(|(next_level, next_range)| *next_level == level && next_range.start == start)
+                {
+                    index += 1;
+                }
+            }
+            let (first_level, first_range) = &self.ranges[index];
+            Some((*first_level, first_range.clone()))
+        });
+
+        let mut next_index = start_index;
+        std::iter::from_fn(move || {
+            let index = self.level_tree.first_at_or_above(next_index, level)?;
+            next_index = index + 1;
+            let (item_level, range) = &self.ranges[index];
+            Some((*item_level, range.clone()))
+        })
+        .skip_while(move |(l, r)| {
+            first_item.as_ref().is_some_and(|(_, fir)| {
+                (l > &level && r.contains(&fir.start)) || (l == &level && r.start == fir.start && r.end > fir.end)
             })
+        })
     }
 
     /// Return a unique, sorted list of all line break levels present before the next max level, added
     /// to all of the base semantic levels, in order from smallest to largest
     fn levels_in_remaining_text(&self, offset: usize) -> impl Iterator<Item = Level> + '_ {
-        self.ranges_after_offset(offset).map(|(l, _)| l).sorted().dedup()
+        let start_index = self.index_after_offset(offset);
+        self.level_indices
+            .iter()
+            .filter(move |(_, indices)| indices.last().is_some_and(|index| *index >= start_index))
+            .map(|(level, _)| *level)
     }
 
     /// Split a given text into iterator over each semantic chunk
@@ -182,10 +286,7 @@ where
 
     /// Clear out ranges we have moved past so future iterations are faster
     fn update_cursor(&mut self, cursor: usize) {
-        self.cursor += self.ranges[self.cursor..]
-            .iter()
-            .position(|(_, range)| range.start >= cursor)
-            .unwrap_or_else(|| self.ranges.len() - self.cursor);
+        self.cursor = self.index_after_offset(cursor);
     }
 }
 
@@ -216,6 +317,8 @@ where
     text: &'text str,
     /// The trimming method to apply
     trim: Trim,
+    /// Whether each yielded chunk carries the size measured for it
+    measure: bool,
 }
 
 impl<'sizer, 'text: 'sizer, Sizer, Level> TextChunks<'text, 'sizer, Sizer, Level>
@@ -230,6 +333,7 @@ where
         text: &'text str,
         offsets: Vec<(Level, Range<usize>)>,
         trim: Trim,
+        measure: bool,
     ) -> Self {
         let ChunkConfig {
             capacity,
@@ -237,6 +341,7 @@ where
             sizer,
             trim: trim_enabled,
         } = chunk_config;
+        let trim = if *trim_enabled { trim.for_text(text) } else { Trim::None };
         Self {
             capacity: *capacity,
             chunk_sizer: MemoizedChunkSizer::new(sizer),
@@ -247,24 +352,76 @@ where
             prev_item_end: 0,
             semantic_split: SemanticSplitRanges::new(offsets),
             text,
-            trim: if *trim_enabled { trim } else { Trim::None },
+            trim,
+            measure,
         }
     }
 
     /// Generate the next chunk, applying trimming settings.
-    /// Returns final byte offset and str.
+    /// Returns final byte offset, str and, when `measure` is set, its size.
     /// Will return `None` if given an invalid range.
-    fn next_chunk(&mut self) -> Option<(usize, &'text str)> {
+    fn next_chunk(&mut self) -> Option<(usize, &'text str, Option<usize>)> {
         self.semantic_split.update_cursor(self.cursor);
-        let low = self.update_next_sections();
-        let (start, end) = self.binary_search_next_chunk(low)?;
+        let low = self.update_next_sections(Retry::First);
+        let (mut start, mut end) = self.binary_search_next_chunk(low)?;
+        for retry in [Retry::SkipMarkLevels, Retry::SkipSemantic] {
+            if end >= self.text.len() || !is_mark_only(self.text.get(start..end)?) {
+                break;
+            }
+            let low = self.update_next_sections(retry);
+            (start, end) = self.binary_search_next_chunk(low)?;
+        }
+        // An overlap is measured trimmed, but a chunk spanning several lines keeps its leading
+        // indentation, so one opening on a wide whitespace run would share far more with the
+        // previous chunk than the overlap allows.
+        if start < self.prev_item_end {
+            let padding = leading_whitespace(self.text.get(start..end)?);
+            if padding > self.overlap.max {
+                start += padding;
+            }
+        }
+        if end < self.text.len()
+            && is_mark_only(self.text.get(end..)?)
+            && let Some(earlier) = self.end_before_mark_tail(start, end)
+        {
+            end = earlier;
+        }
         let chunk = self.text.get(start..end)?;
         self.chunk_stats.update_max_chunk_size(end - start);
+
+        let size = self
+            .measure
+            .then(|| self.chunk_sizer.chunk_size(start, chunk, self.trim));
 
         self.chunk_sizer.clear_cache();
         self.update_cursor(end);
 
-        Some(self.trim.trim(start, chunk))
+        let (offset, trimmed) = self.trim.trim(start, chunk);
+        Some((offset, trimmed, size))
+    }
+
+    /// An earlier end for the chunk `start..end` when everything after `end` is only marks.
+    ///
+    /// A closing quote, bracket or bullet that spills one section past a full chunk would
+    /// otherwise become a chunk of its own. Ending the chunk one content section sooner lets the
+    /// final chunk carry that section along with the marks, provided it fits the capacity.
+    fn end_before_mark_tail(&mut self, start: usize, end: usize) -> Option<usize> {
+        let text = self.text;
+        let tail_end = text.len();
+        let earlier = self
+            .next_sections
+            .iter()
+            .rev()
+            .map(|&(offset, section)| offset + section.len())
+            .filter(|&section_end| section_end < end && section_end > start)
+            .find(|&section_end| !lacks_content(&text[section_end..end]))?;
+        if lacks_content(&text[start..earlier]) {
+            return None;
+        }
+        let tail_size = self
+            .chunk_sizer
+            .chunk_size(earlier, &text[earlier..tail_end], self.trim);
+        self.capacity.fits(tail_size).is_le().then_some(earlier)
     }
 
     /// Use binary search to find the next chunk that fits within the chunk size
@@ -273,8 +430,7 @@ where
         let mut end = self.cursor;
         let mut equals_found = false;
         let mut high = self.next_sections.len().saturating_sub(1);
-        let mut successful_index = None;
-        let mut successful_chunk_size = None;
+        let mut lookahead_from = None;
 
         while low <= high {
             let mid = low + (high - low) / 2;
@@ -288,23 +444,20 @@ where
                 Ordering::Less => {
                     if text_end > end {
                         end = text_end;
-                        successful_index = Some(mid);
-                        successful_chunk_size = Some(chunk_size);
+                        lookahead_from = Some((mid, chunk_size));
                     }
                 }
                 Ordering::Equal => {
                     if text_end < end || !equals_found {
                         end = text_end;
-                        successful_index = Some(mid);
-                        successful_chunk_size = Some(chunk_size);
+                        lookahead_from = Some((mid, chunk_size));
                     }
                     equals_found = true;
                 }
                 Ordering::Greater => {
                     if mid == 0 && start == end {
-                        end = text_end;
-                        successful_index = Some(mid);
-                        successful_chunk_size = Some(chunk_size);
+                        // Not accepted yet: a longer prefix can still size within capacity.
+                        lookahead_from = Some((mid, chunk_size));
                     }
                 }
             }
@@ -318,23 +471,27 @@ where
             }
         }
 
-        if let (Some(successful_index), Some(chunk_size)) = (successful_index, successful_chunk_size) {
-            let mut range = successful_index..self.next_sections.len();
-            range.next();
-
-            for index in range {
-                let (offset, str) = self.next_sections[index];
+        if let Some((index, chunk_size)) = lookahead_from {
+            for &(offset, str) in &self.next_sections[index + 1..] {
                 let text_end = offset + str.len();
                 let chunk = self.text.get(start..text_end)?;
                 let size = self.chunk_sizer.chunk_size(start, chunk, self.trim);
                 if size <= chunk_size {
-                    if text_end > end {
+                    if size <= self.capacity.max && text_end > end {
                         end = text_end;
                     }
                 } else {
                     break;
                 }
             }
+        }
+
+        // No prefix fits, which only happens after level selection fell back to `Char` because no
+        // level's first section fits, so the first section is a single `char`: emit it alone rather
+        // than merged with a neighbour the sizer charges no more for, which would also be over capacity.
+        if end == start {
+            let (offset, first) = self.next_sections[0];
+            end = offset + first.len();
         }
 
         Some((start, end))
@@ -379,15 +536,16 @@ where
         self.cursor = start;
     }
 
-    /// Find the ideal next sections, breaking it up until we find the largest chunk.
-    /// Increasing length of chunk until we find biggest size to minimize validation time
-    /// on huge chunks
-    fn update_next_sections(&mut self) -> usize {
-        self.next_sections.clear();
-
-        let remaining_text = self.text.get(self.cursor..).unwrap();
-
-        let (semantic_level, mut max_offset) = self.chunk_sizer.find_correct_level(
+    /// The deepest semantic level whose first section still fits, with the offset cap it implies.
+    fn semantic_level_and_offset(
+        &mut self,
+        remaining_text: &'text str,
+        retry: Retry,
+    ) -> (Option<Level>, Option<usize>) {
+        if retry == Retry::SkipSemantic {
+            return (None, None);
+        }
+        self.chunk_sizer.find_correct_level(
             self.cursor,
             &self.capacity,
             self.semantic_split
@@ -397,9 +555,80 @@ where
                         .semantic_chunks(self.cursor, remaining_text, level)
                         .next()
                         .map(|(_, str)| (level, str))
+                })
+                .filter(|&(_, str)| !(retry != Retry::First && is_mark_only(str))),
+            self.trim,
+        )
+    }
+
+    /// The prefix of `remaining_text` the fallback levels need to look at.
+    ///
+    /// Unicode sentence and dictionary word segmentation scan the whole remaining text to find
+    /// the first segment, which made every chunk of a document with no newline levels cost
+    /// O(remaining) and the whole split quadratic. A chunk can never extend past the first
+    /// prefix that already exceeds the capacity, so the levels are computed on a prefix that
+    /// does, grown by doubling.
+    ///
+    /// The prefix ends where segmentation is independent of the text that was cut off. Sentence
+    /// rules can look arbitrarily far ahead only through an `ATerm` (`.`) that is not yet
+    /// followed by a letter, newline or other sentence terminator, so the prefix stops before
+    /// such a trailing `.`; other rules look a few characters ahead, covered by a fixed margin.
+    /// It relies on `size` never shrinking when text is appended, which holds for every sizer
+    /// the splitter ships.
+    fn fallback_window(&mut self, remaining_text: &'text str) -> &'text str {
+        let total = remaining_text.len();
+        let mut len = self.capacity.max.saturating_mul(4).max(MIN_WINDOW_BYTES);
+        loop {
+            if len >= total {
+                return remaining_text;
+            }
+            let end = stable_prefix_end(remaining_text, len);
+            let window = &remaining_text[..end];
+            if end > 0 {
+                let size = self.chunk_sizer.chunk_size(self.cursor, window, self.trim);
+                if self.capacity.fits(size).is_gt() {
+                    return window;
+                }
+            }
+            len = len.saturating_mul(2);
+        }
+    }
+
+    /// The fallback level to split on when no semantic level fits, with `max_offset` narrowed to it.
+    fn fallback_level_and_offset(
+        &mut self,
+        window: &'text str,
+        max_offset: Option<usize>,
+        retry: Retry,
+    ) -> (FallbackLevel, Option<usize>) {
+        let (semantic_level, fallback_max_offset) = self.chunk_sizer.find_correct_level(
+            self.cursor,
+            &self.capacity,
+            FallbackLevel::iter()
+                .filter_map(|level| level.sections(window).next().map(|(_, str)| (level, str)))
+                .filter(|&(level, str)| {
+                    !(retry != Retry::First && level == FallbackLevel::Sentence && is_mark_only(str))
                 }),
             self.trim,
         );
+
+        let max_offset = match (fallback_max_offset, max_offset) {
+            (Some(fallback), Some(max)) => Some(fallback.min(max)),
+            (fallback, max) => fallback.or(max),
+        };
+
+        (semantic_level.unwrap_or(FallbackLevel::Char), max_offset)
+    }
+
+    /// Find the ideal next sections, breaking it up until we find the largest chunk.
+    /// Increasing length of chunk until we find biggest size to minimize validation time
+    /// on huge chunks
+    fn update_next_sections(&mut self, retry: Retry) -> usize {
+        self.next_sections.clear();
+
+        let remaining_text = self.text.get(self.cursor..).unwrap();
+
+        let (semantic_level, mut max_offset) = self.semantic_level_and_offset(remaining_text, retry);
 
         let sections = if let Some(semantic_level) = semantic_level {
             Either::Left(
@@ -407,24 +636,13 @@ where
                     .semantic_chunks(self.cursor, remaining_text, semantic_level),
             )
         } else {
-            let (semantic_level, fallback_max_offset) = self.chunk_sizer.find_correct_level(
-                self.cursor,
-                &self.capacity,
-                FallbackLevel::iter()
-                    .filter_map(|level| level.sections(remaining_text).next().map(|(_, str)| (level, str))),
-                self.trim,
-            );
-
-            max_offset = match (fallback_max_offset, max_offset) {
-                (Some(fallback), Some(max)) => Some(fallback.min(max)),
-                (fallback, max) => fallback.or(max),
-            };
-
-            let fallback_level = semantic_level.unwrap_or(FallbackLevel::Char);
+            let window = self.fallback_window(remaining_text);
+            let (fallback_level, merged_max_offset) = self.fallback_level_and_offset(window, max_offset, retry);
+            max_offset = merged_max_offset;
 
             Either::Right(
                 fallback_level
-                    .sections(remaining_text)
+                    .sections(window)
                     .map(|(offset, text)| (self.cursor + offset, text)),
             )
         };
@@ -439,15 +657,10 @@ where
         let mut target_offset = self.chunk_stats.max_chunk_size.unwrap_or(max);
 
         loop {
-            let prev_num = self.next_sections.len();
-            for (offset, str) in sections.by_ref() {
-                self.next_sections.push((offset, str));
-                if offset + str.len() > (self.cursor.saturating_add(target_offset)) {
-                    break;
-                }
-            }
+            let offset_limit = self.cursor.saturating_add(target_offset);
+            let added = push_sections_until(&mut self.next_sections, &mut sections, offset_limit);
             let new_num = self.next_sections.len();
-            if new_num - prev_num == 0 {
+            if added == 0 {
                 break;
             }
 
@@ -457,7 +670,7 @@ where
                     break;
                 }
                 let chunk_size = self.chunk_sizer.chunk_size(
-                    offset,
+                    self.cursor,
                     self.text.get(self.cursor..text_end).expect("Invalid range"),
                     self.trim,
                 );
@@ -465,13 +678,7 @@ where
 
                 if fits.is_le() {
                     let final_offset = offset + str.len() - self.cursor;
-                    let size = chunk_size.max(1);
-                    let diff = (max - size).max(1);
-                    let avg_size = final_offset.div_ceil(size);
-
-                    target_offset = final_offset
-                        .saturating_add(diff.saturating_mul(avg_size))
-                        .saturating_add(final_offset.div_ceil(10));
+                    target_offset = grown_target_offset(final_offset, chunk_size, max);
                 }
 
                 match fits {
@@ -497,12 +704,89 @@ where
     }
 }
 
+/// Whether `text` holds only punctuation, markup marks and whitespace, with no letter or digit.
+///
+/// A cut that lands just before a sentence's closing mark, or a list bullet, heading marker or
+/// table pipe that is followed by a unit too long to join it, can leave a chunk that carries no
+/// content at all. Such a chunk is redone without anchoring to the level that produced it, which
+/// fills it from finer units instead. Anything that is neither alphanumeric nor whitespace counts
+/// as a mark, so typographic bullets and quotes are covered along with ASCII punctuation.
+fn is_mark_only(text: &str) -> bool {
+    !text.trim().is_empty() && lacks_content(text)
+}
+
+/// How a chunk is rebuilt after the previous attempt produced only marks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// The first attempt, anchored to the deepest semantic level whose first section fits.
+    First,
+    /// Skip levels that open on a mark, so a bullet or quote is filled from finer units.
+    SkipMarkLevels,
+    /// Ignore the semantic levels, for marks hidden behind a leading line break or space that
+    /// make every level look like it opens on content.
+    SkipSemantic,
+}
+
+/// Bytes of whitespace `text` opens with.
+fn leading_whitespace(text: &str) -> usize {
+    text.len() - text.trim_start().len()
+}
+
+/// Whether `text` has no letter or digit.
+fn lacks_content(text: &str) -> bool {
+    !text.chars().any(char::is_alphanumeric)
+}
+
+/// Smallest fallback lookahead window, so tiny capacities still see a few words.
+const MIN_WINDOW_BYTES: usize = 256;
+
+/// Bytes kept clear of the window end for rules that look a few characters ahead.
+const LOOKAHEAD_MARGIN_BYTES: usize = 64;
+
+/// End of the longest prefix of `text[..len]` whose fallback segmentation matches the full text.
+fn stable_prefix_end(text: &str, len: usize) -> usize {
+    let cut = text.floor_char_boundary(len.saturating_sub(LOOKAHEAD_MARGIN_BYTES));
+    let head = &text[..cut];
+    let last_terminator = head.char_indices().rev().find(|&(_, c)| {
+        c.is_alphabetic() || matches!(c, '.' | '!' | '?' | '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+    });
+    match last_terminator {
+        Some((position, '.')) => position,
+        _ => cut,
+    }
+}
+
+/// Drain `sections` into `next_sections` until one reaches past `offset_limit`, returning how many were added.
+fn push_sections_until<'text>(
+    next_sections: &mut Vec<(usize, &'text str)>,
+    sections: &mut impl Iterator<Item = (usize, &'text str)>,
+    offset_limit: usize,
+) -> usize {
+    let prev_num = next_sections.len();
+    for (offset, str) in sections.by_ref() {
+        next_sections.push((offset, str));
+        if offset + str.len() > offset_limit {
+            break;
+        }
+    }
+    next_sections.len() - prev_num
+}
+
+fn grown_target_offset(final_offset: usize, chunk_size: usize, max: usize) -> usize {
+    let size = chunk_size.max(1);
+    let diff = (max - size).max(1);
+    let avg_size = final_offset.div_ceil(size);
+    final_offset
+        .saturating_add(diff.saturating_mul(avg_size))
+        .saturating_add(final_offset.div_ceil(10))
+}
+
 impl<'sizer, 'text: 'sizer, Sizer, Level> Iterator for TextChunks<'text, 'sizer, Sizer, Level>
 where
     Sizer: ChunkSizer,
     Level: SemanticLevel,
 {
-    type Item = (usize, &'text str);
+    type Item = (usize, &'text str, Option<usize>);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -511,7 +795,7 @@ where
             }
 
             match self.next_chunk()? {
-                (_, "") => {}
+                (_, "", _) => {}
                 c => {
                     let item_end = c.0 + c.1.len();
                     if item_end <= self.prev_item_end {
@@ -544,46 +828,4 @@ impl ChunkStats {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunk_stats_empty() {
-        let stats = ChunkStats::new();
-        assert_eq!(stats.max_chunk_size, None);
-    }
-
-    #[test]
-    fn chunk_stats_one() {
-        let mut stats = ChunkStats::new();
-        stats.update_max_chunk_size(10);
-        assert_eq!(stats.max_chunk_size, Some(10));
-    }
-
-    #[test]
-    fn chunk_stats_multiple() {
-        let mut stats = ChunkStats::new();
-        stats.update_max_chunk_size(10);
-        stats.update_max_chunk_size(20);
-        stats.update_max_chunk_size(30);
-        assert_eq!(stats.max_chunk_size, Some(30));
-    }
-
-    impl SemanticLevel for usize {}
-
-    #[test]
-    fn semantic_ranges_are_sorted() {
-        let ranges = SemanticSplitRanges::new(vec![(0, 0..1), (1, 0..2), (0, 1..2), (2, 0..4)]);
-
-        assert_eq!(ranges.ranges, vec![(2, 0..4), (1, 0..2), (0, 0..1), (0, 1..2)]);
-    }
-
-    #[test]
-    fn semantic_ranges_skip_previous_ranges() {
-        let mut ranges = SemanticSplitRanges::new(vec![(0, 0..1), (1, 0..2), (0, 1..2), (2, 0..4)]);
-
-        ranges.update_cursor(1);
-
-        assert_eq!(ranges.ranges_after_offset(0).collect::<Vec<_>>(), vec![(0, 1..2)]);
-    }
-}
+mod tests;

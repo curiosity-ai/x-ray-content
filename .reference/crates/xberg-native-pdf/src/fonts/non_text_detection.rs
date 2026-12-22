@@ -388,7 +388,7 @@ mod tests {
             artifact_type: None,
             text: text.to_string(),
             bbox: Rect::new(0.0, 0.0, 10.0, 12.0),
-            font_name: "Helvetica".to_string(),
+            font_name: "Helvetica".into(),
             font_size: 12.0,
             font_weight: FontWeight::Normal,
             color: Color::black(),
@@ -409,8 +409,12 @@ mod tests {
             rotation_degrees: 0.0,
             wmode: 0,
             rtl_draw_logical: false,
+            ligature_glyph: false,
+            sheared: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink_extent: None,
+            inferred_space_offsets: Vec::new(),
         }
     }
 

@@ -26,6 +26,15 @@ const DETECTION_PLAN_CACHE_CAPACITY: usize = 4;
 /// `(height, width)` of a DBNet input — the key a shape-pinned plan is built for.
 type InputShape = (usize, usize);
 
+/// Detection acceptance thresholds, bundled so [`DbNet::get_text_boxes_core`] stays under
+/// the workspace parameter-count limit. ~keep
+#[derive(Debug, Clone, Copy)]
+struct DetectionThresholds {
+    box_score_thresh: f32,
+    box_thresh: f32,
+    un_clip_ratio: f32,
+}
+
 /// How a loaded DBNet is executed.
 enum Detector {
     /// One plan that accepts any input shape, reused for every page (`ort`).
@@ -207,9 +216,11 @@ impl DbNet {
                 scale.scale_width,
                 scale.scale_height,
             ),
-            box_score_thresh,
-            box_thresh,
-            un_clip_ratio,
+            DetectionThresholds {
+                box_score_thresh,
+                box_thresh,
+                un_clip_ratio,
+            },
         )?;
 
         Ok(text_boxes)
@@ -247,25 +258,27 @@ impl DbNet {
         rows: u32,
         cols: u32,
         s: &ScaleParam,
-        box_score_thresh: f32,
-        box_thresh: f32,
-        un_clip_ratio: f32,
+        thresholds: DetectionThresholds,
     ) -> Result<Vec<TextBox>, OcrError> {
         let max_side_thresh = 3.0;
+        let DetectionThresholds {
+            box_score_thresh,
+            box_thresh,
+            un_clip_ratio,
+        } = thresholds;
 
         let threshold_img = Self::binarize_predictions(pred_data, rows, cols, box_thresh)?;
         let dilated_img = Self::dilate_db_mask(&threshold_img);
 
-        let pred_img: image::ImageBuffer<image::Luma<f32>, Vec<f32>> =
-            image::ImageBuffer::from_vec(cols, rows, pred_data.to_vec()).ok_or_else(|| {
-                OcrError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "Failed to create image buffer from predictions: {} x {} dimensions may be invalid",
-                        cols, rows
-                    ),
-                ))
-            })?;
+        if pred_data.len() < cols as usize * rows as usize {
+            return Err(OcrError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Failed to create image buffer from predictions: {} x {} dimensions may be invalid",
+                    cols, rows
+                ),
+            )));
+        }
 
         let img_contours: Vec<imageproc::contours::Contour<i32>> = imageproc::contours::find_contours(&dilated_img);
 
@@ -282,7 +295,7 @@ impl DbNet {
                 continue;
             }
 
-            let score = Self::get_score(&contour, &pred_img)?;
+            let score = Self::get_score(&contour, pred_data, cols, rows);
             if score < box_score_thresh {
                 continue;
             }
@@ -292,37 +305,37 @@ impl DbNet {
                 continue;
             }
 
-            let mut clip_contour = Vec::new();
-            for point in &clip_box {
-                clip_contour.push(*point);
-            }
-
             let mut max_side_clip = 0.0;
-            let clip_min_box = Self::get_mini_box(&clip_contour, &mut max_side_clip)?;
+            let clip_min_box = Self::get_mini_box(&clip_box, &mut max_side_clip)?;
             if max_side_clip < max_side_thresh + 2.0 {
                 continue;
             }
 
-            let mut final_points = Vec::new();
-            for item in clip_min_box {
-                let x = (item.x / s.scale_width) as u32;
-                let ptx = x.min(s.src_width);
-
-                let y = (item.y / s.scale_height) as u32;
-                let pty = y.min(s.src_height);
-
-                final_points.push(ocr_result::Point { x: ptx, y: pty });
-            }
-
             let text_box = TextBox {
                 score,
-                points: final_points,
+                points: Self::scale_points_to_source(&clip_min_box, s),
             };
 
             rs_boxes.push(text_box);
         }
 
         Ok(rs_boxes)
+    }
+
+    /// Map DBNet's detection-space points (in the resized page's pixel grid) back to the
+    /// original page pixel grid, clamped to its bounds. ~keep
+    fn scale_points_to_source(points: &[imageproc::point::Point<f32>], s: &ScaleParam) -> Vec<ocr_result::Point> {
+        points
+            .iter()
+            .map(|item| {
+                let x = (item.x / s.scale_width) as u32;
+                let y = (item.y / s.scale_height) as u32;
+                ocr_result::Point {
+                    x: x.min(s.src_width),
+                    y: y.min(s.src_height),
+                }
+            })
+            .collect()
     }
 
     fn binarize_predictions(
@@ -333,6 +346,7 @@ impl DbNet {
     ) -> Result<image::GrayImage, OcrError> {
         let binary_data = predictions
             .iter()
+            .take(cols as usize * rows as usize)
             .map(|&prediction| if prediction > threshold { BINARY_FOREGROUND } else { 0 })
             .collect();
 
@@ -396,25 +410,17 @@ impl DbNet {
         });
 
         let mut box_points = Vec::new();
-        let index_1;
-        let index_4;
-        if rect_points[1].y > rect_points[0].y {
-            index_1 = 0;
-            index_4 = 1;
+        let (index_1, index_4) = if rect_points[1].y > rect_points[0].y {
+            (0, 1)
         } else {
-            index_1 = 1;
-            index_4 = 0;
-        }
+            (1, 0)
+        };
 
-        let index_2;
-        let index_3;
-        if rect_points[3].y > rect_points[2].y {
-            index_2 = 2;
-            index_3 = 3;
+        let (index_2, index_3) = if rect_points[3].y > rect_points[2].y {
+            (2, 3)
         } else {
-            index_2 = 3;
-            index_3 = 2;
-        }
+            (3, 2)
+        };
 
         box_points.push(rect_points[index_1]);
         box_points.push(rect_points[index_2]);
@@ -424,35 +430,21 @@ impl DbNet {
         Ok(box_points)
     }
 
-    fn get_score(
-        contour: &imageproc::contours::Contour<i32>,
-        f_map_mat: &image::ImageBuffer<image::Luma<f32>, Vec<f32>>,
-    ) -> Result<f32, OcrError> {
+    fn get_score(contour: &imageproc::contours::Contour<i32>, pred_data: &[f32], cols: u32, rows: u32) -> f32 {
         let mut xmin = i32::MAX;
         let mut xmax = i32::MIN;
         let mut ymin = i32::MAX;
         let mut ymax = i32::MIN;
 
         for point in contour.points.iter() {
-            let x = point.x;
-            let y = point.y;
-
-            if x < xmin {
-                xmin = x;
-            }
-            if x > xmax {
-                xmax = x;
-            }
-            if y < ymin {
-                ymin = y;
-            }
-            if y > ymax {
-                ymax = y;
-            }
+            xmin = xmin.min(point.x);
+            xmax = xmax.max(point.x);
+            ymin = ymin.min(point.y);
+            ymax = ymax.max(point.y);
         }
 
-        let width = f_map_mat.width() as i32;
-        let height = f_map_mat.height() as i32;
+        let width = cols as i32;
+        let height = rows as i32;
 
         xmin = xmin.max(0).min(width - 1);
         xmax = xmax.max(0).min(width - 1);
@@ -463,25 +455,33 @@ impl DbNet {
         let roi_height = ymax - ymin + 1;
 
         if roi_width <= 0 || roi_height <= 0 {
-            return Ok(0.0);
+            return 0.0;
         }
 
         let mut mask = image::GrayImage::new(roi_width as u32, roi_height as u32);
 
-        let mut pts = Vec::<imageproc::point::Point<i32>>::new();
-        for point in contour.points.iter() {
-            pts.push(imageproc::point::Point::new(point.x - xmin, point.y - ymin));
-        }
+        let pts: Vec<imageproc::point::Point<i32>> = contour
+            .points
+            .iter()
+            .map(|point| imageproc::point::Point::new(point.x - xmin, point.y - ymin))
+            .collect();
 
         imageproc::drawing::draw_polygon_mut(&mut mask, pts.as_slice(), image::Luma([255]));
 
-        let cropped_img =
-            image::imageops::crop_imm(f_map_mat, xmin as u32, ymin as u32, roi_width as u32, roi_height as u32)
-                .to_image();
+        let mut sum: f32 = 0.0;
+        let mut count: u32 = 0;
+        for (row, mask_row) in mask.as_raw().chunks_exact(roi_width as usize).enumerate() {
+            let start = (ymin as usize + row) * cols as usize + xmin as usize;
+            let pred_row = &pred_data[start..start + roi_width as usize];
+            for (px, &m) in pred_row.iter().zip(mask_row) {
+                if m > 0 {
+                    sum += *px;
+                    count += 1;
+                }
+            }
+        }
 
-        let mean = OcrUtils::calculate_mean_with_mask(&cropped_img, &mask);
-
-        Ok(mean)
+        if count == 0 { 0.0 } else { sum / count as f32 }
     }
 
     fn unclip(
@@ -673,5 +673,71 @@ mod tests {
                 0,
             ]
         );
+    }
+
+    fn detection_fixture() -> (Vec<f32>, u32, u32) {
+        let (cols, rows) = (64u32, 40u32);
+        let mut map = vec![0.0f32; (cols * rows) as usize];
+        for y in 8..16u32 {
+            for x in 6..40u32 {
+                map[(y * cols + x) as usize] = 0.55 + ((x + y) % 7) as f32 * 0.05;
+            }
+        }
+        for y in 26..34u32 {
+            for x in 20..58u32 {
+                map[(y * cols + x) as usize] = 0.9 - ((x * y) % 5) as f32 * 0.04;
+            }
+        }
+        (map, cols, rows)
+    }
+
+    #[test]
+    fn should_report_the_boxes_and_scores_of_a_synthetic_prediction_map() {
+        let (map, cols, rows) = detection_fixture();
+        let scale = ScaleParam::new(cols, rows, cols, rows, 1.0, 1.0);
+        let thresholds = DetectionThresholds {
+            box_score_thresh: 0.5,
+            box_thresh: 0.3,
+            un_clip_ratio: 1.5,
+        };
+
+        let boxes = DbNet::get_text_boxes_core(&map, rows, cols, &scale, thresholds).unwrap();
+
+        let summary: Vec<(f32, Vec<(u32, u32)>)> = boxes
+            .iter()
+            .map(|b| (b.score, b.points.iter().map(|p| (p.x, p.y)).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0.6039687, vec![(1, 3), (45, 3), (45, 21), (1, 21)]),
+                (0.7198858, vec![(15, 21), (63, 21), (63, 39), (15, 39)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_score_only_the_page_map_when_the_detector_returns_extra_values() {
+        let (map, cols, rows) = detection_fixture();
+        let scale = ScaleParam::new(cols, rows, cols, rows, 1.0, 1.0);
+        let thresholds = DetectionThresholds {
+            box_score_thresh: 0.5,
+            box_thresh: 0.3,
+            un_clip_ratio: 1.5,
+        };
+        let mut longer = map.clone();
+        longer.extend(std::iter::repeat_n(1.0f32, map.len()));
+
+        let exact = DbNet::get_text_boxes_core(&map, rows, cols, &scale, thresholds).unwrap();
+        let extended = DbNet::get_text_boxes_core(&longer, rows, cols, &scale, thresholds).unwrap();
+        let summarize = |boxes: &[TextBox]| -> Vec<(f32, Vec<(u32, u32)>)> {
+            boxes
+                .iter()
+                .map(|b| (b.score, b.points.iter().map(|p| (p.x, p.y)).collect()))
+                .collect()
+        };
+
+        assert_eq!(summarize(&extended), summarize(&exact));
+        assert!(DbNet::get_text_boxes_core(&map[..map.len() - 1], rows, cols, &scale, thresholds).is_err());
     }
 }

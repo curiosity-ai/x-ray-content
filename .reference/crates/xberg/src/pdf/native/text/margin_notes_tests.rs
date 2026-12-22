@@ -1,0 +1,255 @@
+use super::*;
+use xberg_native_pdf::geometry::Rect;
+
+#[path = "margin_notes_tests/note_detection.rs"]
+mod note_detection;
+
+#[path = "margin_notes_tests/placement.rs"]
+mod placement;
+
+#[path = "margin_notes_tests/paragraph.rs"]
+mod paragraph;
+
+fn span(text: &str, x: f32, y: f32, width: f32, font_size: f32) -> TextSpan {
+    TextSpan {
+        text: text.to_string(),
+        bbox: Rect {
+            x,
+            y,
+            width,
+            height: font_size,
+        },
+        font_size,
+        ..TextSpan::default()
+    }
+}
+
+const BODY_LINE: &str = "running prose of the body paragraph with many words on every line";
+
+/// A heading, then a seven-line body paragraph whose second to fourth lines have a
+/// three-line 8pt note beside them in the left margin, then the next paragraph. Spans 1-7
+/// are the body lines, 8-10 the note lines, 11 the next paragraph.
+fn page() -> Vec<TextSpan> {
+    page_with_pitch(13.0)
+}
+
+/// [`page`] with the body set on `pitch` point baselines.
+fn page_with_pitch(pitch: f32) -> Vec<TextSpan> {
+    let first = 670.0;
+    let mut spans = vec![span("Section heading", 138.0, first + 30.0, 200.0, 16.0)];
+    for row in 0..7 {
+        spans.push(span(
+            &format!("Body {row} {BODY_LINE}"),
+            138.0,
+            first - row as f32 * pitch,
+            380.0,
+            10.0,
+        ));
+    }
+    for row in 0..3 {
+        spans.push(span(
+            &format!("Note line {row}"),
+            40.0,
+            first - pitch - row as f32 * 9.6,
+            88.0,
+            8.0,
+        ));
+    }
+    spans.push(span(
+        &format!("Next {BODY_LINE}"),
+        138.0,
+        first - 6.0 * pitch - 2.5 * pitch,
+        380.0,
+        10.0,
+    ));
+    spans
+}
+
+/// Run the pass and check it returns a permutation of the order it was given.
+fn gather(spans: &[TextSpan], order: &mut Vec<usize>) {
+    let mut before = order.clone();
+    gather_interleaved_margin_notes(spans, 595.0, order);
+    let mut after = order.clone();
+    before.sort_unstable();
+    after.sort_unstable();
+    assert_eq!(after, before, "the pass must only reorder spans");
+}
+
+/// The body read top to bottom with the note's lines between its second, third and fourth.
+const INTERLEAVED: [usize; 12] = [0, 1, 2, 8, 3, 9, 4, 10, 5, 6, 7, 11];
+
+fn texts(spans: &[TextSpan], order: &[usize]) -> Vec<String> {
+    order.iter().map(|&index| spans[index].text.clone()).collect()
+}
+
+/// A heading, ten body lines with nothing but an indent or a short line to set the first
+/// three apart from the last seven (`classify_region` calls no fewer than six lines prose),
+/// a three-line note beside the sixth to eighth, then the next paragraph. Spans 1-10 are the
+/// body lines, 11-13 the note lines, 14 the next paragraph; the order interleaves the note.
+fn page_with_two_paragraphs() -> (Vec<TextSpan>, Vec<usize>) {
+    let mut spans = vec![span("Section heading", 138.0, 700.0, 200.0, 16.0)];
+    for row in 0..10 {
+        spans.push(span(
+            &format!("Body {row} {BODY_LINE}"),
+            138.0,
+            670.0 - row as f32 * 13.0,
+            380.0,
+            10.0,
+        ));
+    }
+    for row in 0..3 {
+        spans.push(span(
+            &format!("Note line {row}"),
+            40.0,
+            605.0 - row as f32 * 9.6,
+            88.0,
+            8.0,
+        ));
+    }
+    spans.push(span(&format!("Next {BODY_LINE}"), 138.0, 520.5, 380.0, 10.0));
+    (spans, vec![0, 1, 2, 3, 4, 5, 6, 11, 7, 12, 8, 13, 9, 10, 14])
+}
+
+/// The order [`page_with_two_paragraphs`] gives once the note is gathered before the
+/// paragraph of its last seven lines.
+const NOTE_BEFORE_THE_SECOND_PARAGRAPH: [usize; 15] = [0, 1, 2, 3, 11, 12, 13, 4, 5, 6, 7, 8, 9, 10, 14];
+
+/// [`page_with_two_paragraphs`]'s order with the note gathered before the first body line,
+/// as when nothing sets the first three lines apart.
+const NOTE_BEFORE_THE_FIRST_PARAGRAPH: [usize; 15] = [0, 11, 12, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14];
+
+/// A heading, a ten-line paragraph, a three-line 8pt note for each `(x, width, top line's y)`,
+/// then the next paragraph. Spans 1-10 are the body lines, 11-13 the first note, 14-16 the
+/// second, and the last span the next paragraph.
+fn paragraph_with_notes(notes: &[(f32, f32, f32)]) -> Vec<TextSpan> {
+    let mut spans = vec![span("Section heading", 138.0, 700.0, 200.0, 16.0)];
+    for row in 0..10 {
+        spans.push(span(
+            &format!("Body {row} {BODY_LINE}"),
+            138.0,
+            670.0 - row as f32 * 13.0,
+            380.0,
+            10.0,
+        ));
+    }
+    for &(x, width, first) in notes {
+        for row in 0..3 {
+            spans.push(span(
+                &format!("Note {first} line {row}"),
+                x,
+                first - row as f32 * 9.6,
+                width,
+                8.0,
+            ));
+        }
+    }
+    spans.push(span(&format!("Next {BODY_LINE}"), 138.0, 520.5, 380.0, 10.0));
+    spans
+}
+
+/// [`paragraph_with_notes`] with two notes, beside body lines 2-4 and 7-9, read line by line.
+const TWO_NOTES_INTERLEAVED: [usize; 18] = [0, 1, 2, 11, 3, 12, 4, 13, 5, 6, 7, 14, 8, 15, 9, 16, 10, 17];
+
+/// [`TWO_NOTES_INTERLEAVED`] with both notes gathered before the paragraph, top note first.
+const TWO_NOTES_BEFORE_THE_PARAGRAPH: [usize; 18] = [0, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17];
+
+/// Two columns of seven lines, the right one set `offset` points lower than the left, read
+/// column by column, with a three-line note in the right margin beside the right column's
+/// second to fourth lines. Spans 0-6 are the left column, 7-13 the right, 14-16 the note.
+fn two_columns_with_a_right_note(offset: f32) -> (Vec<TextSpan>, Vec<usize>) {
+    let mut spans = Vec::new();
+    for (x, top) in [(57.0, 670.0), (307.0, 670.0 - offset)] {
+        for row in 0..7 {
+            spans.push(span(
+                &format!("Column {x} line {row} {BODY_LINE}"),
+                x,
+                top - row as f32 * 13.0,
+                230.0,
+                10.0,
+            ));
+        }
+    }
+    for row in 0..3 {
+        spans.push(span(
+            &format!("Note line {row}"),
+            545.0,
+            657.0 - offset - row as f32 * 9.6,
+            45.0,
+            8.0,
+        ));
+    }
+    let order = (0..9).chain([14, 9, 15, 10, 16]).chain(11..14).collect();
+    (spans, order)
+}
+
+/// Run the pass over every rotation of `order` and its reverse, and check it moves nothing but
+/// the note `blocks`, each given top to bottom: every other span keeps its order, and each
+/// block either keeps its place among them or ends up as one run, top to bottom.
+fn assert_every_order_moves_only_whole_blocks(spans: &[TextSpan], order: &[usize], blocks: &[&[usize]]) {
+    for shift in 0..order.len() {
+        let mut rotated = order.to_vec();
+        rotated.rotate_left(shift);
+        for _ in 0..2 {
+            let before = rotated.clone();
+            gather(spans, &mut rotated);
+            assert_moves_only_whole_blocks(&before, &rotated, blocks);
+            rotated.reverse();
+        }
+    }
+}
+
+fn assert_moves_only_whole_blocks(before: &[usize], after: &[usize], blocks: &[&[usize]]) {
+    let in_a_block = |index: usize| blocks.iter().any(|block| block.contains(&index));
+    let view = |order: &[usize], block: &[usize]| -> Vec<usize> {
+        order
+            .iter()
+            .copied()
+            .filter(|&index| !in_a_block(index) || block.contains(&index))
+            .collect()
+    };
+    assert_eq!(
+        view(before, &[]),
+        view(after, &[]),
+        "only note blocks may move: {before:?} -> {after:?}"
+    );
+    for block in blocks {
+        let slots: Vec<usize> = block
+            .iter()
+            .map(|index| after.iter().position(|slot| slot == index).expect("a permutation"))
+            .collect();
+        let one_run_top_to_bottom = slots.windows(2).all(|pair| pair[1] == pair[0] + 1);
+        assert!(
+            one_run_top_to_bottom || view(before, block) == view(after, block),
+            "block {block:?} must stay put or move as one run: {before:?} -> {after:?}"
+        );
+    }
+}
+
+/// The page of [`notes_in_both_margins_go_with_their_own_columns`] and its interleaved order.
+fn two_columns_with_notes_in_both_margins() -> (Vec<TextSpan>, Vec<usize>) {
+    let mut spans = Vec::new();
+    for x in [57.0, 307.0] {
+        for row in 0..7 {
+            spans.push(span(
+                &format!("Column {x} line {row} {BODY_LINE}"),
+                x,
+                670.0 - row as f32 * 13.0,
+                230.0,
+                10.0,
+            ));
+        }
+    }
+    for (x, width) in [(10.0, 40.0), (545.0, 45.0)] {
+        for row in 0..3 {
+            spans.push(span(
+                &format!("Note {x} line {row}"),
+                x,
+                657.0 - row as f32 * 9.6,
+                width,
+                8.0,
+            ));
+        }
+    }
+    let order = vec![0, 1, 14, 2, 15, 3, 16, 4, 5, 6, 7, 8, 17, 9, 18, 10, 19, 11, 12, 13];
+    (spans, order)
+}

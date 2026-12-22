@@ -5,6 +5,15 @@ ort_version="${1:?ort-version required}"
 dest_dir="${2:-crates/xberg-node}"
 arch_id="${3:-}"
 strategy="${4:-system}"
+add_macos_rpath="${5-true}"
+
+case "$add_macos_rpath" in
+true | false) ;;
+*)
+  echo "add-macos-rpath must be true or false" >&2
+  exit 2
+  ;;
+esac
 
 extract_dir="$RUNNER_TEMP/onnxruntime"
 
@@ -13,13 +22,19 @@ if [ -z "$arch_id" ]; then
   if [ "$arch" = "arm64" ]; then
     arch_id="arm64"
   else
-    arch_id="x64"
+    arch_id="$arch"
   fi
 fi
 
 case "$arch_id" in
-arm64) ort_arch="arm64" ;;
-x64) ort_arch="x86_64" ;;
+arm64)
+  ort_arch="arm64"
+  nuget_rid="osx-arm64"
+  ;;
+x64 | x86_64)
+  echo "::error::Intel macOS (x86_64) is not supported; xberg-io ships Apple Silicon (arm64) builds only" >&2
+  exit 1
+  ;;
 *)
   echo "Unsupported macOS arch-id: $arch_id" >&2
   exit 1
@@ -27,22 +42,21 @@ x64) ort_arch="x86_64" ;;
 esac
 echo "Using macOS ONNX Runtime arch: $ort_arch"
 
-# Last Microsoft x86_64 macOS release (1.24 dropped the arch). Self-contained
-# with a macOS 13.4 floor; ort built with api-18 accepts any runtime >= 1.18. ~keep
-if [ "$ort_arch" = "x86_64" ]; then
-  ort_version="1.23.2"
+if [[ ! "$ort_version" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+  echo "Invalid ONNX Runtime version: $ort_version" >&2
+  exit 1
 fi
 
 ort_root="$extract_dir/onnxruntime-osx-${ort_arch}-${ort_version}"
 
 if [ ! -d "$ort_root" ]; then
   echo "Cache miss: Downloading ONNX Runtime ${ort_version} for macOS ${ort_arch}"
-  archive="onnxruntime-osx-${ort_arch}-${ort_version}.tgz"
-  mkdir -p "$extract_dir"
-  curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" \
-    "https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/$archive"
-  tar -xzf "$RUNNER_TEMP/$archive" -C "$extract_dir"
+  script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+  # A custom version needs a trusted manifest with its NuGet package and PyPI wheel digests. ~keep
+  checksums="${ORT_CHECKSUMS_FILE:-$script_dir/checksums.sha256}"
+  bash "$script_dir/stage-runtime.sh" "$ort_version" "$nuget_rid" "$ort_root" "$checksums"
 else
+  # The extracted-tree cache does not retain the package for re-verification. ~keep
   echo "Cache hit: Using cached ONNX Runtime ${ort_version}"
 fi
 
@@ -64,11 +78,13 @@ dest="$GITHUB_WORKSPACE/$dest_dir"
 mkdir -p "$dest"
 cp -f "$ort_root/lib/"libonnxruntime*.dylib "$dest/"
 
-rpath_flag="-C link-arg=-Wl,-rpath,@loader_path"
 if [ -n "${RUSTFLAGS:-}" ]; then
-  rustflags="$RUSTFLAGS -L $ort_root/lib $rpath_flag"
+  rustflags="$RUSTFLAGS -L $ort_root/lib"
 else
-  rustflags="-L $ort_root/lib $rpath_flag"
+  rustflags="-L $ort_root/lib"
+fi
+if [ "$add_macos_rpath" = "true" ]; then
+  rustflags="$rustflags -C link-arg=-Wl,-rpath,@loader_path"
 fi
 
 if [ "$strategy" = "bundled" ]; then

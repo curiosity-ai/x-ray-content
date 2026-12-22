@@ -61,14 +61,15 @@ pub struct PdfFormField {
     #[serde(default)]
     pub flags: u32,
 
-    /// 1-indexed page the field's widget appears on. Currently always `None` for
-    /// AcroForm fields; page assignment is a deferred enhancement requiring spatial
-    /// analysis of widget annotations per page.
+    /// 1-indexed page of the field's widget, from the page whose `/Annots` holds it or else
+    /// from its `/P` entry. `None` for a widget on no page, for a field whose widgets are on
+    /// different pages, and for XFA-only fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
 
     /// Widget bounding box on its page, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub bbox: Option<BoundingBox>,
 
     /// Maximum input length for text fields, if specified.

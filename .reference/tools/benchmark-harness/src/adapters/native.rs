@@ -1,17 +1,463 @@
 //! Native Xberg Rust adapter
 //!
-//! This adapter uses the Xberg Rust core library directly for maximum performance.
-//! It serves as the baseline for comparing language bindings.
+//! This adapter measures same-process Xberg extraction latency after a configured warmup.
+//! Its rows are reported separately from cold-process competitive rankings.
+
+use super::layout_failures::layout_failure_in_document;
 
 use crate::adapter::FrameworkAdapter;
-use crate::extract_xberg_file;
-use crate::monitoring::ResourceMonitor;
-use crate::types::{BenchmarkResult, ErrorKind, FrameworkCapabilities, OcrStatus, PerformanceMetrics};
+use crate::adapters::subprocess::SubprocessAdapter;
+use crate::extract_xberg_file_with_options;
+use crate::monitoring::{ResourceMonitor, ResourceStats};
+use crate::types::{
+    BatchCapability, BatchEntryPoint, BatchTimingScope, BenchmarkResult, ErrorKind, FrameworkCapabilities,
+    MemoryMethod, OcrStatus, PerformanceMetrics, ResourceMeasurementScope, TimingRegime,
+};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use xberg::{ExtractedDocument, ExtractionConfig, FormatMetadata};
+
+/// Assemble the metrics block every `BenchmarkResult` in this adapter carries.
+///
+/// Harness-process RSS and CPU cannot be attributed to one extraction, so these metrics are
+/// explicitly unavailable while latency and throughput remain reportable. ~keep
+fn metrics_from(resource_stats: &ResourceStats, throughput_bytes_per_sec: f64) -> PerformanceMetrics {
+    let _ = resource_stats;
+    PerformanceMetrics {
+        baseline_memory_bytes: 0,
+        peak_memory_bytes: 0,
+        memory_method: MemoryMethod::Sampled,
+        self_reported_peak_memory_bytes: None,
+        peak_memory_delta_bytes: 0,
+        avg_cpu_percent: 0.0,
+        cpu_seconds: 0.0,
+        throughput_bytes_per_sec,
+        p50_memory_bytes: 0,
+        p95_memory_bytes: 0,
+        p99_memory_bytes: 0,
+    }
+}
+
+fn native_capabilities() -> FrameworkCapabilities {
+    FrameworkCapabilities {
+        timing_regime: TimingRegime::WarmInProcess,
+        resource_measurement_scope: ResourceMeasurementScope::HarnessProcessLatencyOnly,
+        supported_extensions: native_supported_extensions(),
+        ocr_support: true,
+        batch_support: true,
+        batch_capability: Some(native_batch_capability()),
+        supported_output_formats: vec![
+            crate::types::OutputFormat::Markdown,
+            crate::types::OutputFormat::Plaintext,
+        ],
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        ..Default::default()
+    }
+}
+
+fn native_batch_capability() -> BatchCapability {
+    BatchCapability {
+        entry_point: BatchEntryPoint::XbergRustEngineExtractBatch,
+        timing_scope: BatchTimingScope::WarmSteadyState,
+        per_item_timing: true,
+    }
+}
+
+static NATIVE_BATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn native_batch_sample_id(adapter: &NativeAdapter) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let sequence = NATIVE_BATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let invocation_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&(std::ptr::from_ref(adapter).addr() as u64).to_le_bytes());
+    hasher.update(&sequence.to_le_bytes());
+    hasher.update(&invocation_time.to_le_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// The per-file facts both single-file rows share, independent of extraction success.
+struct SingleResultContext<'a> {
+    framework: &'a str,
+    output_format: crate::types::OutputFormat,
+    file_path: &'a Path,
+    file_size: u64,
+    duration: Duration,
+    extraction_duration: Duration,
+    resource_stats: &'a ResourceStats,
+}
+
+fn single_failure_result(context: SingleResultContext<'_>, error: &Error, timed_out: bool) -> BenchmarkResult {
+    let error_kind = if timed_out {
+        ErrorKind::Timeout
+    } else if matches!(error, Error::LayoutFailed(_)) {
+        ErrorKind::LayoutFailed
+    } else {
+        ErrorKind::HarnessError
+    };
+    BenchmarkResult {
+        framework: context.framework.to_string(),
+        output_format: context.output_format,
+        file_path: context.file_path.to_path_buf(),
+        file_size: context.file_size,
+        success: false,
+        error_message: Some(error.to_string()),
+        error_kind,
+        duration: context.duration,
+        extraction_duration: Some(context.extraction_duration),
+        subprocess_overhead: Some(Duration::ZERO),
+        metrics: metrics_from(context.resource_stats, 0.0),
+        quality: None,
+        iterations: vec![],
+        statistics: None,
+        cold_start_duration: None,
+        file_extension: context
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("unknown")
+            .to_lowercase(),
+        framework_capabilities: native_capabilities(),
+        pdf_metadata: None,
+        ocr_status: OcrStatus::Unknown,
+        extracted_text: None,
+        system_load: None,
+        fixture_family: None,
+    }
+}
+
+fn single_success_result(
+    context: SingleResultContext<'_>,
+    extraction_result: ExtractedDocument,
+    ocr_status: OcrStatus,
+    throughput: f64,
+) -> BenchmarkResult {
+    let (success, error_message, error_kind) = if extraction_result.content.trim().is_empty() {
+        (
+            false,
+            Some("Framework returned empty content".to_string()),
+            ErrorKind::EmptyContent,
+        )
+    } else {
+        (true, None, ErrorKind::None)
+    };
+
+    BenchmarkResult {
+        framework: context.framework.to_string(),
+        output_format: context.output_format,
+        file_path: context.file_path.to_path_buf(),
+        file_size: context.file_size,
+        success,
+        error_message,
+        error_kind,
+        duration: context.duration,
+        extraction_duration: Some(context.extraction_duration),
+        subprocess_overhead: Some(Duration::ZERO),
+        metrics: metrics_from(context.resource_stats, throughput),
+        quality: None,
+        iterations: vec![],
+        statistics: None,
+        cold_start_duration: None,
+        file_extension: context
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("unknown")
+            .to_lowercase(),
+        framework_capabilities: native_capabilities(),
+        pdf_metadata: None,
+        ocr_status,
+        extracted_text: Some(extraction_result.content),
+        system_load: None,
+        fixture_family: None,
+    }
+}
+
+fn reject_zero_timeout(timeout: Duration, cancel_token: &xberg::cancellation::CancellationToken) -> Result<()> {
+    if timeout.is_zero() {
+        cancel_token.cancel();
+        return Err(Error::Timeout(
+            "Batch extraction exceeded 0ns; retained Engine is no longer reusable".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn sum_file_sizes(file_paths: &[&Path]) -> u64 {
+    file_paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Validate the per-file OCR arrays against `file_paths` and build one `ExtractInput` per file.
+///
+/// # Errors
+///
+/// Returns [`Error::Benchmark`] if the OCR arrays do not have one entry per file — a mismatch
+/// would silently misalign the overrides.
+fn build_batch_inputs(
+    file_paths: &[&Path],
+    force_ocr: &[bool],
+    ocr_languages: &[Option<String>],
+    config: &ExtractionConfig,
+) -> Result<Vec<xberg::ExtractInput>> {
+    if force_ocr.len() != file_paths.len() || ocr_languages.len() != file_paths.len() {
+        return Err(Error::Benchmark(format!(
+            "native batch config cardinality mismatch for {} files",
+            file_paths.len()
+        )));
+    }
+
+    Ok(file_paths
+        .iter()
+        .zip(force_ocr)
+        .zip(ocr_languages)
+        .map(|((path, force_ocr), ocr_language)| build_batch_input(path, *force_ocr, ocr_language.as_deref(), config))
+        .collect())
+}
+
+/// Turn one successful batch envelope into one row per input file.
+///
+/// Xberg returns successful documents in discovery order, each carrying `source_index`, and
+/// reports failed inputs separately by request index. Reject ambiguous or missing outcomes, then
+/// emit exactly one request-ordered row. Multi-document inputs fail closed because their child
+/// timing and metadata cannot be truthfully collapsed into one performance row. ~keep
+fn assemble_batch_rows(
+    context: &BatchRowContext<'_>,
+    file_paths: &[&Path],
+    output: &xberg::ExtractionResult,
+    reject_layout_failures: bool,
+    config: &ExtractionConfig,
+) -> Result<Vec<BenchmarkResult>> {
+    let mut results_by_input: Vec<Vec<&ExtractedDocument>> = vec![Vec::new(); file_paths.len()];
+    for (position, result) in output.results.iter().enumerate() {
+        let source_index = result
+            .metadata
+            .additional
+            .get("source_index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| {
+                Error::Benchmark(format!(
+                    "native batch result at position {position} is missing a valid metadata.additional.source_index"
+                ))
+            })?;
+        let Some(slot) = results_by_input.get_mut(source_index) else {
+            return Err(Error::Benchmark(format!(
+                "native batch result at position {position} has out-of-range source_index {source_index} for {} inputs",
+                file_paths.len()
+            )));
+        };
+        slot.push(result);
+    }
+
+    let mut errors_by_input = vec![None; file_paths.len()];
+    for error in &output.errors {
+        let Some(slot) = errors_by_input.get_mut(error.index) else {
+            return Err(Error::Benchmark(format!(
+                "native batch error has out-of-range input index {} for {} inputs",
+                error.index,
+                file_paths.len()
+            )));
+        };
+        if slot.replace(error.message.as_str()).is_some() {
+            return Err(Error::Benchmark(format!(
+                "native batch returned multiple errors for input index {}",
+                error.index
+            )));
+        }
+    }
+
+    file_paths
+        .iter()
+        .enumerate()
+        .map(|(input_index, file_path)| {
+            let documents = &results_by_input[input_index];
+            match (documents.is_empty(), errors_by_input[input_index]) {
+                (false, Some(_)) => Err(Error::Benchmark(format!(
+                    "native batch returned both results and an error for input index {input_index}"
+                ))),
+                (true, Some(message)) => Ok(batch_failure_result(
+                    context,
+                    file_path,
+                    message.to_string(),
+                    ErrorKind::FrameworkError,
+                )),
+                (false, None) if documents.len() == 1 => match (reject_layout_failures, layout_failure_in_document(documents[0])) {
+                    (true, Some(message)) => Ok(batch_failure_result(
+                        context,
+                        file_path,
+                        message,
+                        ErrorKind::LayoutFailed,
+                    )),
+                    _ => Ok(batch_success_result(context, file_path, documents[0], config)),
+                },
+                (false, None) => Err(Error::Benchmark(format!(
+                    "native batch returned multiple results for input index {input_index}; cannot aggregate per-child timing and metadata truthfully"
+                ))),
+                (true, None) => Err(Error::Benchmark(format!(
+                    "native batch returned no result or error for input index {input_index}"
+                ))),
+            }
+        })
+        .collect()
+}
+
+fn finalize_batch_rows(
+    adapter: &NativeAdapter,
+    mut results: Vec<BenchmarkResult>,
+    total_duration: Duration,
+    resource_stats: &ResourceStats,
+) -> Vec<BenchmarkResult> {
+    let successful_bytes: u64 = results
+        .iter()
+        .filter(|result| result.success)
+        .map(|result| result.file_size)
+        .sum();
+    let batch_throughput = if total_duration.is_zero() {
+        0.0
+    } else {
+        successful_bytes as f64 / total_duration.as_secs_f64()
+    };
+    let throughput_anchor = results.iter().position(|result| result.success);
+    let batch_sample_id = native_batch_sample_id(adapter);
+    for (index, result) in results.iter_mut().enumerate() {
+        result.duration = total_duration;
+        result.subprocess_overhead = Some(Duration::ZERO);
+        result.metrics = metrics_from(resource_stats, batch_throughput);
+        result.framework_capabilities.batch_performance_sample = Some(throughput_anchor == Some(index));
+        result.framework_capabilities.batch_sample_id = Some(batch_sample_id.clone());
+    }
+    results
+}
+
+/// The facts every row of one batch shares.
+struct BatchRowContext<'a> {
+    framework: &'a str,
+    output_format: crate::types::OutputFormat,
+    avg_duration_per_file: Duration,
+    resource_stats: &'a ResourceStats,
+}
+
+/// Build a failed per-file row. Used for both a whole-batch failure and a per-input
+/// `output.errors` entry, so both paths carry identical metrics. ~keep
+fn batch_failure_result(
+    context: &BatchRowContext<'_>,
+    file_path: &Path,
+    error_message: String,
+    error_kind: ErrorKind,
+) -> BenchmarkResult {
+    let file_size = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+    let file_extension = file_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_string();
+    BenchmarkResult {
+        framework: context.framework.to_string(),
+        output_format: context.output_format,
+        file_path: file_path.to_path_buf(),
+        file_size,
+        success: false,
+        error_message: Some(error_message),
+        error_kind,
+        duration: context.avg_duration_per_file,
+        extraction_duration: Some(context.avg_duration_per_file),
+        subprocess_overhead: Some(Duration::ZERO),
+        metrics: metrics_from(context.resource_stats, 0.0),
+        quality: None,
+        iterations: vec![],
+        statistics: None,
+        cold_start_duration: None,
+        file_extension,
+        framework_capabilities: native_capabilities(),
+        pdf_metadata: None,
+        ocr_status: OcrStatus::Unknown,
+        extracted_text: None,
+        system_load: None,
+        fixture_family: None,
+    }
+}
+
+fn batch_success_result(
+    context: &BatchRowContext<'_>,
+    file_path: &Path,
+    extraction_result: &ExtractedDocument,
+    config: &ExtractionConfig,
+) -> BenchmarkResult {
+    let file_size = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+
+    let extraction_duration = extraction_result
+        .metadata
+        .extraction_duration_ms
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(context.avg_duration_per_file);
+
+    let file_throughput = if extraction_duration > Duration::from_secs(0) {
+        file_size as f64 / extraction_duration.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    let file_extension = file_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+
+    let (success, error_message, error_kind) = if extraction_result.metadata.error.is_some() {
+        (
+            false,
+            extraction_result.metadata.error.as_ref().map(|e| e.message.clone()),
+            ErrorKind::FrameworkError,
+        )
+    } else if extraction_result.content.trim().is_empty() {
+        (
+            false,
+            Some("Framework returned empty content".to_string()),
+            ErrorKind::EmptyContent,
+        )
+    } else {
+        (true, None, ErrorKind::None)
+    };
+
+    BenchmarkResult {
+        framework: context.framework.to_string(),
+        output_format: context.output_format,
+        file_path: file_path.to_path_buf(),
+        file_size,
+        success,
+        error_message,
+        error_kind,
+        duration: extraction_duration,
+        extraction_duration: Some(extraction_duration),
+        subprocess_overhead: Some(Duration::ZERO),
+        metrics: metrics_from(context.resource_stats, file_throughput),
+        quality: None,
+        iterations: vec![],
+        statistics: None,
+        cold_start_duration: None,
+        file_extension,
+        framework_capabilities: native_capabilities(),
+        pdf_metadata: None,
+        ocr_status: determine_ocr_status(extraction_result, config),
+        extracted_text: Some(extraction_result.content.clone()),
+        system_load: None,
+        fixture_family: None,
+    }
+}
+
+fn native_supported_extensions() -> Vec<String> {
+    xberg::list_supported_formats()
+        .into_iter()
+        .map(|format| format.extension)
+        .collect()
+}
 
 /// Determine OCR status by inspecting the actual extraction result metadata.
 ///
@@ -27,7 +473,7 @@ fn determine_ocr_status(result: &ExtractedDocument, config: &ExtractionConfig) -
     match &result.metadata.format {
         Some(FormatMetadata::Ocr(_)) => OcrStatus::Used,
         Some(FormatMetadata::Image(_)) => {
-            if config.ocr.is_some() || config.force_ocr {
+            if config.ocr.is_some() || config.ocr_mode.forces_all() {
                 OcrStatus::Used
             } else {
                 OcrStatus::NotUsed
@@ -40,7 +486,26 @@ fn determine_ocr_status(result: &ExtractedDocument, config: &ExtractionConfig) -
 
 /// Native Rust adapter using xberg crate directly
 pub struct NativeAdapter {
+    name: String,
     config: ExtractionConfig,
+    cold_adapter: Option<SubprocessAdapter>,
+    engine: xberg::engine::Engine,
+    /// Reject an extraction whose layout pass failed, so a row can never be scored as a
+    /// layout-pipeline result when the requested detector never ran. ~keep
+    reject_layout_failures: bool,
+}
+
+/// Sets the fixture's OCR language. An existing `tesseract_config` is kept in step, but none is
+/// materialized: its mere presence switches off xberg's default-route OCR stages, and the
+/// config's request-level `use_cache: false` already keeps the OCR result cache cold. ~keep
+fn apply_ocr_language(ocr: &mut xberg::OcrConfig, language: &str) {
+    ocr.language = crate::adapter::canonicalize_ocr_languages(language);
+    if ocr.backend == "tesseract"
+        && let Some(tesseract) = ocr.tesseract_config.as_mut()
+    {
+        tesseract.language.clone_from(&ocr.language);
+        tesseract.use_cache = false;
+    }
 }
 
 impl NativeAdapter {
@@ -52,7 +517,25 @@ impl NativeAdapter {
             use_cache: false,
             ..Default::default()
         };
-        Self { config }
+        Self {
+            name: "xberg-rust-steady-state".to_string(),
+            config,
+            cold_adapter: None,
+            engine: xberg::engine::Engine::new_default(),
+            reject_layout_failures: false,
+        }
+    }
+
+    /// Clone the adapter's base config and apply the per-fixture OCR overrides.
+    fn extraction_config_for(&self, force_ocr: bool, ocr_language: Option<&str>) -> ExtractionConfig {
+        let mut config = self.config.clone();
+        if force_ocr {
+            config.ocr_mode = xberg::OcrMode::Force;
+        }
+        if let Some(language) = ocr_language {
+            apply_ocr_language(config.ocr.get_or_insert_with(Default::default), language);
+        }
+        config
     }
 
     /// Calculate adaptive sampling interval based on estimated task duration from file size
@@ -78,7 +561,72 @@ impl NativeAdapter {
 
     /// Create a new native adapter with custom configuration
     pub fn with_config(config: ExtractionConfig) -> Self {
-        Self { config }
+        Self {
+            name: "xberg-rust-steady-state".to_string(),
+            config,
+            cold_adapter: None,
+            engine: xberg::engine::Engine::new_default(),
+            reject_layout_failures: false,
+        }
+    }
+
+    pub(crate) fn with_identity_and_cold_adapter(
+        name: String,
+        config: ExtractionConfig,
+        cold_adapter: SubprocessAdapter,
+    ) -> Self {
+        Self {
+            name,
+            config,
+            cold_adapter: Some(cold_adapter),
+            engine: xberg::engine::Engine::new_default(),
+            reject_layout_failures: false,
+        }
+    }
+
+    pub(crate) fn with_identity(name: String, config: ExtractionConfig) -> Self {
+        Self {
+            name,
+            config,
+            cold_adapter: None,
+            engine: xberg::engine::Engine::new_default(),
+            reject_layout_failures: false,
+        }
+    }
+
+    /// Sets the Tesseract model set for every OCR pass, without adding an `ocr` section, and on
+    /// the cold subprocess probe.
+    pub fn with_tessdata_model(mut self, model: xberg::TessdataModel) -> Self {
+        // ~keep Mirrors `--ocr-tessdata-model`: the run's set replaces an `ocr` section's own one.
+        // Fast is stored as `None` so a fast config serializes as before.
+        self.config.tessdata_model = (model != xberg::TessdataModel::Fast).then_some(model);
+        if let Some(ocr) = self.config.ocr.as_mut() {
+            ocr.tessdata_model = None;
+        }
+        self.cold_adapter = self.cold_adapter.map(|adapter| adapter.with_tessdata_model(model));
+        self
+    }
+
+    /// Fails any extraction whose layout pass reported a failure. Set by the LayoutV3
+    /// adapter, whose rows must never carry a fallback read as a V3 result. ~keep
+    pub(crate) fn reject_layout_failures(mut self) -> Self {
+        self.reject_layout_failures = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rejects_layout_failures(&self) -> bool {
+        self.reject_layout_failures
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extraction_config(&self) -> &ExtractionConfig {
+        &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_separate_cold_probe(&self) -> bool {
+        self.cold_adapter.is_some()
     }
 }
 
@@ -91,100 +639,37 @@ impl Default for NativeAdapter {
 #[async_trait]
 impl FrameworkAdapter for NativeAdapter {
     fn name(&self) -> &str {
-        "xberg-rust"
+        &self.name
+    }
+
+    fn timing_regime(&self) -> TimingRegime {
+        TimingRegime::WarmInProcess
+    }
+
+    fn resource_measurement_scope(&self) -> ResourceMeasurementScope {
+        ResourceMeasurementScope::HarnessProcessLatencyOnly
+    }
+
+    fn batch_capability(&self) -> Option<BatchCapability> {
+        Some(native_batch_capability())
     }
 
     fn supports_format(&self, file_type: &str) -> bool {
-        matches!(
-            file_type.to_lowercase().as_str(),
-            "pdf"
-                | "docx"
-                | "docm"
-                | "dotx"
-                | "dotm"
-                | "dot"
-                | "doc"
-                | "odt"
-                | "pptx"
-                | "ppsx"
-                | "pptm"
-                | "potx"
-                | "potm"
-                | "pot"
-                | "ppt"
-                | "xlsx"
-                | "xlsm"
-                | "xlsb"
-                | "xlam"
-                | "xla"
-                | "xltx"
-                | "xlt"
-                | "xls"
-                | "ods"
-                | "dbf"
-                | "hwp"
-                | "hwpx"
-                | "txt"
-                | "md"
-                | "markdown"
-                | "commonmark"
-                | "html"
-                | "htm"
-                | "xml"
-                | "rtf"
-                | "rst"
-                | "org"
-                | "json"
-                | "yaml"
-                | "yml"
-                | "toml"
-                | "csv"
-                | "tsv"
-                | "eml"
-                | "msg"
-                | "zip"
-                | "tar"
-                | "gz"
-                | "tgz"
-                | "7z"
-                | "bmp"
-                | "gif"
-                | "jpg"
-                | "jpeg"
-                | "png"
-                | "tiff"
-                | "tif"
-                | "webp"
-                | "jp2"
-                | "jpx"
-                | "jpm"
-                | "mj2"
-                | "j2k"
-                | "j2c"
-                | "jbig2"
-                | "jb2"
-                | "pnm"
-                | "pbm"
-                | "pgm"
-                | "ppm"
-                | "epub"
-                | "fb2"
-                | "bib"
-                | "ris"
-                | "nbib"
-                | "enw"
-                | "ipynb"
-                | "tex"
-                | "latex"
-                | "typst"
-                | "typ"
-                | "opml"
-                | "dbk"
-                | "docbook"
-                | "jats"
-                | "svg"
-                | "djot"
-        )
+        let file_type = file_type.to_ascii_lowercase();
+        xberg::list_supported_formats()
+            .iter()
+            .any(|format| format.extension == file_type)
+    }
+
+    fn supported_output_formats(&self) -> Vec<crate::types::OutputFormat> {
+        vec![
+            crate::types::OutputFormat::Markdown,
+            crate::types::OutputFormat::Plaintext,
+        ]
+    }
+
+    fn ocr_language_policy(&self) -> crate::adapter::OcrLanguagePolicy {
+        crate::adapter::OcrLanguagePolicy::AnyPerDocument
     }
 
     async fn extract(
@@ -197,40 +682,29 @@ impl FrameworkAdapter for NativeAdapter {
     ) -> Result<BenchmarkResult> {
         let file_size = std::fs::metadata(file_path).map_err(Error::Io)?.len();
 
-        let mut config = self.config.clone();
-        config.force_ocr |= force_ocr;
-        if let Some(language) = ocr_language {
-            // Override only the language, preserving the base backend/pipeline/cache.
-            config.ocr.get_or_insert_with(Default::default).language =
-                crate::adapter::canonicalize_ocr_languages(language);
-        }
-
-        let monitor = ResourceMonitor::new();
-        let sampling_interval_ms = Self::calculate_adaptive_sampling_interval(file_size);
-        monitor.start(Duration::from_millis(sampling_interval_ms)).await;
+        let config = self.extraction_config_for(force_ocr, ocr_language);
+        let cancel_token = xberg::cancellation::CancellationToken::new();
+        let options = xberg::cancellation::ExtractOptions::new().with_cancel(cancel_token.clone());
 
         let start = Instant::now();
 
         let extraction_start = Instant::now();
 
-        let timed_result = tokio::time::timeout(timeout, extract_xberg_file(file_path, &config)).await;
+        let timed_result =
+            tokio::time::timeout(timeout, extract_xberg_file_with_options(file_path, &config, &options)).await;
         let timed_out = timed_result.is_err();
         let extraction_result = match timed_result {
             Ok(inner) => inner.map_err(|e| Error::Benchmark(format!("Extraction failed: {}", e))),
-            Err(_) => Err(Error::Timeout(format!("Extraction exceeded {:?}", timeout))),
+            Err(_) => {
+                cancel_token.cancel();
+                Err(Error::Timeout(format!("Extraction exceeded {:?}", timeout)))
+            }
         };
 
         let extraction_duration = extraction_start.elapsed();
         let duration = start.elapsed();
 
-        let post_sample = monitor.snapshot_current_memory();
-        let mut samples = monitor.stop().await;
-        if samples.is_empty() {
-            samples.push(post_sample);
-        }
-        let snapshots = monitor.get_snapshots().await;
-        let baseline = monitor.baseline_memory().await;
-        let resource_stats = ResourceMonitor::calculate_stats(&samples, &snapshots, baseline);
+        let resource_stats = ResourceStats::default();
 
         let throughput = if duration.as_secs_f64() > 0.0 {
             file_size as f64 / duration.as_secs_f64()
@@ -239,102 +713,55 @@ impl FrameworkAdapter for NativeAdapter {
         };
 
         if let Err(e) = extraction_result {
-            let error_kind = if timed_out {
-                ErrorKind::Timeout
-            } else {
-                ErrorKind::HarnessError
-            };
-            return Ok(BenchmarkResult {
-                framework: self.name().to_string(),
-                output_format,
-                file_path: file_path.to_path_buf(),
-                file_size,
-                success: false,
-                error_message: Some(e.to_string()),
-                error_kind,
-                duration,
-                extraction_duration: Some(extraction_duration),
-                subprocess_overhead: Some(Duration::ZERO),
-                metrics: PerformanceMetrics {
-                    baseline_memory_bytes: resource_stats.baseline_memory_bytes,
-                    peak_memory_bytes: resource_stats.peak_memory_bytes,
-                    peak_memory_delta_bytes: resource_stats.peak_memory_delta_bytes,
-                    avg_cpu_percent: resource_stats.avg_cpu_percent,
-                    cpu_seconds: resource_stats.cpu_seconds,
-                    throughput_bytes_per_sec: 0.0,
-                    p50_memory_bytes: resource_stats.p50_memory_bytes,
-                    p95_memory_bytes: resource_stats.p95_memory_bytes,
-                    p99_memory_bytes: resource_stats.p99_memory_bytes,
+            return Ok(single_failure_result(
+                SingleResultContext {
+                    framework: self.name(),
+                    output_format,
+                    file_path,
+                    file_size,
+                    duration,
+                    extraction_duration,
+                    resource_stats: &resource_stats,
                 },
-                quality: None,
-                iterations: vec![],
-                statistics: None,
-                cold_start_duration: None,
-                file_extension: file_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown")
-                    .to_lowercase(),
-                framework_capabilities: FrameworkCapabilities::default(),
-                pdf_metadata: None,
-                ocr_status: OcrStatus::Unknown,
-                extracted_text: None,
-                system_load: None,
-            });
+                &e,
+                timed_out,
+            ));
         }
 
         let extraction_result = extraction_result.unwrap();
+        if self.reject_layout_failures
+            && let Some(message) = layout_failure_in_document(&extraction_result)
+        {
+            return Ok(single_failure_result(
+                SingleResultContext {
+                    framework: self.name(),
+                    output_format,
+                    file_path,
+                    file_size,
+                    duration,
+                    extraction_duration,
+                    resource_stats: &resource_stats,
+                },
+                &Error::LayoutFailed(message),
+                false,
+            ));
+        }
         let ocr_status = determine_ocr_status(&extraction_result, &config);
 
-        let metrics = PerformanceMetrics {
-            baseline_memory_bytes: resource_stats.baseline_memory_bytes,
-            peak_memory_bytes: resource_stats.peak_memory_bytes,
-            peak_memory_delta_bytes: resource_stats.peak_memory_delta_bytes,
-            avg_cpu_percent: resource_stats.avg_cpu_percent,
-            cpu_seconds: resource_stats.cpu_seconds,
-            throughput_bytes_per_sec: throughput,
-            p50_memory_bytes: resource_stats.p50_memory_bytes,
-            p95_memory_bytes: resource_stats.p95_memory_bytes,
-            p99_memory_bytes: resource_stats.p99_memory_bytes,
-        };
-
-        let (success, error_message, error_kind) = if extraction_result.content.trim().is_empty() {
-            (
-                false,
-                Some("Framework returned empty content".to_string()),
-                ErrorKind::EmptyContent,
-            )
-        } else {
-            (true, None, ErrorKind::None)
-        };
-
-        Ok(BenchmarkResult {
-            framework: self.name().to_string(),
-            output_format,
-            file_path: file_path.to_path_buf(),
-            file_size,
-            success,
-            error_message,
-            error_kind,
-            duration,
-            extraction_duration: Some(extraction_duration),
-            subprocess_overhead: Some(Duration::ZERO),
-            metrics,
-            quality: None,
-            iterations: vec![],
-            statistics: None,
-            cold_start_duration: None,
-            file_extension: file_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("unknown")
-                .to_lowercase(),
-            framework_capabilities: FrameworkCapabilities::default(),
-            pdf_metadata: None,
+        Ok(single_success_result(
+            SingleResultContext {
+                framework: self.name(),
+                output_format,
+                file_path,
+                file_size,
+                duration,
+                extraction_duration,
+                resource_stats: &resource_stats,
+            },
+            extraction_result,
             ocr_status,
-            extracted_text: Some(extraction_result.content),
-            system_load: None,
-        })
+            throughput,
+        ))
     }
 
     async fn extract_batch(
@@ -348,28 +775,14 @@ impl FrameworkAdapter for NativeAdapter {
         if file_paths.is_empty() {
             return Ok(Vec::new());
         }
-        if force_ocr.len() != file_paths.len() || ocr_languages.len() != file_paths.len() {
-            return Err(Error::Benchmark(format!(
-                "native batch config cardinality mismatch for {} files",
-                file_paths.len()
-            )));
-        }
-
         let config = self.config.clone();
-        let inputs: Vec<xberg::ExtractInput> = file_paths
-            .iter()
-            .zip(force_ocr)
-            .zip(ocr_languages)
-            .map(|((path, force_ocr), ocr_language)| {
-                build_batch_input(path, *force_ocr, ocr_language.as_deref(), &config)
-            })
-            .collect();
+        let cancel_token = xberg::cancellation::CancellationToken::new();
+        let options = xberg::cancellation::ExtractOptions::new().with_cancel(cancel_token.clone());
+        let inputs = build_batch_inputs(file_paths, force_ocr, ocr_languages, &config)?;
 
-        let total_file_size: u64 = file_paths
-            .iter()
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|m| m.len())
-            .sum();
+        reject_zero_timeout(timeout, &cancel_token)?;
+
+        let total_file_size = sum_file_sizes(file_paths);
 
         let monitor = ResourceMonitor::new();
         let sampling_interval_ms = Self::calculate_adaptive_sampling_interval(total_file_size);
@@ -377,14 +790,23 @@ impl FrameworkAdapter for NativeAdapter {
 
         let start = Instant::now();
 
-        let timed_result = tokio::time::timeout(timeout, xberg::extract_batch(inputs, &config)).await;
+        let timed_result = tokio::time::timeout(
+            timeout,
+            self.engine.extract_batch_with_options(inputs, &config, &options),
+        )
+        .await;
         let timed_out = timed_result.is_err();
         // Keep the whole envelope: output.errors carries per-input failures (with
         // their original index) that must not be dropped, or successful results
-        // would be misattributed to the wrong files when zipped positionally.
+        // would be misattributed to the wrong files when zipped positionally. ~keep
         let batch_result = match timed_result {
             Ok(inner) => inner.map_err(|e| Error::Benchmark(format!("Batch extraction failed: {}", e))),
-            Err(_) => Err(Error::Timeout(format!("Batch extraction exceeded {:?}", timeout))),
+            Err(_) => {
+                cancel_token.cancel();
+                Err(Error::Timeout(format!(
+                    "Batch extraction exceeded {timeout:?}; retained Engine is no longer reusable"
+                )))
+            }
         };
 
         let total_duration = start.elapsed();
@@ -394,214 +816,99 @@ impl FrameworkAdapter for NativeAdapter {
         let baseline = monitor.baseline_memory().await;
         let resource_stats = ResourceMonitor::calculate_stats(&samples, &snapshots, baseline);
 
+        if timed_out {
+            return Err(batch_result.expect_err("timed-out extraction must carry a timeout error"));
+        }
+
         let num_files = file_paths.len() as f64;
         let avg_duration_per_file = Duration::from_secs_f64(total_duration.as_secs_f64() / num_files.max(1.0));
 
-        // Shared builder for a failed per-file row (whole-batch failure and
-        // per-input `output.errors`), so both paths carry identical metrics.
-        let make_failure = |file_path: &Path, error_message: String, error_kind: ErrorKind| -> BenchmarkResult {
-            let file_size = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
-            let file_extension = file_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("")
-                .to_string();
-            BenchmarkResult {
-                framework: self.name().to_string(),
-                output_format,
-                file_path: file_path.to_path_buf(),
-                file_size,
-                success: false,
-                error_message: Some(error_message),
-                error_kind,
-                duration: avg_duration_per_file,
-                extraction_duration: Some(avg_duration_per_file),
-                subprocess_overhead: Some(Duration::ZERO),
-                metrics: PerformanceMetrics {
-                    baseline_memory_bytes: resource_stats.baseline_memory_bytes,
-                    peak_memory_bytes: resource_stats.peak_memory_bytes,
-                    peak_memory_delta_bytes: resource_stats.peak_memory_delta_bytes,
-                    avg_cpu_percent: resource_stats.avg_cpu_percent,
-                    cpu_seconds: resource_stats.cpu_seconds,
-                    throughput_bytes_per_sec: 0.0,
-                    p50_memory_bytes: resource_stats.p50_memory_bytes,
-                    p95_memory_bytes: resource_stats.p95_memory_bytes,
-                    p99_memory_bytes: resource_stats.p99_memory_bytes,
-                },
-                quality: None,
-                iterations: vec![],
-                statistics: None,
-                cold_start_duration: None,
-                file_extension,
-                framework_capabilities: FrameworkCapabilities::default(),
-                pdf_metadata: None,
-                ocr_status: OcrStatus::Unknown,
-                extracted_text: None,
-                system_load: None,
-            }
+        let row_context = BatchRowContext {
+            framework: self.name(),
+            output_format,
+            avg_duration_per_file,
+            resource_stats: &resource_stats,
         };
 
         if let Err(e) = batch_result {
-            let error_kind = if timed_out {
-                ErrorKind::Timeout
-            } else {
-                ErrorKind::HarnessError
-            };
             let message = e.to_string();
             let failure_results: Vec<BenchmarkResult> = file_paths
                 .iter()
-                .map(|file_path| make_failure(file_path, message.clone(), error_kind))
+                .map(|file_path| {
+                    batch_failure_result(&row_context, file_path, message.clone(), ErrorKind::HarnessError)
+                })
                 .collect();
             return Ok(failure_results);
         }
 
         let output = batch_result.unwrap();
-        let extraction_results = &output.results;
-        // xberg returns successful `results` in discovery order and reports failed
-        // inputs separately in `errors`, each tagged with its original request index.
-        // Walk inputs in order, emitting a failure row for errored indices and
-        // consuming the next success otherwise, so rows stay aligned to file_paths.
-        let error_messages: std::collections::HashMap<usize, String> = output
-            .errors
-            .iter()
-            .map(|item| (item.index, item.message.clone()))
-            .collect();
-        let mut success_cursor = 0usize;
-
-        let results: Vec<BenchmarkResult> = file_paths
-            .iter()
-            .enumerate()
-            .map(|(input_index, file_path)| {
-                if let Some(message) = error_messages.get(&input_index) {
-                    return make_failure(file_path, message.clone(), ErrorKind::FrameworkError);
-                }
-                let Some(extraction_result) = extraction_results.get(success_cursor) else {
-                    return make_failure(
-                        file_path,
-                        "batch output missing a result for this input".to_string(),
-                        ErrorKind::FrameworkError,
-                    );
-                };
-                success_cursor += 1;
-                let file_size = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
-
-                let extraction_duration = extraction_result
-                    .metadata
-                    .extraction_duration_ms
-                    .filter(|&ms| ms > 0)
-                    .map(Duration::from_millis)
-                    .unwrap_or(avg_duration_per_file);
-
-                let file_throughput = if extraction_duration > Duration::from_secs(0) {
-                    file_size as f64 / extraction_duration.as_secs_f64()
-                } else {
-                    0.0
-                };
-
-                let file_extension = file_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-
-                let (success, error_message, error_kind) = if extraction_result.metadata.error.is_some() {
-                    (
-                        false,
-                        extraction_result.metadata.error.as_ref().map(|e| e.message.clone()),
-                        ErrorKind::FrameworkError,
-                    )
-                } else if extraction_result.content.trim().is_empty() {
-                    (
-                        false,
-                        Some("Framework returned empty content".to_string()),
-                        ErrorKind::EmptyContent,
-                    )
-                } else {
-                    (true, None, ErrorKind::None)
-                };
-
-                BenchmarkResult {
-                    framework: self.name().to_string(),
-                    output_format,
-                    file_path: file_path.to_path_buf(),
-                    file_size,
-                    success,
-                    error_message,
-                    error_kind,
-                    duration: extraction_duration,
-                    extraction_duration: Some(extraction_duration),
-                    subprocess_overhead: Some(Duration::ZERO),
-                    metrics: PerformanceMetrics {
-                        baseline_memory_bytes: resource_stats.baseline_memory_bytes,
-                        peak_memory_bytes: resource_stats.peak_memory_bytes,
-                        peak_memory_delta_bytes: resource_stats.peak_memory_delta_bytes,
-                        avg_cpu_percent: resource_stats.avg_cpu_percent,
-                        cpu_seconds: resource_stats.cpu_seconds,
-                        throughput_bytes_per_sec: file_throughput,
-                        p50_memory_bytes: resource_stats.p50_memory_bytes,
-                        p95_memory_bytes: resource_stats.p95_memory_bytes,
-                        p99_memory_bytes: resource_stats.p99_memory_bytes,
-                    },
-                    quality: None,
-                    iterations: vec![],
-                    statistics: None,
-                    cold_start_duration: None,
-                    file_extension,
-                    framework_capabilities: FrameworkCapabilities::default(),
-                    pdf_metadata: None,
-                    ocr_status: determine_ocr_status(extraction_result, &config),
-                    extracted_text: Some(extraction_result.content.clone()),
-                    system_load: None,
-                }
-            })
-            .collect();
-
-        Ok(results)
-    }
-
-    fn supports_batch(&self) -> bool {
-        true
+        let results = assemble_batch_rows(&row_context, file_paths, &output, self.reject_layout_failures, &config)?;
+        Ok(finalize_batch_rows(self, results, total_duration, &resource_stats))
     }
 
     fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
     }
 
+    fn executable_provenance(&self) -> Option<crate::provenance::ExecutableProvenance> {
+        std::env::current_exe()
+            .ok()
+            .map(|path| crate::provenance::ExecutableProvenance::from_command(&path))
+    }
+
+    fn executable_build_identity(&self) -> Option<crate::adapter::ExecutableBuildIdentity> {
+        std::env::current_exe()
+            .ok()
+            .map(|path| crate::adapter::ExecutableBuildIdentity {
+                build_id: xberg::embedded_build_id().to_string(),
+                path,
+            })
+    }
+
+    fn configured_thread_budget(&self) -> Option<usize> {
+        self.config.concurrency.as_ref().and_then(|value| value.max_threads)
+    }
+
+    fn configured_tessdata_model(&self) -> Option<xberg::TessdataModel> {
+        let model = self.config.effective_tessdata_model();
+        (model != xberg::TessdataModel::Fast).then_some(model)
+    }
+
     async fn setup(&self) -> Result<()> {
-        let warmup_pdf = tempfile::Builder::new()
-            .suffix(".pdf")
-            .tempfile()
-            .map_err(|e| Error::Benchmark(format!("Failed to create warmup file: {e}")))?;
-        std::fs::write(warmup_pdf.path(), minimal_pdf_bytes())
-            .map_err(|e| Error::Benchmark(format!("Failed to write warmup file: {e}")))?;
-        let _ = extract_xberg_file(warmup_pdf.path(), &self.config).await;
         Ok(())
     }
 
     async fn teardown(&self) -> Result<()> {
         Ok(())
     }
-}
 
-/// Minimal valid PDF document for warmup extractions.
-fn minimal_pdf_bytes() -> &'static [u8] {
-    b"%PDF-1.0
-1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
-2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
-3 0 obj<</Type/Page/MediaBox[0 0 3 3]/Parent 2 0 R/Resources<<>>>>endobj
-xref
-0 4
-0000000000 65535 f
-0000000009 00000 n
-0000000058 00000 n
-0000000115 00000 n
-trailer<</Size 4/Root 1 0 R>>
-startxref
-206
-%%EOF"
+    async fn warmup(
+        &self,
+        warmup_file: &Path,
+        timeout: Duration,
+        output_format: crate::types::OutputFormat,
+    ) -> Result<Duration> {
+        if let Some(cold_adapter) = &self.cold_adapter {
+            return cold_adapter.warmup(warmup_file, timeout, output_format).await;
+        }
+        let start = Instant::now();
+        let result = self.extract(warmup_file, timeout, false, None, output_format).await?;
+        if !result.success {
+            return Err(Error::Benchmark(
+                result
+                    .error_message
+                    .unwrap_or_else(|| "native warmup failed".to_string()),
+            ));
+        }
+        Ok(start.elapsed())
+    }
 }
 
 /// Build one batch `ExtractInput`, applying per-file OCR overrides on top of the
 /// batch `base` config.
 ///
 /// Semantics that keep the batch honest:
-/// - `force_ocr` is folded as `base.force_ocr || per_file` so a per-file `false`
+/// - `force_ocr` is folded as `base.ocr_mode.forces_all() || per_file` so a per-file `false`
 ///   never disables OCR the base forced on (mirrors the single-file `|=`).
 /// - a per-file language clones the base `OcrConfig` and overrides only the
 ///   (canonicalized) `language`, so backend/pipeline/cache survive — a Paddle/VLM
@@ -617,18 +924,26 @@ fn build_batch_input(
     let mut input = xberg::ExtractInput::from_uri(path.to_string_lossy());
     if force_ocr || ocr_language.is_some() {
         let mut file_config = xberg::FileExtractionConfig {
-            force_ocr: Some(base.force_ocr || force_ocr),
+            ocr_mode: (base.ocr_mode.forces_all() || force_ocr).then_some(xberg::OcrMode::Force),
             ..Default::default()
         };
         if let Some(language) = ocr_language {
             let mut ocr = base.ocr.clone().unwrap_or_default();
-            ocr.language = crate::adapter::canonicalize_ocr_languages(language);
+            apply_ocr_language(&mut ocr, language);
             file_config.ocr = Some(ocr);
         }
         input.config = Some(file_config);
     }
     input
 }
+
+#[cfg(test)]
+#[path = "native/batch_tests.rs"]
+mod batch_tests;
+
+#[cfg(test)]
+#[path = "native/input_tests.rs"]
+mod input_tests;
 
 #[cfg(test)]
 mod tests {
@@ -639,59 +954,120 @@ mod tests {
     #[tokio::test]
     async fn test_native_adapter_creation() {
         let adapter = NativeAdapter::new();
-        assert_eq!(adapter.name(), "xberg-rust");
+        assert_eq!(adapter.name(), "xberg-rust-steady-state");
+        assert_eq!(adapter.timing_regime(), TimingRegime::WarmInProcess);
+        assert_eq!(adapter.batch_capability(), Some(native_batch_capability()));
+        assert_eq!(
+            adapter.supported_output_formats(),
+            vec![
+                crate::types::OutputFormat::Markdown,
+                crate::types::OutputFormat::Plaintext,
+            ]
+        );
+        assert_eq!(
+            adapter.ocr_language_policy(),
+            crate::adapter::OcrLanguagePolicy::AnyPerDocument
+        );
+        assert_eq!(
+            adapter.executable_build_identity().unwrap().build_id,
+            xberg::embedded_build_id()
+        );
+        assert_eq!(adapter.configured_thread_budget(), None);
     }
 
-    fn base_config(force_ocr: bool, backend: Option<&str>) -> ExtractionConfig {
-        let ocr = backend.map(|backend| xberg::OcrConfig {
-            backend: backend.to_string(),
-            language: vec!["eng".to_string()],
+    #[test]
+    fn configured_thread_budget_reports_embedded_config() {
+        let mut config = ExtractionConfig::default();
+        config.concurrency.get_or_insert_with(Default::default).max_threads = Some(3);
+        let adapter = NativeAdapter::with_config(config);
+
+        assert_eq!(adapter.configured_thread_budget(), Some(3));
+    }
+
+    #[test]
+    fn tessdata_model_sets_the_top_level_set_and_leaves_the_ocr_section_alone() {
+        let config = ExtractionConfig {
+            ocr: Some(xberg::OcrConfig::default()),
             ..Default::default()
-        });
-        ExtractionConfig {
-            force_ocr,
-            ocr,
+        };
+        let adapter = NativeAdapter::with_config(config).with_tessdata_model(xberg::TessdataModel::Best);
+
+        assert_eq!(adapter.config.tessdata_model, Some(xberg::TessdataModel::Best));
+        assert_eq!(adapter.config.ocr.as_ref().and_then(|ocr| ocr.tessdata_model), None);
+        assert_eq!(adapter.config.effective_tessdata_model(), xberg::TessdataModel::Best);
+        assert_eq!(adapter.configured_tessdata_model(), Some(xberg::TessdataModel::Best));
+    }
+
+    #[test]
+    fn tessdata_model_never_adds_an_ocr_section() {
+        let adapter =
+            NativeAdapter::with_config(ExtractionConfig::default()).with_tessdata_model(xberg::TessdataModel::Best);
+
+        assert!(adapter.config.ocr.is_none());
+        assert_eq!(adapter.config.tessdata_model, Some(xberg::TessdataModel::Best));
+    }
+
+    #[test]
+    fn the_run_set_replaces_both_fields_like_the_cli_flag() {
+        let config = ExtractionConfig {
+            tessdata_model: Some(xberg::TessdataModel::Best),
+            ocr: Some(xberg::OcrConfig {
+                tessdata_model: Some(xberg::TessdataModel::Best),
+                ..Default::default()
+            }),
             ..Default::default()
-        }
+        };
+        let fast = NativeAdapter::with_config(config.clone()).with_tessdata_model(xberg::TessdataModel::Fast);
+        assert_eq!(fast.config.tessdata_model, None);
+        assert_eq!(fast.config.ocr.as_ref().and_then(|ocr| ocr.tessdata_model), None);
+        assert_eq!(fast.config.effective_tessdata_model(), xberg::TessdataModel::Fast);
+
+        let mut section_fast = config;
+        section_fast.ocr.as_mut().unwrap().tessdata_model = Some(xberg::TessdataModel::Fast);
+        let best = NativeAdapter::with_config(section_fast).with_tessdata_model(xberg::TessdataModel::Best);
+        assert_eq!(best.config.effective_tessdata_model(), xberg::TessdataModel::Best);
     }
 
     #[test]
-    fn build_batch_input_does_not_disable_base_forced_ocr() {
-        // Base forces OCR; this file passes force_ocr=false but pins a language.
-        // The per-file force_ocr must stay true — never Some(false) over the base.
-        let base = base_config(true, Some("tesseract"));
-        let input = build_batch_input(Path::new("/a.pdf"), false, Some("deu"), &base);
-        let file_config = input.config.expect("file config should be set");
-        assert_eq!(file_config.force_ocr, Some(true));
+    fn fast_tessdata_model_leaves_the_config_unchanged() {
+        let adapter =
+            NativeAdapter::with_config(ExtractionConfig::default()).with_tessdata_model(xberg::TessdataModel::Fast);
+
+        assert_eq!(adapter.config.tessdata_model, None);
+        assert_eq!(adapter.configured_tessdata_model(), None);
     }
 
     #[test]
-    fn build_batch_input_preserves_backend_and_canonicalizes_language() {
-        // A Paddle base must stay Paddle; only the language changes, split on '+'.
-        let base = base_config(false, Some("paddle"));
-        let input = build_batch_input(Path::new("/a.pdf"), false, Some("deu+eng"), &base);
-        let ocr = input.config.expect("file config").ocr.expect("ocr override");
-        assert_eq!(ocr.backend, "paddle");
-        assert_eq!(ocr.language, vec!["deu".to_string(), "eng".to_string()]);
+    fn steady_adapter_retains_a_separate_subprocess_cold_probe() {
+        let cold = SubprocessAdapter::new(
+            "xberg-cold",
+            "/nonexistent/xberg",
+            Vec::new(),
+            Vec::new(),
+            vec!["pdf".to_string()],
+        );
+        let adapter = NativeAdapter::with_identity_and_cold_adapter(
+            "xberg-steady".to_string(),
+            ExtractionConfig::default(),
+            cold,
+        );
+
+        assert!(adapter.has_separate_cold_probe());
     }
 
     #[test]
-    fn build_batch_input_without_overrides_inherits_base() {
-        // No force flag and no language => no per-file config => inherit the base.
-        let base = base_config(false, Some("paddle"));
-        let input = build_batch_input(Path::new("/a.pdf"), false, None, &base);
-        assert!(input.config.is_none());
-    }
+    fn supported_formats_match_xberg_registry() {
+        let adapter = NativeAdapter::new();
+        let expected: std::collections::BTreeSet<String> = xberg::list_supported_formats()
+            .into_iter()
+            .map(|format| format.extension)
+            .collect();
+        let actual: std::collections::BTreeSet<String> =
+            native_capabilities().supported_extensions.into_iter().collect();
 
-    #[test]
-    fn build_batch_input_force_ocr_without_language_leaves_ocr_inherited() {
-        // Forcing OCR but not pinning a language sets force_ocr but leaves ocr None
-        // so the base OcrConfig (backend/pipeline/cache) is inherited untouched.
-        let base = base_config(false, Some("paddle"));
-        let input = build_batch_input(Path::new("/a.pdf"), true, None, &base);
-        let file_config = input.config.expect("file config");
-        assert_eq!(file_config.force_ocr, Some(true));
-        assert!(file_config.ocr.is_none());
+        assert_eq!(actual, expected);
+        assert!(expected.iter().all(|extension| adapter.supports_format(extension)));
+        assert!(!adapter.supports_format("definitely-not-a-format"));
     }
 
     #[tokio::test]
@@ -711,12 +1087,25 @@ mod tests {
         std::fs::write(&file_path, "Hello, world!").unwrap();
 
         let result = adapter
-            .extract(&file_path, Duration::from_secs(10), false)
+            .extract(
+                &file_path,
+                Duration::from_secs(10),
+                false,
+                None,
+                crate::types::OutputFormat::Plaintext,
+            )
             .await
             .unwrap();
 
         assert!(result.success);
-        assert_eq!(result.framework, "xberg-rust");
-        assert!(result.duration.as_millis() < 1000);
+        assert_eq!(result.framework, "xberg-rust-steady-state");
+        assert_eq!(result.framework_capabilities.timing_regime, TimingRegime::WarmInProcess);
+        assert_eq!(
+            result.framework_capabilities.resource_measurement_scope,
+            ResourceMeasurementScope::HarnessProcessLatencyOnly
+        );
+        assert_eq!(result.metrics.peak_memory_bytes, 0);
+        assert_eq!(result.metrics.cpu_seconds, 0.0);
+        assert_eq!(result.extracted_text.as_deref().map(str::trim), Some("Hello, world!"));
     }
 }

@@ -46,7 +46,7 @@
 #[cfg(feature = "ocr")]
 /// Persistent file-backed cache for OCR results keyed by image hash and config.
 pub mod cache;
-#[cfg(any(feature = "ocr", paddle_ocr))]
+#[cfg(any(feature = "ocr", feature = "ocr-wasm", paddle_ocr))]
 /// Type conversions between internal OCR types and public API types.
 pub mod conversion;
 /// OCR error types.
@@ -56,8 +56,11 @@ pub mod error;
 pub mod hocr_parser;
 #[cfg(all(
     feature = "layout-detection",
-    feature = "pdf",
-    any(feature = "ocr", feature = "ocr-pipeline")
+    any(
+        feature = "ocr",
+        feature = "ocr-wasm",
+        all(feature = "pdf", feature = "ocr-pipeline")
+    )
 ))]
 /// Assembles layout-detection bounding boxes with OCR word spans for region-level extraction.
 pub mod layout_assembly;
@@ -66,6 +69,8 @@ pub(crate) mod preprocessing;
 #[cfg(feature = "ocr")]
 /// High-level Tesseract OCR processor with caching and table reconstruction.
 pub mod processor;
+#[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
+pub(crate) mod shaded_rows;
 #[cfg(feature = "ocr")]
 /// TSV and hOCR table reconstruction utilities.
 pub mod table;
@@ -104,3 +109,5 @@ pub use tesseract_wasm_backend::TesseractWasmBackend;
 pub use types::{BatchItemResult, ExtractionResult, PSMMode, Table, TesseractConfig};
 #[cfg(feature = "ocr")]
 pub use utils::compute_hash;
+#[cfg(feature = "ocr")]
+pub use validation::validate_language_code;

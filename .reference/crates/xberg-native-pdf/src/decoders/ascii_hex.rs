@@ -3,7 +3,7 @@
 //! Decodes hexadecimal-encoded data (e.g., "48656C6C6F" -> "Hello").
 //! Whitespace is ignored, and odd-length input is padded with implicit '0'.
 
-use crate::decoders::StreamDecoder;
+use crate::decoders::{StreamDecoder, check_output_cap};
 use crate::error::{Error, Result};
 
 /// ASCIIHexDecode filter implementation.
@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 pub struct AsciiHexDecoder;
 
 impl StreamDecoder for AsciiHexDecoder {
-    fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
+    fn decode(&self, input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         let mut chars = input
             .iter()
@@ -29,6 +29,7 @@ impl StreamDecoder for AsciiHexDecoder {
                 .ok_or_else(|| Error::Decode(format!("ASCIIHexDecode: invalid hex digit '{}'", low as char)))?;
 
             let byte = (high_nibble << 4) | low_nibble;
+            check_output_cap(self.name(), output.len() + 1, max_output_bytes)?;
             output.push(byte);
         }
 
@@ -58,7 +59,7 @@ mod tests {
     fn test_ascii_hex_decode_simple() {
         let decoder = AsciiHexDecoder;
         let input = b"48656C6C6F";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"Hello");
     }
 
@@ -66,7 +67,7 @@ mod tests {
     fn test_ascii_hex_decode_with_whitespace() {
         let decoder = AsciiHexDecoder;
         let input = b"48 65 6C 6C 6F";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"Hello");
     }
 
@@ -74,7 +75,7 @@ mod tests {
     fn test_ascii_hex_decode_odd_length() {
         let decoder = AsciiHexDecoder;
         let input = b"486";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"H`");
     }
 
@@ -82,7 +83,7 @@ mod tests {
     fn test_ascii_hex_decode_with_end_marker() {
         let decoder = AsciiHexDecoder;
         let input = b"48656C6C6F>";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"Hello");
     }
 
@@ -90,7 +91,7 @@ mod tests {
     fn test_ascii_hex_decode_lowercase() {
         let decoder = AsciiHexDecoder;
         let input = b"48656c6c6f";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"Hello");
     }
 
@@ -98,7 +99,7 @@ mod tests {
     fn test_ascii_hex_decode_mixed_case() {
         let decoder = AsciiHexDecoder;
         let input = b"48656C6c6F";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"Hello");
     }
 
@@ -106,7 +107,7 @@ mod tests {
     fn test_ascii_hex_decode_empty() {
         let decoder = AsciiHexDecoder;
         let input = b"";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"");
     }
 
@@ -114,7 +115,7 @@ mod tests {
     fn test_ascii_hex_decode_invalid_digit() {
         let decoder = AsciiHexDecoder;
         let input = b"4G";
-        let result = decoder.decode(input);
+        let result = decoder.decode(input, 0);
         assert!(result.is_err());
     }
 

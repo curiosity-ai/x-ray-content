@@ -72,7 +72,7 @@ image = "0.25.5"
 
 When building with static linking, the crate will compile Tesseract and Leptonica from source. You need:
 
-- Rust 1.85.0 or later
+- Rust 1.99.0 or later
 - A C++ compiler (e.g., gcc, clang, MSVC on Windows)
 - CMake 3.x or later
 - Internet connection (for downloading Tesseract source code)
@@ -81,7 +81,7 @@ When building with static linking, the crate will compile Tesseract and Leptonic
 
 When using dynamic linking with system-installed libraries, you need:
 
-- Rust 1.85.0 or later
+- Rust 1.99.0 or later
 - Tesseract 5.x and Leptonica libraries installed on your system (see Installation section)
 - A C++17 compiler to build the small exception-safety shim
 - `pkg-config` on Linux, macOS, and MinGW, or vcpkg on Windows MSVC
@@ -349,6 +349,12 @@ fn load_test_image(filename: &str) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>
     Ok((img.into_raw(), width, height))
 }
 ```
+
+### Process Exit
+
+When the process calls C `exit()`, the crate frees the idle engines that never ran `Drop`. A new engine counts as in use, and the exit cleanup skips it. If you never mark an engine idle, tesseract reports the leaked dictionaries on stderr at exit. The process does not crash.
+
+`TesseractAPI::mark_idle`, `mark_in_use` and `is_idle` are for engine pools such as the xberg OCR pool. They are public, hidden from the generated docs, and not part of the stable API. `mark_idle` is an `unsafe` function: call it only when no thread holds the engine, because the exit cleanup then frees it. Call `mark_in_use` before a thread takes a parked engine again. It returns an error when the cleanup already freed the engine, and a lock error when a panic poisoned the engine registry.
 
 ## Building
 

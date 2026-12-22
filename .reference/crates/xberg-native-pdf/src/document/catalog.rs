@@ -7,6 +7,18 @@
 use super::*;
 
 impl PdfDocument {
+    /// Whether the catalog can be inspected without xref reconstruction or a catalog scan.
+    #[doc(hidden)]
+    pub fn has_unrecovered_catalog(&self) -> bool {
+        !self.xref_reconstructed
+            && self
+                .trailer
+                .as_dict()
+                .and_then(|trailer| trailer.get("Root"))
+                .and_then(Object::as_reference)
+                .is_some()
+    }
+
     /// Get the document catalog (root object).
     ///
     /// The catalog is the root of the document's object hierarchy.
@@ -31,6 +43,14 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn catalog(&self) -> Result<Object> {
+        self.catalog_shared().map(|catalog| {
+            self.count_cached_object_clone(None);
+            Arc::unwrap_or_clone(catalog)
+        })
+    }
+
+    /// Like [`Self::catalog`] but shares the cached catalog, which every page lookup reads.
+    pub(crate) fn catalog_shared(&self) -> Result<Arc<Object>> {
         let trailer_dict = self
             .trailer
             .as_dict()
@@ -40,14 +60,14 @@ impl PdfDocument {
             let root_ref = root_obj
                 .as_reference()
                 .ok_or_else(|| Error::InvalidPdf("/Root is not a reference".to_string()))?;
-            return self.load_object(root_ref);
+            return self.load_object_shared(root_ref);
         }
 
         // The trailer omits /Root. A Linearized file's sparse end-of-file
         // trailer legitimately does this; discover the Catalog
         // by scanning indirect objects for /Type /Catalog, as Poppler /
         // PDFium do. ~keep
-        self.find_catalog_by_scan().ok_or_else(|| {
+        self.find_catalog_by_scan().map(Arc::new).ok_or_else(|| {
             Error::InvalidPdf("Trailer omits /Root and no /Type /Catalog object could be found by scanning".to_string())
         })
     }
@@ -404,7 +424,7 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn mark_info(&self) -> Result<crate::structure::MarkInfo> {
-        let catalog = self.catalog()?;
+        let catalog = self.catalog_shared()?;
         let catalog_dict = match catalog.as_dict() {
             Some(d) => d,
             None => return Ok(crate::structure::MarkInfo::default()),
@@ -415,11 +435,7 @@ impl PdfDocument {
             None => return Ok(crate::structure::MarkInfo::default()),
         };
 
-        let mark_info_obj = if let Some(r) = mark_info_obj.as_reference() {
-            self.load_object(r)?
-        } else {
-            mark_info_obj.clone()
-        };
+        let mark_info_obj = self.resolve_borrowed(mark_info_obj)?;
 
         let mark_info_dict = match mark_info_obj.as_dict() {
             Some(d) => d,

@@ -6,6 +6,113 @@
 
 use super::*;
 
+mod body_paint;
+mod source_ownership;
+
+/// Gap, in em, within which two source-adjacent word fragments are re-glued into
+/// one table word. One em rather than the original half em: a font can kern the
+/// two halves of one word apart by more than a normal inter-word space, while a
+/// genuine column jump is many ems wide. See `extract_table_word_spans`. ~keep
+const TABLE_WORD_FUSE_EM: f32 = 1.0;
+
+fn preserve_source_space(text: &mut String, preceded_by_space: bool) {
+    if preceded_by_space {
+        text.insert(0, ' ');
+    }
+}
+
+/// The union of the upright spans a table's cells own. A rotated span's box is run-local,
+/// its width measured along its own advance, so it has no page-space extent to add.
+fn cell_span_bounds(table: &crate::structure::Table) -> Option<crate::geometry::Rect> {
+    table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .flat_map(|cell| &cell.spans)
+        .filter(|span| span.rotation_degrees == 0.0)
+        .map(|span| span.bbox)
+        .filter(|bounds| {
+            [bounds.x, bounds.y, bounds.width, bounds.height]
+                .into_iter()
+                .all(f32::is_finite)
+                && bounds.width > 0.0
+                && bounds.height > 0.0
+        })
+        .reduce(|union, bounds| union.union(&bounds))
+}
+
+/// Whether a tagged `Table` holds another `Table` below it. The outer cells would read the
+/// inner table's text as their own, and the inner one is never collected by itself.
+fn contains_nested_table(table: &crate::structure::StructElem) -> bool {
+    fn child_elems(elem: &crate::structure::StructElem) -> impl Iterator<Item = &crate::structure::StructElem> {
+        elem.children.iter().filter_map(|child| match child {
+            crate::structure::StructChild::StructElem(child) => Some(&**child),
+            _ => None,
+        })
+    }
+    let mut pending: Vec<&crate::structure::StructElem> = child_elems(table).collect();
+    while let Some(elem) = pending.pop() {
+        if elem.struct_type == crate::structure::StructType::Table {
+            return true;
+        }
+        pending.extend(child_elems(elem));
+    }
+    false
+}
+
+/// Whether a declared table is a rectangular data grid. The lowercase-start prose signal is
+/// left out as for a closed ruled grid: the producer set these cell boundaries, so a value
+/// such as `ca. 6 Wochen` is a cell, not a clause cut by an inferred column (#3903).
+fn is_tagged_data_table(table: &crate::structure::Table) -> bool {
+    table.rows.iter().all(|row| row.cells.len() == table.col_count)
+        && table.is_real_grid()
+        && !looks_like_prose_closed_grid(table)
+        && !holds_paragraphs(table)
+}
+
+/// Whether most non-empty cells hold more than one sentence: a layout table that sets
+/// paragraphs side by side rather than a data grid.
+fn holds_paragraphs(table: &crate::structure::Table) -> bool {
+    let (cells, paragraphs) = table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .map(|cell| cell.text.trim())
+        .filter(|text| !text.is_empty())
+        .fold((0usize, 0usize), |(cells, paragraphs), text| {
+            (cells + 1, paragraphs + usize::from(has_sentence_break(text)))
+        });
+    paragraphs * 2 > cells
+}
+
+/// A sentence end inside `text`: a lowercase letter, `.`, `!` or `?`, whitespace, then an
+/// uppercase letter.
+fn has_sentence_break(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(4).any(|window| {
+        window[0].is_lowercase()
+            && matches!(window[1], '.' | '!' | '?')
+            && window[2].is_whitespace()
+            && window[3].is_uppercase()
+    })
+}
+
+/// Rearrange `items` so that position `k` holds the item that was at `order[k]`.
+/// `order` must hold every index of `items` exactly once.
+fn gather_in_place<T>(items: &mut [T], mut order: Vec<usize>) {
+    for start in 0..order.len() {
+        let mut current = start;
+        loop {
+            let source = std::mem::replace(&mut order[current], current);
+            if source == start || source == current {
+                break;
+            }
+            items.swap(current, source);
+            current = source;
+        }
+    }
+}
+
 impl PdfDocument {
     /// Promote labels in rowspan-sparse columns so they sort at the top
     /// of their data-row block instead of landing mid-group.
@@ -143,7 +250,21 @@ impl PdfDocument {
         out
     }
 
-    pub(crate) fn reorder_rowspan_labels(spans: &mut Vec<crate::layout::TextSpan>) {
+    /// Sort spans top-to-bottom then left-to-right, keying each span to the row
+    /// it is printed on rather than to its own baseline, which on a row mixing
+    /// font sizes lands on either side of the 3 pt band grid.
+    pub(crate) fn sort_spans_by_snapped_rows(spans: &mut [crate::layout::TextSpan]) {
+        let all: Vec<usize> = (0..spans.len()).collect();
+        let row_baseline = crate::utils::snap_baselines_to_rows(spans, &all);
+        let mut order: Vec<usize> = all;
+        order.sort_by(|&a, &b| {
+            crate::utils::row_band_then_x(row_baseline[a], spans[a].bbox.x, row_baseline[b], spans[b].bbox.x)
+                .then_with(|| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y))
+        });
+        gather_in_place(spans, order);
+    }
+
+    pub(crate) fn reorder_rowspan_labels(spans: &mut [crate::layout::TextSpan]) {
         use std::collections::HashMap;
 
         if spans.len() < 10 {
@@ -307,6 +428,18 @@ impl PdfDocument {
         if labels.is_empty() {
             return;
         }
+
+        // A stub label is a word (ISO 32000-1:2008 §14.8.4.3.4: a row's stub
+        // cell carries its name). On prose the sparse-versus-dense clustering
+        // finds the same shape in single glyphs of a display equation, and
+        // hoisting them reorders the paragraph around them.
+        let multi_char = labels
+            .iter()
+            .filter(|&&i| spans[i].text.trim().chars().count() > 1)
+            .count();
+        if multi_char * 2 <= labels.len() {
+            return;
+        }
         labels.sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y));
 
         // Labels that sit at near-identical Y values almost always
@@ -366,14 +499,18 @@ impl PdfDocument {
             return;
         }
 
-        let mut order: Vec<usize> = (0..spans.len()).collect();
+        let all: Vec<usize> = (0..spans.len()).collect();
+        let row_baseline = crate::utils::snap_baselines_to_rows(spans, &all);
+        let mut order: Vec<usize> = all;
         order.sort_by(|&a, &b| {
-            let ya = promoted.get(&a).copied().unwrap_or(spans[a].bbox.y);
-            let yb = promoted.get(&b).copied().unwrap_or(spans[b].bbox.y);
-            crate::utils::row_aware_span_cmp(ya, spans[a].bbox.x, yb, spans[b].bbox.x)
+            let ya = promoted.get(&a).copied().unwrap_or(row_baseline[a]);
+            let yb = promoted.get(&b).copied().unwrap_or(row_baseline[b]);
+            // A promoted key is `anchor + 1.0`, bookkeeping rather than a
+            // position: the tiebreak must read the baseline the page draws.
+            crate::utils::row_band_then_x(ya, spans[a].bbox.x, yb, spans[b].bbox.x)
+                .then_with(|| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y))
         });
-        let reordered: Vec<crate::layout::TextSpan> = order.into_iter().map(|i| spans[i].clone()).collect();
-        *spans = reordered;
+        gather_in_place(spans, order);
     }
 
     /// Extract tables from a page.
@@ -406,35 +543,45 @@ impl PdfDocument {
     /// surface as spaces inside a table cell. Re-glue the fragments the
     /// merger marked as boundary-free before handing spans to the detector.
     fn extract_table_word_spans(&self, page_index: usize) -> Result<Vec<crate::layout::TextSpan>> {
-        let (words, continues_prev) = self.extract_words_inner(page_index, None, None, true)?;
+        let (words, continues_prev, space_before) = self.extract_words_inner(page_index, None, None, true)?;
         let mut fused: Vec<crate::layout::Word> = Vec::with_capacity(words.len());
-        for (word, continues) in words.into_iter().zip(continues_prev) {
-            // Half-em BAND, tested on the absolute gap. Source adjacency says
-            // the producer drew these glyphs consecutively; it does not say
-            // they are typographically adjacent, so geometry still has a veto,
-            // and it needs both bounds:
-            //   above  — the merger also concatenates runs across a column
-            //            jump when neither side carries a space glyph, and
-            //            honouring that here would dissolve the grid;
+        for ((word, continues), preceded_by_space) in words.into_iter().zip(continues_prev).zip(space_before) {
+            let mut word = word;
+            // The cell assembler re-decides joins from bbox gaps alone, and on a
+            // tight face the space's glyphs abut or overlap their neighbours, so
+            // that gap reads as zero or negative and the two words fuse
+            // (GH#1948: `corrispettivisuperiori`). Carry the source space in the
+            // word's own text so `cell_span_separator` emits it. Use the exact
+            // source-character marker: a non-continuation can instead mean that
+            // clustering visited glyphs out of source order or skipped a
+            // non-whitespace glyph. ~keep
+            preserve_source_space(&mut word.text, preceded_by_space);
+            // Source adjacency says the producer drew these glyphs consecutively;
+            // it does not say they are typographically adjacent, so geometry still
+            // has a veto on both bounds:
+            //   above  — the merger also concatenates runs across a column jump
+            //            when neither side carries a space glyph, and honouring
+            //            that here would dissolve the grid;
             //   below  — a large NEGATIVE gap is the signature of a backtrack
-            //            (displayed-math denominators) or a line-wrap reset,
-            //            the two cases the word merge loop guards with
+            //            (displayed-math denominators) or a line-wrap reset, the
+            //            two cases the word merge loop guards with
             //            `gap < -font_size` and `delta_x < -5 * font_size`.
-            //            A one-sided upper bound admits every one of them.
-            // A sub-em kerned seam — the case this whole path exists for — is
-            // ~0.2 em, comfortably inside the band from either side. ~keep
+            // The band is one em, not the original half em: a font can kern two
+            // halves of one word apart by more than a normal space (GH#1948:
+            // `d’impresa` seams at 0.68 em), and a genuine column jump is many
+            // ems wide. ~keep
             match fused.last_mut() {
                 Some(prev)
                     if continues
                         && (word.bbox.x - (prev.bbox.x + prev.bbox.width)).abs()
-                            < prev.avg_font_size.max(word.avg_font_size).max(1.0) * 0.5 =>
+                            < prev.avg_font_size.max(word.avg_font_size).max(1.0) * TABLE_WORD_FUSE_EM =>
                 {
                     prev.absorb(word)
                 }
                 _ => fused.push(word),
             }
         }
-        Ok(fused
+        let mut spans: Vec<_> = fused
             .into_iter()
             .map(|w| crate::layout::TextSpan {
                 provenance: None,
@@ -467,10 +614,16 @@ impl PdfDocument {
                 wmode: 0,
                 text_rise: 0.0,
                 rtl_draw_logical: false,
+                ligature_glyph: false,
+                sheared: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             })
-            .collect())
+            .collect();
+        self.stamp_table_decimal_glyph_positions(page_index, &mut spans);
+        Ok(spans)
     }
 
     /// Extract tables from a page using a custom configuration.
@@ -479,27 +632,8 @@ impl PdfDocument {
         page_index: usize,
         config: crate::structure::spatial_table_detector::TableDetectionConfig,
     ) -> Result<Vec<crate::structure::table_extractor::Table>> {
-        use crate::structure::spatial_table_detector::detect_tables_with_lines;
-
-        // Use words instead of spans for better granularity.
-        // This ensures that strings with spaces are split into separate columns
-        // for the spatial detector. ~keep
-        let spans = self.extract_table_word_spans(page_index)?;
-        let lines: Vec<_> = self
-            .extract_paths(page_index)?
-            .into_iter()
-            .filter(|p| p.is_table_primitive())
-            .collect();
-
-        // Same prose-rejection filter `extract_page_tables` applies to the
-        // extract_text/to_markdown/to_html path — this public API called
-        // `detect_tables_with_lines` directly with no post-filter at all, so
-        // it was already able to fabricate/garble tables on any prose-shaped
-        // spatial candidate, independent of anything else in this function. ~keep
-        Ok(detect_tables_with_lines(&spans, &lines, &config)
-            .into_iter()
-            .filter(|t| t.is_real_grid() && !looks_like_prose_table(t))
-            .collect())
+        let [tables] = self.extract_tables_with_configs(page_index, [&config])?;
+        Ok(tables)
     }
 
     /// Extract tables from a specific rectangular region of a page.
@@ -533,6 +667,72 @@ impl PdfDocument {
                 }
             })
             .collect())
+    }
+
+    /// Extract the tables a tagged PDF's structure tree declares on a page
+    /// (ISO 32000-1:2008 §14.8.4.3.4), each cell filled from the page's spans by MCID.
+    ///
+    /// Empty for an untagged document, for one whose `/MarkInfo /Suspects` is true, and
+    /// for a page with no `Table` element. A declared table is dropped when it holds a nested
+    /// table, when its rows differ in cell count (the structure parser does not read
+    /// `/ColSpan` or `/RowSpan`, so such a grid would misalign), and when it is no data grid:
+    /// fewer than two rows or columns, prose fragments, or a layout of paragraphs.
+    pub fn extract_tagged_tables(&self, page_index: usize) -> Result<Vec<crate::structure::table_extractor::Table>> {
+        let Some(struct_tree) = self.struct_tree_trustworthy() else {
+            return Ok(Vec::new());
+        };
+        if self
+            .table_elements_by_page(&struct_tree)
+            .get(&(page_index as u32))
+            .is_none_or(Vec::is_empty)
+        {
+            return Ok(Vec::new());
+        }
+        let spans = self.extract_spans_shared(page_index)?;
+        let mut tables =
+            self.structure_tree_page_tables(page_index, &struct_tree, &spans, |elem| !contains_nested_table(elem));
+        tables.retain(is_tagged_data_table);
+        Ok(tables)
+    }
+
+    fn table_elements_by_page(
+        &self,
+        struct_tree: &crate::structure::StructTreeRoot,
+    ) -> Arc<HashMap<u32, Vec<Arc<crate::structure::StructElem>>>> {
+        let mut cache = self.table_elements_cache.lock_or_recover();
+        Arc::clone(cache.get_or_insert_with(|| {
+            Arc::new(crate::structure::table_extractor::find_table_elements_all_pages_shared(
+                struct_tree,
+            ))
+        }))
+    }
+
+    /// The non-empty tables `struct_tree` declares on a page whose elements `accept` admits,
+    /// built from that page's `spans`. A table without its own bounding box gets
+    /// [`cell_span_bounds`].
+    fn structure_tree_page_tables(
+        &self,
+        page_index: usize,
+        struct_tree: &crate::structure::StructTreeRoot,
+        spans: &[TextSpan],
+        accept: impl Fn(&crate::structure::StructElem) -> bool,
+    ) -> Vec<crate::structure::Table> {
+        let by_page = self.table_elements_by_page(struct_tree);
+        let table_elems: &[Arc<crate::structure::StructElem>] =
+            by_page.get(&(page_index as u32)).map(Vec::as_slice).unwrap_or_default();
+        let mut tables = Vec::new();
+        for table_elem in table_elems.iter().filter(|elem| accept(elem)) {
+            if let Ok(mut table) =
+                crate::structure::extract_table_from_spans_on_page(table_elem, spans, Some(page_index as u32))
+                && !table.is_empty()
+            {
+                if table.bbox.is_none() {
+                    table.bbox = cell_span_bounds(&table);
+                }
+                tables.push(table);
+            }
+        }
+        tables
     }
 
     /// Extract tables from a page using structure tree and spatial detection.
@@ -574,66 +774,14 @@ impl PdfDocument {
             }
         };
         if let Some(ref struct_tree) = struct_tree_opt {
-            if self.table_elements_cache.lock_or_recover().is_none() {
-                let all = crate::structure::find_table_elements_all_pages(struct_tree);
-                *self.table_elements_cache.lock_or_recover() = Some(all);
-            }
-            let table_elems: Vec<crate::structure::StructElem> = self
-                .table_elements_cache
-                .lock_or_recover()
-                .as_ref()
-                .and_then(|c| c.get(&(page_index as u32)))
-                .cloned()
-                .unwrap_or_default();
-            if !table_elems.is_empty() {
-                let mut tables = Vec::new();
-                for table_elem in &table_elems {
-                    match crate::structure::extract_table_from_spans(table_elem, spans) {
-                        Ok(mut table) if !table.is_empty() => {
-                            if table.bbox.is_none() {
-                                let all_mcids: HashSet<u32> = table
-                                    .rows
-                                    .iter()
-                                    .flat_map(|r| r.cells.iter().flat_map(|c| c.mcids.iter().copied()))
-                                    .collect();
-                                if !all_mcids.is_empty() {
-                                    let mut min_x = f32::INFINITY;
-                                    let mut min_y = f32::INFINITY;
-                                    let mut max_x = f32::NEG_INFINITY;
-                                    let mut max_y = f32::NEG_INFINITY;
-                                    for span in spans {
-                                        if let Some(mcid) = span.mcid
-                                            && all_mcids.contains(&mcid)
-                                        {
-                                            min_x = min_x.min(span.bbox.x);
-                                            min_y = min_y.min(span.bbox.y);
-                                            max_x = max_x.max(span.bbox.x + span.bbox.width);
-                                            max_y = max_y.max(span.bbox.y + span.bbox.height);
-                                        }
-                                    }
-                                    if min_x < max_x && min_y < max_y {
-                                        table.bbox = Some(crate::geometry::Rect::new(
-                                            min_x,
-                                            min_y,
-                                            max_x - min_x,
-                                            max_y - min_y,
-                                        ));
-                                    }
-                                }
-                            }
-                            tables.push(table);
-                        }
-                        _ => {}
-                    }
-                }
-                if !tables.is_empty() {
-                    tracing::debug!(target: LOG_TARGET,
-                        "Found {} table(s) via structure tree for page {}",
-                        tables.len(),
-                        page_index
-                    );
-                    return tables;
-                }
+            let tables = self.structure_tree_page_tables(page_index, struct_tree, spans, |_| true);
+            if !tables.is_empty() {
+                tracing::debug!(target: LOG_TARGET,
+                    "Found {} table(s) via structure tree for page {}",
+                    tables.len(),
+                    page_index
+                );
+                return tables;
             }
         }
 
@@ -650,10 +798,18 @@ impl PdfDocument {
         // Chart/plot pages often have hundreds of curves and fills that
         // extract_edges ignores anyway — passing them through the full
         // detection pipeline wastes O(n²) time. ~keep
-        const LINE_TOL: f32 = 2.0;
+        // GH#1656: same page-frame furniture filter as extract_tables_with_config
+        // above — required here too, since this entry point builds its own
+        // `table_paths` and feeds them straight into detect_tables_with_lines
+        // without going through that method. ~keep
+        let media_box = self.get_page_media_box(page_index).ok();
         let table_paths: Vec<_> = paths
             .into_iter()
-            .filter(|p| p.is_horizontal_line(LINE_TOL) || p.is_vertical_line(LINE_TOL) || p.is_rectangle())
+            .filter(|p| p.is_table_primitive())
+            .filter(|p| match media_box {
+                Some(mb) => !p.is_page_frame_rectangle(mb),
+                None => true,
+            })
             .collect();
 
         // A page with thousands of line/rect paths is a drawing or chart, not a
@@ -692,6 +848,39 @@ impl PdfDocument {
         let word_spans = self.extract_table_word_spans(page_index).unwrap_or_default();
 
         let input_spans = if !word_spans.is_empty() { &word_spans } else { spans };
+
+        // Bounding one cell takes two rules on each axis, so fewer than four
+        // rules cannot describe a grid; a rectangle supplies four on its own.
+        // The RTL guard further down only gates the retry, after this call has
+        // already produced a table from aligned diacritics. ~keep
+        const MIN_RULES_FOR_A_GRID: usize = 4;
+        let rule_count: usize = paths
+            .iter()
+            .map(|p| {
+                p.operations
+                    .iter()
+                    .map(|op| match op {
+                        crate::elements::PathOperation::Rectangle(..) => 4,
+                        crate::elements::PathOperation::LineTo(..) => 1,
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+                    .max(1)
+            })
+            .sum();
+        if config.text_fallback && rule_count < MIN_RULES_FOR_A_GRID {
+            let rtl_fraction = spans.iter().filter(|s| crate::text::bidi::looks_rtl(&s.text)).count() as f32
+                / spans.len().max(1) as f32;
+            if rtl_fraction > 0.30 {
+                tracing::debug!(target: LOG_TARGET,
+                    "Declining spatial table detection on page {} — {:.0}% RTL spans and only {} table rules",
+                    page_index,
+                    rtl_fraction * 100.0,
+                    rule_count
+                );
+                return Vec::new();
+            }
+        }
 
         let raw_tables =
             crate::structure::spatial_table_detector::detect_tables_with_lines(input_spans, &paths, &config);
@@ -892,3 +1081,86 @@ impl PdfDocument {
         tables
     }
 }
+
+#[cfg(test)]
+mod source_space_tests {
+    use super::preserve_source_space;
+
+    #[test]
+    fn non_contiguous_source_glyphs_without_whitespace_do_not_gain_a_space() {
+        let mut text = "fragment".to_string();
+
+        preserve_source_space(&mut text, false);
+
+        assert_eq!(text, "fragment");
+    }
+
+    #[test]
+    fn source_whitespace_is_preserved_when_geometry_cannot_show_it() {
+        let mut text = "fragment".to_string();
+
+        preserve_source_space(&mut text, true);
+
+        assert_eq!(text, " fragment");
+    }
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::gather_in_place;
+
+    fn gathered(order: &[usize]) -> Vec<String> {
+        let mut items: Vec<String> = (0..order.len()).map(|index| format!("item{index}")).collect();
+        let expected: Vec<String> = order.iter().map(|&index| items[index].clone()).collect();
+        gather_in_place(&mut items, order.to_vec());
+        assert_eq!(items, expected);
+        items
+    }
+
+    #[test]
+    fn identity_order_leaves_items_in_place() {
+        assert_eq!(gathered(&[0, 1, 2, 3]), ["item0", "item1", "item2", "item3"]);
+    }
+
+    #[test]
+    fn reversed_order_reverses_items() {
+        assert_eq!(gathered(&[3, 2, 1, 0]), ["item3", "item2", "item1", "item0"]);
+        assert_eq!(gathered(&[2, 1, 0]), ["item2", "item1", "item0"]);
+    }
+
+    #[test]
+    fn three_cycle_moves_each_item_once() {
+        assert_eq!(gathered(&[1, 2, 0]), ["item1", "item2", "item0"]);
+        assert_eq!(gathered(&[2, 0, 1]), ["item2", "item0", "item1"]);
+    }
+
+    #[test]
+    fn disjoint_cycles_and_fixed_points_are_gathered_independently() {
+        assert_eq!(
+            gathered(&[4, 1, 3, 2, 0, 6, 5]),
+            ["item4", "item1", "item3", "item2", "item0", "item6", "item5"]
+        );
+    }
+
+    #[test]
+    fn empty_and_single_item_orders_are_noops() {
+        assert!(gathered(&[]).is_empty());
+        assert_eq!(gathered(&[0]), ["item0"]);
+    }
+}
+
+#[cfg(test)]
+#[path = "tables/header_source_diagnostic_tests.rs"]
+mod header_source_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "tables/wrapped_header_text_tests.rs"]
+mod wrapped_header_text_tests;
+
+#[cfg(test)]
+#[path = "tables/rtl_guard_tests.rs"]
+mod rtl_guard_tests;
+
+#[cfg(test)]
+#[path = "tables/tagged_table_tests.rs"]
+mod tagged_table_tests;

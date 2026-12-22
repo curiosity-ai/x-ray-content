@@ -14,11 +14,10 @@
 //! - **OCR elements unified**: OCR text is just another element kind, not a parallel structure
 //! - **Blake3 IDs**: Deterministic, collision-resistant identifiers
 
-use std::fmt;
-
 use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
 
+pub use super::coordinate_frame::{OcrPageCoordinateFrame, PdfPageCoordinateFrame};
 use super::document_structure::{ContentLayer, TextAnnotation};
 use super::extraction::BoundingBox;
 use super::metadata::Metadata;
@@ -26,7 +25,45 @@ use super::ocr_elements::{OcrBoundingGeometry, OcrConfidence, OcrElementLevel, O
 use super::tables::Table;
 use crate::types::ExtractedImage;
 
+#[cfg(any(
+    feature = "pdf",
+    all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm"))
+))]
+pub(crate) mod table_grid;
+
+mod element_id;
+pub use element_id::InternalElementId;
+
+/// Attribute key under which the resolved DOCX paragraph style name (`w:pStyle` ->
+/// `styles.xml` `w:name`, walking `w:basedOn`) is exposed on `Element.metadata.additional`.
+/// Plain output leaves it out: it describes the paragraph, it is not text of the paragraph.
+pub(crate) const STYLE_NAME_ATTRIBUTE: &str = "style_name";
+
+/// The one-based heading level the source declares, on a heading whose `level` was capped at 6.
+pub(crate) const SOURCE_HEADING_LEVEL_ATTRIBUTE: &str = "source_heading_level";
+pub(crate) const MARKDOWN_PLAIN_TEXT_ATTRIBUTE: &str = "xberg:internal:markdown-plain-text";
+pub(crate) const MARKDOWN_ROW_LINES_ATTRIBUTE: &str = "xberg:internal:markdown-row-lines";
+/// Marks a paragraph, list item or table whose `\n` (in its text or its cells) are hard line
+/// breaks the source asked for, which renderers keep instead of folding into spaces.
+pub(crate) const HARD_LINE_BREAKS_ATTRIBUTE: &str = "xberg:internal:hard-line-breaks";
+/// Marks a paragraph whose line breaks Markdown output keeps as soft breaks; a blank line ends the paragraph.
+pub(crate) const MARKDOWN_LINE_BREAKS_ATTRIBUTE: &str = "xberg:internal:markdown-line-breaks";
+/// Marks a PDF formula element whose text is the TeX the native math rebuild wrote, not the
+/// glyphs of its text layer.
+pub(crate) const NATIVE_MATH_FORMULA_ATTRIBUTE: &str = "xberg:internal:native-math-formula";
+pub(crate) const MARKDOWN_IMAGE_REFERENCE_ATTRIBUTE: &str = "xberg:internal:markdown-image-reference";
+pub(crate) const RETAINED_FURNITURE_RENDER_ATTRIBUTE: &str = "xberg:internal:render-retained-furniture";
+/// The text the heading map counts for an OCR element of a merged page, one line for each line of the
+/// element: the first read's text where the second read reworded it, empty where only the second read
+/// holds the element. An element without it counts its own text.
+#[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+pub(crate) const OCR_HEADING_TEXT_ATTRIBUTE: &str = "xberg:internal:ocr-heading-text";
+
 const SUPPRESS_IMAGE_OCR_RENDER_ATTRIBUTE: &str = "xberg:internal:suppress-image-ocr-render";
+
+/// Attribute key of an anchor for the OCR text of a picture; the value is the index of the
+/// picture in `InternalDocument::images`.
+const IMAGE_OCR_TEXT_ANCHOR_ATTRIBUTE: &str = "xberg:internal:image-ocr-text-anchor";
 
 /// Attribute key carrying a `ListItem` element's literal source marker text
 /// (e.g. `"B."`, `"(a)"`, `"iv."`), when the extractor recovered one.
@@ -42,78 +79,29 @@ const SUPPRESS_IMAGE_OCR_RENDER_ATTRIBUTE: &str = "xberg:internal:suppress-image
 /// [`public_attributes`](InternalElement::public_attributes) filter, so it
 /// also reaches the public `DocumentStructure` tree via
 /// `DocumentNode::attributes` with no change needed in `extraction::derive`.
-const LIST_ITEM_SOURCE_LABEL_ATTRIBUTE: &str = "list_marker";
+pub(crate) const LIST_ITEM_SOURCE_LABEL_ATTRIBUTE: &str = "list_marker";
 
-#[cfg_attr(alef, alef(skip))]
-/// Deterministic element identifier, generated via blake3 hashing.
+/// Attribute key carrying the measured dominant font size (in points) that the PDF
+/// structure pipeline computed, stamped by `pdf::structure::assembly::push_paragraph_element`.
 ///
-/// Format: `"ie-{12 hex chars}"` (48 bits from blake3, ~281 trillion address space).
-/// Same input always produces the same ID, enabling diffing and caching.
-///
-/// Serializes as a plain string (`"ie-aabbccddeeff"`).
-#[cfg_attr(alef, alef(skip))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct InternalElementId([u8; 15]);
+/// Internal-only plumbing, unlike [`LIST_ITEM_SOURCE_LABEL_ATTRIBUTE`]: filtered out of
+/// [`public_attributes`](InternalElement::public_attributes) alongside
+/// [`SUPPRESS_IMAGE_OCR_RENDER_ATTRIBUTE`]. Distinct from the OCR-only, public
+/// `HOCR_FONT_SIZE_ATTRIBUTE` (`ocr::hocr_parser`), gated under `feature = "ocr"` and thus
+/// unusable from a bare `pdf` build.
+const MEASURED_FONT_SIZE_ATTRIBUTE: &str = "xberg:internal:font-size-pt";
 
-impl Serialize for InternalElementId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
+/// JSON `{table, row, col}` on a table a legacy `.doc` nests in a cell: the
+/// `InternalDocument::tables` index of the table holding it and the cell. The
+/// words are also in that cell's text.
+pub(crate) const DOC_NESTED_TABLE_PARENT_ATTRIBUTE: &str = "xberg:internal:doc-nested-table-parent";
 
-impl<'de> Deserialize<'de> for InternalElementId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        if s.len() != 15 {
-            return Err(serde::de::Error::custom(format!(
-                "InternalElementId must be 15 bytes, got {}",
-                s.len()
-            )));
-        }
-        let mut buf = [0u8; 15];
-        buf.copy_from_slice(s.as_bytes());
-        Ok(Self(buf))
-    }
-}
+pub(crate) const NATIVE_TABLE_GRID_ATTRIBUTE: &str = "xberg:internal:native-table-grid";
 
-impl InternalElementId {
-    /// Generate a deterministic ID from element content.
-    ///
-    /// Hashes the element kind discriminant, text content, page number, and
-    /// positional index using blake3. Takes 48 bits (6 bytes) of the hash.
-    pub(crate) fn generate(kind_discriminant: &str, text: &str, page: Option<u32>, index: u32) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(kind_discriminant.as_bytes());
-        hasher.update(text.as_bytes());
-        hasher.update(&page.unwrap_or(u32::MAX).to_le_bytes());
-        hasher.update(&index.to_le_bytes());
-        let hash = hasher.finalize();
-        let bytes = &hash.as_bytes()[..6];
-        let mut buf = [0u8; 15];
-        buf[0] = b'i';
-        buf[1] = b'e';
-        buf[2] = b'-';
-        hex::encode_to_slice(bytes, &mut buf[3..]).expect("fixed size");
-        Self(buf)
-    }
-
-    /// Get the ID as a string slice.
-    pub(crate) fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).unwrap()
-    }
-}
-
-impl fmt::Display for InternalElementId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for InternalElementId {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
+/// Set on an admonition element whose text is a body an extractor wrote, as opposed to the
+/// label `push_admonition` stores there. A body can equal its label (`.. note:: note`), so
+/// the text cannot tell the two apart.
+pub(crate) const ADMONITION_BODY_ATTRIBUTE: &str = "xberg:internal:admonition-body";
 
 #[cfg_attr(alef, alef(skip))]
 /// The internal flat document representation.
@@ -180,6 +168,10 @@ pub struct InternalDocument {
     /// Non-fatal warnings collected during extraction.
     pub processing_warnings: Vec<crate::types::ProcessingWarning>,
 
+    /// Structured OCR backend failures collected while extracting PDF pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocr_page_failures: Vec<crate::types::OcrPageFailure>,
+
     /// PDF annotations (links, highlights, notes).
     pub annotations: Option<Vec<crate::types::annotations::PdfAnnotation>>,
 
@@ -188,6 +180,11 @@ pub struct InternalDocument {
     /// When populated, `derive_extraction_result` uses this directly instead of
     /// attempting to reconstruct pages from element-level page numbers.
     pub prebuilt_pages: Option<Vec<crate::types::PageContent>>,
+
+    /// Pages whose prebuilt text an OCR route wrote; only these are re-rendered as plain. Not on the wire.
+    /// A plugin result fills it from the OCR extraction method or a page's `ocr_confidence`.
+    #[serde(skip)]
+    pub ocr_text_pages: Vec<u32>,
 
     /// Pre-rendered formatted content produced by the extractor itself.
     ///
@@ -277,11 +274,48 @@ pub struct InternalDocument {
     #[serde(skip)]
     pub page_marker_format: Option<String>,
 
+    /// Page or slide numbers in extraction order, including pages without elements.
+    /// Page markers fall back to `PageBreak` elements when this list is empty.
+    /// Survives JSON round trips and defaults to empty for older documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_numbers: Vec<u32>,
+
     /// When `true`, Markdown rendering inserts a `[TABLE:{table_id}]` marker
     /// immediately before each table's rendered Markdown block. Set by the
     /// pipeline from `ExtractionConfig::table_anchors`. Defaults to `false`.
     #[serde(skip)]
     pub table_anchors: bool,
+
+    /// Typed per-page PDF MediaBox coordinate frames, folded into
+    /// `Metadata::additional["pdf_page_coordinate_frames"]` when the result is derived.
+    /// Not carried on the plugin-bridge JSON wire (`#[serde(skip)]`); the additional key
+    /// remains the wire shape through 2.0.
+    #[serde(skip)]
+    pub pdf_page_coordinate_frames: Vec<PdfPageCoordinateFrame>,
+
+    /// Typed per-page OCR processed-raster coordinate frames, folded into
+    /// `Metadata::additional["ocr_page_coordinate_frames"]` when the result is derived.
+    /// Not carried on the plugin-bridge JSON wire (`#[serde(skip)]`); the additional key
+    /// remains the wire shape through 2.0.
+    #[serde(skip)]
+    pub ocr_page_coordinate_frames: Vec<OcrPageCoordinateFrame>,
+
+    /// This OCR page's authoritative processed-raster coordinate frame, captured before
+    /// the page-local metadata it comes from is discarded (GH#1645). `#[serde(skip)]` for
+    /// the same reason as the fields above -- it never crosses the plugin-bridge JSON wire
+    /// format -- and is folded into the typed result fields and `Metadata::additional` once
+    /// the page document is final. `None` for every non-OCR document, and for an OCR'd page
+    /// whose render raster was degenerate (0x0).
+    #[serde(skip)]
+    #[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "pdf"))]
+    pub ocr_coordinate_frame: Option<OcrPageCoordinateFrame>,
+
+    /// Set by an OCR backend when detected tables claimed every text element of this page
+    /// (#1571), so the page text holds only lines the tables already carry. Never crosses the
+    /// plugin-bridge JSON wire format.
+    #[serde(skip)]
+    #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+    pub ocr_text_claimed_by_tables: bool,
 }
 
 impl From<crate::types::extraction::ExtractedDocument> for InternalDocument {
@@ -301,19 +335,36 @@ impl From<crate::types::extraction::ExtractedDocument> for InternalDocument {
         let mut doc = Self::new(result.mime_type.as_ref());
         doc.mime_type = result.mime_type.into_owned();
         doc.metadata = result.metadata;
+        let legacy = super::coordinate_frame::legacy_coordinate_frames(&doc.metadata);
+        doc.pdf_page_coordinate_frames = result.pdf_page_coordinate_frames.unwrap_or_else(|| legacy.1.clone());
+        doc.ocr_page_coordinate_frames = result.ocr_page_coordinate_frames.unwrap_or(legacy.0);
+        super::coordinate_frame::dual_write_coordinate_frames(
+            &mut doc.metadata,
+            &doc.ocr_page_coordinate_frames,
+            &doc.pdf_page_coordinate_frames,
+        );
         if let Some(extraction_method) = extraction_method {
             doc.metadata.additional.insert(
                 std::borrow::Cow::Borrowed("extraction_method"),
                 serde_json::Value::String(extraction_method.as_str().to_string()),
             );
         }
-        doc.tables = result.tables;
+        doc.tables = result.tables.into_iter().map(std::sync::Arc::unwrap_or_clone).collect();
         doc.images = result.images.unwrap_or_default();
         doc.uris = result.uris.unwrap_or_default();
         doc.children = result.children;
         doc.annotations = result.annotations;
         doc.processing_warnings = result.processing_warnings;
+        doc.ocr_page_failures = result.ocr_page_failures.unwrap_or_default();
         doc.llm_usage = result.llm_usage;
+        let ocr_method = matches!(extraction_method, Some(crate::types::extraction::ExtractionMethod::Ocr));
+        if let Some(pages) = result.pages.as_ref() {
+            doc.ocr_text_pages = pages
+                .iter()
+                .filter(|page| ocr_method || page.ocr_confidence.is_some())
+                .map(|page| page.page_number)
+                .collect();
+        }
         doc.prebuilt_pages = result.pages;
         doc.prebuilt_ocr_elements = result.ocr_elements;
         doc.revisions = result.revisions;
@@ -337,7 +388,74 @@ impl From<InternalDocument> for crate::types::extraction::ExtractedDocument {
     }
 }
 
+const SOURCE_PAGE_COUNT_KEY: &str = "xberg:internal:pdf-source-page-count";
+
 impl InternalDocument {
+    #[cfg(feature = "pdf")]
+    pub(crate) fn set_source_page_count(&mut self, count: u32) {
+        self.metadata
+            .additional
+            .insert(SOURCE_PAGE_COUNT_KEY.into(), count.into());
+    }
+
+    pub(crate) fn take_source_page_count(&mut self) -> Option<u32> {
+        self.metadata
+            .additional
+            .remove(SOURCE_PAGE_COUNT_KEY)?
+            .as_u64()?
+            .try_into()
+            .ok()
+    }
+
+    /// Apply the content filter to header and footer elements: drop the layers it excludes and opt the
+    /// retained ones into body rendering, which otherwise skips furniture layers.
+    #[cfg(any(feature = "office", feature = "hwpx", feature = "wordperfect"))]
+    pub(crate) fn apply_furniture_filter(&mut self, filter: &crate::core::config::ContentFilterConfig) {
+        let mut dropped_tables = Vec::new();
+        self.elements.retain_mut(|element| {
+            let keep = match element.layer {
+                ContentLayer::Header => filter.include_headers,
+                ContentLayer::Footer => filter.include_footers,
+                _ => return true,
+            };
+            if !keep && let ElementKind::Table { table_index } = element.kind {
+                dropped_tables.push(table_index);
+            }
+            if keep {
+                element
+                    .attributes
+                    .get_or_insert_with(AHashMap::new)
+                    .insert(RETAINED_FURNITURE_RENDER_ATTRIBUTE.to_owned(), "true".to_owned());
+            }
+            keep
+        });
+        self.drop_orphaned_tables(&dropped_tables);
+    }
+
+    /// Remove the tables whose elements were dropped, renumbering the `Table` elements that remain.
+    #[cfg(any(
+        feature = "office",
+        feature = "hwpx",
+        feature = "wordperfect",
+        all(feature = "liter-llm", feature = "layout-detection")
+    ))]
+    pub(crate) fn drop_orphaned_tables(&mut self, dropped: &[u32]) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut index = 0u32;
+        self.tables.retain(|_| {
+            let keep = !dropped.contains(&index);
+            index += 1;
+            keep
+        });
+        for element in &mut self.elements {
+            if let ElementKind::Table { table_index } = &mut element.kind {
+                *table_index -= dropped.iter().filter(|d| **d < *table_index).count() as u32;
+            }
+        }
+    }
+
     /// Create a new empty document with the given source format.
     pub fn new(source_format: impl Into<String>) -> Self {
         Self {
@@ -353,8 +471,10 @@ impl InternalDocument {
             children: None,
             mime_type: "application/octet-stream".to_string(),
             processing_warnings: Vec::new(),
+            ocr_page_failures: Vec::new(),
             annotations: None,
             prebuilt_pages: None,
+            ocr_text_pages: Vec::new(),
             pre_rendered_content: None,
             prebuilt_ocr_elements: None,
             llm_usage: None,
@@ -364,10 +484,17 @@ impl InternalDocument {
             escape_markdown: true,
             include_watermarks: false,
             page_marker_format: None,
+            page_numbers: Vec::new(),
             table_anchors: false,
             form_fields: Vec::new(),
             formulas: Vec::new(),
             recorded_formulas: Vec::new(),
+            pdf_page_coordinate_frames: Vec::new(),
+            ocr_page_coordinate_frames: Vec::new(),
+            #[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "pdf"))]
+            ocr_coordinate_frame: None,
+            #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+            ocr_text_claimed_by_tables: false,
         }
     }
 
@@ -424,6 +551,30 @@ impl InternalDocument {
     }
 }
 
+#[cfg_attr(alef, alef(skip))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OcrSourceSpan {
+    pub(crate) owner: InternalElementId,
+    pub(crate) occurrence: usize,
+    pub(crate) replacement: Option<(String, String, usize)>,
+    pub(crate) insertion: Option<OcrGapInsertion>,
+    pub(crate) panel_order: Option<OcrPanelOrder>,
+    pub(crate) source: std::ops::Range<usize>,
+    pub(crate) destination: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OcrPanelOrder {
+    pub(crate) heading: [usize; 2],
+    pub(crate) panel: [usize; 5],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OcrGapInsertion {
+    pub(crate) anchors: [[usize; 2]; 2],
+    pub(crate) text: String,
+}
+
 /// A single element in the internal flat document.
 ///
 /// Elements are appended in reading order during extraction. The `depth` field
@@ -473,6 +624,9 @@ pub struct InternalElement {
     /// OCR bounding geometry (rectangle or quadrilateral).
     pub ocr_geometry: Option<OcrBoundingGeometry>,
 
+    #[serde(skip)]
+    pub(crate) ocr_source_spans: Vec<OcrSourceSpan>,
+
     /// OCR confidence scores (detection + recognition).
     pub ocr_confidence: Option<OcrConfidence>,
 
@@ -497,6 +651,7 @@ impl InternalElement {
             attributes: None,
             anchor: None,
             ocr_geometry: None,
+            ocr_source_spans: Vec::new(),
             ocr_confidence: None,
             ocr_rotation: None,
         }
@@ -545,7 +700,7 @@ impl InternalElement {
     }
 
     /// Set attributes.
-    #[cfg(any(feature = "xml", feature = "hwpx"))]
+    #[cfg(feature = "xml")]
     pub(crate) fn with_attributes(mut self, attributes: AHashMap<String, String>) -> Self {
         self.attributes = Some(attributes);
         self
@@ -556,10 +711,17 @@ impl InternalElement {
         feature = "ocr",
         feature = "xml",
         feature = "archives",
-        feature = "hwpx",
-        // The only bare-`ocr-pipeline` caller lives in `extractors::pdf::ocr`, so gate on
-        // pdf+ocr-pipeline. `ocr-wasm` enables ocr-pipeline without pdf and has no caller. ~keep
-        all(feature = "pdf", feature = "ocr-pipeline")
+        // Native OCR backends enable `ocr-pipeline` without `ocr` or `pdf`; their
+        // image unbinarized retry calls `with_index`. `ocr-wasm` on wasm32 has no caller. ~keep
+        all(not(target_arch = "wasm32"), feature = "ocr-pipeline"),
+        all(feature = "pdf", feature = "ocr-pipeline"),
+        feature = "liter-llm",
+        feature = "candle-trocr",
+        feature = "candle-paddleocr-vl",
+        all(
+            not(target_arch = "wasm32"),
+            any(feature = "candle-glm-ocr", feature = "candle-deepseek-ocr")
+        )
     ))]
     pub(crate) fn with_index(mut self, index: u32) -> Self {
         self.id = InternalElementId::generate(self.kind.discriminant(), &self.text, self.page, index);
@@ -586,15 +748,47 @@ impl InternalElement {
             .is_some_and(|attributes| attributes.contains_key(SUPPRESS_IMAGE_OCR_RENDER_ATTRIBUTE))
     }
 
-    /// Attach a `ListItem` element's literal source marker text (e.g. `"B."`,
-    /// `"(a)"`, `"iv."`).
+    /// An anchor for the OCR text of the picture `image_index`, where no placeholder is wanted.
     ///
-    /// Real caller: `pdf::structure::assembly::push_paragraph_element`, which
-    /// attaches the prefix `normalize_list_text` strips off the paragraph text,
-    /// via `InternalDocumentBuilder::set_list_item_source_label`. Non-PDF
-    /// extractors never call it, so the attribute is absent there and renderers
-    /// fall back to a synthesized position.
-    #[cfg(feature = "pdf")]
+    /// It is an empty paragraph, so it renders as nothing until the pipeline gives it the
+    /// text of the picture, or removes it when the picture gave none. An image element in
+    /// its place would render as a placeholder wherever the pipeline did not run. ~keep
+    #[cfg(all(any(feature = "pdf", feature = "office"), feature = "ocr", feature = "tokio-runtime"))]
+    pub(crate) fn image_ocr_text_anchor(image_index: u32, page: Option<u32>) -> Self {
+        let mut anchor = Self::text(ElementKind::Paragraph, "", 0);
+        anchor.page = page;
+        anchor.attributes = Some(AHashMap::from_iter([(
+            IMAGE_OCR_TEXT_ANCHOR_ATTRIBUTE.to_string(),
+            image_index.to_string(),
+        )]));
+        anchor
+    }
+
+    /// The picture this element is the OCR text anchor of, if it is one.
+    #[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
+    pub(crate) fn image_ocr_text_anchor_index(&self) -> Option<u32> {
+        self.attributes
+            .as_ref()?
+            .get(IMAGE_OCR_TEXT_ANCHOR_ATTRIBUTE)?
+            .parse()
+            .ok()
+    }
+
+    /// The element's text led by its source label, for a renderer that writes a heading as one
+    /// plain string.
+    pub(crate) fn text_with_source_label(&self) -> std::borrow::Cow<'_, str> {
+        match self.list_item_source_label() {
+            Some(label) if !label.is_empty() => format!("{label} {}", self.text).into(),
+            _ => self.text.as_str().into(),
+        }
+    }
+
+    /// Attach the literal source marker text (e.g. `"B."`, `"(a)"`, `"iv."`) of a `ListItem`, or
+    /// of a numbered `Heading`.
+    ///
+    /// PDF structure assembly and image layout extraction attach the marker through
+    /// `InternalDocumentBuilder::set_list_item_source_label` after removing it from text;
+    /// the DOCX extractor attaches the label Word paints from the document's numbering.
     pub(crate) fn set_list_item_source_label(&mut self, label: impl Into<String>) {
         let label = label.into();
         if label.is_empty() {
@@ -605,11 +799,17 @@ impl InternalElement {
             .insert(LIST_ITEM_SOURCE_LABEL_ATTRIBUTE.to_string(), label);
     }
 
+    /// The body of an admonition whose extractor wrote one (see [`ADMONITION_BODY_ATTRIBUTE`]).
+    /// `None` for a bodiless admonition, whose text is only its label.
+    pub(crate) fn admonition_body(&self) -> Option<&str> {
+        let has_body = self.attributes.as_ref()?.contains_key(ADMONITION_BODY_ATTRIBUTE);
+        has_body.then_some(self.text.as_str())
+    }
+
     /// The literal source list-marker text, if one was captured (see
     /// [`set_list_item_source_label`](Self::set_list_item_source_label)).
     ///
-    /// `None` for every non-PDF extractor and for PDF list items whose marker
-    /// text was not confidently recovered -- renderers must fall back to
+    /// `None` for list items whose marker text was not confidently recovered -- renderers fall back to
     /// `ElementKind::ListItem::ordered`'s synthesized sequence position in
     /// that case, exactly as they did before this attribute existed.
     pub(crate) fn list_item_source_label(&self) -> Option<&str> {
@@ -619,12 +819,19 @@ impl InternalElement {
             .map(String::as_str)
     }
 
+    /// Remove and return the literal source list-marker text, for an item that stops being a
+    /// list item.
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    pub(crate) fn take_list_item_source_label(&mut self) -> Option<String> {
+        self.attributes.as_mut()?.remove(LIST_ITEM_SOURCE_LABEL_ATTRIBUTE)
+    }
+
     /// Attributes safe to expose through the public document structure.
     pub(crate) fn public_attributes(&self) -> Option<std::collections::HashMap<String, String>> {
         let original = self.attributes.as_ref()?;
         let attributes: std::collections::HashMap<String, String> = original
             .iter()
-            .filter(|(key, _)| key.as_str() != SUPPRESS_IMAGE_OCR_RENDER_ATTRIBUTE)
+            .filter(|(key, _)| !is_internal_only_attribute(key))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if attributes.is_empty() && !original.is_empty() {
@@ -633,6 +840,51 @@ impl InternalElement {
             Some(attributes)
         }
     }
+
+    /// Record the measured dominant font size (in points) for this element.
+    ///
+    /// Non-finite or non-positive values are ignored rather than stored, since a
+    /// bogus measurement is worse than falling back to the default at read time.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn set_measured_font_size(&mut self, font_size_pt: f32) {
+        if !font_size_pt.is_finite() || font_size_pt <= 0.0 {
+            return;
+        }
+        self.attributes
+            .get_or_insert_with(AHashMap::new)
+            .insert(MEASURED_FONT_SIZE_ATTRIBUTE.to_string(), font_size_pt.to_string());
+    }
+
+    /// The measured font size set via [`set_measured_font_size`](Self::set_measured_font_size).
+    ///
+    /// The attribute map survives a cache round-trip as plain strings, so the stored value is
+    /// treated as untrusted and re-validated as finite and positive before being returned.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn measured_font_size(&self) -> Option<f32> {
+        let raw = self.attributes.as_ref()?.get(MEASURED_FONT_SIZE_ATTRIBUTE)?;
+        let value: f32 = raw.parse().ok()?;
+        (value.is_finite() && value > 0.0).then_some(value)
+    }
+}
+
+/// Attribute keys that are internal plumbing and must never reach the public
+/// `DocumentNode::attributes` surface.
+pub(crate) fn is_internal_only_attribute(key: &str) -> bool {
+    key == MARKDOWN_PLAIN_TEXT_ATTRIBUTE
+        || key == MARKDOWN_ROW_LINES_ATTRIBUTE
+        || key == HARD_LINE_BREAKS_ATTRIBUTE
+        || key == MARKDOWN_LINE_BREAKS_ATTRIBUTE
+        || key == NATIVE_MATH_FORMULA_ATTRIBUTE
+        || key == MARKDOWN_IMAGE_REFERENCE_ATTRIBUTE
+        || key == RETAINED_FURNITURE_RENDER_ATTRIBUTE
+        || key == SUPPRESS_IMAGE_OCR_RENDER_ATTRIBUTE
+        || key == IMAGE_OCR_TEXT_ANCHOR_ATTRIBUTE
+        || key == MEASURED_FONT_SIZE_ATTRIBUTE
+        || key == NATIVE_TABLE_GRID_ATTRIBUTE
+        || key == ADMONITION_BODY_ATTRIBUTE
+        || key == DOC_NESTED_TABLE_PARENT_ATTRIBUTE
+        || key == crate::rendering::table_math::TABLE_CELL_MATH_ATTRIBUTE
+        || key == crate::rendering::table_scripts::TABLE_CELL_SCRIPTS_ATTRIBUTE
 }
 
 /// [`InternalElement::list_item_source_label`], for renderers that flatten an
@@ -640,6 +892,18 @@ impl InternalElement {
 /// (`rendering::comrak_bridge`) rather than keeping `&InternalElement` around.
 pub(crate) fn list_item_source_label_from_attributes(attributes: Option<&AHashMap<String, String>>) -> Option<&str> {
     attributes?.get(LIST_ITEM_SOURCE_LABEL_ATTRIBUTE).map(String::as_str)
+}
+
+/// `label` of a `GroupStart` that opens a record: one entry of a repeated collection,
+/// such as a JSON array item. Namespaced so a source group label (an HTML or djot class)
+/// cannot claim it.
+pub(crate) const RECORD_GROUP_LABEL: &str = "xberg:record";
+
+/// Whether a `GroupStart` with these attributes opens a record.
+pub(crate) fn is_record_group(attributes: Option<&AHashMap<String, String>>) -> bool {
+    attributes
+        .and_then(|attributes| attributes.get("label"))
+        .is_some_and(|label| label == RECORD_GROUP_LABEL)
 }
 
 /// Semantic role of an internal element.
@@ -826,376 +1090,4 @@ const _: () = {
 };
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_internal_element_id_deterministic() {
-        let id1 = InternalElementId::generate("heading", "Introduction", Some(1), 0);
-        let id2 = InternalElementId::generate("heading", "Introduction", Some(1), 0);
-        assert_eq!(id1, id2);
-    }
-
-    #[test]
-    fn test_internal_element_id_differs_by_index() {
-        let id1 = InternalElementId::generate("paragraph", "Same text", Some(1), 0);
-        let id2 = InternalElementId::generate("paragraph", "Same text", Some(1), 1);
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn test_internal_element_id_format() {
-        let id = InternalElementId::generate("title", "Hello", None, 0);
-        assert!(id.as_str().starts_with("ie-"));
-        assert_eq!(id.as_str().len(), 3 + 12);
-    }
-
-    #[test]
-    fn test_element_kind_discriminant() {
-        assert_eq!(ElementKind::Title.discriminant(), "title");
-        assert_eq!(ElementKind::Heading { level: 2 }.discriminant(), "heading");
-        assert_eq!(ElementKind::ListStart { ordered: true }.discriminant(), "list_start");
-    }
-
-    #[test]
-    fn test_container_markers() {
-        assert!(ElementKind::ListStart { ordered: false }.is_container_start());
-        assert!(ElementKind::ListEnd.is_container_end());
-        assert!(!ElementKind::Paragraph.is_container_start());
-        assert_eq!(ElementKind::QuoteStart.matching_end(), Some(ElementKind::QuoteEnd));
-    }
-
-    #[test]
-    fn test_internal_document_push() {
-        let mut doc = InternalDocument::new("markdown");
-        let elem = InternalElement::text(ElementKind::Paragraph, "Hello world", 0);
-        let idx = doc.push_element(elem);
-        assert_eq!(idx, 0);
-        assert_eq!(doc.elements.len(), 1);
-        assert_eq!(doc.elements[0].text, "Hello world");
-    }
-
-    #[test]
-    fn public_attributes_preserve_explicit_empty_map() {
-        let mut element = InternalElement::text(ElementKind::Paragraph, "text", 0);
-        element.attributes = Some(AHashMap::new());
-
-        assert_eq!(element.public_attributes(), Some(std::collections::HashMap::new()));
-    }
-
-    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
-    #[test]
-    fn public_attributes_hide_internal_image_ocr_suppression() {
-        let mut element = InternalElement::text(ElementKind::Image { image_index: 0 }, "", 0);
-        element.suppress_image_ocr_rendering();
-
-        assert!(element.public_attributes().is_none());
-        assert!(!element.should_render_image_ocr());
-    }
-
-    /// #### FAILS against unfixed code
-    /// `set_list_item_source_label`/`list_item_source_label` do not exist yet
-    /// on unfixed `InternalElement` -- this test does not compile without the
-    /// fix. Once the fix lands, it proves two things a bare
-    /// `ElementKind::ListItem { ordered: true }` cannot: the literal marker
-    /// text round-trips unchanged, and -- unlike the OCR-suppression
-    /// attribute -- it is NOT filtered out of `public_attributes()`, so it
-    /// reaches the public `DocumentStructure` tree via `DocumentNode::attributes`.
-    #[cfg(feature = "pdf")]
-    #[test]
-    fn list_item_source_label_round_trips_and_stays_public() {
-        let mut element = InternalElement::text(ElementKind::ListItem { ordered: false }, "General Provisions.", 1);
-        assert_eq!(element.list_item_source_label(), None);
-
-        element.set_list_item_source_label("B.");
-
-        assert_eq!(element.list_item_source_label(), Some("B."));
-        assert_eq!(
-            element.public_attributes(),
-            Some(std::collections::HashMap::from([(
-                "list_marker".to_string(),
-                "B.".to_string()
-            )]))
-        );
-    }
-
-    /// An empty label is a caller bug (e.g. a marker-strip that removed
-    /// nothing), not a real source marker -- `set_list_item_source_label`
-    /// must not manufacture a spurious attribute for it.
-    #[cfg(feature = "pdf")]
-    #[test]
-    fn list_item_source_label_ignores_an_empty_label() {
-        let mut element = InternalElement::text(ElementKind::ListItem { ordered: true }, "item text", 1);
-        element.set_list_item_source_label("");
-        assert_eq!(element.list_item_source_label(), None);
-        assert_eq!(element.attributes, None);
-    }
-
-    #[cfg(any(feature = "ocr", feature = "pdf", paddle_ocr, feature = "xml", feature = "office"))]
-    #[test]
-    fn test_internal_element_builder_pattern() {
-        let elem = InternalElement::text(ElementKind::Heading { level: 2 }, "Methods", 1)
-            .with_page(3)
-            .with_anchor("methods")
-            .with_layer(ContentLayer::Body);
-
-        assert_eq!(elem.text, "Methods");
-        assert_eq!(elem.page, Some(3));
-        assert_eq!(elem.anchor, Some("methods".to_string()));
-        assert_eq!(elem.depth, 1);
-    }
-
-    #[test]
-    fn test_relationship_kind_serde() {
-        let kind = RelationshipKind::FootnoteReference;
-        let json = serde_json::to_string(&kind).unwrap();
-        assert_eq!(json, "\"footnote_reference\"");
-
-        let parsed: RelationshipKind = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, kind);
-    }
-
-    /// Verify that `InternalDocument` round-trips through serde JSON without loss.
-    ///
-    /// This is the primary correctness gate for foreign-language plugin support:
-    /// Python/TypeScript/Ruby implementations of `DocumentExtractor` construct
-    /// an `InternalDocument` as JSON and pass it across the FFI boundary.
-    #[test]
-    fn should_round_trip_through_serde_json() {
-        let mut doc = InternalDocument::new("pdf");
-        doc.mime_type = "application/pdf".to_string();
-
-        let title = InternalElement::text(ElementKind::Title, "Test Document", 0);
-        doc.push_element(title);
-
-        let heading = InternalElement::text(ElementKind::Heading { level: 2 }, "Introduction", 1);
-        doc.push_element(heading);
-
-        let para = InternalElement::text(ElementKind::Paragraph, "Body text here.", 1);
-        doc.push_element(para);
-
-        let list_start = InternalElement::text(ElementKind::ListStart { ordered: true }, "", 1);
-        doc.push_element(list_start);
-        let item = InternalElement::text(ElementKind::ListItem { ordered: true }, "First item", 2);
-        doc.push_element(item);
-        let list_end = InternalElement::text(ElementKind::ListEnd, "", 1);
-        doc.push_element(list_end);
-
-        let code = InternalElement::text(ElementKind::Code, "fn main() {}", 0);
-        doc.push_element(code);
-
-        let pb = InternalElement::text(ElementKind::PageBreak, "", 0);
-        doc.push_element(pb);
-
-        let img_elem = InternalElement::text(ElementKind::Image { image_index: 0 }, "", 0);
-        doc.push_element(img_elem);
-
-        let ocr = InternalElement::text(
-            ElementKind::OcrText {
-                level: OcrElementLevel::Word,
-            },
-            "scanned word",
-            0,
-        );
-        doc.push_element(ocr);
-
-        doc.push_relationship(Relationship {
-            source: 0,
-            target: RelationshipTarget::Index(2),
-            kind: RelationshipKind::FootnoteReference,
-        });
-        doc.push_relationship(Relationship {
-            source: 1,
-            target: RelationshipTarget::Key("introduction".to_string()),
-            kind: RelationshipKind::CrossReference,
-        });
-
-        let json = serde_json::to_string(&doc).expect("serialize InternalDocument");
-        let restored: InternalDocument = serde_json::from_str(&json).expect("deserialize InternalDocument");
-
-        assert_eq!(restored.source_format, doc.source_format);
-        assert_eq!(restored.mime_type, doc.mime_type);
-        assert_eq!(restored.elements.len(), doc.elements.len());
-        assert_eq!(restored.relationships.len(), doc.relationships.len());
-
-        assert_eq!(restored.elements[0].kind, ElementKind::Title);
-        assert_eq!(restored.elements[1].kind, ElementKind::Heading { level: 2 });
-        assert_eq!(restored.elements[4].kind, ElementKind::ListItem { ordered: true });
-        assert_eq!(restored.elements[8].kind, ElementKind::Image { image_index: 0 });
-        assert_eq!(
-            restored.elements[9].kind,
-            ElementKind::OcrText {
-                level: OcrElementLevel::Word
-            }
-        );
-
-        assert_eq!(restored.relationships[0].target, RelationshipTarget::Index(2));
-        assert_eq!(
-            restored.relationships[1].target,
-            RelationshipTarget::Key("introduction".to_string())
-        );
-
-        assert_eq!(restored.elements[0].id, doc.elements[0].id);
-
-        assert_eq!(restored.elements[0].layer, ContentLayer::Body);
-    }
-
-    /// Cover all 27 `ElementKind` variants through a serde JSON round-trip.
-    ///
-    /// Every variant must be constructed, serialised, and deserialised; the
-    /// `kind` field is then asserted on each restored element so that a missing
-    /// or mis-tagged variant surfaces immediately.
-    #[test]
-    fn should_cover_all_element_kind_variants() {
-        let mut doc = InternalDocument::new("test");
-
-        doc.push_element(InternalElement::text(ElementKind::Title, "T", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Title);
-
-        doc.push_element(InternalElement::text(ElementKind::Heading { level: 1 }, "H1", 1));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Heading { level: 1 });
-
-        doc.push_element(InternalElement::text(ElementKind::Paragraph, "P", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Paragraph);
-
-        doc.push_element(InternalElement::text(ElementKind::ListItem { ordered: false }, "li", 2));
-        assert_eq!(
-            doc.elements.last().unwrap().kind,
-            ElementKind::ListItem { ordered: false }
-        );
-
-        doc.push_element(InternalElement::text(ElementKind::Code, "x=1", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Code);
-
-        doc.push_element(InternalElement::text(ElementKind::Formula, "E=mc^2", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Formula);
-
-        doc.push_element(InternalElement::text(ElementKind::FootnoteDefinition, "note text", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::FootnoteDefinition);
-
-        doc.push_element(InternalElement::text(ElementKind::FootnoteRef, "1", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::FootnoteRef);
-
-        doc.push_element(InternalElement::text(ElementKind::Citation, "Smith 2020", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Citation);
-
-        doc.push_element(InternalElement::text(ElementKind::Slide { number: 3 }, "slide 3", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Slide { number: 3 });
-
-        doc.push_element(InternalElement::text(ElementKind::DefinitionTerm, "term", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::DefinitionTerm);
-
-        doc.push_element(InternalElement::text(ElementKind::DefinitionDescription, "desc", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::DefinitionDescription);
-
-        doc.push_element(InternalElement::text(ElementKind::Admonition, "Note:", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Admonition);
-
-        doc.push_element(InternalElement::text(ElementKind::RawBlock, "<raw/>", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::RawBlock);
-
-        doc.push_element(InternalElement::text(ElementKind::MetadataBlock, "---", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::MetadataBlock);
-
-        doc.push_element(InternalElement::text(ElementKind::ListStart { ordered: true }, "", 0));
-        assert_eq!(
-            doc.elements.last().unwrap().kind,
-            ElementKind::ListStart { ordered: true }
-        );
-
-        doc.push_element(InternalElement::text(ElementKind::ListEnd, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::ListEnd);
-
-        doc.push_element(InternalElement::text(ElementKind::QuoteStart, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::QuoteStart);
-
-        doc.push_element(InternalElement::text(ElementKind::QuoteEnd, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::QuoteEnd);
-
-        doc.push_element(InternalElement::text(ElementKind::GroupStart, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::GroupStart);
-
-        doc.push_element(InternalElement::text(ElementKind::GroupEnd, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::GroupEnd);
-
-        doc.push_element(InternalElement::text(ElementKind::Table { table_index: 0 }, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Table { table_index: 0 });
-
-        doc.push_element(InternalElement::text(ElementKind::Image { image_index: 1 }, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::Image { image_index: 1 });
-
-        doc.push_element(InternalElement::text(ElementKind::PageBreak, "", 0));
-        assert_eq!(doc.elements.last().unwrap().kind, ElementKind::PageBreak);
-
-        for level in [
-            OcrElementLevel::Word,
-            OcrElementLevel::Line,
-            OcrElementLevel::Block,
-            OcrElementLevel::Page,
-        ] {
-            doc.push_element(InternalElement::text(ElementKind::OcrText { level }, "ocr", 0));
-            assert_eq!(doc.elements.last().unwrap().kind, ElementKind::OcrText { level });
-        }
-
-        let json = serde_json::to_string(&doc).expect("serialize all-variant InternalDocument");
-        let restored: InternalDocument = serde_json::from_str(&json).expect("deserialize all-variant InternalDocument");
-
-        assert_eq!(restored.elements.len(), doc.elements.len());
-
-        assert_eq!(restored.elements[0].kind, ElementKind::Title);
-        assert_eq!(restored.elements[5].kind, ElementKind::Formula);
-        assert_eq!(restored.elements[9].kind, ElementKind::Slide { number: 3 });
-        assert_eq!(restored.elements[14].kind, ElementKind::MetadataBlock);
-        assert_eq!(restored.elements[16].kind, ElementKind::ListEnd);
-        assert_eq!(restored.elements[17].kind, ElementKind::QuoteStart);
-        assert_eq!(restored.elements[18].kind, ElementKind::QuoteEnd);
-        assert_eq!(restored.elements[19].kind, ElementKind::GroupStart);
-        assert_eq!(restored.elements[20].kind, ElementKind::GroupEnd);
-        assert_eq!(restored.elements[21].kind, ElementKind::Table { table_index: 0 });
-        assert_eq!(restored.elements[23].kind, ElementKind::PageBreak);
-        assert_eq!(
-            restored.elements[24].kind,
-            ElementKind::OcrText {
-                level: OcrElementLevel::Word
-            }
-        );
-        assert_eq!(
-            restored.elements[27].kind,
-            ElementKind::OcrText {
-                level: OcrElementLevel::Page
-            }
-        );
-    }
-
-    /// Verify that both `RelationshipTarget` variants survive a serde JSON
-    /// round-trip when carried inside a `Relationship`.
-    #[test]
-    fn should_round_trip_relationship_targets() {
-        let mut doc = InternalDocument::new("test");
-        doc.push_element(InternalElement::text(ElementKind::Paragraph, "source", 0));
-        doc.push_element(InternalElement::text(ElementKind::Paragraph, "target", 0));
-
-        doc.push_relationship(Relationship {
-            source: 0,
-            target: RelationshipTarget::Index(1),
-            kind: RelationshipKind::CrossReference,
-        });
-        doc.push_relationship(Relationship {
-            source: 0,
-            target: RelationshipTarget::Key("anchor-abc".to_string()),
-            kind: RelationshipKind::FootnoteReference,
-        });
-
-        let json = serde_json::to_string(&doc).expect("serialize RelationshipTarget variants");
-        let restored: InternalDocument = serde_json::from_str(&json).expect("deserialize RelationshipTarget variants");
-
-        assert_eq!(restored.relationships.len(), 2);
-        assert_eq!(restored.relationships[0].target, RelationshipTarget::Index(1));
-        assert_eq!(
-            restored.relationships[1].target,
-            RelationshipTarget::Key("anchor-abc".to_string())
-        );
-        assert_eq!(restored.relationships[0].kind, RelationshipKind::CrossReference);
-        assert_eq!(restored.relationships[1].kind, RelationshipKind::FootnoteReference);
-    }
-}
+mod tests;

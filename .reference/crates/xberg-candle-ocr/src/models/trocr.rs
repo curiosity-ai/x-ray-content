@@ -9,12 +9,15 @@
 //! - `large-printed`: higher accuracy, slower inference
 //! - `base-handwritten`: tuned for handwritten text
 //! - `large-handwritten`: high-quality handwritten text recognition
+//! - `large-handwritten-german`: German handwriting (`fhswf/TrOCR_german_handwritten`, AFL-3.0)
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::models::image_processor::{DEFAULT_IMAGE_DECODE_BUDGET, ImageProcessor};
 use crate::{CandleOcrError, CandleOcrOutput, ModelKind};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,6 +47,8 @@ pub enum TrocrVariant {
     BaseHandwritten,
     /// Large handwritten text model (555M params)
     LargeHandwritten,
+    /// German handwritten text model (555M params, AFL-3.0)
+    LargeHandwrittenGerman,
 }
 
 impl TrocrVariant {
@@ -54,6 +59,7 @@ impl TrocrVariant {
             TrocrVariant::LargePrinted => "microsoft/trocr-large-printed",
             TrocrVariant::BaseHandwritten => "microsoft/trocr-base-handwritten",
             TrocrVariant::LargeHandwritten => "microsoft/trocr-large-handwritten",
+            TrocrVariant::LargeHandwrittenGerman => "fhswf/TrOCR_german_handwritten",
         }
     }
 
@@ -67,6 +73,7 @@ impl TrocrVariant {
             TrocrVariant::LargePrinted => "9ff792d8e7c22061f2ee67e1ed2246b1f9ef1e98",
             TrocrVariant::BaseHandwritten => "47db63bbc18d32eca4cb813eb7728c891903e289",
             TrocrVariant::LargeHandwritten => "f07eb3a73a9b06a73141dba2ae1f1671c5c346af",
+            TrocrVariant::LargeHandwrittenGerman => "f43d8831af99105e9dbb718fcfc8373c0010174d",
         }
     }
 
@@ -81,6 +88,7 @@ impl TrocrVariant {
             TrocrVariant::LargePrinted => "8d770e31b1d58a033bd023ddd5790764c78fc2ab8074c605c49bba1c4a938616",
             TrocrVariant::BaseHandwritten => "25a40cddc7e6120140a3d5b9e3dd3878a92ada7b4f312953ab22edc19c2a5acc",
             TrocrVariant::LargeHandwritten => "21b96861916e0c021488df17d90f33bef7d298f0bce464f8ff0ab1bd345b4e70",
+            TrocrVariant::LargeHandwrittenGerman => "de633614afb8b25f625c7c9d8596e33cb6eb71a4854bd5e3d1acd767483f5bae",
         }
     }
 
@@ -90,6 +98,7 @@ impl TrocrVariant {
             TrocrVariant::LargePrinted => "9fd06abe8e2b3b835968210cfaccbed6b8f5698ab3fe9743fa2ac021b69f2028",
             TrocrVariant::BaseHandwritten => "4c779f24e063c437c3dafd5b2e6c9f59f2fa2bd1dbb4ae6a30153bbbbf19e647",
             TrocrVariant::LargeHandwritten => "4e4b5be06883d2dcceb299c717dfc96c3853b85e4f62393eac649183b923c5ec",
+            TrocrVariant::LargeHandwrittenGerman => "9ed8f8e93a3c813adfc4bd0b386f874d436d9df013bd86e06da99c56d93e2864",
         }
     }
 
@@ -100,6 +109,7 @@ impl TrocrVariant {
             TrocrVariant::LargePrinted => "Printed text (555M params)",
             TrocrVariant::BaseHandwritten => "Handwritten text (330M params)",
             TrocrVariant::LargeHandwritten => "Handwritten text (555M params)",
+            TrocrVariant::LargeHandwrittenGerman => "German handwritten text (555M params, AFL-3.0)",
         }
     }
 }
@@ -111,6 +121,7 @@ impl std::fmt::Display for TrocrVariant {
             TrocrVariant::LargePrinted => "large-printed",
             TrocrVariant::BaseHandwritten => "base-handwritten",
             TrocrVariant::LargeHandwritten => "large-handwritten",
+            TrocrVariant::LargeHandwrittenGerman => "large-handwritten-german",
         };
         write!(f, "{}", name)
     }
@@ -210,6 +221,9 @@ impl TrocrEngine {
             .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to parse config.json: {}", e)))?;
 
         #[allow(unsafe_code)]
+        // SAFETY: maps the SHA-256 verified safetensors file read-only. Nothing in xberg modifies
+        // the cache file while the model is alive; a concurrent truncation by another process would
+        // fault with SIGBUS on a later read, which is the contract of memory-mapped weights. ~keep
         let vb = unsafe {
             VarBuilder::from_mmaped_safetensors(&[model_file], DType::F32, &device)
                 .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load safetensors: {}", e)))?
@@ -219,17 +233,7 @@ impl TrocrEngine {
         let model = trocr::TrOCRModel::new(&full_config.encoder, &full_config.decoder, vb)
             .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to build TrOCR model: {}", e)))?;
 
-        let tokenizer_file = crate::download_guard::hf_download(
-            "ToluClassics/candle-trocr-tokenizer",
-            "tokenizer.json",
-            "7253d6cb8df4b0beed072ff65092a90f22f98a89",
-            cache_dir,
-            "2f1a555a1ee93656b4e6f67aa75d492a843c225e5ef754bae24c36bd85851cd7",
-        )
-        .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to download tokenizer: {}", e)))?;
-
-        let tokenizer = Tokenizer::from_file(&tokenizer_file)
-            .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load tokenizer: {}", e)))?;
+        let tokenizer = load_shared_tokenizer(cache_dir)?;
 
         tracing::info!("TrOCR {} initialized successfully", variant);
 
@@ -250,45 +254,15 @@ impl TrocrEngine {
         ))
     }
 
-    /// Process a single image and extract text via OCR.
-    ///
-    /// # Arguments
-    ///
-    /// * `image_bytes` - Raw JPEG/PNG/TIFF image data
-    ///
-    /// # Returns
-    ///
-    /// Extracted text with optional confidence score.
-    ///
-    /// # Errors
-    ///
-    /// - Image decode fails
-    /// - Model inference fails
-    pub fn process_image(&self, image_bytes: &[u8]) -> Result<CandleOcrOutput> {
-        if image_bytes.is_empty() {
-            return Err(CandleOcrError::UnsupportedConfig("Empty image data".to_string()));
-        }
-
-        tracing::debug!(image_size = image_bytes.len(), "TrOCR: preprocessing image");
-
-        let processor = crate::models::image_processor::ImageProcessor::default();
-        let image_tensor = processor
-            .process(image_bytes, &self.device)
-            .map_err(|e| CandleOcrError::InferenceFailed(format!("Image preprocessing failed: {}", e)))?;
-
-        tracing::debug!(tensor_shape = ?image_tensor.shape().dims(), "TrOCR: image tensor shape after preprocessing");
-
-        let mut model_guard = self.model.lock();
-        model_guard.reset_kv_cache();
-
-        tracing::debug!("TrOCR: running encoder forward pass");
-        let encoder_hidden_states = model_guard
-            .encoder()
-            .forward(&image_tensor)
-            .map_err(|e| CandleOcrError::InferenceFailed(format!("Encoder forward failed: {}", e)))?;
-
-        tracing::debug!(encoder_shape = ?encoder_hidden_states.shape().dims(), "TrOCR: encoder hidden states shape");
-
+    /// Autoregressively decode token ids from `encoder_hidden_states`, one token per iteration,
+    /// stopping at `eos_token_id` or 1000 iterations. Split out of [`Self::process_image`] to
+    /// keep that function under the workspace line-count limit. ~keep
+    fn decode_tokens(
+        &self,
+        model: &mut trocr::TrOCRModel,
+        encoder_hidden_states: &Tensor,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<u32>> {
         let decoder_start_token_id = self.decoder_start_token_id;
         let eos_token_id = self.eos_token_id;
 
@@ -303,6 +277,7 @@ impl TrocrEngine {
         );
 
         for index in 0..1000 {
+            crate::error::check_stop(should_stop)?;
             let context_size = if index >= 1 { 1 } else { token_ids.len() };
             let start_pos = token_ids.len().saturating_sub(context_size);
             let input_ids = Tensor::new(&token_ids[start_pos..], &self.device)
@@ -310,8 +285,8 @@ impl TrocrEngine {
                 .unsqueeze(0)
                 .map_err(|e| CandleOcrError::InferenceFailed(format!("Token unsqueeze failed: {}", e)))?;
 
-            let logits = model_guard
-                .decode(&input_ids, &encoder_hidden_states, start_pos)
+            let logits = model
+                .decode(&input_ids, encoder_hidden_states, start_pos)
                 .map_err(|e| CandleOcrError::InferenceFailed(format!("Decoder forward failed: {}", e)))?;
 
             let logits = logits
@@ -351,6 +326,83 @@ impl TrocrEngine {
             }
         }
 
+        Ok(token_ids)
+    }
+
+    /// Process a single image and extract text via OCR.
+    ///
+    /// # Arguments
+    ///
+    /// * `image_bytes` - Raw JPEG/PNG/TIFF image data
+    ///
+    /// # Returns
+    ///
+    /// Extracted text with optional confidence score.
+    ///
+    /// # Errors
+    ///
+    /// - Image decode fails or exceeds its 100 MiB budget ([`CandleOcrError::Image`])
+    /// - Model inference fails
+    ///
+    /// Resize and inference allocate separately. Use [`Self::process_decoded_image`]
+    /// for a raster decoded under your own budget.
+    pub fn process_image(&self, image_bytes: &[u8]) -> Result<CandleOcrOutput> {
+        if image_bytes.is_empty() {
+            return Err(CandleOcrError::UnsupportedConfig("Empty image data".to_string()));
+        }
+
+        tracing::debug!(image_size = image_bytes.len(), "TrOCR: preprocessing image");
+
+        let tensor = ImageProcessor::default()
+            .process(image_bytes, &self.device)
+            .map_err(trocr_preprocessing_error)?;
+        self.recognize_tensor(&tensor, &|| false)
+    }
+
+    /// Recognize text from a decoded raster using the default 100 MiB preprocessing budget.
+    pub fn process_decoded_image(&self, img: &image::DynamicImage) -> Result<CandleOcrOutput> {
+        self.process_decoded_image_with_budget(img, DEFAULT_IMAGE_DECODE_BUDGET, &|| false)
+    }
+
+    /// Recognize text from a decoded raster using the caller's preprocessing budget.
+    ///
+    /// # Errors
+    /// Returns a typed image limit error if the preprocessing buffers exceed the budget.
+    /// Returns [`CandleOcrError::Cancelled`] when `should_stop` fires between generated tokens.
+    /// Propagates other preprocessing and inference errors.
+    #[doc(hidden)]
+    pub fn process_decoded_image_with_budget(
+        &self,
+        img: &image::DynamicImage,
+        budget: u64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CandleOcrOutput> {
+        let tensor = ImageProcessor::default()
+            .process_decoded_image_with_budget(img, &self.device, budget)
+            .map_err(trocr_preprocessing_error)?;
+        self.recognize_tensor(&tensor, should_stop)
+    }
+
+    fn recognize_tensor(
+        &self,
+        image_tensor: &Tensor,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CandleOcrOutput> {
+        tracing::debug!(tensor_shape = ?image_tensor.shape().dims(), "TrOCR: image tensor shape after preprocessing");
+
+        let mut model_guard = self.model.lock();
+        model_guard.reset_kv_cache();
+
+        tracing::debug!("TrOCR: running encoder forward pass");
+        let encoder_hidden_states = model_guard
+            .encoder()
+            .forward(image_tensor)
+            .map_err(|e| CandleOcrError::InferenceFailed(format!("Encoder forward failed: {}", e)))?;
+
+        tracing::debug!(encoder_shape = ?encoder_hidden_states.shape().dims(), "TrOCR: encoder hidden states shape");
+
+        let token_ids = self.decode_tokens(&mut model_guard, &encoder_hidden_states, should_stop)?;
+
         let decoded_text = self
             .tokenizer
             .decode(&token_ids, true)
@@ -370,6 +422,7 @@ impl TrocrEngine {
             content: decoded_text,
             is_structured_markdown: false,
             confidence: None,
+            output_repaired: false,
         })
     }
 
@@ -381,6 +434,33 @@ impl TrocrEngine {
     /// Get model kind identifier for telemetry.
     pub fn model_kind(&self) -> ModelKind {
         ModelKind::Trocr
+    }
+}
+
+/// Load the shared RoBERTa tokenizer used by every TrOCR variant.
+///
+/// The German fine-tune's `tokenizer.json` has identical vocabulary and merges to the
+/// pinned repository here, so one checksum-pinned copy serves all variants. ~keep
+#[cfg(not(target_arch = "wasm32"))]
+fn load_shared_tokenizer(cache_dir: Option<&std::path::Path>) -> Result<Tokenizer> {
+    let tokenizer_file = crate::download_guard::hf_download(
+        "ToluClassics/candle-trocr-tokenizer",
+        "tokenizer.json",
+        "7253d6cb8df4b0beed072ff65092a90f22f98a89",
+        cache_dir,
+        "2f1a555a1ee93656b4e6f67aa75d492a843c225e5ef754bae24c36bd85851cd7",
+    )
+    .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to download tokenizer: {}", e)))?;
+
+    Tokenizer::from_file(&tokenizer_file)
+        .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load tokenizer: {}", e)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trocr_preprocessing_error(error: CandleOcrError) -> CandleOcrError {
+    match error {
+        error @ CandleOcrError::Image(_) => error,
+        other => CandleOcrError::InferenceFailed(format!("Image preprocessing failed: {other}")),
     }
 }
 
@@ -400,6 +480,26 @@ mod tests {
             TrocrVariant::LargeHandwritten.repo_id(),
             "microsoft/trocr-large-handwritten"
         );
+        assert_eq!(
+            TrocrVariant::LargeHandwrittenGerman.repo_id(),
+            "fhswf/TrOCR_german_handwritten"
+        );
+    }
+
+    #[test]
+    fn test_trocr_german_variant_pins_are_immutable() {
+        assert_eq!(
+            TrocrVariant::LargeHandwrittenGerman.revision(),
+            "f43d8831af99105e9dbb718fcfc8373c0010174d"
+        );
+        assert_eq!(
+            TrocrVariant::LargeHandwrittenGerman.model_sha256(),
+            "de633614afb8b25f625c7c9d8596e33cb6eb71a4854bd5e3d1acd767483f5bae"
+        );
+        assert_eq!(
+            TrocrVariant::LargeHandwrittenGerman.config_sha256(),
+            "9ed8f8e93a3c813adfc4bd0b386f874d436d9df013bd86e06da99c56d93e2864"
+        );
     }
 
     #[test]
@@ -413,6 +513,10 @@ mod tests {
         assert_eq!(TrocrVariant::LargePrinted.to_string(), "large-printed");
         assert_eq!(TrocrVariant::BaseHandwritten.to_string(), "base-handwritten");
         assert_eq!(TrocrVariant::LargeHandwritten.to_string(), "large-handwritten");
+        assert_eq!(
+            TrocrVariant::LargeHandwrittenGerman.to_string(),
+            "large-handwritten-german"
+        );
     }
 
     #[test]
@@ -422,6 +526,7 @@ mod tests {
             TrocrVariant::LargePrinted,
             TrocrVariant::BaseHandwritten,
             TrocrVariant::LargeHandwritten,
+            TrocrVariant::LargeHandwrittenGerman,
         ] {
             let revision = variant.revision();
             assert_eq!(revision.len(), 40);

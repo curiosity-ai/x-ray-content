@@ -75,7 +75,8 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use sha2::{Digest, Sha256};
 use xberg::core::config::{
-    AccelerationConfig, ConcurrencyConfig, ExecutionProviderType, ExtractInput, ExtractionConfig, LayoutDetectionConfig,
+    AccelerationConfig, ConcurrencyConfig, ExecutionProviderType, ExtractInput, ExtractionConfig,
+    LayoutDetectionConfig, OutputFormat,
 };
 
 /// Number of independent documents per batch call.
@@ -142,9 +143,10 @@ fn extraction_config(max_threads: usize, layout_active: bool) -> ExtractionConfi
         // Isolate document-worker/thread-budget scaling from Tesseract OCR latency: neither
         // fixture is a scanned document, but this keeps the claim under test (layout-model
         // inference speed) from being diluted by an unrelated OCR path.
-        disable_ocr: true,
+        ocr_mode: xberg::OcrMode::Disabled,
         concurrency: Some(ConcurrencyConfig {
             max_threads: Some(max_threads),
+            max_concurrent_ocr: None,
         }),
         layout: layout_active.then(|| LayoutDetectionConfig {
             acceleration: Some(AccelerationConfig {
@@ -154,6 +156,7 @@ fn extraction_config(max_threads: usize, layout_active: bool) -> ExtractionConfi
             ..LayoutDetectionConfig::default()
         }),
         use_layout_for_markdown: layout_active,
+        output_format: OutputFormat::Markdown,
         ..ExtractionConfig::default()
     }
 }

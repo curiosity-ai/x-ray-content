@@ -99,6 +99,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -110,7 +111,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0020), Some("一".to_string()));
@@ -194,6 +197,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -205,7 +209,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0001), Some("一".to_string()));
@@ -290,6 +296,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -301,7 +308,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0001), Some("ぁ".to_string()));
@@ -385,6 +394,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -396,7 +406,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0001), Some("가".to_string()));
@@ -481,6 +493,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -492,7 +505,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     let font2 = FontInfo {
@@ -525,6 +540,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -536,7 +552,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font1.char_to_unicode(0x0020), font2.char_to_unicode(0x0020));
@@ -619,6 +637,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -630,7 +649,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0023), Some("，".to_string()));
@@ -708,6 +729,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -719,7 +741,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x2000), Some("一".to_string()));
@@ -805,6 +829,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -816,7 +841,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0001), Some("一".to_string()));

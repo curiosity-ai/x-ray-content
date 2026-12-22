@@ -23,17 +23,69 @@
 //! - **Extractors**: Format-specific extraction (PDF, images, Office docs, email, etc.)
 //! - **OCR**: Multiple OCR backend support (Tesseract, PaddleOCR, VLM)
 //!
+//! # Supported paths
+//!
+//! Semantic versioning covers the functions, types, traits and constants defined or re-exported at
+//! the crate root, not the modules declared there, and the paths below: they break only in a major
+//! release.
+//! Each needs the Cargo feature its module or item is gated on. Other public paths carry no such
+//! promise. Types owned by other crates are not covered, whether re-exported here or carried in an
+//! error variant.
+//!
+//! - `structured`: every public item (rasterize, chunk, schema, finalize, citations, prompts)
+//! - `engine`: `Engine`, `EngineBuilder`, and in `engine::seams` the `CacheBackend`,
+//!   `ProgressSink` and `LlmClient` traits, their in-crate implementations and `ProgressEvent`
+//! - `core::config`: the configuration types it exports; in `core::config::layout`,
+//!   `FormulaModel` and `TableOverlapPreference`
+//! - `chunking`: `chunk_text`, `ChunkingResult`, `TokenizerSource`, `try_count_tokens`
+//! - `embeddings`: `EMBEDDING_PRESETS`, `EmbeddingBackend`, `warm_model`
+//! - `embeddings`, `reranking`, `sparse_embeddings`, `late_interaction`: `set_engine_cache_limit`
+//! - `text::ner`: `manifest`, `known_models`, `default_model_name`, `download_model`,
+//!   `get_or_init_backend`, `GlinerManifestEntry`, `GLINER_MODELS_REPO`, `GLINER_MODELS_REVISION`
+//! - `text::classification`: `classify_text`, `classify_chunks_owned`,
+//!   `prepare_text_classification`, `prepare_text_classification_with_abstention`,
+//!   `PreparedTextClassification`
+//! - `text::redaction`: `redact_with_entities`
+//! - `text::summarization::textrank`: `summarize`
+//! - `keywords`: `extract_keywords`
+//! - `layout`: `LayoutModelManager`, `LayoutError`
+//! - `ocr`: `TessdataManager`, `validate_language_code`, `OcrError`
+//! - `formula_recognition`: `manifest`, `models_cached_in`, `ensure_models_in`, `FormulaModelPaths`
+//! - `candle_ocr`: `TrocrBackendOptions`, `PaddleOcrVlBackendOptions`, `GlmOcrBackendOptions`,
+//!   `DeepseekOcrBackendOptions`, and the types of their fields: `CandleDevicePreference`,
+//!   `CandleTrocrVariant`, `PaddleOcrVlTaskKind`, `GlmOcrTaskKind`, `GlmOcrLayoutMode`,
+//!   `CandleDeepseekOcrDtype`
+//! - `ort_discovery`: `parse_execution_provider_override`
+//! - `llm`: `structured::complete_with_json_schema`, `vlm_ocr::VlmOcrBackend`
+//! - `extractors`: `CodeExtractor`
+//!
 //! # Features
 //!
 //! - Fast parallel processing with async/await
 //! - Priority-based extractor selection
-//! - Comprehensive MIME type detection (141 file extensions)
+//! - Comprehensive MIME type detection (152 file extensions)
 //! - Configurable caching and quality processing
 //! - Cross-language plugin support (Python, Node.js planned)
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro))]
+// std and dependency deprecations (for example `Atomic::fetch_update`) are addressed when the toolchain pin moves. ~keep
+#![allow(deprecated)]
 #![deny(unsafe_code)]
+// The PDF extractor's async-trait future embeds liter-llm's HTTP/2 client state; proving it `Send`
+// needs more than the default 128 levels (E0275 on the `liter-llm` feature leg). ~keep
+#![recursion_limit = "256"]
+
+/// Return the source build identifier embedded in this Xberg library.
+///
+/// This is intended for executable provenance checks, not as a stable content
+/// or cache identifier.
+#[doc(hidden)]
+#[cfg_attr(alef, alef(skip))]
+#[must_use]
+pub const fn embedded_build_id() -> &'static str {
+    env!("XBERG_BUILD_ID")
+}
 
 #[cfg(all(
     feature = "sceptre-ocr-ort",
@@ -47,6 +99,12 @@ compile_error!("`sceptre-ocr-ort` supports desktop and server targets only; use 
 ))]
 compile_error!("`paddle-ocr-ort` supports desktop and server targets only; use `paddle-ocr-tract` on mobile");
 
+#[cfg(all(
+    any(feature = "classification-onnx", feature = "captioning-onnx"),
+    any(target_arch = "wasm32", target_os = "android", target_os = "ios")
+))]
+compile_error!("`-onnx` adapters are desktop/server only; use the `-types` features for portable DTOs");
+
 pub mod cache;
 pub(crate) mod cache_dir;
 pub mod cancellation;
@@ -56,18 +114,52 @@ pub mod error;
 /// Format-specific document extraction implementations and office metadata types.
 pub mod extraction;
 pub mod extractors;
-#[cfg(all(
-    feature = "layout-detection",
-    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+mod fork_safety;
+#[cfg(any(
+    feature = "classification-onnx",
+    feature = "captioning-onnx",
+    all(
+        feature = "layout-detection",
+        any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+    )
 ))]
 pub mod model_cache;
 pub mod plugins;
 pub mod rendering;
 pub mod telemetry;
+// `otel` declares tracing-opentelemetry for the embedder to install as its tracing layer, and
+// opentelemetry_sdk for the #332 telemetry test (a dev-dependency would build it for every test
+// build); the library never names either, so this marks them used for cargo's
+// unused_dependencies lint. ~keep
+#[cfg(feature = "otel")]
+use opentelemetry_sdk as _;
+#[cfg(feature = "otel")]
+use tracing_opentelemetry as _;
+// `ocr-pipeline` enables strsim for the PDF OCR passes, which only compile with `pdf` too; a
+// build with `ocr-pipeline` and without `pdf` (e.g. `sceptre-ocr-ort`) never names it. ~keep
+#[cfg(feature = "ocr-pipeline")]
+use strsim as _;
+// `heic` enables nom-exif for HEIC EXIF blocks, but the only consumer is the EXIF module, which
+// compiles with the image extractor (`ocr`, `ocr-wasm` or `ocr-pipeline`). Under `heic` alone
+// (`no-ort-target`) nothing names it. ~keep
+#[cfg(all(
+    feature = "heic",
+    not(any(feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline"))
+))]
+use nom_exif as _;
 /// Text post-processing: NER, summarisation, redaction, token reduction, and translation.
 pub mod text;
 pub mod types;
 pub mod utils;
+
+/// Pure-arithmetic sub/superscript ("script run") decision rule, shared by PDF prose assembly
+/// and native table cells.
+///
+/// Gated on `pdf` alone, NOT on `table_core`'s wider `any(ocr, pdf, paddle_ocr)`: both consumers
+/// (`pdf::structure::pipeline`, `pdf::native::table`) are `pdf`-only, so the wider gate left every
+/// item here dead on an `ocr`-without-`pdf` leg -- which CI builds with `-D warnings`. ~keep
+#[cfg(feature = "pdf")]
+pub(crate) mod script_run;
 
 #[cfg(any(feature = "ocr", feature = "pdf", paddle_ocr))]
 pub mod table_core;
@@ -80,6 +172,9 @@ pub mod api;
 
 #[cfg(feature = "mcp")]
 pub mod mcp;
+
+#[cfg(all(test, any(feature = "api", feature = "mcp")))]
+mod batch_layout_probe;
 
 #[cfg(feature = "chunking")]
 pub mod chunking;
@@ -100,6 +195,20 @@ pub mod reranking;
 #[cfg(feature = "onnx-runtime")]
 pub(crate) mod onnx;
 
+/// Shared session pools and ORT initializer sharing, for every pooled ORT engine.
+#[cfg(any(feature = "onnx-runtime", feature = "transcription"))]
+pub(crate) mod ort_pool;
+
+// ~keep Feature-independent: the options are a plain DTO with no ORT dependency, and a
+// binding gate on a cfg its own crate cannot observe (the `paddle_ocr` build-script cfg)
+// would drop the type from builds that still need it. A build with no ORT-backed feature
+// exposes them without having a session to apply them to.
+mod ort_options;
+
+pub use ort_options::{
+    OrtSessionOptions, ort_session_options, ort_sessions_per_model, set_ort_session_options, set_ort_sessions_per_model,
+};
+
 /// Sparse (SPLADE) learned embeddings for hybrid dense+sparse retrieval.
 #[cfg(any(feature = "sparse-embedding-presets", feature = "sparse-embeddings"))]
 pub mod sparse_embeddings;
@@ -108,11 +217,36 @@ pub mod sparse_embeddings;
 #[cfg(any(feature = "late-interaction-presets", feature = "late-interaction"))]
 pub mod late_interaction;
 
+/// Process-wide caches of loaded model engines.
+#[cfg(any(
+    feature = "embeddings",
+    feature = "static-embeddings",
+    feature = "reranker",
+    feature = "sparse-embeddings",
+    feature = "late-interaction",
+    feature = "candle-trocr",
+    feature = "candle-paddleocr-vl",
+    feature = "candle-glm-ocr",
+    feature = "candle-deepseek-ocr",
+    feature = "chunking-tokenizers",
+    feature = "transcription",
+    feature = "ner-onnx",
+    feature = "ner-candle-backend"
+))]
+mod engine_cache;
+
 // `layout-detection` renders PDF pages itself and needs `image::dpi` to honour a configured
 // render DPI (#1577); it does not imply `ocr-pipeline`, so the module gate has to cover both or
 // `pdf + layout-detection` fails to compile. The submodules that genuinely need the OCR
-// dependency set stay gated inside `image/mod.rs`. ~keep
-#[cfg(any(feature = "ocr-pipeline", feature = "layout-detection"))]
+// dependency set stay gated inside `image/mod.rs`, and the model preprocessors cover the
+// layout/orientation features. ~keep
+#[cfg(any(
+    feature = "ocr-pipeline",
+    feature = "layout-detection",
+    feature = "layout-tract",
+    feature = "auto-rotate",
+    feature = "auto-rotate-tract"
+))]
 /// Image preprocessing and DPI utilities for OCR and layout pipelines.
 pub mod image;
 
@@ -141,6 +275,11 @@ pub use heuristics::{
     choose_call_mode, detect_boundaries, score_confidence,
 };
 
+// No `#[cfg]` here: alef applies a root module's gate to every item whose path contains
+// `::structured::`, which would put `extraction::structured::StructuredDataResult` of the bindings
+// behind `heuristics`. The file gates itself. ~keep
+pub mod structured;
+
 #[cfg(feature = "presets")]
 pub mod presets;
 
@@ -155,17 +294,22 @@ pub mod doctor;
 
 #[cfg(any(
     paddle_ocr,
+    feature = "sceptre-ocr-ort",
     feature = "embeddings",
     feature = "reranker",
     feature = "onnx-runtime",
     feature = "layout-detection",
     feature = "auto-rotate",
-    feature = "transcription"
+    feature = "transcription",
+    feature = "ner-onnx"
 ))]
 pub mod ort_discovery;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, model_download)))]
 pub(crate) mod model_download;
+
+#[cfg(all(unix, not(target_arch = "wasm32"), any(test, model_download)))]
+pub mod model_store;
 
 /// Engine-neutral inference seam (issue #1275): backend/session traits over ONNX
 /// Runtime on native builds and the pure-Rust `tract` engine on no-ORT targets
@@ -175,8 +319,11 @@ pub(crate) mod model_download;
 #[cfg(any(layout_detection, auto_rotate))]
 pub(crate) mod inference;
 
-#[cfg(any(paddle_ocr, feature = "paddle-ocr-types"))]
 pub mod paddle_ocr;
+
+#[cfg(all(paddle_ocr, sceptre_ocr, not(target_arch = "wasm32")))]
+#[cfg_attr(alef, alef(skip))]
+pub mod classic_ocr_cache;
 
 #[cfg(all(sceptre_ocr, not(target_arch = "wasm32")))]
 pub mod sceptre_ocr;
@@ -209,7 +356,25 @@ pub mod transcription;
 #[cfg(feature = "captioning")]
 pub mod captioning;
 
-// NOTE: `CancellationToken` is intentionally NOT re-exported here.
+/// Pinned inventory of experimental candidate models staged on owned Hugging Face repositories.
+/// Compiled whenever the inventory checks can run: tests always exercise it, and production builds
+/// only where the shared model downloader exists.
+#[cfg(all(not(target_arch = "wasm32"), any(test, model_download)))]
+// Part of the inventory's read API is consumed by tests and by staged-model consumers that are
+// feature-gated separately; keep its completeness checked without dead-code noise. ~keep
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod candidate_models;
+
+/// Experimental Rust-only CPU natural-language-inference classification with caller-pinned artifacts.
+#[cfg(feature = "classification-onnx-types")]
+pub mod local_classification;
+
+/// Experimental Rust-only CPU image captioning with caller-pinned artifacts.
+#[cfg(feature = "captioning-onnx-types")]
+pub mod local_captioning;
+
+// Rust only: the type is `alef(skip)`, and alef does not follow a `crate::` re-export. ~keep
+pub use crate::cancellation::CancellationToken;
 pub use error::{Result, XbergError};
 pub use types::*;
 
@@ -217,23 +382,42 @@ pub use types::*;
 #[cfg(feature = "office")]
 pub use extraction::office_metadata::{CoreProperties, DocxAppProperties};
 
+#[cfg(feature = "redaction")]
+pub use core::extract::extract_with_external_redaction;
+#[cfg(feature = "redaction")]
+pub use core::extract::extract_with_external_redaction_and_call_options;
+#[cfg(all(feature = "pdf", feature = "layout-detection"))]
+pub use core::extract::extract_with_layout_pages;
+#[cfg(all(feature = "pdf", feature = "layout-detection"))]
+pub use core::extract::extract_with_layout_pages_and_call_options;
 #[cfg(feature = "url-ingestion")]
 pub use core::extract::map_url;
-pub use core::extract::{extract, extract_batch};
+pub use core::extract::{
+    extract, extract_batch, extract_batch_with_input_options, extract_batch_with_input_options_and_call_options,
+    extract_batch_with_input_options_json, extract_batch_with_input_options_json_and_call_options,
+    extract_batch_with_options, extract_with_input_options, extract_with_input_options_and_call_options,
+    extract_with_options,
+};
 #[cfg(feature = "pdf")]
-pub use core::split::{SplitConfig, SplitSegment, SplitStrategy, split_and_extract};
+pub use core::split::{SplitConfig, SplitSegment, SplitStrategy, split_and_extract, split_and_extract_with_options};
+#[cfg(feature = "pdf")]
+pub use extraction::plan_geometry::write::{PolygonAnnotationInput, PolygonAnnotationPlacement};
+#[cfg(feature = "redaction")]
+pub use text::redaction::redact_external;
 
 pub use core::config::{
-    AccelerationConfig, BedrockConfig, CallMode, CaptioningConfig, ChunkClassificationConfig,
+    AccelerationConfig, BedrockConfig, CallMode, CaptionAltTextMode, CaptioningConfig, ChunkClassificationConfig,
     ChunkClassificationDefinition, ChunkSizing, ChunkerType, ChunkingConfig, ConcurrencyConfig, ContentFilterConfig,
     CredentialProviderConfig, CsvConfig, EmailConfig, EmbeddingConfig, EmbeddingModelType, ExecutionProviderType,
-    ExtractInput, ExtractInputKind, ExtractionConfig, ExtractionErrorItem, ExtractionResult, ExtractionSummary,
-    FileExtractionConfig, GeoJsonExtractionConfig, ImageExtractionConfig, JupyterCellRendering,
-    LanguageDetectionConfig, LlmBudgetConfig, LlmCacheConfig, LlmConfig, LlmProviderConfig, LlmRateLimitConfig,
-    MergeMode, MimeDetectionPolicy, NerBackendKind, NerConfig, OcrConfig, OutputFormat, PageClassificationConfig,
-    PageConfig, PostProcessorConfig, RedactionConfig, RedactionPattern, RedactionTerm, RerankerConfig, RerankerHead,
-    RerankerModelType, StructuredExtractionConfig, SummarizationConfig, TableChunkingMode, TokenReductionOptions,
-    TranslationConfig, UrlExtractionConfig, UrlExtractionMode,
+    ExternalRedactionFinding, ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionConfig,
+    ExtractionErrorItem, ExtractionResult, ExtractionSummary, FileExtractionConfig, GeoJsonExtractionConfig,
+    ImageClassificationConfig, ImageExtractionConfig, JupyterCellRendering, LanguageDetectionConfig, LlmBudgetConfig,
+    LlmCacheConfig, LlmConfig, LlmProviderConfig, LlmRateLimitConfig, MergeMode, MimeDetectionPolicy, NerBackendKind,
+    NerConfig, OcrConfig, OutputFormat, PageClassificationConfig, PageConfig, PostProcessorConfig, RedactionConfig,
+    RedactionOffsetEncoding, RedactionPattern, RedactionTerm, RenderAdmissionDecision, RenderAdmissionHook,
+    RenderAdmissionRequest, RerankerConfig, RerankerHead, RerankerModelType, SpreadsheetConfig,
+    StructuredExtractionConfig, SummarizationConfig, TableChunkingMode, TessdataBytes, TessdataModel,
+    TextLayerImagePolicy, TokenReductionOptions, TranslationConfig, UrlExtractionConfig, UrlExtractionMode,
 };
 pub use core::config::{
     LateInteractionConfig, LateInteractionModelType, SparseEmbeddingConfig, SparseEmbeddingModelType,
@@ -301,7 +485,6 @@ pub use html_to_markdown_rs::ConversionOptions;
 #[cfg(feature = "html")]
 pub use rendering::StyledHtmlRenderer;
 
-#[cfg(feature = "paddle-ocr-types")]
 pub use paddle_ocr::{ModelPaths, PaddleInferenceBackend, PaddleLanguage, PaddleOcrConfig};
 
 #[cfg(paddle_ocr)]
@@ -316,17 +499,19 @@ pub use layout::model_manager::ModelManifestEntry;
 pub use cache::CacheStats;
 
 #[cfg(feature = "layout-types")]
-pub use core::config::{LayoutDetectionConfig, LayoutStrategy, TableModel};
+pub use core::config::{LayoutDetectionConfig, LayoutDetectionModel, LayoutStrategy, TableModel};
 
 #[cfg(feature = "layout-types")]
-pub use layout::types::{BBox, DetectionResult, LayoutClass, LayoutDetection};
+pub use layout::types::{BBox, DetectionResult, LayoutClass, LayoutDetection, PageDeformation, Point2D};
 
 #[cfg(feature = "layout-types")]
 pub use layout::types::RecognizedTable;
 #[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
 pub use ocr::types::PSMMode;
 
-pub use core::config::{OcrPipelineConfig, OcrPipelineStage, OcrQualityThresholds, OcrStrategy, VlmFallbackPolicy};
+#[allow(deprecated)]
+pub use core::config::OcrStrategy;
+pub use core::config::{OcrMode, OcrPipelineConfig, OcrPipelineStage, OcrQualityThresholds, VlmFallbackPolicy};
 
 #[cfg(feature = "auto-rotate-types")]
 pub use doc_orientation::OrientationResult;
@@ -360,6 +545,8 @@ pub use core::mime::{
     SUPPORTED_EXTENSION_COUNT, SUPPORTED_FORMAT_COUNT, SupportedFormat, detect_mime_type_from_bytes,
     get_extensions_for_mime, list_supported_formats,
 };
+// Rust only, like `CancellationToken` above. ~keep
+pub use crate::core::mime::validate_mime_type;
 
 /// Detect the MIME type of a file at the given path.
 ///
@@ -376,7 +563,7 @@ pub fn detect_mime_type(path: String, check_exists: bool) -> crate::Result<Strin
 }
 
 #[cfg(feature = "pdf")]
-pub use pdf::render::{pdf_page_count, render_pdf_page_to_png};
+pub use pdf::render::{pdf_page_count, pdf_page_proven_source_dpi, render_pdf_page_to_png};
 
 pub use doctor::{DoctorCheck, DoctorReport, ProbeStatus, doctor};
 
@@ -384,19 +571,20 @@ pub use doctor::{DoctorCheck, DoctorReport, ProbeStatus, doctor};
 pub use plugins::{
     clear_document_extractors, clear_embedding_backends, clear_ocr_backends, clear_post_processors, clear_renderers,
     clear_reranker_backends, clear_tokenizer_backends, clear_validators, list_document_extractors,
-    list_embedding_backends, list_ocr_backends, list_post_processors, list_renderers, list_reranker_backends,
-    list_tokenizer_backends, list_validators, register_document_extractor, register_embedding_backend,
-    register_ocr_backend, register_post_processor, register_renderer, register_reranker_backend,
-    register_tokenizer_backend, register_validator, unregister_document_extractor, unregister_embedding_backend,
-    unregister_ocr_backend, unregister_post_processor, unregister_renderer, unregister_reranker_backend,
-    unregister_tokenizer_backend, unregister_validator,
+    list_embedding_backends, list_ocr_backend_capabilities, list_ocr_backend_capabilities_for, list_ocr_backends,
+    list_post_processors, list_renderers, list_reranker_backends, list_tokenizer_backends, list_validators,
+    ocr_backend_supports_language, ocr_backend_supports_language_for, register_document_extractor,
+    register_embedding_backend, register_ocr_backend, register_post_processor, register_renderer,
+    register_reranker_backend, register_tokenizer_backend, register_validator, replace_ocr_backend,
+    unregister_document_extractor, unregister_embedding_backend, unregister_ocr_backend, unregister_post_processor,
+    unregister_renderer, unregister_reranker_backend, unregister_tokenizer_backend, unregister_validator,
 };
 
 #[cfg_attr(alef, alef(skip))]
 pub use plugins::{
-    ConfidenceSemantics, DocumentExtractor, EmbeddingBackend, InternalDocumentExtractor, OcrBackend, OcrBackendType,
-    PageOrientationHandling, Plugin, PostProcessor, ProcessingStage, Renderer, RerankerBackend, TokenizerBackend,
-    Validator,
+    ConfidenceSemantics, DocumentExtractor, EmbeddingBackend, InternalDocumentExtractor, OcrBackend,
+    OcrBackendCapabilities, OcrBackendType, OcrCapabilities, PageOrientationHandling, Plugin, PostProcessor,
+    ProcessingStage, Renderer, RendererCapabilities, RerankerBackend, TokenizerBackend, Validator,
 };
 
 #[cfg(feature = "embedding-presets")]
@@ -417,6 +605,115 @@ pub fn embed_texts(texts: Vec<String>, config: &core::config::EmbeddingConfig) -
 ))]
 #[cfg_attr(alef, alef(skip))]
 pub use embeddings::embed_texts_async;
+
+/// The version of the `xberg` crate this build was compiled from, for example `"2.0.0"`.
+///
+/// Equal to the `xberg` package version in `Cargo.toml`. Bindings expose their own version
+/// through their package metadata, so this is not bound to other languages.
+#[cfg_attr(alef, alef(skip))]
+#[must_use]
+pub const fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Bound every in-memory model engine cache, or lift the bound with `None`.
+///
+/// Covers the dense, static, sparse and late-interaction embedding, reranker, tokenizer,
+/// GLiNER, Candle NER, Whisper and Candle OCR caches. Each keeps at most `max_resident`
+/// engines and drops the least recently used one when a new engine would exceed that. Lowering
+/// the bound drops engines at once; a caller still holding a dropped engine keeps it until it
+/// drops its handle. The default is 2 engines per cache, because a cache key comes from request
+/// settings (model, path, revision) and a model is hundreds of MB to several GB.
+///
+/// The per-family setters (`embeddings::set_engine_cache_limit` and its reranker, sparse and
+/// late-interaction counterparts) bound one cache and stay available. Not bound to other
+/// languages, like them, because the argument is a `NonZeroUsize` option and the call configures
+/// the host process rather than an extraction.
+///
+/// In a forked child, engines inherited from the parent are leaked rather than dropped, so
+/// destroying their ONNX Runtime sessions cannot hang on the parent's dead threads (GH#3849).
+#[cfg_attr(alef, alef(skip))]
+pub fn set_engine_cache_limits(max_resident: Option<std::num::NonZeroUsize>) {
+    let _ = max_resident;
+    #[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
+    embeddings::set_engine_cache_limit(max_resident);
+    #[cfg(feature = "reranker")]
+    reranking::set_engine_cache_limit(max_resident);
+    #[cfg(feature = "sparse-embeddings")]
+    sparse_embeddings::set_engine_cache_limit(max_resident);
+    #[cfg(feature = "late-interaction")]
+    late_interaction::set_engine_cache_limit(max_resident);
+    #[cfg(feature = "chunking-tokenizers")]
+    chunking::tokenizer_cache::set_resident_limit(max_resident);
+    #[cfg(feature = "ner-onnx")]
+    text::ner::gline::set_resident_limit(max_resident);
+    #[cfg(all(not(target_arch = "wasm32"), feature = "ner-candle-backend"))]
+    text::ner::candle::set_resident_limit(max_resident);
+    #[cfg(feature = "transcription")]
+    extractors::transcription::set_resident_limit(max_resident);
+    #[cfg(any(
+        feature = "candle-trocr",
+        feature = "candle-paddleocr-vl",
+        all(
+            not(target_arch = "wasm32"),
+            any(feature = "candle-glm-ocr", feature = "candle-deepseek-ocr")
+        )
+    ))]
+    candle_ocr::set_engine_cache_limit(max_resident);
+}
+
+/// Drop every resident model engine: dense, static, sparse and late-interaction
+/// embeddings, rerankers, Whisper transcription engines and PaddleOCR engines. Returns the
+/// number of engines removed.
+///
+/// A caller that still holds an engine keeps it alive until it drops its
+/// handle. The next call that needs a model loads it again. In a forked child,
+/// inherited engines are leaked instead of dropped so their ONNX Runtime sessions
+/// cannot wait on the parent's dead threads (GH#3849). A build without any engine
+/// feature has nothing to drop and returns 0.
+#[cfg_attr(alef, alef(skip))]
+pub fn clear_engine_caches() -> usize {
+    let removed = 0;
+    #[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
+    let removed = removed + embeddings::clear_engine_cache();
+    #[cfg(feature = "reranker")]
+    let removed = removed + reranking::clear_engine_cache();
+    #[cfg(feature = "sparse-embeddings")]
+    let removed = removed + sparse_embeddings::clear_engine_cache();
+    #[cfg(feature = "late-interaction")]
+    let removed = removed + late_interaction::clear_engine_cache();
+    #[cfg(feature = "transcription")]
+    let removed = removed + extractors::transcription::clear_engine_cache();
+    #[cfg(feature = "paddle-ocr-ort")]
+    let removed = removed + paddle_ocr::clear_paddle_engine_caches();
+    removed
+}
+
+#[cfg(all(test, feature = "onnx-runtime"))]
+static ONNX_ENGINE_CACHE_CLEAR_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of times [`clear_onnx_engine_caches`] ran in this test binary.
+#[cfg(all(test, feature = "onnx-runtime"))]
+pub(crate) fn onnx_engine_cache_clear_count() -> usize {
+    ONNX_ENGINE_CACHE_CLEAR_CALLS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Drop only engines whose sessions use the shared ONNX Runtime session options. ~keep
+#[cfg(feature = "onnx-runtime")]
+pub(crate) fn clear_onnx_engine_caches() -> usize {
+    #[cfg(test)]
+    ONNX_ENGINE_CACHE_CLEAR_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let removed = 0;
+    #[cfg(feature = "embeddings")]
+    let removed = removed + embeddings::clear_onnx_engine_cache();
+    #[cfg(feature = "reranker")]
+    let removed = removed + reranking::clear_engine_cache();
+    #[cfg(feature = "sparse-embeddings")]
+    let removed = removed + sparse_embeddings::clear_engine_cache();
+    #[cfg(feature = "late-interaction")]
+    let removed = removed + late_interaction::clear_engine_cache();
+    removed
+}
 
 /// Get an embedding preset by name.
 ///
@@ -823,6 +1120,16 @@ pub use enrich::{ChunkClassificationEnrichmentConfig, ClassificationEnrichmentCo
 #[cfg(feature = "captioning")]
 pub use enrich::CaptioningEnrichmentConfig;
 
+#[cfg(all(
+    test,
+    feature = "pdf",
+    feature = "ocr",
+    feature = "tokio-runtime",
+    feature = "bundle-tessdata-eng"
+))]
+#[path = "../tests/embedded_psm6_2327/cache.rs"]
+mod embedded_psm6_cache_tests;
+
 #[cfg(test)]
 mod public_api_compile_tests {
     #[test]
@@ -838,4 +1145,23 @@ mod public_api_compile_tests {
 
         accept_root_types(None, None, None, None, None);
     }
+
+    #[test]
+    fn version_matches_the_workspace_manifest() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
+            .expect("workspace manifest is readable from the xberg crate");
+        let declared = manifest
+            .lines()
+            .skip_while(|line| line.trim() != "[workspace.package]")
+            .find_map(|line| line.trim().strip_prefix("version = "))
+            .map(|value| value.trim_matches('"'))
+            .expect("workspace.package declares a version");
+
+        assert_eq!(crate::version(), declared);
+    }
 }
+
+#[cfg(all(test, feature = "pdf", feature = "ocr"))]
+#[path = "../tests/ocr_pixel_phase_2711/fixture.rs"]
+#[allow(dead_code)]
+mod ocr_pixel_phase_fixture;

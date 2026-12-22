@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
 use super::extraction::BoundingBox;
+use super::geometry::PageGeometry;
 use super::serde_helpers::serde_vec_arc;
 use super::tables::Table;
 
@@ -139,6 +140,7 @@ pub struct PageInfo {
 
     /// Dimensions in points (PDF) or pixels (images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub dimensions: Option<PageDimensions>,
 
     /// Number of images on this page
@@ -215,12 +217,14 @@ pub struct PageContent {
 
     /// OCR image preprocessing applied to this page's raster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub image_preprocessing: Option<super::ImagePreprocessingMetadata>,
 
     /// Hierarchy information for the page (when hierarchy extraction is enabled)
     ///
     /// Contains text hierarchy levels (H1-H6) extracted from the page content.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub hierarchy: Option<PageHierarchy>,
 
     /// Whether this page is blank (no meaningful text content)
@@ -263,7 +267,39 @@ pub struct PageContent {
 
     /// Aggregate OCR confidence for this page. `None` when the page was not OCR'd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub ocr_confidence: Option<PageOcrConfidence>,
+
+    /// Text layer of this page, kept when OCR output replaced it in `content`.
+    ///
+    /// Set only when `PageConfig::keep_native_content` is on, an OCR route replaced this page's `content`, and the
+    /// text layer is not blank and differs from the OCR text. `None` on every other page. PDF only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "alef-meta", alef(since = "1.3.8"))]
+    pub native_content: Option<String>,
+
+    /// Vector geometry (lines, curves and filled shapes) of this page.
+    ///
+    /// Set only for PDF pages when `pdf_options.extract_vector_geometry` is on; `None` on
+    /// every other page, for every other format, and on a page that drew no path. Coordinates
+    /// are in page points with y increasing upwards — the same frame as text bounds in
+    /// [`ElementMetadata::coordinates`](super::ElementMetadata) — and content-stream and Form
+    /// XObject transforms are already applied. See [`PageGeometry`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
+    pub geometry: Option<PageGeometry>,
+
+    /// Page viewport dictionaries (PDF `/VP`), when the page defines any.
+    ///
+    /// A construction drawing uses one viewport per plan, detail or elevation;
+    /// each carries its bounds, name and measure dictionary (the view's scale).
+    /// Read for every PDF page regardless of `extract_vector_geometry`, because
+    /// the entries are a page-level annotation aid rather than path output.
+    /// `None` on every other format and on a page without `/VP`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
+    #[cfg_attr(feature = "alef-meta", alef(since = "1.5.0"))]
+    pub viewports: Option<Vec<super::annotations::PageViewport>>,
 }
 
 /// Aggregate OCR legibility score for a page, reported by the backend that produced its text.
@@ -311,14 +347,6 @@ pub struct LayoutRegion {
     pub bounding_box: BoundingBox,
     /// Fraction of the page area covered by this region (0.0 to 1.0).
     pub area_fraction: f64,
-}
-
-impl LayoutRegion {
-    /// Deprecated: use the `class_name` field directly.
-    #[deprecated(since = "1.1.0", note = "Use `class_name` field instead")]
-    pub fn class(&self) -> &str {
-        &self.class_name
-    }
 }
 
 /// Page hierarchy structure containing heading levels and block information.
@@ -452,6 +480,7 @@ pub struct HierarchicalBlock {
     ///
     /// Contains left, top, right, and bottom coordinates in PDF units.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub bbox: Option<HierarchicalBoundingBox>,
 }
 
@@ -462,7 +491,10 @@ fn is_default_bool(v: &bool) -> bool {
 
 #[cfg(test)]
 mod binding_value_serde_tests {
-    use super::{HierarchicalBlock, HierarchicalBoundingBox, PageContent, PageDimensions, PageInfo, PageOcrConfidence};
+    use super::{
+        HierarchicalBlock, HierarchicalBoundingBox, PageContent, PageDimensions, PageGeometry, PageInfo,
+        PageOcrConfidence,
+    };
     use serde_json::json;
 
     #[cfg(feature = "api")]
@@ -613,6 +645,9 @@ mod binding_value_serde_tests {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         }
     }
 
@@ -660,5 +695,81 @@ mod binding_value_serde_tests {
             value["ocr_confidence"],
             json!({"score": 0.87, "word_count": 42, "backend": "tesseract"})
         );
+    }
+
+    #[test]
+    fn native_content_is_omitted_when_absent_and_round_trips_when_present() {
+        let absent = serde_json::to_value(page_content_without_ocr_confidence()).expect("the page serializes");
+        assert_eq!(absent["content"], json!("hello"));
+        assert!(
+            absent
+                .as_object()
+                .expect("the page serializes as an object")
+                .get("native_content")
+                .is_none(),
+            "an absent native_content must not be serialized: {absent}"
+        );
+
+        let mut page = page_content_without_ocr_confidence();
+        page.native_content = Some("Ref KX-204".to_string());
+        let present = serde_json::to_value(&page).expect("the page serializes");
+        assert_eq!(present["native_content"], json!("Ref KX-204"));
+
+        let round_tripped: PageContent = serde_json::from_value(present).expect("the page deserializes");
+        assert_eq!(round_tripped.native_content.as_deref(), Some("Ref KX-204"));
+        assert_eq!(round_tripped.content, "hello");
+    }
+
+    #[test]
+    fn a_page_written_without_native_content_reads_as_none() {
+        let older = json!({
+            "page_number": 1,
+            "content": "hello",
+        });
+
+        let page: PageContent = serde_json::from_value(older).expect("a page without the key deserializes");
+
+        assert_eq!(page.native_content, None);
+        assert_eq!(page.content, "hello");
+    }
+
+    #[test]
+    fn geometry_is_omitted_when_absent_and_round_trips_when_present() {
+        let absent = serde_json::to_value(page_content_without_ocr_confidence()).expect("the page serializes");
+        assert!(
+            !absent
+                .as_object()
+                .expect("the page serializes as an object")
+                .contains_key("geometry"),
+            "an absent geometry must not be serialized: {absent}"
+        );
+
+        let mut page = page_content_without_ocr_confidence();
+        page.geometry = Some(PageGeometry {
+            paths: vec![crate::types::VectorPath {
+                bounding_box: crate::types::BoundingBox {
+                    x0: 72.0,
+                    y0: 700.0,
+                    x1: 300.0,
+                    y1: 700.0,
+                },
+                ..Default::default()
+            }],
+            regions: Vec::new(),
+        });
+
+        let present = serde_json::to_value(&page).expect("the page serializes");
+        assert_eq!(
+            present["geometry"],
+            json!({
+                "paths": [{
+                    "bounding_box": {"x0": 72.0, "y0": 700.0, "x1": 300.0, "y1": 700.0}
+                }]
+            })
+        );
+
+        let round_tripped: PageContent = serde_json::from_value(present).expect("the page deserializes");
+        assert_eq!(round_tripped.geometry, page.geometry);
+        assert_eq!(round_tripped.content, "hello");
     }
 }

@@ -12,11 +12,10 @@
 //! attention-live ("query augmentation").
 //!
 //! Like [`crate::sparse_embeddings::engine::SparseEmbeddingEngine`], `embed()`
-//! takes `&self` so a single engine can serve concurrent callers via `Arc` —
-//! `ort::Session::run` is thread-safe despite its `&mut self` signature.
+//! takes `&self` so a single engine can serve concurrent callers via `Arc`; the
+//! sessions sit behind a pool because `ort::Session::run` takes `&mut self`.
 
 use ndarray::{Array2, ArrayView, ArrayView3, Axis, Dim, IxDynImpl};
-use ort::session::Session;
 use ort::value::Value;
 use tokenizers::Tokenizer;
 
@@ -45,6 +44,13 @@ impl From<ort::Error> for LateInteractionError {
     }
 }
 
+/// Parallel per-row tensors for one tokenized batch, one row per encoding.
+struct InputRows {
+    ids_rows: Vec<Vec<i64>>,
+    mask_rows: Vec<Vec<i64>>,
+    type_rows: Vec<Vec<i64>>,
+}
+
 /// ColBERT late-interaction (multi-vector) model with thread-safe inference.
 ///
 /// Rust-only: an opaque ORT-backed handle with no faithful binding
@@ -53,7 +59,7 @@ impl From<ort::Error> for LateInteractionError {
 #[cfg_attr(alef, alef(skip))]
 pub struct LateInteractionEngine {
     tokenizer: Tokenizer,
-    session: Session,
+    sessions: crate::onnx::SessionPool,
     need_token_type_ids: bool,
     query_marker_id: Option<u32>,
     doc_marker_id: Option<u32>,
@@ -62,25 +68,45 @@ pub struct LateInteractionEngine {
 }
 
 impl LateInteractionEngine {
-    /// Create a new engine from a pre-built session, tokenizer, and the
+    /// Create a new engine from one pre-built session, tokenizer, and the
     /// ColBERT marker/mask token ids resolved from the tokenizer's vocabulary.
     ///
     /// `query_marker_id` / `doc_marker_id` are typically `[Q]` / `[D]`; `mask_id`
     /// is typically `[MASK]`, used as the pad token for query augmentation. Any
     /// of the three may be `None` if the tokenizer does not define them, in
     /// which case the corresponding manipulation is skipped.
+    #[cfg(test)]
     pub(crate) fn new(
         tokenizer: Tokenizer,
-        session: Session,
+        session: ort::session::Session,
         query_marker_id: Option<u32>,
         doc_marker_id: Option<u32>,
         mask_id: Option<u32>,
         query_max_length: usize,
     ) -> Self {
-        let need_token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
+        Self::pooled(
+            tokenizer,
+            crate::onnx::SessionPool::new(vec![session]),
+            query_marker_id,
+            doc_marker_id,
+            mask_id,
+            query_max_length,
+        )
+    }
+
+    /// Create an engine served by several sessions of one model.
+    pub(crate) fn pooled(
+        tokenizer: Tokenizer,
+        sessions: crate::onnx::SessionPool,
+        query_marker_id: Option<u32>,
+        doc_marker_id: Option<u32>,
+        mask_id: Option<u32>,
+        query_max_length: usize,
+    ) -> Self {
+        let need_token_type_ids = sessions.has_input("token_type_ids");
         Self {
             tokenizer,
-            session,
+            sessions,
             need_token_type_ids,
             query_marker_id,
             doc_marker_id,
@@ -114,18 +140,13 @@ impl LateInteractionEngine {
         Ok(all)
     }
 
-    fn embed_batch<S: AsRef<str>>(
-        &self,
-        batch: &[S],
-        is_query: bool,
-    ) -> Result<Vec<MultiVectorEmbedding>, LateInteractionError> {
-        let inputs: Vec<&str> = batch.iter().map(|t| t.as_ref()).collect();
-        let encodings = self
-            .tokenizer
-            .encode_batch(inputs, true)
-            .map_err(|e| LateInteractionError::Tokenizer(e.to_string()))?;
-
-        let batch_size = batch.len();
+    /// Build the per-row token id, attention mask, and token-type vectors for one batch.
+    ///
+    /// All three vectors are parallel and share one row per encoding.
+    ///
+    /// Applies the ColBERT tokenization tricks to each encoding in turn: marker
+    /// insertion at position 1 and, for queries, fixed-length mask padding.
+    fn build_input_rows(&self, encodings: &[tokenizers::Encoding], batch_size: usize, is_query: bool) -> InputRows {
         let marker_id = if is_query {
             self.query_marker_id
         } else {
@@ -136,7 +157,7 @@ impl LateInteractionEngine {
         let mut mask_rows: Vec<Vec<i64>> = Vec::with_capacity(batch_size);
         let mut type_rows: Vec<Vec<i64>> = Vec::with_capacity(batch_size);
 
-        for encoding in &encodings {
+        for encoding in encodings {
             let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
             let mut mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
 
@@ -152,6 +173,31 @@ impl LateInteractionEngine {
             mask_rows.push(mask);
             type_rows.push(types);
         }
+
+        InputRows {
+            ids_rows,
+            mask_rows,
+            type_rows,
+        }
+    }
+
+    fn embed_batch<S: AsRef<str>>(
+        &self,
+        batch: &[S],
+        is_query: bool,
+    ) -> Result<Vec<MultiVectorEmbedding>, LateInteractionError> {
+        let inputs: Vec<&str> = batch.iter().map(|t| t.as_ref()).collect();
+        let encodings = self
+            .tokenizer
+            .encode_batch(inputs, true)
+            .map_err(|e| LateInteractionError::Tokenizer(e.to_string()))?;
+
+        let batch_size = batch.len();
+        let InputRows {
+            ids_rows,
+            mask_rows,
+            type_rows,
+        } = self.build_input_rows(&encodings, batch_size, is_query);
 
         let seq_len = ids_rows
             .first()
@@ -182,19 +228,18 @@ impl LateInteractionEngine {
             session_inputs.push(("token_type_ids".into(), Value::from_array(type_ids_tensor)?.into()));
         }
 
-        #[allow(unsafe_code)]
-        let outputs = unsafe {
-            let session_ptr = &self.session as *const Session as *mut Session;
-            (*session_ptr).run(session_inputs)
+        let output_value = {
+            let mut session = self.sessions.acquire();
+            let outputs = session.run(session_inputs).map_err(LateInteractionError::Ort)?;
+            outputs.into_iter().next().map(|(_, value)| value)
         }
-        .map_err(LateInteractionError::Ort)?;
-
-        let (_, output_value) = outputs.iter().next().ok_or(LateInteractionError::NoOutput)?;
+        .ok_or(LateInteractionError::NoOutput)?;
         let embeddings: ArrayView<f32, Dim<IxDynImpl>> =
             output_value.try_extract_array().map_err(LateInteractionError::Ort)?;
         let embeddings = embeddings
             .into_dimensionality::<ndarray::Ix3>()
             .map_err(|e| LateInteractionError::Shape(format!("expected [batch, seq, dim] embeddings: {e}")))?;
+        check_token_rows(&embeddings, &mask_nd)?;
 
         Ok(normalize_tokens(&embeddings, &mask_nd))
     }
@@ -242,6 +287,20 @@ fn pad_query(ids: &mut Vec<i64>, mask: &mut Vec<i64>, mask_id: Option<u32>, quer
     }
 }
 
+/// Fails unless the output holds one row per input token: [`normalize_tokens`] zips the output with
+/// the attention mask, so a shorter output would silently drop tokens or whole texts.
+fn check_token_rows(embeddings: &ArrayView3<f32>, mask: &Array2<i64>) -> Result<(), LateInteractionError> {
+    let (batch, seq, _) = embeddings.dim();
+    if (batch, seq) != mask.dim() {
+        return Err(LateInteractionError::Shape(format!(
+            "expected token embeddings for an input of shape {:?}, got {:?}",
+            mask.shape(),
+            embeddings.shape()
+        )));
+    }
+    Ok(())
+}
+
 /// Zero out padded positions (mask broadcast over the embedding axis) and
 /// L2-normalize each token vector independently: `v / (||v|| + 1e-10)`.
 ///
@@ -278,15 +337,16 @@ pub(crate) fn normalize_tokens(embeddings: &ArrayView3<f32>, mask: &Array2<i64>)
         .collect()
 }
 
-#[allow(unsafe_code)]
-unsafe impl Send for LateInteractionEngine {}
-#[allow(unsafe_code)]
-unsafe impl Sync for LateInteractionEngine {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::Array3;
+
+    #[test]
+    fn late_interaction_engine_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LateInteractionEngine>();
+    }
 
     #[test]
     fn insert_marker_shifts_and_splices_at_index_one() {
@@ -354,11 +414,76 @@ mod tests {
     }
 
     #[test]
+    fn embed_rejects_an_output_without_a_row_per_input_token() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        // "hello" and "world" each encode to three tokens; the model returns rows for one text.
+        let model = constant_outputs_model(&[("last_hidden_state", &[1, 3, 2], &[1.0; 6])]);
+        let Some(session) = session("embed_rejects_an_output_without_a_row_per_input_token", &model) else {
+            return;
+        };
+        let engine = LateInteractionEngine::new(word_tokenizer(), session, None, None, None, 0);
+
+        let one = engine.embed(&["hello"], 8, false).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].num_tokens, 3);
+        let err = engine
+            .embed(&["hello", "world"], 8, false)
+            .expect_err("token rows for one text cannot embed two");
+        assert!(matches!(err, LateInteractionError::Shape(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn check_token_rows_rejects_an_output_without_a_row_per_token() {
+        let mask = Array2::<i64>::ones((2, 3));
+        check_token_rows(&Array3::<f32>::zeros((2, 3, 4)).view(), &mask).unwrap();
+        for short in [Array3::<f32>::zeros((1, 3, 4)), Array3::<f32>::zeros((2, 2, 4))] {
+            let err = check_token_rows(&short.view(), &mask).expect_err("a short output must error");
+            assert!(matches!(err, LateInteractionError::Shape(_)));
+        }
+    }
+
+    #[test]
     fn normalize_tokens_all_padding_yields_empty_embedding() {
         let embeddings = Array3::from_shape_vec((1, 2, 2), vec![1.0_f32, 2.0, 3.0, 4.0]).unwrap();
         let mask = Array2::from_shape_vec((1, 2), vec![0_i64, 0]).unwrap();
         let out = normalize_tokens(&embeddings.view(), &mask);
         assert_eq!(out[0].num_tokens, 0);
         assert!(out[0].data.is_empty());
+    }
+
+    #[test]
+    fn pooled_engine_uses_a_free_session_while_another_is_busy() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        let name = "pooled_engine_uses_a_free_session_while_another_is_busy";
+        let model = constant_outputs_model(&[("last_hidden_state", &[1, 3, 2], &[1.0; 6])]);
+        let Some(first) = session(name, &model) else {
+            return;
+        };
+        let Some(second) = session(name, &model) else {
+            return;
+        };
+        let engine = std::sync::Arc::new(LateInteractionEngine::pooled(
+            word_tokenizer(),
+            crate::onnx::SessionPool::new(vec![first, second]),
+            None,
+            None,
+            None,
+            0,
+        ));
+        let held = engine.sessions.acquire();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::sync::Arc::clone(&engine);
+        let handle = std::thread::spawn(move || {
+            let result = worker.embed(&["hello"], 8, false);
+            let _ = sender.send(());
+            result
+        });
+        let finished = receiver.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        drop(held);
+        let result = handle.join().unwrap().expect("embed must succeed");
+        assert!(finished, "a second pooled session must serve the concurrent call");
+        assert_eq!(result[0].num_tokens, 3);
     }
 }

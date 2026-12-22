@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/xberg-io/xberg/packages/go"
+	"github.com/xberg-io/xberg/packages/go/v2"
 )
 
 func main() {
@@ -13,7 +13,7 @@ func main() {
 		Ocr: &xberg.OcrConfig{
 			Backend: xberg.Ptr("tesseract"),
 		},
-		ForceOcr: true,
+		OcrMode: xberg.OcrModeForce{},
 	}
 	input := xberg.ExtractInputFromURI("document.pdf")
 	result, err := xberg.Extract(*input, config)

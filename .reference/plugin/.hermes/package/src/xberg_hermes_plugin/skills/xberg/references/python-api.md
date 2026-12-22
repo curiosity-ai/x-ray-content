@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:c551708aa62f1b25b1cea8041e8aab5b3101a1622317b7239d3de04d8a375754
-Source-Hash: blake3:b4d7bed4b4d3a6a30408bf787c69ff09c73a68092ee161ecf2a72f11338b8435
+Content-Hash: blake3:7dd1757be404af918def653cc593e03a6adf78f27012717323530a9e17271f4e
+Source-Hash: blake3:01a8dc41db0068fa190f597ba885bef96e702fe5f335d509bc8c1bfaad3e060f
 Schema-Version: v1
 -->
 
@@ -128,7 +128,7 @@ Main extraction configuration. All fields are optional and use sensible defaults
 | `enable_quality_processing` | bool                              | True        | Quality post-processing to clean and normalize extracted text.      |
 | `ocr`                       | OcrConfig \| None                 | None        | OCR configuration. None = OCR disabled.                             |
 | `force_ocr`                 | bool                              | False       | Force OCR even for searchable PDFs that contain extractable text.   |
-| `chunking`                  | ChunkingConfig \| None            | None        | Text chunking configuration. None = disabled.                      |
+| `xberg-chunking`                  | ChunkingConfig \| None            | None        | Text chunking configuration. None = disabled.                      |
 | `images`                    | ImageExtractionConfig \| None     | None        | Extract images FROM documents. None = no image extraction.         |
 | `pdf_options`               | PdfConfig \| None                 | None        | PDF-specific options.                                              |
 | `token_reduction`           | TokenReductionOptions \| None     | None        | Reduce token count in extracted content. None = no reduction.       |
@@ -416,7 +416,7 @@ Configuration for extracting images **from** documents.
 | `content`             | str                            | Main extracted text in the configured `output_format`.            |
 | `mime_type`           | str                            | MIME type of the source document.                                 |
 | `metadata`            | Metadata                       | Document metadata (flat — format-specific fields at the top level). |
-| `tables`              | list[Table]                    | Extracted tables (each with `cells` and `markdown`).              |
+| `tables`              | list[Table]                    | Extracted tables (each with `cells`; render with `table_to_markdown`). |
 | `detected_languages`  | list[str] \| None              | Detected ISO 639-1 codes (if language detection enabled).         |
 | `chunks`              | list[Chunk] \| None            | Text chunks (if chunking enabled).                               |
 | `images`              | list[ExtractedImage] \| None   | Extracted images (if enabled).                                   |
@@ -475,17 +475,19 @@ if metadata.authors:
 ### Tables
 
 ```python
+from xberg import table_to_markdown
+
 result = await extract(ExtractInput(uri="document.pdf"), ExtractionConfig())
 for table in result.results[0].tables:
     print(f"Table with {len(table.cells)} rows")
-    print(table.markdown)
+    print(table_to_markdown(table))
     for row in table.cells:
         print(row)
 ```
 
 ## Error Classes
 
-The errors raised by `extract()` and `extract_batch()` are plain `RuntimeError` — the typed exception classes below are **not** raised by these entry points, so catch `RuntimeError` (or `Exception`) around an `extract()`/`extract_batch()` call.
+`extract()` and `extract_batch()` raise the exported exception subclass for the underlying Rust error kind, including calls with `on_progress`. Catch `XbergError` for extraction failures, or a specific subclass such as `ParsingError`, `SecurityError`, or `ValidationError`.
 
 Xberg also defines a family of typed exception classes re-exported from `xberg`. The `XbergError`-rooted ones inherit from `XbergError` (base): `ParsingError`, `OcrError`, `ValidationError`, `MissingDependencyError`, `UnsupportedFormatError`, `CacheError`, `ImageProcessingError`, `SerializationError`, `PluginError`, `SecurityError`, `TranscriptionError`, `EmbeddingError`, `RerankingError`, `XbergTimeoutError`, `IoError`, and others. A few classes sit in separate hierarchies rooted at `Exception` rather than `XbergError` — e.g. `ConfigError`/`PdfAnalysisError` and `ParseError`/`SchemaValidationError`.
 
@@ -493,12 +495,12 @@ Xberg also defines a family of typed exception classes re-exported from `xberg`.
 
 ```python
 import asyncio
-from xberg import ExtractInput, extract, ExtractionConfig
+from xberg import ExtractInput, extract, ExtractionConfig, XbergError
 
 async def main() -> None:
     try:
         result = await extract(ExtractInput(uri="document.pdf"), ExtractionConfig())
-    except RuntimeError as e:
+    except XbergError as e:
         print(f"Extraction failed: {e}")
 
 asyncio.run(main())

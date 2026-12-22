@@ -41,13 +41,25 @@ impl<'doc> TextExtractor<'doc> {
         Self {
             state_stack: GraphicsStateStack::new(),
             fonts: HashMap::new(),
+            cmsy_witnesses: None,
+            raw_script_baselines: Vec::new(),
+            cmsy_proof_budget: 32,
+            font_provenance_cache: Default::default(),
             spans: Vec::new(),
+            preserve_script_baselines: false,
+            skip_nonpainting_text: false,
+            invisible_text_page: None,
+            invisible_spans: Vec::new(),
+            char_painted_regions: None,
             chars: Vec::new(),
+            after_ligature: false,
             resources: None,
             document: None,
             processed_xobjects: HashSet::new(),
+            nested_xobject_placements: Vec::new(),
             cached_xobject_refs: HashMap::new(),
             xobject_depth: 0,
+            xobject_subtree_depth: Some(0),
             xobject_decode_count: 0,
             config,
             merging_config: SpanMergingConfig::default(),
@@ -56,6 +68,9 @@ impl<'doc> TextExtractor<'doc> {
             extract_spans: true,
             tj_span_buffer: None,
             span_sequence_counter: 0,
+            pen_seam: None,
+            pen_continuations: AHashSet::new(),
+            ocr_layer_spans: AHashSet::new(),
             marked_content_stack: Vec::new(),
             saw_reversed_chars: false,
             inside_artifact: false,
@@ -63,6 +78,14 @@ impl<'doc> TextExtractor<'doc> {
             inside_excluded_layer: false,
             inside_placed_pdf: false,
             placed_pdf_keep: false,
+            placed_hold: 0,
+            placed_hold_scope_start: 0,
+            placed_hold_groups: 0,
+            placed_page_group: 0,
+            verdict_run: false,
+            span_holds: Vec::new(),
+            char_holds: Vec::new(),
+            page_bound_forms: 0,
             excluded_inks: HashSet::new(),
             inside_excluded_ink: false,
             tj_offset_history: Vec::with_capacity(1000),
@@ -70,16 +93,33 @@ impl<'doc> TextExtractor<'doc> {
             tj_sum_sq: 0.0,
             tj_stats_len: 0,
             tj_character_array: Vec::new(),
+            tj_character_pull_taken_back: false,
             current_x_position: 0.0,
+            positioned_pen: None,
+            drawn_end: None,
+            lead_threshold: None,
+            tj_pull_carry: None,
+            glyph_pen: None,
             word_boundary_mode,
             cached_current_font: None,
-            extraction_width_tables: HashMap::new(),
+            glyph_font_name: FontName::default(),
+            font_names: AHashSet::new(),
+            extraction_width_tables: AHashMap::new(),
             cached_extraction_widths: None,
             // Default to Page(0); `set_page_index` overrides before
             // extraction. Form XObject `Do` invocations push their
             // own scope on top. ~keep
             mcid_scope_stack: vec![crate::structure::McidScope::Page(0)],
+            page_area: None,
+            offpage_bounds: None,
         }
+    }
+
+    /// Set the bounds a span must overlap to be on the page being read (see
+    /// `PdfDocument::offpage_span_bounds`). The fold of a turned run judges each piece against them
+    /// before the pieces join, so a piece off the page never joins the pieces on it. ~keep
+    pub(crate) fn set_offpage_bounds(&mut self, bounds: Option<(f32, f32, f32, f32)>) {
+        self.offpage_bounds = bounds;
     }
 
     /// Stamp this extractor with the page index it is processing.
@@ -108,7 +148,27 @@ impl<'doc> TextExtractor<'doc> {
                 .1
                 .clone()
         });
+        self.glyph_font_name = font.as_ref().map_or_else(FontName::default, |font| {
+            intern_font_name(&mut self.font_names, &font.base_font)
+        });
         self.cached_current_font = font;
+    }
+
+    /// Point the font cache at the font the current graphics state names, after a `Q` or a form
+    /// exit restored that state. The width table and the glyph font name derive from the font
+    /// object alone, so the same object needs no refresh. ~keep
+    pub(super) fn restore_cached_current_font(&mut self) {
+        let restored = self
+            .state_stack
+            .current()
+            .font_name
+            .as_ref()
+            .and_then(|name| self.fonts.get(name));
+        if restored.map(Arc::as_ptr) == self.cached_current_font.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        let restored = restored.cloned();
+        self.set_cached_current_font(restored);
     }
 
     pub(super) fn simple_widths<'a>(
@@ -159,12 +219,13 @@ impl<'doc> TextExtractor<'doc> {
     ///
     /// This allows the extractor to access XObjects and fonts during extraction.
     pub fn set_resources(&mut self, resources: Object) {
-        self.resources = Some(resources);
+        self.resources = Some(Arc::new(resources));
     }
 
     /// Set the document reference for loading XObjects.
     pub fn set_document(&mut self, document: &'doc crate::document::PdfDocument) {
         self.document = Some(document);
+        self.page_area = None;
     }
 
     /// Take ownership of the set of MCIDs whose marked-content
@@ -210,6 +271,23 @@ impl<'doc> TextExtractor<'doc> {
         self.extract_spans = true;
         self.spans.clear();
         self.span_sequence_counter = 0;
+        self.pen_seam = None;
+        self.forget_drawn_end();
+        self.pen_continuations.clear();
+        self.ocr_layer_spans.clear();
+    }
+
+    pub(crate) fn density_probe_font_height(&self) -> f32 {
+        let state = self.state_stack.current();
+        // The renderer applies the text matrix before the CTM. The c and d
+        // components map a unit vector along the glyph's vertical axis.
+        let text_to_page = state.text_matrix.multiply(&state.ctm);
+        state.font_size.abs() * text_to_page.c.hypot(text_to_page.d)
+    }
+
+    pub(crate) fn finish_density_probe(mut self) -> Option<Vec<TextSpan>> {
+        self.flush_tj_span_buffer().ok()?;
+        Some(std::mem::take(&mut self.spans))
     }
 
     /// Public wrapper for execute_operator (normally private).
@@ -230,5 +308,12 @@ impl<'doc> TextExtractor<'doc> {
     /// Clear all extracted characters.
     pub fn clear(&mut self) {
         self.chars.clear();
+    }
+}
+
+impl TextExtractor<'_> {
+    pub(crate) fn take_body_paint_chars(&mut self) -> Vec<TextChar> {
+        self.extract_spans = false;
+        std::mem::take(&mut self.chars)
     }
 }

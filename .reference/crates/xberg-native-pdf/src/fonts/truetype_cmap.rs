@@ -8,6 +8,10 @@ use byteorder::{BigEndian, ReadBytesExt};
 /// We support formats 4 (BMP), 6 (trimmed), and 12 (Unicode full).
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
+
+use crate::fonts::FontInfo;
+use crate::fonts::unicode_decode::{best_truetype_cmaps, strip_subset_prefix};
 
 /// Mac Roman (platform 1, encoding 0) high-half → Unicode mapping.
 ///
@@ -28,14 +32,28 @@ fn mac_roman_to_unicode(byte: u8) -> char {
     MAC_ROMAN_HIGH[(byte - 0x80) as usize]
 }
 
+/// One format-4 cmap segment's per-char_code resolution context, bundled to
+/// keep `resolve_cmap_format4_gid`'s parameter count within the
+/// repository's guideline. ~keep
+struct Format4Segment {
+    start: u32,
+    seg: usize,
+    seg_count: usize,
+    id_delta: i32,
+    id_range_offset: u16,
+}
+
 /// Represents a TrueType cmap table extracted from an embedded font
+///
+/// The tables are immutable once parsed and shared between clones, so donating
+/// a cmap to another font does not copy them.
 #[derive(Debug, Clone)]
 pub struct TrueTypeCMap {
     /// Mapping from Glyph ID to Unicode character
-    gid_to_unicode: HashMap<u16, char>,
+    gid_to_unicode: Arc<HashMap<u16, char>>,
     /// Content-byte → GID, from a `(3,0)`/`(1,0)` subtable. Empty unless the
     /// font is symbolic-style; lets decode do byte→GID before GID→Unicode.
-    symbol_code_to_gid: HashMap<u32, u16>,
+    symbol_code_to_gid: Arc<HashMap<u32, u16>>,
 }
 
 impl TrueTypeCMap {
@@ -105,14 +123,27 @@ impl TrueTypeCMap {
             subtable_offset
         );
 
-        cursor.set_position((cmap_offset + subtable_offset) as u64);
+        // The subtable offset is attacker-controlled: reject anything past
+        // the end of the font data, computed in u64 so the sum cannot
+        // overflow. A checked u32 add would only remove the debug panic
+        // while release silently wrapped and walked garbage. ~keep
+        let subtable_start = u64::from(cmap_offset) + u64::from(subtable_offset);
+        if subtable_start >= data.len() as u64 {
+            return Err(format!(
+                "cmap subtable offset {} out of bounds (font data length {})",
+                subtable_offset,
+                data.len()
+            ));
+        }
+
+        cursor.set_position(subtable_start);
         let gid_to_unicode = Self::parse_cmap_subtable(&mut cursor)?;
 
         Ok(TrueTypeCMap {
-            gid_to_unicode,
+            gid_to_unicode: Arc::new(gid_to_unicode),
             // Symbolic fonts index glyphs by content byte, not GID — build
             // byte→GID from the (3,0)/(1,0) subtable so decode can do that hop. ~keep
-            symbol_code_to_gid: Self::build_symbol_code_to_gid(data),
+            symbol_code_to_gid: Arc::new(Self::build_symbol_code_to_gid(data)),
         })
     }
 
@@ -311,9 +342,49 @@ impl TrueTypeCMap {
 
     /// Parse cmap format 4 (BMP - supports characters U+0000 to U+FFFF)
     fn parse_cmap_format4(cursor: &mut Cursor<&[u8]>) -> Result<HashMap<u16, char>, String> {
-        let _length = cursor
+        Self::parse_cmap_format4_with_budget(cursor, u16::MAX as usize)
+    }
+
+    fn cmap_format4_subtable<'a>(cursor: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], String> {
+        let start = cursor.position() as usize - 2;
+        let length = cursor
             .read_u16::<BigEndian>()
-            .map_err(|e| format!("Failed to read format 4 length: {}", e))? as u32;
+            .map_err(|e| format!("Failed to read format 4 length: {e}"))? as usize;
+        const HEADER_BYTES: usize = 16;
+        if length < HEADER_BYTES || !length.is_multiple_of(2) {
+            return Err("Invalid cmap format 4 subtable length".into());
+        }
+        cursor
+            .get_ref()
+            .get(start..start.saturating_add(length))
+            .ok_or_else(|| "Truncated cmap format 4 subtable".into())
+    }
+
+    fn parse_cmap_format4_with_budget(cursor: &mut Cursor<&[u8]>, budget: usize) -> Result<HashMap<u16, char>, String> {
+        const HEADER_BYTES: usize = 16;
+        const SEGMENT_BYTES: usize = 8;
+        let data = Self::cmap_format4_subtable(cursor)?;
+        let mut subtable = Cursor::new(&data[4..]);
+        let seg_count = Self::read_cmap_format4_header(&mut subtable)?;
+        if seg_count > (data.len() - HEADER_BYTES) / SEGMENT_BYTES {
+            return Err("Cmap format 4 segment arrays exceed subtable length".into());
+        }
+        let (end_codes, start_codes, id_deltas, id_range_offsets, glyph_id_array) =
+            Self::read_cmap_format4_segments(&mut subtable, seg_count)?;
+        Self::validate_cmap_format4_segments(&start_codes, &end_codes, budget)?;
+        Ok(Self::build_cmap_format4_gid_map(
+            seg_count,
+            &end_codes,
+            &start_codes,
+            &id_deltas,
+            &id_range_offsets,
+            &glyph_id_array,
+        ))
+    }
+
+    /// Read the format-4 subtable header and return `seg_count`
+    /// (`segCountX2 / 2`) after the format and length fields.
+    fn read_cmap_format4_header(cursor: &mut Cursor<&[u8]>) -> Result<usize, String> {
         let _language = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read format 4 language: {}", e))?;
@@ -321,6 +392,9 @@ impl TrueTypeCMap {
         let seg_count_x2 = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read segCountX2: {}", e))? as usize;
+        if seg_count_x2 == 0 || !seg_count_x2.is_multiple_of(2) {
+            return Err("Invalid cmap format 4 segCountX2".into());
+        }
         let seg_count = seg_count_x2 / 2;
 
         let _search_range = cursor
@@ -333,6 +407,19 @@ impl TrueTypeCMap {
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read rangeShift: {}", e))?;
 
+        Ok(seg_count)
+    }
+
+    /// Read the format-4 subtable's parallel segment arrays
+    /// (endCode/startCode/idDelta/idRangeOffset) plus the trailing
+    /// glyphIdArray. Split out of `parse_cmap_format4` purely to keep that
+    /// function within the repository's line-length guideline; behavior is
+    /// unchanged. ~keep
+    #[allow(clippy::type_complexity)]
+    fn read_cmap_format4_segments(
+        cursor: &mut Cursor<&[u8]>,
+        seg_count: usize,
+    ) -> Result<(Vec<u16>, Vec<u16>, Vec<i16>, Vec<u16>, Vec<u16>), String> {
         let mut end_codes = vec![0u16; seg_count];
         for i in 0..seg_count {
             end_codes[i] = cursor
@@ -340,9 +427,13 @@ impl TrueTypeCMap {
                 .map_err(|e| format!("Failed to read endCode[{}]: {}", i, e))?;
         }
 
-        let _reserved = cursor
+        let reserved = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read reserved pad: {}", e))?;
+
+        if reserved != 0 {
+            return Err("Nonzero cmap format 4 reserved pad".into());
+        }
 
         let mut start_codes = vec![0u16; seg_count];
         for i in 0..seg_count {
@@ -370,6 +461,40 @@ impl TrueTypeCMap {
             glyph_id_array.push(val);
         }
 
+        Ok((end_codes, start_codes, id_deltas, id_range_offsets, glyph_id_array))
+    }
+
+    fn validate_cmap_format4_segments(starts: &[u16], ends: &[u16], mut remaining: usize) -> Result<(), String> {
+        if ends.last() != Some(&u16::MAX) {
+            return Err("Missing cmap format 4 terminal endCode".into());
+        }
+        let mut previous_end = None;
+        for (&start, &end) in starts.iter().zip(ends) {
+            if start > end || previous_end.is_some_and(|previous| start <= previous) {
+                return Err("Cmap format 4 segments must be ordered and non-overlapping".into());
+            }
+            previous_end = Some(end);
+            // The mapping walk stops before the terminal code. ~keep
+            let width = usize::from(end) - usize::from(start) + usize::from(end != u16::MAX);
+            remaining = remaining
+                .checked_sub(width)
+                .ok_or("Cmap format 4 iteration budget exhausted")?;
+        }
+        Ok(())
+    }
+
+    /// Build the gid→Unicode map from a format-4 subtable's parsed
+    /// segments. Split out of `parse_cmap_format4` purely to keep that
+    /// function within the repository's line-length guideline; behavior is
+    /// unchanged. ~keep
+    fn build_cmap_format4_gid_map(
+        seg_count: usize,
+        end_codes: &[u16],
+        start_codes: &[u16],
+        id_deltas: &[i16],
+        id_range_offsets: &[u16],
+        glyph_id_array: &[u16],
+    ) -> HashMap<u16, char> {
         let mut gid_to_unicode = HashMap::new();
 
         for seg in 0..seg_count {
@@ -382,20 +507,14 @@ impl TrueTypeCMap {
                     break; // End segment marker ~keep
                 }
 
-                let gid = if id_range_offsets[seg] == 0 {
-                    (char_code as i32 + id_delta) as u16
-                } else {
-                    // Per TrueType spec: index into glyphIdArray
-                    // offset = idRangeOffset[i]/2 + (charCode - startCode[i]) + i - segCount ~keep
-                    let offset =
-                        (id_range_offsets[seg] as usize) / 2 + (char_code as usize - start as usize) + seg - seg_count;
-                    if offset < glyph_id_array.len() {
-                        let raw = glyph_id_array[offset];
-                        if raw != 0 { (raw as i32 + id_delta) as u16 } else { 0 }
-                    } else {
-                        0
-                    }
+                let segment = Format4Segment {
+                    start,
+                    seg,
+                    seg_count,
+                    id_delta,
+                    id_range_offset: id_range_offsets[seg],
                 };
+                let gid = Self::resolve_cmap_format4_gid(char_code, &segment, glyph_id_array);
 
                 if gid != 0
                     && let Some(ch) = char::from_u32(char_code)
@@ -405,7 +524,38 @@ impl TrueTypeCMap {
             }
         }
 
-        Ok(gid_to_unicode)
+        gid_to_unicode
+    }
+
+    /// Resolve one format-4 char_code → GID, either directly via idDelta or
+    /// through glyphIdArray. Split out of `parse_cmap_format4` purely to
+    /// keep that function within the repository's line-length guideline;
+    /// behavior is unchanged. ~keep
+    fn resolve_cmap_format4_gid(char_code: u32, segment: &Format4Segment, glyph_id_array: &[u16]) -> u16 {
+        if segment.id_range_offset == 0 {
+            return (char_code as i32 + segment.id_delta) as u16;
+        }
+        // Per TrueType spec: index into glyphIdArray
+        // offset = idRangeOffset[i]/2 + (charCode - startCode[i]) + i - segCount ~keep
+        // A malformed subtable can push the value below zero before the
+        // segCount subtraction; underflow resolves to nothing, exactly like
+        // the out-of-bounds case (release's wrapped huge index always failed
+        // the bounds check and returned 0). ~keep
+        let index =
+            (segment.id_range_offset as usize) / 2 + (char_code as usize - segment.start as usize) + segment.seg;
+        let Some(offset) = index.checked_sub(segment.seg_count) else {
+            return 0;
+        };
+        if offset < glyph_id_array.len() {
+            let raw = glyph_id_array[offset];
+            if raw != 0 {
+                (raw as i32 + segment.id_delta) as u16
+            } else {
+                0
+            }
+        } else {
+            0
+        }
     }
 
     /// Parse cmap format 6 (trimmed table)
@@ -458,6 +608,7 @@ impl TrueTypeCMap {
             .map_err(|e| format!("Failed to read numGroups: {}", e))? as usize;
 
         let mut gid_to_unicode = HashMap::new();
+        let mut remaining = MAX_CMAP_EXAMINED_CODE_POINTS;
 
         for _ in 0..num_groups {
             let start_char_code = cursor
@@ -470,8 +621,44 @@ impl TrueTypeCMap {
                 .read_u32::<BigEndian>()
                 .map_err(|e| format!("Failed to read startGlyphId: {}", e))?;
 
+            // GH#3034: a crafted endCharCode can reach 0xFFFFFFFF, whose
+            // walk costs ~4.3 billion iterations per group. Clamp the walk
+            // to Unicode's maximum; a group whose start lies past it (or
+            // whose end is below its start) maps nothing and is skipped
+            // without iterating — and without spending any of the budget,
+            // since code points past U+10FFFF are not characters and can
+            // never be examined. ~keep
+            let end_char_code = end_char_code.min(char::MAX as u32);
+            if end_char_code < start_char_code {
+                continue;
+            }
+
+            // The budget is spent by total examined code points, not by
+            // distinct mappings: a single 65,535-wide group fills the gid
+            // map (short of the map's own capacity, since surrogate code
+            // points are never inserted), so a mapping-count cap lets
+            // ~87k further overlapping groups re-walk the same gids —
+            // about 5.7 billion iterations (GH#3034 review). Charging each
+            // group's full clamped width up front bounds a subtable's work
+            // at the budget itself; a subtable that exceeds it is rejected
+            // rather than silently truncated, so the font falls back to
+            // its declared encoding exactly as a malformed cmap does.
+            let width = (end_char_code - start_char_code + 1) as usize;
+            if width > remaining {
+                return Err(format!(
+                    "cmap format 12 group of {} code points exceeds the remaining iteration budget ({})",
+                    width, remaining
+                ));
+            }
+            remaining -= width;
+
             for (offset, char_code) in (start_char_code..=end_char_code).enumerate() {
-                let gid = (start_gid + offset as u32) as u16;
+                #[cfg(test)]
+                FORMAT12_CODE_POINTS_WALKED.set(FORMAT12_CODE_POINTS_WALKED.get() + 1);
+                // A malformed group's startGlyphId can overflow the u32 sum;
+                // wrapping matches release behaviour exactly (the `as u16` cast
+                // then truncates the same low 16 bits). ~keep
+                let gid = start_gid.wrapping_add(offset as u32) as u16;
                 if let Some(ch) = char::from_u32(char_code) {
                     gid_to_unicode.insert(gid, ch);
                 }
@@ -482,630 +669,66 @@ impl TrueTypeCMap {
     }
 }
 
+/// Upper bound on the code points one cmap subtable may examine, as a total
+/// across its groups (each group's clamped width is charged against it up
+/// front). A well-formed font may alias code points: two or more groups can
+/// map overlapping code-point runs onto gids a previous group already
+/// mapped, so a subtable's group widths can legitimately sum to a multiple
+/// of the glyph count even though every gid is mapped once (GH#3064) — a
+/// budget at the glyph space itself rejects such fonts and loses their
+/// whole cmap to the declared-encoding fallback. The bound is therefore
+/// 16 times the glyph space (`numGlyphs` is a u16): far above any sane
+/// aliasing (a face's mapped code points cannot exceed its glyph count
+/// times its aliasing factor, typically one), still walked in
+/// milliseconds, and still rejecting the crafted unbounded groups of
+/// GH#3034 — ~87k overlapping 65,535-wide groups need ~5.7 billion
+/// examined code points, orders of magnitude past this budget. Tighter
+/// than the core crate's `SecurityLimits::max_iterations` work budget
+/// (10M), which lives in a crate this one does not depend on.
+const MAX_CMAP_EXAMINED_CODE_POINTS: usize = (u16::MAX as usize + 1) * 16;
+
+// Code points this thread walked in format 12 groups, so a test can bound the walk without timing it. ~keep
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use byteorder::{BigEndian, WriteBytesExt};
-
-    /// Build a minimal TrueType font with a cmap format 4 table.
-    fn build_truetype_with_cmap_format4(mappings: &[(u16, u16)]) -> Vec<u8> {
-        let mut data = Vec::new();
-
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-
-        let subtable_offset: u32 = 4 + 8;
-        data.write_u16::<BigEndian>(3).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u32::<BigEndian>(subtable_offset).unwrap();
-
-        let mut segments: Vec<(u16, u16, i16)> = Vec::new();
-        for &(char_code, gid) in mappings {
-            let delta = gid as i16 - char_code as i16;
-            segments.push((char_code, char_code, delta));
-        }
-        segments.push((0xFFFF, 0xFFFF, 1));
-
-        let seg_count = segments.len();
-        let seg_count_x2 = (seg_count * 2) as u16;
-
-        data.write_u16::<BigEndian>(4).unwrap();
-        let length_pos = data.len();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        data.write_u16::<BigEndian>(seg_count_x2).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        for seg in &segments {
-            data.write_u16::<BigEndian>(seg.1).unwrap();
-        }
-        data.write_u16::<BigEndian>(0).unwrap();
-        for seg in &segments {
-            data.write_u16::<BigEndian>(seg.0).unwrap();
-        }
-        for seg in &segments {
-            data.write_i16::<BigEndian>(seg.2).unwrap();
-        }
-        for _ in &segments {
-            data.write_u16::<BigEndian>(0).unwrap();
-        }
-
-        let fmt4_start = length_pos - 2;
-        let fmt4_len = data.len() - fmt4_start;
-        let len_bytes = (fmt4_len as u16).to_be_bytes();
-        data[length_pos] = len_bytes[0];
-        data[length_pos + 1] = len_bytes[1];
-
-        data
-    }
-
-    /// Build a minimal TrueType font with a cmap format 0 table.
-    /// `glyph_ids` is the 256-entry byte → glyph id array.
-    fn build_truetype_with_cmap_format0(glyph_ids: [u8; 256]) -> Vec<u8> {
-        let mut data = Vec::new();
-
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-
-        let subtable_offset: u32 = 4 + 8;
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(subtable_offset).unwrap();
-
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(262).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.extend_from_slice(&glyph_ids);
-
-        data
-    }
-
-    /// Build a minimal TrueType font with a cmap format 6 table.
-    fn build_truetype_with_cmap_format6(first_code: u16, gids: &[u16]) -> Vec<u8> {
-        let mut data = Vec::new();
-
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(3).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u32::<BigEndian>(4 + 8).unwrap();
-
-        data.write_u16::<BigEndian>(6).unwrap();
-        data.write_u16::<BigEndian>((10 + gids.len() * 2) as u16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(first_code).unwrap();
-        data.write_u16::<BigEndian>(gids.len() as u16).unwrap();
-        for &gid in gids {
-            data.write_u16::<BigEndian>(gid).unwrap();
-        }
-
-        data
-    }
-
-    /// Build a minimal TrueType font with a cmap format 12 table.
-    fn build_truetype_with_cmap_format12(groups: &[(u32, u32, u32)]) -> Vec<u8> {
-        let mut data = Vec::new();
-
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(3).unwrap();
-        data.write_u16::<BigEndian>(10).unwrap();
-        data.write_u32::<BigEndian>(4 + 8).unwrap();
-
-        data.write_u16::<BigEndian>(12).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>((16 + groups.len() * 12) as u32).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(groups.len() as u32).unwrap();
-        for &(start, end, start_gid) in groups {
-            data.write_u32::<BigEndian>(start).unwrap();
-            data.write_u32::<BigEndian>(end).unwrap();
-            data.write_u32::<BigEndian>(start_gid).unwrap();
-        }
-
-        data
-    }
-
-    /// A standalone cmap format-4 subtable body (format … idRangeOffset), one
-    /// segment per `(code, gid)` mapping plus the `0xFFFF` sentinel.
-    fn fmt4_subtable(mappings: &[(u16, u16)]) -> Vec<u8> {
-        let mut segs: Vec<(u16, u16, i16)> = mappings
-            .iter()
-            .map(|&(c, g)| (c, c, (g as i32 - c as i32) as i16))
-            .collect();
-        segs.push((0xFFFF, 0xFFFF, 1));
-        let mut s = Vec::new();
-        s.write_u16::<BigEndian>(4).unwrap();
-        let len_pos = s.len();
-        s.write_u16::<BigEndian>(0).unwrap();
-        s.write_u16::<BigEndian>(0).unwrap();
-        s.write_u16::<BigEndian>((segs.len() * 2) as u16).unwrap();
-        for _ in 0..3 {
-            s.write_u16::<BigEndian>(0).unwrap();
-        }
-        for seg in &segs {
-            s.write_u16::<BigEndian>(seg.1).unwrap();
-        }
-        s.write_u16::<BigEndian>(0).unwrap();
-        for seg in &segs {
-            s.write_u16::<BigEndian>(seg.0).unwrap();
-        }
-        for seg in &segs {
-            s.write_i16::<BigEndian>(seg.2).unwrap();
-        }
-        for _ in &segs {
-            s.write_u16::<BigEndian>(0).unwrap();
-        }
-        let len = (s.len() as u16).to_be_bytes();
-        s[len_pos] = len[0];
-        s[len_pos + 1] = len[1];
-        s
-    }
-
-    /// Two-subtable cmap: a `(3,1)` Unicode subtable and a `(3,0)` symbol one.
-    fn cmap_two_subtables(unicode: &[(u16, u16)], symbol: &[(u16, u16)]) -> Vec<u8> {
-        let body_uni = fmt4_subtable(unicode);
-        let body_sym = fmt4_subtable(symbol);
-        let off_uni = 4 + 2 * 8;
-        let off_sym = off_uni + body_uni.len();
-        let mut t = Vec::new();
-        t.write_u16::<BigEndian>(0).unwrap();
-        t.write_u16::<BigEndian>(2).unwrap();
-        for (plat, enc, off) in [(3u16, 1u16, off_uni), (3, 0, off_sym)] {
-            t.write_u16::<BigEndian>(plat).unwrap();
-            t.write_u16::<BigEndian>(enc).unwrap();
-            t.write_u32::<BigEndian>(off as u32).unwrap();
-        }
-        t.extend(body_uni);
-        t.extend(body_sym);
-        t
-    }
-
-    /// Assemble an sfnt from `(tag, data)` tables — sorted by tag (the directory
-    /// is binary-searched), 4-byte aligned. Just enough for `ttf-parser`.
-    fn assemble(mut tables: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
-        tables.sort_by_key(|(tag, _)| *tag);
-        let mut out = Vec::new();
-        out.write_u32::<BigEndian>(0x0001_0000).unwrap();
-        out.write_u16::<BigEndian>(tables.len() as u16).unwrap();
-        for _ in 0..3 {
-            out.write_u16::<BigEndian>(0).unwrap();
-        }
-        let mut offset = 12 + tables.len() * 16;
-        for (tag, data) in &tables {
-            out.write_u32::<BigEndian>(*tag).unwrap();
-            out.write_u32::<BigEndian>(0).unwrap();
-            out.write_u32::<BigEndian>(offset as u32).unwrap();
-            out.write_u32::<BigEndian>(data.len() as u32).unwrap();
-            offset += (data.len() + 3) & !3;
-        }
-        for (_, data) in &tables {
-            out.extend_from_slice(data);
-            while out.len() % 4 != 0 {
-                out.push(0);
-            }
-        }
-        out
-    }
-
-    /// Regression for the symbolic-font Ç→Ê bug, exercising the real
-    /// `from_font_data` → `ttf-parser` extraction path. The content byte is NOT
-    /// the GID: the `(3,0)` subtable maps byte 3 → GID 2 (the `Ç` glyph), while
-    /// the byte used directly as a GID hits GID 3 → `Ê` (the old behaviour).
-    #[test]
-    fn symbolic_byte_resolves_via_symbol_cmap() {
-        let mut head = Vec::new();
-        head.write_u16::<BigEndian>(1).unwrap();
-        head.write_u16::<BigEndian>(0).unwrap();
-        head.write_u32::<BigEndian>(0).unwrap();
-        head.write_u32::<BigEndian>(0).unwrap();
-        head.write_u32::<BigEndian>(0x5F0F_3CF5).unwrap();
-        head.write_u16::<BigEndian>(0).unwrap();
-        head.write_u16::<BigEndian>(1000).unwrap();
-        head.write_u64::<BigEndian>(0).unwrap();
-        head.write_u64::<BigEndian>(0).unwrap();
-        for v in [0i16, 0, 1000, 1000, 0, 0, 0, 0, 0] {
-            head.write_i16::<BigEndian>(v).unwrap();
-        }
-        assert_eq!(head.len(), 54);
-
-        let mut hhea = Vec::new();
-        hhea.write_u16::<BigEndian>(1).unwrap();
-        hhea.write_u16::<BigEndian>(0).unwrap();
-        for v in [800i16, -200, 0, 1000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0] {
-            hhea.write_i16::<BigEndian>(v).unwrap();
-        }
-        hhea.write_u16::<BigEndian>(1).unwrap();
-        assert_eq!(hhea.len(), 36);
-
-        let mut maxp = Vec::new();
-        maxp.write_u32::<BigEndian>(0x0000_5000).unwrap();
-        maxp.write_u16::<BigEndian>(4).unwrap();
-
-        let cmap = cmap_two_subtables(&[(0x00C7, 2), (0x00CA, 3)], &[(3, 2)]);
-        let font = assemble(vec![
-            (0x6865_6164, head),
-            (0x6868_6561, hhea),
-            (0x6D61_7870, maxp),
-            (0x636D_6170, cmap),
-        ]);
-
-        let parsed = TrueTypeCMap::from_font_data(&font).expect("parse synthetic font");
-        assert_eq!(parsed.code_to_gid(3), Some(2)); // byte → GID via (3,0) ~keep
-        assert_eq!(parsed.get_unicode(2), Some('Ç')); // fixed: byte → GID → Unicode ~keep
-        assert_eq!(parsed.get_unicode(3), Some('Ê')); // old byte-as-GID path was wrong ~keep
-        assert_eq!(parsed.code_to_gid(99), None);
-        // ~keep
-    }
-
-    #[test]
-    fn test_sfnt_header_parsing() {
-        let data = build_truetype_with_cmap_format4(&[]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert!(cmap.is_empty());
-    }
-
-    #[test]
-    fn test_invalid_sfnt_version() {
-        let mut data = vec![0u8; 100];
-        data[0] = 0xFF;
-        data[1] = 0xFF;
-        data[2] = 0xFF;
-        data[3] = 0xFF;
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid sfnt version"));
-    }
-
-    #[test]
-    fn test_opentype_version_accepted() {
-        let mut data = build_truetype_with_cmap_format4(&[(65, 1)]);
-        data[0] = 0x4F;
-        data[1] = 0x54;
-        data[2] = 0x54;
-        data[3] = 0x4F;
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_apple_truetype_version_accepted() {
-        let mut data = build_truetype_with_cmap_format4(&[(65, 1)]);
-        data[0] = 0x74;
-        data[1] = 0x72;
-        data[2] = 0x75;
-        data[3] = 0x65;
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_no_cmap_table() {
-        let mut data = Vec::new();
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(0x68656164).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(28).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("cmap table not found"));
-    }
-
-    #[test]
-    fn test_format4_basic_ascii() {
-        let data = build_truetype_with_cmap_format4(&[(65, 1), (66, 2), (67, 3)]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.len(), 3);
-        assert_eq!(cmap.get_unicode(1), Some('A'));
-        assert_eq!(cmap.get_unicode(2), Some('B'));
-        assert_eq!(cmap.get_unicode(3), Some('C'));
-        assert_eq!(cmap.get_unicode(4), None);
-    }
-
-    #[test]
-    fn test_format4_extended_unicode() {
-        let data = build_truetype_with_cmap_format4(&[(233, 10), (241, 11)]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.get_unicode(10), Some('é'));
-        assert_eq!(cmap.get_unicode(11), Some('ñ'));
-    }
-
-    #[test]
-    fn test_format6_basic() {
-        let data = build_truetype_with_cmap_format6(65, &[1, 2, 3]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.len(), 3);
-        assert_eq!(cmap.get_unicode(1), Some('A'));
-        assert_eq!(cmap.get_unicode(2), Some('B'));
-        assert_eq!(cmap.get_unicode(3), Some('C'));
-    }
-
-    #[test]
-    fn test_format6_non_zero_first_code() {
-        let data = build_truetype_with_cmap_format6(48, &[10, 11, 12]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.get_unicode(10), Some('0'));
-        assert_eq!(cmap.get_unicode(11), Some('1'));
-        assert_eq!(cmap.get_unicode(12), Some('2'));
-    }
-
-    #[test]
-    fn test_format12_basic() {
-        let data = build_truetype_with_cmap_format12(&[(65, 67, 1)]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.len(), 3);
-        assert_eq!(cmap.get_unicode(1), Some('A'));
-        assert_eq!(cmap.get_unicode(2), Some('B'));
-        assert_eq!(cmap.get_unicode(3), Some('C'));
-    }
-
-    #[test]
-    fn test_format12_multiple_groups() {
-        let data = build_truetype_with_cmap_format12(&[(65, 67, 1), (48, 50, 10)]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.len(), 6);
-        assert_eq!(cmap.get_unicode(1), Some('A'));
-        assert_eq!(cmap.get_unicode(10), Some('0'));
-        assert_eq!(cmap.get_unicode(12), Some('2'));
-    }
-
-    #[test]
-    fn test_get_unicode_missing() {
-        let data = build_truetype_with_cmap_format4(&[(65, 1)]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.get_unicode(999), None);
-    }
-
-    #[test]
-    fn test_len_and_is_empty() {
-        let data_empty = build_truetype_with_cmap_format4(&[]);
-        let cmap_empty = TrueTypeCMap::from_font_data(&data_empty).unwrap();
-        assert_eq!(cmap_empty.len(), 0);
-        assert!(cmap_empty.is_empty());
-
-        let data_one = build_truetype_with_cmap_format4(&[(65, 1)]);
-        let cmap_one = TrueTypeCMap::from_font_data(&data_one).unwrap();
-        assert_eq!(cmap_one.len(), 1);
-        assert!(!cmap_one.is_empty());
-    }
-
-    #[test]
-    fn test_cmap_format0_byte_indexed() {
-        let mut gids = [0u8; 256];
-        gids[0x41] = 10;
-        gids[0x42] = 11;
-        gids[0x7A] = 50;
-        let data = build_truetype_with_cmap_format0(gids);
-        let cmap = TrueTypeCMap::from_font_data(&data).expect("format 0 parse");
-        assert_eq!(cmap.get_unicode(10), Some('A'));
-        assert_eq!(cmap.get_unicode(11), Some('B'));
-        assert_eq!(cmap.get_unicode(50), Some('z'));
-        assert_eq!(cmap.get_unicode(99), None);
-    }
-
-    #[test]
-    fn test_cmap_format0_mac_roman_high_half() {
-        let mut gids = [0u8; 256];
-        gids[0x41] = 10;
-        gids[0x8A] = 20;
-        gids[0xA5] = 30;
-        let data = build_truetype_with_cmap_format0(gids);
-        let cmap = TrueTypeCMap::from_font_data(&data).expect("format 0 parse");
-        assert_eq!(cmap.get_unicode(10), Some('A'));
-        assert_eq!(
-            cmap.get_unicode(20),
-            Some('ä'),
-            "Mac Roman 0x8A must map to U+00E4 (a-umlaut), not raw 0x8A"
-        );
-        assert_eq!(cmap.get_unicode(30), Some('•'));
-    }
-
-    #[test]
-    fn test_cmap_format0_rejects_truncated() {
-        let mut data = Vec::new();
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(4 + 8).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        // Declare the correct length (262) but only append 8 bytes of
-        // glyphIdArray instead of 256 — parser should detect the
-        // truncation via read_exact. ~keep
-        data.write_u16::<BigEndian>(262).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.extend_from_slice(&[0u8; 8]);
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_unsupported_cmap_format() {
-        let mut data = Vec::new();
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(3).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u32::<BigEndian>(4 + 8).unwrap();
-        data.write_u16::<BigEndian>(2).unwrap();
-
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unsupported cmap format"));
-    }
-
-    #[test]
-    fn test_unsupported_cmap_version() {
-        let mut data = Vec::new();
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(99).unwrap();
-
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unsupported cmap table version"));
-    }
-
-    #[test]
-    fn test_no_suitable_subtable() {
-        let mut data = Vec::new();
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("No suitable cmap subtable"));
-    }
-
-    #[test]
-    fn test_truncated_data() {
-        let data = vec![0u8; 4];
-        let result = TrueTypeCMap::from_font_data(&data);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_clone_and_debug() {
-        let data = build_truetype_with_cmap_format4(&[(65, 1)]);
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        let cloned = cmap.clone();
-        assert_eq!(cloned.get_unicode(1), Some('A'));
-        let debug = format!("{:?}", cmap);
-        assert!(debug.contains("TrueTypeCMap"));
-    }
-
-    #[test]
-    fn test_platform_priority_windows_full_over_bmp() {
-        let mut data = Vec::new();
-
-        data.write_u32::<BigEndian>(0x00010000).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u16::<BigEndian>(16).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-
-        let cmap_offset: u32 = 12 + 16;
-        data.write_u32::<BigEndian>(0x636D6170).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(cmap_offset).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u16::<BigEndian>(2).unwrap();
-
-        let subtable_off: u32 = 4 + 8 * 2;
-        data.write_u16::<BigEndian>(3).unwrap();
-        data.write_u16::<BigEndian>(1).unwrap();
-        data.write_u32::<BigEndian>(subtable_off).unwrap();
-        data.write_u16::<BigEndian>(3).unwrap();
-        data.write_u16::<BigEndian>(10).unwrap();
-        data.write_u32::<BigEndian>(subtable_off).unwrap();
-
-        data.write_u16::<BigEndian>(12).unwrap();
-        data.write_u16::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(28).unwrap();
-        data.write_u32::<BigEndian>(0).unwrap();
-        data.write_u32::<BigEndian>(1).unwrap();
-        data.write_u32::<BigEndian>(65).unwrap();
-        data.write_u32::<BigEndian>(65).unwrap();
-        data.write_u32::<BigEndian>(1).unwrap();
-
-        let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
-        assert_eq!(cmap.get_unicode(1), Some('A'));
-    }
+thread_local! {
+    static FORMAT12_CODE_POINTS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// The cmap to donate for each stripped base font name that has a recipient
+/// on the extraction path: a Type0 Identity font without a cmap of its own.
+/// Empty when nothing would be donated.
+///
+/// Each entry is the `best_truetype_cmaps` one for that name. Recipients are
+/// found first because a font cannot donate to itself: a base name held by a
+/// single font has no recipient, which is the usual font set, and is settled
+/// without a `truetype_cmap()` call forcing any lazy cmap parse.
+pub(crate) fn truetype_cmap_donations<'a>(
+    fonts: impl Iterator<Item = &'a FontInfo> + Clone,
+) -> HashMap<String, TrueTypeCMap> {
+    let mut fonts_per_name: HashMap<&str, usize> = HashMap::new();
+    for font in fonts.clone() {
+        *fonts_per_name.entry(strip_subset_prefix(&font.base_font)).or_default() += 1;
+    }
+    let recipient_names: std::collections::HashSet<&str> = fonts
+        .clone()
+        .filter(|font| {
+            font.subtype == "Type0"
+                && (matches!(&font.encoding, crate::fonts::Encoding::Identity)
+                    || matches!(&font.encoding, crate::fonts::Encoding::Standard(n) if n.contains("Identity")))
+        })
+        .map(|font| (font, strip_subset_prefix(&font.base_font)))
+        .filter(|(font, name)| {
+            fonts_per_name.get(name).is_some_and(|count| *count > 1) && font.truetype_cmap().is_none()
+        })
+        .map(|(_, name)| name)
+        .collect();
+    if recipient_names.is_empty() {
+        return HashMap::new();
+    }
+    best_truetype_cmaps(fonts.filter(|font| recipient_names.contains(strip_subset_prefix(&font.base_font))))
+        .into_iter()
+        .map(|(name, (cmap, _))| (name, cmap))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

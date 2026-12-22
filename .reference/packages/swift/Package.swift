@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 import Foundation
 
@@ -31,7 +31,7 @@ func resolvedStaticLib(_ name: String) -> String {
 let package = Package(
   name: "Xberg",
   platforms: [
-    .macOS(.v13),
+    .macOS(.v15),
     .iOS(.v16),
   ],
   products: [
@@ -67,6 +67,12 @@ let package = Package(
       name: "RustBridge",
       dependencies: ["RustBridgeC"],
       path: "Sources/RustBridge",
+      // swift-bridge's generated async glue (`withCheckedThrowingContinuation` fed by a
+      // non-`@Sendable` callback) does not pass Swift 6 region-isolation checking: every
+      // `async fn` bridge function fails with "sending 'rustFnRetVal' risks causing data
+      // races". The generated code is not ours to edit, so this target stays in Swift 5
+      // language mode; the facade module keeps the manifest's default. ~keep
+      swiftSettings: [.swiftLanguageMode(.v5)],
       linkerSettings: [
         .unsafeFlags([
           resolvedStaticLib("xberg_swift")
@@ -105,6 +111,7 @@ let package = Package(
         .linkedLibrary("onnxruntime", .when(platforms: [.linux])),
         .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
         .linkedFramework("CoreFoundation", .when(platforms: [.macOS, .iOS])),
+        .linkedFramework("OpenDirectory", .when(platforms: [.macOS])),
         .linkedFramework("SystemConfiguration", .when(platforms: [.macOS])),
       ]
     ),

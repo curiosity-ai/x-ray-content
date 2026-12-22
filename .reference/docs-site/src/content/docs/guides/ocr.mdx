@@ -45,7 +45,7 @@ import { Content as Snip_go_config_ocr_dpi_config } from "../../../snippets/go/c
 import { Content as Snip_java_config_ocr_dpi_config } from "../../../snippets/java/config/ocr_dpi_config.md";
 import { Content as Snip_ruby_config_ocr_dpi_config } from "../../../snippets/ruby/config/ocr_dpi_config.md";
 
-Extract text from images and scanned PDFs. Xberg automatically determines when OCR is needed — images always require it, scanned PDFs trigger it per-page, and hybrid PDFs only OCR the pages that lack a text layer. Set `force_ocr=True` to OCR all pages regardless.
+Extract text from images and scanned PDFs. Xberg automatically determines when OCR is needed — images always require it, scanned PDFs trigger it per-page, and hybrid PDFs only OCR the pages that lack a text layer. Set `ocr_mode` to `force` to OCR all pages regardless.
 
 See the [OcrConfig reference](/reference/configuration/#ocrconfig) for all configuration options.
 
@@ -57,13 +57,15 @@ Eight OCR backends — pick based on platform, accuracy needs, and language cove
 The Candle backends (GLM-OCR, TrOCR, DeepSeek-OCR, PaddleOCR-VL) ship compiled in by default in the published packages for Python, Node, Go, Java, C#, Ruby, PHP, Elixir, Kotlin (JVM), Zig, and the CLI/Docker image on Linux, macOS, and Windows — no custom build or feature flag required. Model weights download automatically from Hugging Face on first use and are cached at `~/.cache/huggingface/`. They are **not** available on WebAssembly, Android, iOS, Dart, or Swift.
 :::
 
+All four Candle backends drop an output line that reads as noise rather than recognized text: a line written mostly in a script your configured `ocr.language` list does not cover (for example, a CJK run on an English-only document), or a plain-text OCR line that is mostly bare LaTeX markup with no ordinary word in it. A `$$`/``` fenced block, and a line produced by an explicit table/formula/chart task, are never touched. A dropped line adds a `ProcessingWarning` naming how many lines were removed.
+
 |                  | **Tesseract**        | **PaddleOCR**                       | **Sceptre**                 | **Candle GLM-OCR** | **Candle TrOCR** | **Candle DeepSeek-OCR** | **Candle PaddleOCR-VL** | **VLM**                  |
 | ---------------- | -------------------- | ----------------------------------- | --------------------------- | ------------------ | ---------------- | ----------------------- | ----------------------- | ------------------------ |
 | **Speed**        | Fast                 | Model-dependent                     | Fast on CPU                 | Moderate           | Moderate         | Moderate                | Moderate                | Slow (API latency)       |
 | **Accuracy**     | Good                 | Excellent                           | Good                        | Excellent          | Good             | Excellent               | Excellent               | Highest                  |
-| **Languages**    | 100+                 | 80+ (11 script families)            | 8 EasyOCR gen2 groups       | All               | 100+             | 20+ (CJK + Latin)       | 20+ (CJK + Latin)       | All (provider-dependent) |
+| **Languages**    | 100+                 | 80+ (11 script families)            | 8 EasyOCR gen2 groups       | All               | English, German (handwritten variant) | 20+ (CJK + Latin)       | 20+ (CJK + Latin)       | All (provider-dependent) |
 | **Installation** | System package       | Built-in (native) or Python package | Built-in or Cargo feature   | Built-in           | Built-in         | Built-in                | Built-in                | API key only             |
-| **Model size**   | ~10 MB               | Mobile ~8 MB, Server ~120 MB        | Downloaded on first use     | ~3 GB              | ~250 MB          | ~4 GB                   | ~2.5 GB                 | None (cloud-hosted)      |
+| **Model size**   | ~10 MB               | Mobile ~8 MB, Server ~120 MB        | Downloaded on first use     | ~3 GB              | ~1.3-2.4 GB      | ~4 GB                   | ~2.5 GB                 | None (cloud-hosted)      |
 | **GPU support**  | No                   | Yes                                 | No (CPU-only in Xberg 1.1) | Yes (Metal/CUDA)   | Yes (Metal/CUDA) | Yes (Metal/CUDA)        | Yes (Metal/CUDA)        | N/A (server-side)        |
 | **Platform**     | All (including Wasm) | All except Wasm                     | Native desktop/server only  | Native only        | Native only      | Native only             | Native only             | All                      |
 | **Cost**         | Free                 | Free                                | Free                        | Free               | Free             | Free                    | Free                    | Per-token API cost       |
@@ -79,10 +81,46 @@ The Candle backends (GLM-OCR, TrOCR, DeepSeek-OCR, PaddleOCR-VL) ship compiled i
 The remaining backends cover larger-model and hosted use cases:
 
 - **Candle GLM-OCR** — Excellent accuracy with VLM-level reasoning on 0.9B-param GLM model. Pure Rust, GPU-accelerated (Metal on macOS, CUDA on Linux). Region-aware layout dispatch. First download ~3 GB.
-- **Candle TrOCR** — Smaller model footprint (~250 MB) with solid accuracy across languages. Pure Rust, GPU-accelerated. Good balance of speed and quality.
-- **Candle DeepSeek-OCR** — Deep learning-based OCR combining SAM + CLIP + Qwen2 + DeepSeek MoE. Multilingual with strong CJK coverage. Pure Rust, GPU-accelerated. First download ~4 GB.
+- **Candle TrOCR** — Reads one cropped text line per image, with printed or handwritten checkpoints (~1.3 GB base, ~2.2-2.4 GB large), English and an opt-in German handwritten variant. Full-page input is opt-in via `full_page` line segmentation; by default images taller than 300 px are rejected. See [Handwriting](#handwriting).
+- **Candle DeepSeek-OCR** — Deep learning-based OCR combining SAM + CLIP + Qwen2 + DeepSeek MoE. Multilingual with strong CJK coverage. Pure Rust, GPU-accelerated. First download 6.7 GB (BF16 weights).
 - **Candle PaddleOCR-VL** — SigLIP vision encoder + Ernie-4.5 text decoder. Lightweight multilingual model with CJK and Latin support. Pure Rust, GPU-accelerated. First download ~2.5 GB.
 - **VLM** — Best for handwritten text, poor scans, Arabic/Farsi, and complex layouts. Requires an API key and incurs per-token costs. See [LLM Integration](/guides/llm-integration/) for full details.
+
+## Handwriting
+
+The shipped handwriting recognizers are TrOCR checkpoints. They are line-level models, and no
+English or German handwriting accuracy has been measured in this repository yet, so test on your
+own pages before relying on one. The repository has no labelled English or German handwriting
+fixture; `tools/ocr-measure/handwriting_baseline.py` runs the evaluation once you provide pages
+and ground truth. (The one in-corpus handwritten page, Pinkas, is Hebrew and Yiddish.)
+
+| Input | What works today |
+| --- | --- |
+| One cropped line, at most 300 px tall | `candle-trocr` with `variant` set to `base-handwritten` or `large-handwritten` (English), or `large-handwritten-german` (German) |
+| A full page, English or German | Set `backend_options.full_page` to `true` on `candle-trocr`. It segments the page into horizontal text lines, sends each line crop to TrOCR, joins the recognized lines with newlines, and emits one line-level `OcrElement` per recognized line with its page rectangle. It assumes dark ink on a light background and single-column reading order; it does not deskew, split multiple columns, or separate overlapping lines. A page with no detected lines returns empty content and a `candle-trocr` processing warning. |
+| A full page without TrOCR | The other local backends accept whole pages but are unmeasured on handwriting; `candle-paddleocr-vl`, `candle-glm-ocr` and `candle-deepseek-ocr` make no measured handwriting claim. The [VLM backend](/guides/llm-integration/#vlm-ocr) sends the page to the provider you configure and is the escalation alternative. |
+| German or another language | German has the opt-in `large-handwritten-german` TrOCR variant (`fhswf/TrOCR_german_handwritten`, AFL-3.0, from `microsoft/trocr-large-handwritten`). It is fine-tuned on modern German lines and has no measured xberg accuracy; its tokenizer vocabulary and merges match the pinned shared TrOCR tokenizer. Other languages have no handwriting-specific model. |
+
+The default `candle-trocr` mode stays line-only: without `full_page: true`, an image taller than
+300 px is rejected rather than force-resized into a fabricated whole-page decode. The default
+variant is `base-printed`. For a single line:
+
+```bash title="Terminal"
+xberg extract line.png --force-ocr true \
+  --config-json '{"ocr":{"backend":"candle-trocr","backend_options":{"variant":"base-handwritten"}}}'
+```
+
+For a full-page handwritten letter or form (segmented top-to-bottom into lines):
+
+```bash title="Terminal"
+xberg extract page.png --force-ocr true \
+  --config-json '{"ocr":{"backend":"candle-trocr","backend_options":{"variant":"large-handwritten","full_page":true}}}'
+```
+
+For German pages use `"variant":"large-handwritten-german"` with `"full_page":true`. Each line is
+one autoregressive TrOCR decode, so dense pages take proportionally longer. The full-page path
+keeps per-line geometry and warns on a no-text page; measure it on your own documents with the
+handwriting baseline harness before adopting it.
 
 ## Installation
 
@@ -131,6 +169,93 @@ sudo apt-get install tesseract-ocr-fra  # French
 tesseract --list-langs
 ```
 
+### Tesseract model sets: fast and best
+
+Tesseract publishes two model sets under Apache-2.0: `tessdata_fast` (integer LSTM models) and
+`tessdata_best` (float LSTM models, about three times larger and slower). `tessdata_model` chooses
+which one xberg resolves and downloads. The default is `fast`. Values are lowercase in every form.
+
+| Setting | Value |
+| ------- | ----- |
+| Config file / JSON, every OCR the extraction runs | `tessdata_model = "best"` (top level) |
+| Config file / JSON, one OCR section | `ocr.tessdata_model = "best"` |
+| Environment (`xberg extract`, `batch`, `serve`, `mcp`, `doctor`) | `XBERG_OCR_TESSDATA_MODEL=best` |
+| CLI | `--ocr-tessdata-model best` |
+
+The top-level `tessdata_model` applies to automatic and fallback OCR too (a scanned PDF without an
+`ocr` section, for example) and does not enable OCR. `ocr.tessdata_model` overrides it, and a
+per-file `ocr` section that names no set keeps the base one. The environment variable and the CLI
+flag set the top-level field; the flag wins over the variable, which wins over the config file. The set is the operator's choice on a server: a REST or MCP request
+may restate the server's set but not change it, and a request's `ocr` object keeps the server's
+set.
+
+xberg looks for every requested language in one directory, in this order:
+
+1. `ocr.tessdata_path`, then `TESSDATA_PREFIX`. These are your choice and are used as given,
+   whichever model set they hold. With `best`, xberg logs a warning once per directory, and
+   `xberg doctor` warns when `TESSDATA_PREFIX`, or a `tessdata_path` naming a system package
+   directory, serves a `best` request.
+2. Each read-only model store root in `XBERG_MODEL_PATH`: `<root>/tessdata/<set>` (for example
+   `/usr/share/xberg/models/tessdata/fast`), searched before the writable cache. Both sets are
+   held to their SHA-256 pins there, so a wrong or damaged pack in the store is skipped and the
+   next directory is tried.
+3. For `fast`: the flat `XBERG_CACHE_DIR/tessdata/` that earlier releases downloaded into, then
+   `XBERG_CACHE_DIR/tessdata/fast/`, then the system directories (Homebrew, `apt`). For `best`:
+   `XBERG_CACHE_DIR/tessdata/best/`, then, on Unix, the read-only `/usr/share/xberg/tessdata/best/`
+   an image can ship. The flat cache and system directories hold `tessdata_fast`, so they never
+   serve a `best` request. `XBERG_TESSDATA_SYSTEM_PATHS=0` skips the system directories and the
+   built-in `/usr/share/xberg/tessdata/best` image directory.
+4. Otherwise xberg fills a cache directory: for `fast`, the flat cache when it already holds some of
+   the requested languages (so a pack you placed there keeps being used), else
+   `XBERG_CACHE_DIR/tessdata/fast/`; for `best`, `XBERG_CACHE_DIR/tessdata/best/`. It copies a pack
+   from a local directory when the file matches the set's SHA-256 pin (the flat and `fast` caches,
+   the model store's set directory and, for `best`, its `fast` directory for the shared `osd` and
+   `equ` packs, identical in both sets, plus the image directory and the system paths), and
+   downloads the rest, pinned to one upstream revision per set.
+
+Each set keeps its own files, so a request never mixes sets, and `best` results get their own OCR
+cache entries. With `best`, orientation detection and the Han, Khmer and vertical Japanese retries
+use only models in the `best` directories; put them there with `xberg cache warm --tessdata-model
+best --tessdata-languages eng,osd,chi_sim`, which also prefetches `best` models for an offline host.
+WebAssembly and mobile builds default to `fast`; the Wasm package bundles only `tessdata_fast`
+English and refuses `best` unless you pass the model bytes in `tessdata_bytes`.
+
+### Offline and air-gapped installs
+
+The library and the CLI binary bundle English only. Any other Tesseract language, German (`deu`)
+and Fraktur (`deu_latf`) included, is downloaded on first use, checked against its pinned SHA-256
+and size, and never kept when the digest differs. `frk` is fetched from the same upstream
+`deu_latf` file but stored as its own `frk.traineddata`, so warm the name you request. The Docker
+images already ship German and the other Debian `tesseract-ocr-*` languages, and their `best`
+target adds the `tessdata_best` models. On a host without network access, fetch the languages once
+where a network is reachable.
+
+:::note[Version]
+`xberg cache warm --tessdata-only` is not in the stable CLI (v1.5.5) and ships with 2.0. On v1.5.5, stage the files by hand: download the pinned `<language>.traineddata` files for the set you use, name each file after the language you request (`frk.traineddata` for `frk`, even though it is the upstream `deu_latf` file), put them in one directory, and point `TESSDATA_PREFIX` or `ocr.tessdata_path` at it. See [#3723](https://github.com/xberg-io/xberg/issues/3723) for the verified German and Fraktur behavior.
+:::
+
+From 2.0:
+
+```bash title="Terminal"
+xberg cache warm --tessdata-only --tessdata-model fast --tessdata-languages deu,deu_latf
+```
+
+`--tessdata-only` skips the PaddleOCR and other model downloads that a full `cache warm` runs
+first in builds that include them, so the Tesseract packs are fetched without those models. It cannot be combined with a flag that
+selects another model family, such as `--embedding-model` or `--all-grammars`.
+
+Pass `--tessdata-model best` for the `best` set, and `--cache-dir` to choose the cache. Copy
+`<cache>/tessdata/<set>/` (`fast` or `best`) to the same place on the offline host, or point
+`TESSDATA_PREFIX` or `ocr.tessdata_path` at a directory that holds the files. A language with no
+pin is refused before anything is downloaded. When a language is missing and cannot be downloaded,
+the error names the missing file and this command. To bake other languages into your own image, run
+the same command in a build stage and copy the directory into the image.
+
+The `best` Docker targets bake extra languages in directly: build with
+`--build-arg XBERG_TESSDATA_LANGS=deu_latf,frk` (comma or space separated). Each language must be
+pinned and is verified against its SHA-256 at build time; an unpinned name fails the build, and the
+default adds none.
+
 ### Tesseract in Wasm
 
 The Wasm package has no packaged helper that wires up a Tesseract backend for you (there is no
@@ -142,7 +267,7 @@ API.
 
 ### Verify Tesseract from your binding
 
-Run one OCR extraction to confirm that your binding finds Tesseract. `force_ocr` makes the pipeline run OCR even on a PDF that already has a text layer:
+Run one OCR extraction to confirm that your binding finds Tesseract. The `force` mode of `ocr_mode` makes the pipeline run OCR even on a PDF that already has a text layer:
 
 <Tabs syncKey="lang">
 <TabItem label="C">
@@ -241,9 +366,26 @@ Detection cost grows steeply with page size. Measured on macOS arm64 (single run
 | v6 det medium | 821 ms / 518 MiB | 1650 ms / 981 MiB | 4038 ms / 1652 MiB |
 | v2 det mobile | 140 ms / 90 MiB | 224 ms / 175 MiB | 706 ms / 306 MiB |
 
-`det_limit_side_len` defaults to `1024`, at which the medium detector extrapolates to roughly 2 s and ~1.1 GiB per page
-under tract. On tract targets, prefer the mobile detection tier and lower `det_limit_side_len` — around `640` — to keep
-per-page latency and memory in check. The ORT default is unchanged.
+`det_limit_side_len` defaults to `4096`, which keeps pages up to 4096 px on their long side at native resolution;
+larger pages still shrink to that bound. Detection cost grows steeply with page size above 1024 px: under tract the medium
+detector extrapolates to roughly 2 s and ~1.1 GiB per page at 1024 px. On tract targets, prefer the mobile detection tier
+and lower `det_limit_side_len` — around `640` — to keep per-page latency and memory in check.
+
+### Large or skewed pages (PaddleOCR and Sceptre)
+
+Two settings can help on a large, skewed scan or photo. Both are off their defaults for a reason, so compare the output
+on your own documents.
+
+- `ocr.paddle_ocr_settings.det_limit_side_len` (default `4096`, builder clamp `64..=4096`): PaddleOCR shrinks a page
+  whose long side is larger before detection. Raising it to the page's long side can recover small text, costs memory,
+  and can also lose text on some pages; lower it to bound detection memory or tract latency.
+- `ocr.backend_options = {"deskew": true}` (default off): PaddleOCR and Sceptre level an image skewed by 0.5 to 5
+  degrees before recognition. They also honor `ocr.tesseract_config.preprocessing.deskew` unless the backend option is
+  present (an explicit `false` overrides it), and deskew once when both request it. The returned bounding boxes are then
+  relative to the leveled image, which keeps the input's dimensions, so PDF input refuses either request with an error.
+  In one measurement on synthetic skewed pages it raised PaddleOCR word F1 (0.974 to 0.997 at 1.3 degrees) and lowered
+  Sceptre word F1 (0.905 to 0.831), so use it with Sceptre only after comparing your own documents. A value that is not
+  a boolean is ignored with a warning, and Tesseract ignores the backend option.
 
 ### Sceptre
 
@@ -378,6 +520,48 @@ if (file) {
 </TabItem>
 </Tabs>
 
+### Native Khmer numbers with an English primary
+
+For eligible automatic native PDF OCR, provisioning `khm.traineddata` beside the selected
+`eng.traineddata` automatically enables bounded Khmer-number recovery. There is no separate
+recovery flag. An all-model deployment can therefore produce different text and perform extra
+verification work even when `ocr.language` remains `eng`.
+
+Without the auxiliary file, the English read stays unchanged and an accepted eligible page
+receives an OCR warning about its unverified native Khmer numbers. Recovery never downloads
+or materializes an auxiliary model, searches another root for it, or changes the primary OCR
+language. Other primary languages, including `deu`, `khm` and `eng+khm`, retain their ordinary
+OCR behavior without this recovery step.
+
+This capability is limited to corroborated source crops with intact raster evidence and a
+unique line owner. It inserts verified numbers while retaining existing OCR tokens; a misread
+neighbor can remain. Forced/custom OCR, layout, explicit pipelines, transformed or detached
+stages, unsupported glyph evidence, and lines already containing numbers are excluded. A
+selected read whose serialized text and geometry exceed the 256 KiB proof limit is retained
+with a verification-gap warning.
+
+Eligible pages bypass extraction-result caching, with or without the model. When the auxiliary
+model is available, their primary OCR read also bypasses OCR caching to observe the actual
+preprocessing geometry. See [ADR 0014](https://github.com/xberg-io/xberg/blob/main/adrs/0014-gate-khmer-numeric-recovery-on-locally-provisioned-models.md)
+for the activation decision, costs and limits. This is partial support for
+[issue 2408](https://github.com/xberg-io/xberg/issues/2408); the original reporter page has not
+been verified.
+
+The initial source proof admits simple embedded glyphs and small page content.
+Tagged or ActualText content, Forms, custom graphics-state resources, composite
+outlines and unsupported encodings retain the ordinary OCR read. Source text
+and character memory are admitted before private extraction, which reuses one
+owned character buffer. See the fixture README for the exact font, content and
+work limits. Source preparation and crop recognition run serially on blocking workers sharing
+one document budget: at most eight attempted pages, 64 crops and 128 MiB of accounted
+verifier work, reduced by caller limits. Exhaustion retains accepted OCR reads and warns.
+Implicit deferred per-page pipelines (including the usual `full` feature route) are excluded
+from both recovery and its missing-model warning; the bounded direct route remains eligible.
+
+Source preparation reserves its remaining document allowance before any font work.
+Only completed verification refunds unused allowance; an unmeasured failure may
+consume the remainder and stop numeric recovery while retaining accepted OCR text.
+
 ### Force OCR
 
 Process PDFs with OCR even when they have a text layer:
@@ -417,15 +601,15 @@ Process PDFs with OCR even when they have a text layer:
 
 ### Disable OCR
 
-When `disable_ocr` is set, image files return empty content instead of raising `MissingDependencyError`:
+When `ocr_mode` is `disabled`, image files return empty content instead of raising `MissingDependencyError`:
 
 <Tabs syncKey="lang">
 <TabItem label="Python">
 
-```python title="disable_ocr.py"
+```python title="ocr_mode_disabled.py"
 from xberg import ExtractInput, ExtractionConfig, extract
 
-config = ExtractionConfig(disable_ocr=True)
+config = ExtractionConfig(ocr_mode="disabled")
 output = await extract(ExtractInput(kind="uri", uri="scanned.png"), config=config)
 result = output.results[0]
 # result.content will be empty — OCR was skipped
@@ -434,12 +618,12 @@ result = output.results[0]
 </TabItem>
 <TabItem label="TypeScript">
 
-```typescript title="disable_ocr.ts"
+```typescript title="ocr_mode_disabled.ts"
 import { ExtractInputKind, extract } from '@xberg-io/xberg';
 
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'scanned.png' },
-  { disableOcr: true },
+  { ocrMode: { mode: 'disabled' } },
 );
 const result = output.results[0];
 // result.content will be empty — OCR was skipped
@@ -448,11 +632,11 @@ const result = output.results[0];
 </TabItem>
 <TabItem label="Rust">
 
-```rust title="disable_ocr.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig};
+```rust title="ocr_mode_disabled.rs"
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrMode};
 
 let config = ExtractionConfig {
-    disable_ocr: true,
+    ocr_mode: OcrMode::Disabled,
     ..Default::default()
 };
 let output = extract(ExtractInput::from_uri("scanned.png"), &config).await?;
@@ -584,7 +768,7 @@ from xberg import ExtractInput, ExtractionConfig, OcrConfig, extract
 
 # Paired mode: per-region dispatch (default)
 config = ExtractionConfig(
-    force_ocr=True,
+    ocr_mode="force",
     ocr=OcrConfig(
         backend="candle-glm-ocr",
         language=["en"],
@@ -597,7 +781,7 @@ print(result.content)
 
 # Whole-page mode: single OCR pass over entire page
 config_whole = ExtractionConfig(
-    force_ocr=True,
+    ocr_mode="force",
     ocr=OcrConfig(
         backend="candle-glm-ocr",
         language=["en"],
@@ -621,7 +805,7 @@ import { ExtractInputKind, extract } from '@xberg-io/xberg';
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'document.pdf' },
   {
-    forceOcr: true,
+    ocrMode: { mode: 'force' },
     ocr: {
       backend: 'candle-glm-ocr',
       language: ['en'],
@@ -636,7 +820,7 @@ console.log(result.content);
 const wholePageOutput = await extract(
   { kind: ExtractInputKind.Uri, uri: 'document.pdf' },
   {
-    forceOcr: true,
+    ocrMode: { mode: 'force' },
     ocr: {
       backend: 'candle-glm-ocr',
       language: ['en'],
@@ -651,12 +835,12 @@ const resultWholePage = wholePageOutput.results[0];
 <TabItem label="Rust">
 
 ```rust title="candle_glm_ocr.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig};
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, OcrMode};
 use serde_json::json;
 
 // Paired mode: per-region dispatch (default)
 let config = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         backend: "candle-glm-ocr".into(),
         language: vec!["en".to_string()],
@@ -671,7 +855,7 @@ println!("{}", result.content);
 
 // Whole-page mode
 let config_whole = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         backend: "candle-glm-ocr".into(),
         language: vec!["en".to_string()],
@@ -702,7 +886,7 @@ DeepSeek-OCR — combination of SAM + CLIP encoder fused with Qwen2 decoder and 
 <Tabs syncKey="lang">
 <TabItem label="Native bindings (Rust, Go, TypeScript, Node.js, Java, C#, Ruby, PHP, Elixir)">
 
-Ships in the published package by default on native desktop/server platforms — no feature flag or custom build needed. Set `ocr.backend = "candle-deepseek-ocr"` and the model downloads automatically on first use (~4 GB), cached at `~/.cache/huggingface/`. Not available on WebAssembly, Android, iOS, Dart, or Swift.
+Ships in the published package by default on native desktop/server platforms — no feature flag or custom build needed. Set `ocr.backend = "candle-deepseek-ocr"` and the weights download automatically on first use from a checksum-pinned revision of `deepseek-ai/DeepSeek-OCR` (6.7 GB, BF16) into the standard Hugging Face cache (`HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME`, or `~/.cache/huggingface/` by default) — no `backend_options.model_path` needed. Not available on WebAssembly, Android, iOS, Dart, or Swift.
 
 For a custom Rust crate build, the model is gated behind the `candle-deepseek-ocr` feature (or the `candle-vlm-ocr` umbrella feature):
 
@@ -711,11 +895,11 @@ For a custom Rust crate build, the model is gated behind the `candle-deepseek-oc
 xberg = { version = "1", features = ["candle-deepseek-ocr"] }
 ```
 
-**GPU support:**
+**GPU support:** dtype follows the compute device (`backend_options.dtype = "auto"` by default; a wrong dtype fails the load hard rather than silently falling back, so override it only when you know the target device's kernel coverage).
 
-- **Metal** (macOS) — Default, F32 dtype
-- **CUDA** (Linux/Windows with NVIDIA GPU) — Auto-detected
-- **CPU fallback** — Slowest, but always available
+- **CUDA** (Linux/Windows with NVIDIA GPU) — Auto-detected, BF16
+- **Metal** (macOS) — F16 (BF16 kernel coverage is incomplete on Metal)
+- **CPU fallback** — F32, slowest but always available
 
 </TabItem>
 </Tabs>
@@ -729,11 +913,11 @@ xberg = { version = "1", features = ["candle-deepseek-ocr"] }
 from xberg import ExtractInput, ExtractionConfig, OcrConfig, extract
 
 config = ExtractionConfig(
-    force_ocr=True,
+    ocr_mode="force",
     ocr=OcrConfig(
         backend="candle-deepseek-ocr",
         language=["en"],
-        backend_options={"device": "auto", "model_path": "~/.cache/huggingface/"},
+        backend_options={"device": "auto"},
     ),
 )
 output = await extract(ExtractInput(kind="uri", uri="document.pdf"), config=config)
@@ -750,11 +934,11 @@ import { ExtractInputKind, extract } from '@xberg-io/xberg';
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'document.pdf' },
   {
-    forceOcr: true,
+    ocrMode: { mode: 'force' },
     ocr: {
       backend: 'candle-deepseek-ocr',
       language: ['en'],
-      backendOptions: { device: 'auto', model_path: '~/.cache/huggingface/' },
+      backendOptions: { device: 'auto' },
     },
   },
 );
@@ -766,15 +950,15 @@ console.log(result.content);
 <TabItem label="Rust">
 
 ```rust title="candle_deepseek_ocr.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig};
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, OcrMode};
 use serde_json::json;
 
 let config = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         backend: "candle-deepseek-ocr".into(),
         language: vec!["en".to_string()],
-        backend_options: Some(json!({"device": "auto", "model_path": "~/.cache/huggingface/"})),
+        backend_options: Some(json!({"device": "auto"})),
         ..Default::default()
     }),
     ..Default::default()
@@ -788,7 +972,7 @@ println!("{}", result.content);
 <TabItem label="CLI">
 
 ```bash title="Terminal"
-xberg extract document.pdf --force-ocr true --ocr-backend candle-deepseek-ocr --ocr-backend-options '{"device":"auto","model_path":"~/.cache/huggingface/"}'
+xberg extract document.pdf --force-ocr true --ocr-backend candle-deepseek-ocr --ocr-backend-options '{"device":"auto"}'
 ```
 
 </TabItem>
@@ -796,7 +980,7 @@ xberg extract document.pdf --force-ocr true --ocr-backend candle-deepseek-ocr --
 
 **Supported languages:** English, Chinese, Japanese, Korean, French, German, Spanish, Italian, Portuguese, Russian, Arabic, Hindi, Thai, Vietnamese, and others.
 
-**Model source:** Download from [Hugging Face Hub](https://huggingface.co/models?search=deepseek-ocr).
+**Model source:** [`deepseek-ai/DeepSeek-OCR`](https://huggingface.co/deepseek-ai/DeepSeek-OCR) on the Hugging Face Hub, auto-downloaded at a checksum-pinned revision. Pass `backend_options.model_id` to use a different repository (requires an explicit `hf_revision`) or `backend_options.model_path` to point at pre-staged local weights.
 
 ### Candle PaddleOCR-VL
 
@@ -832,7 +1016,7 @@ xberg = { version = "1", features = ["candle-paddleocr-vl"] }
 from xberg import ExtractInput, ExtractionConfig, OcrConfig, extract
 
 config = ExtractionConfig(
-    force_ocr=True,
+    ocr_mode="force",
     ocr=OcrConfig(
         backend="candle-paddleocr-vl",
         language=["en"],
@@ -853,7 +1037,7 @@ import { ExtractInputKind, extract } from '@xberg-io/xberg';
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'document.pdf' },
   {
-    forceOcr: true,
+    ocrMode: { mode: 'force' },
     ocr: {
       backend: 'candle-paddleocr-vl',
       language: ['en'],
@@ -869,11 +1053,11 @@ console.log(result.content);
 <TabItem label="Rust">
 
 ```rust title="candle_paddleocr_vl.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig};
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, OcrMode};
 use serde_json::json;
 
 let config = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         backend: "candle-paddleocr-vl".into(),
         language: vec!["en".to_string()],
@@ -919,10 +1103,10 @@ Use a vision-language model (e.g. GPT-4o, Claude) as the OCR backend — each pa
 <TabItem label="Rust">
 
 ```rust title="Rust"
-use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, LlmConfig};
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, LlmConfig, OcrMode};
 
 let config = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         backend: "vlm".to_string(),
         vlm_config: Some(LlmConfig {
@@ -948,7 +1132,7 @@ xberg extract scan.pdf --force-ocr true --vlm-model openai/gpt-4o-mini
 <TabItem label="TOML">
 
 ```toml title="xberg.toml"
-force_ocr = true
+ocr_mode = { mode = "force" }
 
 [ocr]
 backend = "vlm"
@@ -1009,21 +1193,38 @@ Higher DPI improves accuracy but increases processing time and memory.
 </TabItem>
 </Tabs>
 
+### PDF Render Density
+
+`preprocessing.target_dpi` is the density Tesseract normalizes an image to. The density a PDF page is rendered at before that step is separate. Without an `images` block, a full-page scan renders at its own density, kept between 150 and 300 DPI, and other pages render at 150 DPI. The exception is a one-page document whose page is small enough and carries at least 32 letters of 8 pt or smaller text: it can render at 300 DPI. Some documents that meet this, such as encrypted ones or those with a crop box that differs from the media box, still render at 150 DPI. A backend that reads the whole document from the file itself does not use the render density; it falls back to rendered pages when layout detection or page margins are set.
+
+To render at 300 DPI, use one of these:
+
+- Set it on the `images` block: `{"images": {"extract_images": false, "target_dpi": 300, "auto_adjust_dpi": false}}`. It applies to every rendered page, scans included, and the render stays within `security_limits.max_content_size`. With `auto_adjust_dpi` left on, the target is lowered to fit `max_image_dimension`. An `images` block also turns off some automatic OCR recovery reads that only run without one.
+- With built-in Tesseract, set `force_ocr` in addition to a `tesseract_config.preprocessing` block whose `target_dpi` is above 150 (its default is 300). The examples above set only the preprocessing block, so they change the normalization density and not the render. This needs the default OCR pipeline and no `images` block, and active layout detection can keep the 150 DPI render. The render is at the target, lowered only to stay within `security_limits.max_content_size`. Full-page scans keep their own density.
+
+The default stays at 150 DPI because a 300 DPI render changes what OCR reads and allocates four times the pixels.
+
+### Native-Density OCR and Render Admission (Rust)
+
+Set `tesseract_config.preprocessing.skip_upscale = true` to leave a raster below `target_dpi` at its own resolution instead of upscaling it before recognition. The preprocessing step then reports the raster's real source DPI to Tesseract; rasters above `target_dpi` and the dimension clamp still resize. Skipping the upscale trades accuracy on low-density input for speed and memory: on a 96 DPI scan it raised character error rate from 1.16% to 2.56% (#3791). Defaults to `false`.
+
+`ExtractionConfig::render_admission_hook` is a Rust-only callback on automatic mixed OCR page rendering. It receives each page's zero-based `page_index` and planned raster `planned_width` and `planned_height` before the raster is allocated. Return `RenderAdmissionDecision::Skip` to leave that page unrendered and un-OCR'd (its native text, if any, is kept). Use it to reserve memory only for pages that will render. With no hook every page renders as before.
+
 ## Advanced OCR Configuration
 
 Beyond backend and DPI selection, `OcrConfig` and `ExtractionConfig` expose finer control over when OCR runs, page orientation correction, the native-text-to-OCR fallback decision, multi-backend fallback, and structured element output. See the [OcrConfig reference](/reference/configuration/#ocrconfig) for every field.
 
 ### Force OCR on Specific Pages
 
-Set `force_ocr_pages` on `ExtractionConfig` to OCR only the listed pages (1-indexed). Unlisted pages use native text extraction. PDF only. Ignored when `force_ocr` is `true`; duplicates are deduplicated. Provide an `ocr` config for backend and language selection — defaults are used if absent.
+Set `ocr_mode` on `ExtractionConfig` to `force_pages` to OCR only the listed pages (1-indexed, page `0` is an error). Unlisted pages use native text extraction. PDF only. Duplicates are deduplicated. Provide an `ocr` config for backend and language selection — defaults are used if absent.
 
 <Tabs syncKey="lang">
 <TabItem label="Python">
 
-```python title="force_ocr_pages.py"
-from xberg import ExtractInput, ExtractionConfig, extract
+```python title="ocr_mode_force_pages.py"
+from xberg import ExtractInput, ExtractionConfig, OcrMode, extract
 
-config = ExtractionConfig(force_ocr_pages=[1, 3, 5])
+config = ExtractionConfig(ocr_mode=OcrMode.force_pages([1, 3, 5]))
 output = await extract(ExtractInput(kind="uri", uri="document.pdf"), config=config)
 result = output.results[0]
 ```
@@ -1031,12 +1232,12 @@ result = output.results[0]
 </TabItem>
 <TabItem label="TypeScript">
 
-```typescript title="force_ocr_pages.ts"
+```typescript title="ocr_mode_force_pages.ts"
 import { ExtractInputKind, extract } from '@xberg-io/xberg';
 
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'document.pdf' },
-  { forceOcrPages: [1, 3, 5] },
+  { ocrMode: { mode: 'force_pages', pages: [1, 3, 5] } },
 );
 const result = output.results[0];
 ```
@@ -1044,11 +1245,11 @@ const result = output.results[0];
 </TabItem>
 <TabItem label="Rust">
 
-```rust title="force_ocr_pages.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig};
+```rust title="ocr_mode_force_pages.rs"
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrMode};
 
 let config = ExtractionConfig {
-    force_ocr_pages: Some(vec![1, 3, 5]),
+    ocr_mode: OcrMode::ForcePages { pages: vec![1, 3, 5] },
     ..Default::default()
 };
 let output = extract(ExtractInput::from_uri("document.pdf"), &config).await?;
@@ -1059,7 +1260,7 @@ let result = &output.results[0];
 <TabItem label="TOML">
 
 ```toml title="xberg.toml"
-force_ocr_pages = [1, 3, 5]
+ocr_mode = { mode = "force_pages", pages = [1, 3, 5] }
 ```
 
 </TabItem>
@@ -1067,7 +1268,7 @@ force_ocr_pages = [1, 3, 5]
 
 ### Auto-Rotate Pages
 
-Set `auto_rotate` on `OcrConfig` to detect page orientation (0/90/180/270 degrees) with Tesseract's orientation-and-script detection before recognition. Pages rotated with high confidence are corrected before OCR — important for rotated scans. Defaults to `false`.
+Set `auto_rotate` on `OcrConfig` to detect page orientation (0/90/180/270 degrees) with Tesseract's orientation-and-script detection before recognition. Pages rotated with high confidence are corrected before OCR — important for rotated scans. `true` always rotates, `false` never rotates and never retries, and leaving it unset (the default) keeps the automatic orientation retry for a plain Tesseract block.
 
 <Tabs syncKey="lang">
 <TabItem label="Python">
@@ -1076,7 +1277,7 @@ Set `auto_rotate` on `OcrConfig` to detect page orientation (0/90/180/270 degree
 from xberg import ExtractInput, ExtractionConfig, OcrConfig, extract
 
 config = ExtractionConfig(
-    force_ocr=True,
+    ocr_mode="force",
     ocr=OcrConfig(backend="tesseract", auto_rotate=True),
 )
 output = await extract(ExtractInput(kind="uri", uri="rotated_scan.pdf"), config=config)
@@ -1091,7 +1292,7 @@ import { ExtractInputKind, extract } from '@xberg-io/xberg';
 
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'rotated_scan.pdf' },
-  { forceOcr: true, ocr: { backend: 'tesseract', autoRotate: true } },
+  { ocrMode: { mode: 'force' }, ocr: { backend: 'tesseract', autoRotate: true } },
 );
 const result = output.results[0];
 ```
@@ -1100,13 +1301,13 @@ const result = output.results[0];
 <TabItem label="Rust">
 
 ```rust title="auto_rotate.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig};
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, OcrMode};
 
 let config = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         backend: "tesseract".into(),
-        auto_rotate: true,
+        auto_rotate: Some(true),
         ..Default::default()
     }),
     ..Default::default()
@@ -1141,6 +1342,7 @@ The native-text-to-OCR fallback decision (should a PDF page with an embedded tex
 | `min_ocr_mean_confidence`        | `75.0`  | Calibrated backend confidence below which OCR output is reported as suspected noise. |
 | `discard_suspected_ocr_noise`    | `false` | Discard non-empty OCR output when a recognition-noise signal fires. By default, Xberg retains the text and adds a processing warning. |
 | `min_undecodable_ratio`          | `0.5`   | Minimum fraction of non-whitespace characters that must be undecodable (PUA, replacement, or control garbage) before a page's text layer is treated as unreadable and routed to OCR. See [Automatic OCR for Undecodable Text Layers](#automatic-ocr-for-undecodable-text-layers). |
+| `min_reliable_language_chunk_ratio` | `0.10` | Minimum fraction of a page's prose chunks whatlang must classify as a reliable language before the page is trusted as legible. See [Automatic OCR for Language/Dictionary-Implausible Text](#automatic-ocr-for-languagedictionary-implausible-text). |
 
 Inspect `processing_warnings` for pages flagged by fragmented-word, calibrated-confidence, or configured
 dictionary-invalid-word signals. To preserve the pre-1.1 destructive behavior, set
@@ -1190,11 +1392,61 @@ discard_suspected_ocr_noise = true
 </TabItem>
 </Tabs>
 
+### Failed OCR Pages
+
+When OCR fails on one page of a PDF, Xberg keeps the other pages and reports the failure in two places. `processing_warnings` gets a message. `ocr_page_failures` gets one record for the page, so that code does not have to read the message text.
+
+| Field       | Type    | Meaning                                                                              |
+| ----------- | ------- | ------------------------------------------------------------------------------------ |
+| `page`      | integer | Page number, starting at 1.                                                          |
+| `error`     | string  | Error text that the OCR backend returned.                                            |
+| `recovered` | boolean | `true` when the page still has content from native text or from its embedded images. |
+
+Repeated failures on one page make one record. When an automatic OCR run of selected pages fails as a whole, there is one warning for the run and one record for each selected page. When the OCR fallback for the whole document fails, there is one warning and one record for each page that has no native text. `ocr_page_failures` is absent (`None` in Python, `null` or omitted in JSON) when there is no record; it is never an empty list. The records are not in `metadata.additional`.
+
+```python title="ocr_page_failures.py"
+from xberg import ExtractInput, ExtractionConfig, OcrConfig, extract
+
+config = ExtractionConfig(ocr=OcrConfig(backend="tesseract"))
+output = await extract(ExtractInput(kind="uri", uri="scan.pdf"), config=config)
+result = output.results[0]
+
+for failure in result.ocr_page_failures or []:
+    state = "recovered" if failure.recovered else "empty"
+    print(f"page {failure.page}: {failure.error} ({state})")
+```
+
+When Tesseract recovers a PDF page from a single embedded image, `metadata.additional.ocr_page_segmentation_modes` can record the page number and the segmentation mode used for that read. This also applies to standalone scans.
+
+### Keep the Text Layer of an OCR Page
+
+When Xberg sends a PDF page to OCR, the OCR text replaces the text layer in the page `content`. This is correct for a scan with a stamp. For a born-digital page with one short line, the result then has an OCR reading of the line and no copy of the exact characters.
+
+To get both texts, set `keep_native_content` on `PageConfig`. `extract_pages` must be on, because Xberg returns the kept text on `pages[]`.
+
+```python title="keep_native_content.py"
+from xberg import ExtractInput, ExtractionConfig, OcrConfig, PageConfig, extract
+
+config = ExtractionConfig(
+    pages=PageConfig(extract_pages=True, keep_native_content=True),
+    ocr=OcrConfig(backend="tesseract", language=["eng"]),
+)
+output = await extract(ExtractInput(kind="uri", uri="short-text-page.pdf"), config=config)
+
+for page in output.results[0].pages:
+    print(page.content)  # OCR text when the page was sent to OCR
+    print(page.native_content)  # text layer of that page, or None
+```
+
+`native_content` is set on a page only when OCR text replaced its `content`, and the text layer is not blank and differs from the OCR text. The rule is the same for every OCR route: the `force` and `force_pages` modes, and the automatic routes. It is absent (`None` in Python, omitted in JSON) on every other page. `page.native_content or page.content` gives the text layer of a page that has one.
+
+The setting is off by default, and the default output does not change. The `content` of the document and of each page stays OCR text.
+
 ### Automatic OCR for Undecodable Text Layers
 
 PDFs with a font whose CID/glyph indices have no `ToUnicode` mapping (common with subset Identity-H fonts) often "extract" successfully but decode to garbage — Unicode Private Use Area (PUA) codepoints, replacement characters (U+FFFD), or non-whitespace control characters instead of legible text. Previously this garbage passed the native-text quality check and OCR never ran. Xberg now detects this case and routes the page to OCR automatically, the same as a scanned page (issue #1254).
 
-A page is treated as having an undecodable text layer, and routed to OCR under `OcrStrategy.Auto`, when:
+A page is treated as having an undecodable text layer, and routed to OCR under the `auto` mode, when:
 
 - it has at least `min_total_non_whitespace` (default `64`) non-whitespace characters — short snippets with a stray symbol don't trip this check, and
 - at least `min_undecodable_ratio` (default `0.5`) of those non-whitespace characters are undecodable (PUA, U+FFFD, or non-whitespace control characters).
@@ -1246,13 +1498,72 @@ min_undecodable_ratio = 0.3
 </TabItem>
 </Tabs>
 
-:::note[Known limitation]
-This only covers glyph indices that decode into the PUA/replacement/control range. The related case where a broken CID-to-Unicode mapping resolves onto *plausible* ASCII (so the text layer "looks" readable but is actually wrong) is not detected — detecting it requires new support in xberg's native PDF engine (`crates/xberg-native-pdf`), which is not implemented yet.
+:::note[Related case]
+This only covers glyph indices that decode into the PUA/replacement/control range. The related case where a mapping resolves onto *plausible* letters, but the wrong ones, is covered separately — see [Automatic OCR for Language/Dictionary-Implausible Text](#automatic-ocr-for-languagedictionary-implausible-text) below.
 :::
+
+### Automatic OCR for Language/Dictionary-Implausible Text
+
+A `/ToUnicode` CMap (or other mapping tier) can resolve every glyph to *a* character, but consistently the WRONG one — a ROT-shifted mapping is the clearest example. The decoded text is structurally indistinguishable from real prose: normal alphanumeric ratio, normal word lengths, no fragmentation, and no undecodable (PUA/replacement/control) characters, so neither the character-shape checks above nor the undecodable-text-layer check can see the problem. Xberg detects this by checking whether the decoded text reads as any real, detectable language at all (issue #1696).
+
+A page is treated as language/dictionary-implausible, and routed to OCR under the `auto` mode, when:
+
+- it has enough prose content to judge in the first place — pages that are mostly numeric tables, formulas, or code abstain rather than guess;
+- less than `min_reliable_language_chunk_ratio` (default `0.10`) of its prose chunks are classified as a reliable language; and
+- the mean detection confidence across those chunks is also low, so a genuinely legible page in a close language pair (e.g. Danish vs. Norwegian Bokmål) is not misclassified.
+
+A page the character-shape or undecodable-text-layer checks already route to OCR is not independently re-flagged by this signal. `PdfMetadata.implausible_text_pages` reports the 1-indexed pages this check flagged; it is `None` when `enable_plausibility_ocr_routing` is `false`. If no page holds enough prose to judge, the check reaches no verdict and the list stays empty for that reason, not because the text layer is sound. Xberg then records a processing warning naming how many pages it examined, so an empty list is not mistaken for a clean result (issue #1709).
+
+Tune the ratio via `OcrQualityThresholds.min_reliable_language_chunk_ratio` on `OcrConfig.quality_thresholds`, or disable the check with `enable_plausibility_ocr_routing`:
+
+<Tabs syncKey="lang">
+<TabItem label="Python">
+
+```python title="implausible_text_layer.py"
+from xberg import ExtractInput, ExtractionConfig, OcrConfig, OcrQualityThresholds, extract
+
+config = ExtractionConfig(
+    ocr=OcrConfig(
+        quality_thresholds=OcrQualityThresholds(min_reliable_language_chunk_ratio=0.2),
+    ),
+)
+output = await extract(ExtractInput(kind="uri", uri="wrong-mapping.pdf"), config=config)
+result = output.results[0]
+# Pages whose decoded text did not read as any real language were OCR'd.
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust title="implausible_text_layer.rs"
+use xberg::{ExtractionConfig, OcrConfig, OcrQualityThresholds};
+
+let config = ExtractionConfig {
+    ocr: Some(OcrConfig {
+        quality_thresholds: Some(OcrQualityThresholds {
+            min_reliable_language_chunk_ratio: 0.2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }),
+    ..Default::default()
+};
+```
+
+</TabItem>
+<TabItem label="TOML">
+
+```toml title="xberg.toml"
+[ocr.quality_thresholds]
+min_reliable_language_chunk_ratio = 0.2
+```
+
+</TabItem>
+</Tabs>
 
 ### Multi-Backend Pipeline
 
-Set `pipeline` (`OcrPipelineConfig`) to try several backends in priority order (highest first) with quality-based fallback. Each stage's output is scored; if it meets `pipeline_min_quality`, it is accepted, otherwise the next stage runs. Each stage (`OcrPipelineStage`) has a `backend` and `priority` (default `100`), plus optional `language`, `tesseract_config`, `paddle_ocr_config`, `vlm_config`, and `backend_options`.
+Set `pipeline` (`OcrPipelineConfig`) to try several backends in priority order (highest first) with quality-based fallback. Each stage's output is scored; if it meets `pipeline_min_quality`, it is accepted, otherwise the next stage runs. Each stage (`OcrPipelineStage`) has a `backend` and `priority` (default `100`), plus optional `language`, `tesseract_config`, `paddle_ocr_settings`, `vlm_config`, and `backend_options`.
 
 When `pipeline` is set, the top-level `backend`, `vlm_fallback`, and `backend_options` are ignored — configure each stage directly instead.
 
@@ -1291,7 +1602,6 @@ let ocr = OcrConfig {
                 priority: 100,
                 language: None,
                 tesseract_config: None,
-                paddle_ocr_config: None,
                 vlm_config: None,
                 backend_options: None,
             },
@@ -1300,7 +1610,6 @@ let ocr = OcrConfig {
                 priority: 50,
                 language: None,
                 tesseract_config: None,
-                paddle_ocr_config: None,
                 vlm_config: None,
                 backend_options: None,
             },
@@ -1384,7 +1693,13 @@ model = "openai/gpt-4o-mini"
 </TabItem>
 </Tabs>
 
+With layout detection on, any `vlm_fallback` other than `disabled` also sends the picture, table and unclassified layout regions of a PDF page read from its text layer to `vlm_config`, with xberg's own region prompts. Setting `layout.vlm_regions` (`VlmRegionConfig`) replaces that selection: it sends table regions with the model's task prompt (`table_prompt`, default `Table Recognition:`), and picture regions with `figures = true` with xberg's figure prompt, whatever `vlm_fallback` says, and `vlm_fallback` then selects no region of its own, so unclassified regions are no longer sent. Either way, a document's region requests go as one batch with at most `vlm_config.max_concurrency` in flight, one at a time when it is unset. The `disabled` mode of `ocr_mode` or `ocr.enabled = false` skips only page OCR, so these region reads, and the formula reads below, still follow their own settings.
+
+With `layout.formula_model = "vlm"`, layout-detected formula regions go to `vlm_config` too, as one batch per document with the model's formula task prompt (`layout.vlm_regions.formula_prompt`, default `Formula Recognition:`). With no `vlm_config`, `vlm` is no formula model: formula regions keep their text layer and a warning is logged. An answer is refused, and the text layer kept, when it was cut off at its token limit or when fewer than 30% of its letters and digits are found in the region's text layer; a text layer with no letters or digits is not checked. `formula_prompt` sits in `layout.vlm_regions`, where `tables` defaults to `true`: to read formulas only, set `tables = false` and leave `figures` off, or native table crops go to `vlm_config` as well.
+
 ### OCR Elements and Word-Level Bounding Boxes
+
+OCR elements are opt-in. Unless `include_elements` is `true`, `ocr_elements` is not set, even when OCR ran and `content` holds the text. For word elements, also set `min_level` to `word`. In Node and TypeScript, set `ocr.elementConfig.includeElements` and `ocr.elementConfig.minLevel`, and read `results[0].ocrElements`.
 
 Set `element_config` (`OcrElementConfig`) on `OcrConfig` to emit structured OCR elements with spatial and confidence data. When `include_elements` is `true`, the result's `ocr_elements` field is populated with `OcrElement` entries — each carries `text`, `geometry` (a `rectangle` with `left`/`top`/`width`/`height` in pixels, or a 4-point `quadrilateral` for rotated text), `confidence` (`detection` and `recognition`, 0.0-1.0), `level`, optional `rotation`, and a 1-indexed `page_number`.
 
@@ -1407,7 +1722,7 @@ from xberg import (
 )
 
 config = ExtractionConfig(
-    force_ocr=True,
+    ocr_mode="force",
     ocr=OcrConfig(
         element_config=OcrElementConfig(
             include_elements=True,
@@ -1431,7 +1746,7 @@ import { ExtractInputKind, OcrElementLevel, extract } from '@xberg-io/xberg';
 const output = await extract(
   { kind: ExtractInputKind.Uri, uri: 'scan.png' },
   {
-    forceOcr: true,
+    ocrMode: { mode: 'force' },
     ocr: {
       elementConfig: {
         includeElements: true,
@@ -1451,10 +1766,10 @@ for (const element of result.ocrElements ?? []) {
 <TabItem label="Rust">
 
 ```rust title="ocr_elements.rs"
-use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, OcrElementConfig, OcrElementLevel};
+use xberg::{extract, ExtractInput, ExtractionConfig, OcrConfig, OcrElementConfig, OcrElementLevel, OcrMode};
 
 let config = ExtractionConfig {
-    force_ocr: true,
+    ocr_mode: OcrMode::Force,
     ocr: Some(OcrConfig {
         element_config: Some(OcrElementConfig {
             include_elements: true,
@@ -1482,11 +1797,13 @@ PP-OCRv6 is the default PaddleOCR model generation (`model_version` defaults to 
 
 | Tier | Notes |
 | --- | --- |
-| `medium` | Default. |
-| `small` | Smaller/faster, lower accuracy. |
-| `tiny` | Smallest/fastest, lowest accuracy. |
+| `medium` | ~62MB detection, full 18,708-char CJK+Latin+JA/KO dictionary. Highest accuracy, substantially slower on CPU. |
+| `small` | Default. ~9.9MB detection, same dictionary as `medium`. |
+| `tiny` | ~1.8MB detection, but a reduced 6,904-char (~zh/en) dictionary — it cannot read the scripts the other tiers cover. |
 
-`model_tier` defaults to `"mobile"`, which auto-resolves to the v6 `"medium"` tier — you don't need to set `model_tier` explicitly to get v6's default behavior. A legacy `"mobile"`/`"server"` tier value under v6 also falls back to `"medium"`.
+`model_tier` defaults to `"mobile"`, which auto-resolves to the v6 `"small"` tier — you don't need to set `model_tier` explicitly to get v6's default behavior. A legacy `"server"` tier value, or any unrecognised value, resolves to `"medium"`.
+
+PaddleOCR pages do not run concurrently — the ONNX session is held behind a mutex, so the thread budget goes to intra-op parallelism and wall time scales with page count times per-page inference. On a long document the tier choice, not the thread count, is what governs how long extraction takes.
 
 Scripts outside v6's unified coverage — Arabic, Cyrillic, Devanagari, Greek, Tamil, Telugu, and Thai — transparently fall back to the PP-OCRv5 per-script recognition models; no configuration change is needed to use those languages under v6.
 
@@ -1528,9 +1845,26 @@ let output = extract(ExtractInput::from_uri("scanned.pdf"), &config).await?;
 </TabItem>
 </Tabs>
 
+### Opt-in recovery for ruled JPEG tables
+
+For eligible upright JPEGs, PaddleOCR can recover numeric punctuation and adjacent values that were joined during
+table reconstruction. This path requires English, PP-OCRv6 Small, ONNX Runtime, and PaddleOCR table detection.
+Disable automatic rotation and the angle classifier for this path.
+
+| `ocr.backend_options` key | Behavior |
+| --- | --- |
+| `paddle_ruled_punctuation` | Reread source-owned numeric crops and repair a comma or period when the image geometry and two reads agree. |
+| `paddle_ruled_row_recovery` | Split a joined table cell when two independently detected numeric values belong to adjacent source columns. |
+| `paddle_ruled_word_recovery` | With row recovery enabled, also use source-owned word boxes from a fused detector line. |
+
+All three switches default to `false`. Row and word recovery preserve recognized tokens. Punctuation recovery
+can change a recognized comma or period. These switches leave Tesseract, scan routing and Plain rendering defaults unchanged.
+
 ### PaddleOCR-VL 1.6 (candle backend)
 
 The `candle-paddleocr-vl` backend now defaults to PaddleOCR-VL 1.6 (SigLIP vision encoder + Ernie-4.5 text decoder), auto-downloading `xberg-io/paddleocr-vl-1.6` — a checksum-pinned mirror of `PaddlePaddle/PaddleOCR-VL-1.6` — on first use. It runs one of four tasks via `backend_options.task`: `ocr` (default), `table`, `formula`, or `chart`. See [Candle PaddleOCR-VL](#candle-paddleocr-vl) above for installation and usage.
+
+To use PaddleOCR-VL 1.8 instead, set `backend_options.model_id` to `PaddlePaddle/PaddleOCR-VL-1.8`. The revision is pinned and every file is checksum-verified, so no `hf_revision` is needed.
 
 ## PaddleOCR Script Families
 
@@ -1624,7 +1958,7 @@ tesseract --list-langs
 - Increase DPI to 600 for better quality
 - Try a different backend — PaddleOCR often outperforms Tesseract on complex layouts
 - Specify the correct language code for your document
-- Use `force_ocr=True` if a PDF's embedded text layer is low quality
+- Set `ocr_mode` to `force` if a PDF's embedded text layer is low quality
 - For handwritten text or very poor scans, try the VLM backend with a vision-capable model (see [LLM Integration](/guides/llm-integration/#vlm-ocr))
 :::
 

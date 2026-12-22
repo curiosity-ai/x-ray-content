@@ -20,9 +20,21 @@
 //! is also deliberately rotation-blind by design (see its doc comment) even
 //! when it does run. GH#1358 is only fully closed for pages where layout
 //! detection actually produces hints.
+//!
+//! # Provenance
+//!
+//! The predecessor-graph reading-order reconstruction (`reading_order_cmp` and
+//! the `_predict_page` port with its helpers) is a Rust port of the Docling
+//! reading-order predictor and of docling-core's `BoundingBox` predicates
+//! (MIT license, <https://github.com/DS4SD/docling-core> and
+//! <https://github.com/DS4SD/docling-ibm-models>), modified to operate on PDF
+//! points with a bottom-left origin. See the repository-root `ATTRIBUTIONS.md`
+//! section "Docling reading order" for the license and copyright notice.
 
+pub(crate) use super::rotation::TextSpan;
+#[cfg(any(feature = "layout-detection", test))]
+pub(crate) use super::rotation::assemble_reading_order_text;
 use super::rotation::{ATOMIC_FRAGMENT_GAP_RATIO, upright_reading_origin};
-pub(crate) use super::rotation::{TextSpan, assemble_reading_order_text};
 #[cfg(feature = "layout-detection")]
 use crate::pdf::structure::types::{LayoutHint, LayoutHintClass, LayoutRegionPath, LayoutRegionTag};
 
@@ -1447,6 +1459,10 @@ mod tests {
             baseline_y: y,
             rotation_degrees: 0.0,
             assigned_role: None,
+            ocr_heading_spans: None,
+            heading_text: None,
+            ink_extent: None,
+            inferred_space_offsets: Vec::new(),
         }
     }
 
@@ -2659,6 +2675,10 @@ mod tests {
                 baseline_y: y,
                 rotation_degrees: 0.0,
                 assigned_role: None,
+                ocr_heading_spans: None,
+                heading_text: None,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             }
         }
 
@@ -2713,6 +2733,10 @@ mod tests {
                 baseline_y: y,
                 rotation_degrees: 0.0,
                 assigned_role: None,
+                ocr_heading_spans: None,
+                heading_text: None,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             }
         }
 
@@ -2966,6 +2990,10 @@ mod tests {
                 baseline_y: y,
                 rotation_degrees: 0.0,
                 assigned_role: None,
+                ocr_heading_spans: None,
+                heading_text: None,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             }
         }
 
@@ -3021,6 +3049,10 @@ mod tests {
                 baseline_y: y,
                 rotation_degrees: 0.0,
                 assigned_role: None,
+                ocr_heading_spans: None,
+                heading_text: None,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             }
         }
 

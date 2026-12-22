@@ -26,7 +26,9 @@ pub(super) fn probe_ocr(config: &ExtractionConfig) -> Vec<DoctorCheck> {
         guard.registered_snapshot()
     };
     let expected = crate::plugins::registry::builtin_ocr_backend_names();
-    audit_ocr_capabilities_from(config, &expected, registered)
+    let mut config = config.clone();
+    config.resolve_tessdata_model();
+    audit_ocr_capabilities_from(&config, &expected, registered)
 }
 
 fn builtin_fallback_name(name: &str) -> String {
@@ -46,14 +48,14 @@ fn audit_ocr_capabilities_from(
     let mut required_configs = configured_backend_configs(config, &expected, &registered);
     let implicit_tesseract = config.ocr.is_none() && expected.contains("tesseract");
     let unavailable_implicit_tesseract = config.ocr.is_none() && !expected.contains("tesseract");
-    let forced_ocr = config.force_ocr || config.force_ocr_pages.as_ref().is_some_and(|pages| !pages.is_empty());
+    let forced_ocr = config.requests_forced_ocr() || config.requests_ocr_pages();
     if implicit_tesseract || forced_ocr && config.ocr.is_none() {
         required_configs
             .entry("tesseract".to_string())
             .or_default()
             .push(EffectiveProbeConfig {
                 ordinal: 1,
-                config: OcrConfig::default(),
+                config: config.ocr_or_default().into_owned(),
             });
     }
 
@@ -85,43 +87,68 @@ fn audit_ocr_capabilities_from(
             }
 
             let Some(backend) = registered.get(&name) else {
-                if name == "tesseract" && unavailable_implicit_tesseract && !required {
-                    return DoctorCheck::skip(
-                        "ocr.tesseract",
-                        "default OCR backend is not compiled in (enable `ocr` or `ocr-wasm`)",
-                    );
-                }
-                let message = if expected.contains(&name) {
-                    "compiled backend was not registered"
-                } else {
-                    "required backend is not registered"
-                };
-                return if required {
-                    DoctorCheck::fail(format!("ocr.{name}"), message)
-                } else {
-                    DoctorCheck::warn(format!("ocr.{name}"), message)
-                };
+                return unregistered_backend_check(&name, &expected, required, unavailable_implicit_tesseract);
             };
 
-            #[cfg(paddle_ocr)]
-            if backend.backend_type() == OcrBackendType::PaddleOCR && !required {
-                return optional_paddle_check();
-            }
-
-            let default_config = [EffectiveProbeConfig {
-                ordinal: 1,
-                config: backend_config(OcrConfig::default(), &name),
-            }];
-            let probe_configs = configured.map_or(default_config.as_slice(), Vec::as_slice);
-            let mut check = aggregate_probes(backend.as_ref(), probe_configs);
-            check.name = format!("ocr.{name}");
-            if check.status == super::ProbeStatus::Fail && !required {
-                check.status = super::ProbeStatus::Warn;
-                check.message = format!("optional backend probe failed: {}", check.message);
-            }
-            check
+            probe_registered_backend(backend.as_ref(), &name, configured, required, &config.ocr_or_default())
         })
         .collect()
+}
+
+/// The check reported for a backend that is not in the registry: a skip when the default
+/// tesseract backend simply was not compiled in, otherwise a fail (when something configured
+/// demanded it) or a warn (when nothing did). ~keep
+fn unregistered_backend_check(
+    name: &str,
+    expected: &BTreeSet<String>,
+    required: bool,
+    unavailable_implicit_tesseract: bool,
+) -> DoctorCheck {
+    if name == "tesseract" && unavailable_implicit_tesseract && !required {
+        return DoctorCheck::skip(
+            "ocr.tesseract",
+            "default OCR backend is not compiled in (enable `ocr` or `ocr-wasm`)",
+        );
+    }
+    let message = if expected.contains(name) {
+        "compiled backend was not registered"
+    } else {
+        "required backend is not registered"
+    };
+    if required {
+        DoctorCheck::fail(format!("ocr.{name}"), message)
+    } else {
+        DoctorCheck::warn(format!("ocr.{name}"), message)
+    }
+}
+
+/// Probe a registered backend with every configuration that selected it, falling back to a single
+/// default configuration when nothing did. A failing probe on an optional backend is downgraded to
+/// a warning so an uninstalled extra does not fail the whole doctor run. ~keep
+fn probe_registered_backend(
+    backend: &dyn OcrBackend,
+    name: &str,
+    configured: Option<&Vec<EffectiveProbeConfig>>,
+    required: bool,
+    implicit: &OcrConfig,
+) -> DoctorCheck {
+    #[cfg(paddle_ocr)]
+    if backend.backend_type() == OcrBackendType::PaddleOCR && !required {
+        return optional_paddle_check();
+    }
+
+    let default_config = [EffectiveProbeConfig {
+        ordinal: 1,
+        config: backend_config(implicit.clone(), name),
+    }];
+    let probe_configs = configured.map_or(default_config.as_slice(), Vec::as_slice);
+    let mut check = aggregate_probes(backend, probe_configs);
+    check.name = format!("ocr.{name}");
+    if check.status == super::ProbeStatus::Fail && !required {
+        check.status = super::ProbeStatus::Warn;
+        check.message = format!("optional backend probe failed: {}", check.message);
+    }
+    check
 }
 
 #[cfg(paddle_ocr)]
@@ -246,10 +273,14 @@ fn stage_backend_config(parent: &OcrConfig, stage: &OcrPipelineStage) -> OcrConf
     if let Some(tesseract) = stage.tesseract_config.as_ref() {
         config.tesseract_config = Some(tesseract.clone());
     }
-    if let Some(paddle) = stage.paddle_ocr_config.as_ref() {
-        config.paddle_ocr_config = Some(paddle.clone());
+    if stage.paddle_ocr_settings.is_some() {
+        config.paddle_ocr_settings = stage.paddle_ocr_settings.clone();
     }
-    config.vlm_config = stage.vlm_config.clone();
+    config.vlm_config = if stage.backend.eq_ignore_ascii_case("vlm") {
+        stage.vlm_config.clone().or_else(|| parent.vlm_config.clone())
+    } else {
+        stage.vlm_config.clone()
+    };
     config.backend_options = stage.backend_options.clone();
     config.pipeline = None;
     config
@@ -426,7 +457,7 @@ mod tests {
     #[test]
     fn disabled_ocr_enumerates_all_capabilities_as_skipped() {
         let config = ExtractionConfig {
-            disable_ocr: true,
+            ocr_mode: crate::OcrMode::Disabled,
             ..Default::default()
         };
         let checks = audit_ocr_capabilities_from(
@@ -455,7 +486,7 @@ mod tests {
                         priority: 100,
                         language: Some(vec!["deu".to_string()]),
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: Some(serde_json::json!({"mode": "accurate"})),
                     }],
@@ -517,7 +548,9 @@ mod tests {
                         priority: 100,
                         language: Some(vec!["deu".to_string()]),
                         tesseract_config: Some(Default::default()),
-                        paddle_ocr_config: Some(serde_json::json!({"model_tier": "server"})),
+                        paddle_ocr_settings: Some(
+                            crate::paddle_ocr::PaddleOcrConfig::new("en").with_model_tier("server"),
+                        ),
                         vlm_config: Some(crate::core::config::LlmConfig {
                             model: "test/model".to_string(),
                             ..Default::default()
@@ -538,13 +571,92 @@ mod tests {
         assert_eq!(captured[0].language, ["deu"]);
         assert!(captured[0].tesseract_config.is_some());
         assert_eq!(
-            captured[0].paddle_ocr_config,
-            Some(serde_json::json!({"model_tier": "server"}))
+            captured[0]
+                .paddle_ocr_settings
+                .as_ref()
+                .map(|paddle| paddle.model_tier.as_str()),
+            Some("server")
         );
         assert_eq!(captured[0].vlm_config.as_ref().unwrap().model, "test/model");
         assert_eq!(
             captured[0].backend_options,
             Some(serde_json::json!({"mode": "accurate"}))
+        );
+    }
+
+    #[test]
+    fn pipeline_probe_inherits_parent_vlm_config_for_vlm_stage_only() {
+        let vlm_configs = Arc::new(Mutex::new(Vec::new()));
+        let other_configs = Arc::new(Mutex::new(Vec::new()));
+        let config = ExtractionConfig {
+            ocr: Some(OcrConfig {
+                vlm_config: Some(crate::core::config::LlmConfig {
+                    model: "parent/model".to_string(),
+                    ..Default::default()
+                }),
+                pipeline: Some(crate::core::config::OcrPipelineConfig {
+                    stages: vec![
+                        crate::core::config::OcrPipelineStage {
+                            backend: "vlm".to_string(),
+                            priority: 100,
+                            language: None,
+                            tesseract_config: None,
+                            paddle_ocr_settings: None,
+                            vlm_config: None,
+                            backend_options: None,
+                        },
+                        crate::core::config::OcrPipelineStage {
+                            backend: "recording".to_string(),
+                            priority: 50,
+                            language: None,
+                            tesseract_config: None,
+                            paddle_ocr_settings: None,
+                            vlm_config: None,
+                            backend_options: None,
+                        },
+                    ],
+                    quality_thresholds: Default::default(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let checks = audit_ocr_capabilities_from(
+            &config,
+            &[],
+            vec![
+                (
+                    "vlm".to_string(),
+                    Arc::new(RecordingBackend {
+                        configs: vlm_configs.clone(),
+                    }) as Arc<dyn OcrBackend>,
+                ),
+                (
+                    "recording".to_string(),
+                    Arc::new(RecordingBackend {
+                        configs: other_configs.clone(),
+                    }) as Arc<dyn OcrBackend>,
+                ),
+            ],
+        );
+        assert!(
+            checks
+                .iter()
+                .all(|check| check.status == crate::doctor::ProbeStatus::Pass)
+        );
+        let vlm_configs = vlm_configs.lock().unwrap();
+        assert_eq!(vlm_configs.len(), 1);
+        assert_eq!(
+            vlm_configs[0].vlm_config.as_ref().map(|llm| llm.model.as_str()),
+            Some("parent/model"),
+            "a vlm pipeline stage without its own config inherits the parent"
+        );
+        let other_configs = other_configs.lock().unwrap();
+        assert_eq!(other_configs.len(), 1);
+        assert!(
+            other_configs[0].vlm_config.is_none(),
+            "a non-vlm stage must not receive the parent vlm_config"
         );
     }
 
@@ -646,7 +758,7 @@ mod tests {
                         priority: 100,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: None,
                     }],
@@ -701,7 +813,7 @@ mod tests {
             priority,
             language: Some(vec![language.to_string()]),
             tesseract_config: None,
-            paddle_ocr_config: None,
+            paddle_ocr_settings: None,
             vlm_config: None,
             backend_options: None,
         };
@@ -742,7 +854,7 @@ mod tests {
     #[test]
     fn empty_force_pages_does_not_require_unavailable_tesseract() {
         let config = ExtractionConfig {
-            force_ocr_pages: Some(Vec::new()),
+            ocr_mode: crate::OcrMode::ForcePages { pages: Vec::new() },
             ..Default::default()
         };
         let checks = audit_ocr_capabilities_from(&config, &[], vec![]);
@@ -754,7 +866,7 @@ mod tests {
     fn force_controls_do_not_add_tesseract_to_explicit_custom_backend() {
         for config in [
             ExtractionConfig {
-                force_ocr: true,
+                ocr_mode: crate::OcrMode::Force,
                 ocr: Some(OcrConfig {
                     backend: "custom".to_string(),
                     ..Default::default()
@@ -762,7 +874,7 @@ mod tests {
                 ..Default::default()
             },
             ExtractionConfig {
-                force_ocr_pages: Some(vec![1]),
+                ocr_mode: crate::OcrMode::ForcePages { pages: vec![1] },
                 ocr: Some(OcrConfig {
                     backend: "custom".to_string(),
                     ..Default::default()

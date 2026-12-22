@@ -12,6 +12,7 @@
 //! - `html-to-markdown-rs` (MIT) - for converting XHTML to Markdown/Djot when requested
 
 mod content;
+pub(crate) use content::expand_named_entities;
 mod metadata;
 mod parsing;
 
@@ -78,49 +79,24 @@ impl Default for EpubExtractor {
 }
 
 #[cfg(feature = "office")]
-#[allow(dead_code)]
 struct RenderedSpineDocument {
     content_fragment: String,
     content_fully_converted: bool,
-    document: Option<crate::types::document_structure::DocumentStructure>,
     warnings: Vec<ProcessingWarning>,
 }
 
 #[cfg(feature = "office")]
-#[allow(dead_code)]
-fn trim_trailing_newlines(s: &str) -> &str {
-    s.trim_end_matches(['\n', '\r'])
+fn trim_trailing_newlines(mut s: String) -> String {
+    s.truncate(s.trim_end_matches(['\n', '\r']).len());
+    s
 }
 
 #[cfg(feature = "office")]
-#[allow(dead_code)]
 impl EpubExtractor {
-    fn build_fallback_document_structure(
-        xhtml: &str,
-        index: usize,
-    ) -> crate::types::document_structure::DocumentStructure {
-        use crate::types::builder::DocumentStructureBuilder;
-
-        let mut builder = DocumentStructureBuilder::new().source_format("epub");
-        let chapter_title = extract_title_from_xhtml(xhtml).unwrap_or_else(|| format!("Chapter {}", index + 1));
-        builder.push_heading(1, &chapter_title, None, None);
-
-        let text = extract_text_from_xhtml(xhtml);
-        for paragraph in text.split("\n\n") {
-            let trimmed = paragraph.trim();
-            if !trimmed.is_empty() {
-                builder.push_paragraph(trimmed, vec![], None, None);
-            }
-        }
-
-        builder.build()
-    }
-
     /// Render a spine document once.
     fn render_spine_document(
         document: &content::EpubSpineDocument,
         xhtml: &str,
-        index: usize,
         config: &ExtractionConfig,
     ) -> RenderedSpineDocument {
         let wants_markup = matches!(
@@ -134,12 +110,16 @@ impl EpubExtractor {
                 config.html_options.clone(),
                 config.content_filter.as_ref(),
             );
-            match crate::extraction::html::convert_html_to_markdown_with_metadata(
-                xhtml,
-                html_options,
-                Some(config.output_format.clone()),
-            ) {
-                Ok((converted, _)) => (trim_trailing_newlines(&converted).to_string(), true),
+            match Self::convert_chapter(xhtml, config, html_options) {
+                Ok((converted, conversion_warnings)) => {
+                    crate::extraction::html::push_conversion_warnings(
+                        &mut warnings,
+                        "epub",
+                        &format!("XHTML conversion of spine item '{}'", document.file_path),
+                        &conversion_warnings,
+                    );
+                    (trim_trailing_newlines(converted), true)
+                }
                 Err(err) => {
                     warnings.push(ProcessingWarning {
                         source: std::borrow::Cow::Borrowed("epub"),
@@ -155,59 +135,39 @@ impl EpubExtractor {
             (extract_text_from_xhtml(xhtml).trim_end().to_string(), true)
         };
 
-        let document = if config.include_document_structure {
-            let chapter_structure = crate::extraction::html::structure::build_document_structure(xhtml);
-
-            if chapter_structure.nodes.is_empty() {
-                warnings.push(ProcessingWarning {
-                    source: std::borrow::Cow::Borrowed("epub"),
-                    message: std::borrow::Cow::Owned(format!(
-                        "Document structure extraction produced no nodes for spine item '{}'; falling back to plain-text structure",
-                        document.file_path
-                    )),
-                });
-                Some(Self::build_fallback_document_structure(xhtml, index))
-            } else {
-                Some(chapter_structure)
-            }
-        } else {
-            None
-        };
-
         RenderedSpineDocument {
             content_fragment,
             content_fully_converted,
-            document,
             warnings,
         }
     }
 
-    fn build_document_structure(
-        rendered_documents: &[RenderedSpineDocument],
-    ) -> Option<crate::types::document_structure::DocumentStructure> {
-        use crate::types::builder::DocumentStructureBuilder;
-
-        let mut builder = DocumentStructureBuilder::new().source_format("epub");
-        let mut has_nodes = false;
-
-        for rendered in rendered_documents {
-            let Some(chapter_structure) = &rendered.document else {
-                continue;
-            };
-
-            for node in &chapter_structure.nodes {
-                has_nodes = true;
-                builder.push_raw(
-                    node.content.clone(),
-                    None,
-                    None,
-                    node.content_layer,
-                    node.annotations.clone(),
-                );
-            }
+    /// The chapter as Markdown, Djot or plain text, with MathML written as LaTeX in Markdown. The
+    /// LaTeX pass only improves the Markdown, so its failure falls back to the plain pass. The
+    /// pass that converts the chapter also validates its inline images, so their warnings do not
+    /// cost a second parse.
+    fn convert_chapter(
+        xhtml: &str,
+        config: &ExtractionConfig,
+        html_options: Option<html_to_markdown_rs::ConversionOptions>,
+    ) -> Result<(String, Vec<html_to_markdown_rs::ProcessingWarning>)> {
+        let latex = super::html::convert_html_to_markdown_with_latex_math(xhtml, config, html_options.as_ref(), true)
+            .unwrap_or_else(|err| {
+                tracing::debug!(error = %err, "MathML LaTeX pass failed; keeping the flattened equations");
+                None
+            });
+        if let Some(converted) = latex {
+            return Ok((converted.markdown, converted.warnings));
         }
-
-        if has_nodes { Some(builder.build()) } else { None }
+        let (converted, _, warnings) = crate::extraction::html::convert_html_to_text_checking_images(
+            xhtml,
+            html_options,
+            Some(config.output_format.clone()),
+        )?;
+        // A serialized MathML comment in the chapter would reach the output as text. Only the plain
+        // pass is stripped here: run over written equations, the strip can unescape a tag.
+        let converted = super::html::MATHML_COMMENT_RE.replace_all(&converted, "").into_owned();
+        Ok((converted, warnings))
     }
 
     /// Build an `InternalDocument` from the EPUB spine.
@@ -219,8 +179,8 @@ impl EpubExtractor {
     /// If `cover_image_path` is provided, the cover image is extracted from the
     /// archive and emitted as the first Image element.
     fn build_internal_document(
-        archive: &mut ZipArchive<Cursor<Vec<u8>>>,
-        spine_documents: &[content::EpubSpineDocument],
+        archive: &mut ZipArchive<Cursor<&[u8]>>,
+        spine_documents: &mut [content::EpubSpineDocument],
         cover_image_path: Option<&str>,
         budget: &mut SecurityBudget,
         config: &ExtractionConfig,
@@ -228,6 +188,7 @@ impl EpubExtractor {
         use crate::types::internal::{ElementKind, InternalElement};
 
         let mut builder = InternalDocumentBuilder::new("epub");
+        let keep_image_bytes = config.needs_image_data();
 
         let wants_markup = matches!(
             config.output_format,
@@ -242,9 +203,18 @@ impl EpubExtractor {
         {
             let mut buf = Vec::new();
             if let Ok(entry) = archive.by_name(cover_path) {
-                let _ = entry.take(MAX_EPUB_MEMBER_SIZE).read_to_end(&mut buf);
+                if keep_image_bytes {
+                    let _ = entry.take(MAX_EPUB_MEMBER_SIZE).read_to_end(&mut buf);
+                } else if entry.size() > 0 {
+                    // Nothing reads the bytes: the image is recorded without them, as the other
+                    // container extractors do, and the archive member is not inflated.
+                    buf.push(0);
+                }
             }
             if !buf.is_empty() {
+                if !keep_image_bytes {
+                    buf.clear();
+                }
                 let fmt = cover_path
                     .rsplit('.')
                     .next()
@@ -260,7 +230,15 @@ impl EpubExtractor {
                     .unwrap_or("png");
 
                 let (image_kind, kind_confidence) =
-                    crate::extraction::image_kind::classify(&buf, fmt, None, None, None, None, false);
+                    crate::extraction::image_kind::classify(crate::extraction::image_kind::ImageClassifyInput {
+                        bytes: &buf,
+                        format: fmt,
+                        width: None,
+                        height: None,
+                        colorspace: None,
+                        bits_per_component: None,
+                        is_mask: false,
+                    });
 
                 let image = crate::types::ExtractedImage {
                     data: bytes::Bytes::from(buf),
@@ -281,20 +259,20 @@ impl EpubExtractor {
                     cluster_id: None,
                     caption: None,
                     qr_codes: None,
-                    data_base64: None,
                 };
                 builder.push_image(Some("Cover"), image, None, None);
             }
         }
 
-        for (index, spine_doc) in spine_documents.iter().enumerate() {
+        let spine_count = spine_documents.len();
+        for (index, spine_doc) in spine_documents.iter_mut().enumerate() {
             if budget.step().is_err() {
                 warnings.push(ProcessingWarning {
                     source: Cow::Borrowed(EPUB_WARNING_SOURCE),
                     message: Cow::Owned(format!(
                         "Iteration limit reached; {} of {} spine items were not extracted (first skipped: '{}')",
-                        spine_documents.len() - index,
-                        spine_documents.len(),
+                        spine_count - index,
+                        spine_count,
                         spine_doc.file_path
                     )),
                 });
@@ -307,11 +285,14 @@ impl EpubExtractor {
             } else {
                 PLAIN_SWITCH_NAMESPACES
             };
-            let resolved_xhtml = content::resolve_epub_switch_elements(&spine_doc.xhtml, supported_namespaces);
-            let sanitized = resolved_xhtml.as_str();
+            // The chapter is read once and its source is not kept past it: the spine's XHTML would
+            // otherwise stay in memory, whole, until the last chapter is done.
+            let source_xhtml = std::mem::take(&mut spine_doc.xhtml);
+            let resolved_xhtml = content::resolve_epub_switch_elements(&source_xhtml, supported_namespaces);
+            let sanitized: &str = &resolved_xhtml;
 
             if wants_markup {
-                let rendered = Self::render_spine_document(spine_doc, sanitized, index, config);
+                let rendered = Self::render_spine_document(spine_doc, sanitized, config);
                 warnings.extend(rendered.warnings);
                 if rendered.content_fully_converted {
                     pre_rendered_fragments.push(rendered.content_fragment);
@@ -438,12 +419,12 @@ impl EpubExtractor {
                             let image_data = src.as_ref().and_then(|img_src| {
                                 let resolved = resolve_path(xhtml_dir, img_src).ok()?;
                                 let mut buf = Vec::new();
-                                archive
-                                    .by_name(&resolved.path)
-                                    .ok()?
-                                    .take(MAX_EPUB_MEMBER_SIZE)
-                                    .read_to_end(&mut buf)
-                                    .ok()?;
+                                let mut member = archive.by_name(&resolved.path).ok()?;
+                                if keep_image_bytes {
+                                    (&mut member).take(MAX_EPUB_MEMBER_SIZE).read_to_end(&mut buf).ok()?;
+                                } else if member.size() > 0 {
+                                    buf.push(0);
+                                }
                                 if buf.is_empty() {
                                     return None;
                                 }
@@ -460,12 +441,23 @@ impl EpubExtractor {
                                         _ => "png",
                                     })
                                     .unwrap_or("png");
+                                if !keep_image_bytes {
+                                    buf.clear();
+                                }
                                 Some((buf, fmt.to_string()))
                             });
 
                             if let Some((data, format)) = image_data {
                                 let (image_kind, kind_confidence) = crate::extraction::image_kind::classify(
-                                    &data, &format, None, None, None, None, false,
+                                    crate::extraction::image_kind::ImageClassifyInput {
+                                        bytes: &data,
+                                        format: &format,
+                                        width: None,
+                                        height: None,
+                                        colorspace: None,
+                                        bits_per_component: None,
+                                        is_mask: false,
+                                    },
                                 );
 
                                 let image = crate::types::ExtractedImage {
@@ -487,7 +479,6 @@ impl EpubExtractor {
                                     cluster_id: None,
                                     caption: None,
                                     qr_codes: None,
-                                    data_base64: None,
                                 };
                                 builder.push_image(description.as_deref(), image, None, None);
                             } else {
@@ -547,17 +538,7 @@ impl EpubExtractor {
         doc.processing_warnings.extend(warnings);
 
         if all_converted_successfully && !pre_rendered_fragments.is_empty() {
-            let mut combined = pre_rendered_fragments.join("\n\n");
-            // html-to-markdown-rs serialises each <math> element into a comment
-            // next to its rendered text; the HTML extractor strips the same
-            // comment once the equation is recovered as LaTeX.
-            combined = super::html::MATHML_COMMENT_RE.replace_all(&combined, "").into_owned();
-
-            combined = combined
-                .lines()
-                .map(|line| line.trim_end())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut combined = join_fragments_trimming_line_ends(pre_rendered_fragments);
             let trimmed_len = combined.trim_end().len();
             if trimmed_len > 0 {
                 combined.truncate(trimmed_len);
@@ -566,8 +547,9 @@ impl EpubExtractor {
 
             doc.pre_rendered_content = Some(combined);
             // Deliberately not `OutputFormat::DocTags => "doctags"`: `combined` came from
-            // `convert_html_to_markdown_with_metadata`, which has no DocTags mode and falls
-            // back to Markdown-flavored text for it (`extraction::html::converter::map_output_format`).
+            // `convert_html_to_markdown_with_metadata` (`convert_html_to_markdown_text` for Markdown
+            // with MathML), which has no DocTags mode and falls back to Markdown-flavored text for it
+            // (`extraction::html::converter::map_output_format`).
             // Tagging that text "doctags" would make `derive_extraction_result`'s DocTags arm
             // take it verbatim instead of rendering the (correctly structured) element tree
             // via `render_doctags`. Falling through to "plain" here is intentional: it makes
@@ -582,6 +564,36 @@ impl EpubExtractor {
 
         Some(doc)
     }
+}
+
+/// The fragments joined by blank lines with each line's trailing whitespace dropped, written once
+/// into one buffer while the fragments are freed as they are copied. Line ends are written as `\n`.
+#[cfg(feature = "office")]
+fn join_fragments_trimming_line_ends(fragments: Vec<String>) -> String {
+    let mut combined = String::with_capacity(fragments.iter().map(|fragment| fragment.len() + 2).sum());
+    // Whitespace seen since the last non-blank character of the line: written only if text follows.
+    let mut pending = String::new();
+    let mut write = |piece: &str, combined: &mut String| {
+        for ch in piece.chars() {
+            if ch == '\n' {
+                pending.clear();
+                combined.push('\n');
+            } else if ch.is_whitespace() {
+                pending.push(ch);
+            } else {
+                combined.push_str(&pending);
+                pending.clear();
+                combined.push(ch);
+            }
+        }
+    };
+    for (index, fragment) in fragments.into_iter().enumerate() {
+        if index > 0 {
+            write("\n\n", &mut combined);
+        }
+        write(&fragment, &mut combined);
+    }
+    combined
 }
 
 /// `ProcessingWarning::source` for every warning this module emits.
@@ -700,6 +712,103 @@ impl Plugin for EpubExtractor {
 }
 
 #[cfg(feature = "office")]
+fn extract_epub_sync(content: &[u8], mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+    tracing::debug!(format = "epub", size_bytes = content.len(), "extraction starting");
+    let mut budget = SecurityBudget::from_config(config);
+    let cursor = Cursor::new(content);
+
+    let mut archive = ZipArchive::new(cursor).map_err(|e| crate::XbergError::Parsing {
+        message: format!("Failed to open EPUB as ZIP: {}", e),
+        source: None,
+    })?;
+
+    let security_limits = config.security_limits.clone().unwrap_or_default();
+    ZipBombValidator::new(security_limits.clone())
+        .validate(&mut archive)
+        .map_err(|e| crate::XbergError::validation(e.to_string()))?;
+
+    let container_xml = read_file_from_zip(&mut archive, "META-INF/container.xml")?;
+    let opf_path = parse_container_xml(&container_xml)?;
+
+    let manifest_dir = if let Some(last_slash) = opf_path.rfind('/') {
+        opf_path[..last_slash].to_string()
+    } else {
+        String::new()
+    };
+
+    let opf_xml = read_file_from_zip(&mut archive, &opf_path)?;
+    let (package, mut processing_warnings) = parse_opf(&opf_xml, &manifest_dir, &mut budget)?;
+    let additional_metadata = build_additional_metadata(&package.metadata);
+    let epub_format_metadata = FormatMetadata::Epub(EpubMetadata {
+        coverage: package.metadata.coverage.clone(),
+        dc_format: package.metadata.format.clone(),
+        relation: package.metadata.relation.clone(),
+        source: package.metadata.source.clone(),
+        dc_type: package.metadata.dc_type.clone(),
+        cover_image: package.metadata.cover_image_href.clone(),
+    });
+
+    let mut encrypted_members = std::collections::BTreeSet::new();
+    if archive.index_for_name("META-INF/encryption.xml").is_some() {
+        match read_file_from_zip(&mut archive, "META-INF/encryption.xml") {
+            Ok(xml) => encrypted_members = parse_encrypted_members(&xml),
+            Err(error) => processing_warnings.push(ProcessingWarning {
+                source: Cow::Borrowed(EPUB_WARNING_SOURCE),
+                message: Cow::Owned(format!(
+                    "META-INF/encryption.xml could not be read ({}); encrypted members are not detected",
+                    error
+                )),
+            }),
+        }
+    }
+    let (mut spine_documents, mut body_warnings) =
+        content::read_body_documents(&mut archive, &package, &encrypted_members, &security_limits)?;
+    processing_warnings.append(&mut body_warnings);
+
+    let metadata_map: AHashMap<Cow<'static, str>, serde_json::Value> = additional_metadata
+        .into_iter()
+        .map(|(k, v)| (Cow::Owned(k), v))
+        .collect();
+
+    let cover_image_path = package.metadata.cover_image_href.as_deref();
+    let mut doc = EpubExtractor::build_internal_document(
+        &mut archive,
+        &mut spine_documents,
+        cover_image_path,
+        &mut budget,
+        config,
+    )
+    .unwrap_or_else(|| InternalDocumentBuilder::new("epub").build());
+    doc.mime_type = mime_type.to_string();
+    doc.processing_warnings.extend(processing_warnings);
+
+    let output_format = doc.metadata.output_format.take();
+    let creators = package.metadata.creators;
+    let subjects = package.metadata.subjects;
+    doc.metadata = Metadata {
+        title: package.metadata.title,
+        authors: (!creators.is_empty()).then_some(creators),
+        keywords: (!subjects.is_empty()).then_some(subjects),
+        language: package.metadata.language,
+        created_at: package.metadata.date,
+        format: Some(epub_format_metadata),
+        additional: metadata_map,
+        output_format,
+        ..Default::default()
+    };
+    if config.runs_ocr_on_embedded_images() && !doc.images.is_empty() {
+        doc.pre_rendered_content = None;
+        doc.metadata.output_format = None;
+    }
+
+    tracing::debug!(
+        element_count = doc.elements.len(),
+        format = "epub",
+        "extraction complete"
+    );
+    Ok(doc)
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl InternalDocumentExtractor for EpubExtractor {
@@ -719,91 +828,26 @@ impl InternalDocumentExtractor for EpubExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        tracing::debug!(format = "epub", size_bytes = content.len(), "extraction starting");
-        let mut budget = SecurityBudget::from_config(config);
-        let cursor = Cursor::new(content.to_vec());
+        crate::core::io::extract_bytes_offloaded(content, mime_type, config, extract_epub_sync).await
+    }
 
-        let mut archive = ZipArchive::new(cursor).map_err(|e| crate::XbergError::Parsing {
-            message: format!("Failed to open EPUB as ZIP: {}", e),
-            source: None,
-        })?;
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_shared_offloaded(content, mime_type, config, extract_epub_sync).await
+    }
 
-        let security_limits = config.security_limits.clone().unwrap_or_default();
-        ZipBombValidator::new(security_limits.clone())
-            .validate(&mut archive)
-            .map_err(|e| crate::XbergError::validation(e.to_string()))?;
-
-        let container_xml = read_file_from_zip(&mut archive, "META-INF/container.xml")?;
-        let opf_path = parse_container_xml(&container_xml)?;
-
-        let manifest_dir = if let Some(last_slash) = opf_path.rfind('/') {
-            opf_path[..last_slash].to_string()
-        } else {
-            String::new()
-        };
-
-        let opf_xml = read_file_from_zip(&mut archive, &opf_path)?;
-        let (package, mut processing_warnings) = parse_opf(&opf_xml, &manifest_dir, &mut budget)?;
-        let additional_metadata = build_additional_metadata(&package.metadata);
-        let epub_format_metadata = FormatMetadata::Epub(EpubMetadata {
-            coverage: package.metadata.coverage.clone(),
-            dc_format: package.metadata.format.clone(),
-            relation: package.metadata.relation.clone(),
-            source: package.metadata.source.clone(),
-            dc_type: package.metadata.dc_type.clone(),
-            cover_image: package.metadata.cover_image_href.clone(),
-        });
-
-        let mut encrypted_members = std::collections::BTreeSet::new();
-        if archive.index_for_name("META-INF/encryption.xml").is_some() {
-            match read_file_from_zip(&mut archive, "META-INF/encryption.xml") {
-                Ok(xml) => encrypted_members = parse_encrypted_members(&xml),
-                Err(error) => processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed(EPUB_WARNING_SOURCE),
-                    message: Cow::Owned(format!(
-                        "META-INF/encryption.xml could not be read ({}); encrypted members are not detected",
-                        error
-                    )),
-                }),
-            }
-        }
-        let (spine_documents, mut body_warnings) =
-            content::read_body_documents(&mut archive, &package, &encrypted_members, &security_limits)?;
-        processing_warnings.append(&mut body_warnings);
-
-        let metadata_map: AHashMap<Cow<'static, str>, serde_json::Value> = additional_metadata
-            .into_iter()
-            .map(|(k, v)| (Cow::Owned(k), v))
-            .collect();
-
-        let cover_image_path = package.metadata.cover_image_href.as_deref();
-        let mut doc =
-            Self::build_internal_document(&mut archive, &spine_documents, cover_image_path, &mut budget, config)
-                .unwrap_or_else(|| InternalDocumentBuilder::new("epub").build());
-        doc.mime_type = mime_type.to_string();
-        doc.processing_warnings.extend(processing_warnings);
-
-        let output_format = doc.metadata.output_format.take();
-        let creators = package.metadata.creators;
-        let subjects = package.metadata.subjects;
-        doc.metadata = Metadata {
-            title: package.metadata.title,
-            authors: (!creators.is_empty()).then_some(creators),
-            keywords: (!subjects.is_empty()).then_some(subjects),
-            language: package.metadata.language,
-            created_at: package.metadata.date,
-            format: Some(epub_format_metadata),
-            additional: metadata_map,
-            output_format,
-            ..Default::default()
-        };
-
-        tracing::debug!(
-            element_count = doc.elements.len(),
-            format = "epub",
-            "extraction complete"
-        );
-        Ok(doc)
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    async fn extract_path(
+        &self,
+        path: &std::path::Path,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_path_blocking(path, mime_type, config, extract_epub_sync).await
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -820,124 +864,4 @@ impl InternalDocumentExtractor for EpubExtractor {
 }
 
 #[cfg(all(test, feature = "office"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_epub_extractor_plugin_interface() {
-        let extractor = EpubExtractor::new();
-        assert_eq!(extractor.name(), "epub-extractor");
-        assert_eq!(extractor.version(), env!("CARGO_PKG_VERSION"));
-        assert_eq!(extractor.priority(), 60);
-        assert!(!extractor.supported_mime_types().is_empty());
-    }
-
-    #[test]
-    fn test_epub_extractor_default() {
-        let extractor = EpubExtractor;
-        assert_eq!(extractor.name(), "epub-extractor");
-    }
-
-    #[tokio::test]
-    async fn test_epub_extractor_initialize_shutdown() {
-        let extractor = EpubExtractor::new();
-        assert!(extractor.initialize().is_ok());
-        assert!(extractor.shutdown().is_ok());
-    }
-
-    #[test]
-    fn test_epub_extractor_supported_mime_types() {
-        let extractor = EpubExtractor::new();
-        let supported = extractor.supported_mime_types();
-        assert!(supported.contains(&"application/epub+zip"));
-        assert!(supported.contains(&"application/x-epub+zip"));
-        assert!(supported.contains(&"application/vnd.epub+zip"));
-    }
-
-    #[test]
-    fn should_detect_cover_asset_already_rendered_by_spine() {
-        let documents = vec![content::EpubSpineDocument {
-            file_path: "OEBPS/text/cover.xhtml".to_string(),
-            xhtml: r#"<html><body><img src="../images/cover.jpg" alt="Cover"/></body></html>"#.to_string(),
-        }];
-
-        assert!(EpubExtractor::spine_references_asset(
-            &documents,
-            "OEBPS/images/cover.jpg"
-        ));
-        assert!(!EpubExtractor::spine_references_asset(
-            &documents,
-            "OEBPS/images/other.jpg"
-        ));
-    }
-
-    #[test]
-    fn test_epub_full_dublin_core_metadata() {
-        let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>Test Book</dc:title>
-    <dc:creator>Test Author</dc:creator>
-    <dc:language>en</dc:language>
-    <dc:coverage>Worldwide</dc:coverage>
-    <dc:format>application/epub+zip</dc:format>
-    <dc:relation>http://example.com/related</dc:relation>
-    <dc:source>Original Manuscript</dc:source>
-    <dc:type>Text</dc:type>
-    <dc:publisher>Test Publisher</dc:publisher>
-    <dc:description>A test book</dc:description>
-    <dc:rights>CC BY 4.0</dc:rights>
-    <meta name="cover" content="cover-img"/>
-  </metadata>
-  <manifest>
-    <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>
-    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
-  </manifest>
-  <spine>
-    <itemref idref="ch1"/>
-  </spine>
-</package>"#;
-
-        let mut budget = crate::extractors::security::SecurityBudget::with_defaults();
-        let (package, _warnings) = metadata::parse_opf(opf, "", &mut budget).expect("Metadata parse failed");
-        let epub_meta = &package.metadata;
-        assert_eq!(epub_meta.title, Some("Test Book".to_string()));
-        assert_eq!(epub_meta.coverage, Some("Worldwide".to_string()));
-        assert_eq!(epub_meta.format, Some("application/epub+zip".to_string()));
-        assert_eq!(epub_meta.relation, Some("http://example.com/related".to_string()));
-        assert_eq!(epub_meta.source, Some("Original Manuscript".to_string()));
-        assert_eq!(epub_meta.dc_type, Some("Text".to_string()));
-        assert_eq!(epub_meta.cover_image_href, Some("images/cover.jpg".to_string()));
-
-        let format_meta = FormatMetadata::Epub(EpubMetadata {
-            coverage: epub_meta.coverage.clone(),
-            dc_format: epub_meta.format.clone(),
-            relation: epub_meta.relation.clone(),
-            source: epub_meta.source.clone(),
-            dc_type: epub_meta.dc_type.clone(),
-            cover_image: epub_meta.cover_image_href.clone(),
-        });
-        match &format_meta {
-            FormatMetadata::Epub(em) => {
-                assert_eq!(em.coverage.as_deref(), Some("Worldwide"));
-                assert_eq!(em.dc_format.as_deref(), Some("application/epub+zip"));
-                assert_eq!(em.relation.as_deref(), Some("http://example.com/related"));
-                assert_eq!(em.source.as_deref(), Some("Original Manuscript"));
-                assert_eq!(em.dc_type.as_deref(), Some("Text"));
-                assert_eq!(em.cover_image.as_deref(), Some("images/cover.jpg"));
-            }
-            _ => panic!("Expected FormatMetadata::Epub variant"),
-        }
-
-        let additional = metadata::build_additional_metadata(epub_meta);
-        assert!(additional.contains_key("publisher"));
-        assert!(additional.contains_key("description"));
-        assert!(additional.contains_key("rights"));
-        assert!(!additional.contains_key("coverage"));
-        assert!(!additional.contains_key("format"));
-        assert!(!additional.contains_key("relation"));
-        assert!(!additional.contains_key("source"));
-        assert!(!additional.contains_key("type"));
-        assert!(!additional.contains_key("cover_image"));
-    }
-}
+mod tests;

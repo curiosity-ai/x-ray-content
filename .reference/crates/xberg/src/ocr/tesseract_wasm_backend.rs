@@ -12,18 +12,19 @@
 //!
 //! Without either, this backend returns a `MissingDependency` error explaining
 //! how to provide tessdata.
+//!
+//! WebAssembly stays on `tessdata_fast`: the bundled model is never used for an
+//! `OcrConfig::tessdata_model` of `best`, which needs caller-supplied bytes.
 
 use crate::Result;
-use crate::core::config::OcrConfig;
+use crate::core::config::{OcrConfig, TessdataModel};
 use crate::plugins::{OcrBackend, OcrBackendType, Plugin};
-use crate::types::{ExtractedDocument, FormatMetadata, Metadata, OcrMetadata};
+use crate::types::{ExtractedDocument, FormatMetadata, Metadata, OcrElement, OcrMetadata};
 use async_trait::async_trait;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Mutex;
-use xberg_tesseract::{Pix, TessMonitor, TessPageSegMode, TesseractAPI};
+use xberg_tesseract::{Pix, TessMonitor, TessPageSegMode, TesseractAPI, WordData};
 
 /// Default OCR engine mode: LSTM only (mode 1). Matches the `OEM_LSTM_ONLY`
 /// constant from Tesseract's `tesseract/publictypes.h`. LSTM is the only
@@ -54,40 +55,29 @@ const MAX_WASM_OCR_DECODE_ALLOCATION_BYTES: u64 = 128 * 1024 * 1024;
 
 /// WASM-compatible Tesseract OCR backend.
 #[cfg_attr(alef, alef(skip))]
-pub struct TesseractWasmBackend {
-    /// Process-local tessdata cache, keyed by language code.
-    tessdata_cache: Mutex<HashMap<String, Vec<u8>>>,
-}
+pub struct TesseractWasmBackend;
 
 impl TesseractWasmBackend {
     /// Create a new Tesseract WASM backend.
     pub(crate) fn new() -> Result<Self> {
-        Ok(Self {
-            tessdata_cache: Mutex::new(HashMap::new()),
-        })
+        Ok(Self)
     }
 
-    /// Resolve tessdata bytes for a language, consulting the cache, the
-    /// supplied OcrConfig, and the optional bundled-eng compile-time blob.
-    fn resolve_tessdata(&self, language: &str, config: &OcrConfig) -> Result<Vec<u8>> {
-        if let Ok(cache) = self.tessdata_cache.lock()
-            && let Some(cached) = cache.get(language)
-        {
-            return Ok(cached.clone());
-        }
-
+    /// Resolve tessdata bytes for a language: the bytes the caller supplied in the `OcrConfig`,
+    /// else the compile-time bundled English model. Both are borrowed, so a model of several
+    /// megabytes is never copied per request.
+    fn resolve_tessdata<'a>(&self, language: &str, config: &'a OcrConfig) -> Result<Cow<'a, [u8]>> {
         if let Some(ref user_supplied) = config.tessdata_bytes
             && let Some(bytes) = user_supplied.get(language)
         {
-            self.cache_tessdata(language, bytes.clone());
-            return Ok(bytes.clone());
+            return Ok(Cow::Borrowed(bytes.as_ref()));
         }
 
+        require_bundled_model(config)?;
         if language == "eng"
             && let Some(bundled) = bundled_eng_traineddata()
         {
-            self.cache_tessdata(language, bundled.to_vec());
-            return Ok(bundled.to_vec());
+            return Ok(Cow::Borrowed(bundled));
         }
 
         Err(crate::XbergError::MissingDependency(format!(
@@ -95,12 +85,6 @@ impl TesseractWasmBackend {
              Provide bytes via OcrConfig::tessdata_bytes, or build with the \
              'bundle-tessdata-eng' feature for English."
         )))
-    }
-
-    fn cache_tessdata(&self, language: &str, bytes: Vec<u8>) {
-        if let Ok(mut cache) = self.tessdata_cache.lock() {
-            cache.insert(language.to_string(), bytes);
-        }
     }
 }
 
@@ -122,8 +106,8 @@ impl Plugin for TesseractWasmBackend {
     }
 }
 
-/// Inherits the `RequiresUpright` default for `page_orientation_handling` — unmeasured, not validated (#657).
-/// The native `TesseractBackend` declares `SelfCorrecting`, but that was measured on the native build, not this one.
+/// Inherits the `RequiresUpright` default for `page_orientation_handling`, the same value the native
+/// `TesseractBackend` declares (#2172).
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl OcrBackend for TesseractWasmBackend {
@@ -147,63 +131,14 @@ impl OcrBackend for TesseractWasmBackend {
             );
         }
         let tessdata = self.resolve_tessdata(&language, config)?;
-
-        let img = decode_wasm_ocr_image(image_bytes)?;
-        let rgb = img.into_rgb8();
-        let (width, height) = rgb.dimensions();
-        let pix = Pix::from_raw_rgb(rgb.as_raw(), width, height).map_err(|e| crate::XbergError::Ocr {
-            message: format!("Failed to create Leptonica Pix from image: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-        drop(rgb);
-        let pix = match resolve_preprocessing(config) {
-            Some(preprocessing) => crate::ocr::preprocessing::preprocess_pix(pix, preprocessing).map_err(|error| {
-                crate::XbergError::Ocr {
-                    message: format!("Failed to preprocess image for OCR: {error}"),
-                    source: Some(Box::new(error)),
-                }
-            })?,
-            None => pix,
-        };
-
-        let api = TesseractAPI::new().map_err(|e| crate::XbergError::Ocr {
-            message: format!("Failed to create Tesseract API handle: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-
-        api.init_5(&tessdata, tessdata.len() as i32, &language, OEM_LSTM_ONLY, &[])
-            .map_err(|e| crate::XbergError::Ocr {
-                message: format!("Failed to init Tesseract with bundled tessdata: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-
+        let pix = prepare_ocr_pix(image_bytes, config)?;
         let psm_mode = resolve_psm(config);
-        api.set_page_seg_mode(psm_mode).map_err(|e| crate::XbergError::Ocr {
-            message: format!("Failed to set Tesseract page segmentation mode: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-
-        api.set_image_2(pix.as_ptr()).map_err(|e| crate::XbergError::Ocr {
-            message: format!("Failed to set image on Tesseract API: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-
-        let monitor = TessMonitor::new();
-        monitor
-            .set_deadline(RECOGNITION_DEADLINE_MS)
-            .map_err(|e| crate::XbergError::Ocr {
-                message: format!("Failed to configure Tesseract recognition deadline: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-        api.recognize_with_monitor(&monitor)
-            .map_err(|e| crate::XbergError::Ocr {
-                message: format!("Tesseract recognition failed or exceeded its deadline: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-        let text = api.get_utf8_text().map_err(|e| crate::XbergError::Ocr {
-            message: format!("Failed to read Tesseract text output: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        let include_elements = config
+            .element_config
+            .as_ref()
+            .is_some_and(|options| options.include_elements);
+        let recognition = run_tesseract_recognition(&tessdata, &language, psm_mode, &pix, include_elements)?;
+        let ocr_elements = select_output_ocr_elements(recognition.words, config);
 
         let metadata = Metadata {
             format: Some(FormatMetadata::Ocr(OcrMetadata {
@@ -218,9 +153,10 @@ impl OcrBackend for TesseractWasmBackend {
         };
 
         Ok(ExtractedDocument {
-            content: text,
+            content: recognition.text,
             mime_type: Cow::Borrowed("text/plain"),
             metadata,
+            ocr_elements,
             ..Default::default()
         })
     }
@@ -238,14 +174,30 @@ impl OcrBackend for TesseractWasmBackend {
         OcrBackendType::Tesseract
     }
 
-    /// The WASM Tesseract backend reports no page-level confidence.
-    fn confidence_semantics(&self) -> crate::plugins::ConfidenceSemantics {
-        crate::plugins::ConfidenceSemantics::None
+    fn capabilities(&self) -> crate::plugins::OcrCapabilities {
+        crate::plugins::OcrCapabilities {
+            // The WASM Tesseract backend reports no page-level confidence.
+            confidence_semantics: crate::plugins::ConfidenceSemantics::None,
+            ..Default::default()
+        }
     }
 
-    // Rotation handling has not been measured for this backend; it stays on the trait's
-    // `RequiresUpright` default rather than inheriting the native Tesseract backend's measured
-    // `SelfCorrecting` value.
+    // Rotation handling stays on the trait's `RequiresUpright` default, matching the native backend. ~keep
+}
+
+/// Refuse the bundled `tessdata_fast` English model for a `tessdata_best` request.
+///
+/// WebAssembly does not bundle or download `tessdata_best`; a caller who wants it supplies the
+/// bytes through `OcrConfig::tessdata_bytes`.
+fn require_bundled_model(config: &OcrConfig) -> Result<()> {
+    if config.effective_tessdata_model() == TessdataModel::Fast {
+        return Ok(());
+    }
+    Err(crate::XbergError::MissingDependency(format!(
+        "tessdata_model '{}' is not bundled on WebAssembly, which ships only tessdata_fast English. \
+         Provide the model bytes via OcrConfig::tessdata_bytes, or use tessdata_model 'fast'.",
+        config.effective_tessdata_model()
+    )))
 }
 
 /// Returns the compile-time-bundled English tessdata when the
@@ -293,6 +245,110 @@ fn decode_wasm_ocr_image(image_bytes: &[u8]) -> Result<image::DynamicImage> {
     let mut reader = image::ImageReader::with_format(Cursor::new(image_bytes), format);
     reader.limits(limits);
     reader.decode().map_err(wasm_ocr_image_error)
+}
+
+/// Decodes `image_bytes` into a Leptonica [`Pix`] and applies the configured
+/// preprocessing, if any. Split out of [`TesseractWasmBackend::process_image`]
+/// purely to shorten that method.
+fn prepare_ocr_pix(image_bytes: &[u8], config: &OcrConfig) -> Result<Pix> {
+    let img = decode_wasm_ocr_image(image_bytes)?;
+    let rgb = img.into_rgb8();
+    let (width, height) = rgb.dimensions();
+    let pix = Pix::from_raw_rgb(rgb.as_raw(), width, height).map_err(|e| crate::XbergError::Ocr {
+        message: format!("Failed to create Leptonica Pix from image: {e}"),
+        source: Some(Box::new(e)),
+    })?;
+    drop(rgb);
+    match resolve_preprocessing(config) {
+        Some(preprocessing) => {
+            crate::ocr::preprocessing::preprocess_pix(pix, preprocessing).map_err(|error| crate::XbergError::Ocr {
+                message: format!("Failed to preprocess image for OCR: {error}"),
+                source: Some(Box::new(error)),
+            })
+        }
+        None => Ok(pix),
+    }
+}
+
+struct WasmRecognition {
+    text: String,
+    words: Option<Vec<WordData>>,
+}
+
+/// Runs recognition and optionally reads the recognized words and their geometry. ~keep
+fn run_tesseract_recognition(
+    tessdata: &[u8],
+    language: &str,
+    psm_mode: TessPageSegMode,
+    pix: &Pix,
+    include_elements: bool,
+) -> Result<WasmRecognition> {
+    let api = TesseractAPI::new().map_err(|e| crate::XbergError::Ocr {
+        message: format!("Failed to create Tesseract API handle: {e}"),
+        source: Some(Box::new(e)),
+    })?;
+
+    api.init_5(tessdata, tessdata.len() as i32, language, OEM_LSTM_ONLY, &[])
+        .map_err(|e| crate::XbergError::Ocr {
+            message: format!("Failed to init Tesseract with bundled tessdata: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+
+    api.set_page_seg_mode(psm_mode).map_err(|e| crate::XbergError::Ocr {
+        message: format!("Failed to set Tesseract page segmentation mode: {e}"),
+        source: Some(Box::new(e)),
+    })?;
+
+    api.set_image_2(pix.as_ptr()).map_err(|e| crate::XbergError::Ocr {
+        message: format!("Failed to set image on Tesseract API: {e}"),
+        source: Some(Box::new(e)),
+    })?;
+
+    let monitor = TessMonitor::new();
+    monitor
+        .set_deadline(RECOGNITION_DEADLINE_MS)
+        .map_err(|e| crate::XbergError::Ocr {
+            message: format!("Failed to configure Tesseract recognition deadline: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+    api.recognize_with_monitor(&monitor)
+        .map_err(|e| crate::XbergError::Ocr {
+            message: format!("Tesseract recognition failed or exceeded its deadline: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+    let text = api.get_utf8_text().map_err(|e| crate::XbergError::Ocr {
+        message: format!("Failed to read Tesseract text output: {e}"),
+        source: Some(Box::new(e)),
+    })?;
+    let words = include_elements
+        .then(|| {
+            api.get_iterator()
+                .and_then(|iterator| iterator.extract_all_words())
+                .map(|outcome| {
+                    if outcome.skipped > 0 {
+                        tracing::warn!(skipped = outcome.skipped, "WASM Tesseract skipped malformed OCR words");
+                    }
+                    outcome.words
+                })
+        })
+        .transpose()
+        .map_err(|e| crate::XbergError::Ocr {
+            message: format!("Failed to read Tesseract word elements: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+
+    Ok(WasmRecognition { text, words })
+}
+
+fn select_output_ocr_elements(words: Option<Vec<WordData>>, config: &OcrConfig) -> Option<Vec<OcrElement>> {
+    let options = config.element_config.as_ref()?;
+    let elements = words
+        .unwrap_or_default()
+        .iter()
+        .map(|word| crate::ocr::conversion::iterator_word_to_element(word, None, None, 1))
+        .collect::<Vec<_>>();
+    let selected = options.select_elements(&elements);
+    (!selected.is_empty()).then_some(selected)
 }
 
 fn wasm_ocr_decode_limits() -> image::Limits {
@@ -343,6 +399,7 @@ fn wasm_ocr_image_error(error: image::ImageError) -> crate::XbergError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{OcrBoundingGeometry, OcrElementConfig, OcrElementLevel};
 
     /// This is a native-compilable test of the PSM-selection logic only.
     /// `TesseractWasmBackend::process_image` itself drives the WASI-compiled
@@ -359,6 +416,86 @@ mod tests {
 
         assert_eq!(resolve_psm(&config), DEFAULT_WASM_PSM);
         assert_eq!(DEFAULT_WASM_PSM, TessPageSegMode::PSM_SINGLE_BLOCK);
+    }
+
+    #[test]
+    fn should_refuse_the_bundled_fast_model_for_a_best_request() {
+        let best = OcrConfig {
+            tessdata_model: Some(crate::core::config::TessdataModel::Best),
+            ..Default::default()
+        };
+
+        assert!(require_bundled_model(&OcrConfig::default()).is_ok());
+        assert!(matches!(
+            require_bundled_model(&best),
+            Err(crate::XbergError::MissingDependency(message)) if message.contains("tessdata_bytes")
+        ));
+
+        let backend = TesseractWasmBackend::new().unwrap();
+        assert!(matches!(
+            backend.resolve_tessdata("eng", &best),
+            Err(crate::XbergError::MissingDependency(message))
+                if message.contains("tessdata_model 'best' is not bundled on WebAssembly")
+        ));
+    }
+
+    #[test]
+    fn should_use_caller_supplied_bytes_for_a_best_request() {
+        let best = OcrConfig {
+            tessdata_model: Some(crate::core::config::TessdataModel::Best),
+            tessdata_bytes: Some(
+                std::collections::HashMap::from([("eng".to_string(), bytes::Bytes::from_static(&[7_u8; 3]))]).into(),
+            ),
+            ..Default::default()
+        };
+
+        let bytes = TesseractWasmBackend::new()
+            .unwrap()
+            .resolve_tessdata("eng", &best)
+            .unwrap();
+
+        assert_eq!(&*bytes, [7, 7, 7]);
+    }
+
+    #[test]
+    fn should_borrow_caller_supplied_bytes_without_copying() {
+        let config = OcrConfig {
+            tessdata_bytes: Some(
+                std::collections::HashMap::from([("eng".to_string(), bytes::Bytes::from_static(&[7_u8; 3]))]).into(),
+            ),
+            ..Default::default()
+        };
+
+        let bytes = TesseractWasmBackend::new()
+            .unwrap()
+            .resolve_tessdata("eng", &config)
+            .unwrap();
+
+        assert!(matches!(bytes, Cow::Borrowed(_)));
+        assert_eq!(
+            bytes.as_ptr(),
+            config.tessdata_bytes.as_ref().unwrap()["eng"].as_ptr(),
+            "the resolved model must be the caller's buffer, not a copy"
+        );
+    }
+
+    #[test]
+    fn should_not_keep_caller_supplied_best_bytes_for_a_later_request() {
+        let backend = TesseractWasmBackend::new().unwrap();
+        let best = |tessdata_bytes| OcrConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            tessdata_bytes,
+            ..Default::default()
+        };
+
+        let supplied = best(Some(
+            std::collections::HashMap::from([("eng".to_string(), bytes::Bytes::from_static(&[7_u8; 3]))]).into(),
+        ));
+        assert_eq!(&*backend.resolve_tessdata("eng", &supplied).unwrap(), [7, 7, 7]);
+        assert!(matches!(
+            backend.resolve_tessdata("eng", &best(None)),
+            Err(crate::XbergError::MissingDependency(_))
+        ));
     }
 
     #[test]
@@ -457,5 +594,50 @@ mod tests {
         };
 
         assert_eq!(resolve_psm(&config), DEFAULT_WASM_PSM);
+    }
+
+    #[test]
+    fn should_return_selected_word_elements_with_geometry_and_confidence() {
+        let config = OcrConfig {
+            element_config: Some(OcrElementConfig {
+                include_elements: true,
+                min_level: OcrElementLevel::Word,
+                min_confidence: 0.8,
+                build_hierarchy: false,
+            }),
+            ..Default::default()
+        };
+        let words = vec![
+            WordData {
+                text: "Hello".to_string(),
+                left: 12,
+                top: 8,
+                right: 42,
+                bottom: 24,
+                confidence: 95.0,
+                ..Default::default()
+            },
+            WordData {
+                text: "noise".to_string(),
+                confidence: 40.0,
+                ..Default::default()
+            },
+        ];
+
+        let elements = select_output_ocr_elements(Some(words), &config).expect("word element");
+
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].text, "Hello");
+        assert_eq!(elements[0].level, OcrElementLevel::Word);
+        assert_eq!(elements[0].confidence.recognition, 0.95);
+        assert_eq!(
+            elements[0].geometry,
+            OcrBoundingGeometry::Rectangle {
+                left: 12,
+                top: 8,
+                width: 30,
+                height: 16,
+            }
+        );
     }
 }

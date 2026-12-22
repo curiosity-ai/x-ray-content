@@ -32,6 +32,7 @@ hero:
 ---
 
 import { Card, CardGrid, LinkCard, Tabs, TabItem } from "@astrojs/starlight/components";
+import Sponsors from "@xberg-io/docs-theme/components/Sponsors.astro";
 
 ## Why Xberg
 
@@ -44,7 +45,7 @@ import { Card, CardGrid, LinkCard, Tabs, TabItem } from "@astrojs/starlight/comp
         Native-Rust extraction and PDF-to-Markdown, benchmarked against Docling, MinerU, Unstructured,
         and more on both quality and speed. [See the benchmarks](https://xberg.io/benchmarks).
     </Card>
-    <Card title="Any document type — 107 formats" icon="document">
+    <Card title="Any document type — 116 formats" icon="document">
         PDFs, Office files, images, email, e-books, and academic papers all come out as clean Markdown or
         one of five other formats, with no per-format setup.
     </Card>
@@ -64,7 +65,7 @@ import { Card, CardGrid, LinkCard, Tabs, TabItem } from "@astrojs/starlight/comp
         Pull entities and JSON that matches your schema straight from any document, using a local or
         hosted LLM — no prompt engineering.
     </Card>
-    <Card title="Understand code across 371 languages" icon="setting">
+    <Card title="Understand code across 426 languages" icon="setting">
         Extract functions, classes, imports, and symbols from source, then turn any content into
         embeddings for search and RAG.
     </Card>
@@ -84,7 +85,7 @@ import { Card, CardGrid, LinkCard, Tabs, TabItem } from "@astrojs/starlight/comp
 | **TypeScript / Node**   | `npm install @xberg-io/xberg`                      | [API Reference](/reference/api-typescript/)      |
 | **WebAssembly**         | `npm install @xberg-io/xberg-wasm`                 | [API Reference](/reference/api-wasm/)            |
 | **Rust**                | `cargo add xberg`                                  | [API Reference](/reference/api-rust/)            |
-| **Go**                  | `go get github.com/xberg-io/xberg/packages/go`     | [API Reference](/reference/api-go/)              |
+| **Go**                  | `go get github.com/xberg-io/xberg/packages/go/v2`  | [API Reference](/reference/api-go/)              |
 | **Java / Kotlin JVM**   | Maven Central `io.xberg:xberg`                     | [API Reference](/reference/api-java/)            |
 | **Kotlin (Android)**    | Maven Central `io.xberg:xberg-android`             | [API Reference](/reference/api-kotlin-android/)  |
 | **C#**                  | `dotnet add package XbergIo.Xberg`                 | [API Reference](/reference/api-csharp/)          |
@@ -148,9 +149,9 @@ println!("{}", output.results[0].content);
 ## Part of Xberg.io
 
 <CardGrid>
-    <LinkCard title="Xberg" href="https://github.com/xberg-io/xberg" description="Open-source content intelligence for 107 formats, with OCR, transcription, and code intelligence." />
-    <LinkCard title="Xberg Pro" href="https://xberg.io" description="Self-hosted content intelligence in a single container." />
-    <LinkCard title="Xberg Enterprise" href="https://xberg.io" description="Distributed content intelligence on Kubernetes with governance and support." />
+    <LinkCard title="Xberg" href="https://github.com/xberg-io/xberg" description="Open-source content intelligence for 116 formats, with OCR, transcription, and code intelligence." />
+    <LinkCard title="Xberg Pro" href="https://pro.xberg.io" description="Self-hosted content intelligence in a single container." />
+    <LinkCard title="Xberg Enterprise" href="https://pro.xberg.io" description="Distributed content intelligence on Kubernetes with governance and support." />
     <LinkCard title="crawlberg" href="https://github.com/xberg-io/crawlberg" description="Web crawling and scraping with HTML→Markdown and headless-Chrome fallback." />
     <LinkCard title="html-to-markdown" href="https://github.com/xberg-io/html-to-markdown" description="Fast, lossless HTML→Markdown engine." />
     <LinkCard title="liter-llm" href="https://github.com/xberg-io/liter-llm" description="Universal LLM API client with native bindings for 14 languages and 165 providers." />
@@ -175,3 +176,5 @@ println!("{}", output.results[0].content);
 - **Community chat** — [Join the Discord](https://discord.gg/xt9WY3GnKR)
 - **Reddit** — [Join r/xberg](https://www.reddit.com/r/xberg/)
 - **Contributing** — [Read the contributor guide](/contributing/)
+
+<Sponsors variant="homepage" product="Xberg" />

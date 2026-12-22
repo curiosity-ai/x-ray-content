@@ -1,6 +1,8 @@
 # Build artifacts
 target/
 build/
+!mise-tasks/integrations/build/
+!mise-tasks/integrations/ci/build/
 dist/
 .polylint/
 # Ad-hoc PDF/image debug binaries
@@ -37,7 +39,7 @@ rust_out
 *.egg-info/
 __pycache__/
 .venv/
-.mypy_cache/
+.pyrefly_cache/
 .ruff_cache/
 .pytest_cache/
 .hypothesis/
@@ -295,7 +297,6 @@ pkg/
 
 
 # Local dev artifacts
-docs-site/public/demo-dev.html
 docs-site/dist/
 docs-site/.astro/
 demo-loaded.png
@@ -338,6 +339,12 @@ packages/go/.lib/
 packages/csharp/src/Xberg/runtimes/
 packages/java/src/main/resources/natives/
 
+# The generated Kotlin `bundleNotices` Gradle task copies LICENSE and the notice bundle into
+# `src/main/resources/META-INF` at `preBuild`, so an Android build leaves them in the source
+# tree. They are build output: the task recreates them, and committing a 1.9 MB copy per
+# release would freeze it. ~keep
+packages/kotlin-android/src/main/resources/META-INF/
+
 .build/
 
 # basemind code-map index (local tooling)
@@ -354,12 +361,28 @@ poly.local.toml
 **/.alef-cache/
 **/.alef/
 
-# Golden reference sets for the C# port. Generated locally by
-# `dotnet/tools/xberg-reference-gen`, one directory per xberg feature configuration
-# (`--out`), and regenerated rather than committed — they are large, machine-specific
-# in places (pdf_oxide's font cache), and tied to whatever the Rust tree is at.
-/test_documents-goldens-*/
+
+# `Invoke-Pester -CI` enables NUnit output and defaults its path to ./testResults.xml, so any
+# local run with that flag drops an artifact in the repo root.
+testResults.xml
 
 # BEGIN ai-rulez (DO NOT EDIT - managed by ai-rulez)
-.ai-rulez/.generated-manifest.json
+.ai-rulez/.config.local.*
+.opencode/agents/
+.opencode/commands/
+/opencode.json
 # END ai-rulez
+
+# Agent harness output outside the ai-rulez managed block: the machine-local overlay,
+# plugin-root manifests, and presets this repository does not enable.
+**/.ai-rulez/.generated-manifest.local.json
+.ai-rulez/config.local.*
+.ai-rulez/local/
+plugin/.ai-rulez/.generated-manifest.json
+.agents/settings.json
+.claude/settings.json
+.claude/plugins.json
+.codex/commands/
+.codex/plugins.json
+.cursor/
+.github/commands/

@@ -1,7 +1,17 @@
 ---
-description: "REST API server and MCP protocol integration"
-name: api-server-mcp
-priority: critical
+type: Playbook
+title: Api Server Mcp
+description: "Change REST routes, middleware, cache endpoints, server startup or MCP tools."
+paths:
+  - "crates/xberg/src/api/**"
+  - "crates/xberg/src/mcp/**"
+  - "crates/xberg/src/cache/**"
+x-ai-rulez:
+  kind: skill
+  id: api-server-mcp
+  metadata:
+    priority: critical
+    name: api-server-mcp
 ---
 
 # API Server & MCP Protocol
@@ -27,7 +37,7 @@ Registered in `api/router.rs`, all on one `Router`:
 | `GET /cache/stats` | `cache_stats_handler` |
 | `DELETE /cache/clear` | `cache_clear_handler` |
 | `GET /cache/manifest`, `POST /cache/warm` | `cache_manifest_handler`, `cache_warm_handler` |
-| `PUT /process`, `POST /v1/convert/file` | `openweb_external_handler`, `openweb_docling_handler` (`api/openweb.rs`) |
+| `PUT /process`, `POST /v1/convert/file`, `POST /v1/convert/file/async`, `GET /v1/status/poll/{task_id}`, `GET /v1/result/{task_id}` | `openweb_external_handler`, `openweb_docling_handler`, `openweb_docling_async_handler`, `openweb_docling_status_handler`, `openweb_docling_result_handler` (`api/openweb.rs`) |
 | `GET /openapi.json` | `openapi_schema_handler` (feature `api`) |
 | `GET /metrics` | `metrics_handler` (feature `prometheus`) |
 
@@ -36,9 +46,10 @@ There is **no** `POST /extract-url` (URL ingestion is a field on `ExtractInput` 
 
 Middleware, in order: `DefaultBodyLimit::max(limits.max_request_body_bytes)` +
 `RequestBodyLimitLayer` (default 100 MB), CORS, request-id, compression, catch-panic,
-sensitive-header stripping, tracing. CORS is built explicitly as
-`CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)` and warns loudly;
-restrict it with `XBERG_CORS_ORIGINS`.
+sensitive-header stripping, tracing. CORS is denied by default; `XBERG_CORS_ORIGINS` lists
+allowed origins (`*` allows all). `XBERG_API_TOKEN` enables bearer auth (`api/auth.rs`; also accepted as `X-Api-Key`) on every
+route except `/health` and `/ready`; a non-loopback bind without a token is refused unless
+`XBERG_ALLOW_UNAUTHENTICATED` is set.
 
 ## Caching
 
@@ -103,7 +114,7 @@ comment rather than guessing a name.
 1. **Validate uploads** — MIME type, size, magic bytes; never trust the filename.
 2. **Size limits are configurable** — always read `limits.max_request_body_bytes`, never hardcode.
 3. **Errors must be actionable** — include the operation and a remediation hint in `ErrorResponse`.
-4. **CORS is permissive by default** — production deployments must set `XBERG_CORS_ORIGINS`.
+4. **CORS is denied by default** — browser clients must be listed in `XBERG_CORS_ORIGINS`.
 5. **Long work goes to `/extract-async`** — do not block a request thread on a multi-minute extraction.
 
 ### MCP

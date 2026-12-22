@@ -14,6 +14,7 @@ use crate::core::config::ExtractionConfig;
 use crate::extractors::security::ZipBombValidator;
 use crate::plugins::{InternalDocumentExtractor, Plugin};
 use crate::types::ExtractedImage;
+use crate::types::builder::trim_text_and_annotations;
 use crate::types::document_structure::{AnnotationKind, ContentLayer, TextAnnotation};
 use crate::types::internal::InternalDocument;
 use crate::types::internal_builder::InternalDocumentBuilder;
@@ -118,31 +119,11 @@ fn collect_section_formulas<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) ->
     use crate::utils::xml_utils::EntityReader;
     use quick_xml::events::Event;
 
-    // `unhwp` numbers a section by its position in the list it reads, not by the
-    // digits in its name, so the key is the position here too. A package whose
-    // parts are `section0` and `section2` gives positions 0 and 1 on both sides.
-    let mut section_parts: Vec<(usize, String)> = archive
-        .file_names()
-        .filter_map(|name| section_index_of(name).map(|digits| (digits, name.to_string())))
-        .collect();
-    section_parts.sort();
-    let section_parts: Vec<(usize, String)> = section_parts
-        .into_iter()
-        .enumerate()
-        .map(|(position, (_, name))| (position, name))
-        .collect();
-
     let mut per_section: AHashMap<usize, Vec<(usize, String)>> = AHashMap::new();
-    for (section_index, name) in section_parts {
-        let mut xml = String::new();
-        if archive
-            .by_name(&name)
-            .ok()
-            .and_then(|part| part.take(MAX_HWPX_MEMBER_SIZE).read_to_string(&mut xml).ok())
-            .is_none()
-        {
+    for (section_index, name) in section_parts(archive) {
+        let Some(xml) = read_section_xml(archive, &name) else {
             continue;
-        }
+        };
 
         let mut formulas: Vec<(usize, String)> = Vec::new();
         // `EntityReader` resolves `&amp;` and friends into the text it returns. A
@@ -196,6 +177,112 @@ fn collect_section_formulas<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) ->
     per_section
 }
 
+/// The section parts of the archive in order, each with its position.
+///
+/// `unhwp` numbers a section by its position in the list it reads, not by the
+/// digits in its name, so the key is the position here too. A package whose
+/// parts are `section0` and `section2` gives positions 0 and 1 on both sides.
+fn section_parts<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<(usize, String)> {
+    let mut parts: Vec<(usize, String)> = archive
+        .file_names()
+        .filter_map(|name| {
+            let name = name.ok()?;
+            section_index_of(&name).map(|digits| (digits, name.into_owned()))
+        })
+        .collect();
+    parts.sort();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(position, (_, name))| (position, name))
+        .collect()
+}
+
+fn read_section_xml<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Option<String> {
+    let mut xml = String::new();
+    archive
+        .by_name(name)
+        .ok()
+        .and_then(|part| part.take(MAX_HWPX_MEMBER_SIZE).read_to_string(&mut xml).ok())?;
+    Some(xml)
+}
+
+/// The paragraphs of every `<hp:header>` and `<hp:footer>`, one entry each, in document order.
+///
+/// `unhwp` reads a header or footer only into `Section::header`/`footer`, which its
+/// HWPX reader never fills: the `<hp:ctrl>` that holds them is skipped. The text is
+/// read from the section XML here instead.
+fn collect_section_furniture<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<(ContentLayer, Vec<String>)> {
+    use crate::utils::xml_utils::EntityReader;
+    use quick_xml::events::Event;
+
+    let mut found = Vec::new();
+    for (_, name) in section_parts(archive) {
+        let Some(xml) = read_section_xml(archive, &name) else {
+            continue;
+        };
+        let mut reader = EntityReader::from_str(&xml);
+        let mut layer: Option<ContentLayer> = None;
+        let mut in_text = false;
+        // One buffer per open paragraph, so a paragraph nested in a table cell does not run
+        // into the text around it.
+        let mut open_paragraphs: Vec<String> = Vec::new();
+        let mut paragraphs: Vec<String> = Vec::new();
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                    "header" => layer = Some(ContentLayer::Header),
+                    "footer" => layer = Some(ContentLayer::Footer),
+                    "p" if layer.is_some() => {
+                        // The text before a nested paragraph is complete; what follows it is new.
+                        if let Some(outer) = open_paragraphs.last_mut() {
+                            if !outer.trim().is_empty() {
+                                paragraphs.push(outer.trim().to_string());
+                            }
+                            outer.clear();
+                        }
+                        open_paragraphs.push(String::new());
+                    }
+                    "t" if layer.is_some() => in_text = true,
+                    "tab" if in_text => open_paragraphs.last_mut().into_iter().for_each(|p| p.push(' ')),
+                    _ => {}
+                },
+                Ok(Event::Empty(e)) if in_text && local_name(e.name().as_ref()) == "tab" => {
+                    open_paragraphs.last_mut().into_iter().for_each(|p| p.push(' '));
+                }
+                Ok(Event::Text(t)) if in_text => {
+                    if let Some(paragraph) = open_paragraphs.last_mut() {
+                        paragraph.push_str(&std::borrow::Cow::Borrowed(t.as_ref()));
+                    }
+                }
+                Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                    "t" => in_text = false,
+                    "p" if layer.is_some() => {
+                        let text = open_paragraphs.pop().unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            paragraphs.push(text.trim().to_string());
+                        }
+                    }
+                    "header" | "footer" => {
+                        if let Some(layer) = layer
+                            && !paragraphs.is_empty()
+                        {
+                            found.push((layer, std::mem::take(&mut paragraphs)));
+                        }
+                        paragraphs.clear();
+                        layer = None;
+                        open_paragraphs.clear();
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 /// Return the number in a section part's name, so `Contents/section3.xml`
 /// gives `3`.
 ///
@@ -215,10 +302,36 @@ fn local_name(qname: &str) -> &str {
     }
 }
 
+#[cfg(test)]
 fn build_hwpx_internal_document(
     doc: unhwp::model::Document,
     mime_type: &str,
     section_formulas: &AHashMap<usize, Vec<(usize, String)>>,
+) -> InternalDocument {
+    build_hwpx_internal_document_with_furniture(doc, mime_type, section_formulas, &[], None)
+}
+
+/// Whether the content filter lets the header or footer layer through. Without a
+/// filter the layers are kept, as they are not rendered then.
+fn furniture_layer_kept(layer: ContentLayer, filter: Option<&crate::core::config::ContentFilterConfig>) -> bool {
+    filter.is_none_or(|filter| match layer {
+        ContentLayer::Header => filter.include_headers,
+        ContentLayer::Footer => filter.include_footers,
+        _ => true,
+    })
+}
+
+/// Build the document. `scanned_furniture` adds header and footer paragraphs read from the
+/// section XML to those in the parsed model. Each distinct header or footer, as a whole, is
+/// pushed once, so one repeated per section appears once while a repeated paragraph inside
+/// it stays, and a layer the filter drops is not built at
+/// all, which keeps the footnote definitions inside it out of the document.
+fn build_hwpx_internal_document_with_furniture(
+    doc: unhwp::model::Document,
+    mime_type: &str,
+    section_formulas: &AHashMap<usize, Vec<(usize, String)>>,
+    scanned_furniture: &[(ContentLayer, Vec<String>)],
+    filter: Option<&crate::core::config::ContentFilterConfig>,
 ) -> InternalDocument {
     let mut builder = InternalDocumentBuilder::new("hwpx");
     builder.set_mime_type(Cow::Owned(mime_type.to_string()));
@@ -257,6 +370,8 @@ fn build_hwpx_internal_document(
 
     let mut image_index: usize = 0;
     let mut footnote_counter: u32 = 0;
+    let image_resources = ImageResourceLookup::new(&doc.resources);
+    let mut furniture: Vec<(&[unhwp::model::Paragraph], ContentLayer)> = Vec::new();
 
     for section in &doc.sections {
         // Key on the section's own index. `unhwp` drops a section it cannot
@@ -265,22 +380,17 @@ fn build_hwpx_internal_document(
         let mut next_formula = 0usize;
         let mut paragraph_ordinal = 0usize;
         // Section headers/footers (`unhwp::model::Section::header`/`footer`) previously
-        // went unread entirely — only `section.content` was visited (#96). ~keep
-        if let Some(header_paragraphs) = &section.header {
-            push_header_footer_paragraphs(
-                &mut builder,
-                header_paragraphs,
-                ContentLayer::Header,
-                &mut footnote_counter,
-            );
+        // went unread entirely — only `section.content` was visited (#96). They are
+        // pushed after the last section so the text follows the body. ~keep
+        if let Some(header_paragraphs) = &section.header
+            && furniture_layer_kept(ContentLayer::Header, filter)
+        {
+            furniture.push((header_paragraphs, ContentLayer::Header));
         }
-        if let Some(footer_paragraphs) = &section.footer {
-            push_header_footer_paragraphs(
-                &mut builder,
-                footer_paragraphs,
-                ContentLayer::Footer,
-                &mut footnote_counter,
-            );
+        if let Some(footer_paragraphs) = &section.footer
+            && furniture_layer_kept(ContentLayer::Footer, filter)
+        {
+            furniture.push((footer_paragraphs, ContentLayer::Footer));
         }
 
         for block in &section.content {
@@ -309,61 +419,73 @@ fn build_hwpx_internal_document(
 
                     for inline in &p.content {
                         if let unhwp::model::InlineContent::Image(img_ref) = inline {
-                            if let Some(resource) = doc.resources.get(&img_ref.id) {
-                                let image = ExtractedImage {
-                                    data: Bytes::from(resource.data.clone()),
-                                    format: mime_to_format(resource.mime_type.as_deref().unwrap_or("")),
-                                    image_index: image_index as u32,
-                                    page_number: None,
-                                    width: img_ref.width,
-                                    height: img_ref.height,
-                                    colorspace: None,
-                                    bits_per_component: None,
-                                    is_mask: false,
-                                    description: img_ref.alt_text.clone(),
-                                    ocr_result: None,
-                                    bounding_box: None,
-                                    source_path: None,
-                                    image_kind: None,
-                                    kind_confidence: None,
-                                    cluster_id: None,
-                                    caption: None,
-                                    qr_codes: None,
-                                    data_base64: None,
-                                };
-                                builder.push_image(img_ref.alt_text.as_deref(), image, None, None);
-                                image_index += 1;
-                            } else {
-                                // `img_ref.id` names a resource that `doc.resources` never
-                                // received a binary payload for (a missing/unpacked media
-                                // part). A well-formed HWPX package always has a resource
-                                // entry for every image reference it emits, so this only
-                                // fires on a genuinely incomplete document -- and unlike the
-                                // resolved case above, nothing is pushed for it at all: the
-                                // image is silently absent from the output (#171).
-                                builder.add_warning(crate::core::diagnostics::warning(
-                                    HWPX_WARNING_SOURCE,
-                                    format!(
-                                        "Image reference '{}' has no corresponding entry in the document's \
-                                         resources; the image could not be extracted",
-                                        img_ref.id
-                                    ),
-                                ));
-                            }
+                            let resource = match image_resources.get(&img_ref.id) {
+                                ImageResourceMatch::Found(resource) => resource,
+                                ImageResourceMatch::Missing => {
+                                    // `img_ref.id` names a resource that `doc.resources` never
+                                    // received a binary payload for (a missing/unpacked media
+                                    // part). A well-formed HWPX package always has a resource
+                                    // entry for every image reference it emits, so this only
+                                    // fires on a genuinely incomplete document -- and unlike the
+                                    // resolved case above, nothing is pushed for it at all: the
+                                    // image is silently absent from the output (#171). ~keep
+                                    builder.add_warning(crate::core::diagnostics::warning(
+                                        HWPX_WARNING_SOURCE,
+                                        format!(
+                                            "Image reference '{}' has no corresponding entry in the document's \
+                                             resources; the image could not be extracted",
+                                            img_ref.id
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                                ImageResourceMatch::Ambiguous => {
+                                    builder.add_warning(crate::core::diagnostics::warning(
+                                        HWPX_WARNING_SOURCE,
+                                        format!(
+                                            "Image reference '{}' matches multiple resource filenames by stem; \
+                                             image extraction is ambiguous and was skipped",
+                                            img_ref.id
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let image = ExtractedImage {
+                                data: Bytes::from(resource.data.clone()),
+                                format: mime_to_format(resource.mime_type.as_deref().unwrap_or("")),
+                                image_index: image_index as u32,
+                                page_number: None,
+                                width: img_ref.width,
+                                height: img_ref.height,
+                                colorspace: None,
+                                bits_per_component: None,
+                                is_mask: false,
+                                description: img_ref.alt_text.clone(),
+                                ocr_result: None,
+                                bounding_box: None,
+                                source_path: None,
+                                image_kind: None,
+                                kind_confidence: None,
+                                cluster_id: None,
+                                caption: None,
+                                qr_codes: None,
+                            };
+                            builder.push_image(img_ref.alt_text.as_deref(), image, None, None);
+                            image_index += 1;
                         }
                     }
                 }
                 unhwp::model::Block::Table(t) => {
-                    if !t.rows.is_empty() {
-                        let mut cells: Vec<Vec<String>> = Vec::with_capacity(t.rows.len());
-                        for row in &t.rows {
-                            let mut row_cells = Vec::with_capacity(row.cells.len());
-                            for cell in &row.cells {
-                                row_cells.push(cell_plain_text(&mut builder, cell, &mut footnote_counter));
-                            }
-                            cells.push(row_cells);
+                    // `unhwp` keeps a table nested in a cell out of the cell's text, so
+                    // each one is pushed as a table of its own, right after the table
+                    // that holds it, depth first.
+                    for table in t.with_nested_tables() {
+                        if table.rows.is_empty() {
+                            continue;
                         }
-                        push_table(&mut builder, cells, t.has_header);
+                        let cells = table_cell_grid(&mut builder, table, &mut footnote_counter);
+                        push_table(&mut builder, cells, table.has_header);
                     }
                 }
             }
@@ -394,7 +516,64 @@ fn build_hwpx_internal_document(
         }
     }
 
+    // Checked before a header is built, since building records its footnotes.
+    let mut seen: ahash::AHashSet<(bool, Vec<String>)> = ahash::AHashSet::new();
+    for (paragraphs, layer) in furniture {
+        let key: Vec<String> = paragraphs
+            .iter()
+            .map(|p| p.plain_text().trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect();
+        if seen.insert((layer == ContentLayer::Header, key)) {
+            push_header_footer_paragraphs(&mut builder, paragraphs, layer, &mut footnote_counter);
+        }
+    }
+    for (layer, paragraphs) in scanned_furniture {
+        if furniture_layer_kept(*layer, filter) && seen.insert((*layer == ContentLayer::Header, paragraphs.clone())) {
+            for text in paragraphs {
+                let idx = builder.push_paragraph(text, vec![], None, None);
+                builder.set_layer(idx, *layer);
+            }
+        }
+    }
+
     builder.build()
+}
+
+#[derive(Clone, Copy)]
+enum ImageResourceMatch<'a> {
+    Found(&'a unhwp::model::Resource),
+    Missing,
+    Ambiguous,
+}
+
+struct ImageResourceLookup<'a> {
+    resources: &'a std::collections::BTreeMap<String, unhwp::model::Resource>,
+    stems: AHashMap<&'a str, ImageResourceMatch<'a>>,
+}
+
+impl<'a> ImageResourceLookup<'a> {
+    fn new(resources: &'a std::collections::BTreeMap<String, unhwp::model::Resource>) -> Self {
+        let mut stems = AHashMap::with_capacity(resources.len());
+        for (name, resource) in resources {
+            let Some(stem) = std::path::Path::new(name).file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            stems
+                .entry(stem)
+                .and_modify(|entry| *entry = ImageResourceMatch::Ambiguous)
+                .or_insert(ImageResourceMatch::Found(resource));
+        }
+        Self { resources, stems }
+    }
+
+    fn get(&self, image_id: &str) -> ImageResourceMatch<'a> {
+        self.resources
+            .get(image_id)
+            .map(ImageResourceMatch::Found)
+            .or_else(|| self.stems.get(image_id).copied())
+            .unwrap_or(ImageResourceMatch::Missing)
+    }
 }
 
 /// Push a header's or footer's paragraphs, tagging every element with the given
@@ -499,35 +678,6 @@ fn build_paragraph_content(
     (text, annotations)
 }
 
-/// Trims leading/trailing whitespace from `text` and shifts `annotations`' byte
-/// offsets to match, dropping any annotation that fell entirely within the trimmed
-/// prefix. Byte offsets are computed against the untrimmed text in
-/// `build_paragraph_content`, so trimming without this adjustment would silently
-/// misalign every annotation.
-fn trim_text_and_annotations(text: &str, annotations: Vec<TextAnnotation>) -> (&str, Vec<TextAnnotation>) {
-    let trimmed = text.trim();
-    let trim_start = (text.len() - text.trim_start().len()) as u32;
-    let trimmed_len = trimmed.len() as u32;
-
-    let adjusted = annotations
-        .into_iter()
-        .filter_map(|mut annotation| {
-            if annotation.end <= trim_start {
-                return None;
-            }
-            annotation.start = annotation.start.saturating_sub(trim_start).min(trimmed_len);
-            annotation.end = annotation.end.saturating_sub(trim_start).min(trimmed_len);
-            if annotation.start >= annotation.end {
-                None
-            } else {
-                Some(annotation)
-            }
-        })
-        .collect();
-
-    (trimmed, adjusted)
-}
-
 /// Flattens a table cell's paragraphs to a single string for the cell grid, still
 /// routing through `build_paragraph_content` so footnotes/links/equations inside a
 /// cell are captured rather than silently dropped by `TableCell::plain_text()` (#120).
@@ -559,6 +709,90 @@ fn cell_plain_text(
     lines.join("\n")
 }
 
+/// Most grid positions a table is laid out on (rows times columns). The value matches the
+/// cell budget the HWP parser applies to a table record, but the two are separate constants
+/// and act differently: an HWP table over its budget is dropped, while an HWPX table over
+/// this one keeps its text, in row order. A small package can declare a few cells with very
+/// wide spans, so the grid is bounded before `unhwp` lays it out.
+const MAX_TABLE_GRID_CELLS: usize = 100_000;
+
+/// An upper bound on the number of columns `unhwp` lays a table out on, computed from the
+/// declared spans without laying it out. Every position in a row is covered either by a cell
+/// of that row or by a cell from a row above that spans down into it, so the widest row's
+/// column spans plus the column spans of all vertically merged cells bound the width.
+fn grid_width_bound(table: &unhwp::model::Table) -> usize {
+    let mut widest_row = 0usize;
+    let mut spanning_down = 0usize;
+    for row in &table.rows {
+        let mut row_width = 0usize;
+        for cell in &row.cells {
+            let span = usize::try_from(cell.colspan.max(1)).unwrap_or(usize::MAX);
+            row_width = row_width.saturating_add(span);
+            if cell.rowspan > 1 {
+                spanning_down = spanning_down.saturating_add(span);
+            }
+        }
+        widest_row = widest_row.max(row_width);
+    }
+    widest_row.saturating_add(spanning_down)
+}
+
+/// Lays a table's cells out on its grid, one `String` per column in every row.
+///
+/// `unhwp` records a merge once, on the cell that owns it, and gives the positions it
+/// covers no cell of their own. A cell's index in its row is therefore not its column once
+/// a vertical span from a row above sits to its left, so each cell goes to the column
+/// `Table::cell_columns` reports. Positions a merge covers stay empty, as the HWP
+/// extractor leaves them. A table whose grid could exceed [`MAX_TABLE_GRID_CELLS`], judged
+/// by [`grid_width_bound`] before `unhwp` lays it out, keeps its cells in row order, without
+/// their positions, and a warning says so.
+fn table_cell_grid(
+    builder: &mut InternalDocumentBuilder,
+    table: &unhwp::model::Table,
+    footnote_counter: &mut u32,
+) -> Vec<Vec<String>> {
+    // `column_count` lays the whole table out, which costs memory in proportion to its
+    // width, so the bound is checked first and the layout only runs within the budget.
+    let width_bound = grid_width_bound(table);
+    let within_budget = table
+        .rows
+        .len()
+        .checked_mul(width_bound)
+        .is_some_and(|cells| cells <= MAX_TABLE_GRID_CELLS);
+    if !within_budget {
+        builder.add_warning(crate::core::diagnostics::warning(
+            HWPX_WARNING_SOURCE,
+            format!(
+                "A table of {} rows and up to {width_bound} columns exceeds the {MAX_TABLE_GRID_CELLS}-cell grid limit; \
+                 its cells were kept in row order without their merged-cell positions",
+                table.rows.len()
+            ),
+        ));
+        return table
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| cell_plain_text(builder, cell, footnote_counter))
+                    .collect()
+            })
+            .collect();
+    }
+    let width = table.column_count();
+    let columns = table.cell_columns();
+    let mut grid = vec![vec![String::new(); width]; table.rows.len()];
+    for ((row, row_columns), grid_row) in table.rows.iter().zip(&columns).zip(grid.iter_mut()) {
+        for (cell, &column) in row.cells.iter().zip(row_columns) {
+            let text = cell_plain_text(builder, cell, footnote_counter);
+            if let Some(slot) = grid_row.get_mut(column) {
+                *slot = text;
+            }
+        }
+    }
+    grid
+}
+
 /// Pushes a table, setting `Table::columns` from the first row when `unhwp` reports a
 /// header row — previously always `None` regardless of `has_header` (#120). Note:
 /// `unhwp`'s HWPX parser currently sets `has_header` on every non-empty table
@@ -566,11 +800,9 @@ fn cell_plain_text(
 /// is more precise; it is still strictly more informative than never populating
 /// `columns` at all.
 fn push_table(builder: &mut InternalDocumentBuilder, cells: Vec<Vec<String>>, has_header: bool) -> u32 {
-    let markdown = crate::rendering::common::render_table_markdown(&cells);
     let columns = if has_header { cells.first().cloned() } else { None };
     let table = crate::types::Table {
         cells,
-        markdown,
         columns,
         ..Default::default()
     };
@@ -604,10 +836,21 @@ impl InternalDocumentExtractor for HwpxExtractor {
             .map_err(|e| crate::XbergError::validation(e.to_string()))?;
 
         let section_formulas = collect_section_formulas(&mut archive);
+        let furniture = collect_section_furniture(&mut archive);
 
         let doc = unhwp::parse_bytes(content)
             .map_err(|e| crate::XbergError::parsing(format!("Failed to parse HWPX: {e}")))?;
-        Ok(build_hwpx_internal_document(doc, mime_type, &section_formulas))
+        let mut internal = build_hwpx_internal_document_with_furniture(
+            doc,
+            mime_type,
+            &section_formulas,
+            &furniture,
+            config.content_filter.as_ref(),
+        );
+        if let Some(filter) = &config.content_filter {
+            internal.apply_furniture_filter(filter);
+        }
+        Ok(internal)
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -831,6 +1074,219 @@ mod tests {
         assert_eq!(footer.text, "Page footer text");
     }
 
+    fn hwpx_document_with_furniture() -> Document {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+        section.header = Some(vec![Paragraph::text("Running header")]);
+        section.footer = Some(vec![Paragraph::text("Running footer")]);
+        section.content.push(Block::Paragraph(Paragraph::text("Body text")));
+        doc.sections.push(section);
+        doc
+    }
+
+    #[test]
+    fn hwpx_header_and_footer_text_renders_only_when_the_content_filter_includes_it() {
+        use crate::core::config::{ContentFilterConfig, OutputFormat};
+        for format in [OutputFormat::Markdown, OutputFormat::Plain] {
+            for (headers, footers) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut internal = build_hwpx_internal_document(
+                    hwpx_document_with_furniture(),
+                    "application/haansofthwpx",
+                    &AHashMap::new(),
+                );
+                internal.apply_furniture_filter(&ContentFilterConfig {
+                    include_headers: headers,
+                    include_footers: footers,
+                    ..Default::default()
+                });
+                let content =
+                    crate::extraction::derive::derive_extraction_result(internal, false, format.clone()).content;
+                assert!(content.contains("Body text"), "{content}");
+                assert_eq!(content.contains("Running header"), headers, "{format:?} {content}");
+                assert_eq!(content.contains("Running footer"), footers, "{format:?} {content}");
+                if let Some(at) = content.find("Running header") {
+                    assert!(at > content.find("Body text").unwrap(), "{content}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hwpx_header_and_footer_text_is_not_rendered_by_default() {
+        let internal = build_hwpx_internal_document(
+            hwpx_document_with_furniture(),
+            "application/haansofthwpx",
+            &AHashMap::new(),
+        );
+        let content = crate::extraction::derive::derive_extraction_result(
+            internal,
+            false,
+            crate::core::config::OutputFormat::Plain,
+        )
+        .content;
+        assert_eq!(content.trim(), "Body text");
+    }
+
+    fn hwpx_manifest(sections: usize) -> String {
+        let items: String = (0..sections)
+            .map(|n| {
+                format!(r#"<opf:item id="section{n}" href="Contents/section{n}.xml" media-type="application/xml"/>"#)
+            })
+            .collect();
+        let spine: String = (0..sections)
+            .map(|n| format!(r#"<opf:itemref idref="section{n}"/>"#))
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf"><opf:manifest>{items}</opf:manifest><opf:spine>{spine}</opf:spine></opf:package>"#
+        )
+    }
+
+    fn hwpx_section(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section">
+  <hp:p><hp:run><hp:t>{body}</hp:t></hp:run></hp:p>
+  <hp:p><hp:run><hp:ctrl><hp:header id="1"><hp:subList><hp:p><hp:run><hp:t>Running header</hp:t></hp:run></hp:p></hp:subList></hp:header></hp:ctrl></hp:run></hp:p>
+  <hp:p><hp:run><hp:ctrl><hp:footer id="2"><hp:subList><hp:p><hp:run><hp:t>Running footer</hp:t></hp:run></hp:p></hp:subList></hp:footer></hp:ctrl></hp:run></hp:p>
+</hs:sec>"#
+        )
+    }
+
+    async fn extract_hwpx_text(sections: &[&str], headers: bool, footers: bool, filter: bool) -> String {
+        use crate::core::config::{ContentFilterConfig, OutputFormat};
+        let parts: Vec<String> = sections.iter().map(|body| hwpx_section(body)).collect();
+        let manifest = hwpx_manifest(parts.len());
+        let names: Vec<String> = (0..parts.len()).map(|n| format!("Contents/section{n}.xml")).collect();
+        let mut files = vec![("Contents/content.hpf", manifest.as_str())];
+        files.extend(
+            names
+                .iter()
+                .zip(&parts)
+                .map(|(name, xml)| (name.as_str(), xml.as_str())),
+        );
+        let config = ExtractionConfig {
+            content_filter: filter.then(|| ContentFilterConfig {
+                include_headers: headers,
+                include_footers: footers,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let doc = HwpxExtractor::new()
+            .extract_content(&hwpx_package(&files), "application/haansofthwpx", &config)
+            .await
+            .unwrap();
+        crate::extraction::derive::derive_extraction_result(doc, false, OutputFormat::Plain).content
+    }
+
+    #[tokio::test]
+    async fn hwpx_extractor_renders_header_and_footer_only_when_the_content_filter_includes_them() {
+        for (headers, footers) in [(true, true), (true, false), (false, true), (false, false)] {
+            let content = extract_hwpx_text(&["Body one"], headers, footers, true).await;
+            assert!(content.contains("Body one"), "{content}");
+            assert_eq!(content.contains("Running header"), headers, "{content}");
+            assert_eq!(content.contains("Running footer"), footers, "{content}");
+            if headers {
+                assert!(content.find("Running header").unwrap() > content.find("Body one").unwrap());
+            }
+        }
+        let content = extract_hwpx_text(&["Body one"], true, true, false).await;
+        assert!(!content.contains("Running"), "no filter keeps the default: {content}");
+    }
+
+    #[tokio::test]
+    async fn hwpx_extractor_emits_a_header_repeated_across_sections_once() {
+        let content = extract_hwpx_text(&["Body one", "Body two"], true, true, true).await;
+        assert!(
+            content.contains("Body one") && content.contains("Body two"),
+            "{content}"
+        );
+        assert_eq!(content.matches("Running header").count(), 1, "{content}");
+        assert_eq!(content.matches("Running footer").count(), 1, "{content}");
+    }
+
+    #[tokio::test]
+    async fn hwpx_extractor_keeps_a_paragraph_repeated_inside_one_header() {
+        use crate::core::config::ContentFilterConfig;
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section">
+  <hp:p><hp:run><hp:t>Body</hp:t></hp:run></hp:p>
+  <hp:p><hp:run><hp:ctrl><hp:header id="1"><hp:subList><hp:p><hp:run><hp:t>Alpha</hp:t></hp:run></hp:p><hp:p><hp:run><hp:t>Beta</hp:t></hp:run></hp:p><hp:p><hp:run><hp:t>Alpha</hp:t></hp:run></hp:p></hp:subList></hp:header></hp:ctrl></hp:run></hp:p>
+</hs:sec>"#;
+        let manifest = hwpx_manifest(1);
+        let package = hwpx_package(&[
+            ("Contents/content.hpf", manifest.as_str()),
+            ("Contents/section0.xml", xml),
+        ]);
+        let config = ExtractionConfig {
+            content_filter: Some(ContentFilterConfig {
+                include_headers: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let doc = HwpxExtractor::new()
+            .extract_content(&package, "application/haansofthwpx", &config)
+            .await
+            .unwrap();
+        let header: Vec<&str> = doc
+            .elements
+            .iter()
+            .filter(|e| e.layer == ContentLayer::Header)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(header, ["Alpha", "Beta", "Alpha"]);
+    }
+
+    #[test]
+    fn hwpx_furniture_scan_turns_a_tab_into_a_space_and_splits_nested_paragraphs() {
+        let xml = r#"<hs:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section">
+  <hp:p><hp:run><hp:ctrl><hp:header id="1"><hp:subList>
+    <hp:p><hp:run><hp:t>Company<hp:tab/>Page 1</hp:t></hp:run></hp:p>
+    <hp:p><hp:run><hp:t>Title</hp:t><hp:tbl><hp:tr><hp:tc><hp:subList><hp:p><hp:run><hp:t>Cell</hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr></hp:tbl></hp:run></hp:p>
+  </hp:subList></hp:header></hp:ctrl></hp:run></hp:p>
+</hs:sec>"#;
+        let package = hwpx_package(&[("Contents/section0.xml", xml)]);
+        let mut archive = zip::ZipArchive::new(Cursor::new(package)).unwrap();
+        let found = collect_section_furniture(&mut archive);
+        assert_eq!(
+            found,
+            vec![(
+                ContentLayer::Header,
+                vec!["Company Page 1".to_string(), "Title".to_string(), "Cell".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn hwpx_footnote_inside_a_dropped_header_does_not_leak() {
+        use crate::core::config::ContentFilterConfig;
+        let mut header = Paragraph::text("Header note ");
+        header
+            .content
+            .push(InlineContent::Footnote("Secret header footnote".to_string()));
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+        section.header = Some(vec![header]);
+        section.content.push(Block::Paragraph(Paragraph::text("Body text")));
+        doc.sections.push(section);
+        let filter = ContentFilterConfig {
+            include_headers: false,
+            include_footers: true,
+            ..Default::default()
+        };
+        let internal = build_hwpx_internal_document_with_furniture(
+            doc,
+            "application/haansofthwpx",
+            &AHashMap::new(),
+            &[],
+            Some(&filter),
+        );
+        assert!(
+            internal.elements.iter().all(|e| !e.text.contains("Secret")),
+            "{:?}",
+            internal.elements.iter().map(|e| &e.text).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn test_footnote_produces_marker_and_definition() {
         let mut doc = Document::new();
@@ -1021,6 +1477,212 @@ mod tests {
     }
 
     #[test]
+    fn should_keep_cells_in_their_columns_under_a_vertical_merge() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        // 분야 spans two rows, so the second data row starts in column 1.
+        let mut table = Table::new();
+        table.has_header = true;
+        let mut header_row = TableRow::new();
+        for text in ["분야", "사업명", "예산"] {
+            header_row.cells.push(TableCell::text(text));
+        }
+        table.rows.push(header_row);
+        let mut first_row = TableRow::new();
+        let mut group = TableCell::text("디지털");
+        group.rowspan = 2;
+        first_row.cells.push(group);
+        first_row.cells.push(TableCell::text("AI 바우처"));
+        first_row.cells.push(TableCell::text("306"));
+        table.rows.push(first_row);
+        let mut second_row = TableRow::new();
+        second_row.cells.push(TableCell::text("클라우드 전환"));
+        second_row.cells.push(TableCell::text("9"));
+        table.rows.push(second_row);
+
+        section.content.push(Block::Table(table));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let to_strings = |row: &[&str]| row.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            internal.tables[0].cells,
+            vec![
+                to_strings(&["분야", "사업명", "예산"]),
+                to_strings(&["디지털", "AI 바우처", "306"]),
+                to_strings(&["", "클라우드 전환", "9"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_leave_positions_covered_by_a_horizontal_merge_empty() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        let mut table = Table::new();
+        table.has_header = true;
+        let mut header_row = TableRow::new();
+        let mut title = TableCell::text("구분");
+        title.rowspan = 2;
+        header_row.cells.push(title);
+        let mut period = TableCell::text("상반기");
+        period.colspan = 2;
+        header_row.cells.push(period);
+        table.rows.push(header_row);
+        let mut month_row = TableRow::new();
+        month_row.cells.push(TableCell::text("1월"));
+        month_row.cells.push(TableCell::text("2월"));
+        table.rows.push(month_row);
+        let mut data_row = TableRow::new();
+        for text in ["매출", "10", "20"] {
+            data_row.cells.push(TableCell::text(text));
+        }
+        table.rows.push(data_row);
+
+        section.content.push(Block::Table(table));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let to_strings = |row: &[&str]| row.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            internal.tables[0].cells,
+            vec![
+                to_strings(&["구분", "상반기", ""]),
+                to_strings(&["", "1월", "2월"]),
+                to_strings(&["매출", "10", "20"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_row_order_and_warn_when_a_grid_exceeds_the_cell_limit() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        // 101 rows of one cell spanning 1,000 columns: 101,000 grid positions.
+        let mut table = Table::new();
+        for index in 0..101 {
+            let mut row = TableRow::new();
+            let mut cell = TableCell::text(format!("row {index}"));
+            cell.colspan = 1_000;
+            row.cells.push(cell);
+            table.rows.push(row);
+        }
+
+        section.content.push(Block::Table(table));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let cells = &internal.tables[0].cells;
+        assert_eq!(cells.len(), 101);
+        assert_eq!(cells[0], vec!["row 0".to_string()]);
+        assert_eq!(cells[100], vec!["row 100".to_string()]);
+        assert!(
+            internal
+                .processing_warnings
+                .iter()
+                .any(|w| w.message.contains("grid limit")),
+            "a warning must explain why the merged-cell positions were not kept"
+        );
+    }
+
+    #[test]
+    fn should_lay_out_a_grid_of_exactly_the_cell_limit() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        // 100 rows of one cell spanning 1,000 columns: 100,000 grid positions, the limit.
+        let mut table = Table::new();
+        for index in 0..100 {
+            let mut row = TableRow::new();
+            let mut cell = TableCell::text(format!("row {index}"));
+            cell.colspan = 1_000;
+            row.cells.push(cell);
+            table.rows.push(row);
+        }
+
+        section.content.push(Block::Table(table));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let cells = &internal.tables[0].cells;
+        assert_eq!(cells.len(), 100);
+        assert_eq!(cells[0].len(), 1_000, "each row is laid out on the 1,000-column grid");
+        assert_eq!(cells[99][0], "row 99");
+        assert!(
+            !internal
+                .processing_warnings
+                .iter()
+                .any(|w| w.message.contains("grid limit")),
+            "a grid at the limit is within it"
+        );
+    }
+
+    #[test]
+    fn should_not_lay_out_a_wide_row_that_exceeds_the_cell_limit() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        // One row of 30,000 cells spanning 1,000 columns each: a 30,000,000-column grid
+        // that is refused from the declared spans, before it is laid out.
+        let mut table = Table::new();
+        let mut row = TableRow::new();
+        for index in 0..30_000 {
+            let mut cell = TableCell::text(format!("c{index}"));
+            cell.colspan = 1_000;
+            row.cells.push(cell);
+        }
+        table.rows.push(row);
+
+        section.content.push(Block::Table(table));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let cells = &internal.tables[0].cells;
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].len(), 30_000, "the cells are kept in row order");
+        assert_eq!(cells[0][29_999], "c29999");
+        assert!(
+            internal
+                .processing_warnings
+                .iter()
+                .any(|w| w.message.contains("grid limit"))
+        );
+    }
+
+    #[test]
+    fn should_bound_the_grid_width_by_row_spans_and_vertical_merges() {
+        // Row 0: a cell spanning two rows and three columns, then one cell.
+        // Row 1: two cells. Laid out, the table is 4 columns wide.
+        let mut table = Table::new();
+        let mut first = TableRow::new();
+        let mut merged = TableCell::text("merged");
+        merged.rowspan = 2;
+        merged.colspan = 3;
+        first.cells.push(merged);
+        first.cells.push(TableCell::text("a"));
+        let mut second = TableRow::new();
+        second.cells.push(TableCell::text("b"));
+        table.rows.push(first);
+        table.rows.push(second);
+
+        assert_eq!(table.column_count(), 4);
+        assert!(grid_width_bound(&table) >= table.column_count());
+        assert_eq!(
+            grid_width_bound(&table),
+            7,
+            "widest row (3 + 1) plus the vertical merge (3)"
+        );
+    }
+
+    #[test]
     fn test_table_without_header_leaves_columns_unset() {
         let mut doc = Document::new();
         let mut section = Section::new(0);
@@ -1045,6 +1707,161 @@ mod tests {
             unreachable!()
         };
         assert_eq!(internal.tables[table_index as usize].columns, None);
+    }
+
+    #[test]
+    fn should_push_a_table_nested_in_a_cell_after_the_table_that_holds_it() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        let row_of = |texts: &[&str]| {
+            let mut row = TableRow::new();
+            for text in texts {
+                row.cells.push(TableCell::text(*text));
+            }
+            row
+        };
+        let mut inner = Table::new();
+        inner.rows.push(row_of(&["항목", "금액"]));
+        inner.rows.push(row_of(&["인건비", "120"]));
+
+        let mut outer = Table::new();
+        outer.rows.push(row_of(&["구분", "내역"]));
+        let mut detail_row = row_of(&["예산"]);
+        let mut holder = TableCell::text("세부 내역");
+        holder.nested_tables.push(inner);
+        detail_row.cells.push(holder);
+        outer.rows.push(detail_row);
+
+        section.content.push(Block::Table(outer));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let to_strings = |row: &[&str]| row.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(internal.tables.len(), 2);
+        assert_eq!(
+            internal.tables[0].cells,
+            vec![to_strings(&["구분", "내역"]), to_strings(&["예산", "세부 내역"])]
+        );
+        assert_eq!(
+            internal.tables[1].cells,
+            vec![to_strings(&["항목", "금액"]), to_strings(&["인건비", "120"])]
+        );
+    }
+
+    #[test]
+    fn should_keep_each_nested_table_header_flag_and_skip_empty_nested_tables() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        let mut inner = Table::new();
+        inner.has_header = false;
+        let mut inner_row = TableRow::new();
+        inner_row.cells.push(TableCell::text("a"));
+        inner_row.cells.push(TableCell::text("b"));
+        inner.rows.push(inner_row);
+
+        let mut outer = Table::new();
+        outer.has_header = true;
+        let mut header = TableRow::new();
+        header.cells.push(TableCell::text("구분"));
+        let mut holder = TableCell::text("내역");
+        holder.nested_tables.push(Table::new()); // no rows: nothing to extract
+        holder.nested_tables.push(inner);
+        header.cells.push(holder);
+        outer.rows.push(header);
+
+        section.content.push(Block::Table(outer));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        assert_eq!(internal.tables.len(), 2, "the empty nested table is skipped");
+        assert_eq!(
+            internal.tables[0].columns,
+            Some(vec!["구분".to_string(), "내역".to_string()]),
+            "the outer table keeps its header"
+        );
+        assert_eq!(internal.tables[1].columns, None, "the nested table has none");
+        assert_eq!(internal.tables[1].cells, vec![vec!["a".to_string(), "b".to_string()]]);
+    }
+
+    #[test]
+    fn should_lay_out_a_nested_table_by_its_merged_cells_like_a_top_level_table() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        // The nested table has a vertical merge, so its second row starts in column 1.
+        let mut inner = Table::new();
+        let mut first = TableRow::new();
+        let mut group = TableCell::text("디지털");
+        group.rowspan = 2;
+        first.cells.push(group);
+        first.cells.push(TableCell::text("AI 바우처"));
+        let mut second = TableRow::new();
+        second.cells.push(TableCell::text("클라우드 전환"));
+        inner.rows.push(first);
+        inner.rows.push(second);
+
+        let mut outer = Table::new();
+        let mut row = TableRow::new();
+        let mut holder = TableCell::text("내역");
+        holder.nested_tables.push(inner);
+        row.cells.push(holder);
+        outer.rows.push(row);
+
+        section.content.push(Block::Table(outer));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        let to_strings = |row: &[&str]| row.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(internal.tables.len(), 2);
+        assert_eq!(
+            internal.tables[1].cells,
+            vec![to_strings(&["디지털", "AI 바우처"]), to_strings(&["", "클라우드 전환"])]
+        );
+    }
+
+    #[test]
+    fn should_apply_the_grid_limit_to_a_nested_table() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+
+        let mut inner = Table::new();
+        let mut inner_row = TableRow::new();
+        for index in 0..30_000 {
+            let mut cell = TableCell::text(format!("c{index}"));
+            cell.colspan = 1_000;
+            inner_row.cells.push(cell);
+        }
+        inner.rows.push(inner_row);
+
+        let mut outer = Table::new();
+        let mut row = TableRow::new();
+        let mut holder = TableCell::text("holder");
+        holder.nested_tables.push(inner);
+        row.cells.push(holder);
+        outer.rows.push(row);
+
+        section.content.push(Block::Table(outer));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        assert_eq!(internal.tables.len(), 2);
+        assert_eq!(
+            internal.tables[1].cells[0].len(),
+            30_000,
+            "the cells are kept in row order"
+        );
+        assert!(
+            internal
+                .processing_warnings
+                .iter()
+                .any(|w| w.message.contains("grid limit"))
+        );
     }
 
     #[test]
@@ -1133,6 +1950,79 @@ mod tests {
             "a resolvable image must not warn, got {:?}",
             hwpx_warnings(&internal)
         );
+    }
+
+    #[test]
+    fn should_resolve_image_resource_when_filename_has_an_extension() {
+        let mut doc = Document::new();
+        doc.resources.insert(
+            "BIN0001.png".to_string(),
+            unhwp::model::Resource::new(unhwp::model::ResourceType::Image, vec![0x89, 0x50, 0x4E, 0x47]),
+        );
+        let mut section = Section::new(0);
+        let mut paragraph = Paragraph::new();
+        paragraph
+            .content
+            .push(InlineContent::Image(unhwp::model::ImageRef::new("BIN0001")));
+        section.content.push(Block::Paragraph(paragraph));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        assert_eq!(internal.images.len(), 1);
+        assert!(hwpx_warnings(&internal).is_empty());
+    }
+
+    #[test]
+    fn should_warn_instead_of_choosing_an_ambiguous_image_filename_stem() {
+        let mut doc = Document::new();
+        for filename in ["BIN0001.png", "BIN0001.jpg"] {
+            doc.resources.insert(
+                filename.to_string(),
+                unhwp::model::Resource::new(unhwp::model::ResourceType::Image, vec![0x89, 0x50, 0x4E, 0x47]),
+            );
+        }
+        let mut section = Section::new(0);
+        let mut paragraph = Paragraph::new();
+        paragraph
+            .content
+            .push(InlineContent::Image(unhwp::model::ImageRef::new("BIN0001")));
+        section.content.push(Block::Paragraph(paragraph));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        assert!(internal.images.is_empty());
+        assert_eq!(hwpx_warnings(&internal).len(), 1);
+        assert!(hwpx_warnings(&internal)[0].contains("ambiguous"));
+    }
+
+    #[test]
+    fn should_prefer_an_exact_image_resource_key_over_filename_stem_fallbacks() {
+        let mut doc = Document::new();
+        doc.resources.insert(
+            "BIN0001".to_string(),
+            unhwp::model::Resource::new(unhwp::model::ResourceType::Image, vec![1]),
+        );
+        for filename in ["BIN0001.png", "BIN0001.jpg"] {
+            doc.resources.insert(
+                filename.to_string(),
+                unhwp::model::Resource::new(unhwp::model::ResourceType::Image, vec![2]),
+            );
+        }
+        let mut section = Section::new(0);
+        let mut paragraph = Paragraph::new();
+        paragraph
+            .content
+            .push(InlineContent::Image(unhwp::model::ImageRef::new("BIN0001")));
+        section.content.push(Block::Paragraph(paragraph));
+        doc.sections.push(section);
+
+        let internal = build_hwpx_internal_document(doc, "application/haansofthwpx", &AHashMap::new());
+
+        assert_eq!(internal.images.len(), 1);
+        assert_eq!(internal.images[0].data.as_ref(), &[1]);
+        assert!(hwpx_warnings(&internal).is_empty());
     }
 
     /// #171: `build_paragraph_content`'s `InlineContent::Image` arm is a no-op
@@ -1272,7 +2162,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_hwpx_rejects_zip_bomb_default_limits() {
-        let zip_bytes = make_zip_with_ratio(256 * 1024);
+        let zip_bytes = make_zip_with_ratio(32 * 1024 * 1024);
         let extractor = HwpxExtractor::new();
         let result = extractor
             .extract_content(&zip_bytes, "application/haansofthwpx", &ExtractionConfig::default())
@@ -1288,7 +2178,7 @@ mod tests {
     #[tokio::test]
     async fn test_hwpx_rejects_zip_bomb() {
         use crate::extractors::security::SecurityLimits;
-        let zip_bytes = make_zip_with_ratio(8 * 1024);
+        let zip_bytes = make_zip_with_ratio(32 * 1024 * 1024);
         let config = ExtractionConfig {
             security_limits: Some(SecurityLimits {
                 max_compression_ratio: 1,

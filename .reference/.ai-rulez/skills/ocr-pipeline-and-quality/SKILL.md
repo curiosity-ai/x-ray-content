@@ -1,9 +1,21 @@
 ---
-name: ocr-pipeline-and-quality
-description: >-
-  Change or evaluate Xberg OCR backends, preprocessing, caching, page acceptance, geometry, hOCR structure,
-  table reconstruction, or cross-backend quality. Load for OCR behavior and A/B quality work, not ordinary PDF
-  text extraction.
+type: Playbook
+title: Ocr Pipeline And Quality
+description: "OCR backends, preprocessing, caches, hOCR, tables and quality comparisons."
+paths:
+  - "crates/xberg/src/ocr/**"
+  - "crates/xberg/src/paddle_ocr/**"
+  - "crates/xberg/src/sceptre_ocr/**"
+  - "crates/xberg/src/candle_ocr/**"
+  - "crates/xberg-tesseract/**"
+  - "crates/xberg-paddle-ocr/**"
+  - "crates/xberg-candle-ocr/**"
+  - "tools/ocr-measure/**"
+x-ai-rulez:
+  kind: skill
+  id: ocr-pipeline-and-quality
+  metadata:
+    name: ocr-pipeline-and-quality
 ---
 
 # OCR pipeline and quality
@@ -21,14 +33,22 @@ outputs are not interchangeable measurements.
   resource limits.
 - Check `PageOrientationHandling` before assuming a backend handles rotated input.
 - Validate ISO 639 language codes and required tessdata before execution. Language detection runs after extraction
-  and does not choose traineddata automatically.
+  and does not choose traineddata automatically. One exception: when the first Tesseract read of a page is noisy and
+  OSD names Han, the page is read again with `chi_sim` if `osd` and `chi_sim` are installed. OSD alone chooses the
+  script. The retry never downloads a model, and it does not run when `ocr.pipeline` is set. A line takes the second
+  read under four rules (mostly Han letters, a confidence gain, every Latin or digit word kept or replaced by Han
+  letters, word coverage). A page takes the second read only when one third of its lines pass. Table detection does
+  not stop the retry: it is on by default, so a gate on it would make the retry dead.
 
 ## Configuration and cache
 
 - Public `types::formats::TesseractConfig` and internal `ocr::types::TesseractConfig` have independent defaults. Change
   both and keep their synchronization test passing.
-- The OCR cache key combines image hash, backend, config hash, and output format. The config hash includes
-  `TESSERACT_RESULT_SCHEMA_VERSION` and the ordered Tesseract variable set; it contains no build or code identity.
+- The OCR cache key combines a build-identity tag, image hash, backend, config hash, and output format. The config
+  hash includes `TESSERACT_RESULT_SCHEMA_VERSION` and the ordered Tesseract variable set and carries no build identity
+  of its own, but it is not the whole key: `OcrCache::generate_cache_key` prefixes `cache_version_tag()`, which hashes
+  `CARGO_PKG_VERSION`, `CACHE_SCHEMA_VERSION`, `env!("XBERG_BUILD_ID")` and the debug/release bit. Two builds from
+  different commits therefore never share entries.
 - Bump `TESSERACT_RESULT_SCHEMA_VERSION` when unchanged image/config inputs can produce different output, or disable
   the cache for an A/B or revert check.
 - Default preprocessing is 300 DPI, deskew, and Otsu binarization. Auto-rotation, denoise, contrast enhancement, and
@@ -36,7 +56,7 @@ outputs are not interchangeable measurements.
 
 ## Quality invariants
 
-- Query `confidence_semantics()` before interpreting confidence. Never threshold `Uncalibrated` output using a
+- Query `capabilities().confidence_semantics` before interpreting confidence. Never threshold `Uncalibrated` output using a
   Tesseract-derived scale.
 - Tesseract font size is typography from hOCR `x_fsize`; Sceptre/Paddle font size is a geometric detection-box proxy.
   Do not compare or threshold them as the same quantity.

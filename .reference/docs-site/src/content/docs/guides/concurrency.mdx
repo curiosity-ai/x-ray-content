@@ -7,7 +7,7 @@ import { Tabs, TabItem } from "@astrojs/starlight/components";
 import { Content as Snip_csharp_advanced_async_extraction } from "../../../snippets/csharp/advanced/async_extraction.md";
 import { Content as Snip_wasm_getting_started_async_extraction } from "../../../snippets/wasm/getting-started/async-extraction.md";
 
-Xberg derives one thread budget per process and shares it across every internal thread pool: the global Rayon pool, ONNX Runtime intra-op threads, and the batch worker count. This page explains how that budget is chosen, why it does not automatically scale past 8 threads, and when it will not help even after you raise it.
+Xberg derives one thread budget per process and shares it across every internal thread pool: the global Rayon pool, ONNX Runtime intra-op threads, the batch worker count, and the number of concurrent Tesseract recognition sessions. This page explains how that budget is chosen, why it does not automatically scale past 8 threads, and when it will not help even after you raise it.
 
 ## The default: `min(cpu_cores, 8)`
 
@@ -46,6 +46,7 @@ use xberg::core::config::ConcurrencyConfig;
 
 let config = ConcurrencyConfig {
     max_threads: Some(16),
+    max_concurrent_ocr: None,
 };
 ```
 
@@ -53,6 +54,53 @@ let config = ConcurrencyConfig {
 </Tabs>
 
 `max_threads` takes priority over both the host core count and any detected cgroup CPU quota.
+
+## ONNX Runtime: one shared thread pool and pooled sessions
+
+Every ONNX Runtime session in the process computes on one shared intra-op thread pool instead of a pool per session. The first model load creates it, with `OrtSessionOptions::max_threads` threads when that option is set or the thread budget above otherwise (each raised to at least one). The pool has one inter-op thread and intra-op spinning is off. Its size is fixed for the life of the process: a later `OrtSessionOptions::max_threads` change does not resize it and logs a warning, so set it before the first model load. Because the pool is shared, layout detection, TATR, SLANet and table-classifier session caches omit the per-session thread budget from their keys, and a different budget reuses the resident session.
+
+Dense-embedding, reranker, sparse-embedding, late-interaction and Whisper transcription models can keep more than one session per model so concurrent requests run in parallel. Set `XBERG_ORT_SESSIONS_PER_MODEL` to a value from 1 to 16 (default 1; values below 1, including negative ones, are raised to 1 and values above 16 are clamped to 16) before loading a model, or call `set_ort_sessions_per_model` (available from every language binding). The sessions of one model share one prepacked-weights container and the model initializers they can share (raw or external tensor data of the supported numeric types), while each still holds its own model graph and any remaining initializers, so resident memory grows with the count. A changed count clears the engine caches.
+
+## Recognition sessions: `max_concurrent_ocr`
+
+Concurrent Tesseract recognition follows the thread budget, reduced to the number of sessions the host's free memory holds. Each session keeps its own page image and recognition working set resident, so a host with many cores and little memory runs fewer sessions than it has threads. A one-time `WARN`-level log fires when free memory, and not the thread budget, is what bounds recognition.
+
+`ConcurrencyConfig::max_concurrent_ocr` sets the session count on its own. Use it when the host has cores to spare but not the memory to run a recognition session on each of them. The value is applied as given: neither `max_threads` nor the free-memory reading reduces it.
+
+The first extraction in a process fixes the session count for the rest of that process. A later extraction that names a different `max_concurrent_ocr` keeps the first one and logs a one-time `WARN`. The admission semaphore and the Tesseract handle pool that enforce the limit are built once and the pool's capacity is fixed when it is constructed, so a later value could be reported but never applied. Set the value on the first extraction, or run one process per value.
+
+<Tabs syncKey="lang">
+<TabItem label="CLI">
+
+```bash title="Terminal"
+xberg batch scans/*.pdf --max-threads 32 --max-concurrent-ocr 8
+```
+
+</TabItem>
+<TabItem label="Config file">
+
+```toml title="xberg.toml"
+[concurrency]
+max_threads = 32
+max_concurrent_ocr = 8
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust
+use xberg::core::config::ConcurrencyConfig;
+
+let config = ConcurrencyConfig {
+    max_threads: Some(32),
+    max_concurrent_ocr: Some(8),
+};
+```
+
+</TabItem>
+</Tabs>
+
+Releases up to 1.2.6 fixed recognition at four sessions whatever the thread budget was. Set `max_concurrent_ocr` to `4` to keep that behaviour.
 
 ## Containers: cgroup v2 CPU quota is honoured
 
@@ -111,9 +159,28 @@ Your application can start several extractions at once with the concurrency prim
 
 For a fixed list of documents, prefer `extract_batch`. It divides the budget between document workers for you. See [Batch Processing](/guides/extraction/#batch-processing).
 
+A single process-wide document semaphore, sized to the same thread budget, bounds how many
+documents extract at once across synchronous API requests, async jobs, MCP calls and embedded
+`ExtractionService` calls. Nested extractions of embedded documents (archive members, email
+attachments and the like) reuse the slot of the document that started them.
+
+## Forking after use
+
+`fork(2)` leaves only the forking thread in the child, so every thread pool the parent started has no worker threads there. A child forked from a process that already used xberg, as with `gunicorn --preload` or `multiprocessing` with the fork start method, still extracts:
+
+- The shared Tokio runtime is rebuilt in the child on first use.
+- The global Rayon pool cannot be rebuilt. xberg's own parallel stages (PDF pages, OCR and render batches, PDF image and OCR JPEG decoding, embedding normalisation) run on a Rayon pool that the child starts on first use, sized by the same thread budget.
+- ONNX Runtime sessions that the parent loaded keep working in the child, on the calling thread only. Sessions loaded in the child get their own threads.
+- Every ONNX Runtime session xberg owns is pid-guarded: the inference seam (`OrtSession`, including RT-DETR and other `InferenceSession` holders), YOLO, TATR and SLANeXT layout models, dense/sparse/late-interaction embeddings and rerankers, Whisper, formula recognition, local classification and captioning, PaddleOCR, GLiNER, Sceptre readers and the document-orientation detector. The owner pid is stamped when the session is initialized (including lazy `OnceCell`-style loads), not when its container is created. Reusing an inherited session on the calling thread is allowed; dropping it in the child leaks it instead of running its destructor on the parent's dead threads, while a session initialized in the child drops normally.
+- Engine caches and model pools tag every resident engine with its creator pid. Clearing, evicting or resizing an inherited engine in the child — through `clear_engine_caches`, `evict_model`, `set_engine_cache_limit`, `set_ort_session_options`, `set_ort_sessions_per_model`, or the layout, PaddleOCR, Sceptre and formula pools — leaks that inherited session instead of destroying it. Once removed, the child's next use builds an engine of its own; the cache is not emptied before then. Lazy loader build gates are pid-scoped too, and the formula recognizer pool resets inherited borrowed/waiting state on pid mismatch so a fork during a build or decode does not strand the child on a parent lock or count.
+
+Some things can still wait forever in such a child: Rayon work that a dependency starts outside those stages (Candle models, for example), and Rayon work the parent did through another library before xberg first ran. Custom YOLO models loaded through `YoloModel` and `LayoutEngine` values you construct directly use the same pid guard; an `ort::Session` you create yourself with the `ort` crate outside xberg remains your responsibility to keep out of a forked child. For a process that forks repeatedly, load xberg's models after the fork or start workers with the spawn method.
+
+On Linux, tokio's `parking_lot` feature can also make a forked child hang, at random, on a lost wakeup. The Rust library, the CLI, the Python and Node.js packages, the PHP extension and the C library (used by the Go, Java, C# and Zig bindings) do not enable it. Cargo merges features across a build, though, so an application that enables `tokio/parking_lot` itself — directly or through tokio's `full` feature — can still hit this even when using xberg; enable only the tokio features your application needs (for example `rt-multi-thread`, not `full`) when you also fork.
+
 ## See Also
 
-- [CLI Reference](/reference/cli/) - `--max-threads` and `--max-concurrent` flags
+- [CLI Reference](/reference/cli/) - `--max-threads`, `--max-concurrent` and `--max-concurrent-ocr` flags
 - [Configuration Reference](/reference/configuration/) - `ConcurrencyConfig` and `max_concurrent_extractions`
 - [Docker Deployment](/guides/docker/)
 - [Kubernetes Deployment](/guides/kubernetes/)

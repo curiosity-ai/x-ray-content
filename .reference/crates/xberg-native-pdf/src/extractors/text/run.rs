@@ -70,20 +70,76 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     fn extract_text_spans_impl(&mut self, content_stream: &[u8]) -> Result<Vec<TextSpan>> {
+        let _warnings = self.document.map(crate::PdfDocument::warning_scope);
+        self.interpret_text_spans(content_stream)?;
+        Ok(self.finish_text_spans())
+    }
+
+    /// [`Self::extract_text_spans`] once per script geometry from a single run of the content
+    /// stream: `(flattened, preserved)`, each equal to what an extractor with
+    /// `preserve_script_baselines` off, respectively on, returns for the stream. Leaves
+    /// `preserve_script_baselines` off and `raw_script_baselines` as the flattened read left it.
+    ///
+    /// Only the steps after the stream has run read the geometry flag. They read the spans, the pen
+    /// continuations, the fonts, the merging configuration and the reversed-glyph flag, and only
+    /// the flattened snap rewrites the pen continuations, so the preserved spans are finished first,
+    /// on a copy, and the flattened ones on the extractor's own spans.
+    #[tracing::instrument(name = "pdf.extract_spans", skip_all, fields(bytes = content_stream.len()))]
+    pub(crate) fn extract_text_spans_in_both_script_geometries(
+        &mut self,
+        content_stream: &[u8],
+    ) -> Result<(Vec<TextSpan>, Vec<TextSpan>)> {
+        let _recovery_scope = self
+            .document
+            .map(|doc| crate::extractors::recovery_tally::RecoveryScope::enter(doc.recovery_counts()));
+        let _warnings = self.document.map(crate::PdfDocument::warning_scope);
+        let result = self.interpret_text_spans(content_stream).map(|()| {
+            let copy = self.spans.clone();
+            let interpreted = std::mem::replace(&mut self.spans, copy);
+            self.preserve_script_baselines = true;
+            let preserved = self.finish_text_spans();
+            self.spans = interpreted;
+            self.preserve_script_baselines = false;
+            (self.finish_text_spans(), preserved)
+        });
+        if let Err(error) = &result {
+            crate::error::trace_failure("extract_text_spans", error);
+        }
+        result
+    }
+
+    /// Run the content stream into raw, unordered spans: the part of span extraction that does not
+    /// depend on the script geometry.
+    fn interpret_text_spans(&mut self, content_stream: &[u8]) -> Result<()> {
         self.extract_spans = true;
         self.spans.clear();
         self.span_sequence_counter = 0;
-        self.placed_pdf_keep = Self::placed_pdf_text_dominates(content_stream);
+        self.pen_seam = None;
+        self.forget_drawn_end();
+        self.pen_continuations.clear();
+        self.ocr_layer_spans.clear();
+        self.invisible_spans.clear();
+        self.open_placed_page_verdict(content_stream);
 
         extract_log_debug!("Parsing content stream for text extraction");
         self.run_content_stream(content_stream)?;
 
         self.flush_tj_span_buffer()?;
+        self.settle_span_holds();
+        self.drop_unpainted_invisible_text();
 
         // Detect RTL glyph DRAW DIRECTION on the raw stream order, BEFORE the
         // reading-order sort destroys it (ISO 32000-1 §14.8.2.3.3 method 1). ~keep
         self.detect_rtl_draw_direction();
 
+        // Before the sort, the dedup and the merge, all of which read a span's baseline and size. ~keep
+        self.level_ocr_layer_rows();
+        Ok(())
+    }
+
+    /// Order, deduplicate and merge the raw spans for the extractor's script geometry and resolve
+    /// their fonts, handing the finished spans over.
+    fn finish_text_spans(&mut self) -> Vec<TextSpan> {
         if tracing::enabled!(tracing::Level::DEBUG) {
             let space_spans = self
                 .spans
@@ -108,9 +164,7 @@ impl<'doc> TextExtractor<'doc> {
         // glyphs into a separate Y-band above the body, producing
         // output like `"1,2 ★ 3,4 5 / Chibueze, …"` instead of
         // `"Chibueze,1,2★ Caleb,3,4† …"`. ~keep
-        self.snap_superscript_baselines();
-
-        self.sort_spans_by_reading_order();
+        self.sort_spans_preserving_script_geometry();
 
         self.deduplicate_overlapping_spans();
 
@@ -122,35 +176,59 @@ impl<'doc> TextExtractor<'doc> {
         // extract_chars already does (which reads `font.base_font`). Run AFTER
         // merging so span reconstruction still keys off the raw resource alias
         // exactly as before, and it has no effect on the assembled text/md/html
-        // output (font names are not emitted there) — only the API surface. ~keep
-        let resolved_fonts: Vec<Option<String>> = self
-            .spans
-            .iter()
-            .map(|s| {
-                self.fonts
-                    .get(&s.font_name)
-                    .map(|f| f.base_font.clone())
-                    .filter(|b| !b.is_empty())
-            })
-            .collect();
-        for (span, resolved) in self.spans.iter_mut().zip(resolved_fonts) {
-            if let Some(base_font) = resolved {
+        // output (font names are not emitted there) — only the API surface.
+        //
+        // The §9.10.2 mapping provenance (the tier the span's font offered, or
+        // `Fallback` when it carries no mapping resource — the text is then a
+        // fabricated glyph-index echo, not read from the file) is looked up in
+        // THIS SAME PASS, by the raw resource alias: `self.fonts` is keyed by
+        // that alias (`add_font`/`add_font_shared`), never by the resolved
+        // /BaseFont name. Looking it up after the rename below finds nothing
+        // for any font whose /BaseFont differs from its resource alias — which
+        // is effectively every real font — silently dropping the provenance
+        // fact issue #1254 exists to carry (issue #1667). `None` when the font
+        // is unresolvable. ~keep
+        self.resolve_span_font_provenance();
+
+        std::mem::take(&mut self.spans)
+    }
+
+    /// Resolve each span's font resource alias to its `/BaseFont` name and
+    /// §9.10.2 mapping provenance, in place. Split out of
+    /// `finish_text_spans` for readability only — same single pass over
+    /// `self.spans`, same lookup keyed by the raw resource alias. ~keep
+    fn resolve_span_font_provenance(&mut self) {
+        let fonts = &self.fonts;
+        let provenance_cache = &self.font_provenance_cache;
+        let font_names = &mut self.font_names;
+        // Spans come in runs of one alias, and each lookup answers the same for the same alias, so
+        // a run reuses its first span's answer instead of hashing the alias again. ~keep
+        let mut previous: Option<(FontName, Option<FontName>, Option<crate::fonts::MappingProvenance>)> = None;
+        for span in &mut self.spans {
+            let (resolved_base_font, provenance) = match &previous {
+                Some((alias, base_font, provenance)) if *alias == span.font_name => (base_font.clone(), *provenance),
+                _ => {
+                    let resolved = fonts.get(span.font_name.as_str()).map_or((None, None), |f| {
+                        (
+                            Some(f.base_font.as_str())
+                                .filter(|b| !b.is_empty())
+                                .map(|b| intern_font_name(font_names, b)),
+                            Some(provenance_cache.resolve(f)),
+                        )
+                    });
+                    previous = Some((span.font_name.clone(), resolved.0.clone(), resolved.1));
+                    resolved
+                }
+            };
+            if let Some(base_font) = resolved_base_font {
                 span.font_name = base_font;
             }
+            span.provenance = provenance;
         }
+    }
 
-        // Attach the §9.10.2 mapping provenance now that each span's font name
-        // is finalized: the tier the span's font offered, or `Fallback` when it
-        // carries no mapping resource (the text is then a fabricated glyph-index
-        // echo, not read from the file). `None` when the font is unresolvable. ~keep
-        for span in self.spans.iter_mut() {
-            span.provenance = self
-                .fonts
-                .get(span.font_name.as_str())
-                .map(|f| f.best_mapping_provenance());
-        }
-
-        Ok(std::mem::take(&mut self.spans))
+    fn has_emission_filter(&self) -> bool {
+        !self.excluded_inks.is_empty() || !self.excluded_layers.is_empty()
     }
 
     /// Feed a content stream's operators to `execute_operator`.
@@ -166,12 +244,20 @@ impl<'doc> TextExtractor<'doc> {
     /// a 90°-rotated chart axis: char mode returned 2322 glyphs, all at
     /// rotation 0, where span mode saw 2590 glyphs, 122 at 90°.
     pub(super) fn run_content_stream(&mut self, content_stream: &[u8]) -> Result<()> {
-        if self.excluded_inks.is_empty() {
-            parse_and_execute_text_only(content_stream, |op| self.execute_operator(op))
+        if !self.has_emission_filter() {
+            let (document, resources) = (self.document, self.resources.clone());
+            let mut gs_selects_font = |dict_name: &str| {
+                document.zip(resources.as_deref()).is_some_and(|(doc, resources)| {
+                    super::operators::ext_g_state_font(doc, resources, dict_name)
+                        .is_some_and(|font| doc.get_or_load_font_for_rendering(&font.reference).is_ok())
+                })
+            };
+            parse_and_execute_text_only_with_fonts(content_stream, &mut gs_selects_font, |op| self.execute_operator(op))
         } else {
-            // Ink filtering needs the color operators (cs, rg, g, k). The
-            // text-only parser does not guarantee their delivery — its >256KB
-            // prescan route parses only text regions — so use the full parser. ~keep
+            // Ink filtering needs the color operators (cs, rg, g, k) and layer
+            // filtering needs BDC/EMC. The text-only parser does not guarantee
+            // either — its >256KB prescan route parses only text regions — so
+            // use the full parser. ~keep
             let operators = parse_content_stream(content_stream)?;
             for op in operators {
                 self.execute_operator(op)?;
@@ -197,12 +283,14 @@ impl<'doc> TextExtractor<'doc> {
 
     /// Run the character extraction and leave the result in `self.chars`.
     fn extract_into_self(&mut self, content_stream: &[u8]) -> Result<()> {
+        let _warnings = self.document.map(crate::PdfDocument::warning_scope);
         self.extract_spans = false;
         self.chars.clear();
         self.spans.clear(); // Ensure spans are clear so they don't poison xobject_spans_cache ~keep
-        self.placed_pdf_keep = Self::placed_pdf_text_dominates(content_stream);
+        self.begin_placed_page(content_stream);
 
         self.run_content_stream(content_stream)?;
+        self.settle_char_holds(content_stream)?;
 
         // Sort characters by reading order (top-to-bottom, left-to-right)
         // PDF content streams are in rendering order, not reading order.

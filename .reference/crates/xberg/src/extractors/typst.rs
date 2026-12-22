@@ -55,6 +55,17 @@ static CITE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#cite\(<([^>]+)>
 #[cfg(feature = "office")]
 static AT_CITE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[\s(])@([A-Za-z][A-Za-z0-9_:.-]*)").unwrap());
 
+static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"title:\s*"([^"]*)""#).unwrap());
+static AUTHOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"author:\s*"([^"]*)""#).unwrap());
+static DATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"date:\s*"([^"]*)""#).unwrap());
+static SUBJECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"subject:\s*"([^"]*)""#).unwrap());
+
+static KEYWORDS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"keywords:\s*(?:"([^"]*)"|(\([^)]*\)))"#).unwrap());
+
+static QUOTED_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)""#).unwrap());
+
+static INLINE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"#?link\("([^"]*)"\)\[([^\]]*)\]"#).unwrap());
+
 /// `ProcessingWarning::source` for every warning this extractor emits (#171).
 #[cfg(feature = "office")]
 const TYPST_WARNING_SOURCE: &str = "typst";
@@ -101,6 +112,7 @@ impl TypstExtractor {
         let mut in_display_math = false;
         let mut math_buf = String::new();
 
+        let content = Self::strip_comments(content);
         let lines: Vec<&str> = content.lines().collect();
         let mut line_idx = 0;
 
@@ -391,6 +403,16 @@ impl TypstExtractor {
                     }
                 }
 
+                if let Some(table_start) = figure_buf.find("#table") {
+                    let function_start = table_start + 1;
+                    let bytes = figure_buf.as_bytes();
+                    if let Some(open) = Self::function_call_open_at(bytes, function_start, b"table")
+                        && let Some(close) = Self::find_matching_typst_parenthesis(bytes, open)
+                    {
+                        Self::emit_table_internal(&figure_buf[function_start..=close], &mut builder);
+                    }
+                }
+
                 let image_path = IMAGE_RE
                     .captures(&figure_buf)
                     .and_then(|c| c.get(1))
@@ -572,14 +594,11 @@ impl TypstExtractor {
             rows.insert(0, header.clone());
             header
         });
-        let mut markdown_rows = rows.clone();
-        if columns.is_none() {
-            markdown_rows.insert(0, vec![String::new(); effective_cols]);
-        }
+        let has_header = columns.is_some();
         let table = Table {
             cells: rows,
-            markdown: crate::extraction::cells_to_markdown(&markdown_rows),
             columns,
+            has_header,
             ..Default::default()
         };
         builder.push_table(table, None, None);
@@ -632,6 +651,43 @@ impl TypstExtractor {
         }
 
         None
+    }
+
+    /// Remove Typst comment tokens while preserving literals and code/markup boundaries.
+    fn strip_comments(content: &str) -> String {
+        let root = typst_syntax::parse(content);
+        let mut stack = vec![(root.children(), 0_usize)];
+        let mut out = CommentFreeText::with_capacity(content.len());
+        let mut copied = 0;
+        // Syntax nodes cover source bytes, including recovered input; visit each once in order. ~keep
+        while let Some((children, offset)) = stack.last_mut() {
+            let Some(node) = children.next() else {
+                stack.pop();
+                continue;
+            };
+            let start = *offset;
+            *offset += node.len();
+            if matches!(
+                node.kind(),
+                typst_syntax::SyntaxKind::LineComment | typst_syntax::SyntaxKind::BlockComment
+            ) {
+                out.push(&content[copied..start]);
+                let mut end = start + node.len();
+                let skip_carriage_return =
+                    node.kind() == typst_syntax::SyntaxKind::LineComment && content[end..].starts_with("\r\n");
+                let skip_duplicate_space = node.kind() == typst_syntax::SyntaxKind::BlockComment
+                    && out.text.ends_with(' ')
+                    && content.as_bytes().get(end) == Some(&b' ');
+                if skip_carriage_return || skip_duplicate_space {
+                    end += 1;
+                }
+                copied = out.drop_comment_line(content, end);
+            } else if node.children().len() > 0 {
+                stack.push((node.children(), start));
+            }
+        }
+        out.push(&content[copied..]);
+        out.text
     }
 
     /// Skip a Typst line or nested block comment starting at `index`.
@@ -759,6 +815,11 @@ impl TypstExtractor {
             let c_len = c.len_utf8();
 
             match c {
+                // `\#`, `\*` and the like are the character itself; `\u{1F600}` names one ~keep
+                '\\' if let Some((escaped, consumed)) = Self::parse_escape(&raw[byte_pos..]) => {
+                    text.push(escaped);
+                    byte_pos += consumed;
+                }
                 '*' => {
                     if let Some(close_byte) = Self::find_closing_marker_byte(raw, byte_pos + c_len, b'*') {
                         let start = text.len() as u32;
@@ -811,6 +872,23 @@ impl TypstExtractor {
         (text, annotations)
     }
 
+    /// The character a Typst escape at the start of `s` stands for, and its length in bytes:
+    /// `\` and an ASCII punctuation character, or `\u{...}` with a hexadecimal code point.
+    fn parse_escape(s: &str) -> Option<(char, usize)> {
+        let rest = s.strip_prefix('\\')?;
+        if let Some(hex) = rest.strip_prefix("u{") {
+            // The hex digits, then the closing brace right after them ~keep
+            let digits = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+            if hex.as_bytes().get(digits) != Some(&b'}') {
+                return None;
+            }
+            let escaped = char::from_u32(u32::from_str_radix(&hex[..digits], 16).ok()?)?;
+            return Some((escaped, 1 + "u{".len() + digits + 1));
+        }
+        let escaped = rest.chars().next().filter(char::is_ascii_punctuation)?;
+        Some((escaped, 2))
+    }
+
     /// Find the byte index of a closing ASCII marker character starting from byte position `start`.
     fn find_closing_marker_byte(raw: &str, start: usize, marker: u8) -> Option<usize> {
         let bytes = raw.as_bytes();
@@ -832,6 +910,47 @@ impl TypstExtractor {
         let after = s.strip_prefix(prefix)?;
         let end = after.find(']')?;
         Some(after[..end].to_string())
+    }
+}
+
+/// Comment-free source as it is assembled, with whether its current line holds anything but
+/// whitespace, kept up to date as text is appended so no line is ever scanned twice.
+#[cfg(feature = "office")]
+struct CommentFreeText {
+    text: String,
+    line_blank: bool,
+}
+
+#[cfg(feature = "office")]
+impl CommentFreeText {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            text: String::with_capacity(capacity),
+            line_blank: true,
+        }
+    }
+
+    fn push(&mut self, segment: &str) {
+        match segment.rfind('\n') {
+            Some(newline) => self.line_blank = segment[newline + 1..].trim().is_empty(),
+            None => self.line_blank &= segment.trim().is_empty(),
+        }
+        self.text.push_str(segment);
+    }
+
+    /// After a comment that ends at `index`: when the comment had its line to itself, drop
+    /// the rest of that line and its line break, and return where the source continues. A
+    /// comment is not a blank line, so it must not end the paragraph around it.
+    fn drop_comment_line(&mut self, content: &str, index: usize) -> usize {
+        let rest = &content[index..];
+        let trailing = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if !self.line_blank || !rest[trailing..].starts_with('\n') {
+            return index;
+        }
+        // The line holds only whitespace, which goes with it ~keep
+        let line_start = self.text.trim_end_matches([' ', '\t']).len();
+        self.text.truncate(line_start);
+        index + trailing + 1
     }
 }
 
@@ -880,12 +999,21 @@ impl InternalDocumentExtractor for TypstExtractor {
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
         let _ = config;
-        let typst_str = String::from_utf8_lossy(content).into_owned();
+        let decoded = crate::utils::decode_markup_source(content);
+        let decoded_lossily = decoded.replaced_characters;
+        let typst_str = decoded.text;
         let (_text, metadata) = Self::extract_from_typst(&typst_str);
 
         let mut doc = Self::build_internal_document(&typst_str);
         doc.mime_type = mime_type.to_string();
         doc.metadata = metadata;
+        if decoded_lossily {
+            crate::core::diagnostics::push_lossy_decode_warning(
+                &mut doc.processing_warnings,
+                TYPST_WARNING_SOURCE,
+                "Typst source",
+            );
+        }
 
         Ok(doc)
     }
@@ -931,19 +1059,19 @@ impl TypstParser {
     }
 
     fn extract_metadata(&mut self) {
-        if let Some(title) = self.extract_quoted_value("title") {
+        if let Some(title) = self.extract_quoted_value(&TITLE_RE) {
             self.metadata.title = Some(title);
         }
 
-        if let Some(author) = self.extract_quoted_value("author") {
+        if let Some(author) = self.extract_quoted_value(&AUTHOR_RE) {
             self.metadata.authors = Some(vec![author]);
         }
 
-        if let Some(date) = self.extract_quoted_value("date") {
+        if let Some(date) = self.extract_quoted_value(&DATE_RE) {
             self.metadata.created_at = Some(date);
         }
 
-        if let Some(subject) = self.extract_quoted_value("subject") {
+        if let Some(subject) = self.extract_quoted_value(&SUBJECT_RE) {
             self.metadata.subject = Some(subject);
         }
 
@@ -952,21 +1080,12 @@ impl TypstParser {
         }
     }
 
-    fn extract_quoted_value(&self, field: &str) -> Option<String> {
-        let pattern = format!(r#"{}:\s*"([^"]*)""#, regex::escape(field));
-        if let Ok(re) = Regex::new(&pattern)
-            && let Some(caps) = re.captures(&self.content)
-        {
-            return caps.get(1).map(|m| m.as_str().to_string());
-        }
-        None
+    fn extract_quoted_value(&self, re: &Regex) -> Option<String> {
+        re.captures(&self.content)?.get(1).map(|m| m.as_str().to_string())
     }
 
     fn extract_keywords(&self) -> Option<Vec<String>> {
-        let pattern = r#"keywords:\s*(?:"([^"]*)"|(\([^)]*\)))"#;
-        if let Ok(re) = Regex::new(pattern)
-            && let Some(caps) = re.captures(&self.content)
-        {
+        if let Some(caps) = KEYWORDS_RE.captures(&self.content) {
             if let Some(m) = caps.get(1) {
                 let keywords: Vec<String> = m
                     .as_str()
@@ -981,12 +1100,9 @@ impl TypstParser {
             if let Some(m) = caps.get(2) {
                 let array_str = m.as_str();
                 let mut keywords = Vec::new();
-                let item_pattern = r#""([^"]*)""#;
-                if let Ok(item_re) = Regex::new(item_pattern) {
-                    for item_caps in item_re.captures_iter(array_str) {
-                        if let Some(keyword) = item_caps.get(1) {
-                            keywords.push(keyword.as_str().to_string());
-                        }
+                for item_caps in QUOTED_ITEM_RE.captures_iter(array_str) {
+                    if let Some(keyword) = item_caps.get(1) {
+                        keywords.push(keyword.as_str().to_string());
                     }
                 }
                 if !keywords.is_empty() {
@@ -1284,16 +1400,12 @@ impl TypstParser {
     }
 
     fn extract_link_text(&self, line: &str) -> String {
-        let pattern = r#"#?link\("([^"]*)"\)\[([^\]]*)\]"#;
-        if let Ok(re) = Regex::new(pattern) {
-            return re
-                .replace_all(line, |caps: &regex::Captures| {
-                    let text = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    text.to_string()
-                })
-                .to_string();
-        }
-        line.to_string()
+        INLINE_LINK_RE
+            .replace_all(line, |caps: &regex::Captures| {
+                let text = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                text.to_string()
+            })
+            .to_string()
     }
 
     fn extract_text_from_brackets(&self, line: &str) -> Option<String> {
@@ -1485,6 +1597,7 @@ Done."#;
 )"#;
         let document = TypstExtractor::build_internal_document(content);
 
+        assert_eq!(document.tables.len(), 1);
         assert_eq!(
             document.tables[0].cells,
             vec![
@@ -1493,10 +1606,41 @@ Done."#;
             ]
         );
         assert_eq!(document.tables[0].columns, None);
-
+        assert!(!document.tables[0].has_header);
         let markdown = crate::rendering::render_markdown(&document);
 
         assert_eq!(markdown, "|  |  |\n| --- | --- |\n| Alice | 30 |\n| Bob | 40 |\n");
+    }
+
+    #[test]
+    fn should_preserve_table_wrapped_in_figure() {
+        let content = r#"#figure(
+  align(center)[#table(
+    columns: 3,
+    table.header([Parameter], [Meaning], [Typical]),
+    [`rate`], [Tokens added per second], [`50`],
+    [`burst`], [Maximum tokens], [`100`],
+  )],
+  kind: table,
+)"#;
+        let document = TypstExtractor::build_internal_document(content);
+
+        assert_eq!(
+            document.tables[0].cells,
+            vec![
+                vec!["Parameter".to_string(), "Meaning".to_string(), "Typical".to_string()],
+                vec![
+                    "`rate`".to_string(),
+                    "Tokens added per second".to_string(),
+                    "`50`".to_string()
+                ],
+                vec!["`burst`".to_string(), "Maximum tokens".to_string(), "`100`".to_string()],
+            ]
+        );
+        assert_eq!(
+            crate::rendering::render_markdown(&document),
+            "| Parameter | Meaning | Typical |\n| --- | --- | --- |\n| \\`rate\\` | Tokens added per second | \\`50\\` |\n| \\`burst\\` | Maximum tokens | \\`100\\` |\n"
+        );
     }
 
     #[test]
@@ -1521,6 +1665,7 @@ Done."#;
             document.tables[0].columns,
             Some(vec!["Name".to_string(), "Age".to_string()])
         );
+        assert!(document.tables[0].has_header);
 
         let markdown = crate::rendering::render_markdown(&document);
 
@@ -1752,5 +1897,164 @@ Actual content"#;
             "#import must not warn, got {:?}",
             typst_warnings(&doc)
         );
+    }
+
+    /// The text of every paragraph, in document order.
+    fn typst_paragraphs(content: &str) -> Vec<String> {
+        use crate::types::internal::ElementKind;
+        TypstExtractor::build_internal_document(content)
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, ElementKind::Paragraph))
+            .map(|e| e.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn should_leave_out_line_and_block_comments() {
+        let content = "Before // a line comment\n// a whole comment line\n/* block /* nested */ comment\nspanning lines */\nAfter, see #link(\"https://x.org/a//b\")[the site] and https://y.org.\n\n`raw // kept` text.";
+        assert_eq!(
+            typst_paragraphs(content),
+            ["Before After, see the site and https://y.org.", "raw // kept text."]
+        );
+    }
+
+    #[test]
+    fn should_treat_quotes_in_markup_parentheses_as_text_and_keep_whole_urls() {
+        let content = "He said (a \"quote\" // hidden\nand more) and (b /* gone */ c).\n\nVisit https://x.org/a//b after, or #link(\"https://y.org/c//d\")[the page] // note\n";
+        assert_eq!(
+            typst_paragraphs(content),
+            [
+                "He said (a \"quote\" and more) and (b c).",
+                "Visit https://x.org/a//b after, or the page"
+            ]
+        );
+    }
+
+    #[test]
+    fn should_treat_strings_in_statements_and_code_expressions_as_strings() {
+        assert_eq!(typst_paragraphs("#let marker = \"/*\"\nVisible."), ["Visible."]);
+        assert_eq!(
+            typst_paragraphs("Text #(\"/*\")\nVisible after."),
+            ["Text #(\"/*\") Visible after."]
+        );
+        assert_eq!(typst_paragraphs("Note #\"//\" here // gone\n"), ["Note #\"//\" here"]);
+    }
+
+    #[test]
+    fn should_treat_strings_in_multiline_code_blocks_as_strings() {
+        // A code block's string is no comment, however many lines the block spans ~keep
+        for source in [
+            "#let sample() = {\n  let marker = \"/*\"\n}\nVisible.",
+            "#{\n  let x = \"//\"\n}\nVisible.",
+            "#if true {\n  \"/*\"\n} else {\n  \"*/\"\n}\nVisible.",
+        ] {
+            assert_eq!(TypstExtractor::strip_comments(source), source);
+        }
+        assert_eq!(
+            TypstExtractor::strip_comments("#let f() = {\n  \"/*\"\n}\nKept // gone\n"),
+            "#let f() = {\n  \"/*\"\n}\nKept \n"
+        );
+        // In markup a brace is text, and a comment after it is still one ~keep
+        assert_eq!(typst_paragraphs("Set {a} here // gone"), ["Set {a} here"]);
+    }
+
+    #[test]
+    fn should_use_typst_comment_tokens_after_escaped_hashes_and_inline_code() {
+        for (source, expected) in [
+            (
+                "\\#{before \"/* hidden */\" after}\nVisible.",
+                "\\#{before \"\" after}\nVisible.",
+            ),
+            (
+                "\\#call(\"/* hidden */\") after\nVisible.",
+                "\\#call(\"\") after\nVisible.",
+            ),
+            (
+                "#if true { \"ok\" } Before \"/* hidden */\" after.\nVisible.",
+                "#if true { \"ok\" } Before \"\" after.\nVisible.",
+            ),
+            (
+                "#{ [Before (\"/* hidden */\") after.] }\nVisible.",
+                "#{ [Before (\"\") after.] }\nVisible.",
+            ),
+        ] {
+            assert_eq!(TypstExtractor::strip_comments(source), expected);
+        }
+    }
+
+    #[test]
+    fn should_preserve_strings_in_loop_and_context_code_blocks() {
+        for (source, expected) in [
+            (
+                "#while false {\n  let marker = \"/*\"\n}\nVisible.",
+                "#while false {\n  let marker = \"/*\"\n}\nVisible.",
+            ),
+            (
+                "#for x in (1, 2) {\n  let marker = \"/*\"\n}\nVisible.",
+                "#for x in (1, 2) {\n  let marker = \"/*\"\n}\nVisible.",
+            ),
+            (
+                "#context {\n  let marker = \"/*\"\n}\nVisible.",
+                "#context {\n  let marker = \"/*\"\n}\nVisible.",
+            ),
+        ] {
+            assert_eq!(TypstExtractor::strip_comments(source), expected);
+        }
+    }
+
+    #[test]
+    fn should_keep_comment_line_boundaries_and_incomplete_literal_text() {
+        for (source, expected) in [
+            ("First\r\n// gone\r\nSecond", "First\r\nSecond"),
+            ("λ /* gone */ μ", "λ μ"),
+            ("Before /* unclosed", "Before "),
+            ("Before `/* raw", "Before `/* raw"),
+        ] {
+            assert_eq!(TypstExtractor::strip_comments(source), expected);
+        }
+    }
+
+    #[test]
+    fn should_read_repeated_comments_and_unterminated_escapes_in_linear_time() {
+        // A scan of the whole line or the whole rest per occurrence would take millions of steps ~keep
+        let comments = "a /* c */ ".repeat(20_000);
+        assert_eq!(typst_paragraphs(&comments), [vec!["a"; 20_000].join(" ")]);
+        let escapes = "\\u{".repeat(20_000);
+        assert!(!typst_paragraphs(&escapes).is_empty());
+    }
+
+    #[test]
+    fn should_read_an_escape_as_the_character_it_stands_for() {
+        assert_eq!(
+            typst_paragraphs("A \\# hash, \\*no bold\\*, a \\\\ backslash and \\u{1F600}."),
+            ["A # hash, *no bold*, a \\ backslash and \u{1F600}."]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_typst_text_and_warn_when_one_stray_byte_is_not_utf8() {
+        use crate::plugins::InternalDocumentExtractor as _;
+        let mut content = "= 건강검진 안내\n\n".as_bytes().to_vec();
+        content.push(0xFF);
+        content.push(b'\n');
+
+        let doc = TypstExtractor::new()
+            .extract_content(
+                &content,
+                "text/vnd.typst",
+                &crate::core::config::ExtractionConfig::default(),
+            )
+            .await
+            .expect("extraction should succeed");
+
+        assert!(
+            doc.elements.iter().any(|e| e.text == "건강검진 안내"),
+            "valid multi-byte text must not turn into mojibake: {:?}",
+            doc.elements
+        );
+        let warnings: Vec<_> = doc.processing_warnings.iter().filter(|w| w.source == "typst").collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("not valid UTF-8"), "{warnings:?}");
     }
 }

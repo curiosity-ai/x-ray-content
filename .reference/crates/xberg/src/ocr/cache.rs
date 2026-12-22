@@ -2,9 +2,10 @@ use super::error::OcrError;
 use super::utils::compute_hash;
 use crate::cache::version::cache_version_tag;
 use crate::core::config::OutputFormat;
+use crate::core::extractor::cacheability;
 use crate::telemetry::conventions;
-use crate::types::OcrExtractionResult;
 use crate::types::internal::InternalDocument;
+use crate::types::{OcrExtractionResult, formats::RawOcrSourceFrame};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -27,6 +28,11 @@ struct CachedOcrResult {
     /// The `#[serde(skip)]` structured document, carried out of band.
     #[serde(default)]
     internal_document: Option<InternalDocument>,
+    #[serde(default)]
+    raw_ocr_source_frame: Option<RawOcrSourceFrame>,
+    /// The document field of the same name, which its own `Serialize` impl skips.
+    #[serde(default)]
+    ocr_text_claimed_by_tables: bool,
 }
 
 /// Borrowing counterpart of [`CachedOcrResult`] used on the write path.
@@ -39,6 +45,9 @@ struct CachedOcrResult {
 struct CachedOcrResultRef<'a> {
     result: &'a OcrExtractionResult,
     internal_document: &'a Option<InternalDocument>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_ocr_source_frame: Option<RawOcrSourceFrame>,
+    ocr_text_claimed_by_tables: bool,
 }
 
 impl CachedOcrResult {
@@ -46,12 +55,17 @@ impl CachedOcrResult {
     fn into_result(self) -> OcrExtractionResult {
         let mut result = self.result;
         result.internal_document = self.internal_document;
+        result.raw_ocr_source_frame = self.raw_ocr_source_frame;
+        if let Some(document) = result.internal_document.as_mut() {
+            document.ocr_text_claimed_by_tables = self.ocr_text_claimed_by_tables;
+        }
         result
     }
 }
 
 /// File-backed msgpack cache for OCR extraction results, keyed by image + config hash.
 #[cfg_attr(alef, alef(skip))]
+#[derive(Clone)]
 pub struct OcrCache {
     cache_dir: PathBuf,
 }
@@ -124,65 +138,11 @@ impl OcrCache {
         result: &OcrExtractionResult,
     ) -> Result<(), OcrError> {
         let cache_key = self.generate_cache_key(image_hash, backend, config, output_format);
-        let cache_path = self.get_cache_path(&cache_key);
-
-        fs::create_dir_all(&self.cache_dir).map_err(|e| {
-            tracing::warn!(
-                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
-                { conventions::CACHE_KEY } = cache_key.as_str(),
-                error = %e,
-                "Failed to create the OCR cache directory; the result will not be cached"
-            );
-            OcrError::CacheError(format!("Failed to create cache directory: {}", e))
-        })?;
-
-        // Serialize the envelope, not the bare result: the result's own
-        // `Serialize` impl drops `internal_document`.
-        let envelope = CachedOcrResultRef {
-            result,
-            internal_document: &result.internal_document,
-        };
-        let serialized = rmp_serde::to_vec_named(&envelope).map_err(|e| {
-            tracing::warn!(
-                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
-                { conventions::CACHE_KEY } = cache_key.as_str(),
-                error = %e,
-                "Failed to serialize the OCR result; it will not be cached"
-            );
-            OcrError::CacheError(format!("Failed to serialize result: {}", e))
-        })?;
-
-        let pid = std::process::id();
-        let thread_id = std::thread::current().id();
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let temp_name = format!("{}.tmp.{}.{:?}.{}", cache_key, pid, thread_id, timestamp);
-        let temp_path = self.cache_dir.join(temp_name);
-
-        fs::write(&temp_path, &serialized).map_err(|e| {
-            tracing::warn!(
-                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
-                { conventions::CACHE_KEY } = cache_key.as_str(),
-                error = %e,
-                "Failed to write the temporary OCR cache file; the result will not be cached"
-            );
-            OcrError::CacheError(format!("Failed to write temp cache file: {}", e))
-        })?;
-
-        fs::rename(&temp_path, &cache_path).map_err(|e| {
-            tracing::warn!(
-                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
-                { conventions::CACHE_KEY } = cache_key.as_str(),
-                error = %e,
-                "Failed to publish the OCR cache entry; the result will not be cached"
-            );
-            if let Err(e) = fs::remove_file(&temp_path) {
-                tracing::debug!("Failed to clean up the temporary OCR cache file: {}", e);
-            }
-            OcrError::CacheError(format!("Failed to rename cache file: {}", e))
-        })?;
+        self.ensure_cache_dir(&cache_key)?;
+        let serialized = Self::serialize_cached_result(result, &cache_key)?;
+        if !self.write_cache_file(&cache_key, &serialized)? {
+            return Ok(());
+        }
 
         tracing::debug!(
             { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
@@ -193,6 +153,88 @@ impl OcrCache {
         );
 
         Ok(())
+    }
+
+    fn ensure_cache_dir(&self, cache_key: &str) -> Result<(), OcrError> {
+        fs::create_dir_all(&self.cache_dir).map_err(|e| {
+            tracing::warn!(
+                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
+                { conventions::CACHE_KEY } = cache_key,
+                error = %e,
+                "Failed to create the OCR cache directory; the result will not be cached"
+            );
+            OcrError::CacheError(format!("Failed to create cache directory: {}", e))
+        })
+    }
+
+    fn serialize_cached_result(result: &OcrExtractionResult, cache_key: &str) -> Result<Vec<u8>, OcrError> {
+        let envelope = CachedOcrResultRef {
+            result,
+            internal_document: &result.internal_document,
+            raw_ocr_source_frame: result.raw_ocr_source_frame,
+            ocr_text_claimed_by_tables: result
+                .internal_document
+                .as_ref()
+                .is_some_and(|document| document.ocr_text_claimed_by_tables),
+        };
+        rmp_serde::to_vec_named(&envelope).map_err(|e| {
+            tracing::warn!(
+                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
+                { conventions::CACHE_KEY } = cache_key,
+                error = %e,
+                "Failed to serialize the OCR result; it will not be cached"
+            );
+            OcrError::CacheError(format!("Failed to serialize result: {}", e))
+        })
+    }
+
+    fn write_cache_file(&self, cache_key: &str, serialized: &[u8]) -> Result<bool, OcrError> {
+        let cache_path = self.get_cache_path(cache_key);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_name = format!(
+            "{}.tmp.{}.{:?}.{}",
+            cache_key,
+            std::process::id(),
+            std::thread::current().id(),
+            timestamp
+        );
+        let temp_path = self.cache_dir.join(temp_name);
+
+        fs::write(&temp_path, serialized).map_err(|e| {
+            tracing::warn!(
+                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
+                { conventions::CACHE_KEY } = cache_key,
+                error = %e,
+                "Failed to write the temporary OCR cache file; the result will not be cached"
+            );
+            OcrError::CacheError(format!("Failed to write temp cache file: {}", e))
+        })?;
+
+        if cacheability::ocr_stop_requested() {
+            fs::remove_file(&temp_path).map_err(|error| {
+                OcrError::CacheError(format!(
+                    "Failed to remove temporary cache file after cancellation: {error}"
+                ))
+            })?;
+            return Ok(false);
+        }
+
+        fs::rename(&temp_path, &cache_path).map_err(|e| {
+            tracing::warn!(
+                { conventions::OPERATION } = conventions::operations::CACHE_WRITE,
+                { conventions::CACHE_KEY } = cache_key,
+                error = %e,
+                "Failed to publish the OCR cache entry; the result will not be cached"
+            );
+            if let Err(e) = fs::remove_file(&temp_path) {
+                tracing::debug!("Failed to clean up the temporary OCR cache file: {}", e);
+            }
+            OcrError::CacheError(format!("Failed to rename cache file: {}", e))
+        })?;
+        Ok(true)
     }
 
     /// Emit OCR cache-lookup telemetry.
@@ -321,8 +363,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -357,8 +398,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -384,8 +424,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -434,8 +473,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         let result2 = OcrExtractionResult {
@@ -443,8 +481,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -474,8 +511,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         let result2 = OcrExtractionResult {
@@ -483,8 +519,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -520,8 +555,7 @@ mod tests {
             mime_type: "text/markdown".to_string(),
             metadata: HashMap::new(),
             tables: vec![table],
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -550,8 +584,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata,
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -582,8 +615,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -639,8 +671,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -701,8 +732,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -721,6 +751,8 @@ mod tests {
             metadata: HashMap::new(),
             tables: Vec::new(),
             ocr_elements: None,
+            raw_ocr_source_frame: None,
+            retained_hocr_read: None,
             internal_document: Some(InternalDocument {
                 source_format: "hocr".to_string(),
                 mime_type: "text/plain".to_string(),
@@ -774,8 +806,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache
@@ -828,12 +859,44 @@ mod tests {
     }
 
     #[test]
+    fn cached_result_should_preserve_that_tables_claimed_the_page_text() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache = OcrCache::new(Some(temp_dir.path().to_path_buf())).unwrap();
+        let mut original = result_with_internal_document();
+        if let Some(document) = original.internal_document.as_mut() {
+            document.ocr_text_claimed_by_tables = true;
+        }
+        cache
+            .set_cached_result("img", "tesseract", "eng", None, &original)
+            .unwrap();
+
+        let cached = cache
+            .get_cached_result("img", "tesseract", "eng", None)
+            .unwrap()
+            .expect("the entry must be a hit");
+
+        assert!(
+            cached
+                .internal_document
+                .is_some_and(|document| document.ocr_text_claimed_by_tables),
+            "a cache hit must not let the PDF route refill a page its tables emptied"
+        );
+    }
+
+    #[test]
     fn cache_hit_should_equal_cache_miss_for_the_same_input() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cache = OcrCache::new(Some(temp_dir.path().to_path_buf())).unwrap();
 
         // The value a cache miss would produce.
-        let fresh = result_with_internal_document();
+        let mut fresh = result_with_internal_document();
+        fresh.raw_ocr_source_frame = Some(RawOcrSourceFrame { dimensions: (300, 400) });
+        assert!(
+            serde_json::to_value(&fresh)
+                .unwrap()
+                .get("raw_ocr_source_frame")
+                .is_none()
+        );
         cache
             .set_cached_result("img", "tesseract", "eng", None, &fresh)
             .unwrap();
@@ -843,6 +906,7 @@ mod tests {
             .unwrap()
             .expect("the entry must be a hit");
 
+        assert_eq!(hit.raw_ocr_source_frame.unwrap().dimensions, (300, 400));
         assert_eq!(hit.content, fresh.content);
         assert_eq!(hit.mime_type, fresh.mime_type);
         assert_eq!(hit.tables.len(), fresh.tables.len());
@@ -863,8 +927,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
         cache
             .set_cached_result("img", "tesseract", "eng", None, &result)
@@ -888,8 +951,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         // Old on-disk shape: the bare result, without the envelope.
@@ -936,8 +998,7 @@ mod tests {
             mime_type: "text/plain".to_string(),
             metadata: HashMap::new(),
             tables: Vec::new(),
-            ocr_elements: None,
-            internal_document: None,
+            ..Default::default()
         };
 
         cache

@@ -1,30 +1,41 @@
 {
+  "author": {
+    "name": "Na'aman Hirschfeld",
+    "email": "naaman@xberg.io"
+  },
+  "contributors": [
+    {
+      "name": "Tobias Perlstein",
+      "email": "tobias@xberg.io"
+    }
+  ],
   "name": "@xberg-io/xberg",
-  "version": "1.1.3",
+  "version": "2.0.0",
   "description": "High-performance document intelligence library",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xberg-io/xberg.git"
   },
-  "main": "index.js",
+  "main": "loader.cjs",
   "types": "index.d.ts",
   "exports": {
     ".": {
       "types": "./index.d.ts",
-      "require": "./index.js",
-      "default": "./index.js"
+      "import": "./loader.mjs",
+      "require": "./loader.cjs",
+      "default": "./loader.cjs"
     }
   },
-  "files": ["index.js", "index.d.ts", "*.node"],
-  "optionalDependencies": {
-    "@xberg-io/xberg-linux-x64-gnu": "1.1.3",
-    "@xberg-io/xberg-linux-arm64-gnu": "1.1.3",
-    "@xberg-io/xberg-linux-x64-musl": "1.1.3",
-    "@xberg-io/xberg-linux-arm64-musl": "1.1.3",
-    "@xberg-io/xberg-darwin-arm64": "1.1.3",
-    "@xberg-io/xberg-win32-x64-msvc": "1.1.3"
-  },
+  "files": [
+    "index.js",
+    "binding.cjs",
+    "loader.cjs",
+    "loader.mjs",
+    "index.mjs",
+    "index.d.ts",
+    "*.node"
+  ],
   "napi": {
     "packageName": "@xberg-io/xberg",
     "binaryName": "xberg-node",
@@ -38,11 +49,19 @@
     ]
   },
   "scripts": {
-    "build": "npx --yes -p @napi-rs/cli@^3.7.3 napi build --platform --release",
-    "artifacts": "npx --yes -p @napi-rs/cli@^3.7.3 napi artifacts",
-    "prepublishOnly": "npx --yes -p @napi-rs/cli@^3.7.3 napi prepublish -t npm --skip-optional-publish"
+    "build": "napi build --no-js --platform --release",
+    "artifacts": "napi artifacts",
+    "test": "node --test tests/*.test.mjs",
+    "prepublishOnly": "napi prepublish -t npm --skip-optional-publish"
   },
-  "engines": { "node": ">= 22" },
-  "publishConfig": { "access": "public" },
-  "devDependencies": { "@napi-rs/cli": "^3.7.3", "@types/node": "^26.0.0" }
+  "engines": {
+    "node": ">= 22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1",
+    "@types/node": "^26.6.11"
+  }
 }

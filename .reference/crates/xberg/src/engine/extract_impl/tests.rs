@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
@@ -8,10 +9,159 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::config::concurrency::LayoutBatchWorkload;
 
+#[path = "tests/batch_plan_and_url.rs"]
+mod batch_plan_and_url;
+#[path = "tests/late_size_probe.rs"]
+mod late_size_probe;
+
 #[test]
 fn extraction_cache_namespaces_invalidate_pre_f32_pdf_results() {
     assert_eq!(CACHE_KEY_NAMESPACE, b"xberg-engine-extract-v2");
     assert_eq!(BATCH_CACHE_KEY_NAMESPACE, b"xberg-engine-extract-batch-v2");
+}
+
+#[test]
+fn effective_input_config_borrows_base_when_input_has_no_overrides() {
+    let base = ExtractionConfig::default();
+    let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
+
+    let effective = effective_input_config(&input, &base).unwrap();
+
+    assert!(matches!(effective, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(effective.as_ref(), &base));
+}
+
+#[test]
+fn effective_input_config_owns_merged_config_when_input_has_overrides() {
+    let base = ExtractionConfig::default();
+    let input = ExtractInput {
+        config: Some(crate::core::config::FileExtractionConfig {
+            ocr_mode: Some(crate::OcrMode::Force),
+            ..Default::default()
+        }),
+        ..ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None)
+    };
+
+    let effective = effective_input_config(&input, &base).unwrap();
+
+    assert!(matches!(effective, Cow::Owned(_)));
+    assert!(effective.ocr_mode.forces_all());
+}
+
+#[test]
+fn effective_input_config_preserves_cancelled_token_without_installing_one() {
+    let token = crate::cancellation::CancellationToken::new();
+    token.cancel();
+    let base = ExtractionConfig {
+        extraction_timeout_secs: Some(30),
+        cancel_token: Some(token),
+        ..Default::default()
+    };
+    let input = ExtractInput {
+        config: Some(crate::core::config::FileExtractionConfig {
+            ocr_mode: Some(crate::OcrMode::Force),
+            ..Default::default()
+        }),
+        ..ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None)
+    };
+
+    let effective = effective_input_config(&input, &base).unwrap();
+
+    assert!(matches!(effective, Cow::Owned(_)));
+    assert!(
+        effective
+            .cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    );
+
+    let without_token = ExtractionConfig {
+        extraction_timeout_secs: Some(30),
+        cancel_token: None,
+        ..Default::default()
+    };
+    let input_without_overrides = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
+    let effective = effective_input_config(&input_without_overrides, &without_token).unwrap();
+    assert!(matches!(effective, Cow::Borrowed(_)));
+    assert!(effective.cancel_token.is_none());
+}
+
+#[test]
+fn content_cache_key_ignores_the_internal_timeout_cancellation_token() {
+    let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
+    let without_token = ExtractionConfig {
+        extraction_timeout_secs: Some(30),
+        ..Default::default()
+    };
+    let mut with_token = without_token.clone();
+    with_token.ensure_cancel_token();
+
+    assert_eq!(
+        content_cache_key(&input, &without_token),
+        content_cache_key(&input, &with_token)
+    );
+}
+
+#[test]
+fn content_cache_key_changes_when_per_input_config_changes() {
+    let base = ExtractionConfig::default();
+    let without_override = ExtractInput::from_bytes(b"same bytes".to_vec(), "text/plain", None);
+    let with_override = ExtractInput {
+        config: Some(crate::core::config::FileExtractionConfig {
+            ocr_mode: Some(crate::OcrMode::Force),
+            ..Default::default()
+        }),
+        ..without_override.clone()
+    };
+
+    assert_ne!(
+        content_cache_key(&without_override, &base),
+        content_cache_key(&with_override, &base),
+        "a per-input override must participate in the content cache key"
+    );
+}
+
+#[test]
+fn content_cache_key_changes_with_keep_native_content() {
+    let input = ExtractInput::from_bytes(b"same bytes".to_vec(), "application/pdf", None);
+    let pages = |keep_native_content: bool| ExtractionConfig {
+        pages: Some(crate::core::config::PageConfig {
+            extract_pages: true,
+            keep_native_content,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let off = content_cache_key(&input, &pages(false));
+    assert!(off.is_some(), "a bytes input with the cache on has a key");
+    assert_ne!(off, content_cache_key(&input, &pages(true)));
+}
+
+#[test]
+fn a_per_input_override_with_keep_native_content_needs_extract_pages() {
+    let with_pages = |pages: crate::core::config::PageConfig| ExtractInput {
+        config: Some(crate::core::config::FileExtractionConfig {
+            pages: Some(pages),
+            ..Default::default()
+        }),
+        ..ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None)
+    };
+    let rejected = with_pages(crate::core::config::PageConfig {
+        keep_native_content: true,
+        ..Default::default()
+    });
+    let accepted = with_pages(crate::core::config::PageConfig {
+        extract_pages: true,
+        keep_native_content: true,
+        ..Default::default()
+    });
+    let no_override = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
+
+    let error = validate_input_overrides(&[no_override.clone(), rejected])
+        .expect_err("an override with the setting on and extract_pages off is invalid");
+    assert!(matches!(error, XbergError::Validation { .. }), "got: {error:?}");
+    validate_input_overrides(&[no_override, accepted]).expect("a valid override passes");
 }
 
 #[tokio::test]
@@ -231,7 +381,10 @@ fn should_map_every_variant_to_its_canonical_code_and_type() {
     }
 }
 
-#[tokio::test]
+/// The size probe of a local file runs on the blocking pool under a 25 ms budget. The clock is
+/// paused so a loaded host cannot spend the budget: it does not advance while a blocking task is
+/// pending. The probe therefore always finishes here; `late_size_probe` covers one that does not.
+#[tokio::test(start_paused = true)]
 async fn batch_scheduler_prioritizes_larger_inputs() {
     let directory = tempdir().unwrap();
     let large_path = directory.path().join("large.pdf");
@@ -239,9 +392,17 @@ async fn batch_scheduler_prioritizes_larger_inputs() {
     large_file.write_all(&[0; 32]).unwrap();
 
     let pending = [
-        (0, ExtractInput::from_bytes([0], "application/pdf", None), "small"),
+        (
+            0,
+            ExtractInput::from_bytes([0].to_vec(), "application/pdf", None),
+            "small",
+        ),
         (1, ExtractInput::from_uri(large_path.to_string_lossy()), "large"),
-        (2, ExtractInput::from_bytes([0; 8], "application/pdf", None), "medium"),
+        (
+            2,
+            ExtractInput::from_bytes([0; 8].to_vec(), "application/pdf", None),
+            "medium",
+        ),
     ]
     .into_iter()
     .map(|(index, input, source)| (index, input, source.to_string()))
@@ -269,9 +430,17 @@ async fn batch_scheduler_respects_per_input_local_policy() {
         ..Default::default()
     });
     let pending = [
-        (0, ExtractInput::from_bytes([0], "application/pdf", None), "small"),
+        (
+            0,
+            ExtractInput::from_bytes([0].to_vec(), "application/pdf", None),
+            "small",
+        ),
         (1, denied, "denied"),
-        (2, ExtractInput::from_bytes([0; 8], "application/pdf", None), "medium"),
+        (
+            2,
+            ExtractInput::from_bytes([0; 8].to_vec(), "application/pdf", None),
+            "medium",
+        ),
     ]
     .into_iter()
     .map(|(index, input, source)| (index, input, source.to_string()))
@@ -288,10 +457,22 @@ async fn batch_scheduler_respects_per_input_local_policy() {
 #[tokio::test]
 async fn batch_scheduler_preserves_tie_order_and_remote_slots() {
     let pending = [
-        (0, ExtractInput::from_bytes([0; 8], "application/pdf", None), "first"),
+        (
+            0,
+            ExtractInput::from_bytes([0; 8].to_vec(), "application/pdf", None),
+            "first",
+        ),
         (1, ExtractInput::from_uri("https://example.com/a.pdf"), "remote"),
-        (2, ExtractInput::from_bytes([0; 32], "application/pdf", None), "large"),
-        (3, ExtractInput::from_bytes([0; 8], "application/pdf", None), "second"),
+        (
+            2,
+            ExtractInput::from_bytes([0; 32].to_vec(), "application/pdf", None),
+            "large",
+        ),
+        (
+            3,
+            ExtractInput::from_bytes([0; 8].to_vec(), "application/pdf", None),
+            "second",
+        ),
     ]
     .into_iter()
     .map(|(index, input, source)| (index, input, source.to_string()))
@@ -336,7 +517,10 @@ async fn batch_scheduler_restores_public_result_order_after_prioritizing() {
     }
 
     let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(2) }),
+        concurrency: Some(crate::core::config::ConcurrencyConfig {
+            max_threads: Some(2),
+            max_concurrent_ocr: None,
+        }),
         max_concurrent_extractions: Some(2),
         ..Default::default()
     };
@@ -354,6 +538,46 @@ async fn batch_scheduler_restores_public_result_order_after_prioritizing() {
             .collect::<Vec<_>>(),
         contents.iter().map(|content| content.trim()).collect::<Vec<_>>()
     );
+}
+
+#[cfg(all(feature = "excel", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+#[test]
+fn a_panicking_excel_read_leaves_sibling_batch_results_intact() {
+    let runtime = crate::core::runtime::global_runtime().unwrap();
+    let pending = [b"first sibling".as_slice(), b"panic workbook", b"last sibling"];
+    let mut completed = runtime
+        .block_on(run_bounded_batch_tasks(
+            VecDeque::from([0, 1, 2]),
+            2,
+            |index| async move {
+                run_batch_item(index, index.to_string(), None, None, || async move {
+                    if index == 1 {
+                        return crate::extractors::excel::run_excel_read(runtime.handle(), None, || {
+                            panic!("synthetic workbook reader panic")
+                        })
+                        .await;
+                    }
+                    let input = ExtractInput::from_bytes(pending[index].to_vec(), "text/plain", None);
+                    crate::extract(input, &ExtractionConfig::default()).await
+                })
+                .await
+            },
+        ))
+        .expect("Excel parser panic must be contained in its batch item");
+    completed.sort_by_key(|item| item.index);
+    assert_eq!(completed.iter().map(|item| item.index).collect::<Vec<_>>(), [0, 1, 2]);
+    for item in completed {
+        if item.index == 1 {
+            let error = item.result.unwrap_err();
+            assert_eq!(error_type(&error), "parsing");
+            assert_eq!(error_code(&error), 1001);
+        } else {
+            let item_output = item.result.unwrap();
+            assert!(item_output.errors.is_empty());
+            assert_eq!(item_output.results.len(), 1);
+            assert_eq!(item_output.results[0].content.trim().as_bytes(), pending[item.index]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -388,6 +612,93 @@ async fn bounded_batch_scheduler_caps_in_flight_tasks() {
 
     assert_eq!(completed.len(), 8);
     assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn streamed_batch_hands_over_an_item_before_the_slowest_one_finishes() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pending = (0..2).collect::<VecDeque<_>>();
+    let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut sink = {
+        let gate = Arc::clone(&gate);
+        let delivered = Arc::clone(&delivered);
+        move |_: ExtractionResult| {
+            delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gate.notify_one();
+        }
+    };
+
+    let sink_ref: &mut BatchItemSink = &mut sink;
+    let sink = std::sync::Mutex::new(sink_ref);
+    let retained = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_bounded_batch_tasks_with(
+            pending,
+            2,
+            {
+                let gate = Arc::clone(&gate);
+                move |index| {
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        if index == 1 {
+                            gate.notified().await;
+                        }
+                        BatchItemResult {
+                            index,
+                            source: index.to_string(),
+                            result: Ok(ExtractionResult::default()),
+                        }
+                    }
+                }
+            },
+            Some(&sink),
+        ),
+    )
+    .await
+    .expect("item 1 only finishes once item 0 was handed to the sink, so the sink ran before the batch ended")
+    .unwrap();
+
+    assert!(retained.is_empty(), "streamed items must not be retained");
+    assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn batch_input_progress_scope_reports_zero_based_item_indices() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct IndexSink(Mutex<Vec<usize>>);
+
+    impl crate::engine::seams::ProgressSink for IndexSink {
+        fn emit(&self, _event: crate::engine::seams::ProgressEvent) {}
+
+        fn emit_ocr_page(
+            &self,
+            _page: usize,
+            _total: usize,
+            _completed: usize,
+            _backend: &str,
+            input_index: Option<usize>,
+        ) {
+            self.0
+                .lock()
+                .expect("progress index mutex poisoned")
+                .push(input_index.expect("batch item should carry its index"));
+        }
+    }
+
+    let sink = Arc::new(IndexSink::default());
+    for index in 0..2 {
+        scope_batch_input_progress(sink.clone(), index, async {
+            crate::engine::seams::emit_ocr_page(1, 1, "tesseract");
+        })
+        .await;
+    }
+
+    assert_eq!(*sink.0.lock().expect("progress index mutex poisoned"), vec![0, 1]);
 }
 
 #[tokio::test]
@@ -436,7 +747,10 @@ async fn bounded_batch_scheduler_preserves_completion_and_error_indices() {
 #[cfg(layout_detection)]
 fn engine_batch_execution_plan_matches_layout_aware_resolution() {
     let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(4) }),
+        concurrency: Some(crate::core::config::ConcurrencyConfig {
+            max_threads: Some(4),
+            max_concurrent_ocr: None,
+        }),
         ..Default::default()
     };
     let non_layout = resolve_engine_batch_execution_plan_for(&config, LayoutBatchWorkload::None, 8);
@@ -461,7 +775,10 @@ fn engine_batch_execution_plan_matches_layout_aware_resolution() {
 #[test]
 fn engine_batch_base_config_applies_plan_budget_once() {
     let base = Arc::new(ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
+        concurrency: Some(crate::core::config::ConcurrencyConfig {
+            max_threads: Some(8),
+            max_concurrent_ocr: None,
+        }),
         ..Default::default()
     });
 
@@ -474,6 +791,33 @@ fn engine_batch_base_config_applies_plan_budget_once() {
 
     let reused = resolve_batch_base_config(&adjusted, 2);
     assert!(Arc::ptr_eq(&adjusted, &reused));
+}
+
+/// Only the thread budget is divided across batch workers. `max_concurrent_ocr`
+/// is a bound on host memory, which every worker shares, so dividing it would be
+/// wrong and dropping it silently returns the caller to the automatic limit --
+/// the exact setting they reached for `max_concurrent_ocr` to escape.
+#[test]
+fn engine_batch_base_config_carries_the_configured_recognition_limit() {
+    let base = Arc::new(ExtractionConfig {
+        concurrency: Some(crate::core::config::ConcurrencyConfig {
+            max_threads: Some(8),
+            max_concurrent_ocr: Some(3),
+        }),
+        ..Default::default()
+    });
+
+    let adjusted = resolve_batch_base_config(&base, 2);
+    let concurrency = adjusted
+        .concurrency
+        .as_ref()
+        .expect("batch config keeps a concurrency block");
+    assert_eq!(concurrency.max_threads, Some(2), "the thread budget is the divided one");
+    assert_eq!(
+        concurrency.max_concurrent_ocr,
+        Some(3),
+        "the caller's recognition limit survives the budget rewrite"
+    );
 }
 
 /// Regression test for task #709: `resolve_input_config` is the single choke point
@@ -492,7 +836,7 @@ fn resolve_input_config_installs_a_cancel_token_when_a_timeout_is_configured() {
     };
     let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
 
-    let resolved = resolve_input_config(&input, &base);
+    let resolved = resolve_input_config(&input, &base).unwrap();
 
     assert!(
         resolved.cancel_token.is_some(),
@@ -512,7 +856,7 @@ fn resolve_input_config_preserves_a_caller_supplied_cancel_token() {
     };
     let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
 
-    let resolved = resolve_input_config(&input, &base);
+    let resolved = resolve_input_config(&input, &base).unwrap();
 
     supplied.cancel();
     assert!(
@@ -536,7 +880,7 @@ fn resolve_batch_input_config_shares_the_arc_when_nothing_needs_installing() {
     let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
     let thread_budget = crate::core::config::concurrency::resolve_thread_budget(base.concurrency.as_ref());
 
-    let resolved = resolve_batch_input_config(&input, &base, thread_budget);
+    let resolved = resolve_batch_input_config(&input, &base, thread_budget).unwrap();
 
     assert!(
         Arc::ptr_eq(&resolved, &base),
@@ -555,7 +899,7 @@ fn resolve_batch_input_config_installs_a_cancel_token_when_a_timeout_is_configur
     let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
     let thread_budget = crate::core::config::concurrency::resolve_thread_budget(base.concurrency.as_ref());
 
-    let resolved = resolve_batch_input_config(&input, &base, thread_budget);
+    let resolved = resolve_batch_input_config(&input, &base, thread_budget).unwrap();
 
     assert!(
         resolved.cancel_token.is_some(),
@@ -564,487 +908,120 @@ fn resolve_batch_input_config_installs_a_cancel_token_when_a_timeout_is_configur
     );
 }
 
+/// The per-input companion to `engine_batch_base_config_carries_the_configured_recognition_limit`.
+/// Both resolvers rewrite the concurrency block when the batch divides the thread
+/// budget, and `resolve_batch_input_config` is the one every batch item goes
+/// through, so a caller's `max_concurrent_ocr` has to survive the rewrite here
+/// too. Dropping it returns recognition to the automatic limit, which is the
+/// setting the caller reached for the field to escape.
 #[test]
-fn engine_batch_execution_plan_clamps_explicit_zero_to_one() {
-    let config = ExtractionConfig {
-        max_concurrent_extractions: Some(0),
+fn resolve_batch_input_config_carries_the_configured_recognition_limit() {
+    let base = Arc::new(ExtractionConfig {
+        concurrency: Some(crate::core::config::ConcurrencyConfig {
+            max_threads: Some(8),
+            max_concurrent_ocr: Some(3),
+        }),
         ..Default::default()
-    };
+    });
+    let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
 
+    let resolved = resolve_batch_input_config(&input, &base, 2).unwrap();
+
+    let concurrency = resolved
+        .concurrency
+        .as_ref()
+        .expect("batch config keeps a concurrency block");
+    assert_eq!(concurrency.max_threads, Some(2), "the thread budget is the divided one");
     assert_eq!(
-        resolve_engine_batch_execution_plan_for(&config, LayoutBatchWorkload::None, 8).workers,
-        1
+        concurrency.max_concurrent_ocr,
+        Some(3),
+        "the caller's recognition limit survives the budget rewrite"
     );
 }
 
+/// An input that carries its own overrides takes the clone-and-merge path rather
+/// than the `Arc::clone` fast path, and the budget rewrite then runs on the merged
+/// config. `FileExtractionConfig` has no concurrency block of its own, so the
+/// base's recognition limit is the one that must come out the far side.
 #[test]
-fn engine_batch_execution_plan_without_layout_respects_input_count() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(4) }),
-        ..Default::default()
-    };
-    let inputs = vec![ExtractInput::default()];
-
-    assert_eq!(resolve_engine_batch_execution_plan(&config, &inputs).workers, 1);
-}
-
-#[cfg(layout_detection)]
-#[test]
-fn engine_batch_classifies_all_markdown_pdfs_for_single_layout_worker() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
-        layout: Some(Default::default()),
-        use_layout_for_markdown: true,
-        disable_ocr: true,
-        ..Default::default()
-    };
-    let inputs = vec![ExtractInput::from_uri("document.pdf"); 4];
-
-    assert_eq!(classify_layout_batch(&config, &inputs), LayoutBatchWorkload::All);
-    let plan = resolve_engine_batch_execution_plan(&config, &inputs);
-    assert_eq!(plan.workers, 1);
-    assert_eq!(plan.thread_budget, 8);
-}
-
-#[cfg(layout_detection)]
-#[test]
-fn engine_batch_classifies_disabled_layout_as_none_when_ocr_is_disabled() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
-        layout: Some(Default::default()),
-        use_layout_for_markdown: false,
-        disable_ocr: true,
-        ..Default::default()
-    };
-    let inputs = vec![ExtractInput::from_uri("document.pdf"); 4];
-
-    assert_eq!(classify_layout_batch(&config, &inputs), LayoutBatchWorkload::None);
-    assert_eq!(resolve_engine_batch_execution_plan(&config, &inputs).workers, 4);
-}
-
-#[cfg(layout_detection)]
-#[test]
-fn engine_batch_classifies_partial_input_layout_override_as_mixed() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
-        use_layout_for_markdown: true,
-        disable_ocr: true,
-        ..Default::default()
-    };
-    let layout_input = ExtractInput {
-        config: Some(crate::core::config::FileExtractionConfig {
-            layout: Some(Default::default()),
-            ..Default::default()
-        }),
-        ..ExtractInput::from_uri("layout.pdf")
-    };
-    let inputs = vec![
-        layout_input,
-        ExtractInput::from_uri("plain.pdf"),
-        ExtractInput::from_uri("plain.pdf"),
-        ExtractInput::from_uri("plain.pdf"),
-    ];
-
-    assert_eq!(classify_layout_batch(&config, &inputs), LayoutBatchWorkload::Mixed);
-    let plan = resolve_engine_batch_execution_plan(&config, &inputs);
-    assert_eq!(plan.workers, 2);
-    assert_eq!(plan.thread_budget, 4);
-}
-
-#[cfg(layout_detection)]
-#[test]
-fn engine_batch_classifies_ocr_capable_layout_as_mixed() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
-        layout: Some(Default::default()),
-        use_layout_for_markdown: false,
-        disable_ocr: false,
-        ..Default::default()
-    };
-    let inputs = vec![ExtractInput::from_uri("image.png"); 4];
-
-    assert_eq!(classify_layout_batch(&config, &inputs), LayoutBatchWorkload::Mixed);
-    assert_eq!(resolve_engine_batch_execution_plan(&config, &inputs).workers, 2);
-}
-
-#[cfg(layout_detection)]
-#[test]
-fn engine_batch_classifies_ordinary_batch_as_non_layout() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
-        ..Default::default()
-    };
-    let inputs = vec![ExtractInput::from_uri("document.txt"); 4];
-
-    assert_eq!(classify_layout_batch(&config, &inputs), LayoutBatchWorkload::None);
-    assert_eq!(resolve_engine_batch_execution_plan(&config, &inputs).workers, 4);
-}
-
-#[cfg(all(layout_detection, feature = "url-ingestion"))]
-#[test]
-fn engine_batch_plan_ignores_shared_url_count_and_layout_overrides() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(8) }),
-        ..Default::default()
-    };
-    let shared = ExtractInput {
-        config: Some(crate::core::config::FileExtractionConfig {
-            layout: Some(Default::default()),
-            ..Default::default()
-        }),
-        ..ExtractInput::from_uri("https://example.com/document.pdf")
-    };
-    assert!(shared_group_uri(&shared).is_some());
-
-    let local = ExtractInput::from_uri("local.pdf");
-    let all_plan = resolve_engine_batch_execution_plan(&config, &[shared, local.clone()]);
-    assert_eq!(all_plan.workers, 2);
-    assert_eq!(all_plan.thread_budget, 4);
-
-    let pending = VecDeque::from([(1, local, "local.pdf".to_string())]);
-    let pending_plan = resolve_pending_batch_execution_plan(&config, &pending);
-    assert_eq!(pending_plan.workers, 1);
-    assert_eq!(pending_plan.thread_budget, 8);
-}
-
-#[cfg(layout_detection)]
-#[test]
-fn engine_batch_concurrency_detects_per_input_layout_override() {
-    let config = ExtractionConfig {
-        concurrency: Some(crate::core::config::ConcurrencyConfig { max_threads: Some(4) }),
-        ..Default::default()
-    };
-    let inputs = vec![ExtractInput {
-        config: Some(crate::core::config::FileExtractionConfig {
-            layout: Some(Default::default()),
-            ..Default::default()
+fn resolve_batch_input_config_carries_the_recognition_limit_through_a_file_override() {
+    let base = Arc::new(ExtractionConfig {
+        concurrency: Some(crate::core::config::ConcurrencyConfig {
+            max_threads: Some(8),
+            max_concurrent_ocr: Some(3),
         }),
         ..Default::default()
-    }];
+    });
+    let mut input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
+    input.config = Some(crate::core::config::FileExtractionConfig {
+        ocr_mode: Some(crate::OcrMode::Force),
+        ..Default::default()
+    });
 
-    let plan = resolve_engine_batch_execution_plan(&config, &inputs);
-    assert_eq!(plan.workers, 1);
-    assert_eq!(plan.thread_budget, 4);
+    let resolved = resolve_batch_input_config(&input, &base, 2).unwrap();
+
+    assert!(resolved.ocr_mode.forces_all(), "the per-input override is applied");
+    assert_eq!(
+        resolved.concurrency.as_ref().and_then(|c| c.max_concurrent_ocr),
+        Some(3),
+        "the recognition limit survives the override merge and the budget rewrite"
+    );
 }
 
-#[cfg(feature = "url-ingestion")]
-#[tokio::test]
-async fn url_markdown_page_runs_through_pipeline_and_preserves_source_mime() {
+#[cfg(all(feature = "pdf", feature = "layout-detection"))]
+#[test]
+fn should_enable_explicit_layout_pages_from_default_native_settings_gh2255() {
     let config = ExtractionConfig::default();
-    let links = vec![ExtractedUri {
-        url: "https://example.com/next".to_string(),
-        label: Some("next".to_string()),
-        page: None,
-        kind: UriKind::Hyperlink,
-    }];
-
-    let result = run_url_page_pipeline(
-        "alpha beta gamma delta epsilon zeta eta theta".to_string(),
-        true,
-        "text/html; charset=utf-8",
-        "",
-        links,
-        &config,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result.mime_type, "text/html");
-    assert_eq!(result.metadata.output_format.as_deref(), Some("plain"));
-    assert_eq!(result.uris.as_ref().map(Vec::len), Some(1));
+    let input = ExtractInput::from_bytes(b"pdf input".to_vec(), "application/pdf", None);
+    assert!(!config.use_layout_for_markdown);
+    assert!(config.layout.is_none());
+    let resolved = resolve_explicit_layout_page_config(&input, &config).unwrap();
+    assert!(resolved.use_layout_for_markdown);
+    assert!(resolved.layout.is_some());
+    assert!(resolved.resolved_layout_config().is_some());
+    assert!(!resolved.use_cache);
+    assert!(!config.use_layout_for_markdown);
+    assert!(config.layout.is_none());
 }
 
-#[cfg(feature = "url-ingestion")]
-#[tokio::test]
-async fn url_page_rejects_untrusted_content_type_as_public_mime() {
-    let result = run_url_page_pipeline(
-        "safe content".to_string(),
-        true,
-        "text/html\r\nx-injected: value",
-        "",
-        Vec::new(),
-        &ExtractionConfig::default(),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result.mime_type, "text/html");
-}
-
-/// GH CI E2E `test_metadata_access`: a crawled page is restamped `text/html`, so
-/// `metadata.format.html` must be populated even though the extraction itself ran over
-/// crawlberg's pre-rendered markdown and never touched the HTML extractor.
-#[cfg(all(feature = "url-ingestion", feature = "html"))]
-#[tokio::test]
-async fn url_html_page_recovers_format_metadata_from_source_html_when_content_is_markdown() {
-    let source_html = "<html><head><title>Simple Table Test</title></head><body><h1>Heading</h1></body></html>";
-
-    let result = run_url_page_pipeline(
-        "# Heading\n\nalpha beta gamma".to_string(),
-        true,
-        "text/html",
-        source_html,
-        Vec::new(),
-        &ExtractionConfig::default(),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result.mime_type, "text/html");
-    let Some(crate::types::FormatMetadata::Html(html_metadata)) = result.metadata.format else {
-        panic!("expected FormatMetadata::Html; got {:?}", result.metadata.format);
-    };
-    assert_eq!(html_metadata.title.as_deref(), Some("Simple Table Test"));
-}
-
-/// Negative control for the test above: with no source HTML to recover from, the format field
-/// stays `None` rather than being invented.
-#[cfg(all(feature = "url-ingestion", feature = "html"))]
-#[tokio::test]
-async fn url_page_without_source_html_leaves_format_metadata_unset() {
-    let result = run_url_page_pipeline(
-        "alpha beta gamma".to_string(),
-        true,
-        "text/html",
-        "",
-        Vec::new(),
-        &ExtractionConfig::default(),
-    )
-    .await
-    .unwrap();
-
-    assert!(
-        result.metadata.format.is_none(),
-        "format must stay None with no HTML to read; got {:?}",
-        result.metadata.format
-    );
-}
-
-#[cfg(feature = "tree-sitter")]
-#[tokio::test]
-async fn extract_py_local_uri_returns_source_code_mime() {
-    use crate::core::config::TreeSitterConfig;
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("hello.py");
-    File::create(&path)
-        .unwrap()
-        .write_all(b"def greet(name):\n    return f'Hello, {name}!'\n")
-        .unwrap();
-
-    let config = ExtractionConfig {
-        tree_sitter: Some(TreeSitterConfig::default()),
-        ..Default::default()
-    };
-
-    let output = crate::engine::Engine::new_default()
-        .extract(ExtractInput::from_uri(path.to_string_lossy()), &config)
-        .await
-        .unwrap();
-
-    assert_eq!(output.results.len(), 1, "expected one result");
-    assert_eq!(
-        output.results[0].mime_type, "text/x-source-code",
-        "Python file must extract as text/x-source-code"
-    );
-    assert!(output.results[0].content.len() >= 5, "content must be non-trivial");
-}
-
+#[cfg(all(feature = "pdf", feature = "layout-detection"))]
 #[test]
-fn downloaded_specific_http_mime_remains_authoritative_under_every_policy() {
-    for policy in [
-        crate::MimeDetectionPolicy::PreferContent,
-        crate::MimeDetectionPolicy::TrustExtension,
-        crate::MimeDetectionPolicy::ContentOnly,
-    ] {
-        let config = ExtractionConfig {
-            mime_detection_policy: policy,
+fn should_activate_explicit_layout_while_preserving_configured_model_options_gh2255() {
+    let config = ExtractionConfig {
+        layout: Some(crate::core::config::layout::LayoutDetectionConfig {
+            confidence_threshold: Some(0.75),
+            table_model: crate::core::config::layout::TableModel::Disabled,
             ..Default::default()
-        };
-        let resolved = resolve_bytes_mime_type(
-            Some("application/pdf"),
-            Some("document.txt"),
-            br#"{"kind":"json"}"#,
-            &config,
-        )
-        .unwrap();
-        assert_eq!(resolved, "application/pdf", "unexpected MIME for {policy:?}");
-    }
+        }),
+        output_format: crate::core::config::OutputFormat::Markdown,
+        ..Default::default()
+    };
+    let input = ExtractInput::from_bytes(b"pdf input".to_vec(), "application/pdf", None);
+    assert!(!config.use_layout_for_markdown);
+    let resolved = resolve_explicit_layout_page_config(&input, &config).unwrap();
+    let layout = resolved.layout.as_ref().unwrap();
+    assert!(resolved.use_layout_for_markdown);
+    assert_eq!(layout.confidence_threshold, Some(0.75));
+    assert_eq!(layout.table_model, crate::core::config::layout::TableModel::Disabled);
 }
 
+#[cfg(all(feature = "pdf", feature = "layout-detection"))]
 #[test]
-fn downloaded_octet_stream_uses_policy_with_derived_filename() {
-    let cases = [
-        (crate::MimeDetectionPolicy::PreferContent, "application/json"),
-        (crate::MimeDetectionPolicy::TrustExtension, "text/plain"),
-        (crate::MimeDetectionPolicy::ContentOnly, "application/json"),
-    ];
-    for (policy, expected) in cases {
-        let config = ExtractionConfig {
-            mime_detection_policy: policy,
+fn should_enable_explicit_layout_after_per_input_model_overrides_gh2255() {
+    let config = ExtractionConfig {
+        output_format: crate::core::config::OutputFormat::Markdown,
+        ..Default::default()
+    };
+    let mut input = ExtractInput::from_bytes(b"pdf input".to_vec(), "application/pdf", None);
+    input.config = Some(crate::core::config::FileExtractionConfig {
+        layout: Some(crate::core::config::layout::LayoutDetectionConfig {
+            confidence_threshold: Some(0.6),
             ..Default::default()
-        };
-        let resolved = resolve_bytes_mime_type(
-            Some("application/octet-stream"),
-            Some("download.txt"),
-            br#"{"kind":"json"}"#,
-            &config,
-        )
-        .unwrap();
-        assert_eq!(resolved, expected, "unexpected MIME for {policy:?}");
-    }
-}
-
-#[test]
-fn prefer_content_bytes_falls_back_from_unsupported_specialized_extension_to_plain_text() {
-    let config = ExtractionConfig {
-        mime_detection_policy: crate::MimeDetectionPolicy::PreferContent,
-        ..Default::default()
-    };
-
-    let resolved = resolve_bytes_mime_type(None, Some("feed.atom"), b"ordinary prose without markup", &config).unwrap();
-
-    assert_eq!(resolved, "text/plain");
-}
-
-#[test]
-fn content_only_bytes_ignores_a_supported_filename_extension() {
-    let config = ExtractionConfig {
-        mime_detection_policy: crate::MimeDetectionPolicy::ContentOnly,
-        ..Default::default()
-    };
-
-    let resolved = resolve_bytes_mime_type(None, Some("document.txt"), br#"{"kind":"content"}"#, &config).unwrap();
-
-    assert_eq!(resolved, "application/json");
-}
-
-#[cfg(feature = "tree-sitter")]
-#[test]
-fn generic_text_keeps_tree_sitter_content_detection_without_bypassing_trusted_extensions() {
-    use crate::core::config::TreeSitterConfig;
-
-    let source = b"#!/usr/bin/env python3\nprint('hello')\n";
-    let mut config = ExtractionConfig {
-        tree_sitter: Some(TreeSitterConfig::default()),
-        ..Default::default()
-    };
-    let detected = resolve_bytes_mime_type(None, Some("script.unknown"), source, &config).unwrap();
-    assert_eq!(detected, "text/x-source-code");
-
-    config.mime_detection_policy = crate::MimeDetectionPolicy::TrustExtension;
-    let trusted = resolve_bytes_mime_type(None, Some("script.txt"), source, &config).unwrap();
-    assert_eq!(trusted, "text/plain");
-}
-
-/// Regression: a shared-URL batch result that maps to no input slot (e.g.
-/// crawlberg drops a panicked task as an empty-URL pair) must NOT cause its
-/// input to vanish. The sweep fills every unfilled slot with an error so
-/// `results + errors == inputs` always holds.
-#[cfg(all(feature = "tokio-runtime", feature = "url-ingestion"))]
-#[test]
-fn fill_dropped_shared_slots_reattaches_or_synthesizes_errors() {
-    use std::collections::VecDeque;
-
-    let shared_items = vec![
-        SharedUrlItem {
-            index: 0,
-            source: "http://a/".into(),
-            uri: "http://a/".into(),
-            config: ExtractionConfig::default(),
-        },
-        SharedUrlItem {
-            index: 1,
-            source: "http://b/".into(),
-            uri: "http://b/".into(),
-            config: ExtractionConfig::default(),
-        },
-        SharedUrlItem {
-            index: 2,
-            source: "http://c/".into(),
-            uri: "http://c/".into(),
-            config: ExtractionConfig::default(),
-        },
-    ];
-    let mut items: Vec<Option<BatchItemResult>> = vec![
-        Some(BatchItemResult {
-            index: 0,
-            source: "http://a/".into(),
-            result: Err(crate::XbergError::Other("a".into())),
         }),
-        None,
-        Some(BatchItemResult {
-            index: 2,
-            source: "http://c/".into(),
-            result: Err(crate::XbergError::Other("c".into())),
-        }),
-    ];
-    let mut unmatched = VecDeque::new();
-    unmatched.push_back(crate::XbergError::Other("task panicked: boom".into()));
-
-    fill_dropped_shared_slots(&shared_items, &mut items, unmatched);
-
-    assert!(items.iter().all(Option::is_some), "every shared slot must be filled");
-    let filled = items[1].as_ref().expect("slot 1 filled");
-    assert_eq!(filled.index, 1);
-    assert_eq!(filled.source, "http://b/");
-    match &filled.result {
-        Err(crate::XbergError::Other(message)) => {
-            assert!(message.contains("task panicked: boom"), "got: {message}");
-        }
-        _ => panic!("expected the re-attached panic error in slot 1"),
-    }
-}
-
-/// When no unmatched error was captured, the synthesized error names the URL.
-#[cfg(all(feature = "tokio-runtime", feature = "url-ingestion"))]
-#[test]
-fn fill_dropped_shared_slots_synthesizes_when_no_captured_error() {
-    use std::collections::VecDeque;
-
-    let shared_items = vec![SharedUrlItem {
-        index: 0,
-        source: "http://x/".into(),
-        uri: "http://x/".into(),
-        config: ExtractionConfig::default(),
-    }];
-    let mut items: Vec<Option<BatchItemResult>> = vec![None];
-
-    fill_dropped_shared_slots(&shared_items, &mut items, VecDeque::new());
-
-    match &items[0].as_ref().expect("slot 0 filled").result {
-        Err(crate::XbergError::Other(message)) => {
-            assert!(
-                message.contains("http://x/"),
-                "synthesized error names the URL, got: {message}"
-            );
-        }
-        _ => panic!("expected a synthesized error naming the URL"),
-    }
-}
-
-#[cfg(all(feature = "tokio-runtime", feature = "url-ingestion"))]
-#[tokio::test]
-async fn shared_url_duration_includes_fetch_without_extending_conversion_timeout() {
-    let config = ExtractionConfig {
-        extraction_timeout_secs: Some(1),
-        ..ExtractionConfig::default()
-    };
-    let shared = SharedUrlItem {
-        index: 0,
-        source: "http://example.com/".into(),
-        uri: "http://example.com/".into(),
-        config,
-    };
-    let batch_started = Instant::now() - std::time::Duration::from_millis(25);
-    let conversion = async { Ok(ExtractionResult::single(ExtractedDocument::default())) };
-
-    let item = finalize_shared_item(&shared, batch_started, conversion).await;
-
-    let output = item.result.expect("immediate conversion remains within its timeout");
-    assert_eq!(output.results.len(), 1);
-    assert!(
-        output.results[0].metadata.extraction_duration_ms.unwrap_or_default() >= 25,
-        "duration must include time before conversion began"
-    );
+        ..Default::default()
+    });
+    let resolved = resolve_explicit_layout_page_config(&input, &config).unwrap();
+    assert!(resolved.use_layout_for_markdown);
+    assert_eq!(resolved.layout.as_ref().unwrap().confidence_threshold, Some(0.6));
+    assert!(!resolved.use_cache);
 }

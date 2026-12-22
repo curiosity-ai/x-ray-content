@@ -5,9 +5,10 @@
 
 use crate::chunking::text_splitter::{Characters, ChunkCapacity, ChunkConfig};
 use crate::error::{Result, XbergError};
-use crate::types::{Chunk, ChunkMetadata, HeadingContext, PageBoundary};
+use crate::types::{Chunk, ChunkMetadata, HeadingContext, PageBoundary, ProcessingWarning};
+use std::borrow::Cow;
 
-use super::boundaries::{calculate_page_range, calculate_page_spans};
+use super::boundaries::PageIndex;
 use super::classifier::classify_chunk;
 
 #[cfg(feature = "chunking-tokenizers")]
@@ -26,30 +27,104 @@ use std::sync::Arc;
 /// zero count, so this is also the failure mode of a backend that starts
 /// erroring mid-run. The sizer falls back to the character count — tokens
 /// don't exceed characters for practical tokenizers, so the budget degrades
-/// to the conservative `max_characters` semantics instead of an unbounded
-/// chunk — and logs the substitution.
+/// to the conservative `max_size` semantics instead of an unbounded
+/// chunk — logs the substitution and records it for [`tokenizer_failure_since`].
 #[cfg(feature = "chunking-tokenizers")]
 pub(crate) struct TokenizerBackendSizer(pub(crate) Arc<dyn TokenizerBackend>);
 
 #[cfg(feature = "chunking-tokenizers")]
+impl TokenizerBackendSizer {
+    /// The backend's token count, or `None` when it reported zero for text that has tokens.
+    ///
+    /// Whitespace-only spans are exempt from being recorded as a failure: a word-based
+    /// backend correctly counts none there.
+    fn try_size(&self, chunk: &str) -> Option<usize> {
+        let count = self.0.count_tokens(chunk);
+        if count != 0 || chunk.trim().is_empty() {
+            return Some(count);
+        }
+        tracing::warn!(
+            backend = self.0.name(),
+            chunk_len = chunk.len(),
+            "Tokenizer backend reported zero tokens for non-empty text; using character count instead"
+        );
+        TOKENIZER_FAILURES.with_borrow_mut(|(failures, backend)| {
+            *failures += 1;
+            self.0.name().clone_into(backend);
+        });
+        None
+    }
+}
+
+#[cfg(feature = "chunking-tokenizers")]
 impl ChunkSizer for TokenizerBackendSizer {
     fn size(&self, chunk: &str) -> usize {
-        let count = self.0.count_tokens(chunk);
-        if count == 0 && !chunk.is_empty() {
-            tracing::warn!(
-                backend = self.0.name(),
-                chunk_len = chunk.len(),
-                "Tokenizer backend reported zero tokens for non-empty text; using character count instead"
-            );
-            return chunk.chars().count();
+        match self.try_size(chunk) {
+            Some(0) if !chunk.is_empty() => chunk.chars().count(),
+            Some(count) => count,
+            None => chunk.chars().count(),
         }
-        count
+    }
+}
+
+#[cfg(feature = "chunking-tokenizers")]
+thread_local! {
+    /// Failures counted on this thread, and the backend behind the latest one. Chunking runs
+    /// synchronously on the caller's thread, so a mark taken before a run sees only that run's.
+    static TOKENIZER_FAILURES: std::cell::RefCell<(u64, String)> = const { std::cell::RefCell::new((0, String::new())) };
+}
+
+/// A point to compare later tokenizer backend failures against.
+pub(crate) fn tokenizer_failure_mark() -> u64 {
+    #[cfg(feature = "chunking-tokenizers")]
+    {
+        TOKENIZER_FAILURES.with_borrow(|(failures, _)| *failures)
+    }
+    #[cfg(not(feature = "chunking-tokenizers"))]
+    0
+}
+
+/// The name of the tokenizer backend that failed on this thread since `mark`, if one did.
+pub(crate) fn tokenizer_failure_since(mark: u64) -> Option<String> {
+    #[cfg(feature = "chunking-tokenizers")]
+    {
+        TOKENIZER_FAILURES.with_borrow(|(failures, backend)| (*failures != mark).then(|| backend.clone()))
+    }
+    #[cfg(not(feature = "chunking-tokenizers"))]
+    {
+        let _ = mark;
+        None
+    }
+}
+
+/// Add a `chunking` warning if a tokenizer backend failed since `mark`.
+///
+/// The warning is added once: the pipeline chunks twice when post-processors read the chunks.
+pub(crate) fn report_tokenizer_failure(warnings: &mut Vec<ProcessingWarning>, mark: u64) {
+    let Some(backend) = tokenizer_failure_since(mark) else {
+        return;
+    };
+    // A degraded result must not be cached: a healed backend has to re-chunk it. ~keep
+    crate::core::extractor::cacheability::block_publication_after_untyped_stage_failure();
+    let warning = ProcessingWarning {
+        source: Cow::Borrowed("chunking"),
+        message: Cow::Owned(format!(
+            "tokenizer backend '{backend}' reported zero tokens for non-empty text; \
+             the document was sized by characters, and token_count is unset on its chunks"
+        )),
+    };
+    if !warnings
+        .iter()
+        .any(|known| known.source == warning.source && known.message == warning.message)
+    {
+        warnings.push(warning);
     }
 }
 
 /// A function that counts "tokens" in a text span, per whatever tokenizer
 /// [`resolve_token_counter`] resolved from a [`crate::core::config::ChunkSizing`].
-pub(crate) type TokenCounter = Box<dyn Fn(&str) -> usize>;
+/// `None` means the tokenizer failed on that span, so there is no token count to report.
+pub(crate) type TokenCounter = Box<dyn Fn(&str) -> Option<usize>>;
 
 /// Resolve a token-counting function for `sizing`, if it specifies a tokenizer.
 ///
@@ -77,12 +152,12 @@ fn resolve_tokenizer_counter(model: &str) -> Option<TokenCounter> {
         .lookup(model)
     {
         return Some(Box::new(move |text: &str| {
-            TokenizerBackendSizer(backend.clone()).size(text)
+            TokenizerBackendSizer(backend.clone()).try_size(text)
         }));
     }
 
     match super::tokenizer_cache::get_or_init_tokenizer(model) {
-        Ok(tokenizer) => Some(Box::new(move |text: &str| tokenizer.size(text))),
+        Ok(tokenizer) => Some(Box::new(move |text: &str| Some(tokenizer.size(text)))),
         Err(e) => {
             tracing::warn!(
                 model,
@@ -126,7 +201,7 @@ const DEFAULT_CHUNK_SIZE: usize = 1000;
 ///
 /// # Arguments
 ///
-/// * `max_characters` - Maximum characters per chunk. A value of `0` is clamped to
+/// * `max_size` - Maximum characters per chunk. A value of `0` is clamped to
 ///   [`DEFAULT_CHUNK_SIZE`] (1000) to prevent panics from downstream `text-splitter`
 ///   which requires a non-zero capacity.
 /// * `overlap` - Character overlap between consecutive chunks
@@ -139,15 +214,15 @@ const DEFAULT_CHUNK_SIZE: usize = 1000;
 /// # Errors
 ///
 /// Returns `XbergError::Validation` if configuration is invalid.
-pub(crate) fn build_chunk_config(max_characters: usize, overlap: usize, trim: bool) -> Result<ChunkConfig<Characters>> {
-    let effective_max = if max_characters == 0 {
+pub(crate) fn build_chunk_config(max_size: usize, overlap: usize, trim: bool) -> Result<ChunkConfig<Characters>> {
+    let effective_max = if max_size == 0 {
         tracing::warn!(
             clamped_to = DEFAULT_CHUNK_SIZE,
-            "chunk max_characters is 0; clamping to default to avoid panic"
+            "chunk max_size is 0; clamping to default to avoid panic"
         );
         DEFAULT_CHUNK_SIZE
     } else {
-        max_characters
+        max_size
     };
     ChunkConfig::new(ChunkCapacity::new(effective_max))
         .with_overlap(overlap)
@@ -186,6 +261,10 @@ where
     I: IntoIterator<Item = &'a str>,
 {
     let chunks_vec: Vec<&str> = text_chunks.into_iter().collect();
+    let page_index = match page_boundaries {
+        Some(boundaries) if !chunks_vec.is_empty() => Some(PageIndex::new(boundaries)?),
+        _ => None,
+    };
     let total_chunks = chunks_vec.len();
     let source_start = source_text.as_ptr() as usize;
     let mut chunks = Vec::with_capacity(total_chunks);
@@ -194,10 +273,9 @@ where
         let byte_start = chunk_text.as_ptr() as usize - source_start;
         let byte_end = byte_start + chunk_text.len();
 
-        let (first_page, last_page, page_spans) = if let Some(boundaries) = page_boundaries {
-            let (first_page, last_page) = calculate_page_range(byte_start, byte_end, boundaries)?;
-            let page_spans = calculate_page_spans(byte_start, byte_end, boundaries)?;
-            (first_page, last_page, page_spans)
+        let (first_page, last_page, page_spans) = if let Some(pages) = &page_index {
+            let (first_page, last_page) = pages.range(byte_start, byte_end);
+            (first_page, last_page, pages.spans(byte_start, byte_end))
         } else {
             (None, None, Vec::new())
         };
@@ -292,7 +370,7 @@ mod tests {
     #[test]
     fn test_build_chunk_config_zero_clamps_to_default() {
         let result = build_chunk_config(0, 0, true);
-        assert!(result.is_ok(), "zero max_characters must be clamped, not panic");
+        assert!(result.is_ok(), "zero max_size must be clamped, not panic");
     }
 
     #[test]
@@ -381,5 +459,36 @@ mod tests {
 
         assert_eq!(result[2].metadata.byte_start, 10);
         assert_eq!(result[2].metadata.byte_end, 15);
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    #[test]
+    fn tokenizer_backend_counting_nothing_in_whitespace_is_not_a_failure() {
+        struct WordTokenizer;
+        impl crate::plugins::Plugin for WordTokenizer {
+            fn name(&self) -> &str {
+                "builder-word-tokenizer"
+            }
+            fn version(&self) -> String {
+                "1.0.0".to_string()
+            }
+            fn initialize(&self) -> Result<()> {
+                Ok(())
+            }
+            fn shutdown(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl TokenizerBackend for WordTokenizer {
+            fn count_tokens(&self, text: &str) -> usize {
+                text.split_whitespace().count()
+            }
+        }
+        let sizer = TokenizerBackendSizer(Arc::new(WordTokenizer));
+        let mark = tokenizer_failure_mark();
+
+        assert_eq!(sizer.try_size(" \n\n "), Some(0));
+        assert_eq!(sizer.size(" \n\n "), 4, "the splitter keeps the character fallback");
+        assert_eq!(tokenizer_failure_since(mark), None);
     }
 }

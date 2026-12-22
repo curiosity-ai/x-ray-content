@@ -142,6 +142,23 @@ impl ColorResolver {
         ctx: &ResolutionContext,
         alpha: f32,
     ) -> Result<ResolvedColor> {
+        self.resolve_spaced_at(space, components, ctx, alpha, 0)
+    }
+
+    /// `depth` counts the colour spaces entered through an Indexed base or a
+    /// Separation/DeviceN alternate. A cyclic chain of them would otherwise
+    /// never terminate.
+    fn resolve_spaced_at(
+        &self,
+        space: &Object,
+        components: &[f32],
+        ctx: &ResolutionContext,
+        alpha: f32,
+        depth: usize,
+    ) -> Result<ResolvedColor> {
+        if depth >= MAX_SPACE_DEPTH {
+            return Ok(first_as_gray(components, alpha));
+        }
         // A `Name` here means a device family — the operator dispatcher
         // already folded those into LogicalColor::Device for the canonical
         // `g`/`rg`/`k`/`K` operators, but `SCN` against a Device* alias
@@ -163,11 +180,13 @@ impl ColorResolver {
 
         match type_name {
             "DeviceGray" | "G" | "CalGray" => Ok(first_as_gray(components, alpha)),
-            "DeviceRGB" | "RGB" | "CalRGB" => Ok(three_as_rgb(components, alpha)),
+            "DeviceRGB" | "RGB" => Ok(three_as_rgb(components, alpha)),
+            "CalRGB" => Ok(resolve_calrgb(arr, components, ctx, alpha)),
+            "Lab" => Ok(resolve_lab(arr, components, ctx, alpha)),
             "DeviceCMYK" | "CMYK" => Ok(four_as_cmyk_native(components, alpha)),
             "ICCBased" => self.resolve_iccbased(arr, components, ctx, alpha),
-            "Separation" | "DeviceN" => self.resolve_separation_or_devicen(arr, components, ctx, alpha),
-            "Indexed" => self.resolve_indexed(arr, components, ctx, alpha),
+            "Separation" | "DeviceN" => self.resolve_separation_or_devicen(arr, components, ctx, alpha, depth),
+            "Indexed" => self.resolve_indexed(arr, components, ctx, alpha, depth),
             _ => Ok(first_as_gray(components, alpha)),
         }
     }
@@ -192,6 +211,16 @@ impl ColorResolver {
             return Ok(first_as_gray(components, alpha));
         };
         let n = dict.get("N").and_then(|o| o.as_integer()).unwrap_or(3);
+        let embedded_profile = |declared: u8| {
+            let parse = || {
+                let bytes = resolved_stream.decode_stream_data().ok()?;
+                crate::color::IccProfile::parse(bytes, declared)
+            };
+            match (ctx.icc_transform_cache, stream_obj.as_reference()) {
+                (Some(cache), Some(reference)) => cache.get_or_parse_profile(reference, n, parse),
+                _ => parse().map(std::sync::Arc::new),
+            }
+        };
 
         // §8.6.5.5 precedence: an ICCBased colour space carries its own
         // conversion source. The embedded profile wins over the document
@@ -215,19 +244,15 @@ impl ColorResolver {
         // monolithic Rgba would zero out every plate. ~keep
         if n == 4
             && components.len() >= 4
-            && let Ok(bytes) = resolved_stream.decode_stream_data()
-            && let Some(profile) = crate::color::IccProfile::parse(bytes, 4)
+            && let Some(profile) = embedded_profile(4)
         {
-            let profile = std::sync::Arc::new(profile);
             // Per-page transform cache keyed on profile content
-            // hash + intent (see IccTransformCache). The
-            // embedded /ICCBased profile is parsed afresh on
-            // every paint operator (the decode + parse happens
-            // above), but the qcms CMM is the heavy bit and
-            // gets reused across paints whose ICCBased stream
-            // hashes identically. Unit tests skip the cache
-            // (ctx.icc_transform_cache is None) and pay the
-            // per-call build cost. ~keep
+            // hash + intent (see IccTransformCache). The cache
+            // also keeps each referenced profile stream parsed,
+            // and the qcms CMM is reused across paints whose
+            // ICCBased stream hashes identically. Unit tests skip
+            // the cache (ctx.icc_transform_cache is None) and pay
+            // the per-call parse and build cost. ~keep
             let transform: std::sync::Arc<crate::color::Transform> = if let Some(cache) = ctx.icc_transform_cache {
                 cache.get_or_build(&profile, ctx.rendering_intent)
             } else {
@@ -277,10 +302,8 @@ impl ColorResolver {
         // the CMYK arm above does. ~keep
         if n == 3
             && components.len() >= 3
-            && let Ok(bytes) = resolved_stream.decode_stream_data()
-            && let Some(profile) = crate::color::IccProfile::parse(bytes, 3)
+            && let Some(profile) = embedded_profile(3)
         {
-            let profile = std::sync::Arc::new(profile);
             let transform: std::sync::Arc<crate::color::Transform> = if let Some(cache) = ctx.icc_transform_cache {
                 cache.get_or_build(&profile, ctx.rendering_intent)
             } else {
@@ -328,10 +351,8 @@ impl ColorResolver {
         // ICC alongside RGB and CMYK. ~keep
         if n == 1
             && !components.is_empty()
-            && let Ok(bytes) = resolved_stream.decode_stream_data()
-            && let Some(profile) = crate::color::IccProfile::parse(bytes, 1)
+            && let Some(profile) = embedded_profile(1)
         {
-            let profile = std::sync::Arc::new(profile);
             let transform: std::sync::Arc<crate::color::Transform> = if let Some(cache) = ctx.icc_transform_cache {
                 cache.get_or_build(&profile, ctx.rendering_intent)
             } else {
@@ -361,9 +382,9 @@ impl ColorResolver {
         // composite projection routes through ctx.output_intent_cmyk
         // (which is the spec default when no embedded ICC is available). ~keep
         match n {
-            1 if !components.is_empty() => Ok(first_as_gray(components, alpha)),
-            3 if components.len() >= 3 => Ok(three_as_rgb(components, alpha)),
-            4 if components.len() >= 4 => Ok(four_as_cmyk_native(components, alpha)),
+            1 => Ok(first_as_gray(components, alpha)),
+            3 => Ok(three_as_rgb(components, alpha)),
+            4 => Ok(four_as_cmyk_native(components, alpha)),
             _ => Ok(first_as_gray(components, alpha)),
         }
     }
@@ -392,6 +413,7 @@ impl ColorResolver {
         components: &[f32],
         ctx: &ResolutionContext,
         alpha: f32,
+        depth: usize,
     ) -> Result<ResolvedColor> {
         if components.is_empty() {
             return Ok(ResolvedColor::Rgba {
@@ -516,7 +538,7 @@ impl ColorResolver {
                 // Separation with an ICC alternate route through the ICC
                 // branch correctly. ~keep
                 if let Object::Array(_) = alt_cs_resolved {
-                    self.resolve_spaced(&alt_cs_resolved, &altspace_values, ctx, alpha)
+                    self.resolve_spaced_at(&alt_cs_resolved, &altspace_values, ctx, alpha, depth + 1)
                 } else {
                     Ok(first_as_gray(&altspace_values, alpha))
                 }
@@ -528,16 +550,10 @@ impl ColorResolver {
         &self,
         arr: &[Object],
         components: &[f32],
-        _ctx: &ResolutionContext,
+        ctx: &ResolutionContext,
         alpha: f32,
+        depth: usize,
     ) -> Result<ResolvedColor> {
-        // Indexed: [/Indexed base hival lookup]. The component is the
-        // palette index, scaled 0..255 inside the renderer's existing
-        // inline path. We replicate that fallback (gray = index/255) since
-        // the full lookup path requires palette-stream decoding the pilot
-        // operator doesn't need yet. Image extraction handles indexed
-        // images through a richer path in `src/extractors/images.rs`. ~keep
-        let _ = arr;
         if components.is_empty() {
             return Ok(ResolvedColor::Rgba {
                 r: 0.0,
@@ -546,13 +562,191 @@ impl ColorResolver {
                 a: alpha,
             });
         }
-        let g = (components[0] / 255.0).clamp(0.0, 1.0);
-        Ok(ResolvedColor::Rgba {
-            r: g,
-            g,
-            b: g,
+        if arr.len() < 4 {
+            return Ok(first_as_gray(components, alpha));
+        }
+
+        let base = ctx.doc.resolve_object(&arr[1]).unwrap_or_else(|_| arr[1].clone());
+        let hival = ctx
+            .doc
+            .resolve_object(&arr[2])
+            .unwrap_or_else(|_| arr[2].clone())
+            .as_integer()
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        // ISO 32000-1 8.6.6.3: a real index is rounded to the nearest integer
+        // and an out-of-range one is adjusted to the nearest value in 0..=hival. ~keep
+        let idx = (components[0].round().max(0.0) as usize).min(hival);
+
+        let lookup = ctx.doc.resolve_object(&arr[3]).unwrap_or_else(|_| arr[3].clone());
+        let palette: Vec<u8> = match &lookup {
+            Object::String(bytes) => bytes.clone(),
+            Object::Stream { .. } => match lookup.decode_stream_data() {
+                Ok(b) => b,
+                Err(_) => return Ok(first_as_gray(components, alpha)),
+            },
+            _ => return Ok(first_as_gray(components, alpha)),
+        };
+
+        let n = base_component_count(&base, ctx);
+        if n == 0 {
+            return Ok(first_as_gray(components, alpha));
+        }
+        let Some(off) = idx.checked_mul(n) else {
+            return Ok(first_as_gray(components, alpha));
+        };
+        let Some(end) = off.checked_add(n) else {
+            return Ok(first_as_gray(components, alpha));
+        };
+        if end > palette.len() {
+            return Ok(first_as_gray(components, alpha));
+        }
+
+        if let Some((r, g, b)) = lab_palette_entry_to_rgb(&base, &palette[off..end], ctx) {
+            return Ok(ResolvedColor::Rgba {
+                r: r.clamp(0.0, 1.0),
+                g: g.clamp(0.0, 1.0),
+                b: b.clamp(0.0, 1.0),
+                a: alpha,
+            });
+        }
+
+        let base_components: Vec<f32> = palette[off..end].iter().map(|b| f32::from(*b) / 255.0).collect();
+        self.resolve_spaced_at(&base, &base_components, ctx, alpha, depth + 1)
+    }
+}
+
+/// An `/Indexed` palette entry over a `[/Lab dict]` base, as RGB. The bytes
+/// span L* over 0..=100 and a*, b* over the dictionary's `/Range`
+/// (ISO 32000-1 8.6.6.3, 8.6.5.4); `None` when `base` is not a Lab array.
+fn lab_palette_entry_to_rgb(base: &Object, entry: &[u8], ctx: &ResolutionContext) -> Option<(f32, f32, f32)> {
+    let arr = base.as_array()?;
+    if arr.first().and_then(|o| o.as_name()) != Some("Lab") || entry.len() != 3 {
+        return None;
+    }
+    let dict_obj = lab_dict(arr, ctx)?;
+    let range = dict_obj
+        .as_dict()
+        .and_then(|d| d.get("Range"))
+        .and_then(|o| o.as_array())
+        .map(|a| a.iter().map(|o| object_to_f64(o) as f32).collect::<Vec<f32>>())
+        .filter(|r| r.len() == 4)
+        .unwrap_or_else(|| vec![-100.0, 100.0, -100.0, 100.0]);
+    let frac = |b: u8| f32::from(b) / 255.0;
+    let lab = [
+        frac(entry[0]) * 100.0,
+        range[0] + frac(entry[1]) * (range[1] - range[0]),
+        range[2] + frac(entry[2]) * (range[3] - range[2]),
+    ];
+    crate::rendering::page_renderer::project_lab_to_rgb(&dict_obj, &lab)
+}
+
+/// The dictionary of a `[/Lab dict]` colour space, resolved.
+fn lab_dict(arr: &[Object], ctx: &ResolutionContext) -> Option<Object> {
+    ctx.doc.resolve_object(arr.get(1)?).ok()
+}
+
+/// ISO 32000-1 8.6.5.4 Lab: `components` are L*, a* and b* themselves, as a Separation or
+/// DeviceN tint transform delivers them for a Lab alternate (a Pantone spot colour, typically).
+fn resolve_lab(arr: &[Object], components: &[f32], ctx: &ResolutionContext, alpha: f32) -> ResolvedColor {
+    let rgb =
+        lab_dict(arr, ctx).and_then(|dict| crate::rendering::page_renderer::project_lab_to_rgb(&dict, components));
+    match rgb {
+        Some((r, g, b)) => ResolvedColor::Rgba {
+            r: r.clamp(0.0, 1.0),
+            g: g.clamp(0.0, 1.0),
+            b: b.clamp(0.0, 1.0),
             a: alpha,
-        })
+        },
+        None => first_as_gray(components, alpha),
+    }
+}
+
+/// ISO 32000-1 8.6.5.3 CalRGB: apply `/Gamma`, then `/Matrix`, then project
+/// XYZ to sRGB. Sharing the DeviceRGB arm skipped the transfer entirely, which
+/// renders the common `/Gamma [1 1 1]` (linear) components too dark.
+fn resolve_calrgb(arr: &[Object], components: &[f32], ctx: &ResolutionContext, alpha: f32) -> ResolvedColor {
+    let [a, b, c] = match components {
+        [a, b, c, ..] => [*a, *b, *c],
+        _ => return first_as_gray(components, alpha),
+    };
+
+    let dict = arr
+        .get(1)
+        .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()));
+    let dict = dict.as_ref().and_then(|o| o.as_dict());
+
+    let nums = |key: &str, want: usize| -> Option<Vec<f32>> {
+        let v: Vec<f32> = dict?
+            .get(key)?
+            .as_array()?
+            .iter()
+            .filter_map(|o| {
+                o.as_real()
+                    .map(|r| r as f32)
+                    .or_else(|| o.as_integer().map(|i| i as f32))
+            })
+            .collect();
+        (v.len() == want).then_some(v)
+    };
+
+    let g = nums("Gamma", 3).unwrap_or_else(|| vec![1.0, 1.0, 1.0]);
+    let m = nums("Matrix", 9).unwrap_or_else(|| vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+
+    let ag = a.max(0.0).powf(g[0]);
+    let bg = b.max(0.0).powf(g[1]);
+    let cg = c.max(0.0).powf(g[2]);
+
+    // Matrix is [XA YA ZA XB YB ZB XC YC ZC].
+    let x = m[0] * ag + m[3] * bg + m[6] * cg;
+    let y = m[1] * ag + m[4] * bg + m[7] * cg;
+    let z = m[2] * ag + m[5] * bg + m[8] * cg;
+
+    let (r, gg, bb) = crate::rendering::page_renderer::xyz_to_srgb(x, y, z);
+    ResolvedColor::Rgba {
+        r: r.clamp(0.0, 1.0),
+        g: gg.clamp(0.0, 1.0),
+        b: bb.clamp(0.0, 1.0),
+        a: alpha,
+    }
+}
+
+/// Deepest chain of Indexed bases and Separation/DeviceN alternates followed
+/// before a colour falls back to its first component.
+const MAX_SPACE_DEPTH: usize = 8;
+
+/// Component count of an `/Indexed` base space. Returns 0 for an unrecognised
+/// family so the caller falls back instead of striding the palette wrongly.
+fn base_component_count(base: &Object, ctx: &ResolutionContext) -> usize {
+    if let Some(name) = base.as_name() {
+        return match name {
+            "DeviceGray" | "G" | "CalGray" => 1,
+            "DeviceRGB" | "RGB" | "CalRGB" | "Lab" => 3,
+            "DeviceCMYK" | "CMYK" => 4,
+            _ => 0,
+        };
+    }
+    let Some(arr) = base.as_array() else {
+        return 0;
+    };
+    match arr.first().and_then(|o| o.as_name()) {
+        Some("DeviceGray" | "G" | "CalGray") => 1,
+        Some("DeviceRGB" | "RGB" | "CalRGB" | "Lab") => 3,
+        Some("DeviceCMYK" | "CMYK") => 4,
+        Some("ICCBased") => arr
+            .get(1)
+            .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()))
+            .and_then(|st| st.as_dict().and_then(|d| d.get("N").and_then(|n| n.as_integer())))
+            .map(|n| n.clamp(0, 4) as usize)
+            .unwrap_or(0),
+        Some("Separation") => 1,
+        Some("DeviceN") => arr
+            .get(1)
+            .and_then(|o| o.as_array())
+            .map(|names| names.len())
+            .unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -583,9 +777,9 @@ fn device_to_rgba(dev: DeviceColor, alpha: f32) -> ResolvedColor {
 
 fn resolve_device_alias(name: &str, components: &[f32], alpha: f32) -> ResolvedColor {
     match name {
-        "DeviceGray" | "G" | "CalGray" if !components.is_empty() => first_as_gray(components, alpha),
-        "DeviceRGB" | "RGB" | "CalRGB" if components.len() >= 3 => three_as_rgb(components, alpha),
-        "DeviceCMYK" | "CMYK" if components.len() >= 4 => four_as_cmyk_native(components, alpha),
+        "DeviceGray" | "G" | "CalGray" => first_as_gray(components, alpha),
+        "DeviceRGB" | "RGB" | "CalRGB" => three_as_rgb(components, alpha),
+        "DeviceCMYK" | "CMYK" => four_as_cmyk_native(components, alpha),
         _ => first_as_gray(components, alpha),
     }
 }
@@ -601,10 +795,14 @@ fn first_as_gray(components: &[f32], alpha: f32) -> ResolvedColor {
 }
 
 fn three_as_rgb(components: &[f32], alpha: f32) -> ResolvedColor {
+    let [r, g, b] = match components {
+        [r, g, b, ..] => [*r, *g, *b],
+        _ => return first_as_gray(components, alpha),
+    };
     ResolvedColor::Rgba {
-        r: components[0].clamp(0.0, 1.0),
-        g: components[1].clamp(0.0, 1.0),
-        b: components[2].clamp(0.0, 1.0),
+        r: r.clamp(0.0, 1.0),
+        g: g.clamp(0.0, 1.0),
+        b: b.clamp(0.0, 1.0),
         a: alpha,
     }
 }
@@ -627,11 +825,15 @@ fn four_as_cmyk(components: &[f32], alpha: f32, ctx: &ResolutionContext) -> Reso
 /// component rule); the composite path projects to RGBA via the
 /// process-ink `cmyk_to_rgb_via_intent` in `run_pipeline_for_logical`.
 fn four_as_cmyk_native(components: &[f32], alpha: f32) -> ResolvedColor {
+    let [c, m, y, k] = match components {
+        [c, m, y, k, ..] => [*c, *m, *y, *k],
+        _ => return first_as_gray(components, alpha),
+    };
     ResolvedColor::Cmyk {
-        c: components[0].clamp(0.0, 1.0),
-        m: components[1].clamp(0.0, 1.0),
-        y: components[2].clamp(0.0, 1.0),
-        k: components[3].clamp(0.0, 1.0),
+        c: c.clamp(0.0, 1.0),
+        m: m.clamp(0.0, 1.0),
+        y: y.clamp(0.0, 1.0),
+        k: k.clamp(0.0, 1.0),
         a: alpha,
     }
 }
@@ -807,6 +1009,38 @@ fn evaluate_tint_function(
 /// for an attacker-controlled `N`.
 const MAX_SAMPLED_FUNCTION_DIMS: usize = 8;
 
+const DEFAULT_ARRAY_EPSILON: f64 = 1e-9;
+
+/// Whether `/Encode` is absent or holds its default `[0 (Size_0 - 1) 0 (Size_1 - 1) ...]`.
+fn encode_is_default(dict: &std::collections::HashMap<String, Object>, sizes: &[usize]) -> bool {
+    let Some(encode) = dict.get("Encode").and_then(|o| o.as_array()) else {
+        return true;
+    };
+    if encode.len() != sizes.len() * 2 {
+        return false;
+    }
+    sizes.iter().enumerate().all(|(i, &size)| {
+        let lo = object_to_f64(&encode[i * 2]);
+        let hi = object_to_f64(&encode[i * 2 + 1]);
+        lo.abs() < DEFAULT_ARRAY_EPSILON && (hi - (size as f64 - 1.0)).abs() < DEFAULT_ARRAY_EPSILON
+    })
+}
+
+/// Whether `/Decode` is absent or equals `/Range`, its default.
+fn decode_is_default(dict: &std::collections::HashMap<String, Object>, range: &[[f64; 2]]) -> bool {
+    let Some(decode) = dict.get("Decode").and_then(|o| o.as_array()) else {
+        return true;
+    };
+    if decode.len() != range.len() * 2 {
+        return false;
+    }
+    range.iter().enumerate().all(|(i, pair)| {
+        let lo = object_to_f64(&decode[i * 2]);
+        let hi = object_to_f64(&decode[i * 2 + 1]);
+        (lo - pair[0]).abs() < DEFAULT_ARRAY_EPSILON && (hi - pair[1]).abs() < DEFAULT_ARRAY_EPSILON
+    })
+}
+
 /// Evaluate a Type 0 (sampled) function (SS 7.10.2) for one or more inputs:
 /// N-dimensional multilinear interpolation across the `2^N` sample-grid
 /// corners nearest the input point, 8- or 16-bit samples, outputs mapped
@@ -821,6 +1055,16 @@ fn evaluate_type0_sampled(func_obj: &Object, inputs: &[f32]) -> Option<Vec<f32>>
     let Object::Stream { dict, .. } = func_obj else {
         return None;
     };
+    let raw = func_obj.decode_stream_data().ok()?;
+    evaluate_type0_samples(dict, &raw, inputs)
+}
+
+/// [`evaluate_type0_sampled`] over the function's decoded sample table `raw`.
+fn evaluate_type0_samples(
+    dict: &std::collections::HashMap<String, Object>,
+    raw: &[u8],
+    inputs: &[f32],
+) -> Option<Vec<f32>> {
     let size = dict.get("Size").and_then(|o| o.as_array())?;
     let n_dims = size.len();
     if n_dims == 0 || n_dims != inputs.len() || n_dims > MAX_SAMPLED_FUNCTION_DIMS {
@@ -834,15 +1078,16 @@ fn evaluate_type0_sampled(func_obj: &Object, inputs: &[f32]) -> Option<Vec<f32>>
     if !(bps == 8 || bps == 16) {
         return None;
     }
-    // Non-default /Encode or /Decode changes the sample mapping; falling back
-    // beats silently evaluating with default semantics. ~keep
-    if dict.contains_key("Encode") || dict.contains_key("Decode") {
-        return None;
-    }
     let range = dict.get("Range").and_then(|o| o.as_array())?;
     let range = array_to_pairs(range);
     let n_out = range.len();
     if n_out == 0 {
+        return None;
+    }
+    // Only the default sample mapping is implemented, so a non-default
+    // /Encode or /Decode declines; one that merely spells out the Table 39
+    // defaults means the same as an absent entry. ~keep
+    if !encode_is_default(dict, &sizes) || !decode_is_default(dict, &range) {
         return None;
     }
     let domain = dict
@@ -867,7 +1112,6 @@ fn evaluate_type0_sampled(func_obj: &Object, inputs: &[f32]) -> Option<Vec<f32>>
         }
     }
 
-    let raw = func_obj.decode_stream_data().ok()?;
     let bytes_per = if bps == 8 { 1usize } else { 2 };
     let total_samples = sizes.iter().try_fold(1usize, |acc, &s| acc.checked_mul(s))?;
     let needed = total_samples.checked_mul(n_out)?.checked_mul(bytes_per)?;
@@ -958,6 +1202,15 @@ fn evaluate_type3_stitching(
     x: f32,
     depth: usize,
 ) -> Option<Vec<f32>> {
+    let (k, u) = stitching_segment(dict, x)?;
+    let funcs = dict.get("Functions").and_then(|o| o.as_array())?;
+    let sub = ctx.doc.resolve_object(funcs.get(k)?).ok()?;
+    evaluate_tint_function(ctx, &sub, &[u], depth + 1)
+}
+
+/// The index of the Type 3 sub-function whose domain slice holds `x`, and `x` mapped through
+/// that slice's `/Encode` pair.
+fn stitching_segment(dict: &std::collections::HashMap<String, Object>, x: f32) -> Option<(usize, f32)> {
     let domain = dict.get("Domain").and_then(|o| o.as_array())?;
     let domain = array_to_pairs(domain);
     let (d0, d1) = domain.first().map(|p| (p[0], p[1]))?;
@@ -991,8 +1244,153 @@ fn evaluate_type3_stitching(
     } else {
         e0 + (t - lo) / (hi - lo) * (e1 - e0)
     };
-    let sub = ctx.doc.resolve_object(funcs.get(k)?).ok()?;
-    evaluate_tint_function(ctx, &sub, &[u as f32], depth + 1)
+    Some((k, u as f32))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAMPLED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sampled function streams this thread has decoded while preparing tint transforms.
+#[cfg(test)]
+pub(crate) fn sampled_decodes() -> usize {
+    SAMPLED_DECODES.with(std::cell::Cell::get)
+}
+
+/// A tint transform with its function objects resolved, its sample tables decoded and its Type 4
+/// program compiled, so it is evaluated many times without the per-call stream work of
+/// [`evaluate_tint_function`]. Unsupported shapes do not prepare.
+#[derive(Debug)]
+pub(crate) enum PreparedTintFunction {
+    Sampled {
+        dict: std::collections::HashMap<String, Object>,
+        samples: Vec<u8>,
+    },
+    Exponential(std::collections::HashMap<String, Object>),
+    Stitching {
+        dict: std::collections::HashMap<String, Object>,
+        functions: Vec<std::sync::Arc<PreparedTintFunction>>,
+    },
+    PostScript {
+        program: crate::functions::Program,
+        domain: Vec<[f64; 2]>,
+        range: Vec<[f64; 2]>,
+    },
+}
+
+/// Distinct functions one tint transform may prepare, so a Type 3 tree cannot fan out into an
+/// exponential amount of work.
+const MAX_TINT_PARTS: usize = 64;
+/// Bytes the sample tables and programs of one tint transform may decode to.
+const MAX_TINT_TABLE_BYTES: usize = 16 * 1024 * 1024;
+/// Levels of Type 3 nesting a tint transform may have.
+const MAX_TINT_DEPTH: usize = 4;
+
+/// One preparation: the parts made so far, shared by object reference, and what they cost.
+struct Preparation<'d> {
+    doc: &'d crate::document::PdfDocument,
+    shared: std::collections::HashMap<crate::object::ObjectRef, std::sync::Arc<PreparedTintFunction>>,
+    parts: usize,
+    table_bytes: usize,
+}
+
+impl Preparation<'_> {
+    fn prepare(&mut self, function: &Object, depth: usize) -> Option<std::sync::Arc<PreparedTintFunction>> {
+        if let Some(reference) = function.as_reference()
+            && let Some(part) = self.shared.get(&reference)
+        {
+            return Some(part.clone());
+        }
+        self.parts += 1;
+        if depth >= MAX_TINT_DEPTH || self.parts > MAX_TINT_PARTS {
+            return None;
+        }
+        let part = std::sync::Arc::new(self.prepare_part(function, depth)?);
+        if let Some(reference) = function.as_reference() {
+            self.shared.insert(reference, part.clone());
+        }
+        Some(part)
+    }
+
+    fn prepare_part(&mut self, function: &Object, depth: usize) -> Option<PreparedTintFunction> {
+        let resolved = self.doc.resolve_object(function).ok()?;
+        let dict = resolved.as_dict()?;
+        let pairs = |key: &str| {
+            dict.get(key)
+                .and_then(|o| o.as_array())
+                .map(|a| array_to_pairs(a))
+                .unwrap_or_default()
+        };
+        let mut table = |resolved: &Object| -> Option<Vec<u8>> {
+            let bytes = resolved.decode_stream_data().ok()?;
+            self.table_bytes = self.table_bytes.saturating_add(bytes.len());
+            (self.table_bytes <= MAX_TINT_TABLE_BYTES).then_some(bytes)
+        };
+        match dict.get("FunctionType").and_then(|o| o.as_integer())? {
+            0 if matches!(resolved, Object::Stream { .. }) => Some(PreparedTintFunction::Sampled {
+                samples: {
+                    #[cfg(test)]
+                    SAMPLED_DECODES.with(|count| count.set(count.get() + 1));
+                    table(&resolved)?
+                },
+                dict: dict.clone(),
+            }),
+            2 => Some(PreparedTintFunction::Exponential(dict.clone())),
+            3 => Some(PreparedTintFunction::Stitching {
+                functions: dict
+                    .get("Functions")
+                    .and_then(|o| o.as_array())?
+                    .iter()
+                    .map(|sub| self.prepare(sub, depth + 1))
+                    .collect::<Option<Vec<_>>>()?,
+                dict: dict.clone(),
+            }),
+            4 if matches!(resolved, Object::Stream { .. }) => Some(PreparedTintFunction::PostScript {
+                program: crate::functions::Program::compile(&table(&resolved)?).ok()?,
+                domain: pairs("Domain"),
+                range: pairs("Range"),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl PreparedTintFunction {
+    /// Prepare the tint transform `function`, resolving it and its sub-functions in `doc`. A
+    /// sub-function referenced more than once is prepared once; past [`MAX_TINT_PARTS`] parts,
+    /// [`MAX_TINT_TABLE_BYTES`] of tables or [`MAX_TINT_DEPTH`] levels the transform does not
+    /// prepare.
+    pub(crate) fn prepare(doc: &crate::document::PdfDocument, function: &Object) -> Option<Self> {
+        let mut preparation = Preparation {
+            doc,
+            shared: std::collections::HashMap::new(),
+            parts: 0,
+            table_bytes: 0,
+        };
+        let part = preparation.prepare(function, 0)?;
+        drop(preparation);
+        std::sync::Arc::try_unwrap(part).ok()
+    }
+
+    /// The alternate-space components the transform gives `inputs`, or `None` where it is
+    /// undefined.
+    pub(crate) fn evaluate(&self, inputs: &[f32]) -> Option<Vec<f32>> {
+        let x0 = inputs.first().copied().unwrap_or(0.0);
+        match self {
+            Self::Sampled { dict, samples } => evaluate_type0_samples(dict, samples, inputs),
+            Self::Exponential(dict) => Some(evaluate_type2(dict, x0)),
+            Self::Stitching { dict, functions } => {
+                let (k, u) = stitching_segment(dict, x0)?;
+                functions.get(k)?.evaluate(&[u])
+            }
+            Self::PostScript { program, domain, range } => {
+                let inputs: Vec<f64> = inputs.iter().map(|&v| f64::from(v)).collect();
+                let out = program.evaluate_clamped(&inputs, domain, range).ok()?;
+                Some(out.into_iter().map(|v| v as f32).collect())
+            }
+        }
+    }
 }
 
 /// Flatten a `[min1 max1 min2 max2 ...]` PDF array into `[[min, max], ...]`.
@@ -1044,6 +1442,25 @@ mod tests {
         assert!((gg - g).abs() < 1e-3, "g: got {gg}, want {g}");
         assert!((bb - b).abs() < 1e-3, "b: got {bb}, want {b}");
         assert!((aa - a).abs() < 1e-3, "a: got {aa}, want {a}");
+    }
+
+    #[test]
+    fn indexed_offset_overflow_falls_back_instead_of_panicking() {
+        let doc = fixture_doc();
+        let spaces = HashMap::new();
+        let resolver = ColorResolver::new();
+        let space = Object::Array(vec![
+            Object::Name("Indexed".to_string()),
+            Object::Name("DeviceRGB".to_string()),
+            Object::Integer(i64::MAX),
+            Object::String(vec![255, 0, 0]),
+        ]);
+        let lc = LogicalColor::Spaced {
+            space: &space,
+            components: smallvec::smallvec![1.0e19],
+        };
+        let c = resolver.resolve(&lc, &ctx(&doc, &spaces), 1.0).unwrap();
+        assert_rgba(c, 1.0, 1.0, 1.0, 1.0);
     }
 
     #[test]
@@ -1564,5 +1981,27 @@ mod tests {
         assert!((r - 0.75).abs() < 0.01, "got r={r}");
         assert!((g - 0.9196).abs() < 0.01, "got g={g}");
         assert!((b - 0.9843).abs() < 0.01, "got b={b}");
+    }
+
+    #[test]
+    fn three_as_rgb_degrades_when_operands_are_short() {
+        assert_rgba(three_as_rgb(&[0.5], 1.0), 0.5, 0.5, 0.5, 1.0);
+        assert_rgba(three_as_rgb(&[], 1.0), 0.0, 0.0, 0.0, 1.0);
+        assert_rgba(three_as_rgb(&[0.25, 0.5], 1.0), 0.25, 0.25, 0.25, 1.0);
+    }
+
+    #[test]
+    fn four_as_cmyk_native_degrades_when_operands_are_short() {
+        assert_rgba(four_as_cmyk_native(&[0.5], 1.0), 0.5, 0.5, 0.5, 1.0);
+        assert_rgba(four_as_cmyk_native(&[], 1.0), 0.0, 0.0, 0.0, 1.0);
+        assert_rgba(four_as_cmyk_native(&[0.1, 0.2, 0.3], 1.0), 0.1, 0.1, 0.1, 1.0);
+    }
+
+    #[test]
+    fn projection_helpers_still_use_the_operands_they_have() {
+        assert_rgba(three_as_rgb(&[1.0, 0.0, 0.0], 1.0), 1.0, 0.0, 0.0, 1.0);
+        assert_rgba(three_as_rgb(&[1.0, 0.0, 0.0, 0.9], 1.0), 1.0, 0.0, 0.0, 1.0);
+        let (r, g, b) = super::cmyk_to_rgb(0.0, 0.0, 0.0, 1.0);
+        assert_rgba(four_as_cmyk_native(&[0.0, 0.0, 0.0, 1.0], 1.0), r, g, b, 1.0);
     }
 }

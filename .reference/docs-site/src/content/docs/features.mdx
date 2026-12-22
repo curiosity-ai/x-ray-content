@@ -12,7 +12,7 @@ A map of what Xberg can do. Each section links to the guide or reference page wi
 
 ## Format Support
 
-107 file formats across 140 unique file extensions, with 53 compatibility MIME aliases, are handled by native Rust
+116 file formats across 140 unique file extensions, with 53 compatibility MIME aliases, are handled by native Rust
 extractors — no LibreOffice or other external tools required.
 
 <Tabs syncKey="lang">
@@ -68,22 +68,11 @@ extractors — no LibreOffice or other external tools required.
 
 :::note[HEIF / HEIC / AVIF]
 Pixel decoding for HEIF-family containers requires the `heic` Cargo
-feature (included in `full`) and the system `libheif` library at build
-and runtime. Native targets only — not available on `wasm-target` or
-`android-target`. EXIF metadata extraction from HEIC / AVIF works on
-every target via the pure-Rust `nom-exif` integration. See the
+feature (included in `full`). Decoding and HEIF output use the pure-Rust
+[heifer](https://crates.io/crates/heifer) crate (MIT OR Apache-2.0), so no
+system library or LGPL codec is needed. EXIF metadata extraction from HEIC /
+AVIF works on every target via the pure-Rust `nom-exif` integration. See the
 [installation guide](/getting-started/installation/#heif--heic--avif-support).
-:::
-
-:::caution[libheif license (LGPL)]
-`libheif` is licensed under the GNU **LGPL**. Xberg links it
-**dynamically** (via `pkg-config`/system shared library) and never
-statically — the `heic` feature is optional and is omitted from the
-standalone CLI release binaries. Container images redistribute the
-unmodified upstream `libheif` as a separate shared object (`libheif.so`),
-which you may replace with your own build to satisfy LGPL §6. See
-[`THIRD_PARTY_LICENSES.md`](https://github.com/xberg-io/xberg/blob/main/THIRD_PARTY_LICENSES.md)
-for the full notice and source pointer.
 :::
 
 
@@ -186,7 +175,7 @@ flowchart LR
    Unknown or missing extensions are sniffed rather than rejected. Configure `mime_detection_policy` to trust a
    supported extension or ignore extensions when your input boundary requires different behavior.
 2. **Format extraction** -- The extractor pulls text, tables, metadata, and optionally images from the file. PDF extraction uses xberg-native-pdf (pure Rust); Office formats use native XML or OLE/CFB parsers; images pass directly to OCR.
-3. **OCR** -- When the extractor finds no text layer (or `force_ocr` is set), the file is routed to the configured OCR backend. The OCR result replaces or supplements the extracted text.
+3. **OCR** -- When the extractor finds no text layer (or `ocr_mode` is `force`), the file is routed to the configured OCR backend. The OCR result replaces or supplements the extracted text.
 4. **Post-processing** -- Validators, quality processing, chunking, embeddings, keyword extraction, and any registered post-processor plugins run in sequence.
 5. **Caching** -- If caching is enabled, results are stored keyed by a content hash so repeated extractions skip the entire pipeline.
 
@@ -275,9 +264,13 @@ Pure-Rust VLM OCR combining SAM, CLIP, Qwen2, and DeepSeek-V2 MoE architecture. 
 
 **Model & performance:**
 
-- Model size: ~3 GB+ on first download; cached at `~/.cache/huggingface/`
+- Model size: 6.7 GB (BF16 weights) on first download, auto-downloaded from a checksum-pinned
+  revision of `deepseek-ai/DeepSeek-OCR`; cached at `~/.cache/huggingface/` (or `HF_HUB_CACHE` /
+  `HUGGINGFACE_HUB_CACHE` / `HF_HOME`) — no `backend_options.model_path` required
 - Fine-grained layout detection, table region recognition, text extraction with confidence scores
-- CPU dtype: F32; CUDA dtype: F16
+- Pages wider or taller than 640 px are tiled into 640 px local-crop tiles (the reference "Gundam"
+  mode) in addition to the 1024 px global view, so small text keeps its resolution
+- Dtype auto-selects per device (override via `backend_options.dtype`): CPU F32, CUDA BF16, Metal F16
 
 Configure via `--ocr-backend candle-deepseek-ocr` or `ocr.backend = "candle-deepseek-ocr"` in config. Set device via `backend_options`: `{"device":"metal"}`, `{"device":"cuda"}`.
 
@@ -409,7 +402,7 @@ Customize the prompts sent to LLMs with Minijinja templates. Available variables
 
 ### For Code
 
-**Code Intelligence** -- Extract functions, classes, imports, exports, symbols, docstrings, and diagnostics from 371 programming languages via tree-sitter. Results are available in `ExtractedDocument.code_intelligence` as a `ProcessResult`. Code files produce semantic chunks (function/class-aware) that bypass the text-splitter entirely. Configure content mode with `CodeContentMode`: `chunks` (default, semantic TSLP chunks), `raw` (source as-is), or `structure` (headings + docstrings only).
+**Code Intelligence** -- Extract functions, classes, imports, exports, symbols, docstrings, and diagnostics from 426 programming languages via tree-sitter. Results are available in `ExtractedDocument.code_intelligence` as a `ProcessResult`. Code files produce semantic chunks (function/class-aware) that bypass the text-splitter entirely. Configure content mode with `CodeContentMode`: `chunks` (default, semantic TSLP chunks), `raw` (source as-is), or `structure` (headings + docstrings only).
 
 ### For Data Quality
 
@@ -435,7 +428,7 @@ Detect and classify document regions using ONNX-based deep learning. Layout dete
 
 GPU acceleration via ONNX Runtime (CUDA, CoreML, TensorRT) significantly reduces inference time. Models are automatically downloaded and cached on first use. The published Docker images are CPU-only — see [GPU Acceleration](/getting-started/installation/#gpu-acceleration) for building with GPU support.
 
-**Availability:** Native builds that include ONNX Runtime, including the full `windows-target` aggregate. RT-DETR layout detection (and the wired/wireless table classifier) also runs off ONNX Runtime through the pure-Rust `tract` engine on `wasm-target` and `android-target` via the `layout-tract` feature; TATR, SLANeXT, and PP-DocLayout-V3 table-structure models stay ONNX Runtime-only.
+**Availability:** Native builds that include ONNX Runtime, including the full `windows-target` aggregate. RT-DETR layout detection (and the wired/wireless table classifier) also runs off ONNX Runtime through the pure-Rust `tract` engine on `wasm-target` and `android-target` via the `layout-tract` feature; TATR, SLANeXT, and PP-DocLayout-V3/V4 table-structure models stay ONNX Runtime-only.
 
 For configuration and usage, see the [Layout Detection Guide](/guides/layout-detection/).
 
@@ -533,7 +526,8 @@ dependency, platform restriction, or CI-untested status per Cargo.toml's own com
 | `sceptre-ocr-candle`                                          | Hand-written CRAFT/CRNN forward pass over candle tensors                | CPU-only by default (candle-core has default features off) |
 | `sceptre-ocr-candle-metal` / `sceptre-ocr-candle-cuda`        | Metal / CUDA acceleration for the sceptre candle backend                | **UNTESTED** -- Cargo.toml notes no CI leg builds or runs either combination |
 | `ort-bundled`                                                 | Downloads the pyke prebuilt ONNX Runtime at build time                  | Dev-default strategy; the prebuilt requires glibc >= 2.38 to run |
-| `ort-dynamic`                                                 | Loads ONNX Runtime dynamically at runtime via `ORT_DYLIB_PATH`          | Build-time only, no download; used where no static prebuilt exists (e.g. Intel macOS) |
+| `ort-dynamic`                                                 | Loads ONNX Runtime dynamically at runtime via `ORT_DYLIB_PATH`          | Build-time only, no download; used where no static prebuilt exists |
+| `ort-strict-discovery`                                        | `ort-dynamic` that searches only absolute, owner-checked paths          | For executables that ship ONNX Runtime beside themselves (the release CLI); no loader search path, `ORT_DYLIB_PATH` must be absolute |
 | `coreml`                                                      | Explicit opt-in for the CoreML execution provider                       | macOS-only; not included in `default`, `full`, or any binding preset |
 | `cuda`                                                        | Explicit opt-in for the CUDA execution provider                         | Requires a CUDA-enabled ONNX Runtime build (the plain prebuilt has no CUDA support); not in `default`/`full` |
 | `tensorrt`                                                    | Explicit opt-in for the TensorRT execution provider                     | Requires a TensorRT-enabled ONNX Runtime build; not in `default`/`full` |
@@ -557,14 +551,13 @@ dependency, platform restriction, or CI-untested status per Cargo.toml's own com
 | `url-ingestion` / `url-ingestion-browser`                     | Fetch and crawl remote URLs as extraction input via `crawlberg`         | `-browser` adds `crawlberg/browser` for in-browser fetch (WASM); native `url-ingestion` needs `crawlberg/native-runtime` |
 | `prometheus`                                                  | Opt-in Prometheus `/metrics` endpoint                                   | Requires both `api` and `otel` explicitly -- neither implies the other |
 | `mobile`                                                      | Deployment preset: `formats` + `analysis` + Tesseract `ocr` + `tree-sitter` + `api-types` | Excludes all ORT-dependent ML (paddle-ocr, layout-detection, embeddings, reranker, transcription, auto-rotate) |
-| `macos-intel-target`                                          | Full feature parity on Intel macOS (`full-no-heic` + `ort-dynamic`)     | ORT dropped static x86_64-apple-darwin prebuilts after v2.0.0-rc.11, so this target loads ONNX Runtime dynamically instead |
 
 Skipped as internal plumbing (pure marker/aggregate features with no independent behavior, or types-only
-subsets already covered by their parent feature above): `paddle-ocr-types`, `layout-types`,
+subsets already covered by their parent feature above): `layout-types`,
 `auto-rotate-types`, `transcription-types`, `embedding-presets`, `reranker-presets`,
 `sparse-embedding-presets`, `late-interaction-presets`, `api-types`, `onnx-runtime`,
 `ocr-pipeline`, `image-encode`, `url-config-types`, `tower-service`, `no-ort-target`, `formats-no-heic`,
-`full-no-heic`, `simd-utf8`, `tokio-runtime`, `profiling`, `pool-metrics`.
+`full-no-candle`, `simd-utf8`, `tokio-runtime`, `profiling`, `pool-metrics`.
 
 ### Package Installation
 
@@ -597,7 +590,7 @@ xberg = { version = "1", features = ["pdf", "ocr", "chunking"] }
 
 ```bash
 gem install xberg                  # Ruby
-go get github.com/xberg-io/xberg/packages/go  # Go
+go get github.com/xberg-io/xberg/packages/go/v2  # Go
 dotnet add package XbergIo.Xberg   # C#
 ```
 

@@ -10,7 +10,9 @@ use std::path::PathBuf;
 pub(super) const MIN_RECOGNITION_BATCH_SIZE: u32 = 1;
 pub(super) const DEFAULT_RECOGNITION_BATCH_SIZE: u32 = 6;
 pub(super) const MAX_RECOGNITION_BATCH_SIZE: u32 = 64;
-const DEFAULT_DETECTION_LIMIT_SIDE_LEN: u32 = 1024;
+const DEFAULT_DETECTION_LIMIT_SIDE_LEN: u32 = 4096;
+const MIN_DETECTION_LIMIT_SIDE_LEN: u32 = 64;
+const MAX_DETECTION_LIMIT_SIDE_LEN: u32 = 4096;
 
 /// Configuration for PaddleOCR backend.
 ///
@@ -35,16 +37,16 @@ const DEFAULT_DETECTION_LIMIT_SIDE_LEN: u32 = 1024;
 /// let config = PaddleOcrConfig::new("en")
 ///     .with_table_detection(true);
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PaddleOcrConfig {
     /// Language code (e.g., "en", "ch", "jpn", "kor", "deu", "fra")
     pub language: String,
 
     /// Optional Hugging Face Hub cache root for model files.
     ///
-    /// When unset, the standard `HF_HUB_CACHE`, legacy
-    /// `HUGGINGFACE_HUB_CACHE`, and `HF_HOME` conventions are used.
+    /// When unset, `XBERG_OCR_MODEL_CACHE_DIR` is used when non-empty, followed by the standard
+    /// `HF_HUB_CACHE`, legacy `HUGGINGFACE_HUB_CACHE`, and `HF_HOME` conventions.
     pub cache_dir: Option<PathBuf>,
 
     /// Enable angle classification for rotated text (default: false).
@@ -80,8 +82,9 @@ pub struct PaddleOcrConfig {
     /// Controls the expansion of detected text regions
     pub det_db_unclip_ratio: f32,
 
-    /// Maximum side length for detection image (default: 1024)
-    /// Larger images may be resized to this limit for faster inference
+    /// Maximum side length for detection image (default: 4096)
+    /// Larger images are resized to this limit for faster inference; pages up to this long
+    /// side keep their native resolution so small text is not shrunk before detection.
     pub det_limit_side_len: u32,
 
     /// Batch size for recognition inference (default: 6)
@@ -104,8 +107,17 @@ pub struct PaddleOcrConfig {
     /// - `"mobile"` (default): Lightweight models (~4.5MB detection, ~16.5MB recognition), fast download and inference
     /// - `"server"`: Large, high-accuracy models (~88MB detection, ~84MB recognition), best for GPU or complex documents
     ///
-    /// For PP-OCRv6 (`model_version = "pp-ocrv6"`): `"medium"` (default), `"small"`, or `"tiny"`.
-    /// A legacy `"mobile"`/`"server"` tier under v6 falls back to `"medium"`.
+    /// For PP-OCRv6 (`model_version = "pp-ocrv6"`, the default):
+    /// - `"small"`: ~9.9MB detection, full 18,708-char CJK+Latin+JA/KO recognition dictionary.
+    ///   The default `"mobile"` resolves here, so this is what an unconfigured extraction uses.
+    /// - `"medium"`: ~62MB detection, same dictionary. Higher accuracy, substantially slower on
+    ///   CPU. A legacy `"server"` tier, or any unrecognised value, resolves here.
+    /// - `"tiny"`: ~1.8MB detection, but a reduced 6,904-char (~zh/en) dictionary — it cannot
+    ///   read the scripts the other two cover.
+    ///
+    /// Note PaddleOCR pages do not run concurrently: the ONNX session is held behind a mutex, so
+    /// the thread budget goes to intra-op parallelism and wall time scales with page count times
+    /// per-page inference. Tier choice therefore dominates throughput on multi-page documents.
     pub model_tier: String,
 
     /// Model generation: `"pp-ocrv6"` (default) or `"pp-ocrv5"`.
@@ -114,7 +126,7 @@ pub struct PaddleOcrConfig {
     /// tiers (see `model_tier`). Scripts outside the v6 unified coverage (Arabic, Cyrillic,
     /// Devanagari, Greek, Tamil, Telugu, Thai) transparently fall back to the PP-OCRv5
     /// per-script recognition models. Defaults to `"pp-ocrv6"`; the default `model_tier`
-    /// (`"mobile"`) resolves to the v6 `"medium"` tier. Select `"pp-ocrv5"` to pin the
+    /// (`"mobile"`) resolves to the v6 `"small"` tier. Select `"pp-ocrv5"` to pin the
     /// legacy per-script/unified fleet.
     pub model_version: String,
 
@@ -129,6 +141,38 @@ pub struct PaddleOcrConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_backend: Option<PaddleInferenceBackend>,
 }
+
+const PADDLE_OCR_CONFIG_FIELD_NAMES: &[&str] = &[
+    "language",
+    "cache_dir",
+    "use_angle_cls",
+    "enable_table_detection",
+    "det_db_thresh",
+    "det_db_box_thresh",
+    "det_db_unclip_ratio",
+    "det_limit_side_len",
+    "rec_batch_num",
+    "padding",
+    "drop_score",
+    "model_tier",
+    "model_version",
+    "inference_backend",
+];
+
+const LEGACY_CAMEL_CASE_FIELD_ALIASES: &[(&str, &str)] = &[
+    ("cacheDir", "cache_dir"),
+    ("useAngleCls", "use_angle_cls"),
+    ("enableTableDetection", "enable_table_detection"),
+    ("detDbThresh", "det_db_thresh"),
+    ("detDbBoxThresh", "det_db_box_thresh"),
+    ("detDbUnclipRatio", "det_db_unclip_ratio"),
+    ("detLimitSideLen", "det_limit_side_len"),
+    ("recBatchNum", "rec_batch_num"),
+    ("dropScore", "drop_score"),
+    ("modelTier", "model_tier"),
+    ("modelVersion", "model_version"),
+    ("inferenceBackend", "inference_backend"),
+];
 
 /// Which concrete ONNX inference engine PaddleOCR model loading uses.
 ///
@@ -146,6 +190,28 @@ pub enum PaddleInferenceBackend {
 }
 
 impl PaddleOcrConfig {
+    /// Deserialize the value of the 1.x `paddle_ocr_config` key while preserving its unknown-key tolerance and
+    /// the camelCase keys accepted by the former hand-written Node binding. ~keep
+    pub(crate) fn from_legacy_value(value: &serde_json::Value) -> serde_json::Result<Self> {
+        let mut value = Self::canonicalize_legacy_fields(value);
+        if let Some(fields) = value.as_object_mut() {
+            fields.retain(|name, _| PADDLE_OCR_CONFIG_FIELD_NAMES.contains(&name.as_str()));
+        }
+        serde_json::from_value(value)
+    }
+
+    pub(crate) fn canonicalize_legacy_fields(value: &serde_json::Value) -> serde_json::Value {
+        let mut value = value.clone();
+        if let Some(fields) = value.as_object_mut() {
+            for &(alias, canonical) in LEGACY_CAMEL_CASE_FIELD_ALIASES {
+                if let Some(value) = fields.remove(alias) {
+                    fields.entry(canonical.to_string()).or_insert(value);
+                }
+            }
+        }
+        value
+    }
+
     /// Creates a new PaddleOCR configuration with specified language.
     ///
     /// # Arguments
@@ -179,8 +245,8 @@ impl PaddleOcrConfig {
     }
 
     /// Resolves the Hugging Face Hub cache directory, using an explicit
-    /// `cache_dir` when supplied and the standard Hugging Face environment
-    /// conventions otherwise.
+    /// `cache_dir` when supplied, `XBERG_OCR_MODEL_CACHE_DIR` when non-empty, and the standard
+    /// Hugging Face environment conventions otherwise.
     ///
     /// # Returns
     ///
@@ -201,14 +267,28 @@ impl PaddleOcrConfig {
             return path.clone();
         }
 
-        // `hf_hub` (and model downloading in general) is unavailable on wasm32; PaddleOcrConfig
-        // itself stays available there under `paddle-ocr-types` (config/type definitions only,
-        // no ORT), so fall back to the shared cache-dir resolver instead of the excluded crate. ~keep
-        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(Some(path)) = crate::cache_dir::ocr_model_cache_override(None) {
+            return path;
+        }
+
+        Self::default_cache_dir()
+    }
+
+    #[cfg(paddle_ocr)]
+    pub(crate) fn checked_cache_dir(&self) -> crate::Result<PathBuf> {
+        Ok(crate::cache_dir::ocr_model_cache_override(self.cache_dir.as_deref())?
+            .unwrap_or_else(Self::default_cache_dir))
+    }
+
+    fn default_cache_dir() -> PathBuf {
+        // `PaddleOcrConfig` compiles in every build because `OcrConfig` holds it, but `hf_hub`
+        // is linked only with the PaddleOCR engine and never on wasm32, so builds without the
+        // engine fall back to the shared cache-dir resolver. ~keep
+        #[cfg(all(paddle_ocr, not(target_arch = "wasm32")))]
         {
             hf_hub::resolve_cache_dir()
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(paddle_ocr, not(target_arch = "wasm32"))))]
         {
             crate::cache_dir::resolve_cache_dir("paddle-ocr")
         }
@@ -297,11 +377,15 @@ impl PaddleOcrConfig {
 
     /// Sets the maximum side length for detection images.
     ///
+    /// `length` is clamped to `64..=4096` to bound detection memory. A value of `0`
+    /// written through configuration disables downscaling in the engine; use the default
+    /// or an explicit bound for large pages.
+    ///
     /// # Arguments
     ///
     /// * `length` - Maximum side length in pixels
     pub fn with_det_limit_side_len(mut self, length: u32) -> Self {
-        self.det_limit_side_len = length.clamp(64, 4096);
+        self.det_limit_side_len = length.clamp(MIN_DETECTION_LIMIT_SIDE_LEN, MAX_DETECTION_LIMIT_SIDE_LEN);
         self
     }
 
@@ -520,7 +604,7 @@ mod tests {
         assert_eq!(config.det_db_thresh, 0.3);
         assert_eq!(config.det_db_box_thresh, 0.5);
         assert_eq!(config.det_db_unclip_ratio, 1.6);
-        assert_eq!(config.det_limit_side_len, 1024);
+        assert_eq!(config.det_limit_side_len, 4096);
         assert_eq!(config.rec_batch_num, 6);
         assert_eq!(config.padding, 10);
         assert_eq!(config.model_tier, "mobile");
@@ -551,12 +635,83 @@ mod tests {
     }
 
     #[test]
+    fn test_deserialize_rejects_camel_case_key() {
+        let err = serde_json::from_value::<PaddleOcrConfig>(serde_json::json!({"enableTableDetection": true}))
+            .expect_err("a camelCase key must not be dropped silently");
+        assert!(err.to_string().contains("enableTableDetection"), "{err}");
+    }
+
+    #[test]
+    fn should_preserve_every_known_field_while_ignoring_legacy_extensions() {
+        let expected = PaddleOcrConfig {
+            language: "deu".to_string(),
+            cache_dir: Some(PathBuf::from("/tmp/paddle-cache")),
+            use_angle_cls: true,
+            enable_table_detection: true,
+            det_db_thresh: 0.4,
+            det_db_box_thresh: 0.6,
+            det_db_unclip_ratio: 1.8,
+            det_limit_side_len: 1536,
+            rec_batch_num: 12,
+            padding: 24,
+            drop_score: 0.7,
+            model_tier: "server".to_string(),
+            model_version: "pp-ocrv5".to_string(),
+            inference_backend: Some(PaddleInferenceBackend::Tract),
+        };
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .insert("vendor_extension".to_string(), serde_json::json!({"enabled": true}));
+
+        let resolved = PaddleOcrConfig::from_legacy_value(&legacy).unwrap();
+
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn should_canonicalize_legacy_fields_without_overwriting_canonical_values() {
+        let legacy = serde_json::json!({
+            "cacheDir": null,
+            "modelTier": "server",
+            "model_tier": "mobile",
+            "recBatchNum": 8,
+            "vendor_extension": true
+        });
+        assert_eq!(
+            PaddleOcrConfig::canonicalize_legacy_fields(&legacy),
+            serde_json::json!({
+                "cache_dir": null,
+                "model_tier": "mobile",
+                "rec_batch_num": 8,
+                "vendor_extension": true
+            })
+        );
+    }
+
+    #[test]
+    fn test_deserialize_snake_case_keys() {
+        let config: PaddleOcrConfig = serde_json::from_value(serde_json::json!({
+            "use_angle_cls": true,
+            "enable_table_detection": true,
+            "model_tier": "server",
+        }))
+        .unwrap();
+        assert!(config.use_angle_cls);
+        assert!(config.enable_table_detection);
+        assert_eq!(config.model_tier, "server");
+        assert_eq!(config.language, "en");
+    }
+
+    #[test]
     fn test_resolve_cache_dir_explicit() {
         let cache_path = PathBuf::from("/tmp/explicit");
         let config = PaddleOcrConfig::new("en").with_cache_dir(cache_path.clone());
         assert_eq!(config.resolve_cache_dir(), cache_path);
     }
 
+    #[cfg(all(paddle_ocr, not(target_arch = "wasm32")))]
     #[test]
     fn test_resolve_cache_dir_default() {
         let config = PaddleOcrConfig::new("en");
@@ -616,7 +771,7 @@ mod tests {
     #[test]
     fn should_default_detection_side_length_when_omitted() {
         let config: PaddleOcrConfig = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
-        assert_eq!(config.det_limit_side_len, 1024);
+        assert_eq!(config.det_limit_side_len, 4096);
     }
 
     #[test]

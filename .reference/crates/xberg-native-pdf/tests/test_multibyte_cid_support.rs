@@ -84,6 +84,7 @@ end
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -95,7 +96,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(
@@ -191,6 +194,7 @@ end
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -202,7 +206,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     // Verify: Range 1 (0x0001-0x000F → 0x4E00-0x4E0E) ~keep
@@ -321,6 +327,7 @@ end
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -332,7 +339,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(
@@ -415,6 +424,7 @@ end
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -426,7 +436,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(
@@ -521,6 +533,7 @@ end
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -532,7 +545,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(
@@ -631,6 +646,7 @@ end
         font_matrix_a: 0.001,
         default_width: 500.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -642,7 +658,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x0020), Some(" ".to_string()), "Space");
@@ -678,7 +696,7 @@ endcodespacerange
 5 beginbfchar
 <8000> <F900>
 <9000> <FA00>
-<A000> <FB00>
+<A000> <FB1D>
 <FFFD> <FFFD>
 <FFFE> <FFFE>
 endbfchar
@@ -718,6 +736,7 @@ end
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -729,7 +748,9 @@ end
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(
@@ -744,17 +765,18 @@ end
     );
     assert_eq!(
         font.char_to_unicode(0xA000),
-        Some("\u{FB00}".to_string()),
+        Some("\u{FB1D}".to_string()),
         "Large CID 0xA000"
     );
 
     // Note: U+FFFD (replacement character) mappings are intentionally rejected per PDF Spec compliance.
     // CMaps with <FFFD> <FFFD> entries are treated as "unmapped" and fall through to Priority 2.
     // This is intentional behavior per ENDASH_ISSUE_ROOT_CAUSE.md to handle broken PDF tooling.
-    // The 0xFFFE -> 0xFFFE mapping works fine though (not the replacement character) ~keep
+    // A font mapping to U+FFFE has a glyph without a Unicode value, like one that maps to U+FFFD.
+    // U+FFFE is the extractor's own symbol-loss marker, so a font never writes it. ~keep
     assert_eq!(
         font.char_to_unicode(0xFFFE),
-        Some("\u{FFFE}".to_string()),
-        "Noncharacter marker"
+        Some("\u{FFFD}".to_string()),
+        "A font mapping to U+FFFE is a glyph without a Unicode value"
     );
 }

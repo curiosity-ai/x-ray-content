@@ -34,7 +34,7 @@ impl PdfDocument {
         let mut visited = HashSet::new();
         let mut path = Vec::new();
 
-        let obj_nums: Vec<u32> = self.xref.entries.keys().copied().collect();
+        let obj_nums: Vec<u32> = self.xref.entries.keys().collect();
         for obj_num in obj_nums {
             let obj_ref = ObjectRef::new(obj_num, 0);
             if !visited.contains(&obj_ref) {
@@ -164,13 +164,15 @@ impl PdfDocument {
             .as_ref()
             .and_then(|n| n.as_dict())
             .and_then(|d| d.get("EmbeddedFiles"))
-            .and_then(|e| self.resolve_object(e).ok())
         else {
             return Ok(Vec::new());
         };
 
         let mut filespecs: Vec<Object> = Vec::new();
-        self.collect_embedded_filespecs(&ef_root, &mut filespecs, 0);
+        let mut budget = crate::outline::NameTreeBudget::default();
+        if budget.admit(ef_root) {
+            self.collect_embedded_filespecs(ef_root, &mut filespecs, 0, &mut budget);
+        }
 
         let mut out = Vec::new();
         for fs in &filespecs {
@@ -207,7 +209,13 @@ impl PdfDocument {
 
     /// Recursively collect `/Filespec` objects from an `/EmbeddedFiles`
     /// name-tree node: leaf `/Names [key filespec …]` pairs plus `/Kids`.
-    fn collect_embedded_filespecs(&self, node: &Object, out: &mut Vec<Object>, depth: u8) {
+    fn collect_embedded_filespecs(
+        &self,
+        node: &Object,
+        out: &mut Vec<Object>,
+        depth: u8,
+        budget: &mut crate::outline::NameTreeBudget,
+    ) {
         if depth > 32 {
             return;
         }
@@ -233,7 +241,9 @@ impl PdfDocument {
             && let Some(arr) = kids.as_array()
         {
             for kid in arr {
-                self.collect_embedded_filespecs(kid, out, depth + 1);
+                if budget.admit(kid) {
+                    self.collect_embedded_filespecs(kid, out, depth + 1, budget);
+                }
             }
         }
     }
@@ -250,27 +260,14 @@ impl PdfDocument {
         let Some(res) = resources else {
             return map;
         };
-        let res = if let Some(r) = res.as_reference() {
-            match self.load_object(r) {
-                Ok(o) => o,
-                Err(_) => return map,
-            }
-        } else {
-            res.clone()
-        };
-        let Some(res_dict) = res.as_dict() else {
+        let Ok(res) = self.resolve_borrowed(res) else {
             return map;
         };
-        let Some(cs_entry) = res_dict.get("ColorSpace") else {
+        let Some(cs_entry) = res.as_dict().and_then(|dict| dict.get("ColorSpace")) else {
             return map;
         };
-        let cs_obj = if let Some(r) = cs_entry.as_reference() {
-            match self.load_object(r) {
-                Ok(o) => o,
-                Err(_) => return map,
-            }
-        } else {
-            cs_entry.clone()
+        let Ok(cs_obj) = self.resolve_borrowed(cs_entry) else {
+            return map;
         };
         let Some(cs_dict) = cs_obj.as_dict() else {
             return map;
@@ -318,26 +315,27 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn page_image_handles(&self, page_index: usize) -> Result<Vec<crate::extractors::images::PdfImageHandle<'_>>> {
+        let _warnings = self.warning_scope();
         use crate::content::Operator;
         use crate::content::parse_content_stream_images_only;
         use crate::extractors::images::image_handle_from_inline;
 
         self.require_authenticated()?;
 
-        let page = self.get_page(page_index)?;
+        let page = self.get_page_shared(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
         })?;
 
-        let content_data = self.get_page_content_data(page_index)?;
+        let content_data = self.get_page_content_shared(page_index)?;
 
         let resources = match page_dict.get("Resources") {
             Some(res) => {
                 if let Some(ref_obj) = res.as_reference() {
-                    Some(self.load_object(ref_obj)?)
+                    Some(self.load_object_shared(ref_obj)?)
                 } else {
-                    Some(res.clone())
+                    Some(Arc::new(res.clone()))
                 }
             }
             None => None,
@@ -349,25 +347,21 @@ impl PdfDocument {
         };
 
         // Resource-name colour-space map for this page scope (§8.6.6 / §8.9.7). ~keep
-        let cs_map = self.build_color_space_map(resources.as_ref());
+        let cs_map = std::sync::Arc::new(self.build_color_space_map(resources.as_deref()));
 
-        let xobject_dict = if let Some(ref res) = resources {
-            if let Some(res_dict) = res.as_dict() {
-                if let Some(xobj_entry) = res_dict.get("XObject") {
-                    let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
-                        self.load_object(ref_obj)?
-                    } else {
-                        xobj_entry.clone()
-                    };
-                    resolved.as_dict().cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
+        let xobjects_loaded;
+        let xobject_dict = match resources.as_deref().and_then(|res| res.as_dict()?.get("XObject")) {
+            Some(xobj_entry) => {
+                let resolved: &Object = match xobj_entry.as_reference() {
+                    Some(ref_obj) => {
+                        xobjects_loaded = self.load_object_shared(ref_obj)?;
+                        &xobjects_loaded
+                    }
+                    None => xobj_entry,
+                };
+                resolved.as_dict()
             }
-        } else {
-            None
+            None => None,
         };
 
         let mut handles = Vec::new();
@@ -394,7 +388,7 @@ impl PdfDocument {
                     }
                 }
                 Operator::Do { name } => {
-                    if let Some(ref xobj_dict_map) = xobject_dict {
+                    if let Some(xobj_dict_map) = xobject_dict {
                         let ctm = ctm_stack
                             .last()
                             .copied()
@@ -402,7 +396,7 @@ impl PdfDocument {
                         if let Ok(mut more) = self.collect_handles_from_do(
                             &name,
                             xobj_dict_map,
-                            resources.as_ref(),
+                            resources.as_deref(),
                             ctm,
                             &mut paint_order,
                             &mut xobject_stack,
@@ -425,6 +419,9 @@ impl PdfDocument {
             }
         }
 
+        for handle in &mut handles {
+            handle.page_index = Some(page_index);
+        }
         Ok(handles)
     }
 
@@ -451,10 +448,13 @@ impl PdfDocument {
         };
 
         let xobject_ref_opt = xobject_ref_obj.as_reference();
-        let xobject = if let Some(ref_obj) = xobject_ref_opt {
-            self.load_object(ref_obj)?
-        } else {
-            xobject_ref_obj.clone()
+        let xobject_loaded;
+        let xobject: &Object = match xobject_ref_opt {
+            Some(ref_obj) => {
+                xobject_loaded = self.load_object_shared(ref_obj)?;
+                &xobject_loaded
+            }
+            None => xobject_ref_obj,
         };
         let xobj_dict = match xobject.as_dict() {
             Some(d) => d,
@@ -466,7 +466,7 @@ impl PdfDocument {
         match subtype {
             "Image" => {
                 if let Some(ref_obj) = xobject_ref_opt {
-                    let cs_map = self.build_color_space_map(resources);
+                    let cs_map = std::sync::Arc::new(self.build_color_space_map(resources));
                     match image_handle_from_xobject(self, ref_obj, xobj_dict, ctm, *paint_order, &cs_map) {
                         Some(h) => {
                             *paint_order += 1;
@@ -484,7 +484,7 @@ impl PdfDocument {
                 if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources) {
                     self.collect_image_handles_from_form_xobject(
                         ref_obj,
-                        &xobject,
+                        xobject,
                         parent_res,
                         ctm,
                         paint_order,
@@ -521,8 +521,16 @@ impl PdfDocument {
             if mask_dict.get("Subtype").and_then(Object::as_name) != Some("Image") {
                 continue;
             }
-            if let Some(handle) = image_handle_from_xobject(self, mask_ref, mask_dict, ctm, *paint_order, color_spaces)
-            {
+            if let Some(mut handle) = image_handle_from_xobject(
+                self,
+                mask_ref,
+                mask_dict,
+                ctm,
+                *paint_order,
+                &std::sync::Arc::new(color_spaces.clone()),
+            ) {
+                handle.referenced_mask = true;
+                handle.referenced_soft_mask = key == "SMask";
                 handles.push(handle);
                 *paint_order += 1;
             }
@@ -571,29 +579,34 @@ impl PdfDocument {
             }
         };
 
-        let form_resources = if let Some(form_res) = xobj_dict.get("Resources") {
+        // Borrow the Form's resources instead of cloning them: a page that invokes a Form
+        // under thousands of nested `Do` operators cloned the shared (165-entry) resource and
+        // XObject dictionaries on every traversal, which is what made one document peak at
+        // 13 GB in `page_image_handles`. ~keep
+        let form_resources_loaded;
+        let form_resources: &Object = if let Some(form_res) = xobj_dict.get("Resources") {
             if let Some(ref_obj) = form_res.as_reference() {
-                self.load_object(ref_obj)?
+                form_resources_loaded = self.load_object_shared(ref_obj)?;
+                &form_resources_loaded
             } else {
-                form_res.clone()
+                form_res
             }
         } else {
-            parent_resources.clone()
+            parent_resources
         };
 
-        let form_xobject_dict = if let Some(res_dict) = form_resources.as_dict() {
-            if let Some(xobj_entry) = res_dict.get("XObject") {
-                let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
-                    self.load_object(ref_obj)?
+        let form_xobject_loaded;
+        let form_xobject_dict = match form_resources.as_dict().and_then(|res| res.get("XObject")) {
+            Some(xobj_entry) => {
+                let resolved: &Object = if let Some(ref_obj) = xobj_entry.as_reference() {
+                    form_xobject_loaded = self.load_object_shared(ref_obj)?;
+                    &form_xobject_loaded
                 } else {
-                    xobj_entry.clone()
+                    xobj_entry
                 };
-                resolved.as_dict().cloned()
-            } else {
-                None
+                resolved.as_dict()
             }
-        } else {
-            None
+            None => None,
         };
 
         let form_matrix = if let Some(matrix_obj) = xobj_dict.get("Matrix") {
@@ -604,22 +617,15 @@ impl PdfDocument {
         };
 
         let cached_stream = self.xobject_stream_cache.lock_or_recover().get(&xobject_ref).cloned();
+        // Share the decoded stream instead of deep-copying it on every traversal: a page
+        // that places a heavy Form under many nested `Do` operators would copy its whole
+        // decoded content per invocation, which is what made one 165-page document peak at
+        // 13 GB. The parser only reads the bytes. ~keep
         let stream_data = if let Some(cached) = cached_stream {
-            cached.as_ref().clone()
+            cached
         } else {
             match self.decode_stream_with_encryption(xobject, xobject_ref) {
-                Ok(data) => {
-                    const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
-                    let current_bytes = self.xobject_stream_cache_bytes.load(Ordering::Relaxed);
-                    if current_bytes + data.len() <= MAX_STREAM_CACHE_BYTES {
-                        self.xobject_stream_cache_bytes
-                            .store(current_bytes + data.len(), Ordering::Relaxed);
-                        self.xobject_stream_cache
-                            .lock_or_recover()
-                            .insert(xobject_ref, std::sync::Arc::new(data.clone()));
-                    }
-                    data
-                }
+                Ok(data) => self.share_decoded_form_stream(xobject_ref, data),
                 Err(error) => {
                     tracing::warn!(target: LOG_TARGET,
                         error_code = error.telemetry_code(),
@@ -640,14 +646,18 @@ impl PdfDocument {
             }
         };
 
-        // Critical CTM composition:
-        // Start the form's internal graphics state with `parent_ctm * form_matrix`.
+        // Critical CTM composition (ISO 32000-1 §8.10.1): the form /Matrix is applied
+        // before the CTM in effect at `Do`. `a.multiply(b)` applies `a` first, so this is
+        // `form_matrix.multiply(parent_ctm)`; the reverse scales the page translation
+        // by the form matrix (GH#2103).
+        // Start the form's internal graphics state with that composition.
         // Every image (and nested Form) discovered inside will then have its
         // handle's bbox/rotation/ctm computed with the *final* transform that
         // will be active when the image is painted on the page. ~keep
-        let start_ctm = parent_ctm.multiply(&form_matrix);
+        let start_ctm = form_matrix.multiply(&parent_ctm);
         let mut ctm_stack = vec![start_ctm];
         let mut handles = Vec::new();
+        let cs_map = std::sync::Arc::new(self.build_color_space_map(Some(form_resources)));
 
         for op in operators {
             match op {
@@ -669,7 +679,7 @@ impl PdfDocument {
                 }
 
                 Operator::Do { name } => {
-                    if let Some(ref xobj_d) = form_xobject_dict {
+                    if let Some(xobj_d) = form_xobject_dict {
                         let current_ctm = ctm_stack
                             .last()
                             .copied()
@@ -677,7 +687,7 @@ impl PdfDocument {
                         if let Ok(mut more) = self.collect_handles_from_do(
                             &name,
                             xobj_d,
-                            Some(&form_resources),
+                            Some(form_resources),
                             current_ctm,
                             paint_order,
                             xobject_stack,
@@ -692,7 +702,6 @@ impl PdfDocument {
                         .last()
                         .copied()
                         .unwrap_or_else(crate::content::Matrix::identity);
-                    let cs_map = self.build_color_space_map(Some(&form_resources));
                     if let Some(h) = image_handle_from_inline(self, &dict, data, current_ctm, *paint_order, &cs_map) {
                         handles.push(h);
                         *paint_order += 1;
@@ -707,6 +716,35 @@ impl PdfDocument {
         Ok(handles)
     }
 
+    /// Share a freshly decoded Form XObject stream through `xobject_stream_cache`.
+    ///
+    /// The lookup, the budget check, the insert and the byte charge happen under the cache lock,
+    /// so two threads that decode the same Form cannot both charge it, and concurrent inserts
+    /// cannot overshoot the budget through a stale counter read. When another thread cached the
+    /// Form first, its copy is returned and `data` is dropped. An admitted stream is shrunk to its
+    /// length first, so the charge is the memory the cache holds.
+    pub(crate) fn share_decoded_form_stream(
+        &self,
+        xobject_ref: ObjectRef,
+        mut data: Vec<u8>,
+    ) -> std::sync::Arc<Vec<u8>> {
+        const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
+        let mut streams = self.xobject_stream_cache.lock_or_recover();
+        if let Some(cached) = streams.get(&xobject_ref) {
+            return std::sync::Arc::clone(cached);
+        }
+        let used = self.xobject_stream_cache_bytes.load(Ordering::Relaxed);
+        if used + data.len() > MAX_STREAM_CACHE_BYTES {
+            return std::sync::Arc::new(data);
+        }
+        data.shrink_to_fit();
+        let shared = std::sync::Arc::new(data);
+        self.xobject_stream_cache_bytes
+            .store(used + shared.len(), Ordering::Relaxed);
+        streams.insert(xobject_ref, std::sync::Arc::clone(&shared));
+        shared
+    }
+
     /// Extract images with pre-decompression filtering.
     ///
     /// Applies dimension and pixel-count checks using XObject dictionary metadata
@@ -718,23 +756,25 @@ impl PdfDocument {
         page_index: usize,
         filter: &ImageExtractFilter,
     ) -> Result<Vec<crate::extractors::PdfImage>> {
+        let _warnings = self.warning_scope();
+        let _page = crate::extractors::warnings::page_scope(page_index);
         use crate::content::Operator;
         use crate::content::parse_content_stream_images_only;
 
-        let page = self.get_page(page_index)?;
+        let page = self.get_page_shared(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
         })?;
 
-        let content_data = self.get_page_content_data(page_index)?;
+        let content_data = self.get_page_content_shared(page_index)?;
 
         let resources = match page_dict.get("Resources") {
             Some(res) => {
                 if let Some(ref_obj) = res.as_reference() {
-                    Some(self.load_object(ref_obj)?)
+                    Some(self.load_object_shared(ref_obj)?)
                 } else {
-                    Some(res.clone())
+                    Some(Arc::new(res.clone()))
                 }
             }
             None => None,
@@ -756,23 +796,19 @@ impl PdfDocument {
         let mut xobject_stack = Vec::new();
 
         // Pre-resolve XObject dictionary once (avoids re-resolving per Do operator) ~keep
-        let xobject_dict = if let Some(ref res) = resources {
-            if let Some(res_dict) = res.as_dict() {
-                if let Some(xobj_entry) = res_dict.get("XObject") {
-                    let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
-                        self.load_object(ref_obj)?
-                    } else {
-                        xobj_entry.clone()
-                    };
-                    resolved.as_dict().cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
+        let xobjects_loaded;
+        let xobject_dict = match resources.as_deref().and_then(|res| res.as_dict()?.get("XObject")) {
+            Some(xobj_entry) => {
+                let resolved: &Object = match xobj_entry.as_reference() {
+                    Some(ref_obj) => {
+                        xobjects_loaded = self.load_object_shared(ref_obj)?;
+                        &xobjects_loaded
+                    }
+                    None => xobj_entry,
+                };
+                resolved.as_dict()
             }
-        } else {
-            None
+            None => None,
         };
 
         for op in operators {
@@ -796,7 +832,7 @@ impl PdfDocument {
                 }
 
                 Operator::Do { name } => {
-                    if let Some(ref xobj_dict) = xobject_dict {
+                    if let Some(xobj_dict) = xobject_dict {
                         let current_ctm = ctm_stack
                             .last()
                             .copied()
@@ -804,7 +840,7 @@ impl PdfDocument {
                         if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
                             &name,
                             xobj_dict,
-                            resources.as_ref(),
+                            resources.as_deref(),
                             current_ctm,
                             &mut xobject_stack,
                             filter,
@@ -854,10 +890,13 @@ impl PdfDocument {
         };
 
         let xobject_ref_opt = xobject_ref_obj.as_reference();
-        let xobject = if let Some(ref_obj) = xobject_ref_opt {
-            self.load_object(ref_obj)?
-        } else {
-            xobject_ref_obj.clone()
+        let xobject_loaded;
+        let xobject: &Object = match xobject_ref_opt {
+            Some(ref_obj) => {
+                xobject_loaded = self.load_object_shared(ref_obj)?;
+                &xobject_loaded
+            }
+            None => xobject_ref_obj,
         };
         let xobject_dict = xobject.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
@@ -927,10 +966,10 @@ impl PdfDocument {
                         };
                         &resolved_xobject
                     } else {
-                        &xobject
+                        xobject
                     }
                 } else {
-                    &xobject
+                    xobject
                 };
 
                 if let Ok(mut image) =
@@ -950,7 +989,7 @@ impl PdfDocument {
             "Form" => {
                 if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources)
                     && let Ok(mut form_images) =
-                        self.extract_images_from_form_xobject(ref_obj, &xobject, parent_res, ctm, xobject_stack, filter)
+                        self.extract_images_from_form_xobject(ref_obj, xobject, parent_res, ctm, xobject_stack, filter)
                 {
                     images.append(&mut form_images);
                 }
@@ -1007,29 +1046,34 @@ impl PdfDocument {
             reason: "Form XObject is not a dictionary".to_string(),
         })?;
 
-        let form_resources = if let Some(form_res) = xobj_dict.get("Resources") {
+        // Borrow the Form's resources instead of cloning them: a page that invokes a Form
+        // under thousands of nested `Do` operators cloned the shared (165-entry) resource and
+        // XObject dictionaries on every traversal, which is what made one document peak at
+        // 13 GB in `page_image_handles`. ~keep
+        let form_resources_loaded;
+        let form_resources: &Object = if let Some(form_res) = xobj_dict.get("Resources") {
             if let Some(ref_obj) = form_res.as_reference() {
-                self.load_object(ref_obj)?
+                form_resources_loaded = self.load_object_shared(ref_obj)?;
+                &form_resources_loaded
             } else {
-                form_res.clone()
+                form_res
             }
         } else {
-            parent_resources.clone()
+            parent_resources
         };
 
-        let form_xobject_dict = if let Some(res_dict) = form_resources.as_dict() {
-            if let Some(xobj_entry) = res_dict.get("XObject") {
-                let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
-                    self.load_object(ref_obj)?
+        let form_xobject_loaded;
+        let form_xobject_dict = match form_resources.as_dict().and_then(|res| res.get("XObject")) {
+            Some(xobj_entry) => {
+                let resolved: &Object = if let Some(ref_obj) = xobj_entry.as_reference() {
+                    form_xobject_loaded = self.load_object_shared(ref_obj)?;
+                    &form_xobject_loaded
                 } else {
-                    xobj_entry.clone()
+                    xobj_entry
                 };
-                resolved.as_dict().cloned()
-            } else {
-                None
+                resolved.as_dict()
             }
-        } else {
-            None
+            None => None,
         };
 
         let form_matrix = if let Some(matrix_obj) = xobj_dict.get("Matrix") {
@@ -1040,22 +1084,15 @@ impl PdfDocument {
         };
 
         let cached_stream = self.xobject_stream_cache.lock_or_recover().get(&xobject_ref).cloned();
+        // Share the decoded stream instead of deep-copying it on every traversal: a page
+        // that places a heavy Form under many nested `Do` operators would copy its whole
+        // decoded content per invocation, which is what made one 165-page document peak at
+        // 13 GB. The parser only reads the bytes. ~keep
         let stream_data = if let Some(cached) = cached_stream {
-            cached.as_ref().clone()
+            cached
         } else {
             match self.decode_stream_with_encryption(xobject, xobject_ref) {
-                Ok(data) => {
-                    const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
-                    let current_bytes = self.xobject_stream_cache_bytes.load(Ordering::Relaxed);
-                    if current_bytes + data.len() <= MAX_STREAM_CACHE_BYTES {
-                        self.xobject_stream_cache_bytes
-                            .store(current_bytes + data.len(), Ordering::Relaxed);
-                        self.xobject_stream_cache
-                            .lock_or_recover()
-                            .insert(xobject_ref, std::sync::Arc::new(data.clone()));
-                    }
-                    data
-                }
+                Ok(data) => self.share_decoded_form_stream(xobject_ref, data),
                 Err(error) => {
                     tracing::warn!(target: LOG_TARGET,
                         error_code = error.telemetry_code(),
@@ -1103,7 +1140,7 @@ impl PdfDocument {
                 }
 
                 Operator::Do { name } => {
-                    if let Some(ref xobj_d) = form_xobject_dict {
+                    if let Some(xobj_d) = form_xobject_dict {
                         let current_ctm = ctm_stack
                             .last()
                             .copied()
@@ -1113,7 +1150,7 @@ impl PdfDocument {
                         if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
                             &name,
                             xobj_d,
-                            Some(&form_resources),
+                            Some(form_resources),
                             current_ctm,
                             xobject_stack,
                             filter,
@@ -1325,5 +1362,167 @@ impl PdfDocument {
     /// Returns true if the content stream might contain text operators (BT or Do).
     pub fn may_contain_text_public(data: &[u8]) -> bool {
         Self::may_contain_text(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal one-page PDF whose content stream paints two inline images.
+    fn pdf_with_two_inline_images() -> Vec<u8> {
+        let content = b"q 10 0 0 10 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q\n\
+                        q 10 0 0 10 20 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q\n";
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>\nendobj\n",
+        );
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+        pdf.extend_from_slice(content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f\r\n");
+        for &offset in &offsets[1..] {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// Every handle of a page shares one color-space resource map. Cloning it per handle made a
+    /// page with 20k inline images retain hundreds of kilobytes each (issue #3310).
+    #[test]
+    fn handles_of_a_page_share_the_color_space_resources() {
+        let document = PdfDocument::from_bytes(pdf_with_two_inline_images()).expect("open");
+        let handles = document.page_image_handles(0).expect("handles");
+        assert_eq!(handles.len(), 2, "both inline images must be enumerated");
+        assert!(
+            std::sync::Arc::ptr_eq(&handles[0].color_space_resources, &handles[1].color_space_resources),
+            "each handle must share the page's color-space map instead of cloning it"
+        );
+    }
+
+    /// Threads that decode the same Form at once share one cached copy and charge it once, and a
+    /// stream past the budget is returned uncached without a charge.
+    #[test]
+    fn decoded_form_streams_are_charged_once_and_within_the_budget() {
+        let document = PdfDocument::from_bytes(pdf_with_two_inline_images()).expect("open");
+        let form = ObjectRef::new(90, 0);
+        let shared: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| document.share_decoded_form_stream(form, b"q Q".to_vec())))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("worker"))
+                .collect()
+        });
+        assert!(shared.iter().all(|stream| std::sync::Arc::ptr_eq(stream, &shared[0])));
+        assert_eq!(document.xobject_stream_cache_bytes.load(Ordering::Relaxed), 3);
+
+        let oversized = ObjectRef::new(91, 0);
+        let stream = document.share_decoded_form_stream(oversized, vec![0; 50 * 1024 * 1024]);
+        assert_eq!(stream.len(), 50 * 1024 * 1024);
+        assert!(!document.xobject_stream_cache.lock_or_recover().contains_key(&oversized));
+        assert_eq!(document.xobject_stream_cache_bytes.load(Ordering::Relaxed), 3);
+    }
+
+    /// One-page PDF painting a `width` x `height` DCT image XObject (object 5) over its whole
+    /// 200 x 100 media box. The payload is filler: enumerating handles must never decode it.
+    fn pdf_with_one_image_xobject(width: u32, height: u32, payload_len: usize) -> Vec<u8> {
+        let content = b"q 200 0 0 100 0 0 cm /Im0 Do Q\n";
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+              /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+        );
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+        pdf.extend_from_slice(content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /BitsPerComponent 8 \
+                 /ColorSpace /DeviceRGB /Filter /DCTDecode /Length {payload_len} >>\nstream\n"
+            )
+            .as_bytes(),
+        );
+        pdf.resize(pdf.len() + payload_len, 0xAB);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f\r\n");
+        for &offset in &offsets[1..] {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// Scan detection measures a page's raster geometry from its image handles. That reads the
+    /// image dictionary only: the payload the object cache keeps is a slice of the document bytes,
+    /// not a copy, and no stream is decoded.
+    #[test]
+    fn image_handles_keep_the_image_payload_in_the_source_bytes() {
+        const PAYLOAD_LEN: usize = 1 << 20;
+        let document = PdfDocument::from_bytes(pdf_with_one_image_xobject(4000, 2000, PAYLOAD_LEN)).expect("open");
+
+        let handles = document.page_image_handles(0).expect("handles");
+        assert_eq!(handles.len(), 1, "the image XObject must be enumerated");
+        assert_eq!((handles[0].width, handles[0].height), (4000, 2000));
+        assert_eq!(handles[0].byte_size_compressed, PAYLOAD_LEN as u64);
+        assert!((handles[0].bbox.width - 200.0).abs() < 1e-3 && (handles[0].bbox.height - 100.0).abs() < 1e-3);
+
+        let image = document
+            .object_cache
+            .lock_or_recover()
+            .get_shared(&ObjectRef::new(5, 0))
+            .expect("the image XObject must be cached as parsed");
+        let Object::Stream { data, .. } = image.as_ref() else {
+            panic!("the image XObject must load as a stream");
+        };
+        assert_eq!(data.len(), PAYLOAD_LEN);
+        let source = document.source_bytes.as_ptr_range();
+        let payload = data.as_ptr_range();
+        assert!(
+            source.start <= payload.start && payload.end <= source.end,
+            "the cached payload must be a slice of the document bytes, not a copy"
+        );
+        assert!(
+            document.xobject_stream_cache.lock_or_recover().is_empty(),
+            "enumerating image handles must not decode any stream"
+        );
+        assert_eq!(document.xobject_stream_cache_bytes.load(Ordering::Relaxed), 0);
     }
 }

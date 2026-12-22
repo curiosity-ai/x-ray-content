@@ -230,12 +230,14 @@ impl BBox {
     /// is empty.
     ///
     /// The gate is the union of the callers' gates: `encode_layout_region`
-    /// (`layout-detection` + an OCR backend) and the image/PDF formula crop
-    /// paths (`formula-recognition`; the PDF one needs `pdf`). This module
+    /// (`layout-detection` + an OCR backend), the image/PDF formula crop
+    /// paths (`formula-recognition`; the PDF one needs `pdf`) and the VLM
+    /// region crop (`liter-llm` + `layout-detection` + `pdf`). This module
     /// also compiles under `layout-tract`, which has no caller.
     #[cfg(any(
         all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")),
-        all(feature = "formula-recognition", feature = "pdf")
+        all(feature = "formula-recognition", feature = "pdf"),
+        all(feature = "liter-llm", feature = "layout-detection", feature = "pdf")
     ))]
     pub(crate) fn clamp_to_image(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
         let x1 = (self.x1.max(0.0) as u32).min(width.saturating_sub(1));
@@ -248,6 +250,37 @@ impl BBox {
     }
 }
 
+/// A point in image pixel coordinates (origin at the top-left, y down).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Point2D {
+    /// Horizontal coordinate in pixels.
+    pub x: f32,
+    /// Vertical coordinate in pixels.
+    pub y: f32,
+}
+
+/// Page-level geometric deformation predicted by a layout model.
+///
+/// PP-DocLayout-V4 predicts a rectifying transform decomposed into a roll angle,
+/// a quadrant confidence, a shear angle and horizontal/vertical perspective
+/// (keystone) coefficients. The four geometric values describe the square
+/// network input (`keep_ratio = false`); with `rectify_pages` enabled the layout
+/// pipeline turns them into a page homography and rectifies image-route region
+/// crops before OCR.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PageDeformation {
+    /// Roll angle in degrees, in `[-180, 180]`; a multiple of 90 is a quarter turn.
+    pub roll_degrees: f32,
+    /// Confidence in the predicted roll quadrant.
+    pub quadrant_confidence: f32,
+    /// Shear angle in degrees.
+    pub shear_degrees: f32,
+    /// Horizontal keystone coefficient.
+    pub keystone_x: f32,
+    /// Vertical keystone coefficient.
+    pub keystone_y: f32,
+}
+
 /// A single layout detection result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutDetection {
@@ -255,8 +288,12 @@ pub struct LayoutDetection {
     pub class_name: LayoutClass,
     /// Detection confidence score in `[0.0, 1.0]`.
     pub confidence: f32,
-    /// Bounding box in image pixel coordinates.
+    /// Axis-aligned bounding box in image pixel coordinates.
     pub bbox: BBox,
+    /// Predicted quadrilateral corners in image pixel coordinates, clockwise from
+    /// the top-left corner, when the model regresses quads (PP-DocLayout-V4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quad: Option<Vec<Point2D>>,
 }
 
 impl LayoutDetection {
@@ -273,13 +310,15 @@ impl LayoutDetection {
             class_name,
             confidence,
             bbox,
+            quad: None,
         }
     }
 
-    /// Deprecated: use the `class_name` field directly.
-    #[deprecated(since = "1.1.0", note = "Use `class_name` field instead")]
-    pub fn class(&self) -> LayoutClass {
-        self.class_name
+    /// Attach a predicted quad to this detection.
+    #[allow(dead_code)]
+    pub(crate) fn with_quad(mut self, quad: Vec<Point2D>) -> Self {
+        self.quad = Some(quad);
+        self
     }
 }
 
@@ -320,6 +359,9 @@ pub struct DetectionResult {
     pub page_height: u32,
     /// All layout detections on this page after postprocessing.
     pub detections: Vec<LayoutDetection>,
+    /// Page-level geometric deformation predicted by the model (PP-DocLayout-V4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deformation: Option<PageDeformation>,
 }
 
 impl DetectionResult {
@@ -329,6 +371,22 @@ impl DetectionResult {
             page_width,
             page_height,
             detections,
+            deformation: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_deformation(
+        page_width: u32,
+        page_height: u32,
+        detections: Vec<LayoutDetection>,
+        deformation: Option<PageDeformation>,
+    ) -> Self {
+        Self {
+            page_width,
+            page_height,
+            detections,
+            deformation,
         }
     }
 }
@@ -337,7 +395,8 @@ impl DetectionResult {
     test,
     any(
         all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")),
-        all(feature = "formula-recognition", feature = "pdf")
+        all(feature = "formula-recognition", feature = "pdf"),
+        all(feature = "liter-llm", feature = "layout-detection", feature = "pdf")
     )
 ))]
 mod clamp_tests {
@@ -367,5 +426,38 @@ mod clamp_tests {
     fn empty_regions_yield_none() {
         assert_eq!(bbox(30.0, 20.0, 30.0, 40.0).clamp_to_image(100, 50), None);
         assert_eq!(bbox(10.0, 40.0, 90.0, 40.0).clamp_to_image(100, 50), None);
+    }
+
+    #[test]
+    fn layout_geometry_and_deformation_roundtrip_and_omit_absent_fields() {
+        use super::{DetectionResult, LayoutClass, LayoutDetection, PageDeformation, Point2D};
+
+        let plain = LayoutDetection::new(LayoutClass::Text, 0.8, super::BBox::new(1.0, 2.0, 3.0, 4.0));
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("quad"), "{json}");
+        let result = DetectionResult::new(10, 20, vec![plain]);
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("deformation"), "{json}");
+
+        let quad = vec![
+            Point2D { x: 1.0, y: 2.0 },
+            Point2D { x: 3.0, y: 2.0 },
+            Point2D { x: 3.0, y: 4.0 },
+            Point2D { x: 1.0, y: 4.0 },
+        ];
+        let deformation = PageDeformation {
+            roll_degrees: 4.5,
+            quadrant_confidence: 0.91,
+            shear_degrees: 1.2,
+            keystone_x: 0.01,
+            keystone_y: -0.02,
+        };
+        let with_geometry =
+            LayoutDetection::new(LayoutClass::Table, 0.9, super::BBox::new(1.0, 2.0, 3.0, 4.0)).with_quad(quad.clone());
+        let result = DetectionResult::with_deformation(10, 20, vec![with_geometry], Some(deformation));
+        let json = serde_json::to_string(&result).unwrap();
+        let back: DetectionResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.detections[0].quad.as_ref().unwrap(), &quad);
+        assert_eq!(back.deformation, Some(deformation));
     }
 }

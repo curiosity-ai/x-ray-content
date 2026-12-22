@@ -6,6 +6,7 @@
 //! - File validation and reading
 //! - Extraction pipeline orchestration
 
+use super::cache_context::{CacheDependency, apply_context, fingerprint};
 use crate::Result;
 use crate::XbergError;
 use crate::core::config::{ExtractionConfig, MimeDetectionPolicy};
@@ -20,9 +21,7 @@ use std::path::Path;
 #[cfg(feature = "otel")]
 use tracing::Instrument;
 
-use super::helpers::get_extractor;
-
-fn ensure_builtin_extraction_method(doc: &mut crate::types::internal::InternalDocument, is_builtin: bool) {
+pub(super) fn ensure_builtin_extraction_method(doc: &mut crate::types::internal::InternalDocument, is_builtin: bool) {
     if !is_builtin {
         return;
     }
@@ -74,12 +73,12 @@ fn detect_file_mime_blocking(
     let mut file = open_regular_file(path)?;
     if checks.force_ocr_conflict {
         return Err(XbergError::validation(
-            "force_ocr and disable_ocr cannot both be true".to_string(),
+            "ocr_mode forces OCR, but OCR is disabled".to_string(),
         ));
     }
     if checks.scanned_pages_ocr_conflict {
         return Err(XbergError::validation(
-            "ocr_strategy selects scanned pages for OCR, but disable_ocr is true".to_string(),
+            "ocr_mode selects scanned pages for OCR, but OCR is disabled".to_string(),
         ));
     }
     crate::core::mime::detect_or_validate_file(path, &mut file, mime_type, policy)
@@ -170,15 +169,8 @@ pub(crate) async fn extract_file(
     config: &ExtractionConfig,
 ) -> Result<ExtractedDocument> {
     let path = path.as_ref();
-
-    #[cfg(feature = "otel")]
-    {
-        let span = tracing::Span::current();
-        span.record(
-            crate::telemetry::conventions::DOCUMENT_FILENAME,
-            crate::telemetry::spans::sanitize_path(path),
-        );
-    }
+    let config_with_tessdata_model = config.resolved_for_extraction();
+    let config: &ExtractionConfig = config_with_tessdata_model.as_deref().unwrap_or(config);
 
     // `token.cancel()` below needs a token to signal, but `config.cancel_token` is
     // `None` on every binding-driven and CLI-driven call (see
@@ -189,25 +181,81 @@ pub(crate) async fn extract_file(
     // wasm32 / without `tokio-runtime` there is no timeout to enforce, so no token
     // is ever needed.
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
-    let owned_config_with_cancel_token;
+    let owned_config_with_cancel_token = super::time_limit::for_entry_point(config);
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
-    let config: &ExtractionConfig = if config.extraction_timeout_secs.is_some() && config.cancel_token.is_none() {
-        let mut owned = config.clone();
-        owned.ensure_cancel_token();
-        owned_config_with_cancel_token = owned;
-        &owned_config_with_cancel_token
+    let config: &ExtractionConfig = owned_config_with_cancel_token.as_deref().unwrap_or(config);
+
+    let work = super::document_slot::scoped(config, extract_file_ungated(path, mime_type, config));
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    let work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<ExtractedDocument>> + Send + '_>> =
+        Box::pin(work);
+
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    let result = if let Some(secs) = config.extraction_timeout_secs {
+        let started = web_time::Instant::now();
+        let mut work = work;
+        match tokio::time::timeout(std::time::Duration::from_secs(secs), &mut work).await {
+            Ok(inner) => {
+                if let Some(token) = config.cancel_token.as_ref().filter(|token| token.time_limit_reached()) {
+                    super::time_limit::finish_grace(Ok(inner), token, secs, started)
+                } else {
+                    inner
+                }
+            }
+            Err(_elapsed) => match super::time_limit::begin_grace(config.cancel_token.as_ref(), secs, started) {
+                Ok(token) => {
+                    let outcome = tokio::time::timeout(super::time_limit::PARTIAL_RESULT_GRACE, &mut work).await;
+                    super::time_limit::finish_grace(outcome, token, secs, started)
+                }
+                Err(timeout) => Err(timeout),
+            },
+        }
     } else {
-        config
+        work.await
     };
+
+    #[cfg(any(not(feature = "tokio-runtime"), target_arch = "wasm32"))]
+    let result = {
+        // Without a usable tokio timer (no 'tokio-runtime' feature, or the WASM build,
+        // where `std::time::Instant::now()` panics) there is no timer to enforce a
+        // timeout, but the default ExtractionConfig sets extraction_timeout_secs, so
+        // erroring here would reject every default call. Ignore the unenforceable
+        // limit and run the extraction instead. ~keep
+        if config.extraction_timeout_secs.is_some() {
+            tracing::debug!(
+                "extraction_timeout_secs is ignored on this target (no usable tokio timer); running without a timeout"
+            );
+        }
+        work.await
+    };
+
+    #[cfg(feature = "otel")]
+    if let Err(ref e) = result {
+        crate::telemetry::spans::record_error_on_current_span(e);
+    }
+
+    result
+}
+
+async fn extract_file_ungated(
+    path: &Path,
+    mime_type: Option<&str>,
+    config: &ExtractionConfig,
+) -> Result<ExtractedDocument> {
+    #[cfg(feature = "otel")]
+    {
+        let span = tracing::Span::current();
+        span.record(
+            crate::telemetry::conventions::DOCUMENT_FILENAME,
+            crate::telemetry::spans::sanitize_path(path),
+        );
+    }
 
     let extraction_future = Box::pin(async {
         let ocr_disabled = config.effective_disable_ocr();
         let checks = FileDetectionChecks {
-            force_ocr_conflict: config.force_ocr && ocr_disabled,
-            scanned_pages_ocr_conflict: matches!(
-                config.ocr_strategy,
-                crate::core::config::OcrStrategy::ScannedPages { .. }
-            ) && ocr_disabled,
+            force_ocr_conflict: config.requests_forced_ocr() && ocr_disabled,
+            scanned_pages_ocr_conflict: config.requests_scanned_pages() && ocr_disabled,
         };
         let detected_mime = detect_file_mime(path, mime_type, config.mime_detection_policy, checks).await?;
 
@@ -232,53 +280,18 @@ pub(crate) async fn extract_file(
             let _ = LEGACY_POWERPOINT_MIME_TYPE;
         }
 
-        Box::pin(extract_file_with_extractor(path, &detected_mime, config)).await
+        let scoped_config = config.without_pdf_limit_for_other_formats(&detected_mime);
+        let config = scoped_config.as_deref().unwrap_or(config);
+        crate::core::runtime::pin_boxed(|| extract_file_with_extractor(path, &detected_mime, config)).await
     });
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    let extraction_future = Box::pin(super::cacheability::with_ocr_request(
+        config.cancel_token.as_ref(),
+        config.use_cache,
+        extraction_future,
+    ));
 
-    // without a JS/WASI shim), which aborts the whole module with an uncatchable
-    // `unreachable` trap. `tokio-runtime` can be enabled transitively on that target
-    // (e.g. by `layout-tract` inside `wasm-target`), so gating on the feature alone is
-    // not enough — explicitly exclude wasm32 here, matching `run_timed_extraction` in
-    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
-    let result = if let Some(secs) = config.extraction_timeout_secs {
-        let start = std::time::Instant::now();
-        match tokio::time::timeout(std::time::Duration::from_secs(secs), extraction_future).await {
-            Ok(inner) => inner,
-            Err(_elapsed) => {
-                if let Some(ref token) = config.cancel_token {
-                    token.cancel();
-                }
-                Err(crate::XbergError::Timeout {
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    limit_ms: secs * 1000,
-                })
-            }
-        }
-    } else {
-        extraction_future.await
-    };
-
-    #[cfg(any(not(feature = "tokio-runtime"), target_arch = "wasm32"))]
-    let result = {
-        // Without a usable tokio timer (no 'tokio-runtime' feature, or the WASM build,
-        // where `std::time::Instant::now()` panics) there is no timer to enforce a
-        // timeout, but the default ExtractionConfig sets extraction_timeout_secs, so
-        // erroring here would reject every default call. Ignore the unenforceable
-        // limit and run the extraction instead. ~keep
-        if config.extraction_timeout_secs.is_some() {
-            tracing::debug!(
-                "extraction_timeout_secs is ignored on this target (no usable tokio timer); running without a timeout"
-            );
-        }
-        extraction_future.await
-    };
-
-    #[cfg(feature = "otel")]
-    if let Err(ref e) = result {
-        crate::telemetry::spans::record_error_on_current_span(e);
-    }
-
-    result
+    extraction_future.await
 }
 
 pub(in crate::core::extractor) async fn extract_file_with_extractor(
@@ -286,6 +299,24 @@ pub(in crate::core::extractor) async fn extract_file_with_extractor(
     mime_type: &str,
     config: &ExtractionConfig,
 ) -> Result<ExtractedDocument> {
+    crate::core::runtime::pin_boxed(|| super::cacheability::scope(extract_file_scoped(path, mime_type, config))).await
+}
+
+/// Run blocking cache I/O off the async runtime's workers.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+async fn run_cache_io<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|error| {
+        tracing::error!(%error, "extraction cache I/O task failed");
+        XbergError::Other("Extraction cache I/O task failed".to_string())
+    })
+}
+
+#[cfg(any(not(feature = "tokio-runtime"), target_arch = "wasm32"))]
+async fn run_cache_io<T>(work: impl FnOnce() -> T) -> Result<T> {
+    Ok(work())
+}
+
+async fn extract_file_scoped(path: &Path, mime_type: &str, config: &ExtractionConfig) -> Result<ExtractedDocument> {
     let config = config.normalized();
     let config = config.as_ref();
 
@@ -293,29 +324,154 @@ pub(in crate::core::extractor) async fn extract_file_with_extractor(
         return extract_file_uncached(path, mime_type, config).await;
     }
 
-    let content_hash = crate::cache::blake3_hash_file(path)?;
+    crate::core::pipeline::prepare_extraction_cache_lifecycle(config).await?;
+
+    let hash_path = path.to_path_buf();
+    let content_hash = run_cache_io(move || crate::cache::blake3_hash_file(&hash_path)).await??;
     let config_hash = hash_extraction_config(config, mime_type);
-    let cache_key = format!("{content_hash}_{config_hash}");
+    let dependencies = [CacheDependency::for_config(config, Some(mime_type))];
+    let context = fingerprint(&dependencies, config.cancel_token.as_ref()).await?;
+    let Some(cache_key) = apply_context(Some(format!("{content_hash}_{config_hash}")), &context) else {
+        return extract_file_uncached(path, mime_type, config).await;
+    };
 
     let namespace = config.cache_namespace.as_deref();
 
-    if let Some(cache) = get_extraction_cache()
-        && let Ok(Some(data)) = cache.get(&cache_key, path.to_str(), namespace, config.cache_ttl_secs)
-        && let Ok(result) = rmp_serde::from_slice::<ExtractedDocument>(&data)
-    {
-        tracing::debug!(cache_key = %cache_key, "Extraction cache hit");
-        return Ok(result);
+    let cached = match get_extraction_cache() {
+        Some(cache) => {
+            let key = cache_key.clone();
+            let source = path.to_str().map(str::to_owned);
+            let lookup_namespace = namespace.map(str::to_owned);
+            let ttl = config.cache_ttl_secs;
+            run_cache_io(move || cache.get(&key, source.as_deref(), lookup_namespace.as_deref(), ttl))
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .flatten()
+        }
+        None => None,
+    };
+    if let Some(data) = cached {
+        match deserialize_extraction_cache_entry(&data) {
+            Ok(entry) => {
+                let (post_processor_generation, validator_generation) = lifecycle_registry_generations();
+                if entry.post_processor_generation == post_processor_generation
+                    && entry.validator_generation == validator_generation
+                    && super::cacheability::is_cacheable()
+                {
+                    tracing::debug!(cache_key = %cache_key, "Extraction cache hit");
+                    return Ok(entry.result);
+                }
+                tracing::debug!(cache_key = %cache_key, "Extraction cache entry has stale plugin lifecycle state");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    { crate::telemetry::conventions::OPERATION } =
+                        crate::telemetry::conventions::operations::CACHE_LOOKUP,
+                    { crate::telemetry::conventions::CACHE_KEY } = cache_key.as_str(),
+                    error = %error,
+                    "Failed to decode extraction cache entry; re-extracting and replacing it"
+                );
+            }
+        }
     }
 
-    let result = Box::pin(extract_file_uncached(path, mime_type, config)).await?;
+    let lifecycle_generations_before = lifecycle_registry_generations();
+    let result = crate::core::runtime::pin_boxed(|| extract_file_uncached(path, mime_type, config)).await?;
+    let lifecycle_generations_after = lifecycle_registry_generations();
 
-    if let Some(cache) = get_extraction_cache()
-        && let Ok(data) = rmp_serde::to_vec(&result)
+    // A soft stop at the time limit leaves a partial document, which must not be served later. ~keep
+    let stopped_early = config
+        .cancel_token
+        .as_ref()
+        .is_some_and(crate::cancellation::CancellationToken::result_is_partial);
+    if super::cacheability::can_publish_outer_result()
+        && !stopped_early
+        && lifecycle_generations_before == lifecycle_generations_after
+        && context == fingerprint(&dependencies, config.cancel_token.as_ref()).await?
+        && super::cacheability::can_publish_outer_result()
+        && let Some(cache) = get_extraction_cache()
     {
-        let _ = cache.set(&cache_key, data, path.to_str(), namespace, config.cache_ttl_secs);
+        match serialize_extraction_cache_entry(&result, lifecycle_generations_after) {
+            Ok(data) => {
+                let source = path.to_str().map(str::to_owned);
+                let namespace = namespace.map(str::to_owned);
+                let ttl = config.cache_ttl_secs;
+                publish_file_cache_when_validated(move || {
+                    if cache
+                        .set(&cache_key, data, source.as_deref(), namespace.as_deref(), ttl)
+                        .is_ok()
+                    {
+                        tracing::debug!(cache_key = %cache_key, "Extraction cache write");
+                    }
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    { crate::telemetry::conventions::OPERATION } =
+                        crate::telemetry::conventions::operations::CACHE_WRITE,
+                    { crate::telemetry::conventions::CACHE_KEY } = cache_key.as_str(),
+                    error = %error,
+                    "Failed to encode extraction cache entry; the result will not be cached"
+                );
+            }
+        }
     }
 
     Ok(result)
+}
+
+fn publish_file_cache_when_validated(write: impl FnOnce() + Send + 'static) {
+    let publish = move || {
+        if super::cacheability::can_publish_outer_result() {
+            write();
+        }
+    };
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    super::cacheability::defer_outer_cache_write(publish);
+    #[cfg(not(all(feature = "ocr", not(target_arch = "wasm32"))))]
+    publish();
+}
+
+#[derive(serde::Deserialize)]
+struct ExtractionCacheEntry {
+    result: ExtractedDocument,
+    post_processor_generation: u64,
+    validator_generation: u64,
+}
+
+#[derive(serde::Serialize)]
+struct ExtractionCacheEntryRef<'a> {
+    result: &'a ExtractedDocument,
+    post_processor_generation: u64,
+    validator_generation: u64,
+}
+
+fn lifecycle_registry_generations() -> (u64, u64) {
+    let post_processor_generation = crate::plugins::registry::get_post_processor_registry()
+        .read()
+        .generation();
+    let validator_generation = crate::plugins::registry::get_validator_registry().read().generation();
+    (post_processor_generation, validator_generation)
+}
+
+fn serialize_extraction_cache_entry(
+    result: &ExtractedDocument,
+    (post_processor_generation, validator_generation): (u64, u64),
+) -> std::result::Result<Vec<u8>, rmp_serde::encode::Error> {
+    // Named fields preserve internally tagged document nodes and keep the lifecycle generations alongside
+    // the result. Schema-version changes make earlier bare payloads unreachable. ~keep
+    rmp_serde::to_vec_named(&ExtractionCacheEntryRef {
+        result,
+        post_processor_generation,
+        validator_generation,
+    })
+}
+
+fn deserialize_extraction_cache_entry(
+    data: &[u8],
+) -> std::result::Result<ExtractionCacheEntry, rmp_serde::decode::Error> {
+    rmp_serde::from_slice(data)
 }
 
 /// Whether an extractor failure is eligible for the extractor fallback chain (#217).
@@ -329,8 +485,9 @@ pub(in crate::core::extractor) async fn extract_file_with_extractor(
 ///   format that only handles some of its own sub-variants).
 /// - [`XbergError::Plugin`] — a third-party extractor's own reported failure. That
 ///   is a property of the plugin, not necessarily of the document.
+/// - An all-page OCR failure previously reported as a plugin failure.
 ///
-/// Every other variant is treated as a hard failure and is *not* retried with a
+/// Other errors are treated as hard failures and are *not* retried with a
 /// lower-priority extractor. In particular [`XbergError::Parsing`] — the variant
 /// an encrypted file or a corrupt archive surfaces as — means the document itself
 /// is the problem: every other extractor registered for the same MIME type would
@@ -339,7 +496,17 @@ pub(in crate::core::extractor) async fn extract_file_with_extractor(
 /// extractor's error swallowing the specific "wrong password" message from the
 /// primary one).
 fn is_extractor_fallback_eligible(error: &XbergError) -> bool {
-    matches!(error, XbergError::UnsupportedFormat(_) | XbergError::Plugin { .. })
+    matches!(error, XbergError::UnsupportedFormat(_) | XbergError::Plugin { .. }) || error.is_all_page_ocr_failure()
+}
+
+/// Reads the head of `path` for plain-text recovery, bounded by the content budget.
+fn read_for_recovery(path: &Path, config: &ExtractionConfig) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut content = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(super::lenient::read_budget(config)).read_to_end(&mut content))
+        .ok()?;
+    Some(content)
 }
 
 /// Extract without caching logic.
@@ -348,8 +515,7 @@ fn is_extractor_fallback_eligible(error: &XbergError) -> bool {
 /// [`crate::plugins::registry::DocumentExtractorRegistry`] and delegates the
 /// dispatch/fallback logic to [`extract_with_candidates`].
 async fn extract_file_uncached(path: &Path, mime_type: &str, config: &ExtractionConfig) -> Result<ExtractedDocument> {
-    let budget = crate::core::config::concurrency::resolve_thread_budget(config.concurrency.as_ref());
-    crate::core::config::concurrency::init_thread_pools(budget);
+    crate::core::config::concurrency::init_thread_pools(config.concurrency.as_ref());
 
     crate::extractors::ensure_initialized()?;
 
@@ -390,19 +556,41 @@ pub(crate) async fn extract_with_candidates(
     for (index, candidate) in candidates.into_iter().enumerate() {
         // The extraction stage span wraps only the extractor invocation — post-processing
         // is covered by `run_pipeline` below and must not be nested inside it.
-        #[cfg(feature = "otel")]
-        let extraction = {
-            let stage_span = crate::telemetry::spans::extraction_stage_span(
-                candidate.plugin().name(),
-                candidate.plugin().priority(),
-            );
-            candidate
-                .extract_path(path, mime_type, config)
-                .instrument(stage_span)
-                .await
+        let extraction = async {
+            #[cfg(feature = "otel")]
+            {
+                let stage_span = crate::telemetry::spans::extraction_stage_span(
+                    candidate.plugin().name(),
+                    candidate.plugin().priority(),
+                );
+                candidate
+                    .extract_path(path, mime_type, config)
+                    .instrument(stage_span)
+                    .await
+            }
+            #[cfg(not(feature = "otel"))]
+            candidate.extract_path(path, mime_type, config).await
         };
-        #[cfg(not(feature = "otel"))]
-        let extraction = candidate.extract_path(path, mime_type, config).await;
+        #[cfg(all(
+            feature = "pdf",
+            feature = "ocr",
+            feature = "tokio-runtime",
+            not(target_arch = "wasm32")
+        ))]
+        let (extraction, placement) = crate::extraction::image_ocr::pdf_gap::capture(
+            candidate.is_builtin()
+                && mime_type == "application/pdf"
+                && (crate::extraction::image_ocr::pdf_gap::eligible(config) || config.runs_ocr_on_embedded_images()),
+            extraction,
+        )
+        .await;
+        #[cfg(not(all(
+            feature = "pdf",
+            feature = "ocr",
+            feature = "tokio-runtime",
+            not(target_arch = "wasm32")
+        )))]
+        let extraction = extraction.await;
 
         match extraction {
             Ok(mut doc) => {
@@ -418,7 +606,22 @@ pub(crate) async fn extract_with_candidates(
                         ),
                     );
                 }
-                let result = Box::pin(crate::core::pipeline::run_pipeline(doc, config)).await?;
+                let builtin_extractor = candidate.is_builtin().then(|| candidate.plugin().name());
+                let result = crate::core::runtime::pin_boxed(|| {
+                    crate::core::pipeline::run_pipeline_from_extractor(
+                        doc,
+                        config,
+                        builtin_extractor,
+                        #[cfg(all(
+                            feature = "pdf",
+                            feature = "ocr",
+                            feature = "tokio-runtime",
+                            not(target_arch = "wasm32")
+                        ))]
+                        placement,
+                    )
+                })
+                .await?;
                 return Ok(result);
             }
             Err(e) if index + 1 < candidate_count && is_extractor_fallback_eligible(&e) => {
@@ -431,7 +634,14 @@ pub(crate) async fn extract_with_candidates(
                 );
                 last_error = Some(e);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let Some(reason) = super::lenient::recovery_reason(&e, mime_type, config)
+                    && let Some(content) = read_for_recovery(path, config)
+                {
+                    return super::lenient::extract_plain_text(&content, mime_type, config, &reason).await;
+                }
+                return Err(e);
+            }
         }
     }
 
@@ -440,8 +650,301 @@ pub(crate) async fn extract_with_candidates(
 
 #[cfg(all(test, feature = "tokio-runtime", not(target_arch = "wasm32")))]
 mod tests {
+    #[tokio::test]
+    async fn cache_io_runs_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let worker = super::run_cache_io(|| std::thread::current().id()).await.unwrap();
+        assert_ne!(worker, caller);
+    }
+
+    #[tokio::test]
+    async fn offloaded_file_hash_matches_the_direct_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("doc.txt");
+        std::fs::write(&file, b"hash me off the runtime").unwrap();
+
+        let direct = crate::cache::blake3_hash_file(&file).unwrap();
+        let owned = file.clone();
+        let offloaded = super::run_cache_io(move || crate::cache::blake3_hash_file(&owned))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offloaded, direct);
+    }
+
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn file_cache_publication_waits_for_request_model_validation() {
+        use crate::core::extractor::cacheability;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let model = directory.path().join("eng.traineddata");
+        let published = Arc::new(AtomicBool::new(false));
+        for changed in [false, true] {
+            published.store(false, Ordering::Release);
+            std::fs::write(&model, b"one").unwrap();
+            cacheability::with_ocr_cancellation(None, async {
+                cacheability::request_model_digest(&model).unwrap();
+                let flag = Arc::clone(&published);
+                super::publish_file_cache_when_validated(move || flag.store(true, Ordering::Release));
+                assert!(!published.load(Ordering::Acquire));
+                if changed {
+                    std::fs::write(&model, b"two").unwrap();
+                }
+            })
+            .await;
+            assert_eq!(published.load(Ordering::Acquire), !changed);
+        }
+    }
+
     use super::*;
+    use crate::cache::GenericCache;
+    use crate::types::{ContentLayer, DocumentNode, DocumentStructure, GridCell, NodeContent, Table, TableGrid};
+    use std::borrow::Cow;
     use tempfile::tempdir;
+
+    fn structured_table_document() -> ExtractedDocument {
+        let grid = TableGrid {
+            rows: 2,
+            cols: 2,
+            cells: vec![GridCell {
+                content: "Name".to_string(),
+                row: 0,
+                col: 0,
+                row_span: 1,
+                col_span: 1,
+                is_header: true,
+                bbox: None,
+                heading_level: None,
+                style_name: None,
+            }],
+        };
+
+        ExtractedDocument {
+            content: "| Name | Age |\n| --- | --- |\n| Ada | 36 |".to_string(),
+            mime_type: Cow::Borrowed("application/pdf"),
+            tables: vec![std::sync::Arc::new(Table {
+                cells: vec![vec!["Name".to_string(), "Age".to_string()]],
+                page_number: 1,
+                ..Default::default()
+            })],
+            document: Some(DocumentStructure {
+                nodes: vec![DocumentNode {
+                    id: "table-0".to_string(),
+                    content: NodeContent::Table { grid },
+                    parent: None,
+                    children: Vec::new(),
+                    content_layer: ContentLayer::Body,
+                    page: Some(1),
+                    page_end: None,
+                    bbox: None,
+                    annotations: Vec::new(),
+                    attributes: None,
+                }],
+                source_format: Some("pdf".to_string()),
+                relationships: Vec::new(),
+                node_types: vec!["table".to_string()],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn should_read_structured_table_document_from_written_extraction_cache_entry() {
+        let directory = tempdir().unwrap();
+        let cache = GenericCache::new(
+            "extraction-regression".to_string(),
+            Some(directory.path().to_string_lossy().into_owned()),
+            1.0,
+            10.0,
+            0.0,
+        )
+        .unwrap();
+        let expected = structured_table_document();
+        let encoded = serialize_extraction_cache_entry(&expected, lifecycle_registry_generations()).unwrap();
+        cache.set_default("structured-table", encoded, None).unwrap();
+
+        let stored = cache
+            .get_default("structured-table", None)
+            .unwrap()
+            .expect("the disk-backed cache entry should exist");
+        let actual = deserialize_extraction_cache_entry(&stored)
+            .expect("a written structured extraction result should be a cache hit");
+
+        assert_eq!(actual.result.content, expected.content);
+        assert_eq!(actual.result.document, expected.document);
+        assert_eq!(actual.result.tables[0].cells, expected.tables[0].cells);
+    }
+
+    #[test]
+    fn a_torn_extraction_cache_entry_decodes_to_a_miss() {
+        let directory = tempdir().unwrap();
+        let cache = GenericCache::new(
+            "extraction-torn".to_string(),
+            Some(directory.path().to_string_lossy().into_owned()),
+            1.0,
+            10.0,
+            0.0,
+        )
+        .unwrap();
+        let encoded =
+            serialize_extraction_cache_entry(&structured_table_document(), lifecycle_registry_generations()).unwrap();
+        assert!(deserialize_extraction_cache_entry(&encoded).is_ok());
+        for keep in [0, 1, encoded.len() / 2, encoded.len() - 1] {
+            cache.set_default("torn", encoded[..keep].to_vec(), None).unwrap();
+            let stored = cache
+                .get_default("torn", None)
+                .unwrap()
+                .expect("the torn file is present");
+            assert!(
+                deserialize_extraction_cache_entry(&stored).is_err(),
+                "a {keep}-byte prefix decoded as a cache hit"
+            );
+        }
+    }
+
+    #[test]
+    fn should_reject_compact_entry_and_read_named_replacement() {
+        let directory = tempdir().unwrap();
+        let cache = GenericCache::new(
+            "extraction-migration".to_string(),
+            Some(directory.path().to_string_lossy().into_owned()),
+            1.0,
+            10.0,
+            0.0,
+        )
+        .unwrap();
+        let expected = ExtractedDocument {
+            content: "legacy compact entry".to_string(),
+            mime_type: Cow::Borrowed("text/plain"),
+            ..Default::default()
+        };
+        cache
+            .set_default("legacy-compact", rmp_serde::to_vec(&expected).unwrap(), None)
+            .unwrap();
+
+        let legacy = cache.get_default("legacy-compact", None).unwrap().unwrap();
+        assert!(deserialize_extraction_cache_entry(&legacy).is_err());
+
+        cache
+            .set_default(
+                "legacy-compact",
+                serialize_extraction_cache_entry(&expected, lifecycle_registry_generations()).unwrap(),
+                None,
+            )
+            .unwrap();
+        let replacement = cache.get_default("legacy-compact", None).unwrap().unwrap();
+        let actual = deserialize_extraction_cache_entry(&replacement).unwrap();
+
+        assert_eq!(actual.result.content, expected.content);
+        assert_eq!(actual.result.mime_type, expected.mime_type);
+    }
+
+    #[test]
+    fn a_cached_result_returns_the_kept_text_layer() {
+        let page = |page_number: u32, native_content: Option<&str>| crate::types::PageContent {
+            page_number,
+            content: format!("page {page_number} text"),
+            tables: Vec::new(),
+            image_indices: Vec::new(),
+            image_preprocessing: None,
+            hierarchy: None,
+            is_blank: None,
+            layout_regions: None,
+            speaker_notes: None,
+            section_name: None,
+            sheet_name: None,
+            ocr_confidence: None,
+            native_content: native_content.map(str::to_string),
+            geometry: None,
+            viewports: None,
+        };
+        let expected = ExtractedDocument {
+            content: "page 1 text\n\npage 2 text".to_string(),
+            mime_type: Cow::Borrowed("application/pdf"),
+            pages: Some(vec![page(1, Some("Ref KX-204")), page(2, None)]),
+            ..Default::default()
+        };
+
+        let encoded = serialize_extraction_cache_entry(&expected, lifecycle_registry_generations()).unwrap();
+        let actual = deserialize_extraction_cache_entry(&encoded).expect("the written entry reads back");
+
+        let pages = actual.result.pages.expect("the cached result has pages");
+        assert_eq!(pages[0].native_content.as_deref(), Some("Ref KX-204"));
+        assert_eq!(pages[1].native_content, None);
+        assert_eq!(pages[1].content, "page 2 text");
+    }
+
+    /// Pages are returned only when requested, so a cached result without them must not be
+    /// served to a request for pages, nor the reverse.
+    #[test]
+    fn extract_pages_changes_the_cache_key() {
+        let config = |extract_pages: bool| ExtractionConfig {
+            pages: Some(crate::core::config::PageConfig {
+                extract_pages,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_ne!(
+            hash_extraction_config(&config(false), "application/pdf"),
+            hash_extraction_config(&config(true), "application/pdf"),
+        );
+        assert_ne!(
+            hash_extraction_config(&ExtractionConfig::default(), "application/pdf"),
+            hash_extraction_config(&config(true), "application/pdf"),
+        );
+    }
+
+    #[test]
+    fn keep_native_content_changes_the_cache_key() {
+        let pages = |keep_native_content: bool| ExtractionConfig {
+            pages: Some(crate::core::config::PageConfig {
+                extract_pages: true,
+                keep_native_content,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let off = hash_extraction_config(&pages(false), "application/pdf");
+        let on = hash_extraction_config(&pages(true), "application/pdf");
+
+        assert_ne!(
+            off, on,
+            "a result with the kept text must not be served for a config without it"
+        );
+        assert_eq!(off, hash_extraction_config(&pages(false), "application/pdf"));
+    }
+
+    /// A result carrying page geometry must never be served for a config that did not ask
+    /// for it, nor the reverse. The key hashes the whole config, so this pins that the new
+    /// option reaches it.
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn extract_vector_geometry_changes_the_cache_key() {
+        let config = |extract_vector_geometry: bool| ExtractionConfig {
+            pdf_options: Some(crate::core::config::PdfConfig {
+                extract_vector_geometry,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let off = hash_extraction_config(&config(false), "application/pdf");
+        let on = hash_extraction_config(&config(true), "application/pdf");
+
+        assert_ne!(
+            off, on,
+            "a result with page geometry must not be served for a config without it"
+        );
+        assert_eq!(off, hash_extraction_config(&config(false), "application/pdf"));
+    }
 
     #[tokio::test]
     async fn should_reject_non_regular_file_before_extraction() {
@@ -463,8 +966,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let missing_file = directory.path().join("missing.txt");
         let config = ExtractionConfig {
-            force_ocr: true,
-            disable_ocr: true,
+            ocr_mode: crate::OcrMode::Force,
+            ocr: Some(crate::OcrConfig {
+                enabled: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
@@ -506,7 +1012,12 @@ fn hash_extraction_config(config: &ExtractionConfig, mime_type: &str) -> String 
     normalized.use_cache = true;
     normalized.cache_namespace = None;
     normalized.cache_ttl_secs = None;
+    // ~keep An unset set, the default one and a set named on the top level or in the `ocr`
+    // section run the same OCR, so they hash as the effective set.
+    let tessdata_model = normalized.effective_tessdata_model();
+    normalized.tessdata_model = Some(tessdata_model);
     if let Some(ocr) = normalized.ocr.as_mut() {
+        ocr.tessdata_model = Some(tessdata_model);
         if let Some(tesseract_config) = ocr.tesseract_config.as_mut() {
             tesseract_config.use_cache = true;
         }
@@ -546,6 +1057,9 @@ fn hash_extraction_config(config: &ExtractionConfig, mime_type: &str) -> String 
     if let Some(captioning) = normalized.captioning.as_mut() {
         normalize_llm_config_for_cache_key(&mut captioning.llm);
     }
+    if let Some(image_classification) = normalized.image_classification.as_mut() {
+        normalize_llm_config_for_cache_key(&mut image_classification.llm);
+    }
     if let Some(chunking) = normalized.chunking.as_mut()
         && let Some(embedding) = chunking.embedding.as_mut()
         && let crate::core::config::EmbeddingModelType::Llm { llm } = &mut embedding.model
@@ -559,7 +1073,11 @@ fn hash_extraction_config(config: &ExtractionConfig, mime_type: &str) -> String 
         hasher.update(&bytes);
     }
 
-    // `#[serde(skip)]` fields are absent from the MessagePack bytes above but DO
+    // Include request state that affects the output but is omitted from serialization.
+    if let Some(limit) = normalized.cancel_token.as_ref().and_then(|token| token.pdf_page_limit) {
+        hasher.update(b"\x00pdf_page_limit_v2\x00");
+        hasher.update(&(limit as u64).to_le_bytes());
+    }
     hasher.update(b"\x00source_name\x00");
     if let Some(name) = normalized.source_name.as_deref() {
         hasher.update(name.as_bytes());
@@ -568,13 +1086,7 @@ fn hash_extraction_config(config: &ExtractionConfig, mime_type: &str) -> String 
     if let Some(ocr) = normalized.ocr.as_ref()
         && let Some(tessdata) = ocr.tessdata_bytes.as_ref()
     {
-        let mut keys: Vec<&String> = tessdata.keys().collect();
-        keys.sort();
-        for key in keys {
-            hasher.update(key.as_bytes());
-            hasher.update(&(tessdata[key].len() as u64).to_le_bytes());
-            hasher.update(&tessdata[key]);
-        }
+        hasher.update(&tessdata.digest());
     }
 
     let hash = hasher.finalize();
@@ -591,34 +1103,87 @@ fn get_extraction_cache() -> Option<&'static crate::cache::GenericCache> {
         .as_ref()
 }
 
-pub(in crate::core::extractor) async fn extract_bytes_with_extractor(
+pub(in crate::core::extractor) async fn extract_bytes_with_extractor_and_layout_pages(
     content: &[u8],
+    shared: Option<&bytes::Bytes>,
     mime_type: &str,
     config: &ExtractionConfig,
+    pages: Option<&crate::core::layout_pages::LayoutPageSelection>,
 ) -> Result<ExtractedDocument> {
     let config = config.normalized();
     let config = config.as_ref();
 
-    let budget = crate::core::config::concurrency::resolve_thread_budget(config.concurrency.as_ref());
-    crate::core::config::concurrency::init_thread_pools(budget);
+    crate::core::config::concurrency::init_thread_pools(config.concurrency.as_ref());
 
     crate::extractors::ensure_initialized()?;
 
-    let (extractor, is_builtin) = get_extractor(mime_type)?;
+    let (extractor, is_builtin) = super::helpers::get_extractor_with_layout_pages(mime_type, pages)?;
 
-    #[cfg(feature = "otel")]
-    let mut doc = {
-        let stage_span = crate::telemetry::spans::extraction_stage_span(extractor.name(), extractor.priority());
-        Box::pin(extractor.extract_content(content, mime_type, config))
-            .instrument(stage_span)
-            .await?
+    let run_extractor = || async {
+        match shared {
+            Some(shared) => extractor.extract_shared(shared.clone(), mime_type, config).await,
+            None => extractor.extract_content(content, mime_type, config).await,
+        }
     };
-    #[cfg(not(feature = "otel"))]
-    let mut doc = Box::pin(extractor.extract_content(content, mime_type, config)).await?;
+    let extraction = async {
+        #[cfg(feature = "otel")]
+        {
+            let stage_span = crate::telemetry::spans::extraction_stage_span(extractor.name(), extractor.priority());
+            Box::pin(run_extractor()).instrument(stage_span).await
+        }
+        #[cfg(not(feature = "otel"))]
+        Box::pin(run_extractor()).await
+    };
+    #[cfg(all(
+        feature = "pdf",
+        feature = "ocr",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    let (extraction, placement) = crate::extraction::image_ocr::pdf_gap::capture(
+        is_builtin
+            && pages.is_none()
+            && mime_type == "application/pdf"
+            && (crate::extraction::image_ocr::pdf_gap::eligible(config) || config.runs_ocr_on_embedded_images()),
+        extraction,
+    )
+    .await;
+    #[cfg(not(all(
+        feature = "pdf",
+        feature = "ocr",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    )))]
+    let extraction = extraction.await;
+
+    let mut doc = match extraction {
+        Ok(doc) => doc,
+        Err(e) => {
+            return match super::lenient::recovery_reason(&e, mime_type, config) {
+                Some(reason) => super::lenient::extract_plain_text(content, mime_type, config, &reason).await,
+                None => Err(e),
+            };
+        }
+    };
 
     ensure_builtin_extraction_method(&mut doc, is_builtin);
 
-    let result = Box::pin(crate::core::pipeline::run_pipeline(doc, config)).await?;
+    let builtin_extractor = is_builtin.then(|| extractor.name());
+    let result = crate::core::runtime::pin_boxed(|| {
+        crate::core::pipeline::run_pipeline_from_extractor(
+            doc,
+            config,
+            builtin_extractor,
+            #[cfg(all(
+                feature = "pdf",
+                feature = "ocr",
+                feature = "tokio-runtime",
+                not(target_arch = "wasm32")
+            ))]
+            placement,
+        )
+    })
+    .await?;
     Ok(result)
 }
 
@@ -681,6 +1246,22 @@ mod cache_key_tests {
     }
 
     #[test]
+    fn pdf_page_prefixes_have_distinct_file_and_bytes_cache_config_keys() {
+        let key = |limit| {
+            let mut token = crate::cancellation::CancellationToken::new();
+            token.pdf_page_limit = limit;
+            let config = ExtractionConfig {
+                cancel_token: Some(token),
+                ..Default::default()
+            };
+            hash_extraction_config(&config, "application/pdf")
+        };
+        assert_ne!(key(None), key(Some(1)));
+        assert_ne!(key(Some(1)), key(Some(2)));
+        assert_ne!(key(None), key(Some(2)));
+    }
+
+    #[test]
     fn source_name_changes_the_cache_key() {
         let a = ExtractionConfig {
             source_name: Some("snippet.py".to_string()),
@@ -698,26 +1279,65 @@ mod cache_key_tests {
     }
 
     #[test]
+    fn tessdata_digest_is_computed_once_per_map_across_cache_keys_and_clones() {
+        use crate::core::config::{OcrConfig, TessdataBytes};
+        use std::collections::HashMap;
+
+        let models: TessdataBytes = HashMap::from([("eng".to_string(), bytes::Bytes::from_static(&[1, 2, 3]))]).into();
+        let config = |models: &TessdataBytes| ExtractionConfig {
+            ocr: Some(OcrConfig {
+                tessdata_bytes: Some(models.clone()),
+                ..OcrConfig::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(models.digests_computed(), 0, "nothing is hashed until a key needs it");
+        let first = hash_extraction_config(&config(&models), "image/png");
+        for _ in 0..3 {
+            assert_eq!(hash_extraction_config(&config(&models), "image/png"), first);
+        }
+        assert_eq!(
+            models.digests_computed(),
+            1,
+            "four cache keys over one shared map hash the models once"
+        );
+
+        let equal: TessdataBytes = HashMap::from([("eng".to_string(), bytes::Bytes::from_static(&[1, 2, 3]))]).into();
+        assert_eq!(
+            hash_extraction_config(&config(&equal), "image/png"),
+            first,
+            "equal bytes in a new map share a key"
+        );
+        let different: TessdataBytes =
+            HashMap::from([("eng".to_string(), bytes::Bytes::from_static(&[3, 2, 1]))]).into();
+        assert_ne!(
+            hash_extraction_config(&config(&different), "image/png"),
+            first,
+            "different bytes change the key"
+        );
+    }
+
+    #[test]
     #[cfg(feature = "ocr")]
     fn tessdata_bytes_changes_the_cache_key() {
         use crate::core::config::OcrConfig;
         use std::collections::HashMap;
 
         let mut eng = HashMap::new();
-        eng.insert("eng".to_string(), vec![1u8, 2, 3]);
+        eng.insert("eng".to_string(), bytes::Bytes::from_static(&[1u8, 2, 3]));
         let mut deu = HashMap::new();
-        deu.insert("eng".to_string(), vec![9u8, 9, 9]);
+        deu.insert("eng".to_string(), bytes::Bytes::from_static(&[9u8, 9, 9]));
 
         let a = ExtractionConfig {
             ocr: Some(OcrConfig {
-                tessdata_bytes: Some(eng),
+                tessdata_bytes: Some(eng.into()),
                 ..OcrConfig::default()
             }),
             ..Default::default()
         };
         let b = ExtractionConfig {
             ocr: Some(OcrConfig {
-                tessdata_bytes: Some(deu),
+                tessdata_bytes: Some(deu.into()),
                 ..OcrConfig::default()
             }),
             ..Default::default()
@@ -727,6 +1347,36 @@ mod cache_key_tests {
             hash_extraction_config(&b, "image/png"),
             "tessdata_bytes (serde-skipped) must be part of the cache key"
         );
+    }
+
+    #[test]
+    fn every_spelling_of_one_effective_tessdata_model_shares_a_cache_key() {
+        use crate::core::config::{OcrConfig, TessdataModel};
+
+        let (fast, best) = (Some(TessdataModel::Fast), Some(TessdataModel::Best));
+        let key = |top_level, section: Option<Option<TessdataModel>>| {
+            let config = ExtractionConfig {
+                tessdata_model: top_level,
+                ocr: section.map(|tessdata_model| OcrConfig {
+                    tessdata_model,
+                    ..OcrConfig::default()
+                }),
+                ..Default::default()
+            };
+            hash_extraction_config(&config, "application/pdf")
+        };
+
+        assert_eq!(key(None, None), key(fast, None), "an unset set is the default one");
+        assert_ne!(key(None, None), key(best, None));
+        let section_fast = key(None, Some(None));
+        for (top_level, section) in [(fast, None), (None, fast), (fast, fast), (best, fast)] {
+            assert_eq!(section_fast, key(top_level, Some(section)), "{top_level:?} {section:?}");
+        }
+        let section_best = key(best, Some(None));
+        assert_ne!(section_fast, section_best);
+        for (top_level, section) in [(None, best), (fast, best), (best, best)] {
+            assert_eq!(section_best, key(top_level, Some(section)), "{top_level:?} {section:?}");
+        }
     }
 
     #[test]
@@ -797,31 +1447,27 @@ mod cache_key_tests {
     }
 
     #[test]
-    fn ocr_strategy_changes_the_cache_key() {
-        use crate::core::config::OcrStrategy;
-
+    fn ocr_mode_changes_the_cache_key() {
         let auto = ExtractionConfig::default();
         let scanned = ExtractionConfig {
-            ocr_strategy: OcrStrategy::ScannedPages { min_confidence: 0.7 },
+            ocr_mode: crate::OcrMode::ScannedPages { min_confidence: 0.7 },
             ..Default::default()
         };
         assert_ne!(
             hash_extraction_config(&auto, "application/pdf"),
             hash_extraction_config(&scanned, "application/pdf"),
-            "ocr_strategy selects different pages for OCR and must be part of the cache key"
+            "ocr_mode selects different pages for OCR and must be part of the cache key"
         );
     }
 
     #[test]
     fn scanned_pages_min_confidence_changes_the_cache_key() {
-        use crate::core::config::OcrStrategy;
-
         let lenient = ExtractionConfig {
-            ocr_strategy: OcrStrategy::ScannedPages { min_confidence: 0.6 },
+            ocr_mode: crate::OcrMode::ScannedPages { min_confidence: 0.6 },
             ..Default::default()
         };
         let strict = ExtractionConfig {
-            ocr_strategy: OcrStrategy::ScannedPages { min_confidence: 0.9 },
+            ocr_mode: crate::OcrMode::ScannedPages { min_confidence: 0.9 },
             ..Default::default()
         };
         assert_ne!(
@@ -892,7 +1538,7 @@ mod cache_key_tests {
                 priority: 100,
                 language: None,
                 tesseract_config: None,
-                paddle_ocr_config: None,
+                paddle_ocr_settings: None,
                 vlm_config: Some(vlm_config),
                 backend_options: None,
             }
@@ -1101,6 +1747,7 @@ mod cache_key_tests {
             llm,
             prompt: None,
             min_image_area: CaptioningConfig::default_min_image_area(),
+            alt_text: Default::default(),
         };
         let a = ExtractionConfig {
             captioning: Some(build(cache_on)),
@@ -1114,6 +1761,54 @@ mod cache_key_tests {
             hash_extraction_config(&a, "image/png"),
             hash_extraction_config(&b, "image/png"),
             "captioning.llm.cache is a cache-control field and must not affect the extraction-cache key"
+        );
+    }
+
+    #[test]
+    fn image_classification_llm_cache_does_not_change_the_cache_key() {
+        use crate::core::config::ImageClassificationConfig;
+
+        let (cache_on, cache_off) = llm_configs_differing_only_in_cache();
+        let build = |llm| ImageClassificationConfig {
+            llm,
+            labels: ImageClassificationConfig::default_labels(),
+            prompt: None,
+            min_image_area: ImageClassificationConfig::default_min_image_area(),
+            classify_below_confidence: ImageClassificationConfig::default_classify_below_confidence(),
+        };
+        let a = ExtractionConfig {
+            image_classification: Some(build(cache_on)),
+            ..Default::default()
+        };
+        let b = ExtractionConfig {
+            image_classification: Some(build(cache_off)),
+            ..Default::default()
+        };
+        assert_eq!(
+            hash_extraction_config(&a, "image/png"),
+            hash_extraction_config(&b, "image/png"),
+            "image_classification.llm.cache is a cache-control field and must not affect the extraction-cache key"
+        );
+    }
+
+    #[test]
+    fn captioning_alt_text_mode_changes_the_cache_key() {
+        use crate::core::config::{CaptionAltTextMode, CaptioningConfig};
+
+        let build = |alt_text| ExtractionConfig {
+            captioning: Some(CaptioningConfig {
+                llm: crate::core::config::LlmConfig::default(),
+                prompt: None,
+                min_image_area: CaptioningConfig::default_min_image_area(),
+                alt_text,
+            }),
+            ..Default::default()
+        };
+
+        assert_ne!(
+            hash_extraction_config(&build(CaptionAltTextMode::Preserve), "image/png"),
+            hash_extraction_config(&build(CaptionAltTextMode::Replace), "image/png"),
+            "captioning alt-text precedence changes rendered output and must affect the cache key"
         );
     }
 
@@ -1196,6 +1891,7 @@ mod issue_217_fallback_tests {
         name: &'static str,
         priority: i32,
         outcome: fn() -> Result<ExtractedDocument>,
+        mime_types: &'static [&'static str],
     }
 
     impl Plugin for ScriptedExtractor {
@@ -1220,7 +1916,7 @@ mod issue_217_fallback_tests {
         }
 
         fn supported_mime_types(&self) -> &[&str] {
-            &[FALLBACK_MIME]
+            self.mime_types
         }
 
         fn priority(&self) -> i32 {
@@ -1268,6 +1964,7 @@ mod issue_217_fallback_tests {
                 name: "picky-217",
                 priority: 100,
                 outcome: unsupported_format_error,
+                mime_types: &[FALLBACK_MIME],
             }))
             .unwrap();
         registry
@@ -1275,6 +1972,7 @@ mod issue_217_fallback_tests {
                 name: "fallback-217",
                 priority: 50,
                 outcome: ok_result,
+                mime_types: &[FALLBACK_MIME],
             }))
             .unwrap();
 
@@ -1307,6 +2005,7 @@ mod issue_217_fallback_tests {
                 name: "hard-failure-217",
                 priority: 100,
                 outcome: parsing_error,
+                mime_types: &[FALLBACK_MIME],
             }))
             .unwrap();
         registry
@@ -1314,6 +2013,7 @@ mod issue_217_fallback_tests {
                 name: "never-reached-217",
                 priority: 50,
                 outcome: ok_result,
+                mime_types: &[FALLBACK_MIME],
             }))
             .unwrap();
 
@@ -1327,6 +2027,453 @@ mod issue_217_fallback_tests {
                 assert_eq!(message, "corrupt or encrypted content");
             }
             other => panic!("a hard failure must propagate directly, not cascade: {other:?}"),
+        }
+    }
+
+    #[cfg(all(feature = "pdf", feature = "ocr"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pdf_ocr_failure_allows_extractor_fallback_but_backend_cancellation_is_terminal() {
+        use crate::core::config::{ConcurrencyConfig, OcrConfig};
+        use crate::extractors::pdf::PdfExtractor;
+        use crate::extractors::pdf::ocr::build_minimal_two_page_pdf_with_sizes;
+        use crate::plugins::{OcrBackend, OcrBackendType, register_ocr_backend, unregister_ocr_backend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PDF_MIME: &str = "application/pdf";
+        const BACKEND: &str = "pdf-extractor-chain-ocr-backend";
+        const FALLBACK_TEXT: &str = "The alternate PDF extractor read this document.";
+
+        static FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct FailingBackend {
+            cancel_second_page: bool,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Plugin for FailingBackend {
+            fn name(&self) -> &str {
+                BACKEND
+            }
+            fn version(&self) -> String {
+                "1.0.0".to_string()
+            }
+            fn initialize(&self) -> Result<()> {
+                Ok(())
+            }
+            fn shutdown(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl OcrBackend for FailingBackend {
+            fn backend_type(&self) -> OcrBackendType {
+                OcrBackendType::Custom
+            }
+            fn supports_language(&self, _: &str) -> bool {
+                true
+            }
+            async fn process_image(&self, _: &[u8], _: &OcrConfig) -> Result<ExtractedDocument> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                match (self.cancel_second_page, call) {
+                    (true, 0) => Ok(ExtractedDocument {
+                        content: "The OCR backend successfully read the first page.".into(),
+                        ..Default::default()
+                    }),
+                    (true, _) => Err(XbergError::Cancelled),
+                    (false, _) => Err(XbergError::ocr("the OCR backend failed")),
+                }
+            }
+        }
+
+        let mut registry = DocumentExtractorRegistry::new();
+        registry.register_internal(Arc::new(PdfExtractor::new())).unwrap();
+        registry
+            .register(Arc::new(ScriptedExtractor {
+                name: "test-alternate-pdf-extractor",
+                priority: 0,
+                outcome: || {
+                    FALLBACK_CALLS.fetch_add(1, Ordering::SeqCst);
+                    Ok(ExtractedDocument {
+                        content: FALLBACK_TEXT.to_string(),
+                        mime_type: Cow::Borrowed(PDF_MIME),
+                        ..Default::default()
+                    })
+                },
+                mime_types: &[PDF_MIME],
+            }))
+            .unwrap();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("scanned.pdf");
+        let pdf = build_minimal_two_page_pdf_with_sizes((612.0, 792.0), (504.0, 504.0));
+        std::fs::write(&path, pdf).unwrap();
+        let config = ExtractionConfig {
+            ocr_mode: crate::OcrMode::Force,
+            use_cache: false,
+            concurrency: Some(ConcurrencyConfig {
+                max_threads: Some(1),
+                ..Default::default()
+            }),
+            ocr: Some(OcrConfig {
+                backend: BACKEND.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        for cancel_second_page in [false, true] {
+            FALLBACK_CALLS.store(0, Ordering::SeqCst);
+            let calls = Arc::new(AtomicUsize::new(0));
+            register_ocr_backend(Arc::new(FailingBackend {
+                cancel_second_page,
+                calls: Arc::clone(&calls),
+            }))
+            .unwrap();
+            let candidates = registry.get_candidates(&path, PDF_MIME);
+            let result = extract_with_candidates(&path, PDF_MIME, &config, candidates).await;
+            unregister_ocr_backend(BACKEND).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "both source pages were attempted");
+            if cancel_second_page {
+                assert!(matches!(result, Err(XbergError::Cancelled)), "got: {result:?}");
+                assert_eq!(FALLBACK_CALLS.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(FALLBACK_CALLS.load(Ordering::SeqCst), 1);
+                let result = result.expect("the alternate PDF extractor should handle the OCR failure");
+                assert_eq!(result.content, FALLBACK_TEXT);
+                assert!(
+                    result.processing_warnings.iter().any(|warning| {
+                        warning.source == "extractor-fallback"
+                            && warning.message.contains("test-alternate-pdf-extractor")
+                    }),
+                    "got: {:?}",
+                    result.processing_warnings
+                );
+            }
+        }
+    }
+
+    mod time_limit_cache {
+        use super::*;
+        use crate::cancellation::CancellationToken;
+        use crate::core::config::ExtractInput;
+        use crate::plugins::{DocumentExtractor, Plugin};
+        use async_trait::async_trait;
+        use serial_test::serial;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const MIME: &str = "application/x-xberg-time-limit-cache-test";
+        const NAME: &str = "time-limit-cache-test-extractor";
+
+        /// How a stopped run leaves its document.
+        #[derive(Clone, Copy)]
+        enum Cut {
+            Nothing,
+            PageUnread,
+            StageDropped,
+        }
+
+        /// Stands in for a page loop: on every run it asks for the time-limit stop on the
+        /// extraction's token, and `cut` says what the stop took from the document.
+        struct Stopping {
+            calls: Arc<AtomicUsize>,
+            cut: Cut,
+        }
+
+        impl Plugin for Stopping {
+            fn name(&self) -> &str {
+                NAME
+            }
+        }
+
+        #[async_trait]
+        impl DocumentExtractor for Stopping {
+            async fn extract(&self, _input: ExtractInput, config: &ExtractionConfig) -> Result<ExtractedDocument> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let token = config.cancel_token.as_ref().expect("the test supplies a token");
+                token.request_stop();
+                match self.cut {
+                    Cut::Nothing => {}
+                    Cut::PageUnread => token.note_unread_page(2),
+                    Cut::StageDropped => token.note_stage_cut(),
+                }
+                Ok(ExtractedDocument {
+                    content: "pages read".to_string(),
+                    mime_type: Cow::Borrowed("text/plain"),
+                    ..Default::default()
+                })
+            }
+
+            fn supported_mime_types(&self) -> &[&str] {
+                &[MIME]
+            }
+
+            fn priority(&self) -> i32 {
+                100
+            }
+        }
+
+        struct Registered;
+
+        impl Registered {
+            fn new(calls: &Arc<AtomicUsize>, cut: Cut) -> Self {
+                crate::plugins::registry::get_document_extractor_registry()
+                    .write()
+                    .register(Arc::new(Stopping {
+                        calls: Arc::clone(calls),
+                        cut,
+                    }))
+                    .unwrap();
+                Self
+            }
+        }
+
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                let _ = crate::plugins::registry::get_document_extractor_registry()
+                    .write()
+                    .remove(NAME);
+            }
+        }
+
+        /// Extract the same file twice, each time on a fresh token, and return how often the
+        /// extractor ran: once means the second call was served from the file cache.
+        async fn extractor_runs_for_two_calls(cut: Cut, unique: &str) -> usize {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let _registered = Registered::new(&calls, cut);
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("input.bin");
+            // The cache outlives the test process, so each run needs content no earlier run cached.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            std::fs::write(&path, format!("time limit cache test {unique} {nonce}")).unwrap();
+
+            for _ in 0..2 {
+                let config = ExtractionConfig {
+                    // A requested stop also cuts the post-processing stages, which makes any result
+                    // partial; with none enabled, only the page conjunct decides. ~keep
+                    postprocessor: Some(crate::core::config::PostProcessorConfig {
+                        enabled: false,
+                        ..Default::default()
+                    }),
+                    use_cache: true,
+                    cache_namespace: Some(format!("time-limit-cache-{unique}")),
+                    cancel_token: Some(CancellationToken::new()),
+                    ..Default::default()
+                };
+                extract_file_scoped(&path, MIME, &config)
+                    .await
+                    .expect("the stub extractor succeeds");
+            }
+            calls.load(Ordering::SeqCst)
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn a_result_cut_short_by_the_time_limit_is_not_written_to_the_file_cache() {
+            assert_eq!(
+                extractor_runs_for_two_calls(Cut::PageUnread, "unread").await,
+                2,
+                "a partial document must be extracted again, not served from the cache"
+            );
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn a_result_whose_post_processing_stage_was_dropped_is_not_written_to_the_file_cache() {
+            assert_eq!(
+                extractor_runs_for_two_calls(Cut::StageDropped, "stage-dropped").await,
+                2,
+                "a document missing a stage's output must be extracted again, not served from the cache"
+            );
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn a_stop_that_left_no_page_unread_still_writes_the_file_cache() {
+            assert_eq!(
+                extractor_runs_for_two_calls(Cut::Nothing, "complete").await,
+                1,
+                "a stop that cut nothing short leaves a complete document, which is cached"
+            );
+        }
+    }
+
+    /// A token a caller reuses must not carry the stop an earlier timed extraction requested on it:
+    /// both routes scope the caller's token before arming the limit.
+    mod token_reuse {
+        use super::*;
+        use crate::cancellation::CancellationToken;
+        use crate::core::config::{ExtractInput, PostProcessorConfig};
+        use crate::plugins::{DocumentExtractor, Plugin};
+        use async_trait::async_trait;
+        use serial_test::serial;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        /// Aliases the xlam MIME type, which `validate_mime_type` accepts and no other test uses; the
+        /// entry points reject a MIME type that is not in the supported set before reaching the registry.
+        const MIME: &str = "application/vnd.ms-excel.addin.macroEnabled";
+        const NAME: &str = "token-reuse-test-extractor";
+        const CONTENT: &[u8] = b"token reuse test";
+
+        #[derive(Default)]
+        struct Seen {
+            calls: AtomicUsize,
+            later_call_saw_stop: AtomicBool,
+            later_call_saw_unread_page: AtomicBool,
+        }
+
+        /// The first call stops the way a page loop cut short by the time limit does; later calls
+        /// record what state their token arrived in.
+        struct Stopping {
+            seen: Arc<Seen>,
+        }
+
+        impl Plugin for Stopping {
+            fn name(&self) -> &str {
+                NAME
+            }
+        }
+
+        #[async_trait]
+        impl DocumentExtractor for Stopping {
+            async fn extract(&self, _input: ExtractInput, config: &ExtractionConfig) -> Result<ExtractedDocument> {
+                let token = config.cancel_token.as_ref().expect("the entry point supplies a token");
+                if self.seen.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    token.request_stop();
+                    token.note_unread_page(2);
+                } else {
+                    self.seen
+                        .later_call_saw_stop
+                        .fetch_or(token.stop_requested(), Ordering::SeqCst);
+                    self.seen
+                        .later_call_saw_unread_page
+                        .fetch_or(token.first_unread_page().is_some(), Ordering::SeqCst);
+                }
+                Ok(ExtractedDocument {
+                    content: "pages read".to_string(),
+                    mime_type: Cow::Borrowed("text/plain"),
+                    ..Default::default()
+                })
+            }
+
+            fn supported_mime_types(&self) -> &[&str] {
+                &[MIME]
+            }
+
+            fn priority(&self) -> i32 {
+                100
+            }
+        }
+
+        struct Registered;
+
+        impl Registered {
+            fn new(seen: &Arc<Seen>) -> Self {
+                crate::plugins::registry::get_document_extractor_registry()
+                    .write()
+                    .register(Arc::new(Stopping { seen: Arc::clone(seen) }))
+                    .unwrap();
+                Self
+            }
+        }
+
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                let _ = crate::plugins::registry::get_document_extractor_registry()
+                    .write()
+                    .remove(NAME);
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Route {
+            File,
+            Bytes,
+        }
+
+        fn timeout_warning(document: &ExtractedDocument) -> Option<&crate::types::ProcessingWarning> {
+            document
+                .processing_warnings
+                .iter()
+                .find(|warning| warning.source == "timeout")
+        }
+
+        async fn assert_reused_token_starts_unstopped(route: Route) {
+            let seen = Arc::new(Seen::default());
+            let _registered = Registered::new(&seen);
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("input.bin");
+            std::fs::write(&path, CONTENT).unwrap();
+
+            let caller_token = CancellationToken::new();
+            let config = ExtractionConfig {
+                // A requested stop also cuts the post-processing stages; with none enabled, only the
+                // page loop's unread page marks the result. ~keep
+                postprocessor: Some(PostProcessorConfig {
+                    enabled: false,
+                    ..Default::default()
+                }),
+                use_cache: false,
+                extraction_timeout_secs: Some(600),
+                cancel_token: Some(caller_token.clone()),
+                ..Default::default()
+            };
+
+            let mut results = Vec::new();
+            for _ in 0..2 {
+                let result = match route {
+                    Route::File => extract_file(&path, Some(MIME), &config).await,
+                    Route::Bytes => crate::core::extractor::bytes::extract_bytes(CONTENT, MIME, &config).await,
+                };
+                results.push(result.expect("the stub extractor succeeds"));
+            }
+            let [first, second] = &results[..] else {
+                unreachable!("two extractions ran");
+            };
+
+            assert_eq!(
+                seen.calls.load(Ordering::SeqCst),
+                2,
+                "each call must reach the extractor"
+            );
+            let warning = timeout_warning(first).expect("the first result reports the page it did not read");
+            assert!(warning.message.contains("page 2"), "{}", warning.message);
+            assert!(
+                !caller_token.is_cancelled(),
+                "a partial result leaves the caller's token usable"
+            );
+            assert!(
+                !caller_token.stop_requested(),
+                "the stop belongs to the extraction's scoped token, not the caller's"
+            );
+            assert_eq!(caller_token.first_unread_page(), None);
+            assert!(
+                !seen.later_call_saw_stop.load(Ordering::SeqCst),
+                "the second call's token arrived with the first call's stop"
+            );
+            assert!(
+                !seen.later_call_saw_unread_page.load(Ordering::SeqCst),
+                "the second call's token arrived with the first call's unread page"
+            );
+            assert!(timeout_warning(second).is_none(), "{:?}", second.processing_warnings);
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn a_token_reused_after_a_partial_file_result_starts_unstopped() {
+            assert_reused_token_starts_unstopped(Route::File).await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn a_token_reused_after_a_partial_bytes_result_starts_unstopped() {
+            assert_reused_token_starts_unstopped(Route::Bytes).await;
         }
     }
 }

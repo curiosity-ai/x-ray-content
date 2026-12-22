@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 
-use crate::fonts::FontInfo;
 use crate::fonts::truetype_cmap::TrueTypeCMap;
+use crate::fonts::{FontInfo, MappingProvenance};
 
 /// Per-surface decoding policy — the only intended differences between the
 /// extraction and rendering paths.
@@ -45,11 +45,11 @@ pub(crate) struct DecodePolicy {
 #[derive(Debug, Default)]
 pub(crate) struct GlyphDropTally {
     count: usize,
-    first: Option<(&'static str, u32, u16)>,
+    first: Option<(&'static str, u32, u32)>,
 }
 
 impl GlyphDropTally {
-    pub(crate) fn record(&mut self, reason: &'static str, char_code: u32, gid: u16) {
+    pub(crate) fn record(&mut self, reason: &'static str, char_code: u32, gid: u32) {
         self.count += 1;
         self.first.get_or_insert((reason, char_code, gid));
     }
@@ -128,128 +128,193 @@ impl GlyphDropTally {
 /// # Returns
 /// Best-effort Unicode string representation, or "?" if no mapping possible
 pub(crate) fn fallback_char_to_unicode(char_code: u32) -> String {
-    match char_code {
-        0x2014 => "—".to_string(),
-        0x2013 => "–".to_string(),
-        0x2018 => "\u{2018}".to_string(),
-        0x2019 => "\u{2019}".to_string(),
-        0x201C => "\u{201C}".to_string(),
-        0x201D => "\u{201D}".to_string(),
-        0x2022 => "•".to_string(),
-        0x2026 => "…".to_string(),
-        0x00B0 => "°".to_string(),
+    with_fallback_char_to_unicode(char_code, str::to_owned)
+}
 
-        0x00B1 => "±".to_string(),
-        0x00D7 => "×".to_string(),
-        0x00F7 => "÷".to_string(),
-        0x2202 => "∂".to_string(),
-        0x2207 => "∇".to_string(),
-        0x220F => "∏".to_string(),
-        0x2211 => "∑".to_string(),
-        0x221A => "√".to_string(),
-        0x221E => "∞".to_string(),
-        0x2260 => "≠".to_string(),
-        0x2261 => "≡".to_string(),
-        0x2264 => "≤".to_string(),
-        0x2265 => "≥".to_string(),
-        0x222B => "∫".to_string(),
-        0x2248 => "≈".to_string(),
-        0x2282 => "⊂".to_string(),
-        0x2283 => "⊃".to_string(),
-        0x2286 => "⊆".to_string(),
-        0x2287 => "⊇".to_string(),
-        0x2208 => "∈".to_string(),
-        0x2209 => "∉".to_string(),
-        0x2200 => "∀".to_string(),
-        0x2203 => "∃".to_string(),
-        0x2205 => "∅".to_string(),
-        0x2227 => "∧".to_string(),
-        0x2228 => "∨".to_string(),
-        0x00AC => "¬".to_string(),
-        0x2192 => "→".to_string(),
-        0x2190 => "←".to_string(),
-        0x2194 => "↔".to_string(),
-        0x21D2 => "⇒".to_string(),
-        0x21D4 => "⇔".to_string(),
+/// [`fallback_char_to_unicode`] handed to `f` as a borrow, so a caller that appends the fallback to
+/// its own buffer does not allocate per glyph. ~keep
+pub(crate) fn with_fallback_char_to_unicode<R>(char_code: u32, f: impl FnOnce(&str) -> R) -> R {
+    if let Some(s) = fallback_typography_symbol(char_code)
+        .or_else(|| fallback_math_symbol(char_code))
+        .or_else(|| fallback_greek_letter(char_code))
+        .or_else(|| fallback_currency_symbol(char_code))
+    {
+        return f(s);
+    }
 
-        0x03B1 => "α".to_string(),
-        0x03B2 => "β".to_string(),
-        0x03B3 => "γ".to_string(),
-        0x03B4 => "δ".to_string(),
-        0x03B5 => "ε".to_string(),
-        0x03B6 => "ζ".to_string(),
-        0x03B7 => "η".to_string(),
-        0x03B8 => "θ".to_string(),
-        0x03B9 => "ι".to_string(),
-        0x03BA => "κ".to_string(),
-        0x03BB => "λ".to_string(),
-        0x03BC => "μ".to_string(),
-        0x03BD => "ν".to_string(),
-        0x03BE => "ξ".to_string(),
-        0x03BF => "ο".to_string(),
-        0x03C0 => "π".to_string(),
-        0x03C1 => "ρ".to_string(),
-        0x03C2 => "ς".to_string(),
-        0x03C3 => "σ".to_string(),
-        0x03C4 => "τ".to_string(),
-        0x03C5 => "υ".to_string(),
-        0x03C6 => "φ".to_string(),
-        0x03C7 => "χ".to_string(),
-        0x03C8 => "ψ".to_string(),
-        0x03C9 => "ω".to_string(),
-
-        0x0391 => "Α".to_string(),
-        0x0392 => "Β".to_string(),
-        0x0393 => "Γ".to_string(),
-        0x0394 => "Δ".to_string(),
-        0x0395 => "Ε".to_string(),
-        0x0396 => "Ζ".to_string(),
-        0x0397 => "Η".to_string(),
-        0x0398 => "Θ".to_string(),
-        0x0399 => "Ι".to_string(),
-        0x039A => "Κ".to_string(),
-        0x039B => "Λ".to_string(),
-        0x039C => "Μ".to_string(),
-        0x039D => "Ν".to_string(),
-        0x039E => "Ξ".to_string(),
-        0x039F => "Ο".to_string(),
-        0x03A0 => "Π".to_string(),
-        0x03A1 => "Ρ".to_string(),
-        0x03A3 => "Σ".to_string(),
-        0x03A4 => "Τ".to_string(),
-        0x03A5 => "Υ".to_string(),
-        0x03A6 => "Φ".to_string(),
-        0x03A7 => "Χ".to_string(),
-        0x03A8 => "Ψ".to_string(),
-        0x03A9 => "Ω".to_string(),
-
-        0x20AC => "€".to_string(),
-        0x00A3 => "£".to_string(),
-        0x00A5 => "¥".to_string(),
-        0x00A2 => "¢".to_string(),
-        0x20A3 => "₣".to_string(),
-        0x20A4 => "₤".to_string(),
-        0x20A9 => "₩".to_string(),
-        0x20AA => "₪".to_string(),
-        0x20AB => "₫".to_string(),
-        0x20B9 => "₹".to_string(),
-
-        code => {
-            if let Some(ch) = char::from_u32(code) {
-                if (0xE000..=0xF8FF).contains(&code) {
-                    tracing::trace!("Private Use Area character: U+{:04X}", code);
-                }
-                ch.to_string()
-            } else {
-                tracing::trace!("Character code 0x{:04X} is not a valid Unicode code point", code);
-                "?".to_string()
-            }
+    if let Some(ch) = char::from_u32(char_code) {
+        if (0xE000..=0xF8FF).contains(&char_code) {
+            tracing::trace!("Private Use Area character: U+{:04X}", char_code);
         }
+        if ch == LOST_SYMBOL_GLYPH_MARKER {
+            return f("\u{FFFD}");
+        }
+        f(ch.encode_utf8(&mut [0u8; 4]))
+    } else {
+        tracing::trace!("Character code 0x{:04X} is not a valid Unicode code point", char_code);
+        f("?")
     }
 }
 
+/// Keep one visible placeholder per unmapped Type 3 glyph in extracted text.
+/// The raw procedure code is not Unicode, and control-valued codes would
+/// otherwise disappear before the fabricated-text gate can count them. ~keep
+pub(crate) fn fallback_extraction_char_to_unicode(unmapped_type3: bool, char_code: u32) -> String {
+    with_fallback_extraction_char_to_unicode(unmapped_type3, char_code, str::to_owned)
+}
+
+/// [`fallback_extraction_char_to_unicode`] handed to `f` as a borrow.
+pub(crate) fn with_fallback_extraction_char_to_unicode<R>(
+    unmapped_type3: bool,
+    char_code: u32,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    if unmapped_type3 {
+        return f("?");
+    }
+    with_fallback_char_to_unicode(char_code, f)
+}
+
+/// Typographic punctuation fallbacks (dashes, quotes, bullet, ellipsis,
+/// degree sign). Split out of `fallback_char_to_unicode` purely to keep that
+/// function within the repository's line-length guideline; the mapping
+/// itself is unchanged. ~keep
+fn fallback_typography_symbol(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x2014 => "—",
+        0x2013 => "–",
+        0x2018 => "\u{2018}",
+        0x2019 => "\u{2019}",
+        0x201C => "\u{201C}",
+        0x201D => "\u{201D}",
+        0x2022 => "•",
+        0x2026 => "…",
+        0x00B0 => "°",
+        _ => return None,
+    })
+}
+
+/// Mathematical operator / set-theory / logic symbol fallbacks. Split out of
+/// `fallback_char_to_unicode` purely to keep that function within the
+/// repository's line-length guideline; the mapping itself is unchanged. ~keep
+fn fallback_math_symbol(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x00B1 => "±",
+        0x00D7 => "×",
+        0x00F7 => "÷",
+        0x2202 => "∂",
+        0x2207 => "∇",
+        0x220F => "∏",
+        0x2211 => "∑",
+        0x221A => "√",
+        0x221E => "∞",
+        0x2260 => "≠",
+        0x2261 => "≡",
+        0x2264 => "≤",
+        0x2265 => "≥",
+        0x222B => "∫",
+        0x2248 => "≈",
+        0x2282 => "⊂",
+        0x2283 => "⊃",
+        0x2286 => "⊆",
+        0x2287 => "⊇",
+        0x2208 => "∈",
+        0x2209 => "∉",
+        0x2200 => "∀",
+        0x2203 => "∃",
+        0x2205 => "∅",
+        0x2227 => "∧",
+        0x2228 => "∨",
+        0x00AC => "¬",
+        0x2192 => "→",
+        0x2190 => "←",
+        0x2194 => "↔",
+        0x21D2 => "⇒",
+        0x21D4 => "⇔",
+        _ => return None,
+    })
+}
+
+/// Greek lower- and upper-case letter fallbacks. Split out of
+/// `fallback_char_to_unicode` purely to keep that function within the
+/// repository's line-length guideline; the mapping itself is unchanged. ~keep
+fn fallback_greek_letter(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x03B1 => "α",
+        0x03B2 => "β",
+        0x03B3 => "γ",
+        0x03B4 => "δ",
+        0x03B5 => "ε",
+        0x03B6 => "ζ",
+        0x03B7 => "η",
+        0x03B8 => "θ",
+        0x03B9 => "ι",
+        0x03BA => "κ",
+        0x03BB => "λ",
+        0x03BC => "μ",
+        0x03BD => "ν",
+        0x03BE => "ξ",
+        0x03BF => "ο",
+        0x03C0 => "π",
+        0x03C1 => "ρ",
+        0x03C2 => "ς",
+        0x03C3 => "σ",
+        0x03C4 => "τ",
+        0x03C5 => "υ",
+        0x03C6 => "φ",
+        0x03C7 => "χ",
+        0x03C8 => "ψ",
+        0x03C9 => "ω",
+
+        0x0391 => "Α",
+        0x0392 => "Β",
+        0x0393 => "Γ",
+        0x0394 => "Δ",
+        0x0395 => "Ε",
+        0x0396 => "Ζ",
+        0x0397 => "Η",
+        0x0398 => "Θ",
+        0x0399 => "Ι",
+        0x039A => "Κ",
+        0x039B => "Λ",
+        0x039C => "Μ",
+        0x039D => "Ν",
+        0x039E => "Ξ",
+        0x039F => "Ο",
+        0x03A0 => "Π",
+        0x03A1 => "Ρ",
+        0x03A3 => "Σ",
+        0x03A4 => "Τ",
+        0x03A5 => "Υ",
+        0x03A6 => "Φ",
+        0x03A7 => "Χ",
+        0x03A8 => "Ψ",
+        0x03A9 => "Ω",
+        _ => return None,
+    })
+}
+
+/// Currency symbol fallbacks. Split out of `fallback_char_to_unicode` purely
+/// to keep that function within the repository's line-length guideline; the
+/// mapping itself is unchanged. ~keep
+fn fallback_currency_symbol(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x20AC => "€",
+        0x00A3 => "£",
+        0x00A5 => "¥",
+        0x00A2 => "¢",
+        0x20A3 => "₣",
+        0x20A4 => "₤",
+        0x20A9 => "₩",
+        0x20AA => "₪",
+        0x20AB => "₫",
+        0x20B9 => "₹",
+        _ => return None,
+    })
+}
+
 /// Byte grouping mode for CID font character code decoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ByteMode {
     /// Single-byte codes (simple fonts, some predefined CMaps)
     OneByte,
@@ -257,6 +322,13 @@ pub(crate) enum ByteMode {
     TwoByte,
     /// Shift-JIS variable-width (1 or 2 bytes depending on lead byte)
     ShiftJIS,
+    /// Variable-width codespace declared by an embedded `/Encoding` CMap
+    /// stream that mixes byte widths (e.g. 1-byte ASCII plus 2-byte CJK,
+    /// GH #1631). Each code's width is resolved per-position via
+    /// [`crate::fonts::cid_cmap::CidCMap::code_length`] rather than a single
+    /// fixed width for the whole stream — see `get_byte_mode` for when this
+    /// is selected over the fixed-width variants above.
+    Codespace(std::sync::Arc<crate::fonts::cid_cmap::CidCMap>),
 }
 
 /// True when a Type0 font's `/Encoding` is a UTF-8 (variable-width) CMap —
@@ -270,8 +342,10 @@ pub(crate) fn font_has_utf8_cmap(font: &FontInfo) -> bool {
         return false;
     }
     if let crate::fonts::Encoding::Standard(name) = &font.encoding {
-        let lower = name.to_ascii_lowercase();
-        lower.contains("utf8") || lower.contains("utf-8")
+        // Matched in place, not in a lowercased copy: this runs for every shown string. ~keep
+        let name = name.as_bytes();
+        let has = |needle: &[u8]| name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        has(b"utf8") || has(b"utf-8")
     } else {
         false
     }
@@ -279,54 +353,88 @@ pub(crate) fn font_has_utf8_cmap(font: &FontInfo) -> bool {
 
 /// Get byte grouping mode for a font.
 pub(crate) fn get_byte_mode(font: Option<&FontInfo>) -> ByteMode {
-    if let Some(font) = font {
-        if font.subtype == "Type0" {
-            // If the ToUnicode CMap declares a 2-byte codespace range, always use
-            // TwoByte mode regardless of the encoding name. This handles CJK fonts
-            // whose /Encoding name is a custom CMap stream that doesn't match the
-            // well-known keyword patterns below (e.g. "H", "V", "UniCNS-H", …).
-            // See PDF Spec §9.7.5 — `begincodespacerange` is authoritative. ~keep
-            if let Some(ref lazy_cmap) = font.to_unicode
-                && lazy_cmap.code_width() == 2
-            {
-                return ByteMode::TwoByte;
-            }
+    let Some(font) = font else {
+        return ByteMode::OneByte;
+    };
+    if font.subtype != "Type0" {
+        return ByteMode::OneByte;
+    }
 
-            match &font.encoding {
-                crate::fonts::Encoding::Identity => ByteMode::TwoByte,
-                crate::fonts::Encoding::Standard(name) => {
-                    if (name.contains("Identity") && !name.contains("OneByteIdentity"))
-                        || name.contains("UCS2")
-                        || name.contains("UTF16")
-                        // CORPUS-3: bare Adobe predefined horizontal/vertical CMaps
-                        // ("H"/"V", e.g. Adobe-Japan1-H) are 2-byte by definition;
-                        // without this they were read single-byte → CJK garbage
-                        // ("あいうえお" → "CACCCECGCI" on noembed-jis7). ~keep
-                        || name == "H"
-                        || name == "V"
-                    {
-                        ByteMode::TwoByte
-                    } else if name.contains("RKSJ") {
-                        ByteMode::ShiftJIS
-                    } else if name.contains("EUC")
-                        || name.contains("GBK")
-                        || name.contains("GBpc")
-                        || name.contains("GB-")
-                        || name.contains("CNS")
-                        || name.contains("B5")
-                        || name.contains("KSC")
-                        || name.contains("KSCms")
-                    {
-                        ByteMode::TwoByte
-                    } else {
-                        ByteMode::OneByte
-                    }
-                }
-                _ => ByteMode::OneByte,
-            }
-        } else {
-            ByteMode::OneByte
-        }
+    if let Some(mode) = byte_mode_from_embedded_codespace(font) {
+        return mode;
+    }
+
+    // If the ToUnicode CMap declares a 2-byte codespace range, always use
+    // TwoByte mode regardless of the encoding name. This handles CJK fonts
+    // whose /Encoding name is a custom CMap stream that doesn't match the
+    // well-known keyword patterns below (e.g. "H", "V", "UniCNS-H", …).
+    // See PDF Spec §9.7.5 — `begincodespacerange` is authoritative. ~keep
+    if let Some(ref lazy_cmap) = font.to_unicode
+        && lazy_cmap.code_width() == 2
+    {
+        return ByteMode::TwoByte;
+    }
+
+    byte_mode_from_encoding(&font.encoding)
+}
+
+/// An embedded `/Encoding` CMap stream's own `begincodespacerange` is the
+/// most authoritative segmentation signal there is (ISO 32000-1 §9.7.6.2) —
+/// it is the actual PDF-authored declaration of how many bytes each code
+/// occupies, not a name heuristic or a proxy from the (conceptually
+/// separate) `/ToUnicode` stream. A genuinely mixed-width codespace gets its
+/// own per-position mode (GH #1631); a single declared width is just that
+/// fixed mode. Returns `None` when no codespace is declared (or there is no
+/// embedded CMap at all), so the caller falls through to its other
+/// heuristics unchanged. Split out of `get_byte_mode` purely to keep that
+/// function within the repository's line-length guideline; behavior is
+/// unchanged. ~keep
+fn byte_mode_from_embedded_codespace(font: &FontInfo) -> Option<ByteMode> {
+    let cid_map = font.embedded_cid_map.as_ref()?;
+    match cid_map.codespace_widths() {
+        [1] => Some(ByteMode::OneByte),
+        [2] => Some(ByteMode::TwoByte),
+        [] => None,
+        _ => Some(ByteMode::Codespace(std::sync::Arc::clone(cid_map))),
+    }
+}
+
+/// Split out of `get_byte_mode` purely to keep that function within the
+/// repository's line-length guideline; behavior is unchanged. ~keep
+fn byte_mode_from_encoding(encoding: &crate::fonts::Encoding) -> ByteMode {
+    match encoding {
+        crate::fonts::Encoding::Identity => ByteMode::TwoByte,
+        crate::fonts::Encoding::Standard(name) => byte_mode_from_standard_encoding_name(name),
+        _ => ByteMode::OneByte,
+    }
+}
+
+/// Split out of `get_byte_mode` purely to keep that function within the
+/// repository's line-length guideline; behavior is unchanged. ~keep
+fn byte_mode_from_standard_encoding_name(name: &str) -> ByteMode {
+    if (name.contains("Identity") && !name.contains("OneByteIdentity"))
+        || name.contains("UCS2")
+        || name.contains("UTF16")
+        // CORPUS-3: bare Adobe predefined horizontal/vertical CMaps
+        // ("H"/"V", e.g. Adobe-Japan1-H) are 2-byte by definition;
+        // without this they were read single-byte → CJK garbage
+        // ("あいうえお" → "CACCCECGCI" on noembed-jis7). ~keep
+        || name == "H"
+        || name == "V"
+    {
+        ByteMode::TwoByte
+    } else if name.contains("RKSJ") {
+        ByteMode::ShiftJIS
+    } else if name.contains("EUC")
+        || name.contains("GBK")
+        || name.contains("GBpc")
+        || name.contains("GB-")
+        || name.contains("CNS")
+        || name.contains("B5")
+        || name.contains("KSC")
+        || name.contains("KSCms")
+    {
+        ByteMode::TwoByte
     } else {
         ByteMode::OneByte
     }
@@ -350,28 +458,36 @@ impl<'a> TextCharIter<'a> {
 }
 
 impl<'a> Iterator for TextCharIter<'a> {
-    type Item = (u16, usize);
+    type Item = (u32, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.index >= self.bytes.len() {
             return None;
         }
 
-        let (char_code, bytes_consumed) = match self.byte_mode {
+        let (char_code, bytes_consumed) = match &self.byte_mode {
             ByteMode::TwoByte if self.index + 1 < self.bytes.len() => (
-                ((self.bytes[self.index] as u16) << 8) | (self.bytes[self.index + 1] as u16),
+                ((self.bytes[self.index] as u32) << 8) | (self.bytes[self.index + 1] as u32),
                 2,
             ),
             ByteMode::ShiftJIS => {
                 let b = self.bytes[self.index];
                 let is_lead = (0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b);
                 if is_lead && self.index + 1 < self.bytes.len() {
-                    (((b as u16) << 8) | (self.bytes[self.index + 1] as u16), 2)
+                    (((b as u32) << 8) | (self.bytes[self.index + 1] as u32), 2)
                 } else {
-                    (b as u16, 1)
+                    (b as u32, 1)
                 }
             }
-            _ => (self.bytes[self.index] as u16, 1),
+            ByteMode::Codespace(cid_map) => {
+                let len = cid_map.code_length(self.bytes, self.index).max(1);
+                let mut code: u32 = 0;
+                for &b in &self.bytes[self.index..(self.index + len).min(self.bytes.len())] {
+                    code = (code << 8) | b as u32;
+                }
+                (code, len)
+            }
+            _ => (self.bytes[self.index] as u32, 1),
         };
 
         self.index += bytes_consumed;
@@ -434,97 +550,232 @@ pub(crate) fn char_codes_with_len(bytes: &[u8], font: &FontInfo) -> Vec<(u32, us
     if font_has_utf8_cmap(font) {
         utf8_codes_with_len(bytes).collect()
     } else {
-        TextCharIter::new(bytes, Some(font))
-            .map(|(code, nbytes)| (code as u32, nbytes))
-            .collect()
+        TextCharIter::new(bytes, Some(font)).collect()
     }
 }
 
-/// `char_to_unicode` then the shared fallback, except that a code outside
-/// the Unicode scalar range only becomes '?' under
-/// `DecodePolicy::question_mark_for_invalid` — otherwise it is returned as
-/// U+FFFD so the caller's drop/tally branch sees it.
-fn resolve_char(font: &FontInfo, code: u32, policy: DecodePolicy) -> String {
-    if let Some(char_str) = font.char_to_unicode(code) {
-        return char_str;
+/// Append `char_to_unicode` or the shared fallback for `code` to `out`; a code outside the Unicode
+/// scalar range becomes '?' only under `DecodePolicy::question_mark_for_invalid`, else U+FFFD. A
+/// U+FFFD is appended only under `preserve_unmapped`; `false` means it was dropped (to tally).
+fn push_resolved(font: &FontInfo, code: u32, policy: DecodePolicy, unmapped_type3: bool, out: &mut String) -> bool {
+    if let Some(kept) = font.with_char_to_unicode(code, |mapped| mapped.map(|s| push_unless_dropped(out, s, policy))) {
+        return kept;
     }
     if char::from_u32(code).is_none() && !policy.question_mark_for_invalid {
-        return "\u{FFFD}".to_string();
+        return push_unless_dropped(out, "\u{FFFD}", policy);
     }
-    fallback_char_to_unicode(code)
+    let fallback = if policy.question_mark_for_invalid {
+        fallback_extraction_char_to_unicode(unmapped_type3, code)
+    } else {
+        fallback_char_to_unicode(code)
+    };
+    push_unless_dropped(out, &fallback, policy)
+}
+
+fn push_unless_dropped(out: &mut String, char_str: &str, policy: DecodePolicy) -> bool {
+    let keep = char_str != "\u{FFFD}" || policy.preserve_unmapped;
+    if keep {
+        out.push_str(char_str);
+    }
+    keep
+}
+
+/// The marker a preserved decode leaves for a glyph without a Unicode value when its font is a
+/// symbol font ([`FontInfo::is_symbol_font`]): a noncharacter outside the right-to-left blocks, so
+/// no bidi pass reorders a row that starts with it (U+FDD0 to U+FDEF sit inside Arabic
+/// Presentation Forms-A). A font program can decode a glyph to a noncharacter too (a ToUnicode
+/// entry, a CID read as its own code point: U+FFFF is common), so the extractor keeps this one for
+/// itself: [`FontInfo::char_to_unicode`] and [`fallback_char_to_unicode`] read a U+FFFE as a glyph
+/// without a Unicode value, and the content-stream readers drop it. Every other preserved loss
+/// stays U+FFFD. ~keep
+pub const LOST_SYMBOL_GLYPH_MARKER: char = '\u{FFFE}';
+
+/// Whether `c` is a marker a preserved decode leaves for a glyph without a Unicode value: U+FFFD,
+/// or [`LOST_SYMBOL_GLYPH_MARKER`] for a symbol font.
+#[must_use]
+pub const fn is_lost_glyph_marker(c: char) -> bool {
+    c == '\u{FFFD}' || c == LOST_SYMBOL_GLYPH_MARKER
+}
+
+/// Select glyphs for a substitute face using the PDF font's encoding.
+pub(crate) fn decode_winansi_type1_for_paint(
+    font: &FontInfo,
+    bytes: &[u8],
+    policy: DecodePolicy,
+    drops: &mut GlyphDropTally,
+) -> Option<String> {
+    let super::Encoding::Standard(encoding) = &font.encoding else {
+        return None;
+    };
+    if font.subtype != "Type1"
+        || font.embedded_font_data.is_some()
+        || font.to_unicode.is_none()
+        || !font.has_standard_font_metrics()
+        || font.is_symbol_font()
+        || encoding != "WinAnsiEncoding"
+    {
+        return None;
+    }
+    // ToUnicode describes extraction text and can disagree with the encoded glyph. ~keep
+    let mut text = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if let Some(glyph) = super::font_dict::standard_encoding_lookup(encoding, byte) {
+            text.push_str(&glyph);
+        } else {
+            drops.record("no encoding mapping", u32::from(byte), 0);
+        }
+    }
+    Some(filter_decoded_text(&text, policy))
 }
 
 pub(crate) fn decode_text_to_unicode(
     bytes: &[u8],
     font: Option<&FontInfo>,
     policy: DecodePolicy,
-    mut drops: Option<&mut GlyphDropTally>,
+    drops: Option<&mut GlyphDropTally>,
 ) -> String {
     let raw_result = if let Some(font) = font {
-        let mut result = String::new();
         if font.subtype != "Type0" {
-            let table = font.get_byte_to_char_table();
-            for &byte in bytes {
-                let c = table[byte as usize];
-                if c != '\0' {
-                    result.push(c);
-                } else {
-                    let char_str = resolve_char(font, byte as u32, policy);
-                    if char_str != "\u{FFFD}" || policy.preserve_unmapped {
-                        result.push_str(&char_str);
-                    } else if let Some(tally) = drops.as_deref_mut() {
-                        tally.record("no Unicode mapping", byte as u32, 0);
-                    }
-                }
-            }
+            decode_simple_font_bytes(font, bytes, policy, drops)
         } else if font_has_utf8_cmap(font) {
-            // Type0 font whose /Encoding is an embedded CMap with a UTF-8
-            // (variable-width) codespace — e.g. `Uni-Utf8-H` (pdf.js
-            // issue18117) and the Adobe predefined `Uni*-UTF8-H` family.
-            // Codes are 1–4 bytes segmented by UTF-8 lead-byte rules, which
-            // exceed the u16 of `TextCharIter`. Segment into u32 codes and
-            // resolve via the (present) ToUnicode CMap, which is keyed by
-            // the same multi-byte codes. Isolated to UTF-8-CMap fonts: every
-            // other font keeps the path below unchanged. ~keep
-            for code in utf8_codes(bytes) {
-                let char_str = resolve_char(font, code, policy);
-                if char_str != "\u{FFFD}" || policy.preserve_unmapped {
-                    result.push_str(&char_str);
-                } else if let Some(tally) = drops.as_deref_mut() {
-                    tally.record("no Unicode mapping", code, 0);
-                }
-            }
+            decode_utf8_cmap_bytes(font, bytes, policy, drops)
         } else {
-            for (char_code, _) in TextCharIter::new(bytes, Some(font)) {
-                let char_str = resolve_char(font, char_code as u32, policy);
-
-                if char_str != "\u{FFFD}" || policy.preserve_unmapped {
-                    result.push_str(&char_str);
-                } else if let Some(tally) = drops.as_deref_mut() {
-                    tally.record("no Unicode mapping", char_code as u32, 0);
-                }
-            }
+            decode_generic_type0_bytes(font, bytes, policy, drops)
         }
-        result
     } else {
-        // No font - fallback to Latin-1 (ISO 8859-1) encoding
-        // Per PDF Spec ISO 32000-1:2008, Section 9.6.6, Latin-1 maps bytes 0x00-0xFF
-        // directly to Unicode code points U+0000-U+00FF ~keep
-        crate::extractors::recovery_tally::record(|counts| {
-            counts
-                .missing_font_decodes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            counts
-                .missing_font_bytes
-                .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        });
-        tracing::trace!(
-            "No font provided for {} bytes, using Latin-1 fallback (PDF spec compliant)",
-            bytes.len()
-        );
-        bytes.iter().map(|&b| char::from(b)).collect()
+        decode_latin1_fallback(bytes)
     };
 
+    filter_decoded_text(&mark_symbol_font_losses(raw_result, font, policy), policy)
+}
+
+/// Text the content stream authors (a UTF-8 literal, `/ActualText`) without the marker: a PDF has
+/// no way to write the extractor's symbol-loss marker, so a U+FFFE in such text is dropped. ~keep
+pub(crate) fn without_symbol_marker(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(LOST_SYMBOL_GLYPH_MARKER) {
+        std::borrow::Cow::Owned(text.replace(LOST_SYMBOL_GLYPH_MARKER, ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// A preserved U+FFFD of a symbol font becomes [`LOST_SYMBOL_GLYPH_MARKER`]. Runs after the
+/// drop branch of each decoder, so a decode that drops unmapped glyphs never sees it. ~keep
+pub(crate) fn mark_symbol_font_losses(decoded: String, font: Option<&FontInfo>, policy: DecodePolicy) -> String {
+    if marks_symbol_font_losses(&decoded, font, policy) {
+        decoded.replace('\u{FFFD}', &LOST_SYMBOL_GLYPH_MARKER.to_string())
+    } else {
+        decoded
+    }
+}
+
+/// Whether [`mark_symbol_font_losses`] would replace a U+FFFD of `decoded`, for a caller that
+/// marks char by char without building the replaced string. ~keep
+pub(crate) fn marks_symbol_font_losses(decoded: &str, font: Option<&FontInfo>, policy: DecodePolicy) -> bool {
+    policy.preserve_unmapped && font.is_some_and(FontInfo::is_symbol_font) && decoded.contains('\u{FFFD}')
+}
+
+/// Decode `bytes` for a simple (non-Type0) font via its precomputed
+/// byte→char table, falling back to `push_resolved` for unmapped bytes. Split
+/// out of `decode_text_to_unicode` purely to keep that function within the
+/// repository's line-length guideline; behavior is unchanged. ~keep
+fn decode_simple_font_bytes(
+    font: &FontInfo,
+    bytes: &[u8],
+    policy: DecodePolicy,
+    mut drops: Option<&mut GlyphDropTally>,
+) -> String {
+    let unmapped_type3 = policy.question_mark_for_invalid
+        && font.subtype == "Type3"
+        && font.best_mapping_provenance() == MappingProvenance::Fallback;
+    let mut result = String::with_capacity(bytes.len());
+    let table = font.get_byte_to_char_table();
+    for &byte in bytes {
+        let c = table[byte as usize];
+        if c != '\0' {
+            result.push(c);
+        } else if !push_resolved(font, byte as u32, policy, unmapped_type3, &mut result)
+            && let Some(tally) = drops.as_deref_mut()
+        {
+            tally.record("no Unicode mapping", byte as u32, 0);
+        }
+    }
+    result
+}
+
+/// Decode `bytes` for a Type0 font whose /Encoding is an embedded CMap with
+/// a UTF-8 (variable-width) codespace — e.g. `Uni-Utf8-H` (pdf.js
+/// issue18117) and the Adobe predefined `Uni*-UTF8-H` family. Codes are 1–4
+/// bytes segmented by UTF-8 lead-byte rules, which exceed the u16 of
+/// `TextCharIter`. Segment into u32 codes and resolve via the (present)
+/// ToUnicode CMap, which is keyed by the same multi-byte codes. Isolated to
+/// UTF-8-CMap fonts: every other font keeps `decode_generic_type0_bytes`
+/// unchanged. Split out of `decode_text_to_unicode` purely to keep that
+/// function within the repository's line-length guideline; behavior is
+/// unchanged. ~keep
+fn decode_utf8_cmap_bytes(
+    font: &FontInfo,
+    bytes: &[u8],
+    policy: DecodePolicy,
+    mut drops: Option<&mut GlyphDropTally>,
+) -> String {
+    let mut result = String::with_capacity(bytes.len());
+    for code in utf8_codes(bytes) {
+        if !push_resolved(font, code, policy, false, &mut result)
+            && let Some(tally) = drops.as_deref_mut()
+        {
+            tally.record("no Unicode mapping", code, 0);
+        }
+    }
+    result
+}
+
+/// Decode `bytes` for any other Type0 font via `TextCharIter`'s fixed/mixed
+/// byte-mode segmentation. Split out of `decode_text_to_unicode` purely to
+/// keep that function within the repository's line-length guideline;
+/// behavior is unchanged. ~keep
+fn decode_generic_type0_bytes(
+    font: &FontInfo,
+    bytes: &[u8],
+    policy: DecodePolicy,
+    mut drops: Option<&mut GlyphDropTally>,
+) -> String {
+    let mut result = String::with_capacity(bytes.len());
+    for (char_code, _) in TextCharIter::new(bytes, Some(font)) {
+        if !push_resolved(font, char_code, policy, false, &mut result)
+            && let Some(tally) = drops.as_deref_mut()
+        {
+            tally.record("no Unicode mapping", char_code, 0);
+        }
+    }
+    result
+}
+
+/// No font - fallback to Latin-1 (ISO 8859-1) encoding. Per PDF Spec ISO
+/// 32000-1:2008, Section 9.6.6, Latin-1 maps bytes 0x00-0xFF directly to
+/// Unicode code points U+0000-U+00FF. Split out of `decode_text_to_unicode`
+/// purely to keep that function within the repository's line-length
+/// guideline; behavior is unchanged. ~keep
+fn decode_latin1_fallback(bytes: &[u8]) -> String {
+    crate::extractors::recovery_tally::record(|counts| {
+        counts.charge(&crate::extractors::recovery_tally::RecoverySnapshot {
+            missing_font_decodes: 1,
+            missing_font_bytes: bytes.len() as u64,
+            ..Default::default()
+        });
+    });
+    tracing::trace!(
+        "No font provided for {} bytes, using Latin-1 fallback (PDF spec compliant)",
+        bytes.len()
+    );
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// Strip control characters (except tab/newline/CR) and optionally
+/// decompose ligatures. Split out of `decode_text_to_unicode` purely to keep
+/// that function within the repository's line-length guideline; behavior is
+/// unchanged. ~keep
+fn filter_decoded_text(raw_result: &str, policy: DecodePolicy) -> String {
     let mut filtered = String::with_capacity(raw_result.len());
     for c in raw_result.chars() {
         if c < '\x20' && c != '\t' && c != '\n' && c != '\r' {
@@ -591,6 +842,59 @@ mod tests {
     use super::*;
     use crate::fonts::{CIDToGIDMap, Encoding, FontInfo, VerticalMetrics};
 
+    #[test]
+    fn fallback_decode_pins_the_lost_marker_invalid_scalar_and_type3_placeholder() {
+        assert_eq!(fallback_char_to_unicode(0xFFFE), "\u{FFFD}");
+        assert_eq!(fallback_char_to_unicode(0xD800), "?");
+        assert_eq!(fallback_char_to_unicode(0x41), "A");
+        assert_eq!(fallback_extraction_char_to_unicode(true, 0x41), "?");
+        assert_eq!(fallback_extraction_char_to_unicode(false, 0x41), "A");
+        assert_eq!(fallback_extraction_char_to_unicode(false, 0xFFFE), "\u{FFFD}");
+        assert_eq!(fallback_extraction_char_to_unicode(false, 0xD800), "?");
+    }
+
+    /// A simple font with no ToUnicode and only glyph names that name no character, so every
+    /// code it shows is unmapped. `subtype` decides whether those codes are Type 3 placeholders.
+    fn simple_font_with_unnamed_glyphs(subtype: &str) -> FontInfo {
+        FontInfo {
+            base_font: "TestSimple".to_string(),
+            subtype: subtype.to_string(),
+            encoding: Encoding::Custom(HashMap::new()),
+            diff_glyph_names: HashMap::from([(2, "g02".to_string()), (3, "g03".to_string())]),
+            cid_to_gid_map: None,
+            cid_system_info: None,
+            cid_font_type: None,
+            ..utf8_cmap_font()
+        }
+    }
+
+    #[test]
+    fn the_inline_decode_of_an_unmapped_type3_font_is_a_placeholder_per_code() {
+        let extraction = DecodePolicy {
+            question_mark_for_invalid: true,
+            ..DecodePolicy::default()
+        };
+        let font = simple_font_with_unnamed_glyphs("Type3");
+        assert_eq!(font.best_mapping_provenance(), MappingProvenance::Fallback);
+
+        assert_eq!(decode_text_to_unicode(&[2, 3, 2], Some(&font), extraction, None), "???");
+        assert_eq!(
+            decode_text_to_unicode(&[2, 3, 2], Some(&font), DecodePolicy::default(), None),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_inline_decode_of_an_unmapped_font_that_is_not_type3_has_no_placeholder() {
+        let extraction = DecodePolicy {
+            question_mark_for_invalid: true,
+            ..DecodePolicy::default()
+        };
+        let font = simple_font_with_unnamed_glyphs("Type1");
+
+        assert_eq!(decode_text_to_unicode(&[2, 3, 2], Some(&font), extraction, None), "");
+    }
+
     fn utf8_cmap_font() -> FontInfo {
         FontInfo {
             base_font: "TestUtf8CMap".to_string(),
@@ -618,9 +922,10 @@ mod tests {
             cid_default_width: 1000.0,
             has_explicit_dw: false,
             cff_gid_map: None,
+            cff_cid_to_gid: None,
             multi_char_map: HashMap::new(),
             byte_to_char_table: std::sync::OnceLock::new(),
-            type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
             byte_to_width_table: std::sync::OnceLock::new(),
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
@@ -630,7 +935,95 @@ mod tests {
             cid_vertical_metrics: None,
             cid_default_vertical_metrics: VerticalMetrics::SPEC_DEFAULT,
             cjk_substitution: None,
+            has_explicit_base_encoding: false,
+            embedded_cid_map: None,
         }
+    }
+
+    fn symbol_font(base_font: &str) -> FontInfo {
+        FontInfo {
+            base_font: base_font.to_string(),
+            ..utf8_cmap_font()
+        }
+    }
+
+    /// A preserved loss of a symbol font is the symbol marker; a text font, a decode that drops
+    /// losses, and a font-less decode keep U+FFFD.
+    #[test]
+    fn a_preserved_loss_of_a_symbol_font_is_the_symbol_marker() {
+        let preserve = DecodePolicy {
+            preserve_unmapped: true,
+            ..DecodePolicy::default()
+        };
+        let lost = "a\u{FFFD}b \u{FFFD}\u{FFFD}".to_string();
+        for name in [
+            "ABCDEF+Wingdings-Regular",
+            "Webdings",
+            "ZapfDingbats",
+            "SymbolMT",
+            "Marlett",
+        ] {
+            assert_eq!(
+                mark_symbol_font_losses(lost.clone(), Some(&symbol_font(name)), preserve),
+                format!("a{LOST_SYMBOL_GLYPH_MARKER}b {LOST_SYMBOL_GLYPH_MARKER}{LOST_SYMBOL_GLYPH_MARKER}"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            mark_symbol_font_losses(lost.clone(), Some(&symbol_font("ABCDEF+Calibri")), preserve),
+            lost
+        );
+        assert_eq!(
+            mark_symbol_font_losses(lost.clone(), Some(&symbol_font("Wingdings")), DecodePolicy::default()),
+            lost
+        );
+        assert_eq!(mark_symbol_font_losses(lost.clone(), None, preserve), lost);
+        assert_eq!(LOST_SYMBOL_GLYPH_MARKER.len_utf8(), '\u{FFFD}'.len_utf8());
+    }
+
+    /// A glyph a font program decodes to the marker noncharacter is a lost glyph of that font and
+    /// never the extractor's symbol marker, under both policies; U+FFFF, which a font can decode a
+    /// glyph to as well, passes as text (public docling.pdf decodes its ligatures to it). ~keep
+    #[test]
+    fn a_noncharacter_a_font_decodes_to_is_a_lost_glyph_and_never_the_marker() {
+        let cmap = b"1 begincodespacerange <00> <FF> endcodespacerange \
+            3 beginbfchar <41> <FFFE> <42> <0042> <43> <FFFF> endbfchar";
+        let font = FontInfo {
+            to_unicode: Some(crate::fonts::LazyCMap::new(cmap.to_vec())),
+            ..utf8_cmap_font()
+        };
+        let preserve = DecodePolicy {
+            preserve_unmapped: true,
+            ..DecodePolicy::default()
+        };
+        assert_eq!(
+            decode_text_to_unicode(b"ABC", Some(&font), preserve, None),
+            "\u{FFFD}B\u{FFFF}",
+            "a preserved decode keeps the lost glyph as U+FFFD and the U+FFFF as text"
+        );
+        assert_eq!(
+            decode_text_to_unicode(b"ABC", Some(&font), DecodePolicy::default(), None),
+            "B\u{FFFF}",
+            "a dropping decode drops the lost glyph"
+        );
+        let symbol = FontInfo {
+            base_font: "ABCDEF+Wingdings-Regular".to_string(),
+            ..font
+        };
+        assert_eq!(
+            decode_text_to_unicode(b"ABC", Some(&symbol), preserve, None),
+            format!("{LOST_SYMBOL_GLYPH_MARKER}B\u{FFFF}"),
+            "the marker in a decode is the extractor's, for the symbol font's lost glyph"
+        );
+    }
+
+    /// A row that starts with the symbol marker is not right-to-left text: a marker inside an
+    /// Arabic block made the span pass reverse `<marker>AB` to `BA`. ~keep
+    #[test]
+    fn the_symbol_marker_is_outside_the_right_to_left_blocks() {
+        assert!(!crate::text::rtl_detector::is_rtl_text(LOST_SYMBOL_GLYPH_MARKER as u32));
+        assert!(!crate::text::bidi::looks_rtl(&format!("{LOST_SYMBOL_GLYPH_MARKER}AB")));
+        assert!(!crate::text::bidi::looks_rtl(&format!("{}AB", '\u{FFFD}')));
     }
 
     /// UTF-8-CMap codes are lead-byte-width segmented; an invalid lead byte
@@ -668,6 +1061,26 @@ mod tests {
             char_codes_with_len(&bytes, &font),
             vec![(0x41, 1), (0xC3A9, 2), (0xE4B8AD, 3)]
         );
+    }
+
+    /// A symbol font's bracket pieces decode to the Unicode pieces they draw, for the code lookup and
+    /// for a whole string; a text font keeps the code points its map gives.
+    #[test]
+    fn a_symbol_font_decodes_its_private_use_bracket_pieces_to_unicode_pieces() {
+        let map = b"beginbfchar\n<41> <F8EB>\n<42> <F8EC>\n<43> <F8ED>\nendbfchar";
+        let font = |name: &str| FontInfo {
+            base_font: name.to_string(),
+            subtype: "Type1".to_string(),
+            encoding: Encoding::Standard("WinAnsiEncoding".to_string()),
+            to_unicode: Some(crate::fonts::cmap::LazyCMap::new(map.to_vec())),
+            ..symbol_font(name)
+        };
+        let decode = |name: &str| decode_text_to_unicode(b"ABC", Some(&font(name)), DecodePolicy::default(), None);
+        assert_eq!(font("FDXEPR+Symbol").char_to_unicode(0x41).as_deref(), Some("\u{239B}"));
+        assert_eq!(decode("FDXEPR+Symbol"), "\u{239B}\u{239C}\u{239D}");
+        assert_eq!(decode("SymbolMT"), "\u{239B}\u{239C}\u{239D}");
+        assert_eq!(decode("ABCDEF+SymbolicMath"), "\u{239B}\u{239C}\u{239D}");
+        assert_eq!(decode("HIOWEK+TimesNewRomanPSMT"), "\u{F8EB}\u{F8EC}\u{F8ED}");
     }
 
     /// A tally with no drops has no warning to report.

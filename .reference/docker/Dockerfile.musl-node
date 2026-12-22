@@ -1,15 +1,14 @@
 # =============================================================================
-FROM alpine:3.22 AS builder
+FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS builder
 
-ARG RUST_TOOLCHAIN=nightly-2026-03-10
+ARG CARGO_BUILD_JOBS=1
+
+ARG RUST_TOOLCHAIN=1.100.1
 ARG TARGET=x86_64-unknown-linux-musl
 
 WORKDIR /build
 
-# Alpine's /bin/sh is busybox ash, which supports `-o pipefail`. Without it the
-# `curl ... | sh` rustup bootstrap below reports only sh's status, so a failed or
-# truncated download silently installs nothing, and the `readelf ... | grep`
-# linkage diagnostic reports success on an empty pipe. (hadolint DL4006)
+# Propagate failures through the linkage diagnostic pipelines. (hadolint DL4006)
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 
 RUN apk add --no-cache \
@@ -18,12 +17,12 @@ RUN apk add --no-cache \
     apk add --no-cache \
         gcc g++ libstdc++ libstdc++-dev \
         nodejs npm libssl3 libcrypto3 \
-        onnxruntime-dev libheif-dev libde265-dev aom-dev x265-dev dav1d-dev \
+        onnxruntime-dev \
     --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community \
     --repository=https://dl-cdn.alpinelinux.org/alpine/edge/main
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --component rust-src && \
+COPY docker/install-rustup-musl.sh /tmp/install-rustup-musl.sh
+RUN sh /tmp/install-rustup-musl.sh "${RUST_TOOLCHAIN}" && \
     echo "Rust host: $(~/.cargo/bin/rustc -vV | grep host)" && \
     echo "Default target: $(~/.cargo/bin/rustc --print cfg | grep target)"
 ENV PATH="/root/.cargo/bin:${PATH}"
@@ -34,6 +33,8 @@ ENV ORT_SKIP_DOWNLOAD=1
 ENV ORT_STRATEGY=system
 
 COPY Cargo.toml Cargo.lock ./
+COPY vendored/sysinfo/ vendored/sysinfo/
+COPY vendored/model2vec-rs/ vendored/model2vec-rs/
 COPY crates/xberg/ crates/xberg/
 COPY crates/xberg-gliner/ crates/xberg-gliner/
 COPY crates/xberg-node/ crates/xberg-node/
@@ -43,7 +44,6 @@ COPY crates/xberg-paddle-ocr/ crates/xberg-paddle-ocr/
 COPY crates/xberg-candle-ocr/ crates/xberg-candle-ocr/
 COPY crates/xberg-pdfium-render/ crates/xberg-pdfium-render/
 COPY crates/xberg-native-pdf/ crates/xberg-native-pdf/
-COPY crates/xberg-libheif/ crates/xberg-libheif/
 COPY crates/xberg-libwpd/ crates/xberg-libwpd/
 
 RUN sed -i '/xberg-py/d; /xberg_rb/d; /xberg-cli/d; /xberg-jni/d; /xberg-php/d; /xberg-rag/d; /xberg_rustler/d; /xberg_nif/d; /packages\/dart\/rust/d; /packages\/swift\/rust/d; /"crates\/xberg-wasm"/d; /^\[profile\.release\.package\.xberg-wasm\]$/,$d; /benchmark-harness/d; /e2e-generator/d; /e2e\/rust/d' Cargo.toml
@@ -56,15 +56,32 @@ ENV CXX_aarch64_unknown_linux_musl=g++
 ENV CC_x86_64_unknown_linux_musl=gcc
 ENV CXX_x86_64_unknown_linux_musl=g++
 
-RUN export RUSTFLAGS='-C target-feature=-crt-static -C link-arg=-Wl,-rpath,$ORIGIN' && \
+# `.dockerignore` excludes `**/.git/`, so build.rs cannot derive XBERG_BUILD_ID from git here and
+# falls back to `""` -- which makes every Node addon built at the same crate version share one OCR
+# cache key space (#1845). Declared immediately above the build step so a changed value does not
+# invalidate the toolchain/dependency layers above. Unset is a hard failure and so is empty:
+# build.rs honours the override only when it is non-empty, so an empty value falls straight back
+# through its `!id.is_empty()` check and silently restores the collision. ~keep
+ARG XBERG_BUILD_ID
+# The publish workflow passes thin for aarch64, where fat LTO exhausts the runner's memory.
+ARG CARGO_PROFILE_RELEASE_LTO=fat
+
+RUN : "${XBERG_BUILD_ID:?must be passed: --build-arg XBERG_BUILD_ID=<commit sha>; see crates/xberg/build.rs}" && \
+    export RUSTFLAGS='-C target-feature=-crt-static -C link-arg=-Wl,-rpath,$ORIGIN' && \
+    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:?}" && \
     rustup target add "${TARGET}" && \
     cd crates/xberg-node && \
-    npx --yes -p @napi-rs/cli@^3.6.2 napi build --platform --release --target "${TARGET}" && \
+    npx --yes -p @napi-rs/cli@3.10.9 napi build --platform --release --target "${TARGET}" && \
     cp ./*.node /build/ && \
     strip /build/*.node
 
 COPY scripts/ci/vendor-native-closure.sh /usr/local/bin/vendor-native-closure.sh
 RUN bash /usr/local/bin/vendor-native-closure.sh /build
+
+# A vendored closure must never carry the GPL-2.0 x265 encoder. ~keep
+RUN if [ -n "$(find /build -name '*x265*' -print -quit)" ]; then \
+        echo "FAIL: the bundle carries the GPL-2.0 x265 encoder" >&2; exit 1; \
+    fi
 
 RUN file /build/*.node && \
     echo "=== Dynamic dependencies ===" && \

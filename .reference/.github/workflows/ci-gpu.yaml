@@ -2,10 +2,15 @@ name: CI GPU
 
 on:
   workflow_dispatch:
+    inputs:
+      candle_ops_only:
+        description: "Run only the candle-ops-gpu-tests job (CUDA tensor-op checks); works from any branch"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-gpu-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,13 +18,14 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   RUST_BACKTRACE: short
   RUST_MIN_STACK: 16777216
-  ORT_VERSION: "1.24.2"
+  ORT_VERSION: "1.32.0"
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main' && !inputs.candle_ops_only
     name: "Build ORT test binary"
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -33,10 +39,9 @@ jobs:
       - name: Install system dependencies
         uses: ./.github/actions/install-system-deps
 
+      # rustup installs the toolchain rust-toolchain.toml pins, with its components and targets. ~keep
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.95"
+        run: rustup toolchain install
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -54,7 +59,9 @@ jobs:
         with:
           package: xberg
           test-name: gpu_acceleration
-          features: "paddle-ocr,layout-detection,embeddings,pdf,ocr,ort-dynamic"
+          # The tests request the CUDA execution provider, which only the `cuda` feature compiles
+          # in; TensorRT stays out, so no test needs the TensorRT libraries. ~keep
+          features: "paddle-ocr,layout-detection,embeddings,pdf,ocr,ort-dynamic,cuda"
           output-name: gpu-acceleration-test
 
       - name: Upload test binary
@@ -65,6 +72,7 @@ jobs:
           retention-days: 1
 
   gpu-tests:
+    if: github.ref == 'refs/heads/main' && !inputs.candle_ops_only
     name: "GPU Tests: ONNX/ORT (paddle-ocr, layout, embeddings)"
     needs: build
     runs-on: runner-gpu-l4
@@ -83,24 +91,49 @@ jobs:
           include: |
             images/**
 
-      - name: Verify GPU
-        run: |
-          nvidia-smi || {
-            echo "ERROR: nvidia-smi failed — no GPU detected"
-            exit 1
-          }
-          echo "GPU detected:"
-          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+      - name: Verify GPU and CUDA 13 driver
+        run: bash scripts/ci/gpu/check-cuda13-driver.sh
 
       - name: Download test binary
         uses: actions/download-artifact@v8
         with:
           name: gpu-test-binary
 
+      # ONNX Runtime 1.32.0's CUDA provider links CUDA 13 and loads cuDNN 9 and cuFFT at runtime;
+      # the runner ships only the driver. ~keep
+      - name: Restore CUDA 13 wheels
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cuda13-wheels
+          key: cuda13-wheels-${{ hashFiles('scripts/ci/gpu/cuda13-runtime.sha256') }}
+
+      - name: Stage CUDA 13 and cuDNN 9 runtime libraries
+        run: |
+          set -euo pipefail
+          lib="$RUNNER_TEMP/cuda13/lib"
+          bash scripts/ci/gpu/stage-cuda13-runtime.sh scripts/ci/gpu/cuda13-runtime.sha256 "$lib" "$RUNNER_TEMP/cuda13-wheels"
+          echo "LD_LIBRARY_PATH=${lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >>"$GITHUB_ENV"
+
       - name: Download ONNX Runtime (GPU/CUDA)
+        id: ort
         uses: xberg-io/actions/setup-onnx-runtime-gpu@v1
         with:
           version: ${{ env.ORT_VERSION }}
+
+      - name: Verify CUDA execution provider dependencies
+        env:
+          ORT_LIB_DIR: ${{ steps.ort.outputs.lib-dir }}
+        run: |
+          set -euo pipefail
+          provider="$ORT_LIB_DIR/libonnxruntime_providers_cuda.so"
+          test -f "$provider" || { echo "::error::missing $provider"; exit 1; }
+          unresolved="$(ldd "$provider" | grep 'not found' || true)"
+          if [ -n "$unresolved" ]; then
+            echo "::error::the CUDA execution provider has unresolved libraries"
+            printf '%s\n' "$unresolved"
+            exit 1
+          fi
+          ldd "$provider" | grep -E 'libcuda\.so|libcudart|libcublas|libcurand'
 
       - name: Setup PaddleOCR models
         uses: ./.github/actions/setup-paddle-ocr-models
@@ -119,6 +152,7 @@ jobs:
           TEST_DOCUMENTS_DIR: ${{ github.workspace }}/test_documents
 
   build-candle:
+    if: github.ref == 'refs/heads/main' && !inputs.candle_ops_only
     name: "Build Candle (${{ matrix.model.name }})"
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -142,7 +176,7 @@ jobs:
       - name: Setup Rust
         uses: xberg-io/actions/setup-rust@v1
         with:
-          toolchain: "1.95"
+          toolchain: "1.100.1"
           cache-key-prefix: candle-build-${{ matrix.model.name }}
           use-sccache: "true"
 
@@ -202,6 +236,7 @@ jobs:
           retention-days: 1
 
   candle-gpu-tests:
+    if: github.ref == 'refs/heads/main' && !inputs.candle_ops_only
     name: "GPU Tests: Candle VLM-OCR (${{ matrix.model.name }})"
     needs: build-candle
     runs-on: runner-gpu-l4
@@ -351,3 +386,80 @@ jobs:
         with:
           path: ${{ github.workspace }}/models/${{ matrix.model.name }}
           key: hf-weights-${{ matrix.model.name }}-v1
+
+  # Verifies candle's CUDA matmul on strided K/V (xberg-candle-ocr `CUDA_STRIDED_KV_VERIFIED`, #4249).
+  # Unlike the jobs above it is not restricted to main, so a branch can run it:
+  # `gh workflow run ci-gpu.yaml --ref <branch> -f candle_ops_only=true`.
+  candle-ops-gpu-tests:
+    if: github.ref == 'refs/heads/main' || inputs.candle_ops_only
+    name: "GPU Tests: Candle CUDA tensor ops"
+    runs-on: runner-gpu-l4
+    timeout-minutes: 120
+    env:
+      CUDA_COMPUTE_CAP: "89"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Verify GPU
+        run: nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+
+      - name: Setup Rust
+        uses: xberg-io/actions/setup-rust@v1
+        with:
+          toolchain: "1.100.1"
+          cache-key-prefix: candle-ops-gpu
+          use-sccache: "true"
+
+      - name: Install system dependencies
+        uses: ./.github/actions/install-system-deps
+
+      - name: Setup CUDA toolkit (nvcc)
+        run: |
+          set -euxo pipefail
+          if command -v nvcc >/dev/null 2>&1; then
+            echo "nvcc already present: $(command -v nvcc)"
+          elif [ -x /usr/local/cuda/bin/nvcc ]; then
+            echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+            echo "CUDA_PATH=/usr/local/cuda" >> "$GITHUB_ENV"
+            echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
+          else
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64) repo_arch="x86_64" ;;
+              aarch64) repo_arch="sbsa" ;;
+              *) echo "Unsupported arch: $arch"; exit 1 ;;
+            esac
+            . /etc/os-release
+            distro="${ID}${VERSION_ID//./}"
+            keyring="cuda-keyring_1.1-1_all.deb"
+            curl -fsSL -o "${keyring}" "https://developer.download.nvidia.com/compute/cuda/repos/${distro}/${repo_arch}/${keyring}"
+            sudo dpkg -i "${keyring}"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cuda-toolkit-12-6
+            echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+            echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+            echo "CUDA_HOME=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify nvcc
+        run: nvcc --version
+
+      - name: Strided K/V matmul on CUDA
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A filtered cargo test exits 0 when it selects no tests, so require the three tests to
+          # have actually run and passed before this job can be used to flip CUDA_STRIDED_KV_VERIFIED.
+          output="$(cargo test -p xberg-candle-ocr --features cuda --lib cuda_strided_kv -- --ignored --nocapture --test-threads=1 2>&1)" || {
+            printf '%s\n' "$output"
+            exit 1
+          }
+          printf '%s\n' "$output"
+          if ! grep -Eq 'test result: ok\. 3 passed; 0 failed; 0 ignored;' <<<"$output"; then
+            echo "::error::expected 3 passing cuda_strided_kv tests; the filter ran none or the count changed"
+            exit 1
+          fi

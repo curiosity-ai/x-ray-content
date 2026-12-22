@@ -41,26 +41,38 @@ pub(crate) mod formats;
 #[cfg(feature = "image-encode")]
 pub(crate) mod image_encode;
 pub(crate) mod io;
+pub(crate) mod layout_pages;
 pub mod mime;
 pub(crate) mod path_resolver;
 pub mod pipeline;
-pub(crate) mod runtime;
+/// Shared runtime plumbing; public only for the CLI and outside the alef-scanned binding surface.
+#[doc(hidden)]
+pub mod runtime;
 #[cfg(feature = "api-types")]
 pub mod server_config;
 /// Split-and-extract for multi-document PDFs. Core-only, not part of the
 /// binding surface (see `alef.toml` `[crates.exclude]`).
 #[cfg(feature = "pdf")]
 pub mod split;
+#[cfg(any(
+    feature = "pdf",
+    feature = "ocr",
+    feature = "ocr-wasm",
+    feature = "ocr-pipeline",
+    all(test, feature = "tokio-runtime")
+))]
+pub(crate) mod worker_context;
 
 #[cfg(feature = "pdf")]
 pub use config::HierarchyConfig;
 pub use config::{
     ChunkingConfig, EmbeddingConfig, EmbeddingModelType, ExtractionConfig, ImageExtractionConfig,
-    LanguageDetectionConfig, OcrConfig, OutputFormat, PageConfig, PostProcessorConfig, TokenReductionOptions,
+    LanguageDetectionConfig, OcrConfig, OutputFormat, PageConfig, PostProcessorConfig, TextLayerImagePolicy,
+    TokenReductionOptions,
 };
 #[cfg(feature = "api-types")]
 pub use server_config::ServerConfig;
 
 #[cfg(feature = "pdf")]
 pub use config::PdfConfig;
-pub use extract::{extract, extract_batch};
+pub use extract::{extract, extract_batch, extract_batch_with_input_options};

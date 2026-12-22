@@ -31,6 +31,10 @@ pub struct Matrix {
     pub f: f32,
 }
 
+/// The smallest sine of the angle that counts as a turned baseline. The test is relative, so a matrix
+/// scaled by 0.001 or by 1000 decides like the same matrix at scale 1.
+const TURN_EPSILON: f32 = 1e-4;
+
 impl Matrix {
     /// Create an identity matrix.
     ///
@@ -186,6 +190,59 @@ impl Matrix {
     /// and the scaling factor it applies to areas.
     pub fn determinant(&self) -> f32 {
         self.a * self.d - self.b * self.c
+    }
+
+    /// Length of the image of the x unit vector: the scale of the advance along the baseline.
+    ///
+    /// Call this on the text rendering matrix `Tm × CTM` (ISO 32000-1 §9.4.4), which
+    /// `text_matrix.multiply(&ctm)` builds.
+    pub fn advance_scale(&self) -> f32 {
+        self.a.hypot(self.b)
+    }
+
+    /// Size across the baseline of the image of a unit square: the scale of the glyph height.
+    ///
+    /// Call this on the text rendering matrix `Tm × CTM`. It is the area scale divided by the
+    /// advance scale, so a shear does not inflate it. A matrix that collapses the x axis
+    /// falls back to the length of the image of the y unit vector.
+    pub fn cross_scale(&self) -> f32 {
+        let advance = self.advance_scale();
+        if advance > 0.0 {
+            self.determinant().abs() / advance
+        } else {
+            self.c.hypot(self.d)
+        }
+    }
+
+    /// Scales of a glyph or span drawn with `text_matrix` under `ctm`, as `(advance, size across)`.
+    ///
+    /// Both scales are measured on the text rendering matrix `Tm × CTM` (ISO 32000-1 §9.4.4). The
+    /// advance is the length of the image of the x unit vector, so a horizontal shear leaves it at
+    /// `|a|`; the size across is the area scale over the advance. A turn in the text matrix, in the
+    /// CTM, or two quarter turns that cancel need no case of their own: the rendering matrix holds
+    /// them. ~keep
+    pub fn text_scales(text_matrix: &Matrix, ctm: &Matrix) -> (f32, f32) {
+        let rendering = text_matrix.multiply(ctm);
+        (rendering.advance_scale(), rendering.cross_scale())
+    }
+
+    /// Whether a run drawn with `text_matrix` under `ctm` keeps a horizontal baseline and slants its
+    /// glyphs: the text rendering matrix shears x into y by more than `TURN_EPSILON` of its advance.
+    /// A turned run is not counted, so a page that holds only turned text reads as unsheared. ~keep
+    pub fn shears_upright_run(text_matrix: &Matrix, ctm: &Matrix) -> bool {
+        if text_matrix.turns_baseline() || ctm.turns_baseline() {
+            return false;
+        }
+        let rendering = text_matrix.multiply(ctm);
+        rendering.c.abs() > TURN_EPSILON * rendering.advance_scale()
+    }
+
+    /// Whether the image of the x unit vector leaves the horizontal.
+    ///
+    /// The test is relative: `|b|` above `TURN_EPSILON` times the length of that image. A matrix
+    /// that collapses the x axis is not turned.
+    fn turns_baseline(&self) -> bool {
+        self.b.abs() > TURN_EPSILON * self.advance_scale()
     }
 
     /// Check if this matrix is invertible.
@@ -469,6 +526,88 @@ impl GraphicsState {
             false
         }
     }
+
+    /// Make this state equal to `source`, keeping the buffers it already holds. Naming every
+    /// field makes a field added later fail to compile here until it is copied too. ~keep
+    fn copy_from(&mut self, source: &GraphicsState) {
+        let GraphicsState {
+            ctm,
+            text_matrix,
+            text_line_matrix,
+            char_space,
+            word_space,
+            horizontal_scaling,
+            leading,
+            font_name,
+            font_size,
+            text_rise,
+            render_mode,
+            text_wmode,
+            fill_color_space,
+            stroke_color_space,
+            fill_color_rgb,
+            stroke_color_rgb,
+            fill_color_cmyk,
+            stroke_color_cmyk,
+            fill_color_components,
+            stroke_color_components,
+            line_width,
+            dash_pattern,
+            line_cap,
+            line_join,
+            miter_limit,
+            rendering_intent,
+            flatness,
+            fill_alpha,
+            stroke_alpha,
+            blend_mode,
+            fill_overprint,
+            stroke_overprint,
+            overprint_mode,
+            smask,
+            fill_spot_inks,
+            stroke_spot_inks,
+            fill_pattern_name,
+        } = source;
+        self.ctm = *ctm;
+        self.text_matrix = *text_matrix;
+        self.text_line_matrix = *text_line_matrix;
+        self.char_space = *char_space;
+        self.word_space = *word_space;
+        self.horizontal_scaling = *horizontal_scaling;
+        self.leading = *leading;
+        self.font_name.clone_from(font_name);
+        self.font_size = *font_size;
+        self.text_rise = *text_rise;
+        self.render_mode = *render_mode;
+        self.text_wmode = *text_wmode;
+        self.fill_color_space.clone_from(fill_color_space);
+        self.stroke_color_space.clone_from(stroke_color_space);
+        self.fill_color_rgb = *fill_color_rgb;
+        self.stroke_color_rgb = *stroke_color_rgb;
+        self.fill_color_cmyk = *fill_color_cmyk;
+        self.stroke_color_cmyk = *stroke_color_cmyk;
+        self.fill_color_components.clone_from(fill_color_components);
+        self.stroke_color_components.clone_from(stroke_color_components);
+        self.line_width = *line_width;
+        self.dash_pattern.0.clone_from(&dash_pattern.0);
+        self.dash_pattern.1 = dash_pattern.1;
+        self.line_cap = *line_cap;
+        self.line_join = *line_join;
+        self.miter_limit = *miter_limit;
+        self.rendering_intent.clone_from(rendering_intent);
+        self.flatness = *flatness;
+        self.fill_alpha = *fill_alpha;
+        self.stroke_alpha = *stroke_alpha;
+        self.blend_mode.clone_from(blend_mode);
+        self.fill_overprint = *fill_overprint;
+        self.stroke_overprint = *stroke_overprint;
+        self.overprint_mode = *overprint_mode;
+        self.smask.clone_from(smask);
+        self.fill_spot_inks.clone_from(fill_spot_inks);
+        self.stroke_spot_inks.clone_from(stroke_spot_inks);
+        self.fill_pattern_name.clone_from(fill_pattern_name);
+    }
 }
 
 impl Default for GraphicsState {
@@ -485,7 +624,19 @@ impl Default for GraphicsState {
 #[derive(Debug, Clone)]
 pub struct GraphicsStateStack {
     stack: Vec<GraphicsState>,
+    /// `q` operators past [`MAX_GRAPHICS_STATE_DEPTH`], counted so the matching `Q` operators stay balanced.
+    overflow: usize,
+    /// Working state for scopes opened past the cap; dropped when the last such scope closes, so the retained top
+    /// frame is never modified by them.
+    overflow_state: Option<Box<GraphicsState>>,
+    /// Frames `Q` popped, kept so the next `q` copies into their buffers instead of allocating the
+    /// state's strings again. Never more than the stack ever held. ~keep
+    spare: Vec<GraphicsState>,
 }
+
+/// Deepest `q` nesting that keeps its own state. ISO 32000-1 Annex C suggests 28; hostile streams
+/// otherwise grow the stack one full state clone per byte pair.
+pub(crate) const MAX_GRAPHICS_STATE_DEPTH: usize = 256;
 
 impl GraphicsStateStack {
     /// Create a new graphics state stack with an initial state.
@@ -501,6 +652,9 @@ impl GraphicsStateStack {
     pub fn new() -> Self {
         Self {
             stack: vec![GraphicsState::new()],
+            overflow: 0,
+            overflow_state: None,
+            spare: Vec::new(),
         }
     }
 
@@ -516,6 +670,9 @@ impl GraphicsStateStack {
     /// assert_eq!(state.font_size, 12.0);
     /// ```
     pub fn current(&self) -> &GraphicsState {
+        if let Some(state) = &self.overflow_state {
+            return state;
+        }
         self.stack.last().expect("Stack should never be empty")
     }
 
@@ -531,6 +688,9 @@ impl GraphicsStateStack {
     /// assert_eq!(stack.current().font_size, 14.0);
     /// ```
     pub fn current_mut(&mut self) -> &mut GraphicsState {
+        if let Some(state) = &mut self.overflow_state {
+            return state;
+        }
         self.stack.last_mut().expect("Stack should never be empty")
     }
 
@@ -548,7 +708,20 @@ impl GraphicsStateStack {
     /// assert_eq!(stack.depth(), 2);
     /// ```
     pub fn save(&mut self) {
-        let state = self.current().clone();
+        if self.stack.len() >= MAX_GRAPHICS_STATE_DEPTH {
+            if self.overflow_state.is_none() {
+                self.overflow_state = Some(Box::new(self.current().clone()));
+            }
+            self.overflow = self.overflow.saturating_add(1);
+            return;
+        }
+        let state = match self.spare.pop() {
+            Some(mut state) => {
+                state.copy_from(self.current());
+                state
+            }
+            None => self.current().clone(),
+        };
         self.stack.push(state);
     }
 
@@ -573,8 +746,15 @@ impl GraphicsStateStack {
     /// assert_eq!(stack.depth(), 1);
     /// ```
     pub fn restore(&mut self) {
-        if self.stack.len() > 1 {
-            self.stack.pop();
+        if self.overflow > 0 {
+            self.overflow -= 1;
+            if self.overflow == 0 {
+                self.overflow_state = None;
+            }
+        } else if self.stack.len() > 1
+            && let Some(state) = self.stack.pop()
+        {
+            self.spare.push(state);
         }
     }
 
@@ -595,6 +775,252 @@ impl Default for GraphicsStateStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advance_scale_is_the_length_of_the_x_image() {
+        let m = Matrix {
+            a: 3.0,
+            b: 4.0,
+            c: -1.0,
+            d: 2.0,
+            e: 7.0,
+            f: 7.0,
+        };
+        assert_eq!(m.advance_scale(), 5.0);
+    }
+
+    #[test]
+    fn cross_scale_divides_the_area_scale_by_the_advance_scale() {
+        // Turned 270 degrees with scales 10 and 12 and a shear of 2: det 120 over advance 10.
+        let m = Matrix {
+            a: 0.0,
+            b: -10.0,
+            c: 12.0,
+            d: 2.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        assert!((m.cross_scale() - 12.0).abs() < 1e-4);
+        let mirrored = Matrix {
+            a: -10.0,
+            b: 0.0,
+            c: 0.0,
+            d: 12.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        assert!((mirrored.cross_scale() - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn text_scales_leave_a_horizontal_shear_at_the_x_scale() {
+        let sheared = Matrix {
+            a: 10.0,
+            b: 0.0,
+            c: 3.0,
+            d: 12.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let (advance, across) = Matrix::text_scales(&sheared, &Matrix::identity());
+        assert!((advance - 10.0).abs() < 1e-4);
+        assert!((across - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn text_scales_follow_the_rendering_matrix_when_the_baseline_turns() {
+        let turned = Matrix {
+            a: 0.0,
+            b: -10.0,
+            c: 12.0,
+            d: 0.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let (advance, across) = Matrix::text_scales(&turned, &Matrix::identity());
+        assert!((advance - 10.0).abs() < 1e-4);
+        assert!((across - 12.0).abs() < 1e-4);
+        let skewed = Matrix {
+            a: 8.0,
+            b: 5.0,
+            c: -6.0,
+            d: 9.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let (advance, across) = Matrix::text_scales(&skewed, &Matrix::identity());
+        assert!((advance - 8.0f32.hypot(5.0)).abs() < 1e-4);
+        assert!((across - (8.0 * 9.0 + 5.0 * 6.0) / 8.0f32.hypot(5.0)).abs() < 1e-3);
+    }
+
+    fn probe(b: f32, scale: f32) -> Matrix {
+        Matrix {
+            a: 10.0 * scale,
+            b: b * scale,
+            c: 3.0 * scale,
+            d: 12.0 * scale,
+            e: 0.0,
+            f: 0.0,
+        }
+    }
+
+    #[test]
+    fn text_scales_read_the_rendering_matrix_on_both_sides_of_the_turn_threshold() {
+        // sin 5e-5 is under the 1e-4 turn threshold at every scale and sin 2e-4 is over it: the
+        // advance is the same measure on both sides, with no step where a run starts to count as turned.
+        for scale in [1.0f32, 1000.0, 0.001] {
+            for b in [0.0f32, 5e-4, 2e-3] {
+                let m = probe(b, scale);
+                let (advance, across) = Matrix::text_scales(&m, &Matrix::identity());
+                assert!(
+                    (advance - m.advance_scale()).abs() < 1e-5 * scale.max(1.0),
+                    "scale {scale}, b {b}: advance {advance}"
+                );
+                assert!(
+                    (across - m.cross_scale()).abs() < 1e-5 * scale.max(1.0),
+                    "scale {scale}, b {b}: across {across}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_scales_compose_the_text_matrix_first() {
+        // The text matrix scales x by 10 and shears by 3; the CTM tilts the x axis by 0.5 and scales y
+        // by 4. Tm x CTM and CTM x Tm give different advances, so the order shows in the result.
+        let tm = Matrix {
+            a: 10.0,
+            b: 0.0,
+            c: 3.0,
+            d: 12.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let ctm = Matrix {
+            a: 1.0,
+            b: 0.5,
+            c: 0.0,
+            d: 4.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let (advance, across) = Matrix::text_scales(&tm, &ctm);
+        let rendering = tm.multiply(&ctm);
+        assert!((advance - rendering.advance_scale()).abs() < 1e-4);
+        assert!((across - rendering.cross_scale()).abs() < 1e-4);
+        let other = ctm.multiply(&tm);
+        assert!(
+            (advance - other.advance_scale()).abs() > 1e-2,
+            "the order must matter in this probe"
+        );
+    }
+
+    #[test]
+    fn only_an_upright_run_with_a_shear_counts_as_sheared() {
+        let identity = Matrix::identity();
+        assert!(Matrix::shears_upright_run(&probe(0.0, 1.0), &identity), "shear 3");
+        assert!(!Matrix::shears_upright_run(&identity, &identity), "no shear");
+        // A shear under the threshold is float noise, not a slant.
+        let noise = Matrix {
+            c: 5e-4,
+            ..probe(0.0, 1.0)
+        };
+        assert!(!Matrix::shears_upright_run(&noise, &identity), "shear 5e-4");
+        // A shear of 2e-4 of the advance is over the threshold: a slant that slight still counts. ~keep
+        let slight = Matrix {
+            c: 2e-3,
+            ..probe(0.0, 1.0)
+        };
+        assert!(Matrix::shears_upright_run(&slight, &identity), "shear 2e-3");
+        // A quarter turn is a turned run, sheared or not.
+        let turned = Matrix {
+            a: 0.0,
+            b: 10.0,
+            c: -12.0,
+            d: 3.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        assert!(!Matrix::shears_upright_run(&turned, &identity), "turned run");
+        // The same turn set by the CTM, under a text matrix that shears.
+        let quarter_turn = Matrix {
+            a: 0.0,
+            b: 1.0,
+            c: -1.0,
+            d: 0.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        assert!(
+            !Matrix::shears_upright_run(&probe(0.0, 1.0), &quarter_turn),
+            "turn set by the CTM"
+        );
+    }
+
+    #[test]
+    fn the_shear_of_a_run_is_read_on_the_text_matrix_first() {
+        // The text matrix shears by 1; the CTM scales x by 3 and shears by -2, so Tm x CTM shears by 1
+        // (3 - 2) and CTM x Tm by 0 (-2 + 2).
+        let tm = Matrix {
+            a: 1.0,
+            b: 0.0,
+            c: 1.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let ctm = Matrix {
+            a: 3.0,
+            b: 0.0,
+            c: -2.0,
+            d: 2.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        assert!(Matrix::shears_upright_run(&tm, &ctm), "text matrix first");
+        assert!(
+            !Matrix::shears_upright_run(&ctm, &tm),
+            "the other order is not the rendering matrix"
+        );
+    }
+
+    #[test]
+    fn quarter_turns_that_cancel_are_measured_in_the_reading_frame() {
+        // CTM turns 90 degrees, the text matrix turns 270 degrees with scales 10 and 12: the net
+        // baseline is horizontal and the rendering matrix is diag(10, 12).
+        let ctm = Matrix {
+            a: 0.0,
+            b: 1.0,
+            c: -1.0,
+            d: 0.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let tm = Matrix {
+            a: 0.0,
+            b: -10.0,
+            c: 12.0,
+            d: 0.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let (advance, across) = Matrix::text_scales(&tm, &ctm);
+        assert!((advance - 10.0).abs() < 1e-4, "advance {advance}");
+        assert!((across - 12.0).abs() < 1e-4, "across {across}");
+    }
+
+    #[test]
+    fn cross_scale_of_a_collapsed_x_axis_is_the_length_of_the_y_image() {
+        let m = Matrix {
+            a: 0.0,
+            b: 0.0,
+            c: 3.0,
+            d: 4.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        assert_eq!(m.cross_scale(), 5.0);
+    }
 
     #[test]
     fn test_matrix_identity() {
@@ -862,6 +1288,78 @@ mod tests {
         assert!(!gs.fill_overprint);
         assert!(!gs.stroke_overprint);
         assert_eq!(gs.overprint_mode, 0);
+    }
+
+    #[test]
+    fn save_depth_is_capped_and_restores_stay_balanced() {
+        let mut stack = GraphicsStateStack::new();
+        for _ in 0..1_000 {
+            stack.save();
+        }
+        assert_eq!(stack.depth(), MAX_GRAPHICS_STATE_DEPTH);
+        stack.current_mut().font_size = 99.0;
+        for _ in 0..1_000 {
+            stack.restore();
+        }
+        assert_eq!(stack.depth(), 1);
+        assert_eq!(stack.current().font_size, 12.0);
+    }
+
+    #[test]
+    fn overflow_scope_does_not_modify_retained_frame() {
+        let mut stack = GraphicsStateStack::new();
+        for _ in 1..MAX_GRAPHICS_STATE_DEPTH {
+            stack.save();
+        }
+        assert_eq!(stack.depth(), MAX_GRAPHICS_STATE_DEPTH);
+        stack.current_mut().font_size = 12.0;
+        stack.save();
+        stack.current_mut().font_size = 99.0;
+        assert_eq!(stack.current().font_size, 99.0);
+        stack.restore();
+        assert_eq!(stack.current().font_size, 12.0);
+        assert_eq!(stack.depth(), MAX_GRAPHICS_STATE_DEPTH);
+    }
+
+    #[test]
+    fn save_into_a_recycled_frame_copies_every_field() {
+        let mut stack = GraphicsStateStack::new();
+        stack.save();
+        {
+            let state = stack.current_mut();
+            state.ctm = Matrix::scaling(2.0, 3.0);
+            state.text_matrix = Matrix::translation(4.0, 5.0);
+            state.font_name = Some("F9".to_string());
+            state.font_size = 7.0;
+            state.render_mode = 3;
+            state.fill_color_space = "A-separation-name-longer-than-any-device-space".to_string();
+            state.stroke_color_space = "DeviceRGB".to_string();
+            state.fill_color_rgb = (0.1, 0.2, 0.3);
+            state.fill_color_cmyk = Some((0.1, 0.2, 0.3, 0.4));
+            state.fill_color_components.push(0.5);
+            state.dash_pattern = (vec![1.0, 2.0], 3.0);
+            state.rendering_intent = "Perceptual".to_string();
+            state.blend_mode = "Multiply".to_string();
+            state.fill_overprint = true;
+            state.fill_spot_inks.push(("Gold".to_string(), 0.5));
+            state.fill_pattern_name = Some("P0".to_string());
+        }
+        stack.restore();
+
+        stack.current_mut().font_name = Some("F1".to_string());
+        stack.current_mut().stroke_color_space = "DeviceCMYK".to_string();
+        stack.current_mut().line_width = 2.5;
+        let saved = format!("{:?}", stack.current());
+        assert_eq!(saved, format!("{:?}", stack.current().clone()));
+
+        stack.save();
+        assert_eq!(stack.depth(), 2);
+        assert_eq!(format!("{:?}", stack.current()), saved);
+
+        stack.current_mut().blend_mode = "Screen".to_string();
+        stack.current_mut().font_name = None;
+        stack.restore();
+        assert_eq!(format!("{:?}", stack.current()), saved);
     }
 
     #[test]

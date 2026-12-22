@@ -6,13 +6,32 @@
 //! [`crate::engine::extract_impl`], reached via [`crate::extract_batch`].
 
 mod bytes;
+pub(crate) mod cache_context;
+pub(crate) mod cacheability;
+mod document_slot;
+pub(crate) use document_slot::inherit_slot;
 mod file;
 mod helpers;
+mod lenient;
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+pub(crate) mod time_limit;
 
 #[allow(unused_imports)]
-pub(crate) use bytes::extract_bytes;
+pub(crate) use bytes::{extract_bytes, extract_bytes_with_layout_pages, extract_shared_bytes_with_layout_pages};
 #[allow(unused_imports)]
 pub(crate) use file::extract_file;
+
+#[cfg(all(
+    test,
+    feature = "pdf",
+    feature = "ocr-pipeline",
+    feature = "tokio-runtime",
+    not(target_arch = "wasm32")
+))]
+mod tessdata_model_tests;
+
+#[cfg(all(test, feature = "tokio-runtime", not(target_arch = "wasm32")))]
+mod shared_route_tests;
 
 #[cfg(all(test, feature = "tokio-runtime", not(target_arch = "wasm32")))]
 mod tests {
@@ -40,7 +59,7 @@ mod tests {
 
         assert!(result.is_ok());
         let result = result.unwrap();
-        assert_text_content(&result.content, "Hello, world!");
+        assert_text_content(&result.content, "Hello, world\\!");
         assert_eq!(result.mime_type, "text/plain");
     }
 
@@ -328,14 +347,14 @@ mod tests {
     #[test]
     fn test_with_file_overrides_single_field() {
         let base = ExtractionConfig::default();
-        assert!(!base.force_ocr);
+        assert!(!base.ocr_mode.forces_all());
 
         let overrides = crate::FileExtractionConfig {
-            force_ocr: Some(true),
+            ocr_mode: Some(crate::OcrMode::Force),
             ..Default::default()
         };
         let resolved = base.with_file_overrides(&overrides);
-        assert!(resolved.force_ocr);
+        assert!(resolved.ocr_mode.forces_all());
         assert_eq!(resolved.use_cache, base.use_cache);
         assert_eq!(resolved.enable_quality_processing, base.enable_quality_processing);
     }
@@ -346,7 +365,7 @@ mod tests {
         let overrides = crate::FileExtractionConfig::default();
         let resolved = base.with_file_overrides(&overrides);
         assert_eq!(resolved.use_cache, base.use_cache);
-        assert_eq!(resolved.force_ocr, base.force_ocr);
+        assert_eq!(resolved.ocr_mode.forces_all(), base.ocr_mode.forces_all());
         assert_eq!(resolved.enable_quality_processing, base.enable_quality_processing);
         assert_eq!(resolved.include_document_structure, base.include_document_structure);
     }
@@ -360,12 +379,118 @@ mod tests {
         };
 
         let overrides = crate::FileExtractionConfig {
-            force_ocr: Some(true),
+            ocr_mode: Some(crate::OcrMode::Force),
             ..Default::default()
         };
         let resolved = base.with_file_overrides(&overrides);
         assert_eq!(resolved.max_concurrent_extractions, Some(42));
         assert!(!resolved.use_cache);
-        assert!(resolved.force_ocr);
+        assert!(resolved.ocr_mode.forces_all());
+    }
+}
+
+/// A plugin that extracts from inside an outer document slot must not wait for a second permit
+/// when its nested extraction runs on the engine's shared large-stack task.
+#[cfg(all(test, feature = "tokio-runtime", not(target_arch = "wasm32")))]
+mod slot_reentrancy_tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use crate::core::config::{ConcurrencyConfig, ExtractInput, ExtractionConfig};
+    use crate::plugins::{DocumentExtractor, Plugin, register_document_extractor, unregister_document_extractor};
+    use crate::types::ExtractedDocument;
+
+    const CASE: &str = "XBERG_DOCUMENT_SLOT_REENTRANCY_CASE";
+    const CHILD: &str = "core::extractor::slot_reentrancy_tests::nested_plugin_extraction_reuses_the_outer_slot_child";
+    const MIME: &str = "application/x-quarto";
+    const NAME: &str = "nested-slot-reentrancy-probe";
+
+    struct NestedExtractor;
+
+    impl Plugin for NestedExtractor {
+        fn name(&self) -> &str {
+            NAME
+        }
+    }
+
+    #[async_trait]
+    impl DocumentExtractor for NestedExtractor {
+        async fn extract(&self, _input: ExtractInput, config: &ExtractionConfig) -> crate::Result<ExtractedDocument> {
+            let nested_config = ExtractionConfig {
+                use_cache: false,
+                ..config.clone()
+            };
+            let single = crate::extract(
+                ExtractInput::from_bytes(&b"nested single"[..], "text/plain", None),
+                &nested_config,
+            )
+            .await?;
+            let batch = crate::extract_batch(
+                vec![ExtractInput::from_bytes(&b"nested batch"[..], "text/plain", None)],
+                &nested_config,
+            )
+            .await?;
+            Ok(ExtractedDocument {
+                content: format!(
+                    "{}|{}",
+                    single.results[0].content.trim(),
+                    batch.results[0].content.trim()
+                ),
+                mime_type: Cow::Borrowed(MIME),
+                ..Default::default()
+            })
+        }
+
+        fn supported_mime_types(&self) -> &[&str] {
+            &[MIME]
+        }
+
+        fn priority(&self) -> i32 {
+            100
+        }
+    }
+
+    struct Registered;
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            let _ = unregister_document_extractor(NAME);
+        }
+    }
+
+    #[test]
+    fn nested_plugin_extraction_reuses_the_outer_slot() {
+        crate::utils::test_support::run_child_test(CHILD, CASE, "nested-slot", |_| {});
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "run in an isolated subprocess by nested_plugin_extraction_reuses_the_outer_slot"]
+    async fn nested_plugin_extraction_reuses_the_outer_slot_child() {
+        if crate::utils::test_support::child_test_root(CASE).is_none() {
+            return;
+        }
+        crate::extractors::ensure_initialized().unwrap();
+        register_document_extractor(Arc::new(NestedExtractor)).unwrap();
+        let _registered = Registered;
+        let config = ExtractionConfig {
+            use_cache: false,
+            concurrency: Some(ConcurrencyConfig {
+                max_threads: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::extract(ExtractInput::from_bytes(&b"outer document"[..], MIME, None), &config),
+        )
+        .await
+        .expect("nested extraction must not wait on the outer document's only slot")
+        .expect("nested plugin extraction succeeds");
+        assert_eq!(result.results[0].content.trim(), "nested single|nested batch");
     }
 }

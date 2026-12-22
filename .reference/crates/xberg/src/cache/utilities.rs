@@ -64,12 +64,75 @@ pub(crate) fn blake3_hash_bytes(data: &[u8]) -> String {
     blake3_hash_to_hex(data)
 }
 
+/// Domain tag of [`blake3_hash_rgb8`]: keeps a raw-pixel key out of the encoded-bytes key space.
+#[cfg(feature = "ocr")]
+const RGB8_HASH_DOMAIN: &[u8] = b"xberg.ocr.rgb8.v1\0";
+
+/// Hash an uncompressed RGB8 raster for the OCR cache: a distinct domain tag, the dimensions and
+/// the pixels, so equal pixels of different shape (or an encoded file with the same bytes) never share a key.
+#[cfg(feature = "ocr")]
+pub(crate) fn blake3_hash_rgb8(pixels: &[u8], width: u32, height: u32) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RGB8_HASH_DOMAIN);
+    hasher.update(&width.to_le_bytes());
+    hasher.update(&height.to_le_bytes());
+    hasher.update(pixels);
+    hex::encode(&hasher.finalize().as_bytes()[..CACHE_KEY_HASH_WIDTH / 2])
+}
+
 /// Hash a file's content with blake3 using streaming 64 KiB reads.
 ///
 /// Returns a 32-char hex string (128 bits of blake3 output).
 pub(crate) fn blake3_hash_file(path: &Path) -> Result<String> {
-    let file = std::fs::File::open(path)
+    #[cfg(test)]
+    if unreadable_for_tests::contains(path) {
+        return Err(crate::error::XbergError::cache(
+            "Failed to open file for hashing: permission denied (test fault)",
+        ));
+    }
+    let file = open_regular_file(path)
         .map_err(|e| crate::error::XbergError::cache(format!("Failed to open file for hashing: {e}")))?;
+    blake3_hash_reader(&file)
+}
+
+/// Open `path` for reading and require a regular file, judged by the opened descriptor. On Unix
+/// the open does not wait for a writer, so a path replaced by a FIFO fails instead of blocking.
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// [`blake3_hash_file`] of `path` read through `file`, already opened from it, so the bytes hashed
+/// are those of the handle the caller stamped.
+#[cfg(feature = "ocr")]
+pub(crate) fn blake3_hash_opened(path: &Path, file: &std::fs::File) -> Result<String> {
+    #[cfg(test)]
+    if unreadable_for_tests::contains(path) {
+        return Err(crate::error::XbergError::cache(
+            "Failed to open file for hashing: permission denied (test fault)",
+        ));
+    }
+    #[cfg(not(test))]
+    let _ = path;
+    blake3_hash_reader(file)
+}
+
+fn blake3_hash_reader(file: &std::fs::File) -> Result<String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut hasher = blake3::Hasher::new();
 
@@ -116,8 +179,11 @@ pub(crate) fn get_available_disk_space(path: &str) -> Result<f64> {
             .ok_or_else(|| XbergError::validation("Path contains invalid UTF-8".to_string()))?;
         let c_path = CString::new(path_str).map_err(|e| XbergError::validation(format!("Invalid path: {}", e)))?;
 
+        // SAFETY: `statvfs` is a C plain-old-data struct for which all-zero bytes is a valid value.
         let mut stat: statvfs_struct = unsafe { std::mem::zeroed() };
 
+        // SAFETY: `c_path` is a NUL-terminated string that outlives the call and `stat` is a valid,
+        // exclusively borrowed out-pointer; `statvfs` only writes into it.
         let result = unsafe { statvfs(c_path.as_ptr(), &mut stat) };
 
         if result == 0 {
@@ -146,4 +212,63 @@ pub(crate) fn fast_hash(data: &[u8]) -> u64 {
 #[cfg(test)]
 pub(crate) fn validate_cache_key(key: &str) -> bool {
     key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Files [`blake3_hash_file`] refuses to read in tests, as if their permissions denied it.
+///
+/// Permissions cannot make a file unreadable for root, so tests that need a model file that
+/// cannot be read register it here instead and run the same for every user.
+#[cfg(test)]
+pub(crate) mod unreadable_for_tests {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static UNREADABLE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// Make every later [`super::blake3_hash_file`] of `path` fail; the file itself is untouched.
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) fn insert(path: &Path) {
+        UNREADABLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(canonical(path));
+    }
+
+    pub(super) fn contains(path: &Path) -> bool {
+        let unreadable = UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner);
+        !unreadable.is_empty() && unreadable.contains(&canonical(path))
+    }
+}
+
+#[cfg(all(test, feature = "ocr"))]
+mod rgb8_hash_tests {
+    use super::{blake3_hash_bytes, blake3_hash_rgb8};
+
+    #[test]
+    fn rgb8_hash_is_stable() {
+        // Pinned: a change here silently invalidates every raw-page OCR cache entry.
+        let pixels: Vec<u8> = (0..4 * 2 * 3).map(|byte| byte as u8).collect();
+        assert_eq!(blake3_hash_rgb8(&pixels, 4, 2), blake3_hash_rgb8(&pixels, 4, 2));
+        assert_eq!(blake3_hash_rgb8(&pixels, 4, 2), "292f1f16aab4acc66ee8d67a05b840a1");
+    }
+
+    #[test]
+    fn rgb8_hash_separates_shape_content_and_encoded_key_space() {
+        let pixels: Vec<u8> = (0..4 * 2 * 3).map(|byte| byte as u8).collect();
+        let base = blake3_hash_rgb8(&pixels, 4, 2);
+        assert_ne!(base, blake3_hash_rgb8(&pixels, 2, 4), "same pixels, transposed shape");
+        let mut changed = pixels.clone();
+        changed[5] ^= 1;
+        assert_ne!(base, blake3_hash_rgb8(&changed, 4, 2), "one pixel differs");
+        assert_ne!(
+            base,
+            blake3_hash_bytes(&pixels),
+            "raw key space is distinct from encoded bytes"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 //! Pure-Rust static (model2vec) embedding inference engine.
 //!
-//! Wraps [`model2vec_rs::model::StaticModel`]: a tokenize → embedding-table
+//! Wraps [`xberg_model2vec::model::StaticModel`]: a tokenize → embedding-table
 //! lookup → mean-pool pipeline with no ONNX Runtime dependency. This is the
 //! only dense-embedding backend available on `no-ort-target` (WASM, Android
 //! x86_64 emulator).
@@ -17,7 +17,7 @@
 //!   integration; `from_bytes` is the seam a WASM host binds to.
 //!
 
-use model2vec_rs::model::StaticModel;
+use xberg_model2vec::model::StaticModel;
 
 /// A loaded static (model2vec) embedding model with thread-safe inference.
 ///
@@ -61,12 +61,19 @@ impl StaticEmbeddingEngine {
         }
         let batch_size = if batch_size == 0 { 32 } else { batch_size };
         let owned: Vec<String> = texts.iter().map(|t| t.as_ref().to_string()).collect();
-        self.model.encode_with_args(&owned, max_length, batch_size)
+        // `None` keeps the model's own L2-normalization setting, which the previous
+        // three-argument form applied before model2vec-rs 0.5 made it explicit.
+        self.model.encode_with_args(&owned, max_length, batch_size, None)
     }
 }
 
+// SAFETY: the wrapped `StaticModel` (tokenizer plus an owned embedding matrix) is never mutated
+// after construction, and `embed` only reads it through `&self`, so moving the engine to another
+// thread is sound. ~keep
 #[allow(unsafe_code)]
 unsafe impl Send for StaticEmbeddingEngine {}
+// SAFETY: every method takes `&self` and performs read-only lookups, so concurrent shared access
+// has no data race. ~keep
 #[allow(unsafe_code)]
 unsafe impl Sync for StaticEmbeddingEngine {}
 

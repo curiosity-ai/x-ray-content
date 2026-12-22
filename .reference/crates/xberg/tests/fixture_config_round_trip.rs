@@ -8,10 +8,10 @@
 //! dropped is a key that did nothing.
 //!
 //! It also catches the subtler variant that bit a fixture-authoring pass: using the Rust
-//! field name where serde declares a different wire name. `ChunkingConfig::max_characters`
-//! is `#[serde(rename = "max_chars", alias = "max_characters")]` and `overlap` is
-//! `rename = "max_overlap"`, so a fixture written from the struct definition rather than
-//! the wire contract can be wrong in a way that greps clean.
+//! field name where serde declares a different wire name. `ChunkingConfig::max_size`
+//! serializes as `max_size` and accepts the 1.x `max_chars` and `max_characters` aliases;
+//! `overlap` serializes as `overlap` and accepts `max_overlap`, so a fixture written from
+//! a 1.x shape or the struct definition rather than the wire contract can be checked here.
 //!
 //! Fixtures whose config names a feature this build does not enable are skipped with a
 //! message rather than failed, so the test stays honest under any feature set.
@@ -68,6 +68,16 @@ fn leaves(value: &serde_json::Value, prefix: &str, out: &mut Vec<(String, serde_
                 leaves(child, &path, out);
             }
         }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            for (index, child) in items.iter().enumerate() {
+                let path = if prefix.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{prefix}.{index}")
+                };
+                leaves(child, &path, out);
+            }
+        }
         serde_json::Value::Null => {}
         leaf => out.push((prefix.to_string(), leaf.clone())),
     }
@@ -77,15 +87,18 @@ fn leaves(value: &serde_json::Value, prefix: &str, out: &mut Vec<(String, serde_
 fn lookup<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
     let mut current = value;
     for segment in path.split('.') {
-        current = current.get(segment)?;
+        current = match current {
+            serde_json::Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => current.get(segment)?,
+        };
     }
     Some(current)
 }
 
 fn canonical_wire_path(path: &str) -> &str {
     match path {
-        "chunking.max_characters" => "chunking.max_chars",
-        "chunking.overlap" => "chunking.max_overlap",
+        "chunking.max_characters" | "chunking.max_chars" => "chunking.max_size",
+        "chunking.max_overlap" => "chunking.overlap",
         _ => path,
     }
 }
@@ -176,7 +189,7 @@ fn every_fixture_config_key_survives_a_round_trip() {
                 )),
                 None => failures.push(format!(
                     "{}: `{leaf_path}` was DROPPED — the key does nothing. Check it against the \
-                     serde wire name (e.g. ChunkingConfig uses `max_chars`, not `max_characters`).",
+                     serde wire name (e.g. ChunkingConfig uses `max_size`, not `max_characters`).",
                     path.display()
                 )),
             }

@@ -1,12 +1,20 @@
 //! Integration test for image classification and clustering.
 
 use bytes::Bytes;
-use xberg::extraction::image_kind::{classify, cluster_tiles};
+use xberg::extraction::image_kind::{ImageClassifyInput, classify, cluster_tiles};
 use xberg::types::{ExtractedImage, ImageKind};
 
 #[test]
 fn test_classify_simple() {
-    let (kind, conf) = classify(&[], "jpeg", Some(1000), Some(1000), None, None, false);
+    let (kind, conf) = classify(ImageClassifyInput {
+        bytes: &[],
+        format: "jpeg",
+        width: Some(1000),
+        height: Some(1000),
+        colorspace: None,
+        bits_per_component: None,
+        is_mask: false,
+    });
     assert_eq!(kind, ImageKind::Photograph);
     assert!(conf > 0.8, "confidence should be > 0.8 for large JPEG");
 }
@@ -33,7 +41,6 @@ fn test_cluster_tiles_basic() {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         },
         ExtractedImage {
             data: Bytes::new(),
@@ -54,7 +61,6 @@ fn test_cluster_tiles_basic() {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         },
     ];
 
@@ -95,7 +101,6 @@ fn test_extracted_image_with_classification() {
         cluster_id: Some(1),
         caption: None,
         qr_codes: None,
-        data_base64: None,
     };
 
     let json = serde_json::to_string(&image).unwrap();
@@ -130,7 +135,6 @@ fn test_extracted_image_with_classification_none() {
         cluster_id: None,
         caption: None,
         qr_codes: None,
-        data_base64: None,
     };
 
     let json = serde_json::to_string(&image).unwrap();

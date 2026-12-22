@@ -205,3 +205,132 @@ async fn batch_conversion_timeout_governs_shared_url_results() {
         "shared-URL finalize must stamp extraction_duration_ms"
     );
 }
+
+/// Per-item and shared-URL inputs run concurrently; each result must still land in its own input slot.
+#[tokio::test]
+async fn batch_mixing_bytes_and_urls_keeps_input_slots() {
+    let server = MockServer::start().await;
+    mount_html(&server, "/mixed.html", "MIXED").await;
+    let url = format!("{}/mixed.html", server.uri());
+
+    let inputs = vec![
+        ExtractInput::from_bytes(b"plain text first".to_vec(), "text/plain", None),
+        ExtractInput::from_uri(url.clone()),
+        ExtractInput::from_bytes(b"plain text third".to_vec(), "text/plain", None),
+    ];
+
+    let output = Engine::new_default()
+        .extract_batch(inputs, &url_config(UrlExtractionMode::Document))
+        .await
+        .expect("mixed batch must succeed");
+
+    assert_eq!(output.summary.inputs, 3);
+    assert_eq!(output.summary.results, 3);
+    assert_eq!(output.summary.errors, 0);
+    assert!(result_for_index(&output, 0).content.contains("plain text first"));
+    assert!(result_for_index(&output, 1).content.contains("MIXED"));
+    assert!(result_for_index(&output, 2).content.contains("plain text third"));
+}
+
+/// A streamed batch hands a window of shared-URL results to the sink before a slower later
+/// window finishes, instead of holding every URL output until the whole group joins.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn streamed_shared_urls_are_delivered_before_a_later_slow_window_finishes() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use xberg::ExtractInputWithOptions;
+
+    const FAST: usize = 16;
+    const SLOW_DELAY: Duration = Duration::from_secs(3);
+
+    let server = MockServer::start().await;
+    let mut inputs = Vec::new();
+    for n in 0..FAST {
+        mount_html(&server, &format!("/fast{n}.html"), &format!("FAST{n}")).await;
+        inputs.push(ExtractInputWithOptions::new(ExtractInput::from_uri(format!(
+            "{}/fast{n}.html",
+            server.uri()
+        ))));
+    }
+    Mock::given(method("GET"))
+        .and(path("/slow.html"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<html><body><h1>SLOW</h1></body></html>")
+                .set_delay(SLOW_DELAY)
+                .append_header("content-type", "text/html"),
+        )
+        .mount(&server)
+        .await;
+    inputs.push(ExtractInputWithOptions::new(ExtractInput::from_uri(format!(
+        "{}/slow.html",
+        server.uri()
+    ))));
+
+    let started = Instant::now();
+    let arrivals: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let sink_arrivals = Arc::clone(&arrivals);
+    Engine::new_default()
+        .extract_batch_streaming(inputs, &url_config(UrlExtractionMode::Document), move |_| {
+            sink_arrivals.lock().unwrap().push(started.elapsed());
+        })
+        .await
+        .expect("streamed shared-URL batch must succeed");
+
+    let arrivals = arrivals.lock().unwrap();
+    assert_eq!(arrivals.len(), FAST + 1);
+    let fast_done = arrivals[FAST - 1];
+    assert!(
+        fast_done + SLOW_DELAY / 2 < arrivals[FAST],
+        "the {FAST} fast URLs arrived at {fast_done:?}, the slow one at {:?}: fast results waited for it",
+        arrivals[FAST]
+    );
+}
+
+/// Cancelling from the sink after the first window stops later windows from being fetched; the
+/// unfetched inputs still each yield one `Cancelled` error.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn streamed_shared_urls_stop_fetching_after_cancellation() {
+    use std::sync::{Arc, Mutex};
+    use xberg::ExtractInputWithOptions;
+
+    const WINDOW: usize = 16;
+    const TOTAL: usize = WINDOW + 4;
+
+    let server = MockServer::start().await;
+    let mut inputs = Vec::new();
+    for n in 0..TOTAL {
+        mount_html(&server, &format!("/page{n}.html"), &format!("PAGE{n}")).await;
+        inputs.push(ExtractInputWithOptions::new(ExtractInput::from_uri(format!(
+            "{}/page{n}.html",
+            server.uri()
+        ))));
+    }
+
+    let token = xberg::cancellation::CancellationToken::new();
+    let mut config = url_config(UrlExtractionMode::Document);
+    #[allow(deprecated)]
+    {
+        config.cancel_token = Some(token.clone());
+    }
+    let delivered: Arc<Mutex<Vec<ExtractionResult>>> = Arc::default();
+    let sink_delivered = Arc::clone(&delivered);
+    let _ = Engine::new_default()
+        .extract_batch_streaming(inputs, &config, move |item| {
+            token.cancel();
+            sink_delivered.lock().unwrap().push(item);
+        })
+        .await;
+
+    let fetched = server.received_requests().await.unwrap().len();
+    assert_eq!(fetched, WINDOW, "only the first window may be fetched");
+    let delivered = delivered.lock().unwrap();
+    let cancelled = delivered
+        .iter()
+        .flat_map(|item| item.errors.iter())
+        .filter(|error| error.message.to_lowercase().contains("cancel"))
+        .count();
+    assert_eq!(cancelled, TOTAL - WINDOW, "each unfetched input reports cancellation");
+}

@@ -4,7 +4,7 @@ title: "Format Support"
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
 
-Xberg supports 107 file formats across 140 unique file extensions and accepts 53 compatibility MIME aliases.
+Xberg supports 116 file formats across 140 unique file extensions and accepts 53 compatibility MIME aliases.
 
 ## Overview
 
@@ -36,6 +36,12 @@ All formats support async/await and batch processing. Image formats and PDFs sup
 | OpenDocument Spreadsheet | `.ods`                                                                      | `application/vnd.oasis.opendocument.spreadsheet`                            | Native Rust (calamine)  | No                        | Multi-sheet support                                         |
 | OpenDocument Presentation | `.odp`                                                                     | `application/vnd.oasis.opendocument.presentation`                          | Native Rust (roxmltree) | Yes (for embedded images) | Slide extraction, tables, images, metadata                  |
 | dBASE                    | `.dbf`                                                                      | `application/vnd.dbf`                                                       | Native Rust (dbase)     | No                        | Table data extraction, field type support                   |
+| ESRI Shapefile           | `.shp`                                                                      | `application/vnd.shp`                                                       | Native Rust             | No                        | Geometry type, feature count, bounding box, feature table   |
+| Zipped Shapefile         | `.shz`                                                                      | `application/vnd.shp+zip`                                                   | Native Rust (zip)       | No                        | Every layer's geometry, CRS and `.dbf` rows, plus members   |
+| ASCII and binary DXF     | `.dxf`                                                                      | `image/vnd.dxf`                                                             | Native Rust             | No                        | Text, MTEXT, attributes, layers, block references, header metadata |
+| IFC                      | `.ifc`                                                                      | `application/x-ifc`                                                         | Native Rust             | No                        | Header, spatial structure, element names, units, property sets |
+| IGES                     | `.igs`, `.iges`                                                             | `model/iges`                                                                | Native Rust             | No                        | Header, entity counts, note text                            |
+| STEP                     | `.stp`, `.step`                                                             | `model/step`                                                                | Native Rust             | No                        | Header, product names, assembly relations                   |
 | Hangul Word Processor    | `.hwp`, `.hwpx`                                                             | `application/x-hwp`                                                         | Native Rust (hwpers)    | No                        | Korean document format, text extraction                     |
 | Apple Pages              | `.pages`                                                                    | `application/x-iwork-pages-sffpages`                                        | Native Rust             | No                        | Modern iWork format support                                 |
 | Apple Numbers            | `.numbers`                                                                  | `application/x-iwork-numbers-sffnumbers`                                    | Native Rust             | No                        | Spreadsheet extraction                                      |
@@ -55,6 +61,9 @@ All formats support async/await and batch processing. Image formats and PDFs sup
 | XHTML            | `.xhtml`, `.xht`   | `application/xhtml+xml`              | Native Rust ([html-to-markdown-rs](https://docs.html-to-markdown.xberg.io)) | No          | XML-serialized HTML with Markdown conversion                                     |
 | XML              | `.xml`             | `application/xml`, `text/xml`        | Native Rust (quick-xml streaming)                                                | No          | Element counting, unique element tracking                                        |
 | KML              | `.kml`             | `application/vnd.google-earth.kml+xml` | Native Rust (quick-xml streaming)                                              | No          | Geographic feature and metadata extraction                                       |
+| KMZ              | `.kmz`             | `application/vnd.google-earth.kmz` | Native Rust (zip + quick-xml streaming)                                          | No          | Zipped KML: the root `doc.kml` is extracted like a standalone KML, with ZIP bomb limits |
+| GPX              | `.gpx`             | `application/gpx+xml`                | Native Rust (roxmltree)                                                          | No          | GPX 1.0/1.1 waypoints table plus route and track summaries (points, bounds, length, elevation, time span) |
+| GML              | `.gml`             | `application/gml+xml`                | Native Rust (roxmltree)                                                          | No          | GML 2/3.1/3.2 reference systems, envelope, feature types and counts, geometry types, feature table with properties |
 | SVG              | `.svg`             | `image/svg+xml`                      | Native Rust (XML parser)                                                         | No          | Treated as XML document                                                          |
 | reStructuredText | `.rst`             | `text/prs.fallenstein.rst`           | Native (rst-parser)                                                              | No          | Full reST syntax support                                                         |
 | Org Mode         | `.org`             | `text/org`                           | Native (org)                                                                     | No          | Emacs Org mode support                                                           |
@@ -103,8 +112,8 @@ All image formats support OCR when configured with `ocr` parameter in `Extractio
 | JPEG 2000 codestream | `.j2c`, `.j2k`, `.jpc` | `image/j2c`                        | Native Rust (hayro-jpeg2000) | Yes         | OCR for raw JPEG 2000 codestreams, table detection               |
 | JBIG2      | `.jbig2`, `.jb2`               | `image/x-jbig2`                                    | Native Rust (hayro-jbig2)    | Yes         | OCR: Pure Rust bi-level decoder, commonly found in scanned PDFs                                                             |
 | PNM Family | `.pnm`, `.pbm`, `.pgm`, `.ppm` | `image/x-portable-anymap`, and so on.              | Native Rust (image-rs)       | Yes         | NetPBM formats                                                                                                              |
-| HEIC / HEIF | `.heic`, `.heics`, `.heif`, `.heifs`, `.hif` | `image/heic`, `image/heic-sequence`, `image/heif`, `image/heif-sequence` | Native libheif binding | Yes | Pixel decoding requires `heic` and libheif; EXIF metadata is pure Rust |
-| AVIF / AVCS | `.avif`, `.avcs`              | `image/avif`, `image/avcs`                         | Native libheif binding       | Yes         | Available through the HEIC-family aggregate                                         |
+| HEIC / HEIF | `.heic`, `.heics`, `.heif`, `.heifs`, `.hif` | `image/heic`, `image/heic-sequence`, `image/heif`, `image/heif-sequence` | Native Rust (heifer) | Yes | Pixel decoding requires `heic`; EXIF metadata is pure Rust |
+| AVIF / AVCS | `.avif`, `.avcs`              | `image/avif`, `image/avcs`                         | Native Rust (heifer)         | Yes         | Available through the HEIC-family aggregate                                         |
 
 ### Audio and Video
 
@@ -241,7 +250,7 @@ Xberg uses Cargo feature flags to enable optional format and processing support.
 | `archives`   | ZIP, TAR, Gzip, and 7-Zip archives |
 | `mdx`        | MDX documents |
 | `svg`        | SVG parse/sanitize/rasterize and normalized image output |
-| `heic`       | HEIC/HEIF/AVIF/AVCS pixel decoding through libheif |
+| `heic`       | HEIC/HEIF/AVIF/AVCS pixel decoding through heifer (pure Rust) |
 | `wordperfect` | WordPerfect (`.wpd`) extraction via vendored libwpd/librevenge (desktop only: Linux, macOS, Windows) |
 | `transcription-types` | Audio/video transcription config and DTOs without ONNX Runtime |
 | `transcription` | Whisper ONNX audio/video transcription extractor |
@@ -312,7 +321,7 @@ scoop install tesseract
 
 ### HEIC / HEIF / AVIF (Optional)
 
-Pixel decoding for HEIC-family formats requires the `heic` feature and libheif at build and runtime. The Windows target aggregate omits `heic` because the standard Windows runner image does not provide libheif. Metadata extraction from HEIC-family files still works through the pure-Rust EXIF path.
+Pixel decoding for HEIC-family formats requires the `heic` feature, which uses the pure-Rust heifer crate and needs no system library. Every target aggregate, Windows, WASM and Android included, enables it. Metadata extraction from HEIC-family files still works through the pure-Rust EXIF path.
 
 ## Format Detection
 
@@ -360,7 +369,7 @@ import (
     "log"
     "os"
 
-    xberg "github.com/xberg-io/xberg/packages/go"
+    xberg "github.com/xberg-io/xberg/packages/go/v2"
 )
 
 config := xberg.ExtractionConfig{}
@@ -604,7 +613,7 @@ for result in output.results:
 
 - Video containers outside MP4/WebM transcription support (AVI, MOV, MKV, etc.)
 - Audio codecs/containers outside MP3, M4A/AAC-in-MP4, WAV, and WebM audio (FLAC, OGG, etc.)
-- CAD formats (DWG, DXF, etc.)
+- CAD formats other than DXF, IFC, STEP and IGES (DWG)
 - Database files (MDB, ACCDB, etc.)
 - Compressed Office formats without proper headers
 

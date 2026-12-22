@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 
 use self::context::Contexts;
 use self::plural_helper::PluralHelper;
-use self::preprocessor::{split_into_sentences, split_into_words};
+use self::preprocessor::{canonical_term, split_into_sentences, split_into_words};
 use self::result_item::{ResultItem, remove_duplicates};
 use self::stats::{OnlineStats, median};
 use self::tag::{Tag, build_punctuation_table};
@@ -25,8 +26,8 @@ mod tag;
 /// Default punctuation character set (matching original YAKE).
 const DEFAULT_PUNCTUATION: &str = r##"!"#$%&'()*+,-./:,<=>?@[\]^_`{|}~"##;
 
-type Sentences = Vec<Sentence>;
-type Candidates<'s> = IndexMap<&'s [String], Candidate<'s>>;
+type Sentences<'t> = Vec<Sentence<'t>>;
+type Candidates<'s> = IndexMap<&'s [Rc<str>], Candidate<'s>>;
 type Features<'s> = AHashMap<&'s str, TermScore>;
 type Words<'s> = AHashMap<&'s str, Vec<Occurrence<'s>>>;
 
@@ -66,19 +67,19 @@ impl From<TermStats> for TermScore {
 }
 
 #[derive(Debug, Clone)]
-struct Sentence {
-    words: Vec<String>,
-    lc_terms: Vec<String>,
-    uq_terms: Vec<String>,
+struct Sentence<'t> {
+    words: Vec<&'t str>,
+    lc_terms: Vec<Rc<str>>,
+    uq_terms: Vec<Rc<str>>,
     tags: Vec<Tag>,
 }
 
 #[derive(Debug, Default, Clone)]
 struct Candidate<'s> {
     occurrences: usize,
-    raw: &'s [String],
-    lc_terms: &'s [String],
-    uq_terms: &'s [String],
+    raw: &'s [&'s str],
+    lc_terms: &'s [Rc<str>],
+    uq_terms: &'s [Rc<str>],
     score: f64,
 }
 
@@ -129,7 +130,7 @@ impl<'a> Yake<'a> {
         self.candidate_weighting(&features, &context, &mut ngrams);
 
         let mut results: Vec<ResultItem> = ngrams.into_values().map(Into::into).collect();
-        results.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| crate::utils::cmp_asc_nan_last(a.score, b.score));
 
         if self.config.remove_duplicates {
             remove_duplicates(self.config.deduplication_threshold, results, n)
@@ -146,23 +147,36 @@ impl<'a> Yake<'a> {
 
     #[inline]
     fn is_stopword(&self, lc_term: &str) -> bool {
+        let singular = lc_term.to_single();
         self.stopwords.contains(lc_term)
-            || self.stopwords.contains(lc_term.to_single())
-            || lc_term
-                .to_single()
+            || self.stopwords.contains(singular)
+            || singular
                 .bytes()
                 .filter(|&b| self.config.punctuation_table[b as usize] == 0)
                 .count()
                 < 3
     }
 
-    fn preprocess_text(&self, text: &str) -> Sentences {
+    fn preprocess_text<'t>(&self, text: &'t str) -> Sentences<'t> {
+        // Terms depend only on the word, so each distinct word is lowercased once and
+        // every occurrence shares the result.
+        let mut terms: AHashMap<&'t str, (Rc<str>, Rc<str>)> = AHashMap::new();
         split_into_sentences(text)
             .into_iter()
             .map(|sentence| {
-                let words = split_into_words(&sentence);
-                let lc_terms: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-                let uq_terms: Vec<String> = lc_terms.iter().map(|w| self.get_unique_term(w)).collect();
+                let words = split_into_words(sentence);
+                let mut lc_terms = Vec::with_capacity(words.len());
+                let mut uq_terms = Vec::with_capacity(words.len());
+                for &word in &words {
+                    let (lc, uq) = terms.entry(word).or_insert_with(|| {
+                        let lc: Rc<str> = Rc::from(canonical_term(word));
+                        let uq: Rc<str> = Rc::from(self.get_unique_term(&lc));
+                        let uq = if uq == lc { Rc::clone(&lc) } else { uq };
+                        (lc, uq)
+                    });
+                    lc_terms.push(Rc::clone(lc));
+                    uq_terms.push(Rc::clone(uq));
+                }
                 let tags: Vec<Tag> = words
                     .iter()
                     .enumerate()
@@ -180,7 +194,7 @@ impl<'a> Yake<'a> {
             .collect()
     }
 
-    fn build_context_and_vocabulary<'s>(&self, sentences: &'s [Sentence]) -> (Contexts<'s>, Words<'s>) {
+    fn build_context_and_vocabulary<'s>(&self, sentences: &'s [Sentence<'_>]) -> (Contexts<'s>, Words<'s>) {
         let mut ctx = Contexts::default();
         let mut words = Words::default();
 
@@ -195,36 +209,31 @@ impl<'a> Yake<'a> {
 
                 let occurrence = Occurrence {
                     sentence_idx: idx,
-                    word: word.as_str(),
+                    word,
                     tag,
                 };
-                words.entry(term.as_str()).or_default().push(occurrence);
+                words.entry(&**term).or_default().push(occurrence);
 
                 if tag != Tag::Digit && tag != Tag::Unparsable {
-                    for &(left_uterm, left_tag) in window.iter() {
-                        if left_tag == Tag::Digit || left_tag == Tag::Unparsable {
-                            continue;
-                        }
-                        ctx.track(left_uterm, term.as_str());
-                    }
+                    track_left_context(&mut ctx, &window, term);
                 }
 
                 if window.len() == self.config.window_size {
                     window.pop_front();
                 }
-                window.push_back((term.as_str(), tag));
+                window.push_back((term, tag));
             }
         }
 
         (ctx, words)
     }
 
-    fn extract_features<'s>(&self, ctx: &Contexts, words: Words<'s>, sentences: &'s Sentences) -> Features<'s> {
+    fn extract_features<'s>(&self, ctx: &Contexts, words: Words<'s>, sentences: &'s Sentences<'_>) -> Features<'s> {
         let candidate_words: AHashMap<&str, &str> = sentences
             .iter()
             .flat_map(|s| s.lc_terms.iter().zip(&s.uq_terms).zip(&s.tags))
             .filter(|&(_, &tag)| tag != Tag::Punctuation)
-            .map(|((lc, uq), _)| (lc.as_str(), uq.as_str()))
+            .map(|((lc, uq), _)| (&**lc, &**uq))
             .collect();
 
         let non_stop_words: AHashMap<&str, usize> = candidate_words
@@ -298,30 +307,19 @@ impl<'a> Yake<'a> {
 
             for (j, (lc, uq)) in lc_terms.iter().zip(uq_terms).enumerate() {
                 if self.is_stopword(lc) {
-                    let prob_prev = if j == 0 {
-                        0.0
-                    } else {
-                        match uq_terms.get(j - 1) {
-                            None => 0.0,
-                            Some(prev_uq) => {
-                                let tf = features.get(prev_uq.as_str()).map_or(1.0, |f| f.tf);
-                                ctx.cases_term_is_followed(prev_uq.as_str(), uq.as_str()) as f64 / tf
-                            }
-                        }
-                    };
+                    let prob_prev = j
+                        .checked_sub(1)
+                        .and_then(|prev| uq_terms.get(prev))
+                        .map_or(0.0, |prev_uq| transition_prob(features, ctx, prev_uq, uq, prev_uq));
 
-                    let prob_succ = match uq_terms.get(j + 1) {
-                        None => 0.0,
-                        Some(next_uq) => {
-                            let tf = features.get(next_uq.as_str()).map_or(1.0, |f| f.tf);
-                            ctx.cases_term_is_followed(uq.as_str(), next_uq.as_str()) as f64 / tf
-                        }
-                    };
+                    let prob_succ = uq_terms
+                        .get(j + 1)
+                        .map_or(0.0, |next_uq| transition_prob(features, ctx, uq, next_uq, next_uq));
 
                     let prob = prob_prev * prob_succ;
                     prod_ *= 1.0 + (1.0 - prob);
                     sum_ -= 1.0 - prob;
-                } else if let Some(stats) = features.get(uq.as_str()) {
+                } else if let Some(stats) = features.get(&**uq) {
                     prod_ *= stats.score;
                     sum_ += stats.score;
                 }
@@ -336,7 +334,7 @@ impl<'a> Yake<'a> {
         }
     }
 
-    fn is_candidate(&self, lc_terms: &[String], tags: &[Tag]) -> bool {
+    fn is_candidate(&self, lc_terms: &[Rc<str>], tags: &[Tag]) -> bool {
         let is_bad = tags
             .iter()
             .any(|tag| matches!(tag, Tag::Digit | Tag::Punctuation | Tag::Unparsable))
@@ -350,9 +348,9 @@ impl<'a> Yake<'a> {
         !is_bad
     }
 
-    fn ngram_selection<'s>(&self, n: usize, sentences: &'s Sentences) -> Candidates<'s> {
+    fn ngram_selection<'s>(&self, n: usize, sentences: &'s Sentences<'_>) -> Candidates<'s> {
         let mut candidates = Candidates::new();
-        let mut ignored: AHashSet<&[String]> = AHashSet::new();
+        let mut ignored: AHashSet<&[Rc<str>]> = AHashSet::new();
 
         for sentence in sentences.iter() {
             let length = sentence.words.len();
@@ -365,21 +363,22 @@ impl<'a> Yake<'a> {
                 for k in (j + 1..length + 1).take(n) {
                     let lc_terms = &sentence.lc_terms[j..k];
 
-                    if !ignored.contains(lc_terms) {
-                        if !self.is_candidate(lc_terms, &sentence.tags[j..k]) {
-                            ignored.insert(lc_terms);
-                        } else {
-                            candidates
-                                .entry(lc_terms)
-                                .or_insert_with(|| Candidate {
-                                    lc_terms,
-                                    uq_terms: &sentence.uq_terms[j..k],
-                                    raw: &sentence.words[j..k],
-                                    ..Default::default()
-                                })
-                                .occurrences += 1;
-                        }
+                    if ignored.contains(lc_terms) {
+                        continue;
                     }
+                    if !self.is_candidate(lc_terms, &sentence.tags[j..k]) {
+                        ignored.insert(lc_terms);
+                        continue;
+                    }
+                    candidates
+                        .entry(lc_terms)
+                        .or_insert_with(|| Candidate {
+                            lc_terms,
+                            uq_terms: &sentence.uq_terms[j..k],
+                            raw: &sentence.words[j..k],
+                            ..Default::default()
+                        })
+                        .occurrences += 1;
                 }
             }
         }
@@ -427,7 +426,12 @@ pub(crate) fn extract_keywords_yake(text: &str, config: &KeywordConfig) -> Resul
             } else {
                 1.0
             };
-            Keyword::with_positions(item.keyword, normalized_score as f32, KeywordAlgorithm::Yake, text)
+            Keyword {
+                text: item.keyword,
+                score: normalized_score as f32,
+                algorithm: KeywordAlgorithm::Yake,
+                positions: None,
+            }
         })
         .collect();
 
@@ -435,9 +439,27 @@ pub(crate) fn extract_keywords_yake(text: &str, config: &KeywordConfig) -> Resul
         keywords.retain(|k| k.score >= config.min_score);
     }
 
+    super::types::locate_all(&mut keywords, text);
+
     keywords.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     Ok(keywords)
+}
+
+/// Record every non-digit, non-unparsable term still in the window as preceding `term`.
+fn track_left_context<'s>(ctx: &mut Contexts<'s>, window: &VecDeque<(&'s str, Tag)>, term: &'s str) {
+    for &(left_uterm, left_tag) in window.iter() {
+        if left_tag == Tag::Digit || left_tag == Tag::Unparsable {
+            continue;
+        }
+        ctx.track(left_uterm, term);
+    }
+}
+
+/// How often `left` is followed by `right`, normalised by `neighbour`'s term frequency.
+fn transition_prob(features: &Features<'_>, ctx: &Contexts<'_>, left: &str, right: &str, neighbour: &str) -> f64 {
+    let tf = features.get(neighbour).map_or(1.0, |f| f.tf);
+    ctx.cases_term_is_followed(left, right) as f64 / tf
 }
 
 #[cfg(test)]
@@ -470,6 +492,33 @@ mod tests {
         for keyword in &keywords {
             assert_eq!(keyword.algorithm, KeywordAlgorithm::Yake);
         }
+    }
+
+    #[test]
+    fn test_yake_extraction_fixed_text_pins_output() {
+        let text = "The Commission's CONSULTANT reviewed O'Connor's reports. \
+                    Machine learning models process documents; the models improve. \
+                    Über Straße café naïve résumés: Machine Learning Models matter.";
+        let config = KeywordConfig::yake();
+        let keywords = extract_keywords_yake(text, &config).unwrap();
+        let actual: Vec<(String, String)> = keywords
+            .iter()
+            .map(|k| (k.text.clone(), format!("{:.6}", k.score)))
+            .collect();
+        let expected = [
+            ("commission consultant reviewed", "0.997974"),
+            ("consultant reviewed o'connor", "0.994871"),
+            ("commission consultant", "0.991435"),
+            ("reviewed o'connor reports", "0.991088"),
+            ("machine learning models", "0.979966"),
+            ("consultant reviewed", "0.979087"),
+            ("o'connor reports", "0.964428"),
+            ("machine learning", "0.963186"),
+            ("reviewed o'connor", "0.948940"),
+            ("learning models", "0.924463"),
+        ];
+        let expected: Vec<(String, String)> = expected.iter().map(|(k, s)| (k.to_string(), s.to_string())).collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

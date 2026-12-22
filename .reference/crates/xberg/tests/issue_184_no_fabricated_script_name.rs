@@ -25,10 +25,9 @@ fn auto_rotate_config() -> ExtractionConfig {
         ocr: Some(OcrConfig {
             backend: "tesseract".to_string(),
             language: vec!["eng".to_string()],
-            auto_rotate: true,
+            auto_rotate: Some(true),
             ..Default::default()
         }),
-        force_ocr: false,
         ..Default::default()
     }
 }
@@ -98,7 +97,6 @@ fn should_not_emit_script_metadata_when_auto_rotate_is_disabled() {
             language: vec!["eng".to_string()],
             ..Default::default()
         }),
-        force_ocr: false,
         ..Default::default()
     };
     let file_path = get_test_file_path("images/test_hello_world.png");

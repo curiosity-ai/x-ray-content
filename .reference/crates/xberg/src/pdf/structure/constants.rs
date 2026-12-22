@@ -8,6 +8,9 @@
 // ~keep order for these documents. The constants below parameterise the
 // ~keep detection and reconstruction heuristic in `pdf::native::text`.
 
+/// Share of the page height, at the top and at the bottom, that holds running margin text.
+pub(crate) const RUNNING_MARGIN_BAND_FRACTION: f32 = 0.10;
+
 /// Maximum y-gap (pt) between two spans that can still be considered "same
 /// line" under the glyph-fragmentation detection heuristic.
 ///
@@ -60,6 +63,19 @@ pub(super) const MIN_HEADING_FONT_RATIO: f32 = 1.15;
 /// doc comment for why an OR/min-style combinator with this same absolute constant was
 /// scale-unsafe there.
 pub(super) const MIN_HEADING_FONT_GAP: f32 = 1.5;
+/// Maximum word count for a heading short enough that a trailing period does not make it prose.
+///
+/// A document or section title can legitimately end in a full stop; running prose promoted by font
+/// size cannot be told apart from one any other way. See `classify::reads_as_body_content`. ~keep
+pub(super) const MAX_TITLE_WORD_COUNT: usize = 12;
+/// Bare numerals a line must carry before it can read as a flattened data row rather than a
+/// heading. See `classify::reads_as_tabular_row`. Two numbers are ordinary in a title ("Q3 2024
+/// Results"); three start to be a row of counts. ~keep
+pub(super) const MIN_TABULAR_NUMERIC_TOKENS: usize = 3;
+/// Reciprocal of the share of a line's tokens that must be bare numerals before it reads as a
+/// flattened data row: `numeric * 4 >= tokens` is `numeric / tokens >= 1/4`. Expressed as an
+/// integer divisor so the test stays exact. ~keep
+pub(super) const TABULAR_NUMERIC_TOKEN_DIVISOR: usize = 4;
 /// Maximum word count for a bold paragraph to be promoted to a section heading.
 pub(super) const MAX_BOLD_HEADING_WORD_COUNT: usize = 12;
 /// Minimum layout-hint confidence required for a `Text`/`Caption`/`Footnote` hint to
@@ -84,3 +100,9 @@ pub(super) const MIN_BLOCKS_FOR_FONT_HEADING: usize = 5;
 /// Fraction of the maximum right edge that a line must reach to be considered "full"
 /// (used for dehyphenation to avoid false joins on short/indented lines).
 pub(super) const FULL_LINE_FRACTION: f32 = 0.85;
+/// Widest a one-line entry may be, in its font sizes, to end short of any prose column with no
+/// wrapped line to show where its column ends: 20 ems hold about 40 characters, short of the
+/// 45 characters a prose measure holds at its narrowest. The rule that splits a stack below a
+/// heading has a tighter limit of its own: the paragraphs compared here were already measured
+/// as set apart by space after, where that rule has only the width and the heading. ~keep
+pub(super) const SHORT_ENTRY_MAX_WIDTH_FONT_FACTOR: f32 = 20.0;

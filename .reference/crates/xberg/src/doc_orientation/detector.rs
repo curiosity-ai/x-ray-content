@@ -27,9 +27,9 @@ use super::types::OrientationResult;
 /// Only read by `ensure_model`/`with_acceleration`, the native cache-dir resolution
 /// path; dead on WASM, which receives model bytes from the caller. ~keep
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
-const HF_REPO_ID: &str = "xberg-io/paddleocr-onnx-models";
+const HF_REPO_ID: &str = crate::model_download::PADDLE_MODELS_REPO_ID;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
-const HF_REPO_REVISION: &str = "bfaf0b492cfc1dee0c73245fc5860bfdcf2c3443";
+const HF_REPO_REVISION: &str = crate::model_download::PADDLE_MODELS_REVISION;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
 const REMOTE_FILENAME: &str = "v2/classifiers/PP-LCNet_x1_0_doc_ori.onnx";
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
@@ -74,9 +74,20 @@ enum ModelSource {
 /// constructed from bytes supplied by the caller (see [`Self::from_bytes`]).
 #[cfg_attr(alef, alef(skip))]
 pub struct DocOrientationDetector {
-    session: once_cell::sync::OnceCell<Box<dyn InferenceSession>>,
+    session: crate::fork_safety::PidLazy<Box<dyn InferenceSession>>,
     source: ModelSource,
     acceleration: Option<crate::core::config::acceleration::AccelerationConfig>,
+}
+
+/// Process-global document-orientation classifier (ONNX PP-LCNet), shared by
+/// every tesseract-backend auto-rotate call. Session initialization is lazy and
+/// internally synchronized; `detect` is thread-safe.
+#[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+pub(crate) fn tesseract_detector() -> &'static DocOrientationDetector {
+    static DETECTOR: std::sync::LazyLock<DocOrientationDetector> = std::sync::LazyLock::new(|| {
+        DocOrientationDetector::with_acceleration(crate::doc_orientation::resolve_cache_dir(), None)
+    });
+    &DETECTOR
 }
 
 impl DocOrientationDetector {
@@ -90,7 +101,7 @@ impl DocOrientationDetector {
         accel: Option<crate::core::config::acceleration::AccelerationConfig>,
     ) -> Self {
         Self {
-            session: once_cell::sync::OnceCell::new(),
+            session: crate::fork_safety::PidLazy::new(),
             source: ModelSource::CacheDir(cache_dir),
             acceleration: accel,
         }
@@ -107,7 +118,7 @@ impl DocOrientationDetector {
         accel: Option<crate::core::config::acceleration::AccelerationConfig>,
     ) -> Self {
         Self {
-            session: once_cell::sync::OnceCell::new(),
+            session: crate::fork_safety::PidLazy::new(),
             source: ModelSource::Bytes(model_bytes),
             acceleration: accel,
         }
@@ -158,6 +169,42 @@ impl DocOrientationDetector {
         Ok(best_result)
     }
 
+    /// Load the model through the loader an explicit `auto_rotate: true` run uses, which fetches a
+    /// missing model with its pinned revision and checksum and honours the offline setting. A failure
+    /// is logged with the model name and returns `false`, so the caller reads the page as it is. ~keep
+    #[cfg(all(feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn prepare_fetching(&self) -> bool {
+        match self.get_or_init_session() {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "Page orientation model {REMOTE_FILENAME} is not available; \
+                     turned pages are read as they are: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    fn load_model_from_bytes(&self, bytes: &[u8]) -> Result<Box<dyn InferenceSession>> {
+        default_backend()
+            .load_from_memory(bytes, self.acceleration.as_ref())
+            .map_err(|error| XbergError::Ocr {
+                message: format!("Failed to load doc_ori model: {error}"),
+                source: None,
+            })
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
+    fn load_model(&self, path: &std::path::Path) -> Result<Box<dyn InferenceSession>> {
+        default_backend()
+            .load(path, self.acceleration.as_ref())
+            .map_err(|error| XbergError::Ocr {
+                message: format!("Failed to load doc_ori model: {error}"),
+                source: None,
+            })
+    }
+
     /// Resolve the verified ONNX model directly from the Hugging Face cache.
     ///
     /// Not available on `wasm32` — see [`ModelSource::Bytes`]. Only called from the
@@ -177,10 +224,12 @@ impl DocOrientationDetector {
         })
     }
 
-    /// Get or initialize the inference session (lazy, thread-safe via OnceCell).
+    /// Get or initialize the inference session.
     ///
     /// The session (optimization level, thread budget, execution-provider
-    /// selection, and CPU fallback) is built by the [`crate::inference`] seam.
+    /// selection, and CPU fallback) is built by the [`crate::inference`] seam. A pid-aware
+    /// build gate keeps the lock off an inherited parent thread and stamps the session owner when
+    /// initialization actually runs.
     fn get_or_init_session(&self) -> Result<&dyn InferenceSession> {
         let session = self
             .session
@@ -189,25 +238,24 @@ impl DocOrientationDetector {
                     #[cfg(all(not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
                     ModelSource::CacheDir(cache_dir) => {
                         let model_path = Self::ensure_model(cache_dir)?;
-                        default_backend()
-                            .load(&model_path, self.acceleration.as_ref())
-                            .map_err(|e| XbergError::Ocr {
-                                message: format!("Failed to load doc_ori model: {e}"),
-                                source: None,
-                            })?
+                        self.load_model(&model_path)?
                     }
-                    ModelSource::Bytes(model_bytes) => default_backend()
-                        .load_from_memory(model_bytes, self.acceleration.as_ref())
-                        .map_err(|e| XbergError::Ocr {
-                            message: format!("Failed to load doc_ori model: {e}"),
-                            source: None,
-                        })?,
+                    ModelSource::Bytes(model_bytes) => self.load_model_from_bytes(model_bytes)?,
                 };
 
                 tracing::info!("Doc orientation model loaded");
                 Ok(session)
             })?;
         Ok(session.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_session_for_test(owner_pid: u32, session: Box<dyn InferenceSession>) -> Self {
+        Self {
+            session: crate::fork_safety::PidLazy::with_value_for_test(owner_pid, session),
+            source: ModelSource::Bytes(Vec::new()),
+            acceleration: None,
+        }
     }
 }
 
@@ -313,12 +361,7 @@ pub(crate) fn resolve_cache_dir() -> PathBuf {
 fn preprocess_crops(image: &RgbImage) -> Result<[RgbImage; 3]> {
     let (width, height) = image.dimensions();
     let (resized_width, resized_height) = orientation_resize_dimensions(width, height)?;
-    let resized = image::imageops::resize(
-        image,
-        resized_width,
-        resized_height,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized = crate::image::resize::resize_rgb_triangle(image, resized_width, resized_height);
 
     if resized_width >= resized_height {
         let cross_axis_offset = (resized_height - INPUT_SIZE) / 2;
@@ -386,7 +429,7 @@ fn orientation_from_probabilities(probabilities: &[f32]) -> Result<OrientationRe
     let (best_idx, &best_probability) = probabilities
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|(_, a), (_, b)| crate::utils::cmp_nan_lowest(**a, **b))
         .unwrap_or((0, &0.0));
 
     Ok(OrientationResult {
@@ -398,6 +441,129 @@ fn orientation_from_probabilities(probabilities: &[f32]) -> Result<OrientationRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(paddle_ocr, not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
+    const OFFLINE_CACHE_ROOT: &str = "XBERG_DOC_ORI_OFFLINE_CACHE_ROOT";
+
+    #[cfg(all(paddle_ocr, not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
+    #[test]
+    fn should_read_the_orientation_model_where_the_model_manifest_writes_it() {
+        let cache = tempfile::TempDir::new().unwrap();
+        let manager = crate::paddle_ocr::ModelManager::new(cache.path().to_path_buf());
+        let entry = crate::paddle_ocr::ModelManager::manifest()
+            .into_iter()
+            .find(|entry| entry.relative_path == REMOTE_FILENAME)
+            .expect("the manifest lists the orientation model");
+        assert_eq!(entry.sha256, SHA256);
+
+        let written = manager.manifest_cache_path(&entry.relative_path);
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, b"cached orientation model").unwrap();
+
+        crate::utils::test_support::run_child_test(
+            "doc_orientation::detector::tests::orientation_fetch_finds_the_manifest_file_child",
+            OFFLINE_CACHE_ROOT,
+            cache.path(),
+            |command| {
+                command.env("HF_HUB_OFFLINE", "1").env_remove("HUGGINGFACE_HUB_OFFLINE");
+            },
+        );
+    }
+
+    /// Runs the detector's own `ensure_model`, offline, against a cache that holds a stand-in file at
+    /// the manifest path. A lookup at the manifest's revision finds the file and rejects its content;
+    /// a lookup at any other revision finds nothing. ~keep
+    #[cfg(all(paddle_ocr, not(target_arch = "wasm32"), any(feature = "ocr", sceptre_ocr)))]
+    #[test]
+    #[ignore = "run in an isolated subprocess by should_read_the_orientation_model_where_the_model_manifest_writes_it"]
+    fn orientation_fetch_finds_the_manifest_file_child() {
+        let Some(cache) = crate::utils::test_support::child_test_root(OFFLINE_CACHE_ROOT) else {
+            return;
+        };
+        let revision = crate::paddle_ocr::ModelManager::pinned_revision();
+
+        let empty = tempfile::TempDir::new().unwrap();
+        let miss = DocOrientationDetector::ensure_model(empty.path())
+            .unwrap_err()
+            .to_string();
+        assert!(miss.contains("not available in the local cache"), "{miss}");
+        assert!(
+            miss.contains(&format!("@{revision}")),
+            "the fetch asks for another revision: {miss}"
+        );
+
+        let hit = DocOrientationDetector::ensure_model(&cache).unwrap_err().to_string();
+        assert!(hit.contains("failed checksum verification"), "{hit}");
+        assert!(hit.contains(&format!("@{revision}")), "{hit}");
+    }
+
+    struct CountingSession {
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl InferenceSession for CountingSession {
+        fn run(
+            &self,
+            _inputs: Vec<(String, InferenceTensor)>,
+        ) -> std::result::Result<Vec<(String, InferenceTensor)>, crate::inference::InferenceError> {
+            Err(crate::inference::InferenceError::Run("counting stub".to_string()))
+        }
+
+        fn input_names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    impl Drop for CountingSession {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn detector_leaks_a_session_initialized_by_another_process_and_drops_its_own() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let foreign = crate::fork_safety::current_pid().wrapping_add(1);
+        let before = crate::fork_safety::leaked_drop_count();
+        let detector =
+            DocOrientationDetector::with_session_for_test(foreign, Box::new(CountingSession { drops: drops.clone() }));
+        drop(detector);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(crate::fork_safety::leaked_drop_count(), before + 1);
+
+        let own = DocOrientationDetector::with_session_for_test(
+            crate::fork_safety::current_pid(),
+            Box::new(CountingSession { drops: drops.clone() }),
+        );
+        drop(own);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn a_real_fork_child_drops_an_inherited_detector_without_destroying_its_session() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut detector = Some(DocOrientationDetector::with_session_for_test(
+            crate::fork_safety::current_pid(),
+            Box::new(CountingSession { drops: drops.clone() }),
+        ));
+        let code = crate::fork_safety::run_forked(|| {
+            drop(detector.take());
+            if drops.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                0
+            } else {
+                1
+            }
+        });
+        assert_eq!(code, 0, "child must leak the inherited detector session");
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(detector);
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "parent-owned detector session still drops"
+        );
+    }
 
     #[test]
     fn should_offer_edge_crops_for_sparse_portrait_page() {

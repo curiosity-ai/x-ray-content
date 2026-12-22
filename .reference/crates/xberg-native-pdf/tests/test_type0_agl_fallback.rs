@@ -48,6 +48,7 @@ fn test_type0_agl_fallback_for_standard_ascii() {
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -59,7 +60,9 @@ fn test_type0_agl_fallback_for_standard_ascii() {
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     let result = font.char_to_unicode(0x41);
@@ -109,6 +112,7 @@ fn test_type0_lmroman_agl_fallback() {
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -120,7 +124,9 @@ fn test_type0_lmroman_agl_fallback() {
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     assert_eq!(font.char_to_unicode(0x20), Some(" ".to_string()), "GID 0x20 (space)");
@@ -170,6 +176,7 @@ fn test_type0_agl_fallback_then_replacement() {
         font_matrix_a: 0.001,
         default_width: 1000.0,
         cff_gid_map: None,
+        cff_cid_to_gid: None,
         multi_char_map: HashMap::new(),
         byte_to_char_table: std::sync::OnceLock::new(),
         byte_to_width_table: std::sync::OnceLock::new(),
@@ -181,7 +188,9 @@ fn test_type0_agl_fallback_then_replacement() {
         cid_vertical_metrics: None,
         cid_default_vertical_metrics: xberg_native_pdf::fonts::VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
-        type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        has_explicit_base_encoding: false,
+        embedded_cid_map: None,
+        type0_unicode_memo: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     // GID 0xFFFF won't be in Adobe Glyph List ~keep

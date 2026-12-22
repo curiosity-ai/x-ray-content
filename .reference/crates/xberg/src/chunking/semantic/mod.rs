@@ -8,13 +8,15 @@ pub mod merge;
 #[cfg(feature = "embeddings")]
 pub mod topic;
 
-use crate::chunking::boundaries::{calculate_page_range, calculate_page_spans};
+use crate::chunking::HeadingScope;
+use crate::chunking::boundaries::PageIndex;
 use crate::chunking::boundary_detection::detect_plain_text_boundaries;
 use crate::chunking::builder::{heading_path_from_context, resolve_token_counter};
 use crate::chunking::classifier::classify_chunk;
 use crate::chunking::config::{ChunkingConfig, ChunkingResult};
 use crate::chunking::headings::{build_heading_map, resolve_heading_context};
 use crate::chunking::text_splitter::{MarkdownSplitter, TextSplitter};
+use crate::chunking::vectors::EmbeddingMemo;
 use crate::error::Result;
 use crate::types::{Chunk, ChunkMetadata, PageBoundary};
 use merge::Segment;
@@ -31,10 +33,31 @@ const DEFAULT_TOPIC_THRESHOLD: f32 = 0.75;
 /// Splits text into fine-grained segments, detects structural (and optionally
 /// embedding-based) topic boundaries, then merges segments into chunks that
 /// respect those boundaries and the configured size budget.
+#[cfg(test)]
 pub(crate) fn chunk_semantic(
     text: &str,
     config: &ChunkingConfig,
     page_boundaries: Option<&[PageBoundary]>,
+) -> Result<ChunkingResult> {
+    chunk_semantic_until(
+        text,
+        config,
+        page_boundaries,
+        HeadingScope::Page,
+        &|| false,
+        &Default::default(),
+    )
+}
+
+/// [`chunk_semantic`] that asks `stop` before every embedding batch; once it answers `true`
+/// chunking ends with [`crate::XbergError::Cancelled`]. The segment vectors are left in `memo`.
+pub(crate) fn chunk_semantic_until(
+    text: &str,
+    config: &ChunkingConfig,
+    page_boundaries: Option<&[PageBoundary]>,
+    heading_scope: HeadingScope,
+    stop: &dyn Fn() -> bool,
+    memo: &EmbeddingMemo,
 ) -> Result<ChunkingResult> {
     if text.is_empty() {
         return Ok(ChunkingResult {
@@ -45,51 +68,16 @@ pub(crate) fn chunk_semantic(
 
     warn_if_fallback_path(config);
 
-    let seg_size = SEGMENT_SIZE;
-    let has_markdown_headers = text.lines().any(crate::utils::markdown_utils::is_markdown_header);
-    let splitter_segments: Vec<&str> = if has_markdown_headers {
-        let splitter = MarkdownSplitter::new(seg_size);
-        splitter.chunks(text).collect()
-    } else {
-        let splitter = TextSplitter::new(seg_size);
-        splitter.chunks(text).collect()
-    };
+    let segments = split_into_segments(text);
 
-    if splitter_segments.is_empty() {
+    if segments.is_empty() {
         return Ok(ChunkingResult {
             chunks: vec![],
             chunk_count: 0,
         });
     }
 
-    let source_start = text.as_ptr() as usize;
-    let segments: Vec<Segment<'_>> = splitter_segments
-        .iter()
-        .map(|&s| {
-            let byte_start = s.as_ptr() as usize - source_start;
-            debug_assert!(
-                byte_start + s.len() <= text.len(),
-                "text_splitter segment is not a subslice of the input"
-            );
-            Segment { text: s, byte_start }
-        })
-        .collect();
-
-    let detected = detect_plain_text_boundaries(text);
-    let mut forced: Vec<bool> = vec![false; segments.len()];
-    forced[0] = true;
-
-    let mut seg_idx = 0;
-    for boundary in &detected {
-        while seg_idx < segments.len()
-            && segments[seg_idx].byte_start + segments[seg_idx].text.len() <= boundary.byte_offset
-        {
-            seg_idx += 1;
-        }
-        if seg_idx < segments.len() {
-            forced[seg_idx] = true;
-        }
-    }
+    let forced = forced_boundaries(text, &segments);
 
     for seg in &segments {
         debug_assert!(
@@ -98,33 +86,49 @@ pub(crate) fn chunk_semantic(
         );
     }
 
-    let boundaries = compute_boundaries(&segments, &forced, config)?;
+    let boundaries = compute_boundaries(&segments, &forced, config, stop, memo)?;
 
     let ceiling = resolve_ceiling(config);
     let merged = merge::merge_segments(text, &segments, &boundaries, ceiling, config.overlap);
 
+    let chunks = build_chunks(text, merged, page_boundaries, heading_scope, config)?;
+
+    Ok(ChunkingResult {
+        chunk_count: chunks.len(),
+        chunks,
+    })
+}
+
+/// Resolve heading context, page provenance and token counts for each merged chunk.
+fn build_chunks(
+    text: &str,
+    merged: Vec<merge::MergedChunk>,
+    page_boundaries: Option<&[PageBoundary]>,
+    heading_scope: HeadingScope,
+    config: &ChunkingConfig,
+) -> Result<Vec<Chunk>> {
     let heading_map = build_heading_map(text);
+    let page_index = match page_boundaries {
+        Some(boundaries) if !merged.is_empty() => Some(PageIndex::new(boundaries)?),
+        _ => None,
+    };
     let total_chunks = merged.len();
     let mut chunks = Vec::with_capacity(total_chunks);
     let token_counter = resolve_token_counter(&config.sizing);
 
     for (index, mc) in merged.into_iter().enumerate() {
-        let heading_ctx = resolve_heading_context(mc.byte_start, &heading_map, page_boundaries);
+        let heading_ctx = resolve_heading_context(
+            mc.byte_start,
+            &heading_map,
+            page_index.as_ref().filter(|_| heading_scope == HeadingScope::Page),
+        );
         let chunk_type = classify_chunk(&mc.text, heading_ctx.as_ref());
 
-        let (first_page, last_page, page_spans) = if let Some(pb) = page_boundaries {
-            // Propagate boundary-validation errors instead of silently discarding page
-            // provenance (#258) — matches the non-semantic path (chunking/builder.rs),
-            // which propagates the same errors via `?`.
-            let (first_page, last_page) = calculate_page_range(mc.byte_start, mc.byte_end, pb)?;
-            let page_spans = calculate_page_spans(mc.byte_start, mc.byte_end, pb)?;
-            (first_page, last_page, page_spans)
-        } else {
-            (None, None, Vec::new())
-        };
+        let (first_page, last_page, page_spans) =
+            resolve_page_provenance(mc.byte_start, mc.byte_end, page_index.as_ref());
 
         let heading_path = heading_path_from_context(&heading_ctx);
-        let token_count = token_counter.as_ref().map(|counter| counter(&mc.text));
+        let token_count = token_counter.as_ref().and_then(|counter| counter(&mc.text));
         chunks.push(Chunk {
             content: mc.text,
             chunk_type,
@@ -149,22 +153,97 @@ pub(crate) fn chunk_semantic(
         });
     }
 
-    Ok(ChunkingResult {
-        chunk_count: chunks.len(),
-        chunks,
-    })
+    Ok(chunks)
+}
+
+/// Split `text` into fine-grained segments, recording each segment's byte offset
+/// into the source.
+///
+/// Offsets are recovered by pointer arithmetic against the source's base address,
+/// which holds because the splitters yield subslices of `text` rather than copies. ~keep
+fn split_into_segments(text: &str) -> Vec<Segment<'_>> {
+    let seg_size = SEGMENT_SIZE;
+    let has_markdown_headers = text.lines().any(crate::utils::markdown_utils::is_markdown_header);
+    let splitter_segments: Vec<&str> = if has_markdown_headers {
+        let splitter = MarkdownSplitter::new(seg_size);
+        splitter.chunks(text).collect()
+    } else {
+        let splitter = TextSplitter::new(seg_size);
+        splitter.chunks(text).collect()
+    };
+
+    let source_start = text.as_ptr() as usize;
+    splitter_segments
+        .iter()
+        .map(|&s| {
+            let byte_start = s.as_ptr() as usize - source_start;
+            debug_assert!(
+                byte_start + s.len() <= text.len(),
+                "text_splitter segment is not a subslice of the input"
+            );
+            Segment { text: s, byte_start }
+        })
+        .collect()
+}
+
+/// Mark the segments that structural boundaries force a chunk break at.
+///
+/// Segment 0 is always forced. `detected` boundaries are consumed in ascending
+/// offset order against a single forward scan of `segments`. ~keep
+fn forced_boundaries(text: &str, segments: &[Segment<'_>]) -> Vec<bool> {
+    let detected = detect_plain_text_boundaries(text);
+    let mut forced: Vec<bool> = vec![false; segments.len()];
+    forced[0] = true;
+
+    let mut seg_idx = 0;
+    for boundary in &detected {
+        while seg_idx < segments.len()
+            && segments[seg_idx].byte_start + segments[seg_idx].text.len() <= boundary.byte_offset
+        {
+            seg_idx += 1;
+        }
+        if seg_idx < segments.len() {
+            forced[seg_idx] = true;
+        }
+    }
+
+    forced
+}
+
+/// Resolve a merged chunk's page range and page spans from the page boundaries.
+///
+/// Boundary-validation errors surface when the [`PageIndex`] is built, instead of silently
+/// discarding page provenance (#258) — matching the non-semantic path (`chunking/builder.rs`).
+fn resolve_page_provenance(
+    byte_start: usize,
+    byte_end: usize,
+    pages: Option<&PageIndex<'_>>,
+) -> (Option<u32>, Option<u32>, Vec<crate::types::PageSpan>) {
+    match pages {
+        Some(pages) => {
+            let (first_page, last_page) = pages.range(byte_start, byte_end);
+            (first_page, last_page, pages.spans(byte_start, byte_end))
+        }
+        None => (None, None, Vec::new()),
+    }
 }
 
 /// Compute final boundary vector, incorporating embeddings when available.
 #[cfg(feature = "embeddings")]
-fn compute_boundaries(segments: &[Segment<'_>], forced: &[bool], config: &ChunkingConfig) -> Result<Vec<bool>> {
+fn compute_boundaries(
+    segments: &[Segment<'_>],
+    forced: &[bool],
+    config: &ChunkingConfig,
+    stop: &dyn Fn() -> bool,
+    memo: &EmbeddingMemo,
+) -> Result<Vec<bool>> {
     if let Some(ref embedding_config) = config.embedding {
         let segment_texts: Vec<&str> = segments.iter().map(|s| s.text).collect();
         let threshold = config
             .topic_threshold
             .unwrap_or(DEFAULT_TOPIC_THRESHOLD)
             .clamp(0.0, 1.0);
-        topic::detect_topic_boundaries(&segment_texts, forced, embedding_config, threshold)
+        topic::detect_topic_boundaries(&segment_texts, forced, embedding_config, threshold, stop, memo)
     } else {
         Ok(forced.to_vec())
     }
@@ -172,7 +251,13 @@ fn compute_boundaries(segments: &[Segment<'_>], forced: &[bool], config: &Chunki
 
 /// Compute final boundary vector (no embeddings available).
 #[cfg(not(feature = "embeddings"))]
-fn compute_boundaries(_segments: &[Segment<'_>], forced: &[bool], _config: &ChunkingConfig) -> Result<Vec<bool>> {
+fn compute_boundaries(
+    _segments: &[Segment<'_>],
+    forced: &[bool],
+    _config: &ChunkingConfig,
+    _stop: &dyn Fn() -> bool,
+    _memo: &EmbeddingMemo,
+) -> Result<Vec<bool>> {
     Ok(forced.to_vec())
 }
 
@@ -221,7 +306,7 @@ fn warn_if_fallback_path(config: &ChunkingConfig) {
 ///
 /// When an embedding preset is configured, use its `chunk_size` so chunks fit
 /// in the model's context window. Otherwise honor the caller's configured
-/// `max_characters`.
+/// `max_size`.
 fn resolve_ceiling(config: &ChunkingConfig) -> usize {
     #[cfg(feature = "embeddings")]
     if let Some(ref emb) = config.embedding
@@ -230,7 +315,7 @@ fn resolve_ceiling(config: &ChunkingConfig) -> usize {
     {
         return size;
     }
-    config.max_characters
+    config.max_size
 }
 
 #[cfg(test)]
@@ -241,7 +326,7 @@ mod tests {
     #[test]
     fn chunk_semantic_empty_text() {
         let config = ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -255,7 +340,7 @@ mod tests {
     #[test]
     fn chunk_semantic_short_text() {
         let config = ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -270,7 +355,7 @@ mod tests {
     fn chunk_semantic_multi_paragraph_merges() {
         let text = "First paragraph about cats.\n\nSecond paragraph about cats.\n\nThird paragraph about cats.";
         let config = ChunkingConfig {
-            max_characters: 2000,
+            max_size: 2000,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -287,7 +372,7 @@ mod tests {
         let results_body = "The results show improvements. ".repeat(10);
         let text = format!("INTRODUCTION\n\n{intro_body}\n\nMETHODOLOGY\n\n{method_body}\n\nRESULTS\n\n{results_body}");
         let config = ChunkingConfig {
-            max_characters: 2000,
+            max_size: 2000,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -305,7 +390,7 @@ mod tests {
     fn chunk_semantic_markdown_uses_markdown_splitter() {
         let text = "# Introduction\n\nThis is the intro paragraph.\n\n## Details\n\nMore detail here.";
         let config = ChunkingConfig {
-            max_characters: 2000,
+            max_size: 2000,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -329,7 +414,7 @@ mod tests {
         let body_b = "Beta paragraph content. ".repeat(15);
         let text = format!("SECTION ONE\n\n{body_a}\n\nSECTION TWO\n\n{body_b}");
         let config = ChunkingConfig {
-            max_characters: 2000,
+            max_size: 2000,
             overlap: 10,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -349,22 +434,22 @@ mod tests {
     }
 
     #[test]
-    fn max_characters_caps_oversized_headerless_text() {
+    fn max_size_caps_oversized_headerless_text() {
         let text = "word ".repeat(1500);
         let max = 1000;
         let config = ChunkingConfig {
-            max_characters: max,
+            max_size: max,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
             ..Default::default()
         };
         let result = chunk_semantic(&text, &config, None).unwrap();
-        assert!(result.chunks.len() >= 2, "should split at max_characters, got 1 chunk");
+        assert!(result.chunks.len() >= 2, "should split at max_size, got 1 chunk");
         for (i, chunk) in result.chunks.iter().enumerate() {
             assert!(
                 chunk.content.chars().count() <= max,
-                "chunk {} exceeds max_characters: {} > {}",
+                "chunk {} exceeds max_size: {} > {}",
                 i,
                 chunk.content.chars().count(),
                 max
@@ -373,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn max_characters_controls_fallback_chunk_size() {
+    fn max_size_controls_fallback_chunk_size() {
         let sample = format!(
             "{}{}{}",
             "Solar panel efficiency improves. ".repeat(200),
@@ -383,7 +468,7 @@ mod tests {
 
         let run = |max: usize| {
             let config = ChunkingConfig {
-                max_characters: max,
+                max_size: max,
                 overlap: 0,
                 trim: true,
                 chunker_type: ChunkerType::Semantic,
@@ -397,7 +482,7 @@ mod tests {
 
         assert!(
             small.chunks.len() > large.chunks.len(),
-            "smaller max_characters must yield more chunks: small={}, large={}",
+            "smaller max_size must yield more chunks: small={}, large={}",
             small.chunks.len(),
             large.chunks.len()
         );
@@ -555,7 +640,7 @@ mod tests {
 
         let text = "one two three four five";
         let config = ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
@@ -584,14 +669,14 @@ mod tests {
     fn chunk_semantic_propagates_invalid_page_boundary_error_instead_of_dropping_provenance() {
         let text = "Alpha bravo charlie delta echo foxtrot golf hotel india juliet.";
         let config = ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Semantic,
             ..Default::default()
         };
         // byte_start > byte_end: rejected by `validate_page_boundaries` inside
-        // `calculate_page_range`/`calculate_page_spans`.
+        // `PageIndex::new`.
         let boundaries = vec![PageBoundary {
             byte_start: 15,
             byte_end: 10,

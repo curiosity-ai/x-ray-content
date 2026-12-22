@@ -44,10 +44,11 @@ Xberg's default output provides richer metadata than Unstructured:
     }
   },
   "tables": [...],
-  "images": [...],
-  "pages": [...]
+  "images": [...]
 }
 ```
+
+`metadata.format.page_count` is the document's page count for PDF input; other formats, such as HTML, do not provide it. The per-page `pages` array is opt-in: set `pages.extract_pages` (`PageConfig(extract_pages=True)` in Python), as in the examples below. Xberg also turns it on for you when `result_format=element_based` or chunking is enabled.
 
 ### Element-Based Output
 
@@ -153,7 +154,7 @@ for element in elements:
 ```python
 import asyncio
 
-from xberg import ExtractInput, ExtractionConfig, extract
+from xberg import ExtractInput, ExtractionConfig, PageConfig, extract
 
 
 async def main(pdf_bytes: bytes) -> None:
@@ -169,9 +170,10 @@ async def main(pdf_bytes: bytes) -> None:
         if element.metadata.page_number:
             print(f"  Page: {element.metadata.page_number}")
 
-    # Option 2: Unified output (default, richer metadata)
+    # Option 2: Unified output with per-page content (pages are opt-in)
+    config = ExtractionConfig(pages=PageConfig(extract_pages=True))
     output = await extract(
-        ExtractInput(kind="bytes", bytes=pdf_bytes, mime_type="application/pdf")
+        ExtractInput(kind="bytes", bytes=pdf_bytes, mime_type="application/pdf"), config
     )
     result = output.results[0]
     print(result.content)  # Full text
@@ -267,7 +269,7 @@ curl -X POST "http://localhost:8000/extract" \
 
 1. **Richer Metadata**: Format-specific discriminated unions (PDF, Excel, Email, etc.)
 2. **Native Per-Page**: `PageContent` with byte offsets, hierarchy, tables, images per page
-3. **107 Formats**: vs Unstructured's ~30 formats
+3. **116 Formats**: vs Unstructured's ~30 formats
 4. **Performance**: Rust-based native implementation (vs Python-based)
 5. **15 Language Bindings**: Rust, Python, TypeScript/Node, Ruby, PHP, Go, Java, C#, Elixir, Dart, Kotlin Android, Swift, Zig, WASM, C FFI
 6. **Built-in Embeddings**: ONNX models via `/embed` endpoint (no external API)
@@ -289,7 +291,7 @@ curl -X POST "http://localhost:8000/extract" \
 | `coordinates=true`                    | Always included when available       | Bounding boxes in element metadata |
 | `languages=["eng"]`                   | `ocr.language="eng"`                 | OCR language                       |
 | `extract_image_block_types=["image"]` | `images.extract_images=true`         | Image extraction                   |
-| `chunking_strategy="by_title"`        | `chunking.max_chars=1000`            | Text chunking (basic)              |
+| `chunking_strategy="by_title"`        | `chunking.max_size=1000`            | Text chunking (basic)              |
 | `embedding_model="..."`               | `chunking.embedding.model="..."`     | Embedding generation               |
 
 ## Migration Checklist
@@ -342,7 +344,7 @@ asyncio.run(main(pdf_bytes))
 ## Performance Tips
 
 1. **Enable Caching**: `use_cache: true` (default) for repeated extractions
-2. **Disable OCR**: For native text only (no OCR fallback, even on images), set `disable_ocr: true`. Searchable PDFs already skip OCR by default (`force_ocr: false`)
+2. **Disable OCR**: For native text only (no OCR fallback, even on images), set `ocr_mode: {"mode": "disabled"}`. Searchable PDFs already skip OCR by default (`{"mode": "auto"}`)
 3. **Limit Page Extraction**: Only enable `pages` if you need per-page content
 4. **Batch Processing**: Send multiple files in single request (up to 10MB total)
 5. **Use Embeddings Wisely**: Enable only for chunked content destined for vector DB

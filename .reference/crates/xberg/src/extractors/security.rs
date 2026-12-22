@@ -13,9 +13,13 @@
     feature = "hwpx",
     feature = "iwork",
     feature = "office",
-    feature = "excel"
+    feature = "excel",
+    feature = "excel-wasm"
 ))]
 use std::io::{Read, Seek};
+
+mod vlm_escalation_budget;
+pub use vlm_escalation_budget::VlmEscalationBudget;
 
 /// Configuration for security limits across extractors.
 ///
@@ -44,10 +48,17 @@ pub struct SecurityLimits {
     /// caught by `max_content_size` instead.
     pub max_entity_length: usize,
 
-    /// Maximum string growth and decoded image allocation per document (100 MB)
+    /// Maximum string growth and decoded image allocation per operation (100 MB).
+    ///
+    /// Per-page passes such as layout detection charge each batch against this limit,
+    /// not the whole document; only `max_pages` bounds the rasters retained across a
+    /// document (GH#1721).
     pub max_content_size: usize,
 
-    /// Maximum iterations per operation
+    /// Maximum iterations per operation.
+    ///
+    /// For external redaction findings, this may lower but cannot raise the
+    /// fixed 10,000-finding ceiling.
     pub max_iterations: usize,
 
     /// Maximum XML depth (1024 levels)
@@ -56,7 +67,12 @@ pub struct SecurityLimits {
     /// Maximum aggregate table cells per document (100,000).
     ///
     /// Raise this for trusted large tabular inputs. Higher values permit
-    /// proportionally more parsing work and output allocation.
+    /// proportionally more parsing work and output allocation. A spreadsheet
+    /// workbook (XLSX, XLSM, XLTM, XLAM, XLSB, XLS, XLA, ODS) over the limit is not rejected: each
+    /// sheet that does not fit the remaining budget is skipped with a warning
+    /// and returned empty, so a workbook whose every sheet is over the limit
+    /// yields placeholder sheets only. Other table formats fail with a
+    /// security error.
     pub max_table_cells: usize,
 
     /// Maximum number of pages (or slides, or frames) in a single document.
@@ -90,6 +106,16 @@ pub struct SecurityLimits {
     // `Option<usize>` maps cleanly to None/nil/null/undefined everywhere, so the field now
     // generates instead of being skipped.
     pub max_pages: Option<usize>,
+
+    /// Maximum approximate count of markup tags in HTML input (1,000,000).
+    ///
+    /// A linear pre-scan counts every `<` followed by a letter, `!`, `?` or `/` (tag-shaped text
+    /// in scripts too) before any parse. HTML documents over it fail with a security error. EPUB
+    /// spine members are charged to one total as each is read, navigation and empty ones
+    /// included, and fail the same way. An EML or MSG HTML body over it is never parsed: its text
+    /// comes from tag stripping (with a warning) or the plain-text body. PST bodies use the
+    /// default. Conversion memory grows with the element count (about 0.9 KB each).
+    pub max_html_elements: usize,
 }
 
 impl Default for SecurityLimits {
@@ -105,6 +131,7 @@ impl Default for SecurityLimits {
             max_xml_depth: 1024,
             max_table_cells: 100_000,
             max_pages: None,
+            max_html_elements: 1_000_000,
         }
     }
 }
@@ -195,6 +222,14 @@ pub enum SecurityError {
         max: usize,
     },
 
+    /// HTML document has too many elements
+    TooManyHtmlElements {
+        /// Approximate number of elements (start tags) in the document.
+        count: usize,
+        /// Configured maximum element count.
+        max: usize,
+    },
+
     /// An archive entry could not be read, so its declared sizes could not be
     /// counted towards the archive limits. Reported rather than skipped: an
     /// unaccounted entry makes every aggregate total untrustworthy.
@@ -258,6 +293,14 @@ impl std::fmt::Display for SecurityError {
                     count, max
                 )
             }
+            SecurityError::TooManyHtmlElements { count, max } => {
+                write!(
+                    f,
+                    "HTML document has too many elements: {} (max: {}). Raise \
+                     `security_limits.max_html_elements` if this document is legitimate.",
+                    count, max
+                )
+            }
             SecurityError::UnreadableEntry { index, reason } => {
                 write!(
                     f,
@@ -299,7 +342,8 @@ pub(crate) fn enforce_page_count(count: usize, max_pages: Option<usize>) -> Resu
     feature = "hwpx",
     feature = "iwork",
     feature = "office",
-    feature = "excel"
+    feature = "excel",
+    feature = "excel-wasm"
 ))]
 #[cfg_attr(alef, alef(skip))]
 pub struct ZipBombValidator {
@@ -311,17 +355,22 @@ pub struct ZipBombValidator {
     feature = "hwpx",
     feature = "iwork",
     feature = "office",
-    feature = "excel"
+    feature = "excel",
+    feature = "excel-wasm"
 ))]
 impl ZipBombValidator {
-    /// Smallest uncompressed member size the per-member ratio cap applies to.
+    /// Smallest uncompressed size, of one member or of the whole archive, that the
+    /// compression-ratio cap applies to.
     ///
-    /// The ratio cap guards against one member that inflates to hundreds of
-    /// megabytes. A member measured in kilobytes cannot exhaust memory whatever
-    /// its ratio, and blank-page JPEGs, empty stylesheets and whitespace-padded
-    /// pages routinely deflate past 100:1 (GH#1496). The total-size cap and the
-    /// whole-archive ratio cap still bound the aggregate.
-    const MEMBER_RATIO_FLOOR: u64 = 1024 * 1024;
+    /// The ratio cap guards against output that inflates to hundreds of megabytes.
+    /// Below this size the ratio says nothing about memory use, and real documents
+    /// exceed 100:1 there: blank-page JPEGs, empty stylesheets and whitespace-padded
+    /// pages (GH#1496), and the EMF/WMF drawings Office embeds for charts, which reach
+    /// several MiB at 100-300:1 (GH#3416). Below the floor the output is bounded by
+    /// its size; `max_archive_size` bounds the declared total, and every extractor
+    /// bounds each member read with `Read::take`, so a member whose header lies about
+    /// its size cannot inflate past those caps either.
+    const RATIO_FLOOR: u64 = 32 * 1024 * 1024;
 
     /// Create a new ZIP bomb validator.
     pub(crate) fn new(limits: SecurityLimits) -> Self {
@@ -378,7 +427,7 @@ impl ZipBombValidator {
             total_uncompressed = total_uncompressed.saturating_add(uncompressed_size);
             total_compressed = total_compressed.saturating_add(compressed_size);
 
-            if uncompressed_size > 0 && (compressed_size == 0 || uncompressed_size >= Self::MEMBER_RATIO_FLOOR) {
+            if uncompressed_size > 0 && (compressed_size == 0 || uncompressed_size >= Self::RATIO_FLOOR) {
                 // A zero compressed size paired with a non-zero uncompressed size cannot be
                 // produced by any compressor; treating it as an unbounded ratio stops the
                 // entry from slipping past this check on a division it never performs. ~keep
@@ -404,7 +453,7 @@ impl ZipBombValidator {
             }
         }
 
-        if total_compressed > 0 {
+        if total_compressed > 0 && total_uncompressed >= Self::RATIO_FLOOR {
             let ratio = total_uncompressed as f64 / total_compressed as f64;
             if ratio > max_compression_ratio {
                 return Err(SecurityError::ZipBombDetected {
@@ -449,9 +498,19 @@ impl StringGrowthValidator {
     /// cannot wrap to zero.
     pub(crate) fn check_append(&mut self, len: usize) -> Result<(), SecurityError> {
         self.current_size = self.current_size.saturating_add(len);
-        if self.current_size > self.max_size {
+        self.check_size(self.current_size)
+    }
+
+    /// Check whether more bytes would fit without updating the counter.
+    #[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "pdf"))]
+    pub(crate) fn check_additional(&self, len: usize) -> Result<(), SecurityError> {
+        self.check_size(self.current_size.saturating_add(len))
+    }
+
+    fn check_size(&self, size: usize) -> Result<(), SecurityError> {
+        if size > self.max_size {
             Err(SecurityError::ContentTooLarge {
-                size: self.current_size,
+                size,
                 max: self.max_size,
             })
         } else {
@@ -611,6 +670,27 @@ impl TableValidator {
             Ok(())
         }
     }
+
+    /// Cells charged so far.
+    #[cfg(any(feature = "excel", feature = "excel-wasm"))]
+    pub(crate) fn current_cells(&self) -> usize {
+        self.current_cells
+    }
+
+    /// Configured ceiling on the running cell total.
+    pub(crate) fn max_cells(&self) -> usize {
+        self.max_cells
+    }
+
+    /// Cells still available before the configured ceiling is reached.
+    pub(crate) fn remaining_cells(&self) -> usize {
+        self.max_cells.saturating_sub(self.current_cells)
+    }
+
+    /// Return cells charged for positions that were not emitted.
+    pub(crate) fn release_cells(&mut self, count: usize) {
+        self.current_cells = self.current_cells.saturating_sub(count);
+    }
 }
 
 /// Bundle of the four hostile-input validators tied to a single document
@@ -630,6 +710,8 @@ pub(crate) struct SecurityBudget {
     /// Cell counter for tabular extraction (CSV, XLSX, HTML tables).
     /// Threaded alongside the per-event budget but only consumed by table-emitting paths.
     pub(crate) table: TableValidator,
+    #[cfg(feature = "email")]
+    pub(crate) max_html_elements: usize,
 }
 
 impl SecurityBudget {
@@ -644,6 +726,8 @@ impl SecurityBudget {
             entity: EntityValidator::new(limits.max_entity_length),
             growth: StringGrowthValidator::new(limits.max_content_size),
             table: TableValidator::new(limits.max_table_cells),
+            #[cfg(feature = "email")]
+            max_html_elements: limits.max_html_elements,
         }
     }
 
@@ -725,6 +809,90 @@ impl SecurityBudget {
     pub(crate) fn add_cells(&mut self, count: usize) -> Result<(), SecurityError> {
         self.table.add_cells(count)
     }
+
+    /// Configured `max_table_cells` ceiling.
+    pub(crate) fn max_table_cells(&self) -> usize {
+        self.table.max_cells()
+    }
+
+    /// Table cells still available in the document-wide budget.
+    pub(crate) fn remaining_table_cells(&self) -> usize {
+        self.table.remaining_cells()
+    }
+
+    /// Return table cells charged for positions that were not emitted.
+    pub(crate) fn release_table_cells(&mut self, count: usize) {
+        self.table.release_cells(count);
+    }
+}
+
+/// Work budget shared by every nesting level of one archive extraction.
+///
+/// `security_limits` is checked per container, and each archive extractor hands its
+/// children a clone of its config, so without a shared budget every nested archive got the
+/// full `max_archive_size` again and the total work multiplied with depth and fan-out. The
+/// outermost archive extractor installs one budget, sized from its limits, in
+/// `ExtractionConfig::archive_budget`; every nested extraction charges the same counters.
+///
+/// Internal state, not configuration: never serialized and not part of the bindings.
+#[doc(hidden)]
+#[cfg_attr(alef, alef(skip))]
+#[cfg_attr(not(feature = "archives"), allow(dead_code))]
+#[derive(Debug)]
+pub struct ArchiveBudget {
+    max_decompressed: usize,
+    decompressed: std::sync::atomic::AtomicUsize,
+    max_child_output: usize,
+    child_output: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "archives")]
+impl ArchiveBudget {
+    /// A budget for one extraction: `max_archive_size` decompressed bytes and
+    /// `max_content_size` bytes of nested child output across all nesting levels.
+    pub(crate) fn new(limits: &SecurityLimits) -> Self {
+        Self {
+            max_decompressed: limits.max_archive_size,
+            decompressed: std::sync::atomic::AtomicUsize::new(0),
+            max_child_output: limits.max_content_size,
+            child_output: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Decompressed bytes still available to the rest of the extraction.
+    pub(crate) fn remaining_decompressed(&self) -> usize {
+        self.max_decompressed
+            .saturating_sub(self.decompressed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Charge `bytes` of decompressed archive content. Nothing is charged on failure.
+    pub(crate) fn charge_decompressed(&self, bytes: usize) -> Result<(), SecurityError> {
+        charge(&self.decompressed, bytes, self.max_decompressed).map_err(|size| SecurityError::ArchiveTooLarge {
+            size: size as u64,
+            max: self.max_decompressed,
+        })
+    }
+
+    /// Charge `bytes` of extracted child output. Nothing is charged on failure.
+    pub(crate) fn charge_child_output(&self, bytes: usize) -> Result<(), SecurityError> {
+        charge(&self.child_output, bytes, self.max_child_output).map_err(|size| SecurityError::ContentTooLarge {
+            size,
+            max: self.max_child_output,
+        })
+    }
+}
+
+/// Add `bytes` to `counter` unless the sum would exceed `max`; on failure return the sum
+/// that was refused.
+#[cfg(feature = "archives")]
+fn charge(counter: &std::sync::atomic::AtomicUsize, bytes: usize, max: usize) -> Result<(), usize> {
+    use std::sync::atomic::Ordering;
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            Some(used.saturating_add(bytes)).filter(|total| *total <= max)
+        })
+        .map(|_| ())
+        .map_err(|used| used.saturating_add(bytes))
 }
 
 /// Error returned by [`resolve_container_entry`] when a container-relative entry name
@@ -856,441 +1024,4 @@ fn is_drive_or_unc_prefixed(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "office")]
-    fn archive_with_compressible_entry(entry_size: usize) -> zip::ZipArchive<std::io::Cursor<Vec<u8>>> {
-        use std::io::{Cursor, Write};
-        use zip::write::SimpleFileOptions;
-
-        const STORED_BALLAST_SIZE: usize = 4 * 1024 * 1024;
-
-        let mut bytes = Vec::new();
-        {
-            let mut writer = zip::ZipWriter::new(Cursor::new(&mut bytes));
-            let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            writer.start_file("ballast.bin", stored).expect("start stored entry");
-            writer
-                .write_all(&vec![0x5a; STORED_BALLAST_SIZE])
-                .expect("write stored ballast");
-
-            let deflated = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            writer
-                .start_file("compact.bin", deflated)
-                .expect("start deflated entry");
-            writer.write_all(&vec![0; entry_size]).expect("write compact entry");
-            writer.finish().expect("finish ZIP");
-        }
-        zip::ZipArchive::new(Cursor::new(bytes)).expect("open ZIP")
-    }
-
-    #[cfg(feature = "office")]
-    #[test]
-    fn zip_ratio_allows_small_highly_compressible_entry() {
-        let mut archive = archive_with_compressible_entry(337 * 1024);
-
-        assert!(
-            ZipBombValidator::new(SecurityLimits::default())
-                .validate(&mut archive)
-                .is_ok()
-        );
-    }
-
-    #[cfg(feature = "office")]
-    #[test]
-    fn zip_ratio_rejects_large_highly_compressible_entry() {
-        let mut archive = archive_with_compressible_entry(4 * 1024 * 1024);
-
-        assert!(matches!(
-            ZipBombValidator::new(SecurityLimits::default()).validate(&mut archive),
-            Err(SecurityError::ZipBombDetected { uncompressed_size, .. })
-                if uncompressed_size == 4 * 1024 * 1024
-        ));
-    }
-
-    #[test]
-    fn test_default_limits() {
-        let limits = SecurityLimits::default();
-        assert_eq!(limits.max_archive_size, 500 * 1024 * 1024);
-        assert_eq!(limits.max_nesting_depth, 1024);
-        assert_eq!(limits.max_entity_length, 1024 * 1024);
-        assert_eq!(limits.max_table_cells, 100_000);
-    }
-
-    #[test]
-    fn test_default_max_pages_is_unlimited() {
-        // A default that rejects real documents would be worse than the risk it
-        // mitigates (issue #1451): the ceiling only applies once a caller opts in.
-        assert_eq!(SecurityLimits::default().max_pages, None);
-    }
-
-    #[test]
-    fn test_too_many_pages_display_names_the_limit() {
-        let error = SecurityError::TooManyPages {
-            count: 4_000,
-            max: 1_000,
-        };
-        let message = error.to_string();
-        assert!(
-            message.contains("4000"),
-            "message must name the observed count: {message}"
-        );
-        assert!(
-            message.contains("1000"),
-            "message must name the configured max: {message}"
-        );
-        assert!(
-            message.contains("max_pages"),
-            "message must name the limit that was hit: {message}"
-        );
-    }
-
-    #[test]
-    fn test_string_growth_validator_basic() {
-        let mut v = StringGrowthValidator::new(100);
-        assert!(v.check_append(50).is_ok());
-        assert_eq!(v.current_size, 50);
-        assert!(v.check_append(50).is_ok());
-        assert_eq!(v.current_size, 100);
-        assert!(matches!(
-            v.check_append(1),
-            Err(SecurityError::ContentTooLarge { size: 101, max: 100 })
-        ));
-    }
-
-    #[test]
-    fn test_string_growth_validator_saturates_on_overflow() {
-        let mut v = StringGrowthValidator::new(usize::MAX - 10);
-        assert!(v.check_append(usize::MAX).is_err(), "saturating add cannot wrap");
-    }
-
-    #[test]
-    fn test_iteration_validator_basic() {
-        let mut v = IterationValidator::new(3);
-        assert!(v.check_iteration().is_ok());
-        assert!(v.check_iteration().is_ok());
-        assert!(v.check_iteration().is_ok());
-        assert!(matches!(
-            v.check_iteration(),
-            Err(SecurityError::TooManyIterations { count: 4, max: 3 })
-        ));
-    }
-
-    #[test]
-    fn test_depth_validator_push_pop() {
-        let mut v = DepthValidator::new(3);
-        assert!(v.push().is_ok());
-        assert!(v.push().is_ok());
-        assert!(v.push().is_ok());
-        assert_eq!(v.current_depth, 3);
-        assert!(matches!(
-            v.push(),
-            Err(SecurityError::NestingTooDeep { depth: 4, max: 3 })
-        ));
-        v.pop();
-        assert_eq!(v.current_depth, 3);
-    }
-
-    #[test]
-    fn test_depth_validator_pop_saturates_at_zero() {
-        let mut v = DepthValidator::new(10);
-        v.pop();
-        v.pop();
-        assert_eq!(v.current_depth, 0, "underflow is impossible");
-    }
-
-    #[test]
-    fn test_entity_validator() {
-        let v = EntityValidator::new(10);
-        assert!(v.validate("short").is_ok());
-        assert!(v.validate("0123456789").is_ok());
-        assert!(matches!(
-            v.validate("01234567890"),
-            Err(SecurityError::EntityTooLong { length: 11, max: 10 })
-        ));
-        #[cfg(any(feature = "xml", feature = "office"))]
-        {
-            assert!(v.check_attr("href", "http://x").is_ok());
-            assert!(v.check_attr("data", &"x".repeat(50)).is_err());
-        }
-    }
-
-    #[test]
-    fn test_table_validator() {
-        let mut v = TableValidator::new(10);
-        assert!(v.add_cells(5).is_ok());
-        assert_eq!(v.current_cells, 5);
-        assert!(v.add_cells(5).is_ok());
-        assert_eq!(v.current_cells, 10);
-        let error = v
-            .add_cells(1)
-            .expect_err("the eleventh cell must exceed a ten-cell budget");
-        assert!(matches!(&error, SecurityError::TooManyCells { cells: 11, max: 10 }));
-        assert_eq!(
-            error.to_string(),
-            "Table cell limit exceeded: observed 11 cells, but `security_limits.max_table_cells` is 10. \
-             If this input is trusted, raise `security_limits.max_table_cells`; otherwise reduce or split the table."
-        );
-    }
-
-    #[test]
-    fn test_security_budget_depth_uses_the_tighter_of_the_two_configured_limits() {
-        let nesting_is_tighter = SecurityLimits {
-            max_xml_depth: 1024,
-            max_nesting_depth: 5,
-            ..SecurityLimits::default()
-        };
-        assert_eq!(
-            SecurityBudget::from_limits(&nesting_is_tighter).depth.max_depth,
-            5,
-            "a tightened max_nesting_depth must not be discarded in favour of max_xml_depth"
-        );
-
-        let xml_is_tighter = SecurityLimits {
-            max_xml_depth: 3,
-            max_nesting_depth: 1024,
-            ..SecurityLimits::default()
-        };
-        assert_eq!(
-            SecurityBudget::from_limits(&xml_is_tighter).depth.max_depth,
-            3,
-            "a tightened max_xml_depth must not be discarded in favour of max_nesting_depth"
-        );
-
-        assert_eq!(
-            SecurityBudget::from_limits(&SecurityLimits::default()).depth.max_depth,
-            1024,
-            "both defaults are 1024, so the default budget is unchanged"
-        );
-    }
-
-    // `resolve_container_entry` matrix. Each case below is named after the input class
-    // from the path-traversal unification brief so the test file doubles as the
-    // executable version of that comparison table.
-
-    #[test]
-    fn parent_relative_target_in_bounds_pops_into_the_root() {
-        // "../x" against a one-level base: the ".." exactly cancels "a", landing on "x"
-        // at the container root. This is the PPTX/DOCX "spec-correct ../media/x.png" shape.
-        assert_eq!(resolve_container_entry("a", "../x"), Ok("x".to_string()));
-    }
-
-    #[test]
-    fn parent_relative_target_out_of_bounds_at_the_root_is_rejected() {
-        // Same "../x", but there is no base directory left to pop: this is a real escape.
-        assert_eq!(
-            resolve_container_entry("", "../x"),
-            Err(PathTraversalError::EscapesRoot)
-        );
-    }
-
-    #[test]
-    fn double_parent_within_a_single_level_base_escapes() {
-        // "a/../../x": one push, then two pops. The base is empty, so after the local
-        // "a" is popped there is nothing left for the second "..".
-        assert_eq!(
-            resolve_container_entry("", "a/../../x"),
-            Err(PathTraversalError::EscapesRoot)
-        );
-    }
-
-    #[test]
-    fn double_parent_within_a_two_level_base_is_in_bounds() {
-        // Same shape, but the base has enough depth ("root") to absorb both "a" and the
-        // outer "..": the whole path collapses to a container-root-relative "x".
-        assert_eq!(resolve_container_entry("root", "a/../../x"), Ok("x".to_string()));
-    }
-
-    #[test]
-    fn absolute_target_is_root_relative_and_ignores_base() {
-        // A leading "/" means "relative to the container root" (the OPC/EPUB convention),
-        // not the host filesystem -- `base` is completely bypassed.
-        assert_eq!(resolve_container_entry("word", "/abs/x"), Ok("abs/x".to_string()));
-    }
-
-    #[test]
-    fn windows_drive_letter_target_is_rejected() {
-        assert_eq!(
-            resolve_container_entry("word", "C:\\x"),
-            Err(PathTraversalError::DriveOrUncPrefix)
-        );
-    }
-
-    #[test]
-    fn unc_style_target_is_rejected() {
-        // "\\server\share\x" normalises to "//server/share/x", which is caught by the
-        // same UNC check as a literal "//..." input -- no separate UNC-specific parsing.
-        assert_eq!(
-            resolve_container_entry("word", "\\\\server\\share\\x"),
-            Err(PathTraversalError::DriveOrUncPrefix)
-        );
-    }
-
-    #[test]
-    fn backslash_traversal_is_normalised_the_same_as_forward_slash() {
-        // "a\..\..\x": backslashes are converted to "/" explicitly, so this behaves
-        // identically on every build platform instead of depending on `std::path`'s
-        // target-dependent component parsing (the drift `has_path_traversal` had).
-        assert_eq!(
-            resolve_container_entry("", "a\\..\\..\\x"),
-            Err(PathTraversalError::EscapesRoot)
-        );
-    }
-
-    #[test]
-    fn dot_segments_are_transparent_to_in_bounds_traversal() {
-        // "a/./../x": the "." is a no-op and the ".." cancels "a", leaving "x".
-        assert_eq!(resolve_container_entry("", "a/./../x"), Ok("x".to_string()));
-    }
-
-    #[test]
-    fn four_dots_is_a_literal_component_not_a_traversal_token() {
-        // "....//x": "...." is not the exact string "..", so it is pushed as an ordinary
-        // (if unusual) literal segment. The doubled slash contributes an empty component,
-        // which is dropped.
-        assert_eq!(resolve_container_entry("", "....//x"), Ok("..../x".to_string()));
-    }
-
-    #[test]
-    fn bare_dotdot_against_a_one_level_base_has_no_file_left_to_resolve() {
-        assert_eq!(resolve_container_entry("a", ".."), Err(PathTraversalError::EmptyResult));
-    }
-
-    #[test]
-    fn bare_dotdot_against_the_root_escapes() {
-        assert_eq!(resolve_container_entry("", ".."), Err(PathTraversalError::EscapesRoot));
-    }
-
-    #[test]
-    fn empty_components_are_skipped() {
-        assert_eq!(resolve_container_entry("", "a//b"), Ok("a/b".to_string()));
-    }
-
-    #[test]
-    fn trailing_dotdot_resolves_to_the_base_directory_itself() {
-        // "a/..": pushes "a" onto "root" then immediately pops it back off, landing
-        // exactly on the base -- allowed, even though the result names a directory
-        // rather than a file (the caller's `by_name` lookup will simply miss).
-        assert_eq!(resolve_container_entry("root", "a/.."), Ok("root".to_string()));
-    }
-
-    #[test]
-    fn nul_byte_is_rejected_outright() {
-        assert_eq!(
-            resolve_container_entry("word", "media/\0image1.png"),
-            Err(PathTraversalError::InvalidByte)
-        );
-    }
-
-    #[test]
-    fn percent_encoded_traversal_is_never_decoded_by_this_function() {
-        // "%2e%2e%2f" contains no literal '/' -- it is one opaque literal segment here.
-        // Decoding is the caller's job, and must happen *before* calling this function
-        // (EPUB's `resolve_path` does exactly that); decoding afterwards would let a
-        // decoded "../" slip past a boundary check that already ran.
-        assert_eq!(
-            resolve_container_entry("base", "%2e%2e%2f"),
-            Ok("base/%2e%2e%2f".to_string())
-        );
-    }
-
-    #[test]
-    fn multibyte_character_after_dotdot_is_a_literal_segment_not_a_slice_panic() {
-        // ".." followed by a 4-byte emoji is not the exact string "..", so the whole
-        // thing is pushed as a literal segment. Exact string comparison (rather than the
-        // old PPTX code's fixed-byte-offset slice) can never land mid-character.
-        assert_eq!(
-            resolve_container_entry("base", "..\u{1F600}/x"),
-            Ok("base/..\u{1F600}/x".to_string())
-        );
-    }
-
-    // DOCX-specific cases: `docx.rs` calls this with `base = "word"`. These pin the two
-    // behaviours called out in the unification plan as a deliberate change from the
-    // deleted `has_path_traversal`, which rejected every `..` unconditionally.
-
-    #[test]
-    fn docx_word_relative_target_climbs_to_the_package_root_media_directory() {
-        // The normal shape for a DOCX image whose relationship lives at the package
-        // root's "media/" directory, one level above "word/". `has_path_traversal` used
-        // to reject this outright; it is legitimate and must resolve.
-        assert_eq!(
-            resolve_container_entry("word", "../media/image1.png"),
-            Ok("media/image1.png".to_string())
-        );
-    }
-
-    #[test]
-    fn docx_word_relative_target_that_truly_escapes_the_package_still_errors() {
-        assert_eq!(
-            resolve_container_entry("word", "../../../etc/passwd"),
-            Err(PathTraversalError::EscapesRoot)
-        );
-    }
-
-    #[test]
-    fn docx_absolute_target_reroots_to_the_package_relative_name() {
-        // `has_path_traversal` allowed this (asserted deliberately at what was
-        // `security.rs:891`) and DOCX then re-rooted it by hand with `strip_prefix('/')`.
-        // The shared helper folds that re-rooting into the same call.
-        assert_eq!(
-            resolve_container_entry("word", "/media/image1.png"),
-            Ok("media/image1.png".to_string())
-        );
-    }
-
-    /// Bytes that deflate to about their own size, like a photograph.
-    #[cfg(feature = "office")]
-    fn incompressible(len: usize) -> Vec<u8> {
-        let mut state = 0x9E37_79B9u32;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "office")]
-    fn deflated_archive(members: &[(&str, Vec<u8>)]) -> zip::ZipArchive<std::io::Cursor<Vec<u8>>> {
-        use std::io::Write;
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            for (name, bytes) in members {
-                writer.start_file(*name, options).expect("start_file");
-                writer.write_all(bytes).expect("write");
-            }
-            writer.finish().expect("finish");
-        }
-        cursor.set_position(0);
-        zip::ZipArchive::new(cursor).expect("archive")
-    }
-
-    #[cfg(feature = "office")]
-    #[test]
-    fn zip_bomb_ratio_cap_ignores_small_members_and_keeps_large_ones() {
-        let validator = ZipBombValidator::new(SecurityLimits::default());
-
-        // A blank-page image that deflates past 100:1 next to a real photograph:
-        // the whole-archive ratio stays near 1:1, so only the per-member cap decides.
-        let mut small = deflated_archive(&[
-            ("blank.jpg", vec![b'A'; 200 * 1024]),
-            ("photo.jpg", incompressible(2 * 1024 * 1024)),
-        ]);
-        validator
-            .validate(&mut small)
-            .expect("a 200 KiB member past the ratio cap is not a bomb");
-
-        let mut large = deflated_archive(&[
-            ("bomb.bin", vec![b'A'; 8 * 1024 * 1024]),
-            ("photo.jpg", incompressible(2 * 1024 * 1024)),
-        ]);
-        let error = validator
-            .validate(&mut large)
-            .expect_err("an 8 MiB member past the ratio cap is rejected");
-        assert!(matches!(error, SecurityError::ZipBombDetected { .. }), "{error}");
-    }
-}
+mod tests;

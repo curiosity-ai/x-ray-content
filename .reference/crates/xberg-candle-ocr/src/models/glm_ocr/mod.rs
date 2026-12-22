@@ -34,6 +34,7 @@ pub mod connector;
 pub mod decoder;
 pub mod mtp;
 pub mod preprocess;
+mod table_loop;
 pub mod tokenizer;
 pub mod vision;
 
@@ -188,6 +189,7 @@ mod engine {
     use super::{connector::VisionConnector, decoder::Glm4Decoder, vision::CogVit};
     use super::{preprocess, tokenizer};
     use crate::error::Result;
+    use crate::models::image_processor::{DEFAULT_IMAGE_DECODE_BUDGET, decode_image_with_budget};
     use crate::{CandleOcrError, CandleOcrOutput};
 
     /// GLM-OCR inference engine. Owns the loaded model components and runs
@@ -203,6 +205,81 @@ mod engine {
         pub(crate) device: Device,
         pub(crate) dtype: DType,
         pub(crate) special: tokenizer::SpecialTokens,
+    }
+
+    /// Download and load a pinned GLM-OCR revision's config, tokenizer, and weights. Split out
+    /// of [`GlmOcrEngine::new_with_hf`] to keep that function under the workspace line-count
+    /// limit. ~keep
+    fn load_model_resources<'device>(
+        cache_dir: Option<&std::path::Path>,
+        revision: &str,
+        device: &'device Device,
+        dtype: DType,
+    ) -> Result<(GlmOcrConfig, Tokenizer, VarBuilder<'device>)> {
+        let config_file = crate::download_guard::hf_download(
+            "zai-org/GLM-OCR",
+            "config.json",
+            revision,
+            cache_dir,
+            super::GLM_OCR_CONFIG_SHA256,
+        )
+        .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to get config: {}", e)))?;
+        let config_str = std::fs::read_to_string(&config_file)
+            .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to read config: {}", e)))?;
+        let config: GlmOcrConfig = serde_json::from_str(&config_str)
+            .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Config parse error: {}", e)))?;
+
+        let tokenizer_file = crate::download_guard::hf_download(
+            "zai-org/GLM-OCR",
+            "tokenizer.json",
+            revision,
+            cache_dir,
+            super::GLM_OCR_TOKENIZER_SHA256,
+        )
+        .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to get tokenizer: {}", e)))?;
+        let tokenizer = Tokenizer::from_file(&tokenizer_file)
+            .map_err(|e| CandleOcrError::Tokenizer(format!("Tokenizer load error: {}", e)))?;
+
+        let model_file = crate::download_guard::hf_download(
+            "zai-org/GLM-OCR",
+            "model.safetensors",
+            revision,
+            cache_dir,
+            super::GLM_OCR_MODEL_SHA256,
+        )
+        .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to get model weights: {e}")))?;
+        let model_files = [model_file];
+
+        tracing::debug!("Loading GLM-OCR weights from {:?}", model_files);
+
+        #[allow(unsafe_code)]
+        let vb = if model_files.len() == 1 {
+            // SAFETY: maps the SHA-256 verified safetensors file read-only. Nothing in xberg modifies
+            // the cache file while the model is alive; a concurrent truncation by another process
+            // would fault with SIGBUS on a later read, the contract of memory-mapped weights. ~keep
+            unsafe {
+                VarBuilder::from_mmaped_safetensors(&[&model_files[0]], dtype, device)
+                    .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load safetensors: {}", e)))?
+            }
+        } else {
+            // SAFETY: same contract as the single-file branch, applied to every shard. ~keep
+            unsafe {
+                let file_refs: Vec<&std::path::Path> = model_files.iter().map(|f| f.as_path()).collect();
+                VarBuilder::from_mmaped_safetensors(&file_refs, dtype, device)
+                    .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load safetensors shards: {}", e)))?
+            }
+        };
+
+        Ok((config, tokenizer, vb))
+    }
+
+    pub(super) fn process_encoded_image<T>(
+        image_bytes: &[u8],
+        decode_budget: u64,
+        process_rgb: impl FnOnce(&image::RgbImage) -> Result<T>,
+    ) -> Result<T> {
+        let img = decode_image_with_budget(image_bytes, decode_budget, true)?.into_rgb8();
+        process_rgb(&img)
     }
 
     impl GlmOcrEngine {
@@ -245,56 +322,7 @@ mod engine {
                 )));
             }
 
-            let config_file = crate::download_guard::hf_download(
-                "zai-org/GLM-OCR",
-                "config.json",
-                revision,
-                cache_dir,
-                super::GLM_OCR_CONFIG_SHA256,
-            )
-            .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to get config: {}", e)))?;
-            let config_str = std::fs::read_to_string(&config_file)
-                .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to read config: {}", e)))?;
-            let config: GlmOcrConfig = serde_json::from_str(&config_str)
-                .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Config parse error: {}", e)))?;
-
-            let tokenizer_file = crate::download_guard::hf_download(
-                "zai-org/GLM-OCR",
-                "tokenizer.json",
-                revision,
-                cache_dir,
-                super::GLM_OCR_TOKENIZER_SHA256,
-            )
-            .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to get tokenizer: {}", e)))?;
-            let tokenizer = Tokenizer::from_file(&tokenizer_file)
-                .map_err(|e| CandleOcrError::Tokenizer(format!("Tokenizer load error: {}", e)))?;
-
-            let model_file = crate::download_guard::hf_download(
-                "zai-org/GLM-OCR",
-                "model.safetensors",
-                revision,
-                cache_dir,
-                super::GLM_OCR_MODEL_SHA256,
-            )
-            .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to get model weights: {e}")))?;
-            let model_files = [model_file];
-
-            tracing::debug!("Loading GLM-OCR weights from {:?}", model_files);
-
-            #[allow(unsafe_code)]
-            let vb = if model_files.len() == 1 {
-                unsafe {
-                    VarBuilder::from_mmaped_safetensors(&[&model_files[0]], dtype, &device)
-                        .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load safetensors: {}", e)))?
-                }
-            } else {
-                unsafe {
-                    let file_refs: Vec<&std::path::Path> = model_files.iter().map(|f| f.as_path()).collect();
-                    VarBuilder::from_mmaped_safetensors(&file_refs, dtype, &device).map_err(|e| {
-                        CandleOcrError::ModelLoadFailed(format!("Failed to load safetensors shards: {}", e))
-                    })?
-                }
-            };
+            let (config, tokenizer, vb) = load_model_resources(cache_dir, revision, &device, dtype)?;
 
             let special = tokenizer::resolve_special_tokens(&tokenizer)?;
 
@@ -312,6 +340,11 @@ mod engine {
                 vb.pp("lm_head"),
             )
             .map_err(|e| CandleOcrError::ModelLoadFailed(format!("Failed to load decoder: {}", e)))?;
+
+            // The mmap-backed `VarBuilder` borrows `device`, and every weight it holds has now
+            // been loaded into the submodules above, so release it before `device` moves into
+            // the engine below. ~keep
+            drop(vb);
 
             decoder.clear_kv_cache();
 
@@ -339,9 +372,12 @@ mod engine {
         /// Run inference over a single image with a specified task and return the recognised content.
         ///
         /// This mirrors `process_image` but uses the supplied task for prompt construction
-        /// instead of `self.task`. Useful for overriding the engine's default task per invocation.
+        /// instead of `self.task`. Encoded input, decoding and RGB conversion share a 100 MiB
+        /// budget. Image decode failures return [`CandleOcrError::Image`].
         pub fn process_image_with_task(&self, image_bytes: &[u8], task: GlmOcrTask) -> Result<CandleOcrOutput> {
-            self.process_image_inner(image_bytes, task)
+            process_encoded_image(image_bytes, DEFAULT_IMAGE_DECODE_BUDGET, |img| {
+                self.process_rgb_image_with_task(img, task, &|| false)
+            })
         }
 
         /// Run inference over a single image and return the recognised content.
@@ -357,36 +393,24 @@ mod engine {
         /// 8. Run autoregressive generation with MTP decoding
         /// 9. Decode token sequence to markdown text
         pub fn process_image(&self, image_bytes: &[u8]) -> Result<CandleOcrOutput> {
-            self.process_image_inner(image_bytes, self.task)
+            self.process_image_with_task(image_bytes, self.task)
         }
 
-        fn process_image_inner(&self, image_bytes: &[u8], task: GlmOcrTask) -> Result<CandleOcrOutput> {
-            tracing::debug!(image_size = image_bytes.len(), task = %task, "GLM-OCR: starting inference");
-            // `patch_size`/`t_patch_size` must match the vision encoder's `config.json`-derived
-            // values (the encoder rejects pixel_values whose H/W are not multiples of
-            // `patch_size`), so they are taken from the same deserialized `VisionConfig` rather
-            // than from `PreprocessConfig::default()`. The remaining fields (min/max pixel
-            // budget, CLIP mean/std) have no `config.json` counterpart and keep their defaults.
-            let preprocess_config = preprocess::PreprocessConfig {
-                patch_size: self.config.vision_config.patch_size,
-                t_patch_size: self.config.vision_config.temporal_patch_size,
-                ..preprocess::PreprocessConfig::default()
-            };
-            let (pixel_values, grid_thw) =
-                preprocess::preprocess(image_bytes, &preprocess_config, &self.device, self.dtype)?;
-            super::glm_debug_tensor("pixel_values", &pixel_values);
-
-            let grid_vec = grid_thw
-                .to_vec2::<u32>()
-                .map_err(|e| CandleOcrError::InferenceFailed(format!("Grid shape error: {}", e)))?;
-            let g = &grid_vec[0];
-            let h_patches = g[1] as usize;
-            let w_patches = g[2] as usize;
-
+        /// Run the vision encoder and connector over `pixel_values`, returning the projected
+        /// vision embeddings plus the merged patch grid `(h_merged, w_merged)` and the
+        /// resulting image-token count after spatial merge. Split out of
+        /// [`Self::process_rgb_image_with_task`] to keep that function under the workspace line-count
+        /// limit. ~keep
+        fn encode_and_project(
+            &self,
+            pixel_values: &Tensor,
+            h_patches: usize,
+            w_patches: usize,
+        ) -> Result<(Tensor, usize, usize, usize)> {
             let vision_embeds = {
                 let vision = self.vision.lock();
                 vision
-                    .forward(&pixel_values)
+                    .forward(pixel_values)
                     .map_err(|e| CandleOcrError::InferenceFailed(format!("Vision encoding: {}", e)))?
             };
             super::glm_debug_tensor("vision_embeds", &vision_embeds);
@@ -404,6 +428,19 @@ mod engine {
             let w_merged = w_patches / merge;
             let num_image_tokens_after_merge = h_merged * w_merged;
 
+            Ok((projected, h_merged, w_merged, num_image_tokens_after_merge))
+        }
+
+        /// Build the token sequence with image placeholders, embed it, and splice the
+        /// projected vision embeddings into the placeholder positions. Returns
+        /// `(input_embeds, image_tokens_start)`. Split out of [`Self::process_rgb_image_with_task`] to
+        /// keep that function under the workspace line-count limit. ~keep
+        fn build_input_embeds(
+            &self,
+            task: GlmOcrTask,
+            num_image_tokens_after_merge: usize,
+            projected: &Tensor,
+        ) -> Result<(Tensor, usize)> {
             let (input_ids, image_tokens_start) = tokenizer::build_input_ids(
                 &self.special,
                 &self.tokenizer,
@@ -426,16 +463,31 @@ mod engine {
 
             let input_embeds = Self::splice_embeddings(
                 &text_embeds,
-                &projected,
+                projected,
                 image_tokens_start,
                 num_image_tokens_after_merge,
             )?;
             super::glm_debug_tensor("text_embeds", &text_embeds);
             super::glm_debug_tensor("input_embeds", &input_embeds);
 
-            let seq_len = input_embeds
-                .dim(1)
-                .map_err(|e| CandleOcrError::InferenceFailed(format!("Seq len: {}", e)))?;
+            Ok((input_embeds, image_tokens_start))
+        }
+
+        /// Build the flattened `(3, 1, seq_len)` M-RoPE position tensor for a vision-prefixed
+        /// sequence, and the position assigned to the first decoded text token. Positions
+        /// before `image_tokens_start` and after the vision region are plain sequential
+        /// offsets; positions inside the vision region encode `(t, h, w)` via
+        /// `image_tokens_start` plus the row/column within the merged patch grid. Split out of
+        /// [`Self::process_rgb_image_with_task`] to keep that function under the workspace line-count
+        /// limit. ~keep
+        fn build_mrope_position_ids(
+            &self,
+            seq_len: usize,
+            image_tokens_start: usize,
+            num_image_tokens_after_merge: usize,
+            h_merged: usize,
+            w_merged: usize,
+        ) -> Result<(Tensor, u32)> {
             let vision_end = image_tokens_start + num_image_tokens_after_merge;
             let vision_max_offset = h_merged.max(w_merged);
             let post_vision_base = image_tokens_start + vision_max_offset;
@@ -475,6 +527,62 @@ mod engine {
 
             let next_text_pos_start = (post_vision_base + (seq_len - vision_end)) as u32;
 
+            Ok((prefill_position_ids, next_text_pos_start))
+        }
+
+        /// Run the chosen task on an RGB image decoded and budgeted by the caller.
+        ///
+        /// `should_stop` is asked before each generated token; once it returns `true` the call
+        /// fails with [`CandleOcrError::Cancelled`].
+        pub fn process_rgb_image_with_task(
+            &self,
+            img: &image::RgbImage,
+            task: GlmOcrTask,
+            should_stop: &(dyn Fn() -> bool + Sync),
+        ) -> Result<CandleOcrOutput> {
+            tracing::debug!(width = img.width(), height = img.height(), task = %task, "GLM-OCR: starting inference");
+            // `patch_size`/`t_patch_size` must match the vision encoder's `config.json`-derived
+            // values (the encoder rejects pixel_values whose H/W are not multiples of
+            // `patch_size`), so they are taken from the same deserialized `VisionConfig` rather
+            // than from `PreprocessConfig::default()`. The remaining fields (min/max pixel
+            // budget, CLIP mean/std) have no `config.json` counterpart and keep their defaults.
+            let preprocess_config = preprocess::PreprocessConfig {
+                patch_size: self.config.vision_config.patch_size,
+                t_patch_size: self.config.vision_config.temporal_patch_size,
+                ..preprocess::PreprocessConfig::default()
+            };
+            let (pixel_values, grid_thw) =
+                preprocess::preprocess_rgb(img, &preprocess_config, &self.device, self.dtype)?;
+            super::glm_debug_tensor("pixel_values", &pixel_values);
+
+            let grid_vec = grid_thw
+                .to_vec2::<u32>()
+                .map_err(|e| CandleOcrError::InferenceFailed(format!("Grid shape error: {}", e)))?;
+            let g = &grid_vec[0];
+            let h_patches = g[1] as usize;
+            let w_patches = g[2] as usize;
+
+            let (projected, h_merged, w_merged, num_image_tokens_after_merge) =
+                self.encode_and_project(&pixel_values, h_patches, w_patches)?;
+
+            let (input_embeds, image_tokens_start) =
+                self.build_input_embeds(task, num_image_tokens_after_merge, &projected)?;
+
+            let seq_len = input_embeds
+                .dim(1)
+                .map_err(|e| CandleOcrError::InferenceFailed(format!("Seq len: {}", e)))?;
+
+            let (prefill_position_ids, next_text_pos_start) = self.build_mrope_position_ids(
+                seq_len,
+                image_tokens_start,
+                num_image_tokens_after_merge,
+                h_merged,
+                w_merged,
+            )?;
+
+            let is_runaway = |ids: &[u32]| {
+                tokenizer::decode_output(&self.tokenizer, ids).is_ok_and(|text| super::table_loop::is_runaway(&text))
+            };
             let output_ids = {
                 let mut decoder = self.decoder.lock();
                 decoder.clear_kv_cache();
@@ -483,15 +591,26 @@ mod engine {
                     &mut decoder,
                     &input_embeds,
                     &prefill_position_ids,
-                    next_text_pos_start,
                     &self.config.mtp_config,
-                    self.config.max_new_tokens,
-                    &self.special.eos_token_ids,
+                    mtp::GenerationLimits {
+                        next_text_pos_start,
+                        max_new_tokens: self.config.max_new_tokens,
+                        eos_token_ids: &self.special.eos_token_ids,
+                        should_stop,
+                        is_runaway: &is_runaway,
+                    },
                 )
-                .map_err(|e| CandleOcrError::InferenceFailed(format!("Generation: {}", e)))?
+                .map_err(|e| match e {
+                    CandleOcrError::Cancelled => e,
+                    other => CandleOcrError::InferenceFailed(format!("Generation: {}", other)),
+                })?
             };
 
-            let output_text = tokenizer::decode_output(&self.tokenizer, &output_ids)?;
+            let (output_text, output_repaired) = super::table_loop::finish_output(
+                tokenizer::decode_output(&self.tokenizer, &output_ids)?,
+                &output_ids,
+                &self.special.eos_token_ids,
+            );
 
             if output_text.trim().is_empty() {
                 tracing::warn!(num_output_tokens = output_ids.len(), "GLM-OCR: output is empty");
@@ -508,6 +627,7 @@ mod engine {
                 content: output_text.clone(),
                 is_structured_markdown: Self::detect_structured_markdown(&output_text),
                 confidence: None,
+                output_repaired,
             })
         }
 
@@ -617,6 +737,137 @@ pub use engine::GlmOcrEngine;
 #[cfg(test)]
 mod tests {
     use super::engine;
+    use crate::CandleOcrError;
+    use crate::models::image_processor::DEFAULT_IMAGE_DECODE_BUDGET;
+
+    const PNG_SIDE: u32 = 16;
+    const PIXEL: image::Rgb<u8> = image::Rgb([60, 110, 190]);
+
+    pub(super) fn small_rgb_png() -> (Vec<u8>, u64) {
+        let image = image::RgbImage::from_pixel(PNG_SIDE, PNG_SIDE, PIXEL);
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let png = encoded.into_inner();
+        let encoded_bytes = u64::try_from(png.len()).unwrap();
+        let raster_bytes = u64::from(PNG_SIDE).pow(2) * u64::from(image::ColorType::Rgb8.bytes_per_pixel());
+        (png, encoded_bytes + raster_bytes - 1)
+    }
+
+    #[test]
+    fn standalone_glm_encoded_engine_checks_budget_before_inference() {
+        let (png, budget) = small_rgb_png();
+        let result = engine::process_encoded_image(&png, budget, |_| -> crate::error::Result<()> {
+            panic!("the inference continuation ran after a failed budget check")
+        });
+        let Err(CandleOcrError::Image(image::ImageError::Limits(error))) = result else {
+            panic!("valid PNG must exceed the test budget with a typed image limit");
+        };
+        assert_eq!(error.kind(), image::error::LimitErrorKind::InsufficientMemory);
+
+        let size = engine::process_encoded_image(&png, DEFAULT_IMAGE_DECODE_BUDGET, |img| {
+            assert_eq!(*img.get_pixel(0, 0), PIXEL);
+            Ok(img.dimensions())
+        })
+        .unwrap();
+        assert_eq!(size, (PNG_SIDE, PNG_SIDE));
+    }
+
+    pub(super) fn assert_uses_default_image_budget<T>(run: impl FnOnce() -> crate::error::Result<T>) {
+        use crate::models::image_processor::decode_probe;
+
+        let (result, dispatch) = decode_probe::intercept(run);
+        assert_eq!(dispatch, Some((104_857_600, true)));
+        let Err(CandleOcrError::Image(image::ImageError::Limits(error))) = result else {
+            panic!("the public entry point must return the decoder's typed refusal");
+        };
+        assert_eq!(error.kind(), image::error::LimitErrorKind::InsufficientMemory);
+    }
+
+    #[test]
+    fn standalone_glm_public_encoded_task_uses_the_default_decode_budget() {
+        let (png, _) = small_rgb_png();
+        let engine = cpu_engine_with_zero_weights();
+        assert_uses_default_image_budget(|| engine.process_image_with_task(&png, super::GlmOcrTask::Table));
+    }
+
+    fn cpu_engine_with_zero_weights() -> super::GlmOcrEngine {
+        use std::sync::Arc;
+
+        use candle_core::{DType, Device};
+        use candle_nn::VarBuilder;
+        use parking_lot::Mutex;
+        use tokenizers::{Tokenizer, models::bpe::BPE};
+
+        use super::{GlmOcrConfig, GlmOcrEngine, GlmOcrTask, connector, decoder, tokenizer, vision};
+
+        const WIDTH: usize = 8;
+        let device = Device::Cpu;
+        let weights = VarBuilder::zeros(DType::F32, &device);
+        let config = GlmOcrConfig {
+            vision_config: vision::VisionConfig {
+                hidden_size: WIDTH,
+                out_hidden_size: WIDTH,
+                intermediate_size: WIDTH,
+                num_attention_heads: 1,
+                num_hidden_layers: 0,
+                ..Default::default()
+            },
+            text_config: decoder::DecoderConfig {
+                hidden_size: WIDTH,
+                intermediate_size: WIDTH,
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
+                num_hidden_layers: 0,
+                vocab_size: WIDTH,
+                max_position_embeddings: WIDTH,
+                head_dim: WIDTH,
+                rope_parameters: decoder::RopeParameters {
+                    mrope_section: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            connector_config: connector::ConnectorConfig {
+                vision_hidden_size: WIDTH,
+                text_hidden_size: WIDTH,
+                merger_intermediate_size: WIDTH,
+                spatial_merge_size: 2,
+            },
+            mtp_config: Default::default(),
+            max_new_tokens: 0,
+            image_token_id: 3,
+            image_start_token_id: 1,
+            image_end_token_id: 2,
+        };
+        let vision = vision::CogVit::new(&config.vision_config, weights.clone(), device.clone()).unwrap();
+        let connector = connector::VisionConnector::new(&config.connector_config, weights.clone()).unwrap();
+        let decoder = decoder::Glm4Decoder::new(&config.text_config, weights.clone(), weights).unwrap();
+        GlmOcrEngine {
+            vision: Arc::new(Mutex::new(vision)),
+            connector: Arc::new(Mutex::new(connector)),
+            decoder: Arc::new(Mutex::new(decoder)),
+            tokenizer: Tokenizer::new(BPE::default()),
+            config,
+            task: GlmOcrTask::Ocr,
+            device,
+            dtype: DType::F32,
+            special: tokenizer::SpecialTokens {
+                eos: 0,
+                eos_token_ids: vec![0],
+                image_start: 1,
+                image_end: 2,
+                image_token: 3,
+            },
+        }
+    }
+
+    #[test]
+    fn standalone_glm_default_decode_budget_is_100_mib() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(DEFAULT_IMAGE_DECODE_BUDGET, 100 * MIB);
+    }
 
     #[test]
     fn detect_structured_markdown_recognises_table() {

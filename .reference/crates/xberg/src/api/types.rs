@@ -143,6 +143,7 @@ pub struct HealthResponse {
     pub version: String,
     /// Plugin status (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub plugins: Option<PluginStatus>,
 }
 
@@ -195,6 +196,15 @@ pub struct ApiState {
     /// In-memory job store for async extraction polling.
     #[cfg(feature = "api")]
     pub job_store: Arc<super::jobs::JobStore>,
+    /// Fallback timeout, in seconds, applied to a `POST /extract-async` job whose effective
+    /// config does not pin down `extraction_timeout_secs` — copied from
+    /// `ServerConfig::job_timeout_secs` when the router is built. A per-request
+    /// `extraction_timeout_secs: Some(n)` always overrides this value; an explicit
+    /// `extraction_timeout_secs: null` still falls back to it (see
+    /// `ServerConfig::job_timeout_secs` for why an explicit `null` is deliberately not
+    /// "unbounded").
+    #[cfg(feature = "api")]
+    pub job_timeout_secs: u64,
     /// Prometheus registry backing `GET /metrics`.
     ///
     /// Installed by [`crate::telemetry::init_prometheus`] as the global OTel meter
@@ -256,8 +266,9 @@ pub type JobStatusResponse = JobStatus;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
 pub struct CacheStatsResponse {
-    /// Cache directory path
-    #[cfg_attr(feature = "api", schema(example = "/tmp/xberg-cache"))]
+    /// Cache directory path. The server leaves it empty and omits it from `GET /cache/stats`
+    /// so clients do not learn its filesystem layout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub directory: String,
     /// Total number of cache files
     pub total_files: usize,
@@ -278,8 +289,9 @@ pub struct CacheStatsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
 pub struct CacheClearResponse {
-    /// Xberg-managed cache directory path
-    #[cfg_attr(feature = "api", schema(example = "/tmp/xberg-cache"))]
+    /// Xberg-managed cache directory path. The server leaves it empty and omits it from
+    /// `DELETE /cache/clear` so clients do not learn its filesystem layout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub directory: String,
     /// Number of files removed
     pub removed_files: usize,
@@ -368,10 +380,11 @@ pub struct WarmRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
 pub struct WarmResponse {
-    /// Xberg-managed cache directory used.
+    /// Xberg-managed cache directory used. The server leaves it empty and omits it from
+    /// `POST /cache/warm` so clients do not learn its filesystem layout.
     ///
-    /// Hugging Face artifacts remain in the standard HF cache, and their
-    /// resolved paths are included in `downloaded`.
+    /// Hugging Face artifacts remain in the standard HF cache.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cache_dir: String,
     /// Models that were downloaded
     pub downloaded: Vec<String>,
@@ -402,9 +415,32 @@ pub struct OpenWebDocumentMetadata {
     pub source: String,
 }
 
+/// Docling-compatible task status response.
+///
+/// Returned by `POST /v1/convert/file/async` and `GET /v1/status/poll/{task_id}`.
+#[cfg_attr(alef, alef(skip))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+pub struct DoclingTaskStatusResponse {
+    /// Task identifier used to poll status and fetch the result
+    pub task_id: String,
+    /// Task kind, matching docling-serve's `convert` task type
+    #[cfg_attr(feature = "api", schema(example = "convert"))]
+    pub task_type: String,
+    /// Task status: `pending`, `started`, `success` or `failure`
+    #[cfg_attr(feature = "api", schema(example = "pending"))]
+    pub task_status: String,
+    /// Queue position while the task waits for an execution slot
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_position: Option<u64>,
+    /// Failure message when `task_status` is `failure`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
 /// OpenWebUI "Docling" engine response format.
 ///
-/// Returned by `POST /v1/convert/file` for docling-serve compatibility.
+/// Returned by `POST /v1/convert/file` and `GET /v1/result/{task_id}` for docling-serve compatibility.
 #[cfg_attr(alef, alef(skip))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
@@ -414,6 +450,19 @@ pub struct DoclingCompatResponse {
     /// Processing status
     #[cfg_attr(feature = "api", schema(example = "success"))]
     pub status: String,
+    /// Errors reported when `status` is `failure`; omitted on success
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<DoclingCompatError>,
+}
+
+/// A failure reported in a docling-serve-compatible response.
+#[cfg_attr(alef, alef(skip))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+pub struct DoclingCompatError {
+    /// Human-readable failure message
+    #[cfg_attr(feature = "api", schema(example = "conversion failed"))]
+    pub error_message: String,
 }
 
 /// Document content in the docling-serve response format.

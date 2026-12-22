@@ -43,8 +43,10 @@
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)] // ~keep: test/bench binaries print by design; org logging policy exempts tests
 #![cfg(feature = "pdf")]
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use xberg::core::config::ExtractInput;
 use xberg::{ExtractionConfig, extract};
 
@@ -70,22 +72,13 @@ const SCRAMBLED_PHRASE: &str = "LEVEL OIL ENGINE";
 /// What a correct assembly produces. Confirmed independently by poppler and MuPDF.
 const REPAIRED_PHRASE: &str = "ENGINE OIL LEVEL";
 
-/// The same three words as `xberg_native_pdf` actually emits them on an **upright** run: glued.
+/// The same three words as `xberg_native_pdf` emits them on an **upright** run: apart.
 ///
-/// `xberg_native_pdf` drops inter-word spaces on the upright path — it merges adjacent upright
-/// spans and concatenates their text verbatim, inserting nothing between them. Still
-/// present at 0.3.77 (upstream #847; it affects 44 of the 157 corpus documents). Probed
-/// against this exact fixture: `1 0 0 1` yields a single span `"LEVELOILENGINE"`.
-///
-/// The *rotated* path is the one that inserts gap-derived spaces, which is why a repaired
-/// rotated run below reads better-separated than ordinary upright body text — an artefact
-/// of the upstream asymmetry, not of this repair.
-///
-/// Pinned here as the pre-change baseline. These tests exist to prove the rotation repair
-/// does not disturb upright text, so the honest reference is what upright extraction
-/// really produces, not an idealised string it has never produced. When upstream #847
-/// lands, this constant goes red — which is the signal we want.
-const UPRIGHT_PHRASE_AS_ENGINE_EMITS_IT: &str = "ENGINEOILLEVEL";
+/// The fixture places each word with its own `Tm`, with a gap after the previous word. The
+/// upright path ends a run at a word gap (#3992), so the words come out as poppler and MuPDF
+/// read them. These tests exist to prove the rotation repair does not disturb upright
+/// text, so the reference is what upright extraction really produces. ~keep
+const UPRIGHT_PHRASE_AS_ENGINE_EMITS_IT: &str = "ENGINE OIL LEVEL";
 
 /// One `Tm` + `Tj` pair: place `word` at (`x`, `y`) under the given text matrix.
 fn show_text(matrix: &str, x: u32, y: u32, word: &str) -> String {
@@ -246,10 +239,12 @@ fn repo_root() -> PathBuf {
 }
 
 /// Corpus fixtures these tests read. Bucket-fetched, absent from a bare checkout.
-const CORPUS_FIXTURES: [&str; 3] = [
+const CORPUS_FIXTURES: [&str; 5] = [
     "test_documents/pdf/tatr.pdf",
     "test_documents/pdf/2026-13845.pdf",
     "test_documents/pdf/pdfa_018.pdf",
+    "test_documents/pdf/pdfa_035.pdf",
+    "test_documents/ground_truth/pdf/pdfa_035.txt",
 ];
 
 /// Resolve a corpus fixture, or `None` with an explanatory skip note.
@@ -412,9 +407,9 @@ async fn upright_run_beside_a_rotated_run_keeps_its_own_order() {
         "the rotated run on a mixed page must still read {REPAIRED_PHRASE:?}; text was {text:?}"
     );
     // Contiguous, in order, and untouched by the rotated frame beside it. Glued rather
-    // than space-separated because that is what the upright path emits (see
-    // `UPRIGHT_PHRASE_AS_ENGINE_EMITS_IT`); what this pins is that the repair neither
-    // reordered it nor dragged any of its words into the rotated run.
+    // than space-separated because that is what the upright path emits for this run;
+    // what this pins is that the repair neither reordered it nor dragged any of its
+    // words into the rotated run.
     assert!(
         text.contains("ALPHABETAGAMMA"),
         "the upright run on a mixed page must stay contiguous and in its own order; text was {text:?}"
@@ -461,11 +456,9 @@ async fn unrotated_page_text_is_exactly_the_expected_words() {
     assert_eq!(
         text, UPRIGHT_PHRASE_AS_ENGINE_EMITS_IT,
         "an upright page whose words are already in reading order must extract exactly as \
-         it did before the rotation repair — {UPRIGHT_PHRASE_AS_ENGINE_EMITS_IT:?}, glued \
-         by upstream #847 — and nothing else. Any drift here invalidates the ~173 calibrated \
-         thresholds in pdf_markdown_regression.rs. Reading {REPAIRED_PHRASE:?} instead is not \
-         a failure of this crate: it means upstream fixed the inter-word spacing and this \
-         baseline needs re-pinning."
+         it did before the rotation repair — {UPRIGHT_PHRASE_AS_ENGINE_EMITS_IT:?} — and \
+         nothing else. Any drift here invalidates the ~173 calibrated thresholds in \
+         pdf_markdown_regression.rs."
     );
 }
 
@@ -509,6 +502,47 @@ async fn unrotated_corpus_document_keeps_its_tokens_in_document_order() {
     assert_words_in_order(&text, &ORDERED_TOKENS, "unrotated corpus document pdfa_018.pdf");
 }
 
+fn distinct_words_of_at_least_three_codepoints(text: &str) -> HashSet<String> {
+    text.split(|character: char| !character.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 3)
+        .map(|word| word.to_lowercase())
+        .collect()
+}
+
+#[tokio::test]
+async fn mixed_rotation_report_preserves_every_reference_word() {
+    let Some(source) = corpus_fixture("test_documents/pdf/pdfa_035.pdf") else {
+        return;
+    };
+    let Some(reference) = corpus_fixture("test_documents/ground_truth/pdf/pdfa_035.txt") else {
+        return;
+    };
+    let source_bytes = std::fs::read(&source).expect("read opaque source dc6af85356");
+    let reference_bytes = std::fs::read(&reference).expect("read opaque reference dc6af85356");
+    assert_eq!(
+        hex::encode(Sha256::digest(&source_bytes)),
+        "cce42737cb1efbf321fa25074ce78bd1804587a446e84f26ddd52bbdf157e723"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(&reference_bytes)),
+        "39e5282095ea6dbefbce56f3370bcabed619c2defd6860cf573f82bcb4f20863"
+    );
+
+    let extracted = extract_corpus_text(&source).await;
+    let reference = String::from_utf8(reference_bytes).expect("reference must be UTF-8");
+    let expected = distinct_words_of_at_least_three_codepoints(&reference);
+    let actual = distinct_words_of_at_least_three_codepoints(&extracted);
+    let recovered = expected.intersection(&actual).count();
+
+    assert_eq!(expected.len(), 52, "ground-truth token count drifted");
+    assert_eq!(
+        recovered,
+        expected.len(),
+        "opaque case dc6af85356 must preserve every reference word; missing: {:?}",
+        expected.difference(&actual).collect::<Vec<_>>()
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // Real-world rotated runs (non-regression)
 // ═══════════════════════════════════════════════════════════════════
@@ -543,7 +577,26 @@ async fn every_rotated_side_stamp_in_a_real_document_stays_intact() {
     let Some(path) = corpus_fixture("test_documents/pdf/2026-13845.pdf") else {
         return;
     };
-    let text = normalize_whitespace(&extract_corpus_text(&path).await);
+    // This document's side stamps are white text over unpainted page area, so the default
+    // hidden-text policy drops them before the repair sees them (see `drop_unpainted_invisible_text`).
+    // The stamp is still real rotated content, so keep white text on this read: the assertion below
+    // is about the repair leaving every copy intact, not about the paint policy. ~keep
+    let config: ExtractionConfig = serde_json::from_value(serde_json::json!({
+        "use_cache": false,
+        "pdf_options": {"keep_white_text": true},
+    }))
+    .expect("a default config that keeps white text");
+    let input = ExtractInput::from_uri(path.to_string_lossy());
+    let result = extract(input, &config)
+        .await
+        .expect("extraction of 2026-13845.pdf must succeed");
+    let text = normalize_whitespace(
+        &result
+            .results
+            .first()
+            .expect("one input must yield exactly one result")
+            .content,
+    );
 
     const STAMP_PHRASE: &str = "lotter on DSK8BHNXB4PROD with PROPOSALS1";
     const STAMP_UNIQUE_TOKEN: &str = "DSK8BHNXB4PROD";

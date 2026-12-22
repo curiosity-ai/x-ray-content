@@ -4,7 +4,7 @@ package main
 import (
 	"log"
 
-	"github.com/xberg-io/xberg/packages/go"
+	"github.com/xberg-io/xberg/packages/go/v2"
 )
 
 type pdfOnlyProcessor struct{}
@@ -27,7 +27,7 @@ func (processor *pdfOnlyProcessor) EstimatedDurationMs(_ xberg.ExtractedDocument
 	return 1
 }
 func (processor *pdfOnlyProcessor) Process(
-	result xberg.ExtractedDocument,
+	result *xberg.ExtractedDocument,
 	_ xberg.ExtractionConfig,
 ) error {
 	log.Printf("Processing PDF with %d tables", len(result.Tables))

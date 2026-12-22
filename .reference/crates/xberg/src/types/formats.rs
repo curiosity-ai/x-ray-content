@@ -40,6 +40,24 @@ where
     }
 }
 
+/// Deserialize `thresholding_method`: an integer (`0`-`2`), or the legacy `bool` a pre-GH#1784
+/// config may send (`false` -> `0` Otsu, `true` -> `1` LeptonicaOtsu, its old "adaptive" doc).
+fn deserialize_thresholding_method<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Bool(false) => Ok(0),
+        serde_json::Value::Bool(true) => Ok(1),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| Error::custom("thresholding_method must be an integer (0-2)")),
+        _ => Err(Error::custom("thresholding_method must be an integer (0-2) or a bool")),
+    }
+}
+
 /// Excel workbook representation.
 ///
 /// Contains all sheets from an Excel file (.xlsx, .xls, etc.) with
@@ -287,6 +305,95 @@ pub struct EmailAttachment {
     pub data: Option<Bytes>,
 }
 
+/// Source raster for raw OCR performed after the native workspace downscale.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(alef, alef(skip))]
+pub(crate) struct RawOcrSourceFrame {
+    pub(crate) dimensions: (u32, u32),
+}
+
+/// Private receipt for one fresh hOCR realization. It never crosses a cache or public wire.
+#[derive(Debug, Clone)]
+#[cfg_attr(alef, alef(skip))]
+#[cfg_attr(
+    not(any(feature = "ocr", all(feature = "pdf", feature = "ocr-pipeline"))),
+    allow(dead_code)
+)]
+pub(crate) struct RetainedHocrRead {
+    pub(crate) transcript: String,
+    pub(crate) dimensions: (u32, u32),
+    pub(crate) occurrences: Vec<RetainedHocrOccurrence>,
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) inline_page: Option<RetainedHocrProjection>,
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) plain_document: Option<RetainedHocrProjection>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(alef, alef(skip))]
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+pub(crate) struct RetainedHocrProjection {
+    pub(crate) text: String,
+    pub(crate) ranges: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(alef, alef(skip))]
+#[cfg_attr(
+    not(any(feature = "ocr", all(feature = "pdf", feature = "ocr-pipeline"))),
+    allow(dead_code)
+)]
+pub(crate) struct RetainedHocrOccurrence {
+    pub(crate) id: usize,
+    pub(crate) element: super::internal::InternalElementId,
+    pub(crate) element_bytes: std::ops::Range<usize>,
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) owner_bytes: std::ops::Range<usize>,
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) owner_bounds: Option<super::extraction::BoundingBox>,
+    pub(crate) transcript_bytes: std::ops::Range<usize>,
+    pub(crate) bounds: [u32; 4],
+}
+
+#[cfg(any(feature = "ocr", all(feature = "pdf", feature = "ocr-pipeline")))]
+impl RetainedHocrRead {
+    pub(crate) fn matches(
+        &self,
+        transcript: &str,
+        dimensions: (u32, u32),
+        document: &super::internal::InternalDocument,
+    ) -> bool {
+        if self.transcript != transcript
+            || dimensions != self.dimensions
+            || self.occurrences.is_empty()
+            || document.elements.len() > 1024
+        {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::new();
+        self.occurrences.iter().all(|receipt| {
+            let [left, top, right, bottom] = receipt.bounds;
+            let Some(text) = transcript.get(receipt.transcript_bytes.clone()) else {
+                return false;
+            };
+            if text.is_empty()
+                || left >= right
+                || top >= bottom
+                || right > dimensions.0
+                || bottom > dimensions.1
+                || !ids.insert(receipt.id)
+            {
+                return false;
+            }
+            let mut owners = document.elements.iter().filter(|element| element.id == receipt.element);
+            owners
+                .next()
+                .is_some_and(|element| element.text.get(receipt.element_bytes.clone()) == Some(text))
+                && owners.next().is_none()
+        })
+    }
+}
+
 /// OCR extraction result.
 ///
 /// Result of performing OCR on an image or scanned document,
@@ -312,6 +419,14 @@ pub struct OcrExtractionResult {
     #[allow(dead_code)]
     #[cfg_attr(alef, alef(skip))]
     pub(crate) internal_document: Option<super::internal::InternalDocument>,
+    #[serde(skip)]
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) raw_ocr_source_frame: Option<RawOcrSourceFrame>,
+    #[serde(skip)]
+    #[cfg_attr(alef, alef(skip))]
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) retained_hocr_read: Option<RetainedHocrRead>,
 }
 
 impl OcrExtractionResult {
@@ -331,6 +446,8 @@ impl OcrExtractionResult {
             tables,
             ocr_elements,
             internal_document: None,
+            raw_ocr_source_frame: None,
+            retained_hocr_read: None,
         }
     }
 }
@@ -375,6 +492,25 @@ pub struct OcrTableBoundingBox {
 #[serde(default, deny_unknown_fields)]
 pub struct ImagePreprocessingConfig {
     /// Target DPI for the image (300 is standard, 600 for small text).
+    ///
+    /// Forced whole-document PDF OCR with the registered built-in Tesseract backend renders
+    /// native page content at this density before normalization when a preprocessing block
+    /// is configured and this value exceeds 150. This includes the synthesized classical
+    /// pipeline and a block that only sets another option: omitted `target_dpi` defaults to 300.
+    /// Without a preprocessing block, the default PDF render remains 150 DPI.
+    ///
+    /// Precedence, highest first: an `images` block that sets any of `target_dpi`, `min_dpi`,
+    /// `max_dpi`, `max_image_dimension` or `auto_adjust_dpi`, even to its default value; the
+    /// detected full-page scan density; this value. An `images` block that sets none of them
+    /// leaves the render alone.
+    /// Selected-page OCR, prepared rasters, custom backends, explicit OCR pipelines and VLM
+    /// fallback retain their source-render policy. Mixed native-and-OCR routes likewise keep
+    /// the source render while layout detection is active or a hidden text layer is being
+    /// probed. Existing raster memory and dimension limits can cap both rendering and
+    /// normalization; increasing this value cannot recover detail from a supplied raster. Set
+    /// `images.target_dpi` on
+    /// [`ExtractionConfig`](crate::core::config::ExtractionConfig) to configure PDF rendering
+    /// independently of preprocessing.
     pub target_dpi: i32,
 
     /// Auto-detect and correct image rotation.
@@ -396,6 +532,34 @@ pub struct ImagePreprocessingConfig {
 
     /// Invert colors (white text on black → black on white).
     pub invert_colors: bool,
+
+    /// Normalize shaded table rows (e.g. a subtotal row on a light or dark fill) before
+    /// binarization, so each shaded band is stretched to its own dark-text-on-white
+    /// polarity instead of being lost to a single whole-page threshold (GH#1785).
+    ///
+    /// This is a per-band step, not a replacement for `binarization_method`: no single
+    /// whole-page method recovers every fill color, and the per-band step itself can
+    /// regress a row style it does not fully model (e.g. a mid-grey fill with white
+    /// text), so it defaults to `false` rather than being enabled unconditionally.
+    ///
+    /// Has no effect when `binarization_method` is `"none"` or `"off"` **and** `contrast_enhance`
+    /// is `true`: that path re-reads the original image to apply background normalization and
+    /// sharpening, discarding the per-band result. A `WARN` is emitted when the option is
+    /// requested in that combination (GH#1837).
+    pub normalize_shaded_rows: bool,
+
+    /// Leave rasters whose source resolution is below `target_dpi` at their own resolution instead
+    /// of upscaling them.
+    ///
+    /// The built-in Tesseract preprocessing path normally resamples a lower-density raster up to
+    /// `target_dpi`; this option keeps its pixels unresampled and reports the real source
+    /// resolution to Tesseract. Rasters already above `target_dpi` and the
+    /// `max_image_dimension` clamp are still resized as before.
+    ///
+    /// Skipping the upscale trades accuracy on low-density input for speed and memory. On a
+    /// 96 DPI scanned page, skipping the upscale raised character error rate from 1.16% to 2.56%
+    /// (issue #3791). Defaults to `false`.
+    pub skip_upscale: bool,
 }
 
 impl Default for ImagePreprocessingConfig {
@@ -408,6 +572,8 @@ impl Default for ImagePreprocessingConfig {
             contrast_enhance: false,
             binarization_method: "otsu".to_string(),
             invert_colors: false,
+            normalize_shaded_rows: false,
+            skip_upscale: false,
         }
     }
 }
@@ -457,6 +623,12 @@ pub struct TesseractConfig {
     /// it would with no `TesseractConfig` at all — see issue #1573. Setting any other
     /// field on this struct no longer changes that behaviour.
     ///
+    /// A rendered PDF page (`force_ocr` / `force_ocr_pages` / scanned-page OCR) that is one
+    /// full-page scan gets the same whole-image PSM as standalone image OCR of that raster
+    /// (11, or 5 for a vertical language), so the scan needs no explicit `psm` (GH#1786). A
+    /// page that is not a scan, such as forced OCR of a vector page, keeps the engine's
+    /// automatic-layout PSM (3).
+    ///
     /// Common explicit values:
     /// - 3: Fully automatic page segmentation (native engine default)
     /// - 6: Assume a single uniform block of text (WASM engine default — avoids
@@ -486,6 +658,8 @@ pub struct TesseractConfig {
     /// Controls how images are preprocessed before OCR. Can significantly
     /// improve quality for scanned documents or low-quality images.
     #[serde(skip_serializing_if = "Option::is_none")]
+    // A bare `default` suppresses the `null` the container's serde default would advertise. ~keep
+    #[cfg_attr(feature = "api", schema(nullable = false, default))]
     pub preprocessing: Option<ImagePreprocessingConfig>,
 
     /// Enable automatic table detection and reconstruction
@@ -534,8 +708,14 @@ pub struct TesseractConfig {
     /// Variable-width space detection
     pub textord_space_size_is_variable: bool,
 
-    /// Use adaptive thresholding method
-    pub thresholding_method: bool,
+    /// Tesseract image-binarization method (0-2): 0 = Otsu (default), 1 = LeptonicaOtsu,
+    /// 2 = Sauvola. Sent to Tesseract's integer `thresholding_method` engine variable.
+    ///
+    /// GH#1784: used to be a `bool` sent as `"true"`/`"false"`, silently ignored by
+    /// Tesseract's integer parser. A config for the old field still deserializes: `false` ->
+    /// `0` (Otsu, the prior no-op), `true` -> `1` (LeptonicaOtsu, the old "adaptive" doc).
+    #[serde(deserialize_with = "deserialize_thresholding_method")]
+    pub thresholding_method: i32,
 }
 
 impl Default for TesseractConfig {
@@ -563,7 +743,7 @@ impl Default for TesseractConfig {
             tessedit_char_blacklist: String::new(),
             tessedit_use_primary_params_model: true,
             textord_space_size_is_variable: true,
-            thresholding_method: false,
+            thresholding_method: 0,
         }
     }
 }
@@ -730,6 +910,8 @@ pub struct ImageDpiConfig {
     pub min_dpi: i32,
     /// Maximum DPI threshold
     pub max_dpi: i32,
+    /// Never upscale a raster below `target_dpi`; keep it at its source resolution.
+    pub skip_upscale: bool,
 }
 
 impl Default for ImageDpiConfig {
@@ -740,212 +922,29 @@ impl Default for ImageDpiConfig {
             auto_adjust_dpi: true,
             min_dpi: 72,
             max_dpi: 600,
+            skip_upscale: false,
+        }
+    }
+}
+
+/// Build the internal DPI/dimension config from the public,
+/// user-facing `ImageExtractionConfig` (issue #209: `target_dpi`, `max_image_dimension`,
+/// `auto_adjust_dpi`, `min_dpi`, and `max_dpi` were parsed into `ImageExtractionConfig`
+/// but never read anywhere — every caller defaulted this struct instead of building it
+/// from the extraction config).
+impl From<&crate::core::config::ImageExtractionConfig> for ImageDpiConfig {
+    fn from(config: &crate::core::config::ImageExtractionConfig) -> Self {
+        let defaults = Self::default();
+        Self {
+            target_dpi: config.target_dpi.unwrap_or(defaults.target_dpi),
+            max_image_dimension: config.max_image_dimension.unwrap_or(defaults.max_image_dimension),
+            auto_adjust_dpi: config.auto_adjust_dpi.unwrap_or(defaults.auto_adjust_dpi),
+            min_dpi: config.min_dpi.unwrap_or(defaults.min_dpi),
+            max_dpi: config.max_dpi.unwrap_or(defaults.max_dpi),
+            skip_upscale: false,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[cfg(feature = "api")]
-    fn assert_named_object_schema<T: utoipa::PartialSchema>(expected: serde_json::Value) {
-        let schema = serde_json::to_value(T::schema()).expect("schema must serialize");
-        assert_eq!(schema, expected);
-    }
-
-    #[cfg(feature = "api")]
-    #[test]
-    fn should_describe_binding_dtos_as_named_object_schemas() {
-        assert_named_object_schema::<PresentationHyperlink>(json!({
-            "type": "object",
-            "required": ["url", "label"],
-            "properties": {
-                "url": {"type": "string"},
-                "label": {"type": ["string", "null"]}
-            }
-        }));
-        assert_named_object_schema::<PixelDimensions>(json!({
-            "type": "object",
-            "required": ["width", "height"],
-            "properties": {
-                "width": {"type": "integer"},
-                "height": {"type": "integer"}
-            }
-        }));
-        assert_named_object_schema::<ImageDpi>(json!({
-            "type": "object",
-            "required": ["horizontal", "vertical"],
-            "properties": {
-                "horizontal": {"type": "number"},
-                "vertical": {"type": "number"}
-            }
-        }));
-    }
-
-    #[test]
-    fn should_serialize_presentation_hyperlink_as_named_object() {
-        let legacy = json!(["https://xberg.io", "Xberg"]);
-        let named_json = json!({"url": "https://xberg.io", "label": "Xberg"});
-        let hyperlink: PresentationHyperlink =
-            serde_json::from_value(legacy).expect("legacy hyperlink must deserialize");
-        let named: PresentationHyperlink =
-            serde_json::from_value(named_json.clone()).expect("named hyperlink must deserialize");
-
-        assert_eq!(hyperlink.url, "https://xberg.io");
-        assert_eq!(hyperlink.label.as_deref(), Some("Xberg"));
-        assert_eq!(named, hyperlink);
-        assert_eq!(
-            serde_json::to_value(hyperlink).expect("hyperlink must serialize"),
-            named_json
-        );
-        assert_eq!(
-            serde_json::to_value(named).expect("named hyperlink must serialize"),
-            named_json
-        );
-    }
-
-    #[test]
-    fn should_serialize_missing_hyperlink_label_as_named_null() {
-        let legacy = json!(["https://xberg.io", null]);
-        let named_json = json!({"url": "https://xberg.io", "label": null});
-        let positional: PresentationHyperlink =
-            serde_json::from_value(legacy).expect("legacy null label must deserialize");
-        let named: PresentationHyperlink =
-            serde_json::from_value(json!({"url": "https://xberg.io"})).expect("omitted named label must deserialize");
-
-        assert_eq!(named, positional);
-        assert_eq!(
-            serde_json::to_value(positional).expect("hyperlink must serialize"),
-            named_json
-        );
-        assert_eq!(
-            serde_json::to_value(named).expect("named hyperlink must serialize"),
-            named_json
-        );
-    }
-
-    #[test]
-    fn should_still_accept_legacy_positional_array_for_pixel_dimensions() {
-        let dimensions: PixelDimensions =
-            serde_json::from_str("[1200, 800]").expect("legacy pixel dimensions must deserialize");
-
-        assert_eq!(
-            dimensions,
-            PixelDimensions {
-                width: 1200,
-                height: 800
-            }
-        );
-    }
-
-    #[test]
-    fn should_still_accept_legacy_positional_array_for_image_dpi() {
-        let dpi: ImageDpi = serde_json::from_str("[72.0, 96.0]").expect("legacy image DPI must deserialize");
-
-        assert_eq!(
-            dpi,
-            ImageDpi {
-                horizontal: 72.0,
-                vertical: 96.0
-            }
-        );
-    }
-
-    #[test]
-    fn should_serialize_preprocessing_metadata_with_named_nested_types() {
-        let legacy = json!({
-            "original_dimensions": [1200, 800],
-            "original_dpi": [72.0, 96.0],
-            "target_dpi": 300,
-            "scale_factor": 2.0,
-            "auto_adjusted": true,
-            "final_dpi": 288,
-            "new_dimensions": [2400, 1600],
-            "resample_method": "LANCZOS3",
-            "dimension_clamped": false,
-            "calculated_dpi": 288,
-            "skipped_resize": false,
-            "resize_error": null
-        });
-        let named = json!({
-            "original_dimensions": {"width": 1200, "height": 800},
-            "original_dpi": {"horizontal": 72.0, "vertical": 96.0},
-            "target_dpi": 300,
-            "scale_factor": 2.0,
-            "auto_adjusted": true,
-            "final_dpi": 288,
-            "new_dimensions": {"width": 2400, "height": 1600},
-            "resample_method": "LANCZOS3",
-            "dimension_clamped": false,
-            "calculated_dpi": 288,
-            "skipped_resize": false,
-            "resize_error": null
-        });
-        let metadata: ImagePreprocessingMetadata =
-            serde_json::from_value(legacy).expect("legacy preprocessing metadata must deserialize");
-        let named_dimensions: PixelDimensions = serde_json::from_value(json!({"width": 1200, "height": 800}))
-            .expect("named pixel dimensions must deserialize");
-        let named_dpi: ImageDpi = serde_json::from_value(json!({"horizontal": 72.0, "vertical": 96.0}))
-            .expect("named image DPI must deserialize");
-
-        assert_eq!(
-            metadata.original_dimensions,
-            PixelDimensions {
-                width: 1200,
-                height: 800
-            }
-        );
-        assert_eq!(
-            metadata.original_dpi,
-            ImageDpi {
-                horizontal: 72.0,
-                vertical: 96.0
-            }
-        );
-        assert_eq!(
-            metadata.new_dimensions,
-            Some(PixelDimensions {
-                width: 2400,
-                height: 1600
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(metadata).expect("preprocessing metadata must serialize"),
-            named
-        );
-        assert_eq!(
-            serde_json::to_value(named_dimensions).expect("named pixel dimensions must serialize"),
-            json!({"width": 1200, "height": 800})
-        );
-        assert_eq!(
-            serde_json::to_value(named_dpi).expect("named image DPI must serialize"),
-            json!({"horizontal": 72.0, "vertical": 96.0})
-        );
-    }
-
-    /// This is the public-facing `TesseractConfig` (re-exported as `crate::types::
-    /// TesseractConfig`), not `crate::ocr::types::TesseractConfig` (the internal,
-    /// engine-facing struct with its own separate `Default` impl). The two defaults must
-    /// agree: `extractors::image::apply_default_tesseract_psm` and related call sites
-    /// construct *this* struct's default and convert it into the internal one, bypassing
-    /// the internal struct's own `Default` — so a stale value here silently overrides the
-    /// internal default for every standalone image OCR call, even after the internal
-    /// default is changed.
-    ///
-    /// Against the unfixed code this struct's `language_model_ngram_on` default is
-    /// `false`, disagreeing with `crate::ocr::types::TesseractConfig::default()`'s `true`
-    /// (see that struct's doc comment for why `true` is the deliberate, documented
-    /// default), so this assertion fails with `false` instead of `true`.
-    #[test]
-    fn test_tesseract_config_default_matches_internal_ngram_default() {
-        let config = TesseractConfig::default();
-
-        assert!(
-            config.language_model_ngram_on,
-            "public TesseractConfig::default() must match crate::ocr::types::TesseractConfig::default() \
-             for language_model_ngram_on (true), or standalone image OCR silently gets the stale value"
-        );
-    }
-}
+mod tests;

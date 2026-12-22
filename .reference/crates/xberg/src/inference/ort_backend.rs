@@ -3,7 +3,8 @@
 //!
 //! [`OrtBackend`] folds the session-build recipe shared across xberg's ORT
 //! consumers into one place: `GraphOptimizationLevel::All`, an intra-op thread
-//! budget from the concurrency config, a single inter-op thread, and the
+//! budget from the concurrency config, a single inter-op thread, initializers
+//! allocated outside the arena, and the
 //! execution provider selected by [`crate::ort_discovery::apply_execution_providers`],
 //! with a CPU-only retry when the platform EP fails to build — but only for an
 //! auto-detected provider; an explicitly-requested provider that fails to build
@@ -15,11 +16,13 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::session::{Session, SessionInputValue};
-use ort::value::{Tensor, TensorElementType, Value};
+use ort::value::{DynValue, Tensor, TensorElementType, Value};
+use parking_lot::Mutex;
 
 use crate::core::config::acceleration::AccelerationConfig;
+use crate::ort_discovery::OrtSessionError;
 
 use super::backend::{InferenceBackend, InferenceError, InferenceSession};
 use super::tensor::InferenceTensor;
@@ -44,22 +47,24 @@ impl OrtBackend {
         thread_budget: usize,
         with_eps: bool,
     ) -> Result<Session, InferenceError> {
-        (|| -> Result<Session, ort::Error> {
-            let mut builder = Session::builder()?
+        let configure = || session_builder(accel, thread_budget, with_eps);
+        let optimized = || -> Result<SessionBuilder, OrtSessionError> {
+            Ok(configure()?
                 .with_optimization_level(GraphOptimizationLevel::All)
-                .map_err(|e| ort::Error::new(e.message()))?
-                .with_intra_threads(thread_budget)
-                .map_err(|e| ort::Error::new(e.message()))?
-                .with_inter_threads(1)
-                .map_err(|e| ort::Error::new(e.message()))?;
-            if with_eps {
-                builder = crate::ort_discovery::apply_execution_providers(builder, accel)?;
-            }
-            match source {
-                ModelSource::File(path) => builder.commit_from_file(path),
-                ModelSource::Memory(bytes) => builder.commit_from_memory(bytes),
-            }
-        })()
+                .map_err(|e| ort::Error::new(e.message()))?)
+        };
+        match source {
+            #[cfg(all(model_download, unix))]
+            ModelSource::File(path) => super::ort_optimized::commit_from_file(
+                path,
+                crate::ort_discovery::session_is_cpu_only(accel, with_eps),
+                SESSION_RECIPE,
+                configure,
+            ),
+            #[cfg(not(all(model_download, unix)))]
+            ModelSource::File(path) => optimized().and_then(|mut builder| Ok(builder.commit_from_file(path)?)),
+            ModelSource::Memory(bytes) => optimized().and_then(|mut builder| Ok(builder.commit_from_memory(bytes)?)),
+        }
         .map_err(|e| InferenceError::Load(e.to_string()))
     }
 
@@ -91,8 +96,42 @@ impl OrtBackend {
         };
 
         let input_names = session.inputs().iter().map(|i| i.name().to_string()).collect();
-        Ok(Box::new(OrtSession { session, input_names }))
+        Ok(Box::new(OrtSession {
+            session: Mutex::new(crate::fork_safety::PidSession::new(session)),
+            input_names,
+            #[cfg(all(test, feature = "layout-detection"))]
+            profiling_enabled: super::recording::profile_prefix().is_some(),
+        }))
     }
+}
+
+/// Names the session options [`session_builder`] sets, for the saved-graph cache key. Change it
+/// whenever those options change in a way that can change the optimised graph.
+#[cfg(all(model_download, unix))]
+pub(super) const SESSION_RECIPE: &str = "inference::OrtBackend threads=budget/1 initializers=device v1";
+
+/// Everything but the optimisation level of the standard xberg session: thread budget, a single
+/// inter-op thread, initializers outside the arena and, when `with_eps`, the platform execution
+/// providers.
+pub(super) fn session_builder(
+    accel: Option<&AccelerationConfig>,
+    thread_budget: usize,
+    with_eps: bool,
+) -> Result<SessionBuilder, OrtSessionError> {
+    let mut builder = Session::builder(crate::ort_discovery::ort_environment()?)?
+        .with_device_allocated_initializers()
+        .map_err(|e| ort::Error::new(e.message()))?;
+    builder = crate::ort_discovery::with_session_threads(builder, thread_budget)?;
+    #[cfg(all(test, feature = "layout-detection"))]
+    if let Some(path) = super::recording::profile_prefix() {
+        builder = builder
+            .with_profiling(path)
+            .map_err(|error| ort::Error::new(error.message()))?;
+    }
+    if with_eps {
+        builder = crate::ort_discovery::apply_execution_providers(builder, accel)?;
+    }
+    Ok(builder)
 }
 
 /// Whether a session build that failed with the platform execution provider may retry
@@ -157,7 +196,9 @@ impl InferenceBackend for OrtBackend {
 
 /// An ONNX Runtime session behind the neutral [`InferenceSession`] trait.
 pub struct OrtSession {
-    session: Session,
+    session: Mutex<crate::fork_safety::PidSession>,
+    #[cfg(all(test, feature = "layout-detection"))]
+    profiling_enabled: bool,
     input_names: Vec<String>,
 }
 
@@ -168,17 +209,20 @@ impl InferenceSession for OrtSession {
             .map(|(name, tensor)| Ok((Cow::Owned(name), tensor_to_input(tensor)?)))
             .collect::<Result<_, InferenceError>>()?;
 
-        // SAFETY: `ort::session::Session::run` takes `&mut self`, but ONNX
-        #[allow(unsafe_code)]
-        let outputs = unsafe {
-            let session_ptr = &self.session as *const Session as *mut Session;
-            (*session_ptr).run(ort_inputs)
-        }
-        .map_err(|e| InferenceError::Run(e.to_string()))?;
+        let outputs: Vec<(String, DynValue)> = {
+            let mut session = self.session.lock();
+            let outputs = session
+                .run(ort_inputs)
+                .map_err(|e| InferenceError::Run(e.to_string()))?;
+            outputs
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect()
+        };
 
         let mut result = Vec::with_capacity(outputs.len());
-        for (name, value) in outputs.iter() {
-            result.push((name.to_string(), value_to_tensor(&value)?));
+        for (name, value) in outputs {
+            result.push((name, value_to_tensor(&value)?));
         }
         Ok(result)
     }
@@ -238,6 +282,18 @@ fn value_to_tensor(value: &Value) -> Result<InferenceTensor, InferenceError> {
         }
     };
     Ok(tensor)
+}
+
+impl Drop for OrtSession {
+    fn drop(&mut self) {
+        #[cfg(all(test, feature = "layout-detection"))]
+        if self.profiling_enabled && self.session.get_mut().is_owned() {
+            self.session
+                .get_mut()
+                .end_profiling()
+                .expect("finalized production parity profile");
+        }
+    }
 }
 
 #[cfg(test)]

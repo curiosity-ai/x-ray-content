@@ -4,6 +4,7 @@
 //! from DOCX documents. Drawing objects can be inline or anchored and may contain
 //! images or shapes.
 
+use super::hidden_text::{HiddenText, RunVisibility};
 use crate::extractors::security::{SecurityBudget, SecurityError};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -117,6 +118,150 @@ pub enum WrapType {
     Through,
 }
 
+/// Parse a `positionH`/`positionV` element and apply its offset to the matching field on
+/// the drawing's anchor, consuming through the element's own end tag.
+fn apply_drawing_position(
+    reader: &mut Reader<&[u8]>,
+    budget: &mut SecurityBudget,
+    drawing: &mut Drawing,
+    e: &BytesStart,
+    is_horizontal: bool,
+) {
+    let element_name = if is_horizontal { "positionH" } else { "positionV" };
+    let default_relative_from = if is_horizontal { "page" } else { "paragraph" };
+    let relative_from = get_attr(e, "relativeFrom").unwrap_or_else(|| default_relative_from.to_string());
+    let offset = parse_position(reader, element_name);
+    // `parse_position` reads through its own end tag without touching `budget`;
+    // refund the caller's `enter()`.
+    budget.leave();
+    if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+        let position = Some(Position { relative_from, offset });
+        if is_horizontal {
+            anchor.position_h = position;
+        } else {
+            anchor.position_v = position;
+        }
+    }
+}
+
+/// Handle one `Event::Start` child element of `<w:drawing>`, mutating `drawing` and the
+/// manual `depth` counter `parse_drawing` uses to find its own closing tag (see that
+/// function's doc comment for why `depth` and `budget`'s document-wide accounting are
+/// unrelated mechanisms).
+fn handle_drawing_start_event(
+    e: &BytesStart,
+    drawing: &mut Drawing,
+    depth: &mut i32,
+    reader: &mut Reader<&[u8]>,
+    budget: &mut SecurityBudget,
+    hidden_text: Option<&HiddenText>,
+) -> Result<(), SecurityError> {
+    let local = e.local_name();
+    let local_name = local.as_ref();
+
+    match local_name {
+        "inline" => {
+            drawing.drawing_type = DrawingType::Inline;
+            *depth += 1;
+        }
+        "anchor" => {
+            let anchor = AnchorProperties {
+                behind_doc: get_attr_bool(e, "behindDoc"),
+                layout_in_cell: get_attr_bool(e, "layoutInCell"),
+                relative_height: get_attr_i64(e, "relativeHeight"),
+                ..Default::default()
+            };
+            drawing.drawing_type = DrawingType::Anchored(anchor);
+            *depth += 1;
+        }
+        "positionH" => apply_drawing_position(reader, budget, drawing, e, true),
+        "positionV" => apply_drawing_position(reader, budget, drawing, e, false),
+        "blip" => {
+            if drawing.image_ref.is_none() {
+                drawing.image_ref = get_attr(e, "embed").or_else(|| get_attr(e, "link"));
+            }
+            *depth += 1;
+        }
+        "txbxContent" => {
+            // Consumes through its own `</w:txbxContent>` end tag, so it
+            // must not also increment `depth` (#81). `collect_txbx_content_text`
+            // now threads `budget` through and balances the `enter()` above
+            // internally, so no manual `budget.leave()` is needed here. ~keep
+            let text = collect_txbx_content_text(reader, budget, hidden_text)?;
+            if !text.is_empty() {
+                drawing.text_box_content = Some(text);
+            }
+        }
+        "wrapSquare" | "wrapTight" | "wrapTopAndBottom" | "wrapThrough" => {
+            if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+                match local_name {
+                    "wrapSquare" => anchor.wrap_type = WrapType::Square,
+                    "wrapTight" => anchor.wrap_type = WrapType::Tight,
+                    "wrapTopAndBottom" => anchor.wrap_type = WrapType::TopAndBottom,
+                    "wrapThrough" => anchor.wrap_type = WrapType::Through,
+                    _ => {}
+                }
+            }
+            *depth += 1;
+        }
+        _ => {
+            *depth += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Apply one `Event::Empty` child element of `<w:drawing>` to `drawing`.
+fn apply_drawing_empty_event(e: &BytesStart, drawing: &mut Drawing) {
+    let local = e.local_name();
+    let local_name = local.as_ref();
+
+    match local_name {
+        "extent" => {
+            if let (Some(cx), Some(cy)) = (get_attr_i64(e, "cx"), get_attr_i64(e, "cy")) {
+                drawing.extent = Some(Extent { cx, cy });
+            }
+        }
+        "docPr" => {
+            drawing.doc_properties = Some(DocProperties {
+                id: get_attr(e, "id"),
+                name: get_attr(e, "name"),
+                description: get_attr(e, "descr"),
+            });
+        }
+        "blip" if drawing.image_ref.is_none() => {
+            drawing.image_ref = get_attr(e, "embed").or_else(|| get_attr(e, "link"));
+        }
+        "wrapNone" => {
+            if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+                anchor.wrap_type = WrapType::None;
+            }
+        }
+        "wrapSquare" => {
+            if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+                anchor.wrap_type = WrapType::Square;
+            }
+        }
+        "wrapTight" => {
+            if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+                anchor.wrap_type = WrapType::Tight;
+            }
+        }
+        "wrapTopAndBottom" => {
+            if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+                anchor.wrap_type = WrapType::TopAndBottom;
+            }
+        }
+        "wrapThrough" => {
+            if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
+                anchor.wrap_type = WrapType::Through;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Parse a drawing object starting after the `<w:drawing>` Start event.
 ///
 /// This function reads events until it encounters the closing `</w:drawing>` tag,
@@ -127,7 +272,13 @@ pub enum WrapType {
 /// The local `depth` counter below is a separate, pre-existing mechanism: it tracks
 /// same-named nesting so this function can find its *own* matching `</w:drawing>`
 /// end tag, and is unrelated to `budget`'s document-wide depth accounting.
-pub(crate) fn parse_drawing(reader: &mut Reader<&[u8]>, budget: &mut SecurityBudget) -> Result<Drawing, SecurityError> {
+///
+/// `hidden_text` is `Some` when hidden text is left out of a hosted text box (#3440).
+pub(crate) fn parse_drawing(
+    reader: &mut Reader<&[u8]>,
+    budget: &mut SecurityBudget,
+    hidden_text: Option<&HiddenText>,
+) -> Result<Drawing, SecurityError> {
     let mut drawing = Drawing {
         drawing_type: DrawingType::Inline,
         extent: None,
@@ -144,129 +295,10 @@ pub(crate) fn parse_drawing(reader: &mut Reader<&[u8]>, budget: &mut SecurityBud
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 budget.enter()?;
-                let local = e.local_name();
-                let local_name = local.as_ref();
-
-                match local_name {
-                    "inline" => {
-                        drawing.drawing_type = DrawingType::Inline;
-                        depth += 1;
-                    }
-                    "anchor" => {
-                        let anchor = AnchorProperties {
-                            behind_doc: get_attr_bool(e, "behindDoc"),
-                            layout_in_cell: get_attr_bool(e, "layoutInCell"),
-                            relative_height: get_attr_i64(e, "relativeHeight"),
-                            ..Default::default()
-                        };
-                        drawing.drawing_type = DrawingType::Anchored(anchor);
-                        depth += 1;
-                    }
-                    "positionH" => {
-                        let relative_from = get_attr(e, "relativeFrom").unwrap_or_else(|| "page".to_string());
-                        let position = parse_position(reader, "positionH");
-                        // `parse_position` reads through its own `</wp:positionH>`
-                        // without touching `budget`; refund the enter above.
-                        budget.leave();
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.position_h = Some(Position {
-                                relative_from,
-                                offset: position,
-                            });
-                        }
-                    }
-                    "positionV" => {
-                        let relative_from = get_attr(e, "relativeFrom").unwrap_or_else(|| "paragraph".to_string());
-                        let position = parse_position(reader, "positionV");
-                        // Same as `positionH`: consumes its own end tag.
-                        budget.leave();
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.position_v = Some(Position {
-                                relative_from,
-                                offset: position,
-                            });
-                        }
-                    }
-                    "blip" => {
-                        if drawing.image_ref.is_none() {
-                            drawing.image_ref = get_attr(e, "embed").or_else(|| get_attr(e, "link"));
-                        }
-                        depth += 1;
-                    }
-                    "txbxContent" => {
-                        // Consumes through its own `</w:txbxContent>` end tag, so it
-                        // must not also increment `depth` (#81). `collect_txbx_content_text`
-                        // now threads `budget` through and balances the `enter()` above
-                        // internally, so no manual `budget.leave()` is needed here. ~keep
-                        let text = collect_txbx_content_text(reader, budget)?;
-                        if !text.is_empty() {
-                            drawing.text_box_content = Some(text);
-                        }
-                    }
-                    "wrapSquare" | "wrapTight" | "wrapTopAndBottom" | "wrapThrough" => {
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            match local_name {
-                                "wrapSquare" => anchor.wrap_type = WrapType::Square,
-                                "wrapTight" => anchor.wrap_type = WrapType::Tight,
-                                "wrapTopAndBottom" => anchor.wrap_type = WrapType::TopAndBottom,
-                                "wrapThrough" => anchor.wrap_type = WrapType::Through,
-                                _ => {}
-                            }
-                        }
-                        depth += 1;
-                    }
-                    _ => {
-                        depth += 1;
-                    }
-                }
+                handle_drawing_start_event(e, &mut drawing, &mut depth, reader, budget, hidden_text)?;
             }
             Ok(Event::Empty(ref e)) => {
-                let local = e.local_name();
-                let local_name = local.as_ref();
-
-                match local_name {
-                    "extent" => {
-                        if let (Some(cx), Some(cy)) = (get_attr_i64(e, "cx"), get_attr_i64(e, "cy")) {
-                            drawing.extent = Some(Extent { cx, cy });
-                        }
-                    }
-                    "docPr" => {
-                        drawing.doc_properties = Some(DocProperties {
-                            id: get_attr(e, "id"),
-                            name: get_attr(e, "name"),
-                            description: get_attr(e, "descr"),
-                        });
-                    }
-                    "blip" if drawing.image_ref.is_none() => {
-                        drawing.image_ref = get_attr(e, "embed").or_else(|| get_attr(e, "link"));
-                    }
-                    "wrapNone" => {
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.wrap_type = WrapType::None;
-                        }
-                    }
-                    "wrapSquare" => {
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.wrap_type = WrapType::Square;
-                        }
-                    }
-                    "wrapTight" => {
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.wrap_type = WrapType::Tight;
-                        }
-                    }
-                    "wrapTopAndBottom" => {
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.wrap_type = WrapType::TopAndBottom;
-                        }
-                    }
-                    "wrapThrough" => {
-                        if let DrawingType::Anchored(ref mut anchor) = drawing.drawing_type {
-                            anchor.wrap_type = WrapType::Through;
-                        }
-                    }
-                    _ => {}
-                }
+                apply_drawing_empty_event(e, &mut drawing);
             }
             Ok(Event::End(e)) => {
                 budget.leave();
@@ -342,26 +374,146 @@ fn get_attr_bool(e: &BytesStart, key: &str) -> bool {
     get_attr(e, key).as_deref() == Some("1")
 }
 
+/// The character a run element adds to text box text, for either event form: `<w:cr/>` and
+/// `<w:cr></w:cr>` mean the same. A `w:tab` under `w:pPr/w:tabs` defines a tab stop and adds
+/// nothing.
+fn txbx_run_char(local_name: &str, in_tab_stops: bool) -> Option<char> {
+    match local_name {
+        "tab" if !in_tab_stops => Some('\t'),
+        "ptab" => Some('\t'),
+        "br" | "cr" => Some('\n'),
+        _ => None,
+    }
+}
+
+/// An open `w:r` of a text box, and whether it is hidden text the parse leaves out.
+#[derive(Debug, Default)]
+struct TxbxRun {
+    visibility: RunVisibility,
+    hidden: bool,
+}
+
+/// What a text box reads but does not keep. As in the body loop, that is a `w:moveFrom`
+/// source, the prompt of a content control that shows its placeholder, and, when
+/// `hidden_text` is set, a run hidden with `w:vanish` (#3440). A run's `w:rPr` comes
+/// before its content, so the run is known to be hidden before any of its text is read.
+#[derive(Debug, Default)]
+struct TxbxHiddenContent<'a> {
+    move_from_depth: usize,
+    placeholder: super::parser::PlaceholderState,
+    hidden_text: Option<HiddenText<'a>>,
+    /// Open runs, innermost last; a text box nested in a run opens its own.
+    runs: Vec<TxbxRun>,
+    /// `w:pStyle` of each open paragraph, innermost last.
+    paragraph_styles: Vec<Option<String>>,
+    paragraph_properties_depth: usize,
+    /// Inside `w:pPrChange`, whose `w:pStyle` is the paragraph's style before a tracked change.
+    paragraph_property_change_depth: usize,
+    run_property_change_depth: usize,
+}
+
+impl<'a> TxbxHiddenContent<'a> {
+    fn new(hidden_text: Option<&HiddenText<'a>>) -> Self {
+        Self {
+            hidden_text: hidden_text.copied(),
+            ..Self::default()
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.move_from_depth == 0 && !self.placeholder.active() && !self.runs.iter().any(|run| run.hidden)
+    }
+
+    /// Track an opening (`paired`) or self-closing tag, and return the tab or line break
+    /// it stands for when it is neither a tracked tag nor inside hidden content.
+    fn track(&mut self, local_name: &str, e: &BytesStart, paired: bool, in_tab_stops: bool) -> Option<char> {
+        match local_name {
+            "showingPlcHdr" => self.placeholder.apply_showing_placeholder(e),
+            "moveFrom" if paired => self.move_from_depth += 1,
+            "sdt" if paired => self.placeholder.open_sdt(),
+            "sdtContent" if paired => self.placeholder.open_content(),
+            "p" if paired => self.paragraph_styles.push(None),
+            "pPr" if paired => self.paragraph_properties_depth += 1,
+            "rPrChange" if paired => self.run_property_change_depth += 1,
+            "pPrChange" if paired => self.paragraph_property_change_depth += 1,
+            "pStyle" if self.paragraph_properties_depth > 0 && self.paragraph_property_change_depth == 0 => {
+                if let Some(style) = self.paragraph_styles.last_mut() {
+                    *style = super::parser::get_val_attr_string(e);
+                }
+            }
+            "r" if paired => {
+                self.runs.push(TxbxRun::default());
+                self.refresh_innermost_run();
+            }
+            "rStyle" | "vanish" if self.paragraph_properties_depth == 0 && self.run_property_change_depth == 0 => {
+                if let Some(run) = self.runs.last_mut() {
+                    run.visibility.apply(e);
+                    self.refresh_innermost_run();
+                }
+            }
+            name if self.visible() => return txbx_run_char(name, in_tab_stops),
+            _ => {}
+        }
+        None
+    }
+
+    fn close(&mut self, local_name: &str) {
+        match local_name {
+            "moveFrom" => self.move_from_depth = self.move_from_depth.saturating_sub(1),
+            "sdt" => self.placeholder.close_sdt(),
+            "sdtContent" => self.placeholder.close_content(),
+            "p" => {
+                self.paragraph_styles.pop();
+            }
+            "pPr" => self.paragraph_properties_depth = self.paragraph_properties_depth.saturating_sub(1),
+            "rPrChange" => self.run_property_change_depth = self.run_property_change_depth.saturating_sub(1),
+            "pPrChange" => {
+                self.paragraph_property_change_depth = self.paragraph_property_change_depth.saturating_sub(1)
+            }
+            "r" => {
+                self.runs.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn refresh_innermost_run(&mut self) {
+        let Some(hidden_text) = self.hidden_text else {
+            return;
+        };
+        let paragraph_style = self.paragraph_styles.last().and_then(Option::as_deref);
+        if let Some(run) = self.runs.last_mut() {
+            run.hidden = hidden_text.is_hidden(paragraph_style, &run.visibility);
+        }
+    }
+}
+
 /// Collect visible text from a `<w:txbxContent>` subtree (#81): the paragraphs of a
 /// text box, reached either via the DrawingML `wps:txbx` path (from [`parse_drawing`])
 /// or the VML `v:textbox` fallback path (from [`parse_vml_pict`]).
 ///
 /// Called with the reader positioned right after the `<w:txbxContent>` start tag;
 /// consumes events through the matching `</w:txbxContent>` end tag. Paragraphs are
-/// joined with newlines; `w:tab`/`w:br` become `\t`/`\n` within a paragraph, matching
-/// how the main body loop renders inline breaks.
+/// joined with newlines; `w:tab`/`w:ptab` and `w:br`/`w:cr` become `\t` and `\n` within
+/// a paragraph ([`txbx_run_char`]), matching how the main body loop renders inline breaks.
 ///
 /// Threads `budget` through every event so nesting and iteration count inside
 /// `w:txbxContent` are measured against the caller's caps instead of passing through
 /// unaccounted (GH#1395/#384). The caller already performed `budget.enter()` for the
 /// opening `<w:txbxContent>` tag; this function balances that when it reaches its own
 /// matching `</w:txbxContent>` (depth 0).
-fn collect_txbx_content_text(reader: &mut Reader<&[u8]>, budget: &mut SecurityBudget) -> Result<String, SecurityError> {
+fn collect_txbx_content_text(
+    reader: &mut Reader<&[u8]>,
+    budget: &mut SecurityBudget,
+    hidden_text: Option<&HiddenText>,
+) -> Result<String, SecurityError> {
     let mut buf = Vec::new();
     let mut depth = 1u32;
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut in_text = false;
+    let mut in_tab_stops = false;
+    let mut hidden = TxbxHiddenContent::new(hidden_text);
 
     loop {
         budget.step()?;
@@ -371,37 +523,50 @@ fn collect_txbx_content_text(reader: &mut Reader<&[u8]>, budget: &mut SecurityBu
                 match e.local_name().as_ref() {
                     "txbxContent" => depth += 1,
                     "t" => in_text = true,
-                    _ => {}
+                    "tabs" => in_tab_stops = true,
+                    name => {
+                        if let Some(c) = hidden.track(name, e, true, in_tab_stops) {
+                            current.push(c);
+                        }
+                    }
                 }
             }
-            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
-                "tab" => current.push('\t'),
-                "br" => current.push('\n'),
-                _ => {}
-            },
+            Ok(Event::Empty(ref e)) => {
+                if let Some(c) = hidden.track(e.local_name().as_ref(), e, false, in_tab_stops) {
+                    current.push(c);
+                }
+            }
             Ok(Event::Text(e)) if in_text => {
                 let text = e.xml10_content();
                 budget.check_entity(&text)?;
                 budget.account_text(text.len())?;
-                current.push_str(&text);
+                if hidden.visible() {
+                    current.push_str(&text);
+                }
             }
             Ok(Event::GeneralRef(ref e)) if in_text => {
                 let text = crate::utils::xml_utils::resolve_general_ref(e);
                 budget.account_text(text.len())?;
-                current.push_str(&text);
+                if hidden.visible() {
+                    current.push_str(&text);
+                }
             }
             Ok(Event::End(ref e)) => {
                 budget.leave();
                 match e.local_name().as_ref() {
                     "t" => in_text = false,
-                    "p" => paragraphs.push(std::mem::take(&mut current)),
+                    "tabs" => in_tab_stops = false,
+                    "p" => {
+                        hidden.close("p");
+                        paragraphs.push(std::mem::take(&mut current));
+                    }
                     "txbxContent" => {
                         depth -= 1;
                         if depth == 0 {
                             break;
                         }
                     }
-                    _ => {}
+                    name => hidden.close(name),
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -430,7 +595,11 @@ fn collect_txbx_content_text(reader: &mut Reader<&[u8]>, budget: &mut SecurityBu
 /// unaccounted (GH#1395/#384). The caller already performed `budget.enter()` for the
 /// opening `<v:textbox>` tag; this function balances that when it reaches its own
 /// matching `</v:textbox>` (depth 0).
-fn parse_vml_textbox(reader: &mut Reader<&[u8]>, budget: &mut SecurityBudget) -> Result<Option<String>, SecurityError> {
+fn parse_vml_textbox(
+    reader: &mut Reader<&[u8]>,
+    budget: &mut SecurityBudget,
+    hidden_text: Option<&HiddenText>,
+) -> Result<Option<String>, SecurityError> {
     let mut buf = Vec::new();
     let mut depth = 1u32;
     let mut text: Option<String> = None;
@@ -444,7 +613,7 @@ fn parse_vml_textbox(reader: &mut Reader<&[u8]>, budget: &mut SecurityBudget) ->
                     // `collect_txbx_content_text` consumes its own end tag and
                     // balances the `enter()` above internally, so no manual
                     // `budget.leave()` is needed here. ~keep
-                    let collected = collect_txbx_content_text(reader, budget)?;
+                    let collected = collect_txbx_content_text(reader, budget, hidden_text)?;
                     if !collected.is_empty() {
                         text = Some(collected);
                     }
@@ -485,6 +654,7 @@ fn parse_vml_textbox(reader: &mut Reader<&[u8]>, budget: &mut SecurityBudget) ->
 pub(crate) fn parse_vml_pict(
     reader: &mut Reader<&[u8]>,
     budget: &mut SecurityBudget,
+    hidden_text: Option<&HiddenText>,
 ) -> Result<Option<Drawing>, SecurityError> {
     let mut buf = Vec::new();
     let mut depth = 1u32;
@@ -499,7 +669,7 @@ pub(crate) fn parse_vml_pict(
                     // `parse_vml_textbox` consumes its own end tag and balances
                     // the `enter()` above internally, so no manual
                     // `budget.leave()` is needed here. ~keep
-                    text_box_content = parse_vml_textbox(reader, budget)?;
+                    text_box_content = parse_vml_textbox(reader, budget, hidden_text)?;
                 } else {
                     depth += 1;
                 }
@@ -561,7 +731,7 @@ mod tests {
         }
 
         let mut budget = SecurityBudget::with_defaults();
-        parse_drawing(&mut reader, &mut budget).expect("parse_drawing should not exceed the default budget")
+        parse_drawing(&mut reader, &mut budget, None).expect("parse_drawing should not exceed the default budget")
     }
 
     #[test]

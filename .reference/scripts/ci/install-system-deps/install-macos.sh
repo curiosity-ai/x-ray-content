@@ -19,6 +19,13 @@ if [[ -d "/usr/local/bin" ]]; then
   echo "/usr/local/sbin" >>"$GITHUB_PATH"
 fi
 
+retry_with_backoff brew update
+for formula in cmake tesseract leptonica tesseract-lang libmagic boost pkg-config; do
+  if brew list "$formula" &>/dev/null; then
+    retry_with_backoff brew upgrade "$formula"
+  fi
+done
+
 if ! brew list cmake &>/dev/null; then
   echo "Installing CMake..."
   retry_with_backoff brew install cmake || {
@@ -65,15 +72,6 @@ if ! brew list libmagic &>/dev/null; then
   }
 else
   echo "✓ libmagic already installed"
-fi
-
-if ! brew list libheif &>/dev/null; then
-  echo "Installing libheif..."
-  retry_with_backoff brew install libheif || {
-    echo "::warning::Failed to install libheif after retries"
-  }
-else
-  echo "✓ libheif already installed"
 fi
 
 if ! brew list boost &>/dev/null; then
@@ -149,6 +147,8 @@ else
 fi
 
 echo ""
+bash "$(dirname "${BASH_SOURCE[0]}")/verify-ocr-macos.sh"
+
 echo "Available languages:"
 tesseract --list-langs | head -5
 

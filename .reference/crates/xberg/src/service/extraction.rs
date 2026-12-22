@@ -124,4 +124,47 @@ mod tests {
         let result = svc.call(req).await.expect("extraction should succeed");
         assert!(result.content.contains("tempfile content"));
     }
+
+    #[cfg(any(feature = "api", feature = "mcp"))]
+    const PROBE_CHILD_ROOT: &str = "XBERG_SERVICE_PROBE_CHILD";
+
+    #[cfg(any(feature = "api", feature = "mcp"))]
+    fn run_probe_child(child: &str) {
+        let module = module_path!().split_once("::").expect("crate module prefix").1;
+        let qualified = format!("{module}::{child}");
+        crate::utils::test_support::run_child_test(&qualified, PROBE_CHILD_ROOT, child, |_| {});
+    }
+
+    #[cfg(any(feature = "api", feature = "mcp"))]
+    #[test]
+    fn a_request_token_reaches_the_extraction_it_cancels() {
+        run_probe_child("a_request_token_reaches_the_extraction_it_cancels_child");
+    }
+
+    #[cfg(any(feature = "api", feature = "mcp"))]
+    #[tokio::test]
+    #[ignore = "run in an isolated subprocess by a_request_token_reaches_the_extraction_it_cancels"]
+    async fn a_request_token_reaches_the_extraction_it_cancels_child() {
+        if crate::utils::test_support::child_test_root(PROBE_CHILD_ROOT).is_none() {
+            return;
+        }
+        let mut probe = crate::cancellation::probe::Probe::register("service-request");
+        let token = crate::cancellation::CancellationToken::new();
+        let request = ExtractionRequest::bytes(
+            probe.content().as_bytes().to_vec(),
+            "text/plain",
+            ExtractionConfig::default(),
+        )
+        .with_cancel(token.clone());
+        let call = tokio::spawn(ExtractionService::new().call(request));
+
+        let seen = probe.token().await;
+        token.cancel();
+
+        assert!(
+            seen.is_cancelled(),
+            "the request's token must be the one the extraction observes"
+        );
+        call.abort();
+    }
 }

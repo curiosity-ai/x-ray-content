@@ -1,21 +1,22 @@
 ---
-name: xberg
-description: >-
-  Extract text, tables, metadata, and images from 107 document formats
-  (PDF, Office, images, HTML, email, archives, academic) using Xberg.
-  Use when writing code that calls Xberg APIs in Python, Node.js/TypeScript,
-  Rust, or CLI. Covers installation, extraction (sync/async), configuration
-  (OCR, chunking, output format), batch processing, error handling, and plugins.
-license: Elastic-2.0
-metadata:
-  author: xberg-io
-  version: "0.1.0"
-  repository: https://github.com/xberg-io/xberg
+type: Playbook
+title: Xberg
+description: Extract text, tables, metadata, and images from 116 document formats (PDF, Office, images, HTML, email, archives, academic) using Xberg. Use when writing code that calls Xberg APIs in Python, Node.js/TypeScript, Rust, or CLI. Covers installation, extraction (sync/async), configuration (OCR, chunking, output format), batch processing, error handling, and plugins.
+x-ai-rulez:
+  kind: skill
+  id: xberg
+  metadata:
+    license: MIT
+    metadata:
+      author: xberg-io
+      version: "0.1.0"
+      repository: https://github.com/xberg-io/xberg
+    name: xberg
 ---
 
 # Xberg Document Extraction
 
-Xberg is a document intelligence library with a Rust core and bindings for Python, TypeScript/Node.js, Ruby, PHP, Go, Java, C#, Elixir, WebAssembly, Dart, Kotlin Android, Swift, Zig, and C. It extracts text, tables, metadata, and images from 107 formats across 140 unique file extensions and accepts 53 compatibility MIME aliases, including PDF, Office documents, images, HTML, email, archives, and academic formats.
+Xberg is a document intelligence library with a Rust core and bindings for Python, TypeScript/Node.js, Ruby, PHP, Go, Java, C#, Elixir, WebAssembly, Dart, Kotlin Android, Swift, Zig, and C. It extracts text, tables, metadata, and images from 116 formats across 140 unique file extensions and accepts 53 compatibility MIME aliases, including PDF, Office documents, images, HTML, email, archives, and academic formats.
 
 Use this skill when writing code that:
 
@@ -60,9 +61,6 @@ tokio = { version = "1", features = ["full"] }
 
 ```bash
 brew install xberg-io/tap/xberg
-# or run without a persistent install (the CLI proxy package self-installs the binary):
-npx @xberg-io/xberg-cli --help
-uvx --from xberg-cli xberg --help
 # or download a prebuilt binary from the latest GitHub release:
 #   https://github.com/xberg-io/xberg/releases/latest
 # or build from source:
@@ -204,7 +202,7 @@ passwords = ["secret123"]
 ```
 
 ```bash
-# CLI: auto-discovers xberg.toml in current/parent directories
+# CLI: auto-discovers xberg.toml/yaml/yml/json in current/parent directories
 xberg extract doc.pdf
 # or explicit:
 xberg extract doc.pdf --config xberg.toml
@@ -213,7 +211,7 @@ xberg extract doc.pdf --config-json '{"ocr":{"backend":"tesseract","language":"d
 
 ## Batch Processing
 
-`extract_batch` takes a list of `ExtractInput`s and returns one envelope whose `results` array holds a document per input (in input order); per-input failures are reported in `result.errors`.
+`extract_batch` takes a list of `ExtractInput`s and returns one envelope whose `results` array holds documents in discovery order; one input may yield multiple documents. Per-input failures are reported in `result.errors` with an input index.
 
 ### Python
 
@@ -274,7 +272,7 @@ Select with `OcrConfig.backend`:
 - **paddleocr** (`"paddleocr"` / `"paddle-ocr"`): ONNX-based PaddleOCR.
 - **vlm**: Vision-Language-Model OCR (configure via `OcrConfig.vlm_config`).
 
-Custom backends can be registered in Python/Node via `register_ocr_backend` (see [Advanced Features](references/advanced-features.md)).
+Custom backends can be registered in Python/Node via `register_ocr_backend` (see [Advanced Features](../../references/advanced-features.md)).
 
 ### Language Codes
 
@@ -300,7 +298,7 @@ config = ExtractionConfig(force_ocr=True)  # OCR even if text is extractable
 | Text content | `content`              | `content`             | `content`               | Extracted text (str/String)                   |
 | MIME type    | `mime_type`            | `mimeType`            | `mime_type`             | Input document MIME type                      |
 | Metadata     | `metadata`             | `metadata`            | `metadata`              | Document metadata (flat mapping)              |
-| Tables       | `tables`               | `tables`              | `tables`                | Extracted tables with cells + markdown        |
+| Tables       | `tables`               | `tables`              | `tables`                | Extracted tables with cells (render with `table_to_markdown`)        |
 | Languages    | `detected_languages`   | `detectedLanguages`   | `detected_languages`    | Detected languages (if enabled)               |
 | Chunks       | `chunks`               | `chunks`              | `chunks`                | Text chunks (if chunking enabled)             |
 | Images       | `images`               | `images`             | `images`                | Extracted images (if enabled)                 |
@@ -312,16 +310,16 @@ config = ExtractionConfig(force_ocr=True)  # OCR even if text is extractable
 
 ### Python
 
-`extract` / `extract_batch` raise a plain `RuntimeError` on failure — the typed `XbergError` subclasses are not raised by these entry points, so catch `RuntimeError`. Per-input failures during `extract_batch` are reported non-fatally in `result.errors`.
+`extract` / `extract_batch` raise an exported `XbergError` subclass, such as `ParsingError`, `SecurityError`, or `ValidationError`, including calls with `on_progress`. Catch `XbergError` for extraction failures. Per-input failures during `extract_batch` are reported non-fatally in `result.errors`.
 
 ```python
-from xberg import ExtractInput, extract, ExtractionConfig
+from xberg import ExtractInput, extract, ExtractionConfig, XbergError
 
 try:
     result = await extract(ExtractInput(uri="file.pdf"), ExtractionConfig())
     for err in result.errors:
         print(f"Per-input error: {err}")
-except RuntimeError as e:
+except XbergError as e:
     print(f"Extraction failed: {e}")
 ```
 
@@ -365,7 +363,7 @@ match extract(ExtractInput::from_uri("file.pdf"), &config).await {
 2. **Async-only**: Python and Node have no sync variants — always `await extract(...)`. Rust `extract` is async; use `#[tokio::main]` or an async context.
 3. **Build the input**: pass an `ExtractInput`, not a bare path. Use `ExtractInput(uri=...)` / `ExtractInput::from_uri(...)` (Python/Rust) or `{ kind: "uri", uri: "..." }` (Node); for bytes use `kind="bytes"` with `bytes`/`mime_type`.
 4. **Python ChunkingConfig fields**: construct with `max_characters` and `overlap` (defaults 1000 / 200); these are also the readable attributes. When passing config as a dict/JSON, the `max_chars` / `max_overlap` aliases are also accepted. Node uses `maxCharacters` / `overlap`; Rust struct fields are `max_characters` / `overlap`.
-5. **Python errors**: `extract` / `extract_batch` raise a plain `RuntimeError` on failure, not typed `XbergError` subclasses — catch `RuntimeError`. Node throws plain `Error` (no typed error subclasses).
+5. **Python errors**: catch `XbergError` or a specific exported subclass for `extract` / `extract_batch` failures, including calls with `on_progress`. Node throws plain `Error` (no typed error subclasses).
 6. **Rust extract signature**: `extract(input, &config)` — the config is a reference. Use `&ExtractionConfig::default()` for defaults.
 7. **CLI --format vs --content-format**: `--format` controls CLI output (`text`, `json`, or `toon`). `--content-format` controls content rendering (`plain`, `markdown`, `djot`, `html`, `json`, or `doctags`).
 8. **Config file field names**: Use snake_case in TOML/YAML/JSON config files — `[chunking]` fields are `max_characters` and `overlap`; other fields use names like `output_format`, `pdf_options`.
@@ -390,31 +388,31 @@ match extract(ExtractInput::from_uri("file.pdf"), &config).await {
 
 CSL JSON is supported through an explicit MIME type but does not have a registered file extension.
 
-See [references/supported-formats.md](references/supported-formats.md) for the complete format reference with MIME types.
+See [../../references/supported-formats.md](../../references/supported-formats.md) for the complete format reference with MIME types.
 
 ## Additional Resources
 
 Detailed reference files for specific topics:
 
-- **[Python API Reference](references/python-api.md)** — All functions, config classes, plugin protocols, exact signatures
-- **[Node.js API Reference](references/nodejs-api.md)** — All functions, TypeScript interfaces, worker pool APIs
-- **[Rust API Reference](references/rust-api.md)** — All functions with feature gates, structs, Cargo.toml examples
-- **[CLI Reference](references/cli-reference.md)** — All commands, flags, config precedence, exit codes
-- **[Configuration Reference](references/configuration.md)** — TOML/YAML/JSON formats, auto-discovery, env vars, full schema
-- **[Supported Formats](references/supported-formats.md)** — Format families, extensions, capabilities, and authoritative discovery commands
-- **[Advanced Features](references/advanced-features.md)** — Plugins, embeddings, MCP server, API server, security limits
-- **[Other Language Bindings](references/other-bindings.md)** — Go, Ruby, Java, C#, PHP, Elixir, WASM, Dart, Kotlin Android, Swift, Zig, C, and Docker
+- **[Python API Reference](../../references/python-api.md)** — All functions, config classes, plugin protocols, exact signatures
+- **[Node.js API Reference](../../references/nodejs-api.md)** — All functions, TypeScript interfaces, worker pool APIs
+- **[Rust API Reference](../../references/rust-api.md)** — All functions with feature gates, structs, Cargo.toml examples
+- **[CLI Reference](../../references/cli-reference.md)** — All commands, flags, config precedence, exit codes
+- **[Configuration Reference](../../references/configuration.md)** — TOML/YAML/JSON formats, auto-discovery, env vars, full schema
+- **[Supported Formats](../../references/supported-formats.md)** — Format families, extensions, capabilities, and authoritative discovery commands
+- **[Advanced Features](../../references/advanced-features.md)** — Plugins, embeddings, MCP server, API server, security limits
+- **[Other Language Bindings](../../references/other-bindings.md)** — Go, Ruby, Java, C#, PHP, Elixir, WASM, Dart, Kotlin Android, Swift, Zig, C, and Docker
 
 ## Related skills
 
 Task-focused sibling skills go deeper than this overview:
 
-- **extracting-with-ocr** — OCR backends, language packs, force-OCR, tuning.
-- **extracting-tables** — layout-aware table detection and table models.
-- **chunking** — chunk size/overlap, markdown/yaml/semantic chunkers, the `chunk` command.
-- **extracting-keywords** — YAKE/RAKE keywords, language detection, the `embed` command.
-- **batch-extraction** — the `batch` command, `--file-configs`, parallelism, error recovery.
-- **picking-a-format** — choosing `--format` / `--content-format` per consumer.
+- **xberg-extracting-with-ocr** — OCR backends, language packs, force-OCR, tuning.
+- **xberg-extracting-tables** — layout-aware table detection and table models.
+- **xberg-chunking** — chunk size/overlap, markdown/yaml/semantic chunkers, the `chunk` command.
+- **xberg-extracting-keywords** — YAKE/RAKE keywords, language detection, the `embed` command.
+- **xberg-batch-extraction** — the `batch` command, `--file-configs`, parallelism, error recovery.
+- **xberg-picking-a-format** — choosing `--format` / `--content-format` per consumer.
 
 Full documentation: <https://docs.xberg.io>
 GitHub: <https://github.com/xberg-io/xberg>

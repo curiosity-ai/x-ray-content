@@ -1,6 +1,6 @@
 //! Reproducibility metadata for benchmark runs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,13 +8,17 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{FrameworkAdapter, OcrLanguagePolicy};
+use crate::adapter::{ExecutableBuildIdentity, FrameworkAdapter, OcrLanguagePolicy};
 use crate::config::{BenchmarkConfig, BenchmarkMode};
 use crate::fixture::FixtureManager;
 use crate::types::{BatchCapability, BatchEntryPoint, OutputFormat};
 use crate::{CohortManifest, Error, Result};
 
-const PROVENANCE_SCHEMA_VERSION: u32 = 2;
+mod tessdata;
+
+pub use tessdata::{TessdataPackProvenance, TessdataProvenance, TessdataRequestProvenance};
+
+const PROVENANCE_SCHEMA_VERSION: u32 = 3;
 
 /// A path-free executable identity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,6 +28,8 @@ pub struct ExecutableProvenance {
     pub blake3: Option<String>,
     /// Digest of command arguments and any argument that resolves to a file.
     pub invocation_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
 }
 
 impl ExecutableProvenance {
@@ -60,6 +66,7 @@ impl ExecutableProvenance {
                 .to_string(),
             blake3: resolved_command.as_deref().map(hash_file).transpose().ok().flatten(),
             invocation_blake3: invocation.finalize().to_hex().to_string(),
+            build_id: None,
         }
     }
 }
@@ -95,6 +102,12 @@ pub struct CorpusProvenance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameworkProvenance {
     pub name: String,
+    /// Process lifecycle represented by this framework's measured invocations. ~keep
+    #[serde(default = "crate::types::unknown_timing_regime")]
+    pub timing_regime: crate::types::TimingRegime,
+    /// Process boundary represented by resource measurements. ~keep
+    #[serde(default = "crate::types::unknown_resource_measurement_scope")]
+    pub resource_measurement_scope: crate::types::ResourceMeasurementScope,
     pub version: String,
     pub executable: Option<ExecutableProvenance>,
     pub models: Vec<String>,
@@ -107,6 +120,15 @@ pub struct FrameworkProvenance {
     /// [`Self::requested_workers`] and is unavailable for other frameworks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_thread_budget: Option<usize>,
+    /// Non-default Tesseract model set of an Xberg run; absent for `fast` and other frameworks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tessdata_model: Option<xberg::TessdataModel>,
+    /// Environment the harness injected into this framework's xberg processes to run them as
+    /// xberg's shipped launchers do (`MallocMaxMagazines` on macOS). Absent when nothing was
+    /// injected: other frameworks, Linux and Windows, a value the user already set, and
+    /// in-process rows, which start no process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xberg_env: Option<BTreeMap<String, String>>,
     pub worker_semantics: String,
     pub effective_warmup_iterations: usize,
     pub eligible_documents: usize,
@@ -166,6 +188,10 @@ pub struct RunProvenance {
     /// provenance captured before execution has run (see [`RunProvenance::capture`]).
     #[serde(default)]
     pub coverage: Option<CoverageGateProvenance>,
+    /// The Tesseract packs the run's Xberg Tesseract rows resolve. Absent in sidecars written
+    /// before the field existed and when the run has no such row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tessdata: Option<TessdataProvenance>,
 }
 
 /// Inputs used to capture a run's provenance before framework execution.
@@ -181,6 +207,116 @@ pub struct ProvenanceInputs<'a> {
     pub models: &'a [ModelProvenance],
 }
 
+fn model_identifiers_by_framework(models: &[ModelProvenance]) -> HashMap<&str, Vec<String>> {
+    models
+        .iter()
+        .fold(HashMap::<&str, Vec<String>>::new(), |mut map, model| {
+            map.entry(&model.framework).or_default().push(model.identifier.clone());
+            map
+        })
+}
+
+/// # Errors
+///
+/// Returns [`Error::Config`] if a model identity names a framework that is not in the run.
+fn reject_models_for_unselected_frameworks(inputs: &ProvenanceInputs<'_>) -> Result<()> {
+    for model in inputs.models {
+        if !inputs
+            .frameworks
+            .iter()
+            .any(|adapter| adapter.name() == model.framework)
+        {
+            return Err(Error::Config(format!(
+                "model identity names unselected framework '{}'",
+                model.framework
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn capture_framework(
+    adapter: &Arc<dyn FrameworkAdapter>,
+    inputs: &ProvenanceInputs<'_>,
+    models: &HashMap<&str, Vec<String>>,
+) -> (FrameworkProvenance, Option<ExecutableBuildIdentity>) {
+    let capability = matches!(inputs.config.benchmark_mode, BenchmarkMode::Batch)
+        .then(|| adapter.batch_capability())
+        .flatten();
+    let eligible_languages: Vec<Option<String>> = inputs
+        .fixtures
+        .fixtures()
+        .iter()
+        .filter(|(_, fixture)| {
+            adapter.supports_fixture(
+                &fixture.file_type,
+                fixture.document.file_name().and_then(|name| name.to_str()),
+                fixture.ocr_language(),
+            )
+        })
+        .map(|(_, fixture)| fixture.ocr_language().map(str::to_string))
+        .collect();
+    let eligible_documents = eligible_languages.len();
+    // A framework only benchmarks the formats it declares support for, so its eligible-doc
+    // count need not be a multiple of the cohort's fixed batch size. Partition into batches
+    // of at most `size` with a smaller final batch when the count isn't an exact multiple
+    // (0 eligible -> 0 partitions), mirroring `fixed_batch_ranges` in the runner. This
+    // previously aborted the whole invocation, silently dropping e.g. docling batch on the
+    // family cohorts where it supports only a subset of the member formats. ~keep
+    let language_policy = adapter.ocr_language_policy();
+    let batch_partitions = inputs
+        .fixed_batch_size
+        .filter(|_| capability.is_some())
+        .map(|size| language_policy.batch_partition_count(&eligible_languages, size));
+    let batch_workers = capability.map(|_| adapter.worker_provenance(inputs.config.max_concurrent));
+    let (requested_workers, effective_workers) = worker_counts(
+        inputs.config.benchmark_mode,
+        inputs.config.max_concurrent,
+        batch_workers,
+    );
+    let configured_thread_budget = configured_thread_budget(inputs.config.benchmark_mode, capability, adapter.as_ref());
+
+    let build_identity = adapter.executable_build_identity();
+    let mut executable = adapter.executable_provenance_for_mode(inputs.config.benchmark_mode);
+    if let (Some(executable), Some(identity)) = (&mut executable, &build_identity) {
+        executable.build_id = Some(identity.build_id.clone());
+    }
+
+    (
+        FrameworkProvenance {
+            name: adapter.name().to_string(),
+            timing_regime: adapter.timing_regime(),
+            resource_measurement_scope: adapter.resource_measurement_scope(),
+            version: adapter.version(),
+            executable,
+            models: models.get(adapter.name()).cloned().unwrap_or_default(),
+            batch_capability: capability,
+            requested_workers,
+            effective_workers,
+            configured_thread_budget,
+            tessdata_model: adapter.configured_tessdata_model(),
+            xberg_env: injected_xberg_env(adapter.as_ref()),
+            worker_semantics: worker_semantics(inputs.config.benchmark_mode, capability).to_string(),
+            effective_warmup_iterations: capability.map_or(inputs.config.warmup_iterations, |value| {
+                if value.timing_scope == crate::types::BatchTimingScope::ColdEndToEndSubprocess {
+                    0
+                } else {
+                    inputs.config.warmup_iterations
+                }
+            }),
+            eligible_documents,
+            batch_partitions,
+            ocr_language_policy: language_policy,
+        },
+        build_identity,
+    )
+}
+
+fn injected_xberg_env(adapter: &dyn FrameworkAdapter) -> Option<BTreeMap<String, String>> {
+    let env = adapter.injected_xberg_env();
+    (!env.is_empty()).then(|| env.into_iter().collect())
+}
+
 impl RunProvenance {
     pub fn capture(inputs: ProvenanceInputs<'_>) -> Result<Self> {
         let corpus = capture_corpus(
@@ -189,90 +325,25 @@ impl RunProvenance {
             inputs.cohort,
             inputs.cohort_manifest_path,
         )?;
-        let models = inputs
-            .models
-            .iter()
-            .fold(HashMap::<&str, Vec<String>>::new(), |mut map, model| {
-                map.entry(&model.framework).or_default().push(model.identifier.clone());
-                map
-            });
-        for model in inputs.models {
-            if !inputs
-                .frameworks
-                .iter()
-                .any(|adapter| adapter.name() == model.framework)
-            {
-                return Err(Error::Config(format!(
-                    "model identity names unselected framework '{}'",
-                    model.framework
-                )));
-            }
-        }
+        let models = model_identifiers_by_framework(inputs.models);
+        reject_models_for_unselected_frameworks(&inputs)?;
+
+        let tessdata = tessdata::capture(&inputs)?;
+
+        let repository = capture_repository(inputs.fixture_root);
         let mut frameworks = Vec::with_capacity(inputs.frameworks.len());
         for adapter in inputs.frameworks {
-            let capability = matches!(inputs.config.benchmark_mode, BenchmarkMode::Batch)
-                .then(|| adapter.batch_capability())
-                .flatten();
-            let eligible_languages: Vec<Option<String>> = inputs
-                .fixtures
-                .fixtures()
-                .iter()
-                .filter(|(_, fixture)| {
-                    adapter.supports_fixture(
-                        &fixture.file_type,
-                        fixture.document.file_name().and_then(|name| name.to_str()),
-                        fixture.ocr_language(),
-                    )
-                })
-                .map(|(_, fixture)| fixture.ocr_language().map(str::to_string))
-                .collect();
-            let eligible_documents = eligible_languages.len();
-            // A framework only benchmarks the formats it declares support for, so its eligible-doc
-            // count need not be a multiple of the cohort's fixed batch size. Partition into batches
-            // of at most `size` with a smaller final batch when the count isn't an exact multiple
-            // (0 eligible -> 0 partitions), mirroring `fixed_batch_ranges` in the runner. This
-            // previously aborted the whole invocation, silently dropping e.g. docling batch on the
-            // family cohorts where it supports only a subset of the member formats. ~keep
-            let language_policy = adapter.ocr_language_policy();
-            let batch_partitions = inputs
-                .fixed_batch_size
-                .filter(|_| capability.is_some())
-                .map(|size| language_policy.batch_partition_count(&eligible_languages, size));
-            let batch_workers = capability.map(|_| adapter.worker_provenance(inputs.config.max_concurrent));
-            let (requested_workers, effective_workers) = worker_counts(
-                inputs.config.benchmark_mode,
-                inputs.config.max_concurrent,
-                batch_workers,
-            );
-            let configured_thread_budget =
-                configured_thread_budget(inputs.config.benchmark_mode, capability, adapter.as_ref());
-            frameworks.push(FrameworkProvenance {
-                name: adapter.name().to_string(),
-                version: adapter.version(),
-                executable: adapter.executable_provenance_for_mode(inputs.config.benchmark_mode),
-                models: models.get(adapter.name()).cloned().unwrap_or_default(),
-                batch_capability: capability,
-                requested_workers,
-                effective_workers,
-                configured_thread_budget,
-                worker_semantics: worker_semantics(inputs.config.benchmark_mode, capability).to_string(),
-                effective_warmup_iterations: capability.map_or(inputs.config.warmup_iterations, |value| {
-                    if value.timing_scope == crate::types::BatchTimingScope::ColdEndToEndSubprocess {
-                        0
-                    } else {
-                        inputs.config.warmup_iterations
-                    }
-                }),
-                eligible_documents,
-                batch_partitions,
-                ocr_language_policy: language_policy,
-            });
+            let (framework, build_identity) = capture_framework(adapter, &inputs, &models);
+            if let Some(identity) = build_identity {
+                validate_xberg_build_identity(&repository, &framework.name, &identity.build_id, &identity.path)?;
+            }
+            frameworks.push(framework);
         }
 
         Ok(Self {
             schema_version: PROVENANCE_SCHEMA_VERSION,
             harness_version: env!("CARGO_PKG_VERSION").to_string(),
-            repository: capture_repository(inputs.fixture_root),
+            repository,
             corpus,
             frameworks,
             timing: TimingProvenance {
@@ -284,6 +355,7 @@ impl RunProvenance {
             },
             fixed_batch_size: inputs.fixed_batch_size,
             coverage: None,
+            tessdata,
         })
     }
 }
@@ -382,6 +454,46 @@ fn capture_repository(start_directory: &Path) -> RepositoryProvenance {
     RepositoryProvenance { commit, dirty }
 }
 
+fn normalize_full_commit_id(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    matches!(normalized.len(), 40 | 64)
+        .then_some(normalized)
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(crate) fn validate_xberg_build_identity(
+    repository: &RepositoryProvenance,
+    framework: &str,
+    actual_build_id: &str,
+    executable_path: &Path,
+) -> Result<()> {
+    if repository.dirty != Some(false) {
+        return Ok(());
+    }
+
+    let expected = repository
+        .commit
+        .as_deref()
+        .and_then(normalize_full_commit_id)
+        .ok_or_else(|| {
+            Error::Benchmark(
+                "cannot validate Xberg build identity for clean checkout: repository commit is missing or not a full commit ID"
+                    .to_string(),
+            )
+        })?;
+    let actual = normalize_full_commit_id(actual_build_id);
+    if actual.as_deref() == Some(expected.as_str()) {
+        return Ok(());
+    }
+
+    Err(Error::Benchmark(format!(
+        "Xberg executable build ID mismatch for framework '{framework}': expected checkout commit \
+         {expected}, actual embedded build ID '{}', executable `{}`",
+        actual_build_id.trim(),
+        executable_path.display()
+    )))
+}
+
 fn git_output(repository_root: &Path, args: &[&str]) -> Option<String> {
     git_output_bytes(repository_root, args)
         .and_then(|output| String::from_utf8(output).ok())
@@ -417,14 +529,23 @@ fn worker_semantics(mode: BenchmarkMode, capability: Option<BatchCapability>) ->
         (BenchmarkMode::Batch, Some(BatchEntryPoint::XbergCliExtractBatch)) => {
             "configured document concurrency cap; Xberg thread budget is recorded separately"
         }
+        (BenchmarkMode::Batch, Some(BatchEntryPoint::XbergRustEngineExtractBatch)) => {
+            "warm in-process Xberg Engine batch; thread budget is recorded separately"
+        }
         (BenchmarkMode::Batch, Some(BatchEntryPoint::DoclingJobkit)) => {
             "docling-jobkit convert_documents in-process; single-process, jobkit multiprocessing disabled"
+        }
+        (BenchmarkMode::Batch, Some(BatchEntryPoint::DoclingServerBatch)) => {
+            "one retained docling-jobkit converter manager serving request lines; models loaded once"
         }
         (BenchmarkMode::Batch, Some(BatchEntryPoint::LiteparseBatchParse)) => {
             "OCR page workers; not document-level concurrency"
         }
         (BenchmarkMode::Batch, Some(BatchEntryPoint::MineruDoParse)) => {
-            "MinerU 3.4.4 do_parse pipeline; model batches span documents through doc_analyze_streaming processing windows"
+            "MinerU 3.4.5 do_parse pipeline; model batches span documents through doc_analyze_streaming processing windows"
+        }
+        (BenchmarkMode::Batch, Some(BatchEntryPoint::MineruParser)) => {
+            "MinerU 4.2.3 basic CPU parser; sequential documents sharing one parser; no cross-document model batching"
         }
         (BenchmarkMode::Batch, None) => "batch harness concurrency",
     }
@@ -436,9 +557,11 @@ fn configured_thread_budget(
     adapter: &dyn FrameworkAdapter,
 ) -> Option<usize> {
     match (mode, capability.map(|value| value.entry_point)) {
-        (BenchmarkMode::SingleFile, _) | (BenchmarkMode::Batch, Some(BatchEntryPoint::XbergCliExtractBatch)) => {
-            adapter.configured_thread_budget()
-        }
+        (BenchmarkMode::SingleFile, _)
+        | (
+            BenchmarkMode::Batch,
+            Some(BatchEntryPoint::XbergCliExtractBatch | BatchEntryPoint::XbergRustEngineExtractBatch),
+        ) => adapter.configured_thread_budget(),
         (BenchmarkMode::Batch, _) => None,
     }
 }
@@ -513,6 +636,60 @@ mod tests {
         assert_eq!(identity.name, "private-binary");
         assert!(!json.contains(temp.path().to_string_lossy().as_ref()));
         assert!(identity.blake3.is_some());
+    }
+
+    #[test]
+    fn version_two_executable_provenance_defaults_missing_build_id() {
+        let json = serde_json::json!({
+            "name": "legacy-xberg",
+            "blake3": "a".repeat(64),
+            "invocation_blake3": "b".repeat(64)
+        });
+
+        let executable: ExecutableProvenance = serde_json::from_value(json).unwrap();
+
+        assert_eq!(executable.build_id, None);
+    }
+
+    #[test]
+    fn clean_checkout_rejects_mismatched_xberg_build_id_with_binary_context() {
+        let repository = RepositoryProvenance {
+            commit: Some("1111111111111111111111111111111111111111".to_string()),
+            dirty: Some(false),
+        };
+        let binary = Path::new("/tmp/stale-xberg");
+
+        let error = validate_xberg_build_identity(
+            &repository,
+            "xberg-markdown-baseline",
+            "2222222222222222222222222222222222222222",
+            binary,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("build ID mismatch"));
+        assert!(message.contains("1111111111111111111111111111111111111111"));
+        assert!(message.contains("2222222222222222222222222222222222222222"));
+        assert!(message.contains(binary.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn dirty_checkout_records_mismatched_xberg_build_id() {
+        let repository = RepositoryProvenance {
+            commit: Some("1111111111111111111111111111111111111111".to_string()),
+            dirty: Some(true),
+        };
+
+        assert!(
+            validate_xberg_build_identity(
+                &repository,
+                "xberg-markdown-baseline",
+                "1111111111111111111111111111111111111111-dirty-deadbeef",
+                Path::new("/tmp/dirty-xberg"),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -595,18 +772,17 @@ mod tests {
         git(&superproject, &["config", "user.name", "Super"]);
         std::fs::write(superproject.join("source.rs"), b"fn main() {}").unwrap();
         git(&superproject, &["add", "source.rs"]);
-        // it must be passed on the add invocation itself, as the clone subprocess ignores repo-local config.
         git(
             &superproject,
             &[
                 "-c",
                 "protocol.file.allow=always",
-                "submodule",
-                "add",
+                "clone",
                 corpus.to_str().unwrap(),
                 "test_documents",
             ],
         );
+        git(&superproject, &["add", "test_documents"]);
         git(&superproject, &["commit", "-m", "embed corpus submodule"]);
 
         assert_eq!(capture_repository(&superproject).dirty, Some(false));
@@ -696,18 +872,24 @@ mod tests {
     }
 
     #[test]
-    fn mineru_batch_provenance_labels_cross_document_model_batching() {
-        assert_eq!(
-            worker_semantics(
-                BenchmarkMode::Batch,
-                Some(BatchCapability {
-                    entry_point: BatchEntryPoint::MineruDoParse,
-                    timing_scope: crate::types::BatchTimingScope::ColdEndToEndSubprocess,
-                    per_item_timing: false,
-                })
+    fn mineru_batch_provenance_preserves_each_api_execution_contract() {
+        for (entry_point, expected) in [
+            (
+                BatchEntryPoint::MineruDoParse,
+                "MinerU 3.4.5 do_parse pipeline; model batches span documents through doc_analyze_streaming processing windows",
             ),
-            "MinerU 3.4.4 do_parse pipeline; model batches span documents through doc_analyze_streaming processing windows"
-        );
+            (
+                BatchEntryPoint::MineruParser,
+                "MinerU 4.2.3 basic CPU parser; sequential documents sharing one parser; no cross-document model batching",
+            ),
+        ] {
+            let capability = BatchCapability {
+                entry_point,
+                timing_scope: crate::types::BatchTimingScope::ColdEndToEndSubprocess,
+                per_item_timing: false,
+            };
+            assert_eq!(worker_semantics(BenchmarkMode::Batch, Some(capability)), expected);
+        }
     }
 
     #[test]
@@ -766,6 +948,25 @@ mod tests {
     }
 
     #[test]
+    fn steady_native_provenance_uses_embedded_thread_budget_and_build_identity() {
+        use crate::adapters::native::NativeAdapter;
+
+        let mut extraction = xberg::ExtractionConfig::default();
+        extraction.concurrency.get_or_insert_with(Default::default).max_threads = Some(3);
+        let adapter = NativeAdapter::with_config(extraction);
+
+        assert_eq!(
+            configured_thread_budget(BenchmarkMode::SingleFile, None, &adapter),
+            Some(3)
+        );
+        assert_eq!(
+            adapter.executable_build_identity().unwrap().build_id,
+            xberg::embedded_build_id()
+        );
+        assert!(adapter.executable_provenance().unwrap().blake3.is_some());
+    }
+
+    #[test]
     fn xberg_batch_provenance_agrees_with_legacy_fallback() {
         use crate::adapters::subprocess::SubprocessAdapter;
 
@@ -820,24 +1021,8 @@ mod tests {
             None
         );
     }
-
-    #[test]
-    fn old_framework_provenance_deserializes_without_thread_budget() {
-        let provenance: FrameworkProvenance = serde_json::from_value(serde_json::json!({
-            "name": "xberg-markdown-baseline-batch",
-            "version": "1.0.0",
-            "executable": null,
-            "models": [],
-            "batch_capability": null,
-            "requested_workers": 4,
-            "effective_workers": null,
-            "worker_semantics": "legacy",
-            "effective_warmup_iterations": 0,
-            "eligible_documents": 4,
-            "batch_partitions": 1
-        }))
-        .unwrap();
-
-        assert_eq!(provenance.configured_thread_budget, None);
-    }
 }
+
+#[cfg(test)]
+#[path = "provenance_compat_tests.rs"]
+mod provenance_compat_tests;

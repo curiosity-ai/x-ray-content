@@ -8,6 +8,31 @@
 use super::*;
 
 impl<'doc> TextExtractor<'doc> {
+    pub(super) fn sort_spans_preserving_script_geometry(&mut self) {
+        // Use dense indices during sorting, then restore source sequence gaps
+        // and raw baselines before deduplication or merging (GH#2275). ~keep
+        let original_geometry = self.preserve_script_baselines.then(|| {
+            self.spans
+                .iter_mut()
+                .enumerate()
+                .map(|(index, span)| {
+                    let original = (span.sequence, span.bbox.y);
+                    span.sequence = index;
+                    original
+                })
+                .collect::<Vec<_>>()
+        });
+        self.snap_superscript_baselines();
+        self.sort_spans_by_reading_order();
+        if let Some(original_geometry) = original_geometry {
+            for span in &mut self.spans {
+                let (sequence, baseline) = original_geometry[span.sequence];
+                span.sequence = sequence;
+                span.bbox.y = baseline;
+            }
+        }
+    }
+
     /// Deduplicate overlapping characters on the same line.
     ///
     /// Some PDFs render text multiple times at slightly different X positions
@@ -60,8 +85,7 @@ impl<'doc> TextExtractor<'doc> {
                     } else {
                         Self::DEDUP_OVERLAP_CAP_PT
                     };
-                    let threshold = (ref_width * Self::DEDUP_OVERLAP_RATIO).min(Self::DEDUP_OVERLAP_CAP_PT);
-                    ch.char == prev_ch && y_rounded == prev_y && (x - prev_x_val).abs() < threshold
+                    ch.char == prev_ch && y_rounded == prev_y && Self::overlaps_as_one_glyph(ref_width, x - prev_x_val)
                 } else {
                     false
                 };
@@ -109,93 +133,42 @@ impl<'doc> TextExtractor<'doc> {
     ///   (or below it by the same — covers subscript too), and
     /// - its X falls between the base's right edge and one base
     ///   font_size beyond (the position a superscript would
-    ///   appear when typeset directly after the base).
+    ///   appear when typeset directly after the base), and
+    /// - the span is upright. The test reads y as the line and x as
+    ///   the advance, which is false for a turned span: a mark on the
+    ///   baseline of a label turned 45 degrees sits half its size above
+    ///   and right of the glyph before it, so it would move onto that
+    ///   glyph's page y. A turned span is read in its own frame
+    ///   (`turned_runs`), not here. ~keep
     pub(super) fn snap_superscript_baselines(&mut self) {
-        let n = self.spans.len();
-        if n < 2 {
-            return;
-        }
-
-        // Snapshot the read-side fields we need so the borrow checker
-        // lets us mutate `self.spans[i].bbox.y` inside the loop. ~keep
         let snapshot: Vec<(f32, f32, f32, f32)> = self
             .spans
             .iter()
             .map(|s| (s.bbox.x, s.bbox.y, s.bbox.width, s.font_size))
             .collect();
-
-        // A valid base candidate `j` always has `y_offset = sy - by` in
-        // `[0, bfs*0.5]` (see the gates below), so `by` lies in
-        // `[sy - bfs*0.5, sy] ⊆ [sy - max_fs*0.5, sy]`. Sort span indices by
-        // Y once and, per candidate, binary-search that Y-window instead of
-        // rescanning all spans — this turns the previous O(n²) double loop
-        // (which hung for >30 s on archive.org / Google-Books pages whose
-        // invisible hOCR layer emits thousands of spans) into roughly
-        // O(n log n + n·window). The window is a strict superset of the
-        // acceptable bases, so the result is identical to the full scan. ~keep
-        let max_fs = snapshot.iter().map(|s| s.3).fold(0.0f32, f32::max);
-        let max_half_em = max_fs * 0.5;
-        let mut by_order: Vec<usize> = (0..n).collect();
-        by_order.sort_by(|&a, &b| crate::utils::safe_float_cmp(snapshot[a].1, snapshot[b].1));
-        let ys_sorted: Vec<f32> = by_order.iter().map(|&idx| snapshot[idx].1).collect();
-
-        for i in 0..n {
-            let (sx, sy, _sw, sfs) = snapshot[i];
-            if sfs <= 0.0 {
-                continue;
-            }
-            // Find the closest base candidate (in Y) that satisfies
-            // the super/subscript geometry. Pick the smallest |y_offset|
-            // tie-breaker so a candidate sandwiched between two body
-            // lines snaps onto the nearer one. ~keep
-            let mut best_base_y: Option<f32> = None;
-            let mut best_abs_offset = f32::MAX;
-            // Candidates have `by ∈ [sy - max_half_em, sy]`; restrict the scan
-            // to that contiguous slice of the Y-sorted index. ~keep
-            let lo = ys_sorted.partition_point(|&y| y < sy - max_half_em);
-            let hi = ys_sorted.partition_point(|&y| y <= sy);
-            for &j in &by_order[lo..hi] {
-                if i == j {
-                    continue;
+        // When the snap is kept, the spans still carry their sequence, so a pen mark follows the span
+        // to its snapped y. Under `preserve_script_baselines` the caller renumbers the spans and
+        // restores the original geometry, which the marks were taken at. ~keep
+        let moves_marks = !self.preserve_script_baselines;
+        for (span, base_y) in self
+            .spans
+            .iter_mut()
+            .zip(snapped_script_baselines(&snapshot, SnapReach::EXTRACTOR))
+        {
+            if let Some(base_y) = base_y.filter(|_| span.rotation_degrees == 0.0) {
+                if moves_marks {
+                    self.raw_script_baselines
+                        .push((span.bbox.x, span.font_size, base_y, span.bbox.y));
                 }
-                let (bx, by, bw, bfs) = snapshot[j];
-                if bfs <= sfs * 1.15 {
-                    continue;
+                let marked = moves_marks && self.pen_continuations.remove(&SpanKey::of(span));
+                let ocr_layer = moves_marks && self.ocr_layer_spans.remove(&SpanKey::of(span));
+                span.bbox.y = base_y;
+                if marked {
+                    self.pen_continuations.insert(SpanKey::of(span));
                 }
-                let y_offset = sy - by;
-                let half_em = bfs * 0.5;
-                if y_offset.abs() > half_em {
-                    continue;
+                if ocr_layer {
+                    self.ocr_layer_spans.insert(SpanKey::of(span));
                 }
-                // Skip subscripts (lowered glyphs). The document-level
-                // pass `apply_super_sub_script_substitutions` needs to
-                // see them at their original lowered baseline so it can
-                // substitute ASCII digits with U+2080..U+2089 (e.g.
-                // H2O -> H\u{2082}O). Snapping them onto the base
-                // baseline would defeat that substitution. ~keep
-                if y_offset < 0.0 {
-                    continue;
-                }
-                // X adjacency: the candidate's left edge must sit
-                // near the base's right edge — within one base
-                // font_size to the right and a small slack to the
-                // left for kerning. Combining diacritics are
-                // excluded by the size-ratio gate above (they
-                // typically share font_size with their base
-                // letter, failing `bfs > sfs * 1.15`). ~keep
-                let base_right = bx + bw;
-                let dx = sx - base_right;
-                if dx < -bfs * 0.25 || dx > bfs {
-                    continue;
-                }
-                let abs_off = y_offset.abs();
-                if abs_off < best_abs_offset {
-                    best_abs_offset = abs_off;
-                    best_base_y = Some(by);
-                }
-            }
-            if let Some(by) = best_base_y {
-                self.spans[i].bbox.y = by;
             }
         }
     }
@@ -397,6 +370,53 @@ impl<'doc> TextExtractor<'doc> {
     /// collapse legitimate single-glyph spans of adjacent narrow glyphs
     /// (`ll`, `rr`, `II`, `ii` at small font sizes) in PDFs that emit text
     /// glyph-by-glyph with kerning.
+    ///
+    /// Geometric check — require BOTH position AND text to match. Split out
+    /// of `deduplicate_overlapping_spans` unchanged, for file size. ~keep
+    fn is_geometric_duplicate_span(
+        span: &TextSpan,
+        y_rounded: i32,
+        x: f32,
+        prev_y_rounded: Option<i32>,
+        prev_x: Option<f32>,
+        prev_text: Option<&str>,
+    ) -> bool {
+        let (Some(prev_y), Some(prev_x_val), Some(prev_txt)) = (prev_y_rounded, prev_x, prev_text) else {
+            return false;
+        };
+        let char_count = span.text.chars().count().max(1) as f32;
+        let per_glyph_width = (span.bbox.width / char_count).max(0.1);
+        let threshold = (per_glyph_width * Self::DEDUP_OVERLAP_RATIO).min(Self::DEDUP_OVERLAP_CAP_PT);
+        y_rounded == prev_y && (x - prev_x_val).abs() < threshold && span.text == prev_txt
+    }
+
+    /// Content-based deduplication — require positions to OVERLAP. Split out
+    /// of `deduplicate_overlapping_spans`. Short runs are included so a fake-bold
+    /// overprint is deduplicated, on the per-glyph advance bar PHASE 1 uses, so
+    /// repeated letters a full advance apart are not confused with one. ~keep
+    fn is_content_duplicate_span(span: &TextSpan, seen_content: &AHashMap<String, Vec<(f32, f32)>>) -> bool {
+        // A quarter-turned run advances along the page's Y axis, so the overlap
+        // bar applies to Y and the 2 pt line tolerance to X. ~keep
+        let vertical = (span.rotation_degrees.rem_euclid(180.0) - 90.0).abs() < 45.0;
+        let advance_extent = if vertical { span.bbox.height } else { span.bbox.width };
+        let per_glyph_width = (advance_extent / span.text.chars().count().max(1) as f32).max(0.1);
+        let x_bar = if span.text.len() >= 5 {
+            5.0
+        } else {
+            (per_glyph_width * Self::DEDUP_OVERLAP_RATIO).min(Self::DEDUP_OVERLAP_CAP_PT)
+        };
+        seen_content.get(&span.text).is_some_and(|seen| {
+            seen.iter().any(|(prev_x_val, prev_y_val)| {
+                let (along, cross) = if vertical {
+                    ((span.bbox.y - prev_y_val).abs(), (span.bbox.x - prev_x_val).abs())
+                } else {
+                    ((span.bbox.x - prev_x_val).abs(), (span.bbox.y - prev_y_val).abs())
+                };
+                cross < 2.0 && along < x_bar
+            })
+        })
+    }
+
     pub(super) fn deduplicate_overlapping_spans(&mut self) {
         if self.spans.is_empty() {
             return;
@@ -414,11 +434,12 @@ impl<'doc> TextExtractor<'doc> {
 
         let old_len = self.spans.len();
         let spans = std::mem::take(&mut self.spans);
-        let mut deduplicated = Vec::with_capacity(old_len);
+        let mut deduplicated: Vec<TextSpan> = Vec::with_capacity(old_len);
         let mut prev_y_rounded: Option<i32> = None;
         let mut prev_x: Option<f32> = None;
-        let mut prev_text: Option<String> = None;
-        let mut seen_content: std::collections::HashMap<String, (f32, f32)> = std::collections::HashMap::new();
+        // The most recent positions a string was kept at: one slot misses an overprint. ~keep
+        const MAX_TRACKED_POSITIONS: usize = 32;
+        let mut seen_content: AHashMap<String, Vec<(f32, f32)>> = AHashMap::new();
 
         let mut geometric_skips = 0;
         let mut content_skips = 0;
@@ -427,35 +448,15 @@ impl<'doc> TextExtractor<'doc> {
             let y_rounded = span.bbox.y.round() as i32;
             let x = span.bbox.x;
 
-            // Geometric deduplication — require BOTH position AND text match ~keep
-            let geometric_duplicate =
-                if let (Some(prev_y), Some(prev_x_val), Some(prev_txt)) = (prev_y_rounded, prev_x, &prev_text) {
-                    let char_count = span.text.chars().count().max(1) as f32;
-                    let per_glyph_width = (span.bbox.width / char_count).max(0.1);
-                    let threshold = (per_glyph_width * Self::DEDUP_OVERLAP_RATIO).min(Self::DEDUP_OVERLAP_CAP_PT);
-                    y_rounded == prev_y && (x - prev_x_val).abs() < threshold && span.text == *prev_txt
-                } else {
-                    false
-                };
-
-            // Content-based deduplication — require positions to OVERLAP ~keep
-            let content_duplicate = if span.text.len() >= 5 {
-                if let Some((prev_x_val, prev_y_val)) = seen_content.get(&span.text) {
-                    let y_diff = (span.bbox.y - prev_y_val).abs();
-                    let x_diff = (span.bbox.x - prev_x_val).abs();
-
-                    // Only dedup when spans overlap geometrically (X within 5pt)
-                    // NOT when they're at different positions on the same line ~keep
-                    let same_line = y_diff < 2.0;
-                    let overlapping_position = x_diff < 5.0;
-
-                    same_line && overlapping_position
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let geometric_duplicate = Self::is_geometric_duplicate_span(
+                &span,
+                y_rounded,
+                x,
+                prev_y_rounded,
+                prev_x,
+                deduplicated.last().map(|kept| kept.text.as_str()),
+            );
+            let content_duplicate = Self::is_content_duplicate_span(&span, &seen_content);
 
             if geometric_duplicate {
                 geometric_skips += 1;
@@ -464,11 +465,11 @@ impl<'doc> TextExtractor<'doc> {
             } else {
                 prev_y_rounded = Some(y_rounded);
                 prev_x = Some(x);
-                prev_text = Some(span.text.clone());
-
-                if span.text.len() >= 5 {
-                    seen_content.insert(span.text.clone(), (span.bbox.x, span.bbox.y));
+                let at = seen_content.entry(span.text.clone()).or_default();
+                if at.len() == MAX_TRACKED_POSITIONS {
+                    at.remove(0);
                 }
+                at.push((span.bbox.x, span.bbox.y));
                 deduplicated.push(span);
             }
         }
@@ -495,9 +496,53 @@ impl<'doc> TextExtractor<'doc> {
     /// Keyed by lowercased text + rounded (x, y) bucket to make the
     /// lookup O(1) without quadratic bbox comparisons on large pages.
     /// The actual overlap check falls through to a real IoU on collision.
-    fn dedup_stroke_fill_overlap(&mut self) {
-        use std::collections::HashMap;
+    ///
+    /// Intersection-over-union of two bounding boxes. Split out of
+    /// `dedup_stroke_fill_overlap` unchanged, for file size. ~keep
+    fn bbox_iou(a: &crate::geometry::Rect, b: &crate::geometry::Rect) -> f32 {
+        let ix1 = a.x.max(b.x);
+        let iy1 = a.y.max(b.y);
+        let ix2 = (a.x + a.width).min(b.x + b.width);
+        let iy2 = (a.y + a.height).min(b.y + b.height);
+        if ix2 <= ix1 || iy2 <= iy1 {
+            return 0.0;
+        }
+        let inter = (ix2 - ix1) * (iy2 - iy1);
+        let area_a = a.width * a.height;
+        let area_b = b.width * b.height;
+        let union = area_a + area_b - inter;
+        if union > 0.0 { inter / union } else { 0.0 }
+    }
 
+    /// True if `b` has an IoU-duplicate (>= `threshold`) among the bboxes
+    /// stored in `grid`'s 3x3 cell neighbourhood around `(cx, cy)`. A
+    /// partner with IoU >= 0.7 is within ≈0.176·width, so it always falls in
+    /// this neighbourhood — querying it finds every match a full scan would.
+    /// Saturating bounds: a span with an extreme/out-of-page bbox can push
+    /// cx/cy to the i32 limits, where `cx + 1` would overflow in an
+    /// overflow-checked build (observed on 1008.3918v2.pdf). Split out of
+    /// `dedup_stroke_fill_overlap` unchanged, for file size. ~keep
+    fn grid_has_iou_duplicate(
+        grid: &AHashMap<(i32, i32), Vec<crate::geometry::Rect>>,
+        cx: i32,
+        cy: i32,
+        b: &crate::geometry::Rect,
+        threshold: f32,
+    ) -> bool {
+        for gx in cx.saturating_sub(1)..=cx.saturating_add(1) {
+            for gy in cy.saturating_sub(1)..=cy.saturating_add(1) {
+                let Some(others) = grid.get(&(gx, gy)) else {
+                    continue;
+                };
+                if others.iter().any(|other| Self::bbox_iou(b, other) >= threshold) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn dedup_stroke_fill_overlap(&mut self) {
         if self.spans.len() < 2 {
             return;
         }
@@ -510,8 +555,8 @@ impl<'doc> TextExtractor<'doc> {
         // finds every match the full scan would. Only runs for text ≥ 2 chars
         // (shorter candidates rely on downstream positional dedup). ~keep
         const CELL: f32 = 16.0;
-        type Grid = HashMap<(i32, i32), Vec<crate::geometry::Rect>>;
-        let mut seen: HashMap<String, Grid> = HashMap::new();
+        type Grid = AHashMap<(i32, i32), Vec<crate::geometry::Rect>>;
+        let mut seen: AHashMap<String, Grid> = AHashMap::new();
         let mut kept: Vec<TextSpan> = Vec::with_capacity(old_len);
         let mut skipped = 0usize;
         for span in spans {
@@ -524,39 +569,9 @@ impl<'doc> TextExtractor<'doc> {
             let b = span.bbox;
             let cx = ((b.x + b.width * 0.5) / CELL).floor() as i32;
             let cy = ((b.y + b.height * 0.5) / CELL).floor() as i32;
-            let mut is_dup = false;
-            if let Some(grid) = seen.get(&key) {
-                // Saturating bounds: a span with an extreme/out-of-page bbox can
-                // push cx/cy to the i32 limits, where `cx + 1` would overflow in
-                // an overflow-checked build (observed on 1008.3918v2.pdf). ~keep
-                'outer: for gx in cx.saturating_sub(1)..=cx.saturating_add(1) {
-                    for gy in cy.saturating_sub(1)..=cy.saturating_add(1) {
-                        let Some(others) = grid.get(&(gx, gy)) else {
-                            continue;
-                        };
-                        for other in others {
-                            // IoU — intersection over union. >= 0.7 means the
-                            // two bboxes are almost the same rectangle, which is
-                            // what stroke+fill produces. ~keep
-                            let ix1 = b.x.max(other.x);
-                            let iy1 = b.y.max(other.y);
-                            let ix2 = (b.x + b.width).min(other.x + other.width);
-                            let iy2 = (b.y + b.height).min(other.y + other.height);
-                            if ix2 <= ix1 || iy2 <= iy1 {
-                                continue;
-                            }
-                            let inter = (ix2 - ix1) * (iy2 - iy1);
-                            let area_a = b.width * b.height;
-                            let area_b = other.width * other.height;
-                            let union = area_a + area_b - inter;
-                            if union > 0.0 && inter / union >= 0.7 {
-                                is_dup = true;
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-            }
+            let is_dup = seen
+                .get(&key)
+                .is_some_and(|grid| Self::grid_has_iou_duplicate(grid, cx, cy, &b, 0.7));
             if is_dup {
                 skipped += 1;
             } else {
@@ -698,7 +713,7 @@ impl<'doc> TextExtractor<'doc> {
             return None;
         }
         let mut sorted = gaps.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by(|a, b| a.total_cmp(b));
         // Return the LOWEST cluster border, not the widest jump: walking the
         // sorted gaps from the bottom, the first jump that leaves the intra-word
         // cluster for a real word gap. A qualifying border needs
@@ -724,5 +739,292 @@ impl<'doc> TextExtractor<'doc> {
             }
         }
         None
+    }
+}
+
+// Base candidates this thread examined for script snapping, so a test can bound the search without timing it.
+// ~keep
+#[cfg(test)]
+thread_local! {
+    pub(super) static SNAP_CANDIDATES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Base-line Y each span would snap to, by `(x, y, width, font_size)` snapshot, or `None`
+/// when the span is not a raised mark. Shared by the extractor's own sort and by the
+/// script-preserving row sort, so both agree on which marks stay inside their line.
+pub(crate) fn snapped_script_baselines(snapshot: &[(f32, f32, f32, f32)], reach: SnapReach) -> Vec<Option<f32>> {
+    snapped_script_bases(snapshot, reach)
+        .into_iter()
+        .map(|base| base.map(|(y, _)| y))
+        .collect()
+}
+
+/// Base line and base span index each span would snap to, or `None` when it is not a raised mark.
+///
+/// The index lets a reader that orders on script base lines keep a mark next to the span it
+/// annotates even when the input arrived with the mark on its own row.
+pub(crate) fn snapped_script_bases(snapshot: &[(f32, f32, f32, f32)], reach: SnapReach) -> Vec<Option<(f32, usize)>> {
+    let n = snapshot.len();
+    let mut snapped = vec![None; n];
+    if n < 2 {
+        return snapped;
+    }
+
+    // A valid base candidate `j` always has `y_offset = sy - by` in
+    // `[0, bfs*0.5]` (see the gates below), so `by` lies in
+    // `[sy - bfs*0.5, sy] ⊆ [sy - max_fs*0.5, sy]`. Sort span indices by
+    // Y once and, per candidate, binary-search that Y-window instead of
+    // rescanning all spans — this turns the previous O(n²) double loop
+    // (which hung for >30 s on archive.org / Google-Books pages whose
+    // invisible hOCR layer emits thousands of spans) into roughly
+    // O(n log n + n·window). The window is a strict superset of the
+    // acceptable bases, so the result is identical to the full scan. ~keep
+    let max_fs = snapshot.iter().map(|s| s.3).fold(0.0f32, f32::max);
+    let max_half_em = max_fs * reach.max_shift_em;
+    let mut by_order: Vec<usize> = (0..n).collect();
+    by_order.sort_by(|&a, &b| crate::utils::safe_float_cmp(snapshot[a].1, snapshot[b].1));
+    let ys_sorted: Vec<f32> = by_order.iter().map(|&idx| snapshot[idx].1).collect();
+
+    let search = SnapBaseSearch {
+        snapshot,
+        by_order: &by_order,
+        ys_sorted: &ys_sorted,
+        max_half_em,
+        reach,
+    };
+    for (i, slot) in snapped.iter_mut().enumerate() {
+        if snapshot[i].3 > 0.0 {
+            *slot = search.base_for(i);
+        }
+    }
+    snapped
+}
+
+/// How far a raised mark may sit from its base and how much smaller it must be.
+#[derive(Clone, Copy)]
+pub(crate) struct SnapReach {
+    /// Largest rise above the base line, in ems of the base.
+    pub(crate) max_shift_em: f32,
+    /// The base font size must be at least the mark's times this factor.
+    pub(crate) min_base_size_factor: f32,
+    /// Largest gap between the base's right edge and the mark, in ems of the base.
+    pub(crate) max_gap_em: f32,
+}
+
+impl SnapReach {
+    /// The extractor's own snap, which runs before the spans are merged.
+    pub(crate) const EXTRACTOR: Self = Self {
+        max_shift_em: 0.5,
+        min_base_size_factor: 1.15,
+        max_gap_em: 1.0,
+    };
+    /// The reading-order snap for a single raised glyph: at most 0.8 of its base (0.8 itself
+    /// qualifies), abutting it. Prose at 0.83 of a bullet, or a word 17pt right of a caution
+    /// icon, is not a mark. ~keep
+    pub(crate) const ORDERING: Self = Self {
+        max_shift_em: 0.35,
+        min_base_size_factor: 1.25,
+        max_gap_em: 0.25,
+    };
+    /// The reading-order snap for a phrase (a space, or more than three characters): it keeps the
+    /// looser size ratio but only when it abuts its base, so a phrase that continues a line
+    /// ("Dependents (see instructions):") stays on it while a step label beside a wider space
+    /// glyph does not. ~keep
+    pub(crate) const ORDERING_PHRASE: Self = Self {
+        max_shift_em: 0.35,
+        min_base_size_factor: 1.15,
+        max_gap_em: 0.4,
+    };
+    /// What counts as raised at all when grouping glyphs into clusters.
+    pub(crate) const RAISED: Self = Self {
+        max_shift_em: 0.35,
+        min_base_size_factor: 1.15,
+        max_gap_em: 1.0,
+    };
+}
+
+/// Y-sorted view of the span geometry `snap_superscript_baselines` searches.
+///
+/// `snapshot` holds `(x, y, width, font_size)` per span in span order;
+/// `by_order` is the span indices sorted by Y and `ys_sorted` the matching Y
+/// values, so a candidate's admissible base window is a contiguous slice.
+struct SnapBaseSearch<'a> {
+    snapshot: &'a [(f32, f32, f32, f32)],
+    by_order: &'a [usize],
+    ys_sorted: &'a [f32],
+    max_half_em: f32,
+    reach: SnapReach,
+}
+
+impl SnapBaseSearch<'_> {
+    /// Closest base candidate (in Y) that satisfies the super/subscript
+    /// geometry for span `i`, as its baseline and span index. Ties break on the
+    /// smallest `|y_offset|` so a candidate sandwiched between two body lines
+    /// snaps onto the nearer one.
+    fn base_for(&self, i: usize) -> Option<(f32, usize)> {
+        let (sx, sy, _sw, sfs) = self.snapshot[i];
+        let mut best_base: Option<(f32, usize)> = None;
+        let mut best_abs_offset = f32::MAX;
+        // Candidates have `by ∈ [sy - max_half_em, sy]`; restrict the scan
+        // to that contiguous slice of the Y-sorted index. ~keep
+        let lo = self.ys_sorted.partition_point(|&y| y < sy - self.max_half_em);
+        let hi = self.ys_sorted.partition_point(|&y| y <= sy);
+        for &j in &self.by_order[lo..hi] {
+            #[cfg(test)]
+            SNAP_CANDIDATES_EXAMINED.set(SNAP_CANDIDATES_EXAMINED.get() + 1);
+            if i == j {
+                continue;
+            }
+            let (bx, by, bw, bfs) = self.snapshot[j];
+            if bfs < sfs * self.reach.min_base_size_factor {
+                continue;
+            }
+            let y_offset = sy - by;
+            let half_em = bfs * self.reach.max_shift_em;
+            if y_offset.abs() > half_em {
+                continue;
+            }
+            // Skip subscripts (lowered glyphs). The document-level
+            // pass `apply_super_sub_script_substitutions` needs to
+            // see them at their original lowered baseline so it can
+            // substitute ASCII digits with U+2080..U+2089 (e.g.
+            // H2O -> H\u{2082}O). Snapping them onto the base
+            // baseline would defeat that substitution. ~keep
+            if y_offset < 0.0 {
+                continue;
+            }
+            // X adjacency: the candidate's left edge must sit
+            // near the base's right edge — within one base
+            // font_size to the right and a small slack to the
+            // left for kerning. Combining diacritics are
+            // excluded by the size-ratio gate above (they
+            // typically share font_size with their base
+            // letter, failing the size-ratio gate). ~keep
+            let base_right = bx + bw;
+            let dx = sx - base_right;
+            if dx < -bfs * 0.25 || dx > bfs * self.reach.max_gap_em {
+                continue;
+            }
+            let abs_off = y_offset.abs();
+            if abs_off < best_abs_offset {
+                best_abs_offset = abs_off;
+                best_base = Some((by, j));
+            }
+        }
+        best_base
+    }
+}
+
+#[cfg(test)]
+mod script_geometry_tests {
+    use super::*;
+
+    fn source_spans(script_y: f32, text_rise: f32, source_sequence: usize) -> Vec<TextSpan> {
+        [
+            ("base", 100.0, 700.0, 10.0, 12.0, 1),
+            ("2", 110.0, script_y, 4.0, 8.0, source_sequence),
+            ("figure label", 100.0, 500.0, 40.0, 8.0, source_sequence),
+            ("caption", 100.0, 300.0, 40.0, 10.0, source_sequence),
+        ]
+        .into_iter()
+        .map(|(text, x, y, width, font_size, sequence)| TextSpan {
+            text: text.to_string(),
+            bbox: crate::geometry::Rect::new(x, y, width, font_size),
+            font_size,
+            font_name: format!("source-{text}").into(),
+            is_italic: text == "caption",
+            primary_detected: text == "figure label",
+            mirrored: text == "caption",
+            page_rotation_applied: if text == "figure label" { 90 } else { 0 },
+            sequence,
+            text_rise: if text == "2" { text_rise } else { 0.0 },
+            char_x_offsets: vec![x],
+            char_widths: vec![width],
+            ..Default::default()
+        })
+        .collect()
+    }
+
+    fn span_multiset(spans: &[TextSpan]) -> Vec<(String, bool, i32)> {
+        let mut records = spans
+            .iter()
+            .map(|span| {
+                (
+                    serde_json::to_string(span).unwrap(),
+                    span.mirrored,
+                    span.page_rotation_applied,
+                )
+            })
+            .collect::<Vec<_>>();
+        records.sort();
+        records
+    }
+
+    fn assert_preserved_after_sort(original: Vec<TextSpan>) {
+        let mut extractor = TextExtractor::new();
+        extractor.preserve_script_baselines = true;
+        extractor.spans = original.clone();
+        extractor.spans.reverse();
+        extractor.sort_spans_preserving_script_geometry();
+        assert_eq!(extractor.spans.len(), 4);
+        assert_eq!(span_multiset(&extractor.spans), span_multiset(&original));
+        assert_eq!(
+            extractor
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>(),
+            ["base", "2", "figure label", "caption"]
+        );
+    }
+
+    #[test]
+    fn should_preserve_each_source_span_when_form_and_page_sequences_collide() {
+        for (script_y, text_rise, sequence) in [
+            (703.0, 0.0, 0),
+            (700.0, 0.375, 0),
+            (703.0, 0.0, usize::MAX),
+            (700.0, 0.375, usize::MAX),
+        ] {
+            let original = source_spans(script_y, text_rise, sequence);
+            assert_eq!(original.iter().filter(|span| span.sequence == sequence).count(), 3);
+            assert_preserved_after_sort(original);
+        }
+    }
+
+    #[test]
+    fn should_preserve_unique_source_sequences_and_geometry_after_reordering() {
+        for (script_y, text_rise) in [(703.0, 0.0), (700.0, 0.375)] {
+            let mut original = source_spans(script_y, text_rise, 0);
+            for (span, sequence) in original.iter_mut().zip([usize::MAX, 7, 2, 99]) {
+                span.sequence = sequence;
+            }
+            assert_preserved_after_sort(original);
+        }
+    }
+
+    #[test]
+    fn should_keep_default_script_snapping_with_colliding_source_sequences() {
+        let mut extractor = TextExtractor::new();
+        extractor.spans = source_spans(703.0, 0.0, usize::MAX);
+        extractor.sort_spans_preserving_script_geometry();
+        let coordinates = extractor
+            .spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.bbox.y))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            coordinates,
+            [
+                ("base", 700.0),
+                ("2", 700.0),
+                ("figure label", 500.0),
+                ("caption", 300.0)
+            ]
+        );
+        assert_eq!(
+            extractor.spans.iter().map(|span| span.sequence).collect::<Vec<_>>(),
+            [1, usize::MAX, usize::MAX, usize::MAX]
+        );
     }
 }

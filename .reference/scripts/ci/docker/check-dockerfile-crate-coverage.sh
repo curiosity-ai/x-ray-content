@@ -31,87 +31,161 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
-mapfile -t members < <(grep -oE '"crates/[a-zA-Z0-9_-]+"' Cargo.toml | tr -d '"' | sed 's#^crates/##')
+members=()
+while IFS= read -r member; do
+  members+=("$member")
+done < <(grep -oE '"crates/[a-zA-Z0-9_-]+"' Cargo.toml | tr -d '"' | sed 's#^crates/##' | sort -u)
+if [ "${#members[@]}" -eq 0 ]; then
+  echo "::error::no workspace crates found; refusing an empty coverage check" >&2
+  exit 1
+fi
 
 status=0
+dockerfile_count=0
 
 for dockerfile in docker/Dockerfile.*; do
-    [ -f "$dockerfile" ] || continue
+  [ -f "$dockerfile" ] || continue
+  dockerfile_count=$((dockerfile_count + 1))
 
-    for crate in "${members[@]}"; do
-        if grep -q "COPY crates/${crate}/ " "$dockerfile"; then
-            continue
-        fi
-        # Match a real sed delete ADDRESS for this exact crate, not a bare
-        # substring. `grep -q -- "$crate"` made the core member `xberg` a
-        # substring of every `/xberg-py/d`, `/xberg-node/d`, ... directive, so
-        # `xberg` counted as sed-excluded in all ten Dockerfiles and a missing
-        # `COPY crates/xberg/` could never be reported -- the #325 outage this
-        # script exists to prevent. The two address shapes in use are
-        # `/<crate>/d`, `/"crates\/<crate>"/d`, and -- in Dockerfile.cli, whose
-        # sed runs inside a double-quoted shell string -- the backslash-escaped
-        # `/\"crates\/<crate>\"/d`. The optional `\\?` covers that dialect; without
-        # it xberg-wasm reads as un-excluded and the check false-positives. ~keep
-        if grep "sed -i" "$dockerfile" | grep -qE "[/\"]${crate}\\\\?\"?/d"; then
-            continue
-        fi
-        echo "::error file=${dockerfile}::workspace member 'crates/${crate}' is neither COPYd nor sed-excluded"
-        status=1
-    done
+  for crate in "${members[@]}"; do
+    if grep -q "COPY crates/${crate}/ " "$dockerfile"; then
+      continue
+    fi
+    # Match a real sed delete ADDRESS for this exact crate, not a bare
+    # substring. `grep -q -- "$crate"` made the core member `xberg` a
+    # substring of every `/xberg-py/d`, `/xberg-node/d`, ... directive, so
+    # `xberg` counted as sed-excluded in all ten Dockerfiles and a missing
+    # `COPY crates/xberg/` could never be reported -- the #325 outage this
+    # script exists to prevent. The two address shapes in use are
+    # `/<crate>/d`, `/"crates\/<crate>"/d`, and -- in Dockerfile.cli, whose
+    # sed runs inside a double-quoted shell string -- the backslash-escaped
+    # `/\"crates\/<crate>\"/d`. The optional `\\?` covers that dialect; without
+    # it xberg-wasm reads as un-excluded and the check false-positives. ~keep
+    if grep "sed -i" "$dockerfile" | grep -qE "[/\"]${crate}\\\\?\"?/d"; then
+      continue
+    fi
+    echo "::error file=${dockerfile}::workspace member 'crates/${crate}' is neither COPYd nor sed-excluded"
+    status=1
+  done
 done
+
+if [ "$dockerfile_count" -eq 0 ]; then
+  echo "::error::no Dockerfiles found; refusing an empty coverage check" >&2
+  exit 1
+fi
 
 # Reverse direction: every `COPY crates/<x>/` must name a real workspace member.
 # Guards against a deleted crate leaving a dangling COPY behind.
 for dockerfile in docker/Dockerfile.*; do
-    [ -f "$dockerfile" ] || continue
+  [ -f "$dockerfile" ] || continue
 
-    while read -r copied; do
-        [ -n "$copied" ] || continue
-        for member in "${members[@]}"; do
-            if [ "$member" = "$copied" ]; then
-                copied=""
-                break
-            fi
-        done
-        [ -n "$copied" ] || continue
-        echo "::error file=${dockerfile}::COPY names 'crates/${copied}', which is not a Cargo workspace member (deleted crate?)"
-        status=1
-    done < <(grep -oE '^COPY crates/[a-zA-Z0-9_-]+/' "$dockerfile" \
-             | sed 's#^COPY crates/##; s#/$##' | sort -u)
+  while read -r copied; do
+    [ -n "$copied" ] || continue
+    for member in "${members[@]}"; do
+      if [ "$member" = "$copied" ]; then
+        copied=""
+        break
+      fi
+    done
+    [ -n "$copied" ] || continue
+    echo "::error file=${dockerfile}::COPY names 'crates/${copied}', which is not a Cargo workspace member (deleted crate?)"
+    status=1
+  done < <(grep -oE '^COPY crates/[a-zA-Z0-9_-]+/' "$dockerfile" |
+    sed 's#^COPY crates/##; s#/$##' | sort -u)
 done
 
 # Third direction: every COPYd crates/ path must survive .dockerignore, and every
 # crates/ entry in the allowlist must name a directory that still exists.
-mapfile -t allowed < <(grep -oE '^!crates/[a-zA-Z0-9_-]+' .dockerignore | sed 's#^!crates/##')
+allowed=()
+while IFS= read -r entry; do
+  allowed+=("$entry")
+done < <(grep -oE '^!crates/[a-zA-Z0-9_-]+' .dockerignore | sed 's#^!crates/##')
 
 for dockerfile in docker/Dockerfile.*; do
-    [ -f "$dockerfile" ] || continue
-    while read -r copied; do
-        [ -n "$copied" ] || continue
-        for entry in "${allowed[@]}"; do
-            if [ "$entry" = "$copied" ]; then
-                copied=""
-                break
-            fi
-        done
-        [ -n "$copied" ] || continue
-        echo "::error file=${dockerfile}::COPY names 'crates/${copied}', which .dockerignore excludes from the build context; buildx will fail with '\"/crates/${copied}\": not found'. Add '!crates/${copied}/' to .dockerignore"
-        status=1
-    done < <(grep -oE '^COPY crates/[a-zA-Z0-9_-]+/' "$dockerfile" \
-             | sed 's#^COPY crates/##; s#/$##' | sort -u)
+  [ -f "$dockerfile" ] || continue
+  while read -r copied; do
+    [ -n "$copied" ] || continue
+    for entry in ${allowed[@]+"${allowed[@]}"}; do
+      if [ "$entry" = "$copied" ]; then
+        copied=""
+        break
+      fi
+    done
+    [ -n "$copied" ] || continue
+    echo "::error file=${dockerfile}::COPY names 'crates/${copied}', which .dockerignore excludes from the build context; buildx will fail with '\"/crates/${copied}\": not found'. Add '!crates/${copied}/' to .dockerignore"
+    status=1
+  done < <(grep -oE '^COPY crates/[a-zA-Z0-9_-]+/' "$dockerfile" |
+    sed 's#^COPY crates/##; s#/$##' | sort -u)
 done
 
-for entry in "${allowed[@]}"; do
-    if [ ! -d "crates/${entry}" ]; then
-        echo "::error file=.dockerignore::allowlists 'crates/${entry}', which no longer exists. Stale entries hide real omissions"
-        status=1
+for entry in ${allowed[@]+"${allowed[@]}"}; do
+  if [ ! -d "crates/${entry}" ]; then
+    echo "::error file=.dockerignore::allowlists 'crates/${entry}', which no longer exists. Stale entries hide real omissions"
+    status=1
+  fi
+done
+
+# Fourth direction: the same reachability rule for `COPY scripts/...` lines. The
+# context starts at `*`, so an allowlisted script is the only kind that exists in
+# the build context; a missing entry fails buildx with "\"/scripts/...\": not found".
+# The crates/ passes above are structurally blind to this: Dockerfile.core copied
+# scripts/ci/verify_no_gpl_codecs.py while .dockerignore excluded it.
+script_allowed=()
+while IFS= read -r entry; do
+  script_allowed+=("$entry")
+done < <(grep -oE '^!scripts/[^[:space:]]*' .dockerignore | sed 's#^!##')
+for dockerfile in docker/Dockerfile.*; do
+  [ -f "$dockerfile" ] || continue
+  while read -r copied; do
+    [ -n "$copied" ] || continue
+    reachable=0
+    for entry in ${script_allowed[@]+"${script_allowed[@]}"}; do
+      if [ "$entry" = "$copied" ]; then
+        reachable=1
+        break
+      fi
+      case "$entry" in
+      */)
+        case "$copied" in
+        "$entry"*)
+          reachable=1
+          break
+          ;;
+        esac
+        ;;
+      esac
+    done
+    [ "$reachable" -eq 1 ] && continue
+    echo "::error file=${dockerfile}::COPY names '${copied}', which .dockerignore excludes from the build context; buildx will fail with '\"/${copied}\": not found'. Add '!${copied}' to .dockerignore"
+    status=1
+  done < <(grep -oE '^COPY scripts/[^[:space:]]+' "$dockerfile" | sed 's#^COPY ##' | sort -u)
+done
+
+# Fifth direction: every crate vendored under vendored/ (a path dependency or patch that is
+# NOT a workspace member, so the crates/ passes above never see it) must be COPYd by every
+# Dockerfile and allowlisted in .dockerignore. Missing either fails the Docker build with a
+# manifest-load error, a leg no non-Docker CI job exercises.
+for vendored_manifest in vendored/*/Cargo.toml; do
+  [ -f "$vendored_manifest" ] || continue
+  vendored_name="$(basename "$(dirname "$vendored_manifest")")"
+  if ! grep -qx "!vendored/${vendored_name}/" .dockerignore; then
+    echo "::error file=.dockerignore::vendored crate 'vendored/${vendored_name}' is not allowlisted; add '!vendored/${vendored_name}/'"
+    status=1
+  fi
+  for dockerfile in docker/Dockerfile.*; do
+    [ -f "$dockerfile" ] || continue
+    if ! grep -qE "^COPY vendored/${vendored_name}/ vendored/${vendored_name}/\$" "$dockerfile"; then
+      echo "::error file=${dockerfile}::vendored crate 'vendored/${vendored_name}' is not COPYd into the build stage"
+      status=1
     fi
+  done
 done
 
 if [ "$status" -eq 0 ]; then
-    echo "All Cargo workspace members are covered by every docker/Dockerfile.*,"
-    echo "every docker COPY of a crates/ path names a real workspace member,"
-    echo "and every COPYd path survives .dockerignore."
+  echo "Checked ${#members[@]} workspace crates across $dockerfile_count Dockerfiles."
+  echo "All Cargo workspace members are covered by every docker/Dockerfile.*,"
+  echo "every docker COPY of a crates/ path names a real workspace member,"
+  echo "and every COPYd path survives .dockerignore."
 fi
 
 exit "$status"

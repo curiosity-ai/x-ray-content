@@ -36,6 +36,7 @@ fn tight_limits() -> SecurityLimits {
         // No fixture in this file is a PDF, so the page cap is left at the
         // production default rather than dialled down like the others.
         max_pages: None,
+        max_html_elements: 1_000_000,
     }
 }
 
@@ -82,7 +83,10 @@ fn xml_oversize_text_fires_security_error() {
     let huge_text = "x".repeat(64);
     let payload = format!("<root>{}</root>", huge_text);
 
-    let cfg = config_with_tight_limits();
+    let cfg = ExtractionConfig {
+        strict_parse: true,
+        ..config_with_tight_limits()
+    };
     let err = extract_bytes_document_blocking(payload.as_bytes(), "application/xml", &cfg)
         .expect_err("oversize text must not extract successfully");
 
@@ -104,7 +108,10 @@ fn xml_oversize_attribute_fires_security_error() {
     let huge_attr = "v".repeat(128);
     let payload = format!("<root attr=\"{}\">ok</root>", huge_attr);
 
-    let cfg = config_with_tight_limits();
+    let cfg = ExtractionConfig {
+        strict_parse: true,
+        ..config_with_tight_limits()
+    };
     let err = extract_bytes_document_blocking(payload.as_bytes(), "application/xml", &cfg)
         .expect_err("oversize attribute must not extract successfully");
 
@@ -133,7 +140,10 @@ fn xml_string_growth_fires_security_error() {
     }
     payload.push_str("</root>");
 
-    let cfg = config_with_tight_limits();
+    let cfg = ExtractionConfig {
+        strict_parse: true,
+        ..config_with_tight_limits()
+    };
     let err = extract_bytes_document_blocking(payload.as_bytes(), "application/xml", &cfg)
         .expect_err("oversized cumulative content must not extract successfully");
 
@@ -146,6 +156,36 @@ fn xml_string_growth_fires_security_error() {
         err.to_string().to_lowercase().contains("content"),
         "expected content-too-large message, got {}",
         err
+    );
+}
+
+/// Without `strict_parse`, the same oversized XML falls back to plain text truncated to
+/// `max_content_size` and says so in a warning, so the limit still bounds the output.
+#[test]
+fn xml_string_growth_falls_back_to_truncated_plain_text_unless_strict() {
+    let mut payload = String::from("<root>");
+    for _ in 0..256 {
+        payload.push_str("<n>");
+        payload.push_str(&"x".repeat(30));
+        payload.push_str("</n>");
+    }
+    payload.push_str("</root>");
+
+    let cfg = config_with_tight_limits();
+    let doc = extract_bytes_document_blocking(payload.as_bytes(), "application/xml", &cfg)
+        .expect("non-strict extraction recovers from an oversized XML body");
+
+    assert!(
+        doc.content.len() <= 4096,
+        "recovered content must stay within max_content_size, got {} bytes",
+        doc.content.len()
+    );
+    assert!(
+        doc.processing_warnings
+            .iter()
+            .any(|warning| warning.message.contains("max_content_size")),
+        "expected a warning naming max_content_size, got {:?}",
+        doc.processing_warnings
     );
 }
 

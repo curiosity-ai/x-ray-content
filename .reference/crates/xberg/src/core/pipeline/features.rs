@@ -4,6 +4,8 @@
 //! embedding generation, and language detection.
 
 use crate::Result;
+#[cfg(feature = "chunking")]
+use crate::chunking::vectors::EmbeddingMemo;
 use crate::core::config::ExtractionConfig;
 #[cfg(feature = "chunking")]
 use crate::types::PageBoundary;
@@ -39,15 +41,134 @@ pub(crate) fn recompute_boundaries_from_pages(content: &str, pages: &[crate::typ
     located.into_iter().flatten().collect()
 }
 
+/// Bytes past the expected end of a page that [`locate_page_boundaries`] still searches.
+///
+/// A page is looked for only within twice the length of the pages not yet placed ahead of the
+/// search cursor, plus this much, so a page that did not render where the text suggests is
+/// interpolated instead of anchored on a far-away repeat of its first line, which would also
+/// push the cursor past every page after it (#3880). ~keep
+#[cfg(feature = "chunking")]
+const PAGE_SEARCH_SLACK: usize = 64 * 1024;
+
+/// Whole-text exact-block retries [`locate_page_boundaries`] may spend, as a multiple of the
+/// content length, on pages the window did not find. More than the slack of text that belongs to
+/// no page can separate two pages, and a retry finds the page there; the budget bounds the
+/// retries themselves, not the window searches each unplaced page still costs. ~keep
+#[cfg(feature = "chunking")]
+const PAGE_RETRY_SCANS: usize = 4;
+
+/// Whole-text exact-block retries for pages whose first line the window does find, as a multiple
+/// of the content length. Such pages drift in rendering rather than missing, are common, and must
+/// not use up [`PAGE_RETRY_SCANS`] for a later page that matches exactly; their own budget still
+/// bounds the total work. ~keep
+#[cfg(feature = "chunking")]
+const PAGE_ANCHORED_RETRY_SCANS: usize = 64;
+
 /// Paragraph-normalise a page's raw content: trim each `"\n\n"`-separated segment
 /// and drop empty segments, matching the rendering pipeline's paragraph trimming.
+#[cfg(all(test, feature = "chunking"))]
+fn normalize_page_content(raw: &str) -> Cow<'_, str> {
+    if raw.split("\n\n").all(|s| !s.is_empty() && s.trim().len() == s.len()) {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        raw.split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
+}
+
+/// The segments `normalize_page_content` joins with `"\n\n"`, without building the copy.
 #[cfg(feature = "chunking")]
-fn normalize_page_content(raw: &str) -> String {
-    raw.split("\n\n")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+fn normalized_segments(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split("\n\n").map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A page's paragraph-normalised text, matched against a haystack without allocating its copy.
+///
+/// `normalize_page_content` borrows an already-normal page but allocates a joined string for
+/// every page with trailing whitespace or empty paragraphs. Matching the segments directly finds
+/// the same first occurrence as `haystack[start..].find(&normalize_page_content(raw))`: every
+/// occurrence starts with the first trimmed segment, and candidates are tried in byte order. ~keep
+#[cfg(feature = "chunking")]
+struct NormalizedPage<'a> {
+    raw: &'a str,
+    /// Whether trimming changes `raw`, so its segments can be matched as one substring.
+    already_normal: bool,
+    len: usize,
+}
+
+#[cfg(feature = "chunking")]
+impl<'a> NormalizedPage<'a> {
+    fn new(raw: &'a str) -> Self {
+        if raw.split("\n\n").all(|s| !s.is_empty() && s.trim().len() == s.len()) {
+            return Self {
+                raw,
+                already_normal: true,
+                len: raw.len(),
+            };
+        }
+        let len = normalized_segments(raw)
+            .enumerate()
+            .fold(0usize, |total, (index, segment)| {
+                total + segment.len() + if index == 0 { 0 } else { 2 }
+            });
+        Self {
+            raw,
+            already_normal: false,
+            len,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The first byte of the normalised page in `haystack[*search_offset..]`, returned as an
+    /// absolute offset, like `haystack[*search_offset..].find(normalized)`.
+    fn find_from(&self, haystack: &str, search_offset: usize) -> Option<usize> {
+        let tail = haystack.get(search_offset..)?;
+        if self.already_normal {
+            return tail.find(self.raw).map(|relative| search_offset + relative);
+        }
+        let mut segments = normalized_segments(self.raw);
+        let Some(first) = segments.next() else {
+            return Some(search_offset);
+        };
+        let mut from = 0usize;
+        while let Some(relative) = tail.get(from..)?.find(first) {
+            let candidate = from + relative;
+            if self.matches_at(tail, candidate) {
+                return Some(search_offset + candidate);
+            }
+            // The next candidate may overlap this occurrence of the first segment.
+            let step = tail.get(candidate..)?.chars().next().map_or(0, char::len_utf8);
+            from = candidate + step;
+        }
+        None
+    }
+
+    fn matches_at(&self, tail: &str, start: usize) -> bool {
+        let mut cursor = start;
+        for (index, segment) in normalized_segments(self.raw).enumerate() {
+            if index > 0 {
+                if tail.get(cursor..).and_then(|rest| rest.strip_prefix("\n\n")).is_none() {
+                    return false;
+                }
+                cursor += 2;
+            }
+            let Some(end) = cursor.checked_add(segment.len()) else {
+                return false;
+            };
+            if tail.get(cursor..end) != Some(segment) {
+                return false;
+            }
+            cursor = end;
+        }
+        true
+    }
 }
 
 /// First pass: locate each page's content within `content`, advancing a monotonic
@@ -56,8 +177,13 @@ fn normalize_page_content(raw: &str) -> String {
 /// [`fill_boundary_gaps`].
 #[cfg(feature = "chunking")]
 fn locate_page_boundaries(content: &str, pages: &[crate::types::PageContent]) -> Vec<Option<PageBoundary>> {
+    // Length of the page text the cursor has not yet passed: pages that stayed unplaced, and the
+    // rest of a page the first-line fallback anchored, which advances the cursor by one line.
+    let mut unplaced = 0usize;
     let mut located = Vec::with_capacity(pages.len());
     let mut search_offset = 0usize;
+    let mut retry_budget = content.len().saturating_mul(PAGE_RETRY_SCANS);
+    let mut anchored_retry_budget = content.len().saturating_mul(PAGE_ANCHORED_RETRY_SCANS);
 
     for page in pages {
         if page.content.trim().is_empty() {
@@ -69,14 +195,47 @@ fn locate_page_boundaries(content: &str, pages: &[crate::types::PageContent]) ->
             continue;
         }
 
-        let normalized = normalize_page_content(&page.content);
+        let normalized = NormalizedPage::new(&page.content);
 
-        if let Some(boundary) = locate_exact_block(content, &normalized, page.page_number, &mut search_offset) {
+        let window_end = search_offset.saturating_add(unplaced.saturating_add(normalized.len()).saturating_mul(2));
+        let window =
+            &content[..content.floor_char_boundary(window_end.saturating_add(PAGE_SEARCH_SLACK).min(content.len()))];
+
+        if let Some(boundary) = locate_exact_block(window, &normalized, page.page_number, &mut search_offset) {
+            unplaced = 0;
             located.push(Some(boundary));
             continue;
         }
 
-        if let Some(boundary) = locate_by_first_line(content, page, &normalized, &mut search_offset) {
+        // An exact match beyond the window beats a first-line anchor inside it: the line may be
+        // repeated text that belongs to no page.
+        let remaining = content.len().saturating_sub(search_offset);
+        let first_line = page.content.lines().find(|l| !l.trim().is_empty()).map(str::trim);
+        let anchor_in_window = first_line.and_then(|line| window[search_offset..].find(line));
+        let budget = if anchor_in_window.is_some() {
+            &mut anchored_retry_budget
+        } else {
+            &mut retry_budget
+        };
+        if window.len() < content.len() && remaining <= *budget {
+            *budget -= remaining;
+            if let Some(boundary) = locate_exact_block(content, &normalized, page.page_number, &mut search_offset) {
+                unplaced = 0;
+                located.push(Some(boundary));
+                continue;
+            }
+        }
+
+        if let (Some(line), Some(anchor)) = (first_line, anchor_in_window) {
+            let boundary = locate_by_first_line(
+                content,
+                line,
+                search_offset + anchor,
+                page.page_number,
+                &normalized,
+                &mut search_offset,
+            );
+            unplaced = (boundary.byte_start + normalized.len()).saturating_sub(search_offset);
             located.push(Some(boundary));
             continue;
         }
@@ -85,6 +244,7 @@ fn locate_page_boundaries(content: &str, pages: &[crate::types::PageContent]) ->
             page = page.page_number,
             "Could not locate page content in rendered text — will interpolate boundary"
         );
+        unplaced += normalized.len();
         located.push(None);
     }
 
@@ -95,12 +255,11 @@ fn locate_page_boundaries(content: &str, pages: &[crate::types::PageContent]) ->
 #[cfg(feature = "chunking")]
 fn locate_exact_block(
     content: &str,
-    normalized: &str,
+    normalized: &NormalizedPage<'_>,
     page_number: u32,
     search_offset: &mut usize,
 ) -> Option<PageBoundary> {
-    let pos = content[*search_offset..].find(normalized)?;
-    let byte_start = *search_offset + pos;
+    let byte_start = normalized.find_from(content, *search_offset)?;
     let byte_end = content.floor_char_boundary(byte_start + normalized.len());
     *search_offset = byte_end;
     Some(PageBoundary {
@@ -110,7 +269,8 @@ fn locate_exact_block(
     })
 }
 
-/// Fallback locate: anchor on the page's first non-blank line only.
+/// Fallback locate: anchor on `line`, the page's first non-blank line, at `byte_start` where the
+/// caller found it inside the search window.
 ///
 /// The search cursor advances just past the matched anchor **line** — not the
 /// estimated full-page length — so a bad length estimate for this page cannot
@@ -122,24 +282,23 @@ fn locate_exact_block(
 #[cfg(feature = "chunking")]
 fn locate_by_first_line(
     content: &str,
-    page: &crate::types::PageContent,
-    normalized: &str,
+    line: &str,
+    byte_start: usize,
+    page_number: u32,
+    normalized: &NormalizedPage<'_>,
     search_offset: &mut usize,
-) -> Option<PageBoundary> {
-    let line = page.content.lines().find(|l| !l.trim().is_empty())?.trim();
-    let pos = content[*search_offset..].find(line)?;
-    let byte_start = *search_offset + pos;
+) -> PageBoundary {
     let raw_end = (byte_start + normalized.len()).min(content.len());
     let byte_end = content.floor_char_boundary(raw_end).max(byte_start);
 
     let safe_advance = content.floor_char_boundary((byte_start + line.len()).min(content.len()));
     *search_offset = safe_advance.max(*search_offset);
 
-    Some(PageBoundary {
-        page_number: page.page_number,
+    PageBoundary {
+        page_number,
         byte_start,
         byte_end,
-    })
+    }
 }
 
 /// Repair overlaps left by [`locate_by_first_line`]'s length estimate: walking
@@ -255,6 +414,18 @@ pub(crate) fn clamp_boundaries_to_text(boundaries: &[PageBoundary], text: &str) 
         .collect()
 }
 
+/// A DOCX page break, rendered or explicit, falls inside one document, so headings reach past it.
+#[cfg(feature = "chunking")]
+fn heading_scope(result: &ExtractedDocument) -> crate::chunking::HeadingScope {
+    #[cfg(feature = "office")]
+    if matches!(result.metadata.format, Some(crate::types::FormatMetadata::Docx(_))) {
+        return crate::chunking::HeadingScope::Document;
+    }
+    #[cfg(not(feature = "office"))]
+    let _ = result;
+    crate::chunking::HeadingScope::Page
+}
+
 /// Classify a tree-sitter code chunk's structural role from its node types.
 ///
 /// Inspects the top-level tree-sitter node kinds captured for the chunk and maps
@@ -313,7 +484,7 @@ fn classify_code_chunk(node_types: &[String]) -> crate::types::extraction::Chunk
 /// disregards, restricted to those the caller set away from their default value.
 ///
 /// Tree-sitter code-aware chunking always bypasses the general-purpose splitter,
-/// so `max_characters`/`overlap`/`chunker_type`/`trim`
+/// so `max_size`/`overlap`/`chunker_type`/`trim`
 /// are *always* ignored in that path — but warning about that unconditionally
 /// would fire on every code-chunked document, including the common case where
 /// the caller never touched chunking config and is relying on defaults. That's
@@ -324,8 +495,8 @@ fn overridden_code_chunk_settings(config: &crate::core::config::ChunkingConfig) 
     let default = crate::core::config::ChunkingConfig::default();
     let mut overridden = Vec::new();
 
-    if config.max_characters != default.max_characters {
-        overridden.push("max_characters");
+    if config.max_size != default.max_size {
+        overridden.push("max_size");
     }
     if config.overlap != default.overlap {
         overridden.push("overlap");
@@ -369,7 +540,7 @@ fn try_code_chunks(
         .iter()
         .enumerate()
         .map(|(chunk_index, chunk)| {
-            let token_count = token_counter.as_ref().map(|counter| counter(&chunk.text));
+            let token_count = token_counter.as_ref().and_then(|counter| counter(&chunk.text));
             Chunk {
                 content: chunk.text.clone(),
                 chunk_type: classify_code_chunk(&chunk.node_types),
@@ -398,6 +569,145 @@ fn try_code_chunks(
     Some(chunks)
 }
 
+/// Whether the extraction time limit was reached: model stages poll this between batches.
+#[cfg(feature = "chunking")]
+fn time_limit_reached(config: &ExtractionConfig) -> bool {
+    config
+        .cancel_token
+        .as_ref()
+        .is_some_and(crate::cancellation::CancellationToken::time_limit_reached)
+}
+
+/// Record that the time limit ended `stage` early: the stage's output is missing and the
+/// document must not be cached.
+pub(super) fn report_stage_cut(warnings: &mut Vec<ProcessingWarning>, config: &ExtractionConfig, stage: &str) {
+    if let Some(token) = config.cancel_token.as_ref() {
+        token.note_stage_cut();
+    }
+    crate::core::diagnostics::push_warning(
+        warnings,
+        "time_limit",
+        format!(
+            "Extraction reached extraction_timeout_secs before {stage} finished: it was stopped and its output \
+             is missing; the text and chunks produced so far are kept."
+        ),
+    );
+}
+
+/// Attach the configured chunk vectors (dense, sparse, late-interaction) to `result.chunks`.
+///
+/// Each stage polls the time limit between batches. A stage the limit ends attaches nothing, so
+/// the chunks stay without that kind of vector, and the cut is reported by [`report_stage_cut`].
+#[cfg(feature = "chunking")]
+fn attach_chunk_vectors(
+    result: &mut ExtractedDocument,
+    chunking_config: &crate::core::config::ChunkingConfig,
+    config: &ExtractionConfig,
+    memo: &EmbeddingMemo,
+) {
+    let _ = (config, memo);
+
+    #[cfg(feature = "embeddings")]
+    if let Some(ref embedding_config) = chunking_config.embedding
+        && let Some(ref mut chunks) = result.chunks
+    {
+        match crate::embeddings::generate_embeddings_for_chunks(
+            chunks,
+            embedding_config,
+            &|| time_limit_reached(config),
+            memo,
+        ) {
+            Ok(true) => {}
+            Ok(false) => report_stage_cut(&mut result.processing_warnings, config, "chunk embeddings"),
+            Err(e) => {
+                crate::core::extractor::cacheability::block_publication_after_stage_failure(&e);
+                tracing::warn!("Embedding generation failed: {e}. Check that ONNX Runtime is installed.");
+                result.processing_warnings.push(ProcessingWarning {
+                    source: Cow::Borrowed("embedding"),
+                    message: Cow::Owned(e.to_string()),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "embeddings"))]
+    if chunking_config.embedding.is_some() {
+        tracing::warn!(
+            "Embedding config provided but embeddings feature is not enabled. Recompile with --features embeddings."
+        );
+        result.processing_warnings.push(ProcessingWarning {
+            source: Cow::Borrowed("embedding"),
+            message: Cow::Borrowed("Embeddings feature not enabled"),
+        });
+    }
+
+    #[cfg(feature = "sparse-embeddings")]
+    if let Some(ref sparse_config) = chunking_config.sparse_embedding
+        && let Some(ref mut chunks) = result.chunks
+    {
+        match crate::chunking::vectors::generate_sparse_vectors_for_chunks(chunks, sparse_config, &|| {
+            time_limit_reached(config)
+        }) {
+            Ok(true) => {}
+            Ok(false) => report_stage_cut(&mut result.processing_warnings, config, "sparse chunk embeddings"),
+            Err(e) => {
+                crate::core::extractor::cacheability::block_publication_after_stage_failure(&e);
+                tracing::warn!("Sparse-embedding generation failed: {e}. Check that ONNX Runtime is installed.");
+                result.processing_warnings.push(ProcessingWarning {
+                    source: Cow::Borrowed("sparse_embedding"),
+                    message: Cow::Owned(e.to_string()),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "sparse-embeddings"))]
+    if chunking_config.sparse_embedding.is_some() {
+        tracing::warn!(
+            "Sparse-embedding config provided but sparse-embeddings feature is not enabled. Recompile with --features sparse-embeddings."
+        );
+        result.processing_warnings.push(ProcessingWarning {
+            source: Cow::Borrowed("sparse_embedding"),
+            message: Cow::Borrowed("sparse-embeddings feature not enabled"),
+        });
+    }
+
+    #[cfg(feature = "late-interaction")]
+    if let Some(ref late_config) = chunking_config.late_interaction
+        && let Some(ref mut chunks) = result.chunks
+    {
+        match crate::chunking::vectors::generate_late_interaction_vectors_for_chunks(chunks, late_config, &|| {
+            time_limit_reached(config)
+        }) {
+            Ok(true) => {}
+            Ok(false) => report_stage_cut(
+                &mut result.processing_warnings,
+                config,
+                "late-interaction chunk vectors",
+            ),
+            Err(e) => {
+                crate::core::extractor::cacheability::block_publication_after_stage_failure(&e);
+                tracing::warn!("Late-interaction generation failed: {e}. Check that ONNX Runtime is installed.");
+                result.processing_warnings.push(ProcessingWarning {
+                    source: Cow::Borrowed("late_interaction"),
+                    message: Cow::Owned(e.to_string()),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "late-interaction"))]
+    if chunking_config.late_interaction.is_some() {
+        tracing::warn!(
+            "Late-interaction config provided but late-interaction feature is not enabled. Recompile with --features late-interaction."
+        );
+        result.processing_warnings.push(ProcessingWarning {
+            source: Cow::Borrowed("late_interaction"),
+            message: Cow::Borrowed("late-interaction feature not enabled"),
+        });
+    }
+}
+
 /// Execute chunking if configured.
 ///
 /// `heading_source_override`, when supplied, is a pre-rendered Markdown version of the
@@ -417,20 +727,50 @@ pub(super) fn execute_chunking(
     let _ = heading_source_override;
 
     #[cfg(feature = "chunking")]
+    execute_chunking_with_memo(result, config, heading_source_override, &EmbeddingMemo::default())?;
+
+    #[cfg(not(feature = "chunking"))]
+    if config.chunking.is_some() {
+        result.processing_warnings.push(ProcessingWarning {
+            source: Cow::Borrowed("chunking"),
+            message: Cow::Borrowed("Chunking feature not enabled"),
+        });
+    }
+
+    Ok(())
+}
+
+/// [`execute_chunking`] that shares already computed dense vectors through `memo`.
+#[cfg(feature = "chunking")]
+fn execute_chunking_with_memo(
+    result: &mut ExtractedDocument,
+    config: &ExtractionConfig,
+    heading_source_override: Option<&str>,
+    memo: &EmbeddingMemo,
+) -> Result<()> {
     if let Some(ref chunking_config) = config.chunking {
         // Synchronous stage — `entered()` is safe here because no `.await` follows.
         #[cfg(feature = "otel")]
         let _stage_span =
             crate::telemetry::spans::pipeline_stage_span(crate::telemetry::conventions::stages::CHUNKING).entered();
 
+        let failure_mark = crate::chunking::tokenizer_failure_mark();
+
         #[cfg(feature = "tree-sitter")]
-        if let Some(code_chunks) = try_code_chunks(result, &chunking_config.sizing) {
+        if let Some(mut code_chunks) = try_code_chunks(result, &chunking_config.sizing) {
+            // A failing backend leaves no chunk with a count, as in the text chunkers.
+            if crate::chunking::tokenizer_failure_since(failure_mark).is_some() {
+                for chunk in &mut code_chunks {
+                    chunk.metadata.token_count = None;
+                }
+            }
+            crate::chunking::report_tokenizer_failure(&mut result.processing_warnings, failure_mark);
             result.chunks = Some(code_chunks);
 
             let resolved_config = chunking_config.resolve_preset();
 
             // Tree-sitter code-aware chunking bypasses the general-purpose splitter
-            // entirely, so max_characters/overlap/chunker_type/trim are silently
+            // entirely, so max_size/overlap/chunker_type/trim are silently
             // ignored. Surface that (#260) — but
             // only when the caller actually moved one of those settings away from its
             // default; warning on every code-chunked document (the common case, where
@@ -447,75 +787,7 @@ pub(super) fn execute_chunking(
                     )),
                 });
             }
-            #[cfg(feature = "embeddings")]
-            if let Some(ref embedding_config) = resolved_config.embedding
-                && let Some(ref mut chunks) = result.chunks
-                && let Err(e) = crate::embeddings::generate_embeddings_for_chunks(chunks, embedding_config)
-            {
-                tracing::warn!("Embedding generation failed: {e}. Check that ONNX Runtime is installed.");
-                result.processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("embedding"),
-                    message: Cow::Owned(e.to_string()),
-                });
-            }
-
-            #[cfg(not(feature = "embeddings"))]
-            if resolved_config.embedding.is_some() {
-                tracing::warn!(
-                    "Embedding config provided but embeddings feature is not enabled. Recompile with --features embeddings."
-                );
-                result.processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("embedding"),
-                    message: Cow::Borrowed("Embeddings feature not enabled"),
-                });
-            }
-
-            #[cfg(feature = "sparse-embeddings")]
-            if let Some(ref sparse_config) = resolved_config.sparse_embedding
-                && let Some(ref mut chunks) = result.chunks
-                && let Err(e) = crate::chunking::vectors::generate_sparse_vectors_for_chunks(chunks, sparse_config)
-            {
-                tracing::warn!("Sparse-embedding generation failed: {e}. Check that ONNX Runtime is installed.");
-                result.processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("sparse_embedding"),
-                    message: Cow::Owned(e.to_string()),
-                });
-            }
-
-            #[cfg(not(feature = "sparse-embeddings"))]
-            if resolved_config.sparse_embedding.is_some() {
-                tracing::warn!(
-                    "Sparse-embedding config provided but sparse-embeddings feature is not enabled. Recompile with --features sparse-embeddings."
-                );
-                result.processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("sparse_embedding"),
-                    message: Cow::Borrowed("sparse-embeddings feature not enabled"),
-                });
-            }
-
-            #[cfg(feature = "late-interaction")]
-            if let Some(ref late_config) = resolved_config.late_interaction
-                && let Some(ref mut chunks) = result.chunks
-                && let Err(e) =
-                    crate::chunking::vectors::generate_late_interaction_vectors_for_chunks(chunks, late_config)
-            {
-                tracing::warn!("Late-interaction generation failed: {e}. Check that ONNX Runtime is installed.");
-                result.processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("late_interaction"),
-                    message: Cow::Owned(e.to_string()),
-                });
-            }
-
-            #[cfg(not(feature = "late-interaction"))]
-            if resolved_config.late_interaction.is_some() {
-                tracing::warn!(
-                    "Late-interaction config provided but late-interaction feature is not enabled. Recompile with --features late-interaction."
-                );
-                result.processing_warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("late_interaction"),
-                    message: Cow::Borrowed("late-interaction feature not enabled"),
-                });
-            }
+            attach_chunk_vectors(result, &resolved_config, config, memo);
 
             return Ok(());
         }
@@ -539,9 +811,13 @@ pub(super) fn execute_chunking(
             });
         }
 
+        // Chunking a formatted rendering never reads the plain-text boundaries. ~keep
+        let chunks_formatted =
+            config.output_format != crate::core::config::OutputFormat::Plain && result.formatted_content.is_some();
         let recomputed_boundaries: Option<Vec<PageBoundary>> = result
             .pages
             .as_deref()
+            .filter(|_| !chunks_formatted)
             .map(|pages| recompute_boundaries_from_pages(&result.content, pages));
 
         let page_boundaries: Option<&[PageBoundary]> = recomputed_boundaries
@@ -582,12 +858,25 @@ pub(super) fn execute_chunking(
             effective_page_boundaries.map(|boundaries| clamp_boundaries_to_text(boundaries, chunk_input));
         let effective_page_boundaries = clamped_boundaries.as_deref();
 
-        match crate::chunking::chunk_text_with_heading_source(
+        // The pages of the heading source, to map plain-text chunk offsets into it (#4452).
+        let heading_source_boundaries: Option<Vec<PageBoundary>> = heading_source
+            .zip(result.pages.as_deref())
+            .map(|(source, pages)| clamp_boundaries_to_text(&recompute_boundaries_from_pages(source, pages), source))
+            .filter(|boundaries| !boundaries.is_empty());
+
+        let chunked = crate::chunking::chunk_text_with_heading_source(
             chunk_input,
             chunking_config,
             effective_page_boundaries,
             heading_source,
-        ) {
+            heading_source_boundaries.as_deref(),
+            heading_scope(result),
+            &|| time_limit_reached(config),
+            memo,
+        );
+        crate::chunking::report_tokenizer_failure(&mut result.processing_warnings, failure_mark);
+
+        match chunked {
             Ok(chunking_result) => {
                 result.chunks = Some(chunking_result.chunks);
 
@@ -644,77 +933,11 @@ pub(super) fn execute_chunking(
                     crate::chunking::page_spans::populate_page_span_bboxes(chunks, structure);
                 }
 
-                #[cfg(feature = "embeddings")]
-                if let Some(ref embedding_config) = chunking_config.embedding
-                    && let Some(ref mut chunks) = result.chunks
-                    && let Err(e) = crate::embeddings::generate_embeddings_for_chunks(chunks, embedding_config)
-                {
-                    tracing::warn!("Embedding generation failed: {e}. Check that ONNX Runtime is installed.");
-                    result.processing_warnings.push(ProcessingWarning {
-                        source: Cow::Borrowed("embedding"),
-                        message: Cow::Owned(e.to_string()),
-                    });
-                }
-
-                #[cfg(not(feature = "embeddings"))]
-                if chunking_config.embedding.is_some() {
-                    tracing::warn!(
-                        "Embedding config provided but embeddings feature is not enabled. Recompile with --features embeddings."
-                    );
-                    result.processing_warnings.push(ProcessingWarning {
-                        source: Cow::Borrowed("embedding"),
-                        message: Cow::Borrowed("Embeddings feature not enabled"),
-                    });
-                }
-
-                #[cfg(feature = "sparse-embeddings")]
-                if let Some(ref sparse_config) = chunking_config.sparse_embedding
-                    && let Some(ref mut chunks) = result.chunks
-                    && let Err(e) = crate::chunking::vectors::generate_sparse_vectors_for_chunks(chunks, sparse_config)
-                {
-                    tracing::warn!("Sparse-embedding generation failed: {e}. Check that ONNX Runtime is installed.");
-                    result.processing_warnings.push(ProcessingWarning {
-                        source: Cow::Borrowed("sparse_embedding"),
-                        message: Cow::Owned(e.to_string()),
-                    });
-                }
-
-                #[cfg(not(feature = "sparse-embeddings"))]
-                if chunking_config.sparse_embedding.is_some() {
-                    tracing::warn!(
-                        "Sparse-embedding config provided but sparse-embeddings feature is not enabled. Recompile with --features sparse-embeddings."
-                    );
-                    result.processing_warnings.push(ProcessingWarning {
-                        source: Cow::Borrowed("sparse_embedding"),
-                        message: Cow::Borrowed("sparse-embeddings feature not enabled"),
-                    });
-                }
-
-                #[cfg(feature = "late-interaction")]
-                if let Some(ref late_config) = chunking_config.late_interaction
-                    && let Some(ref mut chunks) = result.chunks
-                    && let Err(e) =
-                        crate::chunking::vectors::generate_late_interaction_vectors_for_chunks(chunks, late_config)
-                {
-                    tracing::warn!("Late-interaction generation failed: {e}. Check that ONNX Runtime is installed.");
-                    result.processing_warnings.push(ProcessingWarning {
-                        source: Cow::Borrowed("late_interaction"),
-                        message: Cow::Owned(e.to_string()),
-                    });
-                }
-
-                #[cfg(not(feature = "late-interaction"))]
-                if chunking_config.late_interaction.is_some() {
-                    tracing::warn!(
-                        "Late-interaction config provided but late-interaction feature is not enabled. Recompile with --features late-interaction."
-                    );
-                    result.processing_warnings.push(ProcessingWarning {
-                        source: Cow::Borrowed("late_interaction"),
-                        message: Cow::Borrowed("late-interaction feature not enabled"),
-                    });
-                }
+                attach_chunk_vectors(result, chunking_config, config, memo);
             }
+            Err(crate::XbergError::Cancelled) => report_stage_cut(&mut result.processing_warnings, config, "chunking"),
             Err(e) => {
+                crate::core::extractor::cacheability::block_publication_after_stage_failure(&e);
                 result.processing_warnings.push(ProcessingWarning {
                     source: Cow::Borrowed("chunking"),
                     message: Cow::Owned(e.to_string()),
@@ -723,15 +946,206 @@ pub(super) fn execute_chunking(
         }
     }
 
-    #[cfg(not(feature = "chunking"))]
-    if config.chunking.is_some() {
-        result.processing_warnings.push(ProcessingWarning {
-            source: Cow::Borrowed("chunking"),
-            message: Cow::Borrowed("Chunking feature not enabled"),
-        });
-    }
-
     Ok(())
+}
+
+/// Chunks produced before Middle/Late post-processors run, so they can read `result.chunks`.
+///
+/// The pass leaves out the vector stages that do not shape chunk boundaries; the final pass
+/// attaches them once, to whichever chunks the result ends up with.
+#[cfg(feature = "chunking")]
+pub(super) struct ProvisionalChunks {
+    fingerprint: Option<Vec<ChunkFingerprint>>,
+    vector_stages: Option<ChunkVectorSplit>,
+    /// Dense vectors from the provisional pass, so the final pass does not embed them again.
+    memo: EmbeddingMemo,
+}
+
+#[cfg(not(feature = "chunking"))]
+pub(super) struct ProvisionalChunks;
+
+#[cfg(feature = "chunking")]
+type ChunkFingerprint = (usize, usize, Option<u32>, Option<u32>, u64);
+
+/// `config` split into the chunking pass and the vector stages it leaves for afterwards.
+#[cfg(feature = "chunking")]
+struct ChunkVectorSplit {
+    chunking_pass: ExtractionConfig,
+    deferred: ExtractionConfig,
+}
+
+/// Split the chunk vector stages out of `config`, or `None` when it asks for none.
+///
+/// Dense embeddings stay in the chunking pass for the semantic chunker, whose boundaries come
+/// from them.
+#[cfg(feature = "chunking")]
+fn split_chunk_vectors(config: &ExtractionConfig) -> Option<ChunkVectorSplit> {
+    let chunking = config.chunking.as_ref()?;
+    if chunking.embedding.is_none() && chunking.sparse_embedding.is_none() && chunking.late_interaction.is_none() {
+        return None;
+    }
+    let boundaries_need_embedding = chunking.chunker_type == crate::chunking::ChunkerType::Semantic;
+    let mut chunking_pass = config.clone();
+    let mut deferred = config.clone();
+    if let Some(pass) = chunking_pass.chunking.as_mut() {
+        pass.sparse_embedding = None;
+        pass.late_interaction = None;
+        if !boundaries_need_embedding {
+            pass.embedding = None;
+        }
+    }
+    if let Some(later) = deferred.chunking.as_mut()
+        && boundaries_need_embedding
+    {
+        later.embedding = None;
+    }
+    Some(ChunkVectorSplit {
+        chunking_pass,
+        deferred,
+    })
+}
+
+#[cfg(feature = "chunking")]
+fn chunk_fingerprints(chunks: &[crate::types::Chunk]) -> Vec<ChunkFingerprint> {
+    use std::hash::{Hash, Hasher};
+    chunks
+        .iter()
+        .map(|chunk| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            chunk.content.hash(&mut hasher);
+            (
+                chunk.metadata.byte_start,
+                chunk.metadata.byte_end,
+                chunk.metadata.first_page,
+                chunk.metadata.last_page,
+                hasher.finish(),
+            )
+        })
+        .collect()
+}
+
+/// Copy classifications from `processed` onto the `fresh` chunk that covers the same text:
+/// the processed chunk overlapping it by more than half of its bytes.
+#[cfg(feature = "chunking")]
+fn carry_classifications(processed: &[crate::types::Chunk], fresh: &mut [crate::types::Chunk]) {
+    for chunk in fresh.iter_mut() {
+        let (start, end) = (chunk.metadata.byte_start, chunk.metadata.byte_end);
+        let overlap = |other: &crate::types::Chunk| {
+            end.min(other.metadata.byte_end)
+                .saturating_sub(start.max(other.metadata.byte_start))
+        };
+        let best = processed
+            .iter()
+            .filter(|other| !other.metadata.classifications.is_empty())
+            .max_by_key(|other| overlap(other));
+        if let Some(best) = best
+            && overlap(best) * 2 > end.saturating_sub(start)
+        {
+            chunk
+                .metadata
+                .classifications
+                .clone_from(&best.metadata.classifications);
+        }
+    }
+}
+
+/// Chunk ahead of Middle/Late post-processors when one of them is active, leaving out the
+/// vector stages the final pass attaches.
+pub(super) fn execute_provisional_chunking(
+    result: &mut ExtractedDocument,
+    config: &ExtractionConfig,
+    heading_source_override: Option<&str>,
+    chunk_readers_active: bool,
+) -> Result<Option<ProvisionalChunks>> {
+    if !chunk_readers_active {
+        return Ok(None);
+    }
+    #[cfg(feature = "chunking")]
+    {
+        let vector_stages = split_chunk_vectors(config);
+        let pass_config = vector_stages.as_ref().map_or(config, |split| &split.chunking_pass);
+        let memo = EmbeddingMemo::default();
+        execute_chunking_with_memo(result, pass_config, heading_source_override, &memo)?;
+        let fingerprint = result.chunks.as_deref().map(chunk_fingerprints);
+        Ok(Some(ProvisionalChunks {
+            fingerprint,
+            vector_stages,
+            memo,
+        }))
+    }
+    #[cfg(not(feature = "chunking"))]
+    {
+        execute_chunking(result, config, heading_source_override)?;
+        Ok(Some(ProvisionalChunks))
+    }
+}
+
+/// Chunk the finished content for the result.
+///
+/// With a provisional pass behind it, chunks the post-processors saw and edited are kept when
+/// the text chunks the same way again, and their classifications follow the text otherwise.
+/// The vector stages the provisional pass left out run once, on the chunks the result keeps.
+pub(super) fn execute_final_chunking(
+    result: &mut ExtractedDocument,
+    config: &ExtractionConfig,
+    heading_source_override: Option<&str>,
+    provisional: Option<ProvisionalChunks>,
+    redaction_masked: bool,
+) -> Result<()> {
+    #[cfg(feature = "chunking")]
+    if let Some(provisional) = provisional {
+        let processed = result.chunks.take();
+        let pass_config = provisional
+            .vector_stages
+            .as_ref()
+            .map_or(config, |split| &split.chunking_pass);
+        let failure_mark = crate::chunking::tokenizer_failure_mark();
+        execute_chunking_with_memo(result, pass_config, heading_source_override, &provisional.memo)?;
+        let final_pass_failed = crate::chunking::tokenizer_failure_since(failure_mark).is_some();
+        if let Some(mut processed) = processed {
+            // The warning says token_count is unset: counts the provisional pass measured must not stand beside it.
+            if final_pass_failed {
+                for chunk in &mut processed {
+                    chunk.metadata.token_count = None;
+                }
+            }
+            match result.chunks.as_mut() {
+                Some(fresh) if provisional.fingerprint.as_deref() == Some(chunk_fingerprints(fresh).as_slice()) => {
+                    // Fresh chunking reads redacted content when anything was masked, so keep its
+                    // heading metadata even when processor edits let the provisional chunks stay.
+                    if redaction_masked {
+                        for (chunk, fresh_chunk) in processed.iter_mut().zip(fresh.iter()) {
+                            chunk.metadata.heading_context = fresh_chunk.metadata.heading_context.clone();
+                            chunk
+                                .metadata
+                                .heading_path
+                                .clone_from(&fresh_chunk.metadata.heading_path);
+                        }
+                    }
+                    result.chunks = Some(processed);
+                }
+                Some(fresh) => carry_classifications(&processed, fresh),
+                None => result.chunks = Some(std::mem::take(&mut processed)),
+            }
+        }
+        if let Some(split) = provisional.vector_stages
+            && let Some(chunking) = split.deferred.chunking.as_ref()
+        {
+            // The deferred dense stage runs only for a non-semantic chunker, whose provisional
+            // pass attached no dense vectors; a semantic chunker's deferred config leaves
+            // `embedding` unset. The provisional store therefore cannot carry a vector here. ~keep
+            attach_chunk_vectors(
+                result,
+                &chunking.resolve_preset(),
+                &split.deferred,
+                &EmbeddingMemo::default(),
+            );
+        }
+        return Ok(());
+    }
+    #[cfg(not(feature = "chunking"))]
+    let _ = (provisional, redaction_masked);
+    execute_chunking(result, config, heading_source_override)
 }
 
 /// Execute language detection if configured.
@@ -844,6 +1258,337 @@ mod tests {
             speaker_notes: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
+        }
+    }
+
+    /// A plain chunk that opens at a heading takes that heading even when the heading line repeats
+    /// text already seen earlier in the document (#4684).
+    #[test]
+    fn plain_chunk_opening_at_a_repeated_heading_line_takes_that_heading() {
+        let heading = "Applied Logistic Regression Second Edition Book And Solutions Manual Set";
+        let plain = format!("Download Ebook {heading}\n\n{heading}\n\nRight here, we have countless book.");
+        let markdown = format!("Download Ebook {heading}\n\n# {heading}\n\nRight here, we have countless book.");
+        let mut result = ExtractedDocument {
+            content: plain,
+            mime_type: std::borrow::Cow::Borrowed("text/markdown"),
+            ..Default::default()
+        };
+        let config = crate::core::config::ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Plain,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 100,
+                overlap: 0,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        execute_chunking(&mut result, &config, Some(&markdown)).unwrap();
+
+        let chunks = result.chunks.expect("chunks");
+        let opening = chunks
+            .iter()
+            .find(|chunk| chunk.content.starts_with(heading))
+            .unwrap_or_else(|| panic!("no chunk opens with the heading: {chunks:#?}"));
+        assert_eq!(opening.metadata.heading_path, [heading], "{chunks:#?}");
+    }
+
+    /// Plain output chunked against a longer Markdown rendering: each chunk takes the heading of its
+    /// own page, although the rendering's offsets run ahead of the plain ones (#4452).
+    #[test]
+    fn plain_chunks_take_the_heading_of_their_page_in_a_longer_rendering() {
+        let words = |w: &str| format!("{w} one two three four five six seven eight nine ten.");
+        let bold = |w: &str| {
+            format!("**{w}** **one** **two** **three** **four** **five** **six** **seven** **eight** **nine** **ten**.")
+        };
+        let page = |title: &str, w: &str| format!("{title}\n\n{}\n\n{}", words(w), words(&format!("{w}2")));
+        let md_page = |title: &str, w: &str| format!("# {title}\n\n{}\n\n{}", bold(w), bold(&format!("{w}2")));
+        let (plain_a, plain_b) = (page("Alpha", "first"), page("Beta", "second"));
+        let markdown = format!("{}\n\n{}", md_page("Alpha", "first"), md_page("Beta", "second"));
+        let mut result = ExtractedDocument {
+            content: format!("{plain_a}\n\n{plain_b}"),
+            mime_type: std::borrow::Cow::Borrowed("application/pdf"),
+            pages: Some(vec![make_page(1, plain_a), make_page(2, plain_b)]),
+            ..Default::default()
+        };
+        let config = crate::core::config::ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Plain,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 60,
+                overlap: 0,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        execute_chunking(&mut result, &config, Some(&markdown)).unwrap();
+
+        let chunks = result.chunks.expect("chunks");
+        let path_of = |needle: &str| {
+            let chunk = chunks
+                .iter()
+                .find(|chunk| chunk.content.contains(needle))
+                .unwrap_or_else(|| panic!("no chunk holds {needle:?}: {chunks:#?}"));
+            chunk
+                .metadata
+                .heading_context
+                .as_ref()
+                .map(|c| c.headings.iter().map(|h| h.text.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(path_of("first2"), ["Alpha"], "{chunks:#?}");
+        assert_eq!(path_of("second"), ["Beta"], "{chunks:#?}");
+        assert_eq!(path_of("second2"), ["Beta"], "{chunks:#?}");
+    }
+
+    /// A page without a heading of its own carries none from the page before, although that page's
+    /// heading lies in the rendering past where the plain text's second page starts (#4452).
+    #[test]
+    fn plain_chunks_scope_headings_by_the_pages_of_the_rendering() {
+        let filler = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda.";
+        let plain_one = format!("Intro\n\n{filler}\n\nLate heading\n\nclosing words of the first page.");
+        let plain_two = "Prose of the second page with no heading at all, only plain sentences.".to_string();
+        let bold = filler
+            .split(' ')
+            .map(|w| format!("**{w}**"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let markdown = format!(
+            "# Intro\n\n{bold}\n\n{bold}\n\n## Late heading\n\nclosing words of the first page.\n\n{plain_two}"
+        );
+        let mut result = ExtractedDocument {
+            content: format!("{plain_one}\n\n{plain_two}"),
+            mime_type: std::borrow::Cow::Borrowed("application/pdf"),
+            pages: Some(vec![make_page(1, plain_one), make_page(2, plain_two)]),
+            ..Default::default()
+        };
+        let config = crate::core::config::ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Plain,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 40,
+                overlap: 0,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        execute_chunking(&mut result, &config, Some(&markdown)).unwrap();
+
+        let chunks = result.chunks.expect("chunks");
+        let second_page = chunks
+            .iter()
+            .find(|chunk| chunk.content.contains("Prose of"))
+            .expect("chunk");
+        assert_eq!(second_page.metadata.first_page, Some(2), "{chunks:#?}");
+        assert!(second_page.metadata.heading_context.is_none(), "{chunks:#?}");
+    }
+
+    /// A page located by its plain text starts behind the `# ` of its rendered heading (#4359).
+    /// Not a DOCX, so headings stop at the page and only that rule keeps this one.
+    #[test]
+    fn chunk_keeps_the_heading_that_opens_its_page() {
+        let body = "The supplier sends a weekly report.";
+        let mut result = ExtractedDocument {
+            content: format!("Alpha\n\n{body}"),
+            formatted_content: Some(format!("# Alpha\n\n{body}")),
+            mime_type: std::borrow::Cow::Borrowed("application/pdf"),
+            pages: Some(vec![make_page(1, format!("Alpha\n\n{body}"))]),
+            ..Default::default()
+        };
+        let config = crate::core::config::ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Markdown,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 40,
+                overlap: 0,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        execute_chunking(&mut result, &config, None).unwrap();
+
+        let chunks = result.chunks.expect("chunks");
+        let last = chunks.last().expect("at least one chunk");
+        assert!(
+            last.metadata.byte_start >= 2,
+            "the chunk must start on the page: {chunks:#?}"
+        );
+        assert_eq!(last.metadata.heading_path, ["Alpha"], "{chunks:#?}");
+    }
+
+    /// A PDF whose second page opens with a heading, chunked from a registered renderer's output:
+    /// the page-1 title does not reach the chunk that opens page 2.
+    #[test]
+    fn chunk_opening_a_pdf_page_with_a_heading_drops_the_previous_page_title() {
+        let page_one = "General part\n\nThe supplier sends a weekly report.";
+        let page_two = "Organisation\n\nMeetings are held on Mondays.";
+        let mut result = ExtractedDocument {
+            content: format!("{page_one}\n\n{page_two}"),
+            formatted_content: Some(
+                "# General part\n\nThe supplier sends a weekly report.\n\n## Organisation\n\nMeetings are held on Mondays."
+                    .to_string(),
+            ),
+            mime_type: std::borrow::Cow::Borrowed("application/pdf"),
+            pages: Some(vec![make_page(1, page_one.to_string()), make_page(2, page_two.to_string())]),
+            ..Default::default()
+        };
+        let config = crate::core::config::ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Markdown,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 50,
+                overlap: 0,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        execute_chunking(&mut result, &config, None).unwrap();
+
+        let chunks = result.chunks.expect("chunks");
+        let opening = chunks
+            .iter()
+            .find(|chunk| chunk.content.starts_with("## Organisation"))
+            .unwrap_or_else(|| panic!("a chunk must open at the second heading: {chunks:#?}"));
+        assert_eq!(opening.metadata.heading_path, ["Organisation"], "{chunks:#?}");
+    }
+
+    /// Only a DOCX keeps headings across pages; a non-DOCX result with format metadata still
+    /// scopes headings to each page (#4396).
+    #[test]
+    fn non_docx_format_metadata_keeps_page_heading_scope() {
+        let page_one = "General part\n\nThe supplier sends a weekly report.";
+        let page_two = "Organisation\n\nMeetings are held on Mondays.";
+        let mut result = ExtractedDocument {
+            content: format!("{page_one}\n\n{page_two}"),
+            formatted_content: Some(
+                "# General part\n\nThe supplier sends a weekly report.\n\n## Organisation\n\nMeetings are held on Mondays."
+                    .to_string(),
+            ),
+            mime_type: std::borrow::Cow::Borrowed("application/pdf"),
+            pages: Some(vec![make_page(1, page_one.to_string()), make_page(2, page_two.to_string())]),
+            ..Default::default()
+        };
+        result.metadata.format = Some(crate::types::FormatMetadata::Text(crate::types::TextMetadata::default()));
+        let config = crate::core::config::ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Markdown,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 50,
+                overlap: 0,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        execute_chunking(&mut result, &config, None).unwrap();
+
+        let chunks = result.chunks.expect("chunks");
+        let opening = chunks
+            .iter()
+            .find(|chunk| chunk.content.starts_with("## Organisation"))
+            .unwrap_or_else(|| panic!("a chunk must open at the second heading: {chunks:#?}"));
+        assert_eq!(opening.metadata.heading_path, ["Organisation"], "{chunks:#?}");
+    }
+
+    #[test]
+    fn normalize_page_content_borrows_when_already_normal_and_matches_reference() {
+        let reference = |raw: &str| -> String {
+            raw.split("\n\n")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let cases = [
+            "",
+            "one",
+            "a\n\nb",
+            "a\n\n\nb",
+            " a\n\nb ",
+            "a \n\nb",
+            "a\n\n\n\nb",
+            "\n\na",
+            "a\n\n",
+            "a\nb\n\nc d",
+            "caf\u{e9}\u{a0}\n\nx",
+        ];
+        for raw in cases {
+            let got = normalize_page_content(raw);
+            assert_eq!(got, reference(raw), "input {raw:?}");
+            if !raw.is_empty() && reference(raw) == raw {
+                assert!(
+                    matches!(got, Cow::Borrowed(_)),
+                    "already-normal {raw:?} must not allocate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_page_finds_the_same_occurrence_as_the_normalized_copy() {
+        let raws = [
+            "",
+            " ",
+            "\n\n",
+            "one",
+            " one",
+            "one ",
+            "one \n\n",
+            " a \n\n b ",
+            "a\n\nb",
+            "a\n\n\nb",
+            "a\n\n\n\nb",
+            "a \n\nb",
+            "a\nb\n\nc d",
+            "aa\n\nb",
+            "aa \n\nb",
+            "\u{e9}\u{e9} \n\nb",
+            "caf\u{e9}\u{a0}\n\nx",
+            "\n\na\n\n",
+            "a\r\n\r\nb",
+        ];
+        let haystacks = [
+            "",
+            "one",
+            "one one",
+            "one\n\none",
+            " a \n\n b ",
+            "a\n\nb",
+            "a\n\nb a\n\nb",
+            "aaa\n\nb",
+            "aa\n\naa\n\nb",
+            "pre a\n\nb post a\n\nb",
+            "\u{e9}\u{e9}\u{e9}\n\nb \u{e9}\u{e9}\n\nb",
+            "a\nb\n\nc d",
+            "ba\n\nb",
+            "a\r\n\r\nb",
+        ];
+        for raw in raws {
+            let expected_text = normalize_page_content(raw);
+            let pattern = NormalizedPage::new(raw);
+            assert_eq!(pattern.len(), expected_text.len(), "raw={raw:?}");
+            for haystack in haystacks {
+                let mut starts: Vec<usize> = haystack.char_indices().map(|(index, _)| index).collect();
+                starts.push(haystack.len());
+                for start in starts {
+                    let expected = haystack[start..]
+                        .find(expected_text.as_ref())
+                        .map(|relative| start + relative);
+                    assert_eq!(
+                        pattern.find_from(haystack, start),
+                        expected,
+                        "raw={raw:?} haystack={haystack:?} start={start}"
+                    );
+                }
+            }
         }
     }
 
@@ -861,6 +1606,304 @@ mod tests {
         assert_eq!(&content[boundaries[0].byte_start..boundaries[0].byte_end], p1);
         assert_eq!(&content[boundaries[1].byte_start..boundaries[1].byte_end], p2);
         assert_eq!(&content[boundaries[2].byte_start..boundaries[2].byte_end], p3);
+    }
+
+    /// #3880: a page whose rendering diverges used to anchor on a far-away repeat of its first
+    /// line, which moved the cursor past every page after it.
+    #[test]
+    fn recompute_boundaries_ignores_a_distant_repeat_of_a_first_line() {
+        let p1 = "Opening page text";
+        let p2_raw = "Notes\n\nthe body of this page was rewritten by rendering";
+        let p2_rendered = "Remarks\n\nan entirely different rendering of the page";
+        let p3 = "Closing page text";
+        let filler = "unrelated filler line\n".repeat(PAGE_SEARCH_SLACK / 8);
+        let content = format!("{p1}\n\n{p2_rendered}\n\n{p3}\n\n{filler}\n\nNotes");
+
+        let pages = vec![make_page(1, p1), make_page(2, p2_raw), make_page(3, p3)];
+        let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+        assert_eq!(boundaries.len(), 3);
+        let p3_start = content.find(p3).unwrap();
+        assert_eq!(&content[boundaries[2].byte_start..boundaries[2].byte_end], p3);
+        assert!(
+            boundaries[1].byte_end <= p3_start,
+            "page 2 must stay before page 3, got {:?}",
+            boundaries[1]
+        );
+    }
+
+    /// A page that follows more than the slack of text that belongs to no page is still found.
+    #[test]
+    fn recompute_boundaries_finds_a_page_past_the_search_window() {
+        let p1 = "x".repeat(100);
+        let p2 = "second page text";
+        let gap = "unpaged ".repeat(PAGE_SEARCH_SLACK / 8 + 1000);
+        let content = format!("{p1}\n\n{gap}\n\n{p2}");
+
+        let pages = vec![make_page(1, p1.clone()), make_page(2, p2)];
+        let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+        assert_eq!(&content[boundaries[0].byte_start..boundaries[0].byte_end], p1);
+        assert_eq!(&content[boundaries[1].byte_start..boundaries[1].byte_end], p2);
+    }
+
+    /// A first line repeated inside the window is not taken for the page while the exact page follows
+    /// the window.
+    #[test]
+    fn recompute_boundaries_prefers_an_exact_page_past_the_window_to_a_repeated_first_line() {
+        let p1 = "first page text";
+        let p2 = "Notes\n\nbody";
+        let gap = format!("Notes {}", "unpaged ".repeat(PAGE_SEARCH_SLACK / 8 + 1000));
+        let content = format!("{p1}\n\n{gap}\n\n{p2}");
+        let pages = vec![make_page(1, p1), make_page(2, p2)];
+
+        let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+        assert_eq!(&content[boundaries[1].byte_start..boundaries[1].byte_end], p2);
+    }
+
+    /// The retry on the whole text is budgeted: once pages that match nowhere have used it up, an
+    /// exact page beyond the window is interpolated instead of searched for.
+    #[test]
+    fn recompute_boundaries_retry_budget_bounds_the_search_for_a_far_page() {
+        let target = "the far page";
+        let content = format!("{}\n\n{target}", "filler line\n".repeat(PAGE_SEARCH_SLACK));
+        let mut pages: Vec<PageContent> = (1..=PAGE_RETRY_SCANS as u32 + 1)
+            .map(|n| make_page(n, format!("absent-{n}")))
+            .collect();
+        let far = PAGE_RETRY_SCANS as u32 + 2;
+        pages.push(make_page(far, target));
+
+        let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+        let last = boundaries.last().unwrap();
+        assert_eq!(last.page_number, far);
+        assert_ne!(&content[last.byte_start..last.byte_end], target);
+    }
+
+    /// Pages whose first line matches but whose body differs do not use up the retry budget a later
+    /// exact page needs (#4589).
+    #[test]
+    fn recompute_boundaries_drifted_pages_do_not_starve_a_later_exact_page() {
+        for k in [2usize, 4, 8, 16, 40] {
+            let mut content = String::new();
+            let mut pages = Vec::new();
+            for i in 0..k {
+                content.push_str(&format!("Head{i}\n\nrendered {}\n\n", "b".repeat(300)));
+                pages.push(make_page(i as u32 + 1, format!("Head{i}\n\nraw {}", "a".repeat(300))));
+            }
+            content.push_str(&"unpaged filler. ".repeat(20000));
+            let want = content.len();
+            content.push_str("the exact far page");
+            pages.push(make_page(k as u32 + 1, "the exact far page"));
+
+            let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+            assert_eq!(boundaries.last().unwrap().byte_start, want, "k={k}");
+        }
+    }
+
+    /// The anchored retry budget covers more than one drifted page. Each page whose first line
+    /// matches spends a retry on its own, so two of them must still leave enough budget for a
+    /// target that only matches beyond the search window.
+    #[test]
+    fn recompute_boundaries_anchored_retry_budget_covers_several_drifted_pages() {
+        let mut content = String::new();
+        let mut pages = Vec::new();
+        for i in 0..2 {
+            content.push_str(&format!("Head{i}\n\nrendered {}\n\n", "b".repeat(300)));
+            pages.push(make_page(i as u32 + 1, format!("Head{i}\n\nraw {}", "a".repeat(300))));
+        }
+        let target = "TargetHead\n\nexact target body";
+        content.push_str(&format!(
+            "TargetHead\n\nwrong target body\n\n{}",
+            "filler line\n".repeat(10_000)
+        ));
+        let target_start = content.len();
+        content.push_str(target);
+        pages.push(make_page(3, target));
+
+        let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+        assert_eq!(
+            boundaries[2].byte_start, target_start,
+            "the anchored retry budget must survive two drifted pages to find the exact target"
+        );
+        assert_eq!(&content[boundaries[2].byte_start..boundaries[2].byte_end], target);
+    }
+
+    /// The page search window is twice the unplaced plus current page length plus the slack:
+    /// a first line lying in the slack past the expected end is still anchored (#4408).
+    #[test]
+    fn locate_page_boundaries_searches_the_slack_past_the_window_end() {
+        let anchor = "Slack anchor line";
+        let page = format!("{anchor}\n\nbody that rendering changed");
+        let normalized_len = normalize_page_content(&page).len();
+        let window_end = normalized_len * 2;
+        let at = window_end + PAGE_SEARCH_SLACK / 2;
+        let content = format!("{}{anchor}", "x".repeat(at));
+
+        let located = locate_page_boundaries(&content, &[make_page(1, page)]);
+
+        assert_eq!(
+            located[0].as_ref().map(|boundary| boundary.byte_start),
+            Some(at),
+            "a page in the slack must be anchored at its first line"
+        );
+    }
+
+    /// The current page's length enters the window doubled (#4408).
+    #[test]
+    fn locate_page_boundaries_doubles_the_page_length_in_the_search_window() {
+        let anchor = "Factor anchor";
+        let body = "b".repeat(2048);
+        let page = format!("{anchor}\n{body}");
+        let normalized_len = normalize_page_content(&page).len();
+        let at = normalized_len + PAGE_SEARCH_SLACK + 1024;
+        let content = format!("{}{anchor}", "x".repeat(at));
+
+        let located = locate_page_boundaries(&content, &[make_page(1, page)]);
+
+        assert_eq!(
+            located[0].as_ref().map(|boundary| boundary.byte_start),
+            Some(at),
+            "a page between one and two lengths past the slack must be anchored"
+        );
+    }
+
+    /// The window is relative to the search cursor, not the start of the content (#4408).
+    #[test]
+    fn locate_page_boundaries_starts_the_window_at_the_search_offset() {
+        let anchor = "Offset anchor";
+        let page2 = format!("{anchor}\n{}", "b".repeat(2048));
+        let page2_len = normalize_page_content(&page2).len();
+        let at = page2_len * 2 + PAGE_SEARCH_SLACK + 1024;
+        let page1 = "p".repeat(4096);
+        let content = format!("{page1}{}{anchor}", "x".repeat(at - page1.len()));
+        let pages = vec![make_page(1, page1), make_page(2, page2)];
+
+        let located = locate_page_boundaries(&content, &pages);
+
+        assert_eq!(located[0].as_ref().map(|boundary| boundary.byte_start), Some(0));
+        assert_eq!(
+            located[1].as_ref().map(|boundary| boundary.byte_start),
+            Some(at),
+            "the window must start at the previous page's end"
+        );
+    }
+
+    /// A first-line anchor advances the cursor by one line, so the rest of the anchored page
+    /// stays unplaced and widens the next page's window (#4408).
+    #[test]
+    fn locate_page_boundaries_keeps_the_unplaced_rest_of_a_first_line_anchor() {
+        let first = "PageOneAnchor";
+        let page1 = format!("{first}\n{}", "b".repeat(4096));
+        let second = "PageTwoAnchor";
+        let page2 = format!("{second}\nz");
+        let page2_len = normalize_page_content(&page2).len();
+        let unplaced_zero_window_end = first.len() + page2_len * 2;
+        let at = unplaced_zero_window_end + PAGE_SEARCH_SLACK + 1024;
+        let content = format!("{first}{}{second}", "x".repeat(at - first.len()));
+        let pages = vec![make_page(1, page1), make_page(2, page2)];
+
+        let located = locate_page_boundaries(&content, &pages);
+
+        assert_eq!(located[0].as_ref().map(|boundary| boundary.byte_start), Some(0));
+        assert_eq!(
+            located[1].as_ref().map(|boundary| boundary.byte_start),
+            Some(at),
+            "the anchored page's unplaced remainder must widen the next window"
+        );
+    }
+
+    /// A whole-text retry runs only when the window was truncated; when the window already
+    /// covers the content it must not spend the retry budget (#4408).
+    #[test]
+    fn locate_page_boundaries_skips_retry_when_the_window_covers_the_content() {
+        let content_len = 96 * 1024;
+        let absent_len = 16 * 1024;
+        let mut pages: Vec<PageContent> = (0..4)
+            .map(|index| {
+                let filler = char::from(b'a' + index as u8).to_string();
+                make_page(index + 1, filler.repeat(absent_len))
+            })
+            .collect();
+        let present_len = 256;
+        let present = "Present page ".to_string() + &"p".repeat(present_len - "Present page ".len());
+        let far = "Far page ".to_string() + &"f".repeat(present_len - "Far page ".len());
+        let filler_len = content_len - present_len - far.len();
+        let content = format!("{present}{}{far}", "x".repeat(filler_len));
+        let far_start = content.len() - far.len();
+        pages.push(make_page(5, present));
+        pages.push(make_page(6, far));
+
+        let located = locate_page_boundaries(&content, &pages);
+
+        assert_eq!(located.len(), 6);
+        assert!(located[..4].iter().all(Option::is_none), "{located:?}");
+        assert_eq!(
+            located[4].as_ref().map(|boundary| boundary.byte_start),
+            Some(0),
+            "the exact page resets the cursor"
+        );
+        assert_eq!(
+            located[5].as_ref().map(|boundary| boundary.byte_start),
+            Some(far_start),
+            "the retry budget must survive pages whose window already covered the content"
+        );
+    }
+
+    /// The search window covers a first-line repeat only while the preceding pages are
+    /// unplaced; an exact match resets that unplaced length to zero (#4408).
+    #[test]
+    fn locate_page_boundaries_resets_unplaced_after_an_exact_match() {
+        let page1 = "q".repeat(5000);
+        let present_len = 256;
+        let present = "Present page ".to_string() + &"p".repeat(present_len - "Present page ".len());
+        let anchor = "PageThreeAnchor";
+        let page3 = format!("{anchor}\n{}", "b".repeat(64));
+        let page3_len = normalize_page_content(&page3).len();
+        let correct_window_end = present.len() + page3_len * 2;
+        let at = correct_window_end + PAGE_SEARCH_SLACK + 1024;
+        let content = format!("{present}{}{anchor}", "x".repeat(at - present.len()));
+        let pages = vec![make_page(1, page1), make_page(2, present), make_page(3, page3)];
+
+        let located = locate_page_boundaries(&content, &pages);
+
+        assert_eq!(located[1].as_ref().map(|boundary| boundary.byte_start), Some(0));
+        assert!(
+            located[2].is_none(),
+            "the exact match must reset the unplaced length before the next window: {located:?}"
+        );
+    }
+
+    /// The window end can fall inside a multi-byte character.
+    #[test]
+    fn recompute_boundaries_window_end_inside_a_multibyte_character() {
+        let p1 = "a";
+        let window_end = 2 * p1.len() + PAGE_SEARCH_SLACK;
+        let content = format!("{p1}{}{}", "x".repeat(window_end - 1 - p1.len()), "\u{20ac}".repeat(10));
+        assert!(!content.is_char_boundary(window_end));
+
+        let boundaries = recompute_boundaries_from_pages(&content, &[make_page(1, p1)]);
+
+        assert_eq!(&content[boundaries[0].byte_start..boundaries[0].byte_end], p1);
+    }
+
+    /// A page the first-line fallback anchored advances the cursor by one line only, so the
+    /// next page may start further ahead than the window of a page that was placed exactly.
+    #[test]
+    fn recompute_boundaries_finds_the_page_after_a_long_first_line_match() {
+        let body = "word ".repeat(PAGE_SEARCH_SLACK);
+        let p1_raw = format!("Heading one\n\n{body}");
+        let p1_rendered = format!("Heading one\n\nX{body}");
+        let p2 = "Second page text";
+        let content = format!("{p1_rendered}\n\n{p2}");
+
+        let pages = vec![make_page(1, p1_raw), make_page(2, p2)];
+        let boundaries = recompute_boundaries_from_pages(&content, &pages);
+
+        assert_eq!(&content[boundaries[1].byte_start..boundaries[1].byte_end], p2);
     }
 
     #[test]
@@ -1038,7 +2081,7 @@ mod tests {
         crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Markdown,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Markdown,
@@ -1089,7 +2132,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Plain,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Markdown,
@@ -1147,7 +2190,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Djot,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1257,7 +2300,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Plain,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Markdown,
@@ -1301,7 +2344,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Html,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1339,7 +2382,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Html,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1381,7 +2424,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Djot,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1418,7 +2461,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Markdown,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 20,
+                max_size: 20,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1460,7 +2503,7 @@ mod tests {
         crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Plain,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1548,6 +2591,135 @@ mod tests {
         assert!(multibyte.is_char_boundary(mb[0].byte_end));
     }
 
+    type ChunkSummary = (String, Option<u32>, Option<u32>, usize, usize);
+
+    fn chunk_summary(result: &ExtractedDocument) -> Vec<ChunkSummary> {
+        result
+            .chunks
+            .as_ref()
+            .expect("chunks must be populated")
+            .iter()
+            .map(|c| {
+                (
+                    c.content.clone(),
+                    c.metadata.first_page,
+                    c.metadata.last_page,
+                    c.metadata.byte_start,
+                    c.metadata.byte_end,
+                )
+            })
+            .collect()
+    }
+
+    fn three_page_chunking_config(output_format: crate::core::config::OutputFormat) -> ExtractionConfig {
+        crate::core::config::ExtractionConfig {
+            output_format,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 40,
+                overlap: 0,
+                trim: true,
+                chunker_type: crate::chunking::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chunk_pages_and_offsets_are_pinned_per_output_format() {
+        let (p1, p2, p3) = (
+            "Alpha page one body text",
+            "Bravo page two body text",
+            "Charlie page three text",
+        );
+        let plain = format!("{p1}\n\n{p2}\n\n{p3}");
+        let markdown = format!("# One\n\n{p1}\n\n# Two\n\n{p2}\n\n# Three\n\n{p3}");
+        let pages = || {
+            vec![
+                make_page(1, p1),
+                make_page(2, format!("# Two\n\n{p2}")),
+                make_page(3, format!("# Three\n\n{p3}")),
+            ]
+        };
+
+        let mut formatted = make_result_with_pages_and_formatted(&plain, &markdown, pages());
+        execute_chunking(
+            &mut formatted,
+            &three_page_chunking_config(crate::core::config::OutputFormat::Markdown),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_summary(&formatted),
+            vec![
+                ("# One\n\nAlpha page one body text".to_string(), Some(1), Some(1), 0, 31),
+                (
+                    "# Two\n\nBravo page two body text".to_string(),
+                    Some(2),
+                    Some(2),
+                    33,
+                    64
+                ),
+                (
+                    "# Three\n\nCharlie page three text".to_string(),
+                    Some(3),
+                    Some(3),
+                    66,
+                    98
+                ),
+            ]
+        );
+
+        let mut unformatted = ExtractedDocument {
+            content: markdown.clone(),
+            pages: Some(pages()),
+            mime_type: std::borrow::Cow::Borrowed("application/pdf"),
+            ..Default::default()
+        };
+        execute_chunking(
+            &mut unformatted,
+            &three_page_chunking_config(crate::core::config::OutputFormat::Markdown),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_summary(&unformatted),
+            vec![
+                ("# One\n\nAlpha page one body text".to_string(), Some(1), Some(1), 0, 31),
+                (
+                    "# Two\n\nBravo page two body text".to_string(),
+                    Some(2),
+                    Some(2),
+                    33,
+                    64
+                ),
+                (
+                    "# Three\n\nCharlie page three text".to_string(),
+                    Some(3),
+                    Some(3),
+                    66,
+                    98
+                ),
+            ]
+        );
+
+        let mut as_plain = make_result_with_pages_and_formatted(&plain, &markdown, pages());
+        execute_chunking(
+            &mut as_plain,
+            &three_page_chunking_config(crate::core::config::OutputFormat::Plain),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_summary(&as_plain),
+            vec![
+                ("Alpha page one body text".to_string(), Some(1), Some(1), 0, 24),
+                ("Bravo page two body text".to_string(), Some(2), Some(3), 26, 50),
+                ("Charlie page three text".to_string(), Some(3), Some(3), 52, 75),
+            ]
+        );
+    }
+
     /// Regression test for #258: `chunker_type='semantic'` without an embedding model
     /// (the default in this feature build, and always the case without the
     /// `embeddings` feature) silently falls back to a structural-boundary heuristic.
@@ -1557,7 +2729,7 @@ mod tests {
     fn semantic_chunker_fallback_pushes_processing_warning() {
         let config = crate::core::config::ExtractionConfig {
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 500,
+                max_size: 500,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Semantic,
@@ -1592,7 +2764,7 @@ mod tests {
         let config = crate::core::config::ExtractionConfig {
             output_format: crate::core::config::OutputFormat::Markdown,
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 40,
+                max_size: 40,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Markdown,
@@ -1639,7 +2811,7 @@ mod tests {
 
         let config = crate::core::config::ExtractionConfig {
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 2000,
+                max_size: 2000,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1684,7 +2856,7 @@ mod tests {
 
         let config = crate::core::config::ExtractionConfig {
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 20,
+                max_size: 20,
                 overlap: 0,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1739,7 +2911,7 @@ mod tests {
     }
 
     /// Regression test for #260: tree-sitter code-aware chunking silently bypasses the
-    /// user's `max_characters`/`overlap`/`chunker_type`/`trim`
+    /// user's `max_size`/`overlap`/`chunker_type`/`trim`
     /// with no indication anything was overridden. When the caller has actually moved
     /// settings away from their defaults, the exact overridden names must be surfaced.
     #[cfg(feature = "tree-sitter")]
@@ -1747,7 +2919,7 @@ mod tests {
     fn code_chunking_override_pushes_processing_warning_naming_overridden_settings() {
         let config = crate::core::config::ExtractionConfig {
             chunking: Some(crate::core::config::ChunkingConfig {
-                max_characters: 20,
+                max_size: 20,
                 overlap: 5,
                 trim: true,
                 chunker_type: crate::chunking::ChunkerType::Text,
@@ -1773,7 +2945,7 @@ mod tests {
         assert_eq!(warning.source, "chunking");
         assert_eq!(
             warning.message,
-            "max_characters/overlap were ignored: tree-sitter code intelligence produced \
+            "max_size/overlap were ignored: tree-sitter code intelligence produced \
              structural (function/class) chunks instead of honoring the configured chunker",
             "warning must name exactly the settings the caller overrode (trim=true and \
              chunker_type=Text are both defaults here, so must not be listed)"
@@ -1873,6 +3045,429 @@ mod tests {
             chunks[0].metadata.token_count,
             Some(code_text.split_whitespace().count()),
             "code chunk token_count must be populated from the registered tokenizer backend"
+        );
+    }
+
+    /// Counts words, but reports zero (a failed host-language call) for text containing `fail_on`.
+    #[cfg(feature = "chunking-tokenizers")]
+    struct FlakyWordTokenizer {
+        name: &'static str,
+        fail_on: Option<&'static str>,
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    impl crate::plugins::Plugin for FlakyWordTokenizer {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn version(&self) -> String {
+            "1.0.0".to_string()
+        }
+        fn initialize(&self) -> crate::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    impl crate::plugins::TokenizerBackend for FlakyWordTokenizer {
+        fn count_tokens(&self, text: &str) -> usize {
+            // The registration probe counts "a" and must succeed.
+            if text != "a" && self.fail_on.is_some_and(|needle| text.contains(needle)) {
+                return 0;
+            }
+            text.split_whitespace().count()
+        }
+    }
+
+    #[cfg(all(feature = "tree-sitter", feature = "chunking-tokenizers"))]
+    #[test]
+    fn failing_tokenizer_backend_is_reported_for_code_chunks() {
+        use crate::plugins::registry::test_support::TokenizerRegistryGuard;
+
+        let _guard = TokenizerRegistryGuard::acquire();
+        crate::plugins::register_tokenizer_backend(std::sync::Arc::new(FlakyWordTokenizer {
+            name: "failing-code-tokenizer",
+            fail_on: Some("fn"),
+        }))
+        .unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            chunking: Some(crate::core::config::ChunkingConfig {
+                sizing: crate::core::config::ChunkSizing::Tokenizer {
+                    model: "failing-code-tokenizer".to_string(),
+                    cache_dir: None,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut result = make_code_result();
+
+        execute_chunking(&mut result, &config, None).unwrap();
+
+        let chunks = result.chunks.expect("code chunks must be produced");
+        assert_eq!(chunks[0].metadata.token_count, None);
+        assert_eq!(result.processing_warnings.len(), 1, "{:?}", result.processing_warnings);
+        assert!(result.processing_warnings[0].message.contains("failing-code-tokenizer"));
+    }
+
+    #[cfg(all(feature = "tree-sitter", feature = "chunking-tokenizers"))]
+    #[test]
+    fn partially_failing_tokenizer_backend_leaves_every_code_chunk_count_unset() {
+        use crate::plugins::registry::test_support::TokenizerRegistryGuard;
+        use crate::types::metadata::{CodeChunkInfo, FormatMetadata};
+
+        let _guard = TokenizerRegistryGuard::acquire();
+        crate::plugins::register_tokenizer_backend(std::sync::Arc::new(FlakyWordTokenizer {
+            name: "partly-failing-code-tokenizer",
+            fail_on: Some("fn"),
+        }))
+        .unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            chunking: Some(crate::core::config::ChunkingConfig {
+                sizing: crate::core::config::ChunkSizing::Tokenizer {
+                    model: "partly-failing-code-tokenizer".to_string(),
+                    cache_dir: None,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut result = make_code_result();
+        let Some(FormatMetadata::Code(code)) = result.metadata.format.as_mut() else {
+            panic!("code metadata");
+        };
+        code.chunks.push(CodeChunkInfo {
+            text: "let value = 1;".to_string(),
+            context_path: vec![],
+            node_types: vec!["let_declaration".to_string()],
+            byte_start: 13,
+            byte_end: 27,
+        });
+
+        execute_chunking(&mut result, &config, None).unwrap();
+
+        let chunks = result.chunks.expect("code chunks must be produced");
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks.iter().all(|chunk| chunk.metadata.token_count.is_none()),
+            "{chunks:#?}"
+        );
+        assert_eq!(result.processing_warnings.len(), 1, "{:?}", result.processing_warnings);
+    }
+
+    /// Run chunking twice, as the provisional and final pipeline passes do (#4353).
+    #[cfg(feature = "chunking-tokenizers")]
+    fn chunk_twice_with_tokenizer(
+        name: &'static str,
+        fail_on: Option<&'static str>,
+        content: &str,
+        chunker_type: crate::chunking::ChunkerType,
+    ) -> ExtractedDocument {
+        use crate::plugins::registry::test_support::TokenizerRegistryGuard;
+
+        let _guard = TokenizerRegistryGuard::acquire();
+        crate::plugins::register_tokenizer_backend(std::sync::Arc::new(FlakyWordTokenizer { name, fail_on })).unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 60,
+                overlap: 0,
+                chunker_type,
+                sizing: crate::core::config::ChunkSizing::Tokenizer {
+                    model: name.to_string(),
+                    cache_dir: None,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut result = ExtractedDocument {
+            content: content.to_string(),
+            mime_type: std::borrow::Cow::Borrowed("text/plain"),
+            ..Default::default()
+        };
+        execute_chunking(&mut result, &config, None).unwrap();
+        execute_chunking(&mut result, &config, None).unwrap();
+        result
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    #[test]
+    fn failing_tokenizer_backend_is_reported_once_and_leaves_token_count_unset() {
+        use crate::chunking::ChunkerType;
+
+        let content = "Sentence number one of the sample text. ".repeat(12);
+        for (name, chunker_type) in [
+            ("failing-text-tokenizer", ChunkerType::Text),
+            ("failing-markdown-tokenizer", ChunkerType::Markdown),
+            ("failing-semantic-tokenizer", ChunkerType::Semantic),
+        ] {
+            let result = chunk_twice_with_tokenizer(name, Some(""), &content, chunker_type);
+
+            let chunks = result.chunks.expect("chunks must still be produced");
+            assert!(!chunks.is_empty());
+            for chunk in &chunks {
+                assert_eq!(chunk.metadata.token_count, None, "{name}: {:?}", chunk.content);
+            }
+            let reported: Vec<_> = result
+                .processing_warnings
+                .iter()
+                .filter(|warning| warning.source == "chunking" && warning.message.contains(name))
+                .collect();
+            assert_eq!(reported.len(), 1, "{:?}", result.processing_warnings);
+        }
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    #[test]
+    fn partially_failing_tokenizer_backend_leaves_every_count_unset_and_sizes_by_characters() {
+        let content = format!(
+            "{}\n\nThis paragraph holds the word POISON once.",
+            "Plain words only in this paragraph here."
+        );
+        let result = chunk_twice_with_tokenizer(
+            "partially-failing-tokenizer",
+            Some("POISON"),
+            &content,
+            crate::chunking::ChunkerType::Text,
+        );
+
+        let chunks = result.chunks.expect("chunks must be produced");
+        assert!(chunks.len() > 1, "{chunks:?}");
+        for chunk in &chunks {
+            assert_eq!(chunk.metadata.token_count, None, "{:?}", chunk.content);
+            assert!(chunk.content.chars().count() <= 60, "{:?}", chunk.content);
+        }
+        assert_eq!(result.processing_warnings.len(), 1, "{:?}", result.processing_warnings);
+    }
+
+    /// Counts words until `broken` is set, then reports zero for everything but the registration probe.
+    #[cfg(feature = "chunking-tokenizers")]
+    struct SwitchTokenizer {
+        broken: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    impl crate::plugins::Plugin for SwitchTokenizer {
+        fn name(&self) -> &str {
+            "switch-tokenizer"
+        }
+        fn version(&self) -> String {
+            "1.0.0".to_string()
+        }
+        fn initialize(&self) -> crate::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    impl crate::plugins::TokenizerBackend for SwitchTokenizer {
+        fn count_tokens(&self, text: &str) -> usize {
+            if text != "a" && self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+                return 0;
+            }
+            text.split_whitespace().count()
+        }
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    #[test]
+    fn a_final_pass_that_fails_discards_the_counts_of_the_provisional_pass() {
+        use crate::plugins::registry::test_support::TokenizerRegistryGuard;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = TokenizerRegistryGuard::acquire();
+        let broken = std::sync::Arc::new(AtomicBool::new(false));
+        crate::plugins::register_tokenizer_backend(std::sync::Arc::new(SwitchTokenizer { broken: broken.clone() }))
+            .unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 60,
+                overlap: 0,
+                sizing: crate::core::config::ChunkSizing::Tokenizer {
+                    model: "switch-tokenizer".to_string(),
+                    cache_dir: None,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut result = ExtractedDocument {
+            content: "A short sentence of five words.".to_string(),
+            mime_type: std::borrow::Cow::Borrowed("text/plain"),
+            ..Default::default()
+        };
+
+        let provisional = execute_provisional_chunking(&mut result, &config, None, true).unwrap();
+        let counted = result.chunks.as_ref().expect("provisional chunks");
+        assert!(counted.iter().all(|chunk| chunk.metadata.token_count.is_some()));
+        broken.store(true, Ordering::SeqCst);
+        execute_final_chunking(&mut result, &config, None, provisional, false).unwrap();
+
+        let chunks = result.chunks.expect("chunks must be produced");
+        assert!(!chunks.is_empty());
+        assert!(
+            chunks.iter().all(|chunk| chunk.metadata.token_count.is_none()),
+            "{chunks:#?}"
+        );
+        assert_eq!(result.processing_warnings.len(), 1, "{:?}", result.processing_warnings);
+    }
+
+    /// A result chunked while a backend reports zero tokens blocks publication of the outer result (#4571).
+    #[cfg(all(
+        feature = "chunking-tokenizers",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_zero_token_backend_blocks_publication_of_the_outer_result() {
+        use crate::core::extractor::cacheability;
+
+        let content = "Sentence number one of the sample text. ".repeat(12);
+        let (healthy, failed) = cacheability::scope(async {
+            let healthy = cacheability::can_publish_outer_result();
+            chunk_twice_with_tokenizer(
+                "blocking-zero-token-tokenizer",
+                Some(""),
+                &content,
+                crate::chunking::ChunkerType::Text,
+            );
+            (healthy, cacheability::can_publish_outer_result())
+        })
+        .await;
+
+        assert!(healthy);
+        assert!(!failed, "a zero-token backend must block cache publication");
+    }
+
+    /// A file chunked while a backend reports zero tokens writes no cache entry: once the backend
+    /// is healthy again the same file is chunked afresh, not served from the cache (#4571).
+    #[cfg(all(
+        feature = "chunking-tokenizers",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_zero_token_backend_writes_no_extraction_cache_entry() {
+        use crate::plugins::registry::test_support::TokenizerRegistryGuard;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = TokenizerRegistryGuard::acquire();
+        let broken = std::sync::Arc::new(AtomicBool::new(true));
+        crate::plugins::register_tokenizer_backend(std::sync::Arc::new(SwitchTokenizer { broken: broken.clone() }))
+            .unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: true,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                max_size: 60,
+                overlap: 0,
+                sizing: crate::core::config::ChunkSizing::Tokenizer {
+                    model: "switch-tokenizer".to_string(),
+                    cache_dir: None,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("zero-token-cache.txt");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::fs::write(&path, format!("Unique zero token document {unique}. ").repeat(8)).unwrap();
+
+        let degraded = crate::core::extractor::extract_file(&path, Some("text/plain"), &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            degraded.processing_warnings.len(),
+            1,
+            "{:?}",
+            degraded.processing_warnings
+        );
+
+        broken.store(false, Ordering::SeqCst);
+        let healed = crate::core::extractor::extract_file(&path, Some("text/plain"), &config)
+            .await
+            .unwrap();
+        assert!(
+            healed.processing_warnings.is_empty(),
+            "{:?}",
+            healed.processing_warnings
+        );
+        let chunks = healed.chunks.expect("chunks must be produced");
+        assert!(chunks.iter().all(|chunk| chunk.metadata.token_count.is_some()));
+    }
+
+    #[cfg(feature = "chunking-tokenizers")]
+    #[test]
+    fn healthy_tokenizer_backend_reports_no_warning() {
+        let content = "Sentence number one of the sample text.\n\n\n\n".repeat(12);
+        let result = chunk_twice_with_tokenizer(
+            "healthy-tokenizer",
+            None,
+            &content,
+            crate::chunking::ChunkerType::Markdown,
+        );
+
+        assert!(
+            result.processing_warnings.is_empty(),
+            "{:?}",
+            result.processing_warnings
+        );
+        let chunks = result.chunks.expect("chunks must be produced");
+        assert!(chunks.iter().all(|chunk| chunk.metadata.token_count.is_some()));
+    }
+
+    #[test]
+    fn retained_provisional_chunks_take_fresh_headings_when_redaction_masked_anything() {
+        let config = ExtractionConfig {
+            output_format: crate::core::config::OutputFormat::Plain,
+            chunking: Some(crate::core::config::ChunkingConfig {
+                chunker_type: crate::core::config::ChunkerType::Markdown,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut result = ExtractedDocument {
+            content: "Contact Jane Doe\nBody".to_string(),
+            ..Default::default()
+        };
+        let heading_source = "# Contact Jane Doe\n\nBody";
+        let provisional = execute_provisional_chunking(&mut result, &config, Some(heading_source), true)
+            .expect("provisional chunking succeeds")
+            .expect("provisional chunks are active");
+        let provisional_chunks = result.chunks.as_ref().expect("provisional chunks exist");
+        assert_eq!(provisional_chunks[0].metadata.heading_path, ["Contact Jane Doe"]);
+
+        result.redaction_report = Some(crate::types::redaction::RedactionReport {
+            findings: vec![],
+            total_redacted: 1,
+        });
+        execute_final_chunking(&mut result, &config, None, Some(provisional), true).expect("final chunking succeeds");
+
+        let chunks = result.chunks.as_ref().expect("final chunks exist");
+        assert!(
+            chunks.iter().all(|chunk| chunk.metadata.heading_context.is_none()),
+            "{:?}",
+            chunks
+                .iter()
+                .map(|chunk| &chunk.metadata.heading_context)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            chunks.iter().all(|chunk| chunk.metadata.heading_path.is_empty()),
+            "{:?}",
+            chunks
+                .iter()
+                .map(|chunk| &chunk.metadata.heading_path)
+                .collect::<Vec<_>>()
         );
     }
 }

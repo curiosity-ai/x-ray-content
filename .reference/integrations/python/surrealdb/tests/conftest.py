@@ -10,8 +10,6 @@ import pytest
 # ``ExtractedDocument`` constructor rejects, so build ``Metadata`` from the native
 # module to match the exact shape produced at runtime. ~keep
 from xberg import (
-    Chunk,
-    ChunkMetadata,
     ChunkType,
     ExtractedDocument,
     ExtractionResult,
@@ -20,9 +18,10 @@ from xberg import (
 )
 
 # The native ``ExtractedDocument`` constructor rejects the public ``options`` dataclasses
-# (``Metadata``, ``Table``, ``Entity``, ``DocumentSummary``), so build these from the native
-# module to match the exact shape produced at runtime. ~keep
-from xberg._xberg import DocumentSummary, Entity, EntityCategory, Metadata, SummaryStrategy, Table
+# (``Chunk``, ``ChunkMetadata``, ``Metadata``, ``Table``, ``Entity``,
+# ``DocumentSummary``), so build these from the native module to match the exact shape
+# produced at runtime. ~keep
+from xberg._xberg import Chunk, ChunkMetadata, DocumentSummary, Entity, EntityCategory, Metadata, SummaryStrategy, Table
 
 from surrealdb_xberg import AsyncSurrealQueryable
 from surrealdb_xberg.connector import DocumentConnector
@@ -90,9 +89,9 @@ def make_entity(category: str, text: str, start: int, end: int, confidence: floa
     return Entity(category=EntityCategory(category), text=text, start=start, end=end, confidence=confidence)
 
 
-def make_table(markdown: str, page_number: int, cells: list[list[str]]) -> Table:
+def make_table(page_number: int, cells: list[list[str]]) -> Table:
     """Build a real ``Table`` for table persistence tests."""
-    return Table(markdown=markdown, page_number=page_number, cells=cells)
+    return Table(page_number=page_number, cells=cells)
 
 
 @pytest.fixture

@@ -17,7 +17,7 @@ use regex::Regex;
 
 use crate::core::config::LlmConfig;
 use crate::plugins::{OcrBackend, OcrBackendType, Plugin};
-use crate::types::{FormatMetadata, Formula, Metadata, OcrMetadata, Table};
+use crate::types::{FormatMetadata, Formula, Metadata, OcrMetadata};
 
 // Taken from the ungated `crate::ocr_metadata_keys` rather than `crate::ocr`, which is
 // gated on `feature = "ocr"` / `"ocr-wasm"` — neither of which `liter-llm` implies, so a
@@ -89,22 +89,25 @@ impl OcrBackend for VlmOcrBackend {
         let languages = config.effective_languages();
         let lang_str = languages[0].as_str();
 
-        let (text, usage) = vlm_ocr(image_bytes, mime, lang_str, vlm_config, config.vlm_prompt.as_deref()).await?;
+        let (text, usage) = vlm_ocr(
+            image_bytes,
+            mime,
+            lang_str,
+            vlm_config,
+            config.vlm_prompt.as_deref(),
+            RequestParams::default(),
+        )
+        .await?;
 
-        let formulas = extract_formulas(&text);
-        let tables = extract_gfm_tables(&text);
-        let metadata = build_metadata(image_bytes, tables.len() as u32);
-
-        Ok(crate::ExtractedDocument {
-            content: text,
-            mime_type: Cow::Borrowed("text/plain"),
-            llm_usage: usage.map(|u| vec![u]),
-            formulas,
-            metadata,
-            tables,
-            detected_languages: Some(languages),
-            ..Default::default()
-        })
+        let structure = crate::extraction::ocr_markdown::parses_ocr_markdown(config.output_format.as_ref());
+        build_vlm_result(
+            text,
+            usage,
+            image_bytes,
+            languages,
+            structure,
+            config.security_limits.as_ref(),
+        )
     }
 
     fn supports_language(&self, _lang: &str) -> bool {
@@ -116,9 +119,12 @@ impl OcrBackend for VlmOcrBackend {
         OcrBackendType::Custom
     }
 
-    /// VLM OCR reports no page-level confidence.
-    fn confidence_semantics(&self) -> crate::plugins::ConfidenceSemantics {
-        crate::plugins::ConfidenceSemantics::None
+    fn capabilities(&self) -> crate::plugins::OcrCapabilities {
+        crate::plugins::OcrCapabilities {
+            // VLM OCR reports no page-level confidence.
+            confidence_semantics: crate::plugins::ConfidenceSemantics::None,
+            ..Default::default()
+        }
     }
 
     // Rotation handling has not been measured for this backend; it stays on the trait's
@@ -150,6 +156,13 @@ impl OcrBackend for VlmOcrBackend {
     }
 }
 
+/// Request parameters that take the place of `LlmConfig`'s on one request.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RequestParams {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+
 /// Perform OCR on an image using a vision language model.
 ///
 /// Sends the image to a VLM (e.g., GPT-4o, Claude) which extracts text.
@@ -163,6 +176,8 @@ impl OcrBackend for VlmOcrBackend {
 /// * `language` - ISO 639 language code or Tesseract language name
 ///   (e.g., `"eng"`, `"de"`, `"fra"`)
 /// * `config` - LLM provider/model configuration
+/// * `params` - Overrides `config`'s temperature and `max_tokens` on this request only, so the
+///   request still goes through `config`'s client and its `max_concurrency` cap
 ///
 /// # Returns
 ///
@@ -179,6 +194,7 @@ pub(crate) async fn vlm_ocr(
     language: &str,
     config: &LlmConfig,
     vlm_prompt: Option<&str>,
+    params: RequestParams,
 ) -> crate::Result<(String, Option<crate::types::LlmUsage>)> {
     // liter-llm applies its own 60s default when no timeout is set, which is too
     // short for full-page VLM transcription. Supply a VLM-appropriate default when
@@ -195,29 +211,41 @@ pub(crate) async fn vlm_ocr(
 
     let message = Message::User(UserMessage {
         content: UserContent::Parts(vec![
-            ContentPart::Text { text: prompt },
+            ContentPart::Text {
+                text: prompt,
+                cache_control: None,
+            },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: data_url,
                     detail: None,
                 },
+                cache_control: None,
             },
         ]),
         name: None,
     });
 
     let mut request = ChatCompletionRequest::default();
-    request.model = normalize_vlm_model(&config.model, config.base_url.as_deref());
+    // ~keep No prefix normalization here: the client is built with `config.model` as its model
+    // hint, and liter-llm strips a hint provider's `provider/` prefix itself whenever a
+    // `base_url` is set, so OpenAI's own endpoint receives the bare model name (#1339, #3590).
+    request.model = super::client::request_model(config);
     request.messages = vec![message];
     super::client::apply_request_time_params(&mut request, config)?;
+    request.temperature = params.temperature.or(request.temperature);
+    request.max_tokens = params.max_tokens.or(request.max_tokens);
 
     let response = client.chat(request).await.map_err(|e| {
-        crate::XbergError::ocr(format!(
-            "VLM OCR request failed: model={}, language={}, image_size={}KB: {e}",
-            config.model,
-            language,
-            image_bytes.len() / 1024
-        ))
+        crate::XbergError::ocr_with_source(
+            format!(
+                "VLM OCR request failed: model={}, language={}, image_size={}KB: {e}",
+                config.model,
+                language,
+                image_bytes.len() / 1024
+            ),
+            super::provider_failure::ProviderCallFailure::new(e),
+        )
     })?;
 
     let usage = super::usage::extract_usage_from_chat(&response, "vlm_ocr");
@@ -226,31 +254,60 @@ pub(crate) async fn vlm_ocr(
         .choices
         .first()
         .and_then(|choice| choice.message.content.as_ref().and_then(|m| m.as_text()))
-        .ok_or_else(|| crate::XbergError::ocr(format!("VLM OCR returned no content (model={})", config.model)))?;
+        .ok_or_else(|| crate::XbergError::ocr(format!("VLM OCR returned no content (model={})", config.model)))?
+        .into_owned();
 
     Ok((text, usage))
 }
 
-/// Normalize the VLM model id for the target endpoint.
+/// Turn one VLM response into the OCR result.
 ///
-/// liter-llm uses a leading `openai/` segment purely to route to its built-in
-/// OpenAI provider; it is not part of the model id the API understands. When the
-/// caller points at OpenAI's own REST endpoint via a custom `base_url` (e.g. a
-/// regional `https://eu.api.openai.com/v1/`), that endpoint rejects the prefixed
-/// form as an invalid model id (issue #1339). Strip the prefix only in that case.
-///
-/// The strip is keyed on the base_url targeting `openai.com` on purpose: gateways
-/// such as OpenRouter or Together are also reached through a custom `base_url` but
-/// require an `org/model` id verbatim, so they must never have a prefix stripped.
-/// With no `base_url` the prefix is what routes liter-llm, so it is left intact.
-fn normalize_vlm_model(model: &str, base_url: Option<&str>) -> String {
-    if let Some(url) = base_url
-        && url.contains("openai.com")
-        && let Some(stripped) = model.strip_prefix("openai/")
+/// With `structure` set (Markdown, Djot or HTML output) a response that carries Markdown blocks or HTML tables is
+/// parsed into the page document, tables included, so it renders as the structure it is; `limits`
+/// are the caller's security limits for that parse. The
+/// tables then travel in that document and not in `tables`, which would print each of them a
+/// second time. Any other response keeps its text and its parsed GFM tables as they were.
+pub(crate) fn build_vlm_result(
+    text: String,
+    usage: Option<crate::types::LlmUsage>,
+    image_bytes: &[u8],
+    languages: Vec<String>,
+    structure: bool,
+    limits: Option<&crate::extractors::security::SecurityLimits>,
+) -> crate::Result<crate::ExtractedDocument> {
+    let formulas = extract_formulas(&text);
+    let mut ocr_internal_document = structure
+        .then(|| crate::extraction::ocr_markdown::markdown_ocr_document(&text, limits))
+        .transpose()?
+        .flatten();
+    // A response is one page, so every table it parsed sits on page 1. ~keep
+    for table in ocr_internal_document
+        .iter_mut()
+        .flat_map(|document| document.tables.iter_mut())
     {
-        return stripped.to_string();
+        table.page_number = 1;
     }
-    model.to_string()
+    let tables = if ocr_internal_document.is_some() {
+        Vec::new()
+    } else {
+        crate::extraction::ocr_markdown::extract_gfm_tables(&text)
+    };
+    let table_count = ocr_internal_document
+        .as_ref()
+        .map_or(tables.len(), |document| document.tables.len());
+    let metadata = build_metadata(image_bytes, table_count as u32);
+
+    Ok(crate::ExtractedDocument {
+        content: text,
+        mime_type: Cow::Borrowed("text/plain"),
+        llm_usage: usage.map(|u| vec![u]),
+        formulas,
+        metadata,
+        tables: tables.into_iter().map(std::sync::Arc::new).collect(),
+        detected_languages: Some(languages),
+        ocr_internal_document,
+        ..Default::default()
+    })
 }
 
 /// Matches LaTeX math the model was instructed to emit via
@@ -313,64 +370,6 @@ fn probe_image_dimensions(image_bytes: &[u8]) -> Option<(u32, u32)> {
         .map(|(width, height, _)| (width, height))
 }
 
-/// Parse every GFM table in VLM OCR output text into structured [`Table`]
-/// entries, mirroring `candle_ocr::ocr_result::extract_gfm_tables` (issue #179).
-/// Without this, a VLM that reproduces a table as GFM markdown left `tables[]`
-/// empty even though the table data was present in `content`.
-fn extract_gfm_tables(text: &str) -> Vec<Table> {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-
-    let mut tables = Vec::new();
-    let mut in_table = false;
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_cell = String::new();
-    let mut in_cell = false;
-
-    for event in Parser::new_ext(text, Options::ENABLE_TABLES) {
-        match event {
-            Event::Start(Tag::Table(_)) => {
-                in_table = true;
-                rows.clear();
-            }
-            Event::End(TagEnd::Table) if in_table => {
-                in_table = false;
-                if !rows.is_empty() {
-                    let cells = std::mem::take(&mut rows);
-                    let markdown = crate::rendering::common::render_table_markdown(&cells);
-                    tables.push(Table {
-                        cells,
-                        markdown,
-                        page_number: 1,
-                        ..Default::default()
-                    });
-                }
-            }
-            Event::Start(Tag::TableHead | Tag::TableRow) if in_table => {
-                current_row.clear();
-            }
-            Event::End(TagEnd::TableHead | TagEnd::TableRow) if in_table && !current_row.is_empty() => {
-                rows.push(std::mem::take(&mut current_row));
-            }
-            Event::Start(Tag::TableCell) if in_table => {
-                in_cell = true;
-                current_cell.clear();
-            }
-            Event::End(TagEnd::TableCell) if in_table => {
-                in_cell = false;
-                current_row.push(current_cell.trim().to_string());
-                current_cell.clear();
-            }
-            Event::Text(cell_text) | Event::Code(cell_text) if in_table && in_cell => {
-                current_cell.push_str(&cell_text);
-            }
-            _ => {}
-        }
-    }
-
-    tables
-}
-
 /// Extract LaTeX formulas from VLM OCR output text.
 ///
 /// The VLM path has no layout detection, so recognized formulas carry no
@@ -421,38 +420,125 @@ mod tests {
         assert!(!prompt.contains("language:"));
     }
 
-    /// Regression tests for issue #1339: an `openai/`-prefixed model must be sent
-    /// bare to OpenAI's own custom endpoint, but left untouched for gateways and for
-    /// the default (no base_url) provider-routed path.
-    #[test]
-    fn test_normalize_vlm_model_strips_prefix_for_openai_endpoint() {
+    /// Regression test for issue #1339, kept for #3590: an `openai/`-prefixed model sent to
+    /// OpenAI's own endpoint must reach the wire as the bare model name. The client's model
+    /// hint keeps the prefix only when the configured `base_url` targets `openai.com`, so the
+    /// mock's base URL carries that marker in its path: a loopback server cannot own the host
+    /// the decision reads, and the request itself never leaves the machine.
+    /// A gateway can put `openai.com` in its path. Only the hostname decides whether an
+    /// `openai/` model is stripped, so this request must reach the gateway verbatim — the
+    /// hostname-based OpenAI classification itself is unit-tested in `client::tests`.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn test_vlm_ocr_keeps_model_verbatim_for_a_gateway_path_containing_openai_com() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai.com/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "test",
+                "object": "chat.completion",
+                "created": 12345,
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = crate::core::config::LlmConfig {
+            model: "openai/gpt-4o-mini".to_string(),
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("{}/openai.com/v1", server.uri())),
+            load_env: Some(false),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+
+        let (text, _) = super::vlm_ocr(
+            b"not-an-image",
+            "image/png",
+            "eng",
+            &config,
+            None,
+            super::RequestParams::default(),
+        )
+        .await
+        .expect("the mock endpoint answers the request");
+        assert_eq!(text, "ok");
+
+        let requests = server.received_requests().await.expect("wiremock records requests");
+        assert_eq!(requests.len(), 1, "expected exactly one chat request");
+        let body: serde_json::Value = requests[0].body_json().expect("JSON request body");
         assert_eq!(
-            super::normalize_vlm_model("openai/gpt-4o-mini", Some("https://eu.api.openai.com/v1/")),
-            "gpt-4o-mini"
+            body.get("model").and_then(serde_json::Value::as_str),
+            Some("openai/gpt-4o-mini"),
+            "an openai.com path segment does not make the gateway OpenAI's endpoint"
         );
     }
 
-    #[test]
-    fn test_normalize_vlm_model_keeps_prefix_without_base_url() {
-        assert_eq!(
-            super::normalize_vlm_model("openai/gpt-4o-mini", None),
-            "openai/gpt-4o-mini"
-        );
-    }
+    /// A gateway reached through `base_url` (OpenRouter, Together, a LiteLLM proxy) routes on
+    /// the `org/model` id, so a configured `openai/<model>` must reach it verbatim — the
+    /// guarantee the deleted `test_normalize_vlm_model_keeps_prefix_for_gateway_base_url`
+    /// encoded for the old helper. The loopback mock stands in for the gateway's host.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn test_vlm_ocr_sends_verbatim_model_to_gateway_endpoint() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[test]
-    fn test_normalize_vlm_model_keeps_prefix_for_gateway_base_url() {
-        assert_eq!(
-            super::normalize_vlm_model("openai/gpt-4o", Some("https://openrouter.ai/api/v1")),
-            "openai/gpt-4o"
-        );
-    }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "test",
+                "object": "chat.completion",
+                "created": 12345,
+                "model": "openai/gpt-4o",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
 
-    #[test]
-    fn test_normalize_vlm_model_leaves_unprefixed_model_untouched() {
+        let config = crate::core::config::LlmConfig {
+            model: "openai/gpt-4o".to_string(),
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("{}/api/v1", server.uri())),
+            load_env: Some(false),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+
+        let (text, _) = super::vlm_ocr(
+            b"not-an-image",
+            "image/png",
+            "eng",
+            &config,
+            None,
+            super::RequestParams::default(),
+        )
+        .await
+        .expect("the mock endpoint answers the request");
+        assert_eq!(text, "ok");
+
+        let requests = server.received_requests().await.expect("wiremock records requests");
+        assert_eq!(requests.len(), 1, "expected exactly one chat request");
+        let body: serde_json::Value = requests[0].body_json().expect("JSON request body");
         assert_eq!(
-            super::normalize_vlm_model("gpt-4o-mini", Some("https://eu.api.openai.com/v1/")),
-            "gpt-4o-mini"
+            body.get("model").and_then(serde_json::Value::as_str),
+            Some("openai/gpt-4o"),
+            "a gateway must receive the configured org/model id verbatim"
         );
     }
 
@@ -617,7 +703,7 @@ mod tests {
     fn test_extract_gfm_tables_from_vlm_response() {
         let text = "Some text.\n\n| Name | Age |\n|------|-----|\n| Alice | 30 |\n\nMore text.";
 
-        let tables = super::extract_gfm_tables(text);
+        let tables = crate::extraction::ocr_markdown::extract_gfm_tables(text);
 
         assert_eq!(tables.len(), 1, "expected exactly one table; got: {tables:?}");
         assert_eq!(
@@ -628,6 +714,16 @@ mod tests {
             ]
         );
         assert_eq!(tables[0].page_number, 1);
+    }
+
+    #[test]
+    fn test_extract_gfm_tables_reads_a_br_in_a_cell_as_a_space() {
+        let text = "| Item | Q1 |\n| --- | --- |\n| North<br>America | 10 |\n| South<BR />America | 11 |\n| <bdi>x</bdi> | 12 |";
+
+        let tables = crate::extraction::ocr_markdown::extract_gfm_tables(text);
+
+        let firsts: Vec<&str> = tables[0].cells.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(firsts, ["Item", "North America", "South America", "x"]);
     }
 
     /// Regression test for issue #179: `process_image` must populate

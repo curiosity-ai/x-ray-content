@@ -1,85 +1,56 @@
 # =============================================================================
-ARG MANYLINUX_IMAGE=quay.io/pypa/manylinux_2_28_x86_64
+ARG MANYLINUX_IMAGE=quay.io/pypa/manylinux_2_28_x86_64:2026.10.31-1@sha256:43f7ce12d79ed98b6dbfa3291d5afe389efd40a7e76de089959ffe99501b6edf
 FROM ${MANYLINUX_IMAGE} AS builder
 
-ARG RUST_TOOLCHAIN=nightly-2026-03-10
+ARG CARGO_BUILD_JOBS=1
+
+ARG RUST_TOOLCHAIN=1.100.1
 ARG TARGET=x86_64-unknown-linux-gnu
-ARG ONNXRUNTIME_VERSION=1.24.2
+ARG ONNXRUNTIME_VERSION=1.32.0
+
+ARG CMAKE_BUILD_PARALLEL_LEVEL=1
 
 WORKDIR /build
 
-# The manylinux base images ship bash, so use it with `-o pipefail`: without it
-# the `curl ... | sh` rustup bootstrap below reports only sh's status (a failed
-# or truncated download would silently install nothing) and the readelf NEEDED
-# linkage assertion reports success on an empty pipe.
+# The manylinux base images ship bash. Use pipefail so a failed readelf
+# cannot make the NEEDED linkage assertion succeed on an empty pipe.
 # The GLIBC-floor probe at the end of that same step keeps its explicit failure
 # tolerance, so it stays advisory. (hadolint DL4006)
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN dnf -y install epel-release || \
     dnf -y install https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
-RUN dnf -y module enable nodejs:20 && \
+# AppStream's tesseract ships eng.traineddata, the build-time tessdata build-ocr-linux.sh
+# verifies. EPEL's tesseract-langpack-eng ships a different eng.traineddata at the same path,
+# so installing it beside the tesseract it requires fails the dnf transaction. ~keep
+RUN dnf -y module enable nodejs:24 && \
     dnf -y install \
-        cmake make pkgconfig git file curl \
+        cmake make pkgconfig git file curl unzip \
         openssl-devel \
         libpng-devel libjpeg-turbo-devel libtiff-devel zlib-devel \
-        libaom-devel \
+        giflib-devel libwebp-devel openjpeg2-devel libarchive-devel libcurl-devel \
+        tesseract \
+        nasm \
         nodejs npm && \
     dnf clean all
 
-# libde265 -- the HEIC decoder -- has NO EPEL 8 package on either arch, so the
-# previous `dnf install "$codec" || true` loop skipped it silently and libheif
-# came out reporting "HEIC: NO". Nothing read that cmake summary line, so the
-# build stayed green while the artifact could not decode a single .heic input.
-# Built from source here instead; the linkage is asserted after the libheif
-# build below rather than trusted. libaom DOES have an EPEL 8 package and
-# supplies AVIF decode. ~keep
-RUN cd /tmp && \
-    curl -fsSL -o libde265.tar.gz https://github.com/strukturag/libde265/releases/download/v1.1.2/libde265-1.1.2.tar.gz && \
-    echo "eaacd1943ab0c452c19f6136a36ca227e6b761b39a81eaca8454d48c147e1f67  libde265.tar.gz" | sha256sum -c - && \
-    tar -xzf libde265.tar.gz && \
-    cd libde265-1.1.2 && \
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
-        -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DENABLE_SDL=OFF && \
-    cmake --build build -j"$(nproc)" && \
-    cmake --install build && \
-    ldconfig && \
-    cd / && rm -rf /tmp/libde265*
+COPY scripts/ci/install-system-deps/build-ocr-linux.sh scripts/ci/install-system-deps/verify-ocr-linux.py scripts/ci/install-system-deps/verify-ocr-fixture.sh /opt/xberg-ocr/
+RUN OCR_BUILD_JOBS="${CMAKE_BUILD_PARALLEL_LEVEL:-1}" OCR_TESSDATA_DIR=/usr/share/tesseract/tessdata \
+    bash /opt/xberg-ocr/build-ocr-linux.sh
 
-RUN cd /tmp && \
-    export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig && \
-    curl -fsSL -o libheif.tar.gz https://github.com/strukturag/libheif/releases/download/v1.23.0/libheif-1.23.0.tar.gz && \
-    echo "4c9182b18897617182eed12ab5eb9f9d855b3aa3a736d6bdb31abc034ec7d393  libheif.tar.gz" | sha256sum -c - && \
-    tar -xzf libheif.tar.gz && \
-    cd libheif-1.23.0 && \
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
-        -DCMAKE_INSTALL_LIBDIR=lib -DWITH_EXAMPLES=OFF -DWITH_GDK_PIXBUF=OFF \
-        -DBUILD_TESTING=OFF \
-        -DWITH_X265=OFF -DWITH_AOM_ENCODER=OFF -DWITH_AOM_DECODER=ON && \
-    cmake --build build -j"$(nproc)" && \
-    cmake --install build && \
-    ldconfig && \
-    readelf -d /usr/local/lib/libheif.so.1 | grep -q libde265 && \
-    readelf -d /usr/local/lib/libheif.so.1 | grep -q libaom && \
-    cd / && rm -rf /tmp/libheif*
+COPY scripts/ci/actions/setup-onnx-runtime/verify-archive.sh /opt/xberg-integrity/verify-archive.sh
+COPY scripts/ci/actions/setup-onnx-runtime/stage-runtime.sh /opt/xberg-integrity/stage-runtime.sh
+COPY scripts/ci/actions/setup-onnx-runtime/checksums.sha256 /opt/xberg-integrity/onnxruntime-checksums.sha256
 
-# The two ORT_SHA256 values are the GitHub-published release digests for the
-# ONNXRUNTIME_VERSION pinned above. Overriding that ARG without updating them fails the
-# checksum -- deliberately: an unverified ORT tarball is linked into every published
-# artifact this image builds. ~keep
-RUN mkdir -p /build/onnxruntime && \
+RUN case "$ONNXRUNTIME_VERSION" in ''|*[!A-Za-z0-9._-]*) echo "Invalid ONNX Runtime version: $ONNXRUNTIME_VERSION" >&2; exit 1 ;; esac && \
     if [ "$TARGET" = "aarch64-unknown-linux-gnu" ]; then \
-        ORT_ARCH="aarch64"; ORT_SHA256="6715b3d19965a2a6981e78ed4ba24f17a8c30d2d26420dbed10aac7ceca0085e"; \
+        ORT_RID="linux-arm64"; \
     else \
-        ORT_ARCH="x64"; ORT_SHA256="43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6"; \
+        ORT_RID="linux-x64"; \
     fi && \
-    curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ONNXRUNTIME_VERSION}.tgz" \
-        -o /build/onnxruntime.tgz && \
-    echo "${ORT_SHA256}  /build/onnxruntime.tgz" | sha256sum -c - && \
-    tar -xzf /build/onnxruntime.tgz -C /build/onnxruntime --strip-components=1 && \
+    RUNNER_TEMP=/tmp bash /opt/xberg-integrity/stage-runtime.sh "$ONNXRUNTIME_VERSION" "$ORT_RID" /build/onnxruntime /opt/xberg-integrity/onnxruntime-checksums.sha256 && \
     cp /build/onnxruntime/lib/libonnxruntime.so* /usr/local/lib/ && \
-    ldconfig && \
-    rm /build/onnxruntime.tgz
+    ldconfig
 ENV ORT_LIB_LOCATION=/build/onnxruntime/lib \
     ORT_PREFER_DYNAMIC_LINK=1 \
     ORT_SKIP_DOWNLOAD=1 \
@@ -87,11 +58,25 @@ ENV ORT_LIB_LOCATION=/build/onnxruntime/lib \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
     LD_LIBRARY_PATH=/usr/local/lib
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --component rust-src
+# The pins come from the matching rustup-init.sha256 files in Rust's release archive. ~keep
+RUN RUSTUP_VERSION=1.29.3 && \
+    case "$TARGET" in \
+        x86_64-unknown-linux-gnu) RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
+        aarch64-unknown-linux-gnu) RUSTUP_SHA256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;; \
+        *) printf 'Unsupported Rustup target: %s\n' "$TARGET" >&2; exit 1 ;; \
+    esac && \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${TARGET}/rustup-init" \
+        -o rustup-init && \
+    printf '%s  rustup-init\n' "$RUSTUP_SHA256" | sha256sum -c - && \
+    chmod 0755 rustup-init && \
+    ./rustup-init -y --default-toolchain "${RUST_TOOLCHAIN}" --component rust-src && \
+    rm rustup-init
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 COPY Cargo.toml Cargo.lock ./
+COPY vendored/sysinfo/ vendored/sysinfo/
+COPY vendored/model2vec-rs/ vendored/model2vec-rs/
 COPY crates/xberg/ crates/xberg/
 COPY crates/xberg-gliner/ crates/xberg-gliner/
 COPY crates/xberg-node/ crates/xberg-node/
@@ -101,7 +86,6 @@ COPY crates/xberg-paddle-ocr/ crates/xberg-paddle-ocr/
 COPY crates/xberg-candle-ocr/ crates/xberg-candle-ocr/
 COPY crates/xberg-pdfium-render/ crates/xberg-pdfium-render/
 COPY crates/xberg-native-pdf/ crates/xberg-native-pdf/
-COPY crates/xberg-libheif/ crates/xberg-libheif/
 COPY crates/xberg-libwpd/ crates/xberg-libwpd/
 
 RUN sed -i '/xberg-py/d; /xberg_rb/d; /xberg-cli/d; /xberg-jni/d; /xberg-php/d; /xberg-rag/d; /xberg_rustler/d; /xberg_nif/d; /packages\/dart\/rust/d; /packages\/swift\/rust/d; /"crates\/xberg-wasm"/d; /^\[profile\.release\.package\.xberg-wasm\]$/,$d; /benchmark-harness/d; /e2e-generator/d; /e2e\/rust/d' Cargo.toml
@@ -113,10 +97,22 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc \
     CC_aarch64_unknown_linux_gnu=gcc \
     CXX_aarch64_unknown_linux_gnu=g++
 
-RUN export RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN' && \
+# `.dockerignore` excludes `**/.git/`, so build.rs cannot derive XBERG_BUILD_ID from git here and
+# falls back to `""` -- which makes every Node addon built at the same crate version share one OCR
+# cache key space (#1845). Declared immediately above the build step so a changed value does not
+# invalidate the toolchain/dependency layers above. Unset is a hard failure and so is empty:
+# build.rs honours the override only when it is non-empty, so an empty value falls straight back
+# through its `!id.is_empty()` check and silently restores the collision. ~keep
+ARG XBERG_BUILD_ID
+# The publish workflow passes thin for aarch64, where fat LTO exhausts the runner's memory.
+ARG CARGO_PROFILE_RELEASE_LTO=fat
+
+RUN : "${XBERG_BUILD_ID:?must be passed: --build-arg XBERG_BUILD_ID=<commit sha>; see crates/xberg/build.rs}" && \
+    export RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN' && \
+    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:?}" && \
     rustup target add "${TARGET}" && \
     cd crates/xberg-node && \
-    npx --yes -p @napi-rs/cli@^3.6.2 napi build --platform --release --target "${TARGET}" && \
+    npx --yes -p @napi-rs/cli@3.10.9 napi build --platform --release --target "${TARGET}" && \
     cp ./*.node /build/ && \
     strip /build/*.node
 
@@ -132,6 +128,7 @@ RUN file /build/*.node && \
     { objdump -T /build/*.node 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -V | tail -1 || true; }
 
 FROM scratch
+COPY --from=builder /usr/local/share/licenses/xberg-system-ocr /licenses/xberg-system-ocr
 COPY --from=builder /build/*.node /
 # `*.so*` (not `*.so`) matches versioned sonames like libonnxruntime.so.1,
 # which a plain `*.so` glob silently drops. ~keep

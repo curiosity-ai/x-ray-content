@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-#   ./scripts/install-system-pdfium-macos.sh                    # uses defaults: version=7881, prefix=/usr/local
-#   PDFIUM_VERSION=7763 ./scripts/install-system-pdfium-macos.sh
+#   ./scripts/install-system-pdfium-macos.sh                    # uses defaults: version=scripts/pdfium-version, prefix=/usr/local
+#   PDFIUM_VERSION=7763 PDFIUM_CHECKSUMS_FILE=/path/to/trusted.sha256 ./scripts/install-system-pdfium-macos.sh
 
 set -euo pipefail
 
-readonly PDFIUM_VERSION="${PDFIUM_VERSION:-7881}"
+# The version must equal the binding set compiled into xberg-pdfium-render
+# (`crates/xberg-pdfium-render/src/lib.rs` includes `bindgen/pdfium_7678.rs`, the only one in
+# the tree). Bump it only together with a regenerated binding set at the same version, and
+# verify by loading the library and resolving symbols -- never by the download alone, which
+# succeeds regardless. ~keep
+SCRIPT_DIR="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+readonly PDFIUM_VERSION="${PDFIUM_VERSION:-$(tr -d '[:space:]' <"$SCRIPT_DIR/pdfium-version")}"
 readonly PREFIX="${PREFIX:-/usr/local}"
+readonly VERIFY_ARCHIVE="$SCRIPT_DIR/ci/actions/setup-onnx-runtime/verify-archive.sh"
+readonly CHECKSUMS="${PDFIUM_CHECKSUMS_FILE:-$SCRIPT_DIR/pdfium-runtime-checksums.sha256}"
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
@@ -39,7 +48,8 @@ detect_arch() {
   arch="$(uname -m)"
   case "$arch" in
   x86_64 | amd64)
-    echo "x64"
+    log_error "Intel macOS (x86_64) is not supported; xberg-io ships Apple Silicon (arm64) builds only"
+    exit 1
     ;;
   arm64 | aarch64)
     echo "arm64"
@@ -56,9 +66,17 @@ download_pdfium() {
   local arch="$2"
   local tmpdir="${3:?tmpdir required}"
 
-  local url="https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${version}/pdfium-mac-${arch}.tgz"
-  local archive="$tmpdir/pdfium-mac-${arch}.tgz"
+  if [[ ! "$version" =~ ^[0-9]+$ ]]; then
+    log_error "Invalid PDFium Chromium revision: $version"
+    return 1
+  fi
+
+  local asset="pdfium-mac-${arch}.tgz"
+  local url="https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${version}/${asset}"
+  local archive="$tmpdir/${version}-${asset}"
   local extract_dir="$tmpdir/pdfium-extract"
+
+  bash "$VERIFY_ARCHIVE" "$archive" "$CHECKSUMS" --known || return
 
   log_info "Downloading PDFium v${version} (${arch})..."
   log_info "URL: $url"
@@ -71,6 +89,8 @@ download_pdfium() {
     log_error "  - Architecture not available for this version"
     exit 1
   fi
+
+  bash "$VERIFY_ARCHIVE" "$archive" "$CHECKSUMS" >&2 || return
 
   mkdir -p "$extract_dir"
   if ! tar -xzf "$archive" -C "$extract_dir"; then
@@ -112,13 +132,20 @@ install_library() {
     sudo_prefix="sudo"
   fi
 
+  local installed=0
   for lib_file in "$lib_src"/*.dylib*; do
     if [[ -f "$lib_file" ]]; then
       log_info "  Installing $(basename "$lib_file")"
       $sudo_prefix cp "$lib_file" "$prefix/lib/"
       $sudo_prefix chmod 0755 "$prefix/lib/$(basename "$lib_file")"
+      installed=$((installed + 1))
     fi
   done
+
+  if [[ "$installed" -eq 0 ]]; then
+    log_error "No PDFium shared libraries found in archive"
+    exit 1
+  fi
 
   log_info "Library installation complete"
 }
@@ -141,7 +168,7 @@ install_headers() {
     sudo_prefix="sudo"
   fi
 
-  $sudo_prefix cp -r "$headers_src"/* "$prefix/include/pdfium/" 2>/dev/null || true
+  $sudo_prefix cp -r "$headers_src"/* "$prefix/include/pdfium/"
 
   log_info "Header installation complete"
 }
@@ -203,7 +230,7 @@ verify_installation() {
 
   if command -v pkg-config &>/dev/null; then
     log_info "Verifying with pkg-config..."
-    if PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$PKG_CONFIG_PATH" pkg-config --modversion pdfium 2>/dev/null; then
+    if PKG_CONFIG_PATH="$prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}" pkg-config --modversion pdfium 2>/dev/null; then
       log_info "✓ pkg-config verification successful"
     else
       log_warn "pkg-config could not find pdfium. You may need to set PKG_CONFIG_PATH:"
@@ -240,7 +267,7 @@ print_summary() {
   echo
 }
 
-main() {
+main() (
   log_info "PDFium System Installation Script for macOS"
   log_info "============================================"
   echo
@@ -251,14 +278,14 @@ main() {
   arch="$(detect_arch)"
   log_info "Architecture: $arch"
 
-  setup_directories "$PREFIX"
-
   local tmpdir
   tmpdir="$(mktemp -d)"
   trap '[[ -n "${tmpdir-}" ]] && rm -rf "${tmpdir-}"' EXIT
 
   local extract_dir
   extract_dir="$(download_pdfium "$PDFIUM_VERSION" "$arch" "$tmpdir")"
+
+  setup_directories "$PREFIX"
 
   install_library "$extract_dir" "$PREFIX"
   install_headers "$extract_dir" "$PREFIX"
@@ -267,6 +294,6 @@ main() {
   verify_installation "$PREFIX" "$PDFIUM_VERSION"
 
   print_summary "$PREFIX" "$PDFIUM_VERSION" "$arch"
-}
+)
 
 main "$@"

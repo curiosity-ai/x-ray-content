@@ -227,24 +227,43 @@ pub fn assert_mime_type(result: &ExtractedDocument, expected: &str) {
     );
 }
 
-/// Skip test if file doesn't exist (for optional test files).
-///
-/// Returns true if test should be skipped.
+/// Skip a missing local corpus fixture. When CI requires the corpus, an unavailable
+/// fixture fails the test with the path and the filesystem error.
 pub fn skip_if_missing(relative_path: &str) -> bool {
-    let path = get_test_file_path(relative_path);
-    if !path.exists() {
-        tracing::debug!("Skipping test: file not found at {}", path.display());
-        return true;
-    }
-    false
+    !fixture_available(&get_test_file_path(relative_path), require_test_fixtures())
 }
 
-/// Check if test documents directory exists and has files.
-///
-/// This is useful for CI environments where test_documents might
-/// be a git submodule that hasn't been initialized.
+pub fn require_test_fixtures() -> bool {
+    std::env::var_os("XBERG_REQUIRE_TEST_FIXTURES").is_some_and(|value| value == "1")
+}
+
+fn fixture_available(path: &Path, required: bool) -> bool {
+    let opened = std::fs::metadata(path).and_then(|metadata| {
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        std::fs::File::open(path)
+    });
+    match opened {
+        Ok(_) => true,
+        Err(error) if required => panic!("required test fixture unavailable at {}: {error}", path.display()),
+        Err(error) => {
+            tracing::debug!("SKIP: fixture {} not available ({error})", path.display());
+            false
+        }
+    }
+}
+
+/// Check whether the corpus is present. In required runs, a missing corpus manifest
+/// fails instead of letting callers return before they reach their per-fixture checks.
 pub fn test_documents_available() -> bool {
     let dir = get_test_documents_dir();
+    if require_test_fixtures() {
+        return fixture_available(&dir.join("corpus.lock.json"), true);
+    }
     dir.exists() && dir.read_dir().map(|mut d| d.next().is_some()).unwrap_or(false)
 }
 
@@ -290,7 +309,6 @@ pub fn test_config_with_ocr() -> xberg::core::config::ExtractionConfig {
             language: vec!["eng".to_string()],
             ..Default::default()
         }),
-        force_ocr: false,
         ..Default::default()
     }
 }
@@ -320,6 +338,111 @@ pub mod pdf_helpers {
     }
 }
 
+/// A custom renderer whose output is one fixed line for every document.
+///
+/// Register it with `register_renderer` and ask for `OutputFormat::Custom(name)`: `content` is
+/// then `line`, so a test sees what a custom renderer's output does and does not carry.
+pub struct FixedLineRenderer {
+    pub name: &'static str,
+    pub line: &'static str,
+}
+
+impl xberg::plugins::Plugin for FixedLineRenderer {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+impl xberg::plugins::Renderer for FixedLineRenderer {
+    fn render_result(&self, _result: &ExtractedDocument) -> Result<String> {
+        Ok(self.line.to_string())
+    }
+
+    fn capabilities(&self) -> xberg::RendererCapabilities {
+        xberg::RendererCapabilities {
+            paragraph_text: false,
+            picture_text: false,
+            page_content: false,
+        }
+    }
+}
+
+/// A custom renderer whose output is the pages of the document it receives.
+///
+/// Register it with `register_renderer` and ask for `OutputFormat::Custom(name)`: `content` is
+/// then [`pages_written`] for the pages the renderer received, so a test sees the page content a
+/// registered renderer reads.
+pub struct PageWritingRenderer {
+    pub name: &'static str,
+}
+
+/// One line per page, `page <number>: <content>`, with the content in its Rust debug form.
+pub fn pages_written(pages: &[xberg::types::PageContent]) -> String {
+    pages
+        .iter()
+        .map(|page| format!("page {}: {:?}", page.page_number, page.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl xberg::plugins::Plugin for PageWritingRenderer {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+impl xberg::plugins::Renderer for PageWritingRenderer {
+    fn render_result(&self, result: &ExtractedDocument) -> Result<String> {
+        Ok(pages_written(result.pages.as_deref().unwrap_or_default()))
+    }
+}
+
+const BUNDLED_ENGLISH_CHILD: &str = "XBERG_TEST_BUNDLED_ENGLISH_CHILD";
+
+/// Whether this process is the child [`run_with_bundled_english_tessdata_only`] started for `test`.
+pub fn is_bundled_english_tessdata_child(test: &str) -> bool {
+    std::env::var(BUNDLED_ENGLISH_CHILD).as_deref() == Ok(test)
+}
+
+/// Run `test`, given by its exact libtest name, in a child of this test binary whose tessdata
+/// search sees only the bundled English model, and fail unless that one test ran and passed.
+///
+/// The languages installed on the host decide whether script retry may run, and a possible retry
+/// bypasses the outer extraction cache, so a cache assertion is only deterministic with the system
+/// tessdata directories switched off. The caller runs its body when
+/// [`is_bundled_english_tessdata_child`] holds and calls this otherwise.
+#[cfg(all(feature = "ocr", feature = "bundle-tessdata-eng", not(target_arch = "wasm32")))]
+pub fn run_with_bundled_english_tessdata_only(test: &str) {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().expect("isolated OCR data and cache");
+    let tessdata = root.path().join("tessdata");
+    std::fs::create_dir(&tessdata).expect("create isolated tessdata");
+    let english = xberg_tesseract::bundled_eng_traineddata().expect("bundled English fixture");
+    assert_eq!(
+        hex::encode(Sha256::digest(english)),
+        "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+    );
+    std::fs::write(tessdata.join("eng.traineddata"), english).expect("write bundled English fixture");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test, "--nocapture"])
+        .env(BUNDLED_ENGLISH_CHILD, test)
+        .env("TESSDATA_PREFIX", &tessdata)
+        .env("XBERG_CACHE_DIR", root.path().join("cache"))
+        .env("XBERG_TESSDATA_SYSTEM_PATHS", "0")
+        .output()
+        .expect("run isolated OCR test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "isolated OCR test {test} failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,4 +461,24 @@ mod tests {
             tracing::debug!("This is expected in CI without git submodules initialized");
         }
     }
+}
+
+#[cfg(feature = "pdf")]
+pub mod pdf_panels;
+
+#[cfg(feature = "pdf")]
+pub mod pdf_picture;
+
+/// Load `source` and keep only its page `number`, dropping every object no remaining page uses.
+///
+/// Returns the kept page's object id so a caller can amend the page before saving.
+#[cfg(feature = "pdf-native")]
+pub fn isolate_pdf_page(source: &[u8], number: u32) -> (lopdf::Document, lopdf::ObjectId) {
+    let mut document = lopdf::Document::load_mem(source).expect("load source PDF");
+    let pages = document.get_pages();
+    let selected = pages[&number];
+    document.delete_pages(&pages.into_keys().filter(|page| *page != number).collect::<Vec<_>>());
+    assert_eq!(document.get_pages().into_values().collect::<Vec<_>>(), [selected]);
+    document.prune_objects();
+    (document, selected)
 }

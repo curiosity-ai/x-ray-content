@@ -24,14 +24,14 @@
 
 use super::document_structure::{AnnotationKind, TextAnnotation};
 
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
+#[cfg(any(feature = "office", feature = "email"))]
 use ahash::AHashMap;
 
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
+#[cfg(any(feature = "office", feature = "email"))]
 use super::document_structure::{
     ContentLayer, DocumentNode, DocumentStructure, GridCell, NodeContent, NodeId, NodeIndex, TableGrid,
 };
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
+#[cfg(any(feature = "office", feature = "email"))]
 use super::extraction::BoundingBox;
 #[cfg_attr(alef, alef(skip))]
 /// Builder for constructing `DocumentStructure` trees with automatic
@@ -40,7 +40,7 @@ use super::extraction::BoundingBox;
 /// The builder maintains an internal section stack: when you push a heading,
 /// it automatically creates a `Group` container and nests subsequent content
 /// under it. Higher-level headings pop deeper sections off the stack.
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
+#[cfg(any(feature = "office", feature = "email"))]
 pub(crate) struct DocumentStructureBuilder {
     doc: DocumentStructure,
     section_stack: Vec<(u8, NodeIndex)>,
@@ -51,7 +51,7 @@ pub(crate) struct DocumentStructureBuilder {
     node_count: u32,
 }
 
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
+#[cfg(any(feature = "office", feature = "email"))]
 impl DocumentStructureBuilder {
     /// Create a new empty builder.
     pub(crate) fn new() -> Self {
@@ -178,11 +178,15 @@ impl DocumentStructureBuilder {
         self.push_body_node(content, page, bbox, vec![])
     }
 
-    /// Push a table from a simple cell grid (`Vec<Vec<String>>`).
-    ///
-    /// Assumes the first row is the header row.
-    pub(crate) fn push_table_from_cells(&mut self, cells: &[Vec<String>], page: Option<u32>) -> NodeIndex {
-        let grid = cells_to_grid(cells);
+    /// Push a table from a simple cell grid (`Vec<Vec<String>>`), marking the first row as
+    /// the header row when the source declares it one.
+    pub(crate) fn push_table_from_cells(
+        &mut self,
+        cells: &[Vec<String>],
+        page: Option<u32>,
+        first_row_is_header: bool,
+    ) -> NodeIndex {
+        let grid = cells_to_grid(cells, first_row_is_header);
         self.push_table(grid, page, None)
     }
 
@@ -202,6 +206,7 @@ impl DocumentStructureBuilder {
     }
 
     /// Push an image reference node.
+    #[cfg(feature = "office")]
     pub(crate) fn push_image(
         &mut self,
         description: Option<&str>,
@@ -258,6 +263,7 @@ impl DocumentStructureBuilder {
     /// fresh. Subsequent body nodes will be parented under this slide
     /// until [`exit_container`](Self::exit_container) is called or a new
     /// slide is pushed.
+    #[cfg(any(feature = "office", test))]
     pub(crate) fn push_slide(&mut self, number: u32, title: Option<&str>) -> NodeIndex {
         self.section_stack.clear();
         self.container_stack.clear();
@@ -351,6 +357,7 @@ impl DocumentStructureBuilder {
 
     /// Push a raw `NodeContent` with full control over content layer and annotations.
     /// Nests under current section unless the content type is a root-level type.
+    #[cfg(test)]
     pub(crate) fn push_raw(
         &mut self,
         content: NodeContent,
@@ -444,7 +451,7 @@ impl DocumentStructureBuilder {
     }
 }
 
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
+#[cfg(any(feature = "office", feature = "email"))]
 impl Default for DocumentStructureBuilder {
     fn default() -> Self {
         Self::new()
@@ -452,8 +459,8 @@ impl Default for DocumentStructureBuilder {
 }
 
 /// Convert a simple cell grid to a `TableGrid`.
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
-fn cells_to_grid(cells: &[Vec<String>]) -> TableGrid {
+#[cfg(any(feature = "office", feature = "email"))]
+fn cells_to_grid(cells: &[Vec<String>], first_row_is_header: bool) -> TableGrid {
     let rows = cells.len() as u32;
     let cols = cells.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
 
@@ -466,7 +473,7 @@ fn cells_to_grid(cells: &[Vec<String>]) -> TableGrid {
                 col: col_idx as u32,
                 row_span: 1,
                 col_span: 1,
-                is_header: row_idx == 0,
+                is_header: first_row_is_header && row_idx == 0,
                 bbox: None,
                 heading_level: None,
                 style_name: None,
@@ -482,9 +489,38 @@ fn cells_to_grid(cells: &[Vec<String>]) -> TableGrid {
 }
 
 /// Check if a content type should always be root-level (not nested under sections).
-#[cfg(any(feature = "office", feature = "email", feature = "xml"))]
-fn is_always_root(content: &NodeContent) -> bool {
-    matches!(content, NodeContent::PageBreak)
+#[cfg(all(test, any(feature = "office", feature = "email")))]
+fn is_always_root(content: &super::document_structure::NodeContent) -> bool {
+    matches!(content, super::document_structure::NodeContent::PageBreak)
+}
+
+/// Trims leading/trailing whitespace from `text` and shifts `annotations`' byte
+/// offsets to match, dropping any annotation that fell entirely within the trimmed
+/// prefix. Byte offsets are computed against the untrimmed text, so trimming
+/// without this adjustment would silently misalign every annotation.
+#[cfg(any(feature = "office", feature = "hwpx"))]
+pub(crate) fn trim_text_and_annotations(text: &str, annotations: Vec<TextAnnotation>) -> (&str, Vec<TextAnnotation>) {
+    let trimmed = text.trim();
+    let trim_start = (text.len() - text.trim_start().len()) as u32;
+    let trimmed_len = trimmed.len() as u32;
+
+    let adjusted = annotations
+        .into_iter()
+        .filter_map(|mut annotation| {
+            if annotation.end <= trim_start {
+                return None;
+            }
+            annotation.start = annotation.start.saturating_sub(trim_start).min(trimmed_len);
+            annotation.end = annotation.end.saturating_sub(trim_start).min(trimmed_len);
+            if annotation.start >= annotation.end {
+                None
+            } else {
+                Some(annotation)
+            }
+        })
+        .collect();
+
+    (trimmed, adjusted)
 }
 
 /// Create a bold annotation for the given byte range.
@@ -597,7 +633,7 @@ pub(crate) fn highlight(start: u32, end: u32) -> TextAnnotation {
     }
 }
 
-#[cfg(all(test, any(feature = "office", feature = "email", feature = "xml")))]
+#[cfg(all(test, any(feature = "office", feature = "email")))]
 mod tests {
     use super::*;
 
@@ -670,6 +706,7 @@ mod tests {
                 vec!["Alice".to_string(), "30".to_string()],
             ],
             Some(1),
+            true,
         );
         let doc = b.build();
 

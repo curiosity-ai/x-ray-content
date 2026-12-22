@@ -7,6 +7,30 @@ use crate::plugins::OcrBackend;
 use ahash::AHashMap;
 use std::sync::Arc;
 
+/// Resolves a caller-supplied backend name to its registered spelling.
+///
+/// Public capability queries and internal dispatch must agree on what `"PaddleOCR"`
+/// means; two copies of this mapping would let them drift, so both go through here.
+/// Ungated on purpose — `OcrBackendRegistry::get` is gated behind the OCR features
+/// while the public `ocr_backend_supports_language` is not. ~keep
+pub(crate) fn canonical_ocr_backend_name(name: &str) -> String {
+    let normalized = name.to_ascii_lowercase();
+    match normalized.as_str() {
+        "paddleocr" => "paddle-ocr".to_string(),
+        _ => normalized,
+    }
+}
+
+/// Whether `backend` answers in Markdown, which it parses into structure only when its config's
+/// `output_format` is Markdown: the VLM backend and the candle backends (#3474, #3493).
+#[cfg(any(feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline"))]
+pub(crate) fn ocr_backend_answers_in_markdown(backend: &str) -> bool {
+    matches!(
+        canonical_ocr_backend_name(backend).as_str(),
+        "vlm" | "candle-glm-ocr" | "candle-paddleocr-vl" | "candle-deepseek-ocr"
+    )
+}
+
 pub(crate) fn builtin_ocr_backend_names() -> Vec<&'static str> {
     let mut names = vec![
         #[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
@@ -51,6 +75,10 @@ pub(crate) fn builtin_ocr_backend_names() -> Vec<&'static str> {
 #[cfg_attr(alef, alef(skip))]
 pub struct OcrBackendRegistry {
     pub(super) backends: AHashMap<String, Arc<dyn OcrBackend>>,
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    builtin_tesseract: Option<std::sync::Weak<crate::ocr::tesseract_backend::TesseractBackend>>,
+    #[cfg(all(paddle_ocr, feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    builtin_paddle: Option<std::sync::Weak<dyn OcrBackend>>,
 }
 
 #[cfg(all(test, sceptre_ocr, not(target_arch = "wasm32")))]
@@ -83,9 +111,7 @@ impl OcrBackendRegistry {
     /// allowing the process to continue with whichever backends are available.
     #[tracing::instrument(name = "ocr_backend_registry_init")]
     pub fn new() -> Self {
-        let mut registry = Self {
-            backends: AHashMap::new(),
-        };
+        let mut registry = Self::new_empty();
         registry.register_defaults();
         registry
     }
@@ -102,14 +128,27 @@ impl OcrBackendRegistry {
     /// by the self-healing initialization path so a registry emptied via
     /// [`clear`](Self::clear) can be re-seeded with the defaults.
     pub fn register_defaults(&mut self) {
+        self.register_default_engine_backends();
+        self.register_default_candle_backends();
+    }
+
+    /// Register the built-in non-Candle backends: Tesseract (native and WASM),
+    /// PaddleOCR, Sceptre, and the VLM backend.
+    fn register_default_engine_backends(&mut self) {
         #[cfg(feature = "ocr")]
         {
             use crate::ocr::tesseract_backend::TesseractBackend;
             tracing::info!("Initializing Tesseract OCR backend");
-            let backend = TesseractBackend::new();
-            self.register(Arc::new(backend)).unwrap_or_else(|e| {
-                tracing::warn!("Failed to register Tesseract backend: {e}");
-            });
+            let backend = Arc::new(TesseractBackend::new());
+            match self.register(backend.clone()) {
+                Ok(()) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.builtin_tesseract = Some(Arc::downgrade(&backend));
+                    }
+                }
+                Err(error) => tracing::warn!("Failed to register Tesseract backend: {error}"),
+            }
             tracing::info!("Tesseract OCR backend registered successfully");
         }
 
@@ -131,24 +170,7 @@ impl OcrBackendRegistry {
         }
 
         #[cfg(paddle_ocr)]
-        {
-            use crate::paddle_ocr::PaddleOcrBackend;
-            tracing::info!("Initializing PaddleOCR backend");
-            match PaddleOcrBackend::new() {
-                Ok(backend) => {
-                    self.register(Arc::new(backend)).unwrap_or_else(|e| {
-                        tracing::warn!("Failed to register PaddleOCR backend: {e}");
-                    });
-                    tracing::info!("PaddleOCR backend registered successfully");
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "PaddleOCR backend unavailable: {e}. \
-                         Check ONNX Runtime availability and model files."
-                    );
-                }
-            }
-        }
+        self.register_default_paddle_backend();
 
         #[cfg(all(sceptre_ocr, not(target_arch = "wasm32")))]
         {
@@ -172,7 +194,11 @@ impl OcrBackendRegistry {
                 tracing::warn!("Failed to register VLM OCR backend: {e}");
             });
         }
+    }
 
+    /// Register the built-in Candle-backed backends: TrOCR, PaddleOCR-VL,
+    /// GLM-OCR, and DeepSeek-OCR.
+    fn register_default_candle_backends(&mut self) {
         #[cfg(feature = "candle-trocr")]
         {
             use crate::candle_ocr::TrocrBackend;
@@ -222,13 +248,69 @@ impl OcrBackendRegistry {
         }
     }
 
+    #[cfg(paddle_ocr)]
+    fn register_default_paddle_backend(&mut self) {
+        use crate::paddle_ocr::PaddleOcrBackend;
+        tracing::info!("Initializing PaddleOCR backend");
+        match PaddleOcrBackend::new() {
+            Ok(backend) => {
+                let backend: Arc<dyn OcrBackend> = Arc::new(backend);
+                match self.register(Arc::clone(&backend)) {
+                    Ok(()) => {
+                        #[cfg(all(feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+                        {
+                            self.builtin_paddle = Some(Arc::downgrade(&backend));
+                        }
+                    }
+                    Err(error) => tracing::warn!("Failed to register PaddleOCR backend: {error}"),
+                }
+                tracing::info!("PaddleOCR backend registered successfully");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "PaddleOCR backend unavailable: {e}. \
+                     Check ONNX Runtime availability and model files."
+                );
+            }
+        }
+    }
+
     /// Create a new empty OCR backend registry without default backends.
     ///
     /// This is useful for testing or when you want full control over backend registration.
     pub fn new_empty() -> Self {
         Self {
             backends: AHashMap::new(),
+            #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+            builtin_tesseract: None,
+            #[cfg(all(paddle_ocr, feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+            builtin_paddle: None,
         }
+    }
+
+    #[cfg(all(feature = "ocr", any(feature = "pdf", test), not(target_arch = "wasm32")))]
+    pub(crate) fn is_builtin_tesseract(&self, backend: &Arc<dyn OcrBackend>) -> bool {
+        self.builtin_tesseract_for(backend).is_some()
+    }
+
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    pub(crate) fn builtin_tesseract_for(
+        &self,
+        backend: &Arc<dyn OcrBackend>,
+    ) -> Option<Arc<crate::ocr::tesseract_backend::TesseractBackend>> {
+        self.builtin_tesseract
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|builtin| std::ptr::addr_eq(Arc::as_ptr(builtin), Arc::as_ptr(backend)))
+    }
+
+    #[cfg(all(paddle_ocr, feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn has_builtin_paddle(&self) -> bool {
+        self.builtin_paddle
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .zip(self.get("paddleocr").ok())
+            .is_some_and(|(builtin, active)| Arc::ptr_eq(&builtin, &active))
     }
 
     /// Register an OCR backend.
@@ -266,6 +348,36 @@ impl OcrBackendRegistry {
         Ok(())
     }
 
+    /// Register `backend`, shutting down any backend already registered under its name.
+    ///
+    /// The new backend is validated and initialized before the registry changes, so a failure
+    /// leaves the previous backend registered and running. The displaced backend's `shutdown()`
+    /// runs after the swap; its error is returned with the new backend already in place.
+    ///
+    /// Returns `true` when a backend was replaced and `false` when the name was free.
+    #[tracing::instrument(skip(self, backend), fields(backend_name))]
+    pub fn replace(&mut self, backend: Arc<dyn OcrBackend>) -> Result<bool> {
+        let name = backend.name().to_string();
+        tracing::Span::current().record("backend_name", name.as_str());
+
+        super::validate_plugin_name(&name)?;
+
+        backend.initialize()?;
+
+        tracing::info!(backend = %name, "OCR backend replaced");
+        let displaced = self.backends.insert(name, Arc::clone(&backend));
+        match displaced {
+            Some(previous) => {
+                // Replacing a backend with itself must not shut down the instance that stays registered.
+                if !Arc::ptr_eq(&previous, &backend) {
+                    previous.shutdown()?;
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Get an OCR backend by name.
     ///
     /// # Arguments
@@ -282,12 +394,8 @@ impl OcrBackendRegistry {
             return Ok(Arc::clone(backend));
         }
 
-        let normalized = name.to_ascii_lowercase();
-        let canonical = match normalized.as_str() {
-            "paddleocr" => "paddle-ocr",
-            _ => normalized.as_str(),
-        };
-        self.backends.get(canonical).cloned().ok_or_else(|| {
+        let canonical = canonical_ocr_backend_name(name);
+        self.backends.get(canonical.as_str()).cloned().ok_or_else(|| {
             tracing::error!(
                 backend = name,
                 available = ?self.backends.keys().collect::<Vec<_>>(),
@@ -442,7 +550,9 @@ mod capability_manifest_tests {
             cfg!(all(feature = "candle-deepseek-ocr", not(target_arch = "wasm32")))
         );
         #[cfg(feature = "sceptre-ocr-candle")]
-        assert!(cfg!(sceptre_ocr));
+        const {
+            assert!(cfg!(sceptre_ocr))
+        };
     }
 
     #[test]
@@ -505,6 +615,22 @@ mod tests {
         fn backend_type(&self) -> crate::plugins::ocr::OcrBackendType {
             crate::plugins::ocr::OcrBackendType::Custom
         }
+    }
+
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    #[test]
+    fn replacing_tesseract_does_not_grant_builtin_orientation_retry() {
+        let mut registry = OcrBackendRegistry::new();
+        let builtin = registry.get("tesseract").expect("built-in Tesseract");
+        assert!(registry.is_builtin_tesseract(&builtin));
+
+        registry
+            .register(Arc::new(crate::ocr::tesseract_backend::TesseractBackend::new()))
+            .expect("register a replacement with the same name and type");
+        let replacement = registry.get("tesseract").expect("registered replacement");
+        assert_eq!(replacement.name(), builtin.name());
+        assert_eq!(replacement.backend_type(), builtin.backend_type());
+        assert!(!registry.is_builtin_tesseract(&replacement));
     }
 
     #[test]

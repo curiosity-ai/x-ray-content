@@ -21,11 +21,68 @@ use crate::pdf::document::page::text::segments::PdfPageTextSegments;
 use crate::pdf::points::PdfPoints;
 use crate::pdf::rect::PdfRect;
 use crate::utils::mem::{create_byte_buffer, create_sized_buffer};
-use crate::utils::utf16le::{get_pdfium_utf16le_bytes_from_str, get_string_from_pdfium_utf16le_bytes};
-use bytemuck::cast_slice;
+use crate::utils::utf16le::{
+    get_pdfium_utf16le_bytes_from_str, get_string_from_pdfium_utf16_units, get_string_from_pdfium_utf16le_bytes,
+};
 use std::fmt::{Display, Formatter};
 use std::os::raw::{c_double, c_int};
 use std::ptr::null_mut;
+
+/// Parameters for [`should_emit_generated_space`], bundled so that helper stays under the
+/// workspace parameter-count limit. ~keep
+struct GeneratedSpaceSearch {
+    /// First character index to search from (inclusive).
+    next_search_start: i32,
+    /// End of the character range (exclusive).
+    end: i32,
+    /// Right edge, in device units, of the character preceding the generated space.
+    prev_right_x: f32,
+    /// Font size to fall back to when the next real character reports none.
+    prev_font_size: f32,
+    space_ratio: f32,
+}
+
+/// Whether a generated space should be emitted, based on the horizontal gap between
+/// `prev_right_x` and the next real (non-generated) character at or after `next_search_start`,
+/// up to `end`. Matches the original inline decision exactly: no real character before `end`
+/// (or a `GetCharBox` failure on the one found) also emits a space. Split out of
+/// [`filter_generated_spaces_direct`] to keep that function's nesting under the workspace
+/// limit. ~keep
+fn should_emit_generated_space(
+    text_page_handle: FPDF_TEXTPAGE,
+    bindings: &dyn PdfiumLibraryBindings,
+    search: GeneratedSpaceSearch,
+) -> bool {
+    let GeneratedSpaceSearch {
+        next_search_start,
+        end,
+        prev_right_x,
+        prev_font_size,
+        space_ratio,
+    } = search;
+    let mut j = next_search_start;
+    while j < end {
+        let jdx = j as c_int;
+        if bindings.FPDFText_IsGenerated(text_page_handle, jdx) == 0 {
+            let mut left = 0.0_f64;
+            let mut bottom = 0.0_f64;
+            let mut right = 0.0_f64;
+            let mut top = 0.0_f64;
+            return if bindings.FPDFText_GetCharBox(text_page_handle, jdx, &mut left, &mut right, &mut bottom, &mut top)
+                != 0
+            {
+                let gap = left as f32 - prev_right_x;
+                let next_fs = bindings.FPDFText_GetFontSize(text_page_handle, jdx) as f32;
+                let ref_fs = if next_fs > 0.0 { next_fs } else { prev_font_size };
+                gap > ref_fs * space_ratio
+            } else {
+                true
+            };
+        }
+        j += 1;
+    }
+    true
+}
 
 /// Shared gap-based space filtering for respaced text methods.
 ///
@@ -62,40 +119,20 @@ pub(super) fn filter_generated_spaces_direct(
         let idx = i as std::os::raw::c_int;
 
         if bindings.FPDFText_IsGenerated(text_page_handle, idx) != 0 {
-            if let Some(prev_r) = prev_right_x {
-                let mut j = i + 1;
-                while j < end {
-                    let jdx = j as std::os::raw::c_int;
-                    if bindings.FPDFText_IsGenerated(text_page_handle, jdx) == 0 {
-                        let mut left = 0.0_f64;
-                        let mut bottom = 0.0_f64;
-                        let mut right = 0.0_f64;
-                        let mut top = 0.0_f64;
-                        if bindings.FPDFText_GetCharBox(
-                            text_page_handle,
-                            jdx,
-                            &mut left,
-                            &mut right,
-                            &mut bottom,
-                            &mut top,
-                        ) != 0
-                        {
-                            let gap = left as f32 - prev_r;
-                            let next_fs = bindings.FPDFText_GetFontSize(text_page_handle, jdx) as f32;
-                            let ref_fs = if next_fs > 0.0 { next_fs } else { prev_font_size };
-                            if gap > ref_fs * space_ratio {
-                                result.push(' ');
-                            }
-                        } else {
-                            result.push(' ');
-                        }
-                        break;
-                    }
-                    j += 1;
-                }
-                if j >= end {
-                    result.push(' ');
-                }
+            if let Some(prev_r) = prev_right_x
+                && should_emit_generated_space(
+                    text_page_handle,
+                    bindings,
+                    GeneratedSpaceSearch {
+                        next_search_start: i + 1,
+                        end,
+                        prev_right_x: prev_r,
+                        prev_font_size,
+                        space_ratio,
+                    },
+                )
+            {
+                result.push(' ');
             }
             i += 1;
             continue;
@@ -335,6 +372,34 @@ impl<'a> PdfPageText<'a> {
         self.inside_rect(self.page.page_size())
     }
 
+    /// Returns every character on the page via `FPDFText_GetText`, without a bounding rectangle.
+    ///
+    /// Unlike [`all()`], which clips to `(0, 0, width, height)` through `FPDFText_GetBoundedText`,
+    /// this does not depend on the page's box origin or `/Rotate` matching that rectangle, so it
+    /// cannot drop characters whose boxes fall outside it.
+    pub fn whole_page(&self) -> String {
+        let char_count = self.len();
+
+        if char_count <= 0 {
+            return String::new();
+        }
+
+        // FPDFText_GetText writes `count` characters plus a terminating NUL.
+        let mut buffer = create_sized_buffer(char_count as usize + 1);
+
+        let written = self
+            .bindings()
+            .FPDFText_GetText(self.text_page_handle(), 0, char_count, buffer.as_mut_ptr());
+
+        if written <= 1 {
+            return String::new();
+        }
+
+        // `written` counts the terminator.
+        let units = (written as usize - 1).min(buffer.len());
+        get_string_from_pdfium_utf16_units(&buffer[..units]).unwrap_or_default()
+    }
+
     /// Returns all page text with corrected word spacing, filtering out spurious
     /// spaces that pdfium inserts mid-word due to aggressive inter-glyph heuristics.
     ///
@@ -387,7 +452,7 @@ impl<'a> PdfPageText<'a> {
 
         assert_eq!(result, chars_count);
 
-        get_string_from_pdfium_utf16le_bytes(cast_slice(buffer.as_slice()).to_vec()).unwrap_or_default()
+        get_string_from_pdfium_utf16_units(buffer.as_slice()).unwrap_or_default()
     }
 
     /// Returns text within the given rectangle with corrected word spacing.
@@ -559,6 +624,58 @@ mod tests {
         assert!(test_one_overlapping_text_object_results(&txt1, &page_text, "AAAAAA")?);
         assert!(test_one_overlapping_text_object_results(&txt2, &page_text, "BBBBBB")?);
         assert!(test_one_overlapping_text_object_results(&txt3, &page_text, "CDCDCDE")?);
+
+        Ok(())
+    }
+
+    // Glyph A maps through ToUnicode to U+20000, a surrogate pair in UTF-16. The cross-reference table is
+    // omitted; pdfium rebuilds it by scanning the objects.
+    const SUPPLEMENTARY_PLANE_PDF: &[u8] = b"%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R
+  /Resources << /Font << /F1 5 0 R >> >> >> endobj
+4 0 obj << /Length 33 >> stream
+BT /F1 24 Tf 50 700 Td (AB) Tj ET
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >> endobj
+6 0 obj << /Length 160 >> stream
+/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange <00> <FF> endcodespacerange
+2 beginbfchar
+<41> <D840DC00>
+<42> <0042>
+endbfchar
+endcmap end end
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF
+";
+
+    #[test]
+    fn whole_page_keeps_supplementary_plane_characters() -> Result<(), PdfiumError> {
+        let pdfium = test_bind_to_pdfium();
+        let document = pdfium.load_pdf_from_byte_slice(SUPPLEMENTARY_PLANE_PDF, None)?;
+        let page = document.pages().get(0)?;
+
+        assert_eq!(page.text()?.whole_page().trim(), "\u{20000}B");
+
+        Ok(())
+    }
+
+    #[test]
+    fn inside_rect_keeps_a_trailing_supplementary_plane_character() -> Result<(), PdfiumError> {
+        // The same page with the glyphs swapped, so the surrogate pair ends the region. ~keep
+        let mut bytes = SUPPLEMENTARY_PLANE_PDF.to_vec();
+        let shown = bytes.windows(4).position(|window| window == b"(AB)").unwrap();
+        bytes[shown..shown + 4].copy_from_slice(b"(BA)");
+
+        let pdfium = test_bind_to_pdfium();
+        let document = pdfium.load_pdf_from_byte_slice(&bytes, None)?;
+        let page = document.pages().get(0)?;
+        let region = PdfRect::new_from_values(690.0, 40.0, 730.0, 200.0);
+
+        assert_eq!(page.text()?.inside_rect(region), "B\u{20000}");
 
         Ok(())
     }

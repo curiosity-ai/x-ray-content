@@ -7,11 +7,11 @@ env:
   ITERATIONS: "1"
   ENABLE_PROFILING: "true"
   PROFILING_FIXTURES: "pdf_small,pdf_medium,docx_simple,html_simple,image_table,markdown_technical"
-  ORT_VERSION: "1.24.2"
+  ORT_VERSION: "1.32.0"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: "-g"
-  MACOSX_DEPLOYMENT_TARGET: "14.0"
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   RUST_BACKTRACE: short
   RUST_MIN_STACK: 16777216
@@ -29,6 +29,7 @@ concurrency:
 
 jobs:
   setup:
+    if: github.ref == 'refs/heads/main'
     name: Build harness + native libs (with profiling)
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -64,13 +65,15 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      - name: Install mise
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install: "false"
 
       - name: Build workspace (native libs + harness with profiling)
         env:
           ENABLE_PROFILING: "true"
-        run: task rust:build:profiling
+        run: mise run rust:build:profiling
 
       - name: Log disk space before artifact upload
         run: scripts/ci/validate/show-disk-space.sh "Disk space before artifact upload"
@@ -80,13 +83,14 @@ jobs:
         with:
           name: profiling-target
           path: |
-            target/release
+            target/profiling
           retention-days: 7
 
       - name: Log disk space after artifact upload
         run: scripts/ci/validate/show-disk-space.sh "Disk space after artifact upload"
 
   bench-native:
+    if: github.ref == 'refs/heads/main'
     name: xberg-rust (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -150,7 +154,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -169,9 +173,15 @@ jobs:
           retention-days: 7
 
   bench-python-sync:
+    if: github.ref == 'refs/heads/main'
     name: xberg-python (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 60
     permissions:
       contents: read
@@ -218,10 +228,24 @@ jobs:
           use-sccache: true
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: profiling-python
+          install-args: python uv
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: profiling-python-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: profiling-python-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --all-extras --all-packages --group dev --no-install-project --no-install-workspace
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -231,12 +255,6 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Python bindings
-        run: task python:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-python
@@ -244,7 +262,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -263,9 +281,15 @@ jobs:
           retention-days: 7
 
   bench-python-async:
+    if: github.ref == 'refs/heads/main'
     name: xberg-python-async-OLD (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 60
     permissions:
       contents: read
@@ -312,10 +336,24 @@ jobs:
           use-sccache: true
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: profiling-python
+          install-args: python uv
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: profiling-python-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: profiling-python-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --all-extras --all-packages --group dev --no-install-project --no-install-workspace
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -325,12 +363,6 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Python bindings
-        run: task python:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-python-async-OLD
@@ -338,7 +370,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -357,9 +389,15 @@ jobs:
           retention-days: 7
 
   bench-python-batch:
+    if: github.ref == 'refs/heads/main'
     name: xberg-python-batch (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 60
     permissions:
       contents: read
@@ -406,10 +444,24 @@ jobs:
           use-sccache: true
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: profiling-python
+          install-args: python uv
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: profiling-python-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: profiling-python-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --all-extras --all-packages --group dev --no-install-project --no-install-workspace
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -419,12 +471,6 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Python bindings
-        run: task python:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-python-batch
@@ -432,7 +478,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -451,6 +497,7 @@ jobs:
           retention-days: 7
 
   bench-node-async:
+    if: github.ref == 'refs/heads/main'
     name: xberg-node (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -500,7 +547,15 @@ jobs:
           use-sccache: true
 
       - name: Setup Node
-        uses: xberg-io/actions/setup-node-workspace@v1
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: node pnpm
+      - name: Install pnpm workspace dependencies
+        shell: bash
+        run: pnpm install --no-frozen-lockfile
+      - name: Add pnpm bin to PATH
+        shell: bash
+        run: pnpm bin >> "$GITHUB_PATH"
 
       - name: Verify Node setup (async)
         run: scripts/ci/benchmarks/verify-node-setup.sh "Node setup (async)"
@@ -513,14 +568,6 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Node bindings and install locally
-        env:
-          TARGET: x86_64-unknown-linux-gnu
-        run: task node:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-node
@@ -528,7 +575,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -547,6 +594,7 @@ jobs:
           retention-days: 7
 
   bench-node-batch:
+    if: github.ref == 'refs/heads/main'
     name: xberg-node-batch (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -596,7 +644,15 @@ jobs:
           use-sccache: true
 
       - name: Setup Node
-        uses: xberg-io/actions/setup-node-workspace@v1
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: node pnpm
+      - name: Install pnpm workspace dependencies
+        shell: bash
+        run: pnpm install --no-frozen-lockfile
+      - name: Add pnpm bin to PATH
+        shell: bash
+        run: pnpm bin >> "$GITHUB_PATH"
 
       - name: Verify Node setup (batch)
         run: scripts/ci/benchmarks/verify-node-setup.sh "Node setup (batch)"
@@ -609,14 +665,6 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Node bindings and install locally
-        env:
-          TARGET: x86_64-unknown-linux-gnu
-        run: task node:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-node-batch
@@ -624,7 +672,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -643,6 +691,7 @@ jobs:
           retention-days: 7
 
   bench-wasm-async:
+    if: github.ref == 'refs/heads/main'
     name: xberg-wasm-async (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -692,13 +741,18 @@ jobs:
           use-sccache: true
 
       - name: Setup Node
-        uses: xberg-io/actions/setup-node-workspace@v1
-
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: node pnpm
+      - name: Install pnpm workspace dependencies
+        shell: bash
+        run: pnpm install --no-frozen-lockfile
+      - name: Add pnpm bin to PATH
+        shell: bash
+        run: pnpm bin >> "$GITHUB_PATH"
 
       - name: Build WASM bindings
-        run: task wasm:build:bindings
+        run: mise run wasm:build:all
 
       - name: Run benchmark
         env:
@@ -707,7 +761,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -726,6 +780,7 @@ jobs:
           retention-days: 7
 
   bench-wasm-batch:
+    if: github.ref == 'refs/heads/main'
     name: xberg-wasm-batch (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -775,13 +830,18 @@ jobs:
           use-sccache: true
 
       - name: Setup Node
-        uses: xberg-io/actions/setup-node-workspace@v1
-
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: node pnpm
+      - name: Install pnpm workspace dependencies
+        shell: bash
+        run: pnpm install --no-frozen-lockfile
+      - name: Add pnpm bin to PATH
+        shell: bash
+        run: pnpm bin >> "$GITHUB_PATH"
 
       - name: Build WASM bindings
-        run: task wasm:build:bindings
+        run: mise run wasm:build:all
 
       - name: Run benchmark
         env:
@@ -790,7 +850,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -809,9 +869,13 @@ jobs:
           retention-days: 7
 
   bench-ruby-sync:
+    if: github.ref == 'refs/heads/main'
     name: xberg-ruby (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
+    env:
+      MISE_ENV: ci
+      MISE_RUBY_VERSION: "3.2.11"
     timeout-minutes: 60
     permissions:
       contents: read
@@ -858,9 +922,9 @@ jobs:
           use-sccache: true
 
       - name: Setup Ruby
-        uses: ruby/setup-ruby@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          ruby-version: "3.2"
+          install-args: ruby
 
       - name: Install Bundler
         shell: bash
@@ -881,21 +945,13 @@ jobs:
       - name: Vendor xberg core for Ruby
         run: python3 scripts/ci/ruby/vendor-xberg-core.py
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Ruby native gem
-        env:
-          PLATFORM: x86_64-linux
-        run: task ruby:build:bindings
-
       - name: Compile Ruby native extension
         shell: bash
         run: scripts/ci/ruby/compile-extension.sh
 
       - name: Build xberg CLI
         shell: bash
-        run: task rust:cli:build
+        run: mise run rust:cli:build
 
       - name: Run benchmark
         env:
@@ -904,7 +960,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -923,9 +979,13 @@ jobs:
           retention-days: 7
 
   bench-ruby-batch:
+    if: github.ref == 'refs/heads/main'
     name: xberg-ruby-batch (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
+    env:
+      MISE_ENV: ci
+      MISE_RUBY_VERSION: "3.2.11"
     timeout-minutes: 60
     permissions:
       contents: read
@@ -972,9 +1032,9 @@ jobs:
           use-sccache: true
 
       - name: Setup Ruby
-        uses: ruby/setup-ruby@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          ruby-version: "3.2"
+          install-args: ruby
 
       - name: Install Bundler
         shell: bash
@@ -995,21 +1055,13 @@ jobs:
       - name: Vendor xberg core for Ruby
         run: python3 scripts/ci/ruby/vendor-xberg-core.py
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Ruby native gem
-        env:
-          PLATFORM: x86_64-linux
-        run: task ruby:build:bindings
-
       - name: Compile Ruby native extension
         shell: bash
         run: scripts/ci/ruby/compile-extension.sh
 
       - name: Build xberg CLI
         shell: bash
-        run: task rust:cli:build
+        run: mise run rust:cli:build
 
       - name: Run benchmark
         env:
@@ -1018,7 +1070,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -1037,6 +1089,7 @@ jobs:
           retention-days: 7
 
   bench-go-sync:
+    if: github.ref == 'refs/heads/main'
     name: xberg-go-sync (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -1086,10 +1139,17 @@ jobs:
           use-sccache: true
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          go-version: "1.26.x"
-          cache-dependency-path: packages/go/go.sum
+          install-args: go
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('packages/go/go.sum') }}
+          restore-keys: go-${{ runner.os }}-
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -1103,12 +1163,6 @@ jobs:
         working-directory: packages/go
         run: go mod download
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Go bindings
-        run: task go:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-go-sync
@@ -1117,7 +1171,7 @@ jobs:
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
           XBERG_BENCHMARK_DEBUG: "true"
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -1136,6 +1190,7 @@ jobs:
           retention-days: 7
 
   bench-go-batch:
+    if: github.ref == 'refs/heads/main'
     name: xberg-go-batch (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -1185,10 +1240,17 @@ jobs:
           use-sccache: true
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          go-version: "1.26.x"
-          cache-dependency-path: packages/go/go.sum
+          install-args: go
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('packages/go/go.sum') }}
+          restore-keys: go-${{ runner.os }}-
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -1202,12 +1264,6 @@ jobs:
         working-directory: packages/go
         run: go mod download
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
-      - name: Build Go bindings
-        run: task go:build:bindings
-
       - name: Run benchmark
         env:
           FRAMEWORK: xberg-go-batch
@@ -1216,7 +1272,7 @@ jobs:
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
           XBERG_BENCHMARK_DEBUG: "true"
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -1235,6 +1291,7 @@ jobs:
           retention-days: 7
 
   bench-java-sync:
+    if: github.ref == 'refs/heads/main'
     name: xberg-java-sync (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -1283,15 +1340,10 @@ jobs:
           cache-key-prefix: profiling
           use-sccache: true
 
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        id: setup-java
+      - name: Setup Java and Maven
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          distribution: "temurin"
-          java-version: "25"
-
-      - name: Setup Maven 3.9.11
-        uses: xberg-io/actions/setup-maven@v1
+          install-args: java maven
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -1301,11 +1353,8 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-
       - name: Build Java bindings
-        run: task java:build:bindings
+        run: mise run java:build:release
 
       - name: Run benchmark
         env:
@@ -1314,7 +1363,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()
@@ -1333,6 +1382,7 @@ jobs:
           retention-days: 7
 
   bench-csharp-sync:
+    if: github.ref == 'refs/heads/main'
     name: xberg-csharp-sync (${{ matrix.mode }}) [profiling]
     needs: setup
     runs-on: ubuntu-latest
@@ -1381,6 +1431,7 @@ jobs:
           cache-key-prefix: profiling
           use-sccache: true
 
+      # dotnet stays on its setup action: mise.lock cannot lock it (toolchain-management rule). ~keep
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
@@ -1394,11 +1445,13 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      - name: Install mise
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install: "false"
 
       - name: Build C# bindings
-        run: task csharp:build:bindings
+        run: mise run csharp:build:release
 
       - name: Run benchmark
         env:
@@ -1407,7 +1460,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           ENABLE_PROFILING: ${{ env.ENABLE_PROFILING }}
           PROFILING_FIXTURES: ${{ env.PROFILING_FIXTURES }}
-        run: task benchmark:run
+        run: mise run benchmark:run
 
       - name: Upload benchmark artifacts
         if: always()

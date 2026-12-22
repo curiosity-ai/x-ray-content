@@ -12,6 +12,8 @@ use crate::parser::parse_object;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
+mod entries;
+
 /// Cross-reference table entry type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XRefEntryType {
@@ -89,7 +91,7 @@ impl XRefEntry {
 /// Cross-reference table that maps object numbers to their locations.
 #[derive(Debug, Clone)]
 pub struct CrossRefTable {
-    pub(crate) entries: HashMap<u32, XRefEntry>,
+    pub(crate) entries: entries::XRefEntries,
     /// Trailer dictionary (for xref streams, this is the stream dictionary)
     trailer: Option<HashMap<String, Object>>,
 }
@@ -98,7 +100,7 @@ impl CrossRefTable {
     /// Create a new empty cross-reference table.
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: entries::XRefEntries::new(),
             trailer: None,
         }
     }
@@ -130,12 +132,12 @@ impl CrossRefTable {
 
     /// Get all object numbers in the table.
     pub fn all_object_numbers(&self) -> impl Iterator<Item = u32> + '_ {
-        self.entries.keys().copied()
+        self.entries.keys()
     }
 
     /// The `max` smallest **in-use** object numbers, ascending.
     ///
-    /// `entries` is a `HashMap`, so iteration order is nondeterministic; a
+    /// `entries` iterates its sparse part in no fixed order; a
     /// bounded scan over an arbitrary subset can miss the target. Selecting
     /// the smallest in-use numbers makes scans deterministic and prioritizes
     /// low-numbered live objects (where the Catalog conventionally lives).
@@ -152,7 +154,7 @@ impl CrossRefTable {
         // store free entries (the free list); a file with more than `max`
         // low-numbered *free* objects would otherwise exhaust the bounded
         // candidate set before any live Catalog is even considered. ~keep
-        for (&n, e) in self.entries.iter() {
+        for (n, e) in self.entries.iter() {
             if !e.in_use {
                 continue;
             }
@@ -169,8 +171,10 @@ impl CrossRefTable {
     /// Entries in self override entries in other (for incremental updates).
     /// This is used when following /Prev pointers in the trailer.
     pub fn merge_from(&mut self, other: CrossRefTable) {
-        for (obj_num, entry) in other.entries {
-            self.entries.entry(obj_num).or_insert(entry);
+        for (obj_num, entry) in other.entries.into_entries() {
+            if !self.entries.contains_key(&obj_num) {
+                self.entries.insert(obj_num, entry);
+            }
         }
 
         if self.trailer.is_none() && other.trailer.is_some() {
@@ -380,6 +384,32 @@ fn find_actual_xref_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Resul
     Ok(offset)
 }
 
+/// Most xref sections followed through /Prev before giving up on the chain
+/// and letting the caller reconstruct the table from the file body.
+const MAX_XREF_CHAIN: usize = 1000;
+
+/// Reads a /Prev or /XRefStm trailer value as a byte offset. Producers write
+/// these as Real numbers or indirect references to an integer object; both are
+/// accepted, and a negative or non-finite value is rejected rather than wrapped.
+fn xref_pointer<R: Read + Seek>(reader: &mut R, table: &CrossRefTable, value: &Object) -> Option<u64> {
+    match value {
+        Object::Integer(i) => u64::try_from(*i).ok(),
+        Object::Real(r) if r.is_finite() && *r >= 0.0 => Some(*r as u64),
+        Object::Reference(r) => {
+            let entry = table.get(r.id)?;
+            if entry.entry_type != XRefEntryType::Uncompressed {
+                return None;
+            }
+            match crate::xref_reconstruction::load_object_at_offset(reader, entry.offset).ok()? {
+                Object::Integer(i) => u64::try_from(i).ok(),
+                Object::Real(r) if r.is_finite() && r >= 0.0 => Some(r as u64),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parse xref table iteratively, following /Prev pointers for incremental updates.
 ///
 /// Uses a `HashSet` of visited offsets to detect circular /Prev chains instead of
@@ -394,6 +424,14 @@ fn parse_xref_iterative<R: Read + Seek>(reader: &mut R, start_offset: u64) -> Re
         if !visited.insert(offset) {
             tracing::warn!(offset, "circular /Prev chain detected, stopping xref traversal");
             break;
+        }
+
+        if visited.len() > MAX_XREF_CHAIN {
+            tracing::warn!(
+                limit = MAX_XREF_CHAIN,
+                "xref /Prev chain too long, abandoning traversal"
+            );
+            return Err(Error::InvalidXref);
         }
 
         let actual_offset = find_actual_xref_offset(reader, offset)?;
@@ -448,8 +486,7 @@ fn parse_xref_iterative<R: Read + Seek>(reader: &mut R, start_offset: u64) -> Re
         let prev_offset = xref
             .trailer()
             .and_then(|t| t.get("Prev"))
-            .and_then(|o| o.as_integer())
-            .map(|v| v as u64);
+            .and_then(|o| xref_pointer(reader, &xref, o));
         // Hybrid-reference files (§7.5.8.4): a classic trailer may carry
         // /XRefStm pointing to an xref stream that indexes the compressed
         // (object-stream) objects invisible to the classic table. Without this
@@ -458,8 +495,7 @@ fn parse_xref_iterative<R: Read + Seek>(reader: &mut R, start_offset: u64) -> Re
         let xrefstm_offset = xref
             .trailer()
             .and_then(|t| t.get("XRefStm"))
-            .and_then(|o| o.as_integer())
-            .map(|v| v as u64);
+            .and_then(|o| xref_pointer(reader, &xref, o));
 
         // Merge: most recent xref entries take priority over older ones ~keep
         match &mut result_xref {
@@ -604,6 +640,13 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 break;
             }
 
+            // An object number past u32::MAX has no slot; saturating would overwrite the entry at u32::MAX. ~keep
+            let Some(obj_num) = start_obj.checked_add(i) else {
+                malformed_entry_count += 1;
+                i += 1;
+                continue;
+            };
+
             // Parse entry: "nnnnnnnnnn ggggg f/n"
             // Be flexible with whitespace and format ~keep
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -614,7 +657,7 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 // Still increment counter to maintain object numbering
                 // Add a placeholder free entry to maintain object number sequence ~keep
                 let entry = XRefEntry::free(0, 65535);
-                xref.add_entry(start_obj + i, entry);
+                xref.add_entry(obj_num, entry);
                 i += 1;
                 continue;
             }
@@ -629,7 +672,7 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 Err(_) => {
                     malformed_entry_count += 1;
                     let entry = XRefEntry::free(0, 65535);
-                    xref.add_entry(start_obj + i, entry);
+                    xref.add_entry(obj_num, entry);
                     i += 1;
                     continue;
                 }
@@ -640,7 +683,7 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 Err(_) => {
                     malformed_entry_count += 1;
                     let entry = XRefEntry::free(0, 65535);
-                    xref.add_entry(start_obj + i, entry);
+                    xref.add_entry(obj_num, entry);
                     i += 1;
                     continue;
                 }
@@ -662,7 +705,7 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
             };
 
             let entry = XRefEntry::new(offset, generation, in_use);
-            xref.add_entry(start_obj + i, entry);
+            xref.add_entry(obj_num, entry);
             i += 1;
         }
     }
@@ -741,7 +784,10 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
 
     let needs_more = if let Some(length_val) = find_stream_length(&content) {
         let stream_kw_pos = content.windows(6).position(|w| w == b"stream").unwrap_or(0);
-        let needed = stream_kw_pos + 20 + length_val + 30;
+        let needed = stream_kw_pos
+            .saturating_add(20)
+            .saturating_add(length_val)
+            .saturating_add(30);
         if needed > bytes_read { Some(needed) } else { None }
     } else if content.windows(6).any(|w| w == b"endobj") {
         None
@@ -874,6 +920,15 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
         vec![(0, size)]
     };
 
+    // Each entry costs a map slot, so the declared entry count is bounded before the stream is decoded. ~keep
+    const MAX_XREF_STREAM_ENTRIES: u64 = 8 * 1024 * 1024;
+    let declared_entries: u64 = index_ranges.iter().map(|&(_, count)| u64::from(count)).sum();
+    if declared_entries > MAX_XREF_STREAM_ENTRIES || declared_entries > u64::from(size) {
+        return Err(Error::InvalidPdf(format!(
+            "xref stream declares {declared_entries} entries (/Size {size}, limit {MAX_XREF_STREAM_ENTRIES})"
+        )));
+    }
+
     let decode_params = if let Some(decode_params_obj) = stream_dict.get("DecodeParms") {
         extract_decode_params(decode_params_obj)?
     } else {
@@ -894,10 +949,22 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
             _ => return Err(Error::InvalidPdf("invalid /Filter in xref stream".to_string())),
         };
 
-        crate::decoders::decode_stream_with_params(&stream_data, &[filter_name], decode_params.as_ref())?
+        // The decoded size of an xref stream is known exactly: one row per declared entry, plus the tag
+        // byte a PNG predictor writes in front of every row. A stream of that exact size skips the ratio
+        // check, since its rows repeat and compress past 100:1; any other size keeps the check. ~keep
+        let tag_bytes = usize::from(decode_params.as_ref().is_some_and(|params| params.predictor >= 10));
+        let expected_size = declared_entries as usize * (entry_size + tag_bytes);
+        crate::decoders::decode_stream_with_params_and_expected_size(
+            &stream_data,
+            &[filter_name],
+            decode_params.as_ref(),
+            expected_size,
+        )?
     } else {
         stream_data.to_vec()
     };
+    #[cfg(test)]
+    XREF_STREAM_DECODES.set(XREF_STREAM_DECODES.get() + 1);
 
     let mut xref = CrossRefTable::new();
     let mut data_pos = 0;
@@ -939,7 +1006,9 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
                 }
             };
 
-            xref.add_entry(start_obj + i, entry);
+            if let Some(obj_num) = start_obj.checked_add(i) {
+                xref.add_entry(obj_num, entry);
+            }
         }
     }
 
@@ -1100,6 +1169,12 @@ fn read_until_trailer<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<Str
     Ok(split_lines(&text))
 }
 
+// Xref streams this thread decoded, so a test can prove a rejection happened before decoding without timing it. ~keep
+#[cfg(test)]
+thread_local! {
+    static XREF_STREAM_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Find the position of a byte pattern in a byte slice.
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -1109,6 +1184,57 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn xref_stream_bytes(dict_entries: &str, entries: usize) -> Vec<u8> {
+        let data: Vec<u8> = std::iter::repeat_n([1u8, 0u8], entries).flatten().collect();
+        let mut pdf = format!(
+            "5 0 obj\n<< /Type /XRef /W [1 1 0] {dict_entries} /Length {} >>\nstream\n",
+            data.len()
+        )
+        .into_bytes();
+        pdf.extend_from_slice(&data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf
+    }
+
+    #[test]
+    fn xref_stream_declaring_billions_of_entries_is_rejected_before_decoding() {
+        let pdf = xref_stream_bytes("/Size 4000000000", 3_000_000);
+
+        XREF_STREAM_DECODES.set(0);
+        let error = parse_xref_stream(&mut Cursor::new(pdf), 0).unwrap_err();
+
+        assert_eq!(
+            XREF_STREAM_DECODES.get(),
+            0,
+            "the stream was decoded before the entry count was checked"
+        );
+        assert!(error.to_string().contains("declares 4000000000 entries"), "{error}");
+    }
+
+    #[test]
+    fn xref_stream_index_counts_beyond_size_are_rejected() {
+        let pdf = xref_stream_bytes("/Size 2 /Index [0 3]", 3);
+
+        let error = parse_xref_stream(&mut Cursor::new(pdf), 0).unwrap_err();
+
+        assert!(error.to_string().contains("declares 3 entries"), "{error}");
+    }
+
+    #[test]
+    fn xref_stream_within_size_is_parsed() {
+        let pdf = xref_stream_bytes("/Size 3", 3);
+
+        XREF_STREAM_DECODES.set(0);
+        let table = parse_xref_stream(&mut Cursor::new(pdf), 0).unwrap();
+
+        assert_eq!(table.len(), 3);
+        assert_eq!(
+            XREF_STREAM_DECODES.get(),
+            1,
+            "the decode counter must see an accepted stream"
+        );
+    }
 
     #[test]
     fn test_xref_entry_creation() {
@@ -1275,6 +1401,106 @@ mod tests {
             .get(2)
             .expect("object 2 must resolve via the merged /XRefStm supplement");
         assert_eq!(obj2.offset, 0x270F, "object 2 offset comes from the xref stream");
+    }
+
+    /// Appends a one-object classic xref section for `obj_id` and returns its offset.
+    fn push_classic_section(pdf: &mut Vec<u8>, obj_id: u32, obj_off: usize, trailer_extra: &str) -> usize {
+        let section = pdf.len();
+        pdf.extend_from_slice(format!("xref\n{obj_id} 1\n{obj_off:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(format!("trailer\n<< /Size 20 /Root 1 0 R {trailer_extra} >>\n").as_bytes());
+        section
+    }
+
+    #[test]
+    fn test_real_valued_prev_is_followed() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let older = push_classic_section(&mut pdf, 1, off1, "");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< >>\nendobj\n");
+        let newer = push_classic_section(&mut pdf, 2, off2, &format!("/Prev {older}.0"));
+        let table = parse_xref_iterative(&mut Cursor::new(pdf), newer as u64).unwrap();
+        assert!(table.get(2).is_some());
+        assert!(
+            table.get(1).is_some(),
+            "object 1 lives only in the section named by a Real /Prev"
+        );
+    }
+
+    #[test]
+    fn test_indirect_prev_is_followed() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let older = push_classic_section(&mut pdf, 1, off1, "");
+        let off7 = pdf.len();
+        pdf.extend_from_slice(format!("7 0 obj\n{older}\nendobj\n").as_bytes());
+        let newer = push_classic_section(&mut pdf, 7, off7, "/Prev 7 0 R");
+        let table = parse_xref_iterative(&mut Cursor::new(pdf), newer as u64).unwrap();
+        assert!(
+            table.get(1).is_some(),
+            "object 1 lives only in the section named by an indirect /Prev"
+        );
+    }
+
+    #[test]
+    fn test_negative_prev_is_not_wrapped_into_an_offset() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let only = push_classic_section(&mut pdf, 1, off1, "/Prev -5");
+        let table = parse_xref_iterative(&mut Cursor::new(pdf), only as u64).unwrap();
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn test_overlong_prev_chain_is_abandoned() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let mut section = push_classic_section(&mut pdf, 1, off1, "");
+        for _ in 0..MAX_XREF_CHAIN + 50 {
+            section = push_classic_section(&mut pdf, 1, off1, &format!("/Prev {section}"));
+        }
+        assert!(parse_xref_iterative(&mut Cursor::new(pdf), section as u64).is_err());
+    }
+
+    #[test]
+    fn test_classic_subsection_at_u32_max_does_not_overflow() {
+        let data = b"xref\n4294967295 3\n\
+            0000000018 00000 n \n\
+            0000000154 00000 n \n\
+            0000000200 00000 n \n\
+            trailer\n<< /Size 1 >>\n";
+        let table = parse_xref(&mut Cursor::new(&data[..]), 0).unwrap();
+        assert_eq!(table.get(u32::MAX).expect("boundary entry").offset, 18);
+    }
+
+    #[test]
+    fn test_xref_stream_index_at_u32_max_does_not_overflow() {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let off = pdf.len();
+        pdf.extend_from_slice(
+            b"6 0 obj\n<< /Type /XRef /Size 3 /W [1 2 1] /Index [4294967295 2] /Root 1 0 R /Length 8 >>\nstream\n",
+        );
+        pdf.extend_from_slice(&[1, 0, 9, 0, 1, 0, 10, 0]);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let table = parse_xref_stream(&mut Cursor::new(pdf), off as u64).unwrap();
+        assert_eq!(table.get(u32::MAX).expect("boundary entry").offset, 9);
+    }
+
+    #[test]
+    fn test_xref_stream_with_maximal_length_does_not_overflow() {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let off = pdf.len();
+        pdf.extend_from_slice(
+            b"6 0 obj\n<< /Type /XRef /Size 3 /W [1 2 1] /Index [0 1] /Root 1 0 R \
+              /Length 18446744073709551615 >>\nstream\n",
+        );
+        pdf.extend_from_slice(&[1, 0, 9, 0]);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let _ = parse_xref_stream(&mut Cursor::new(pdf), off as u64);
     }
 
     #[test]

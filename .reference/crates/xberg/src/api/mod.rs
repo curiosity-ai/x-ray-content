@@ -8,6 +8,7 @@
 //! - `POST /extract` - Extract text from uploaded files (multipart form data)
 //! - `POST /detect` - Detect MIME type of an uploaded file (multipart form data)
 //! - `GET /health` - Health check endpoint
+//! - `GET /ready` - Readiness endpoint: 503 until `XBERG_WARM` warm-up finishes, then 200
 //! - `GET /info` - Server information
 //! - `GET /version` - Version information
 //! - `GET /cache/stats` - Get cache statistics
@@ -16,6 +17,9 @@
 //! - `DELETE /cache/clear` - Clear all cached files
 //! - `PUT /process` - OpenWebUI "External" engine compatibility
 //! - `POST /v1/convert/file` - OpenWebUI "Docling" engine compatibility (docling-serve drop-in)
+//! - `POST /v1/convert/file/async` - Docling-compatible asynchronous conversion task submission
+//! - `GET /v1/status/poll/{task_id}` - Poll a Docling conversion task's status
+//! - `GET /v1/result/{task_id}` - Fetch a Docling conversion task's result
 //! - `GET /metrics` - Prometheus text-format extraction metrics (requires the `prometheus` feature)
 //!
 //! # Examples
@@ -66,6 +70,11 @@
 //!      -F 'config={"ocr":{"language":"eng"}}' \
 //!      http://localhost:8000/extract
 //!
+//! # Omit Base64 image data and return metadata only
+//! curl -F "files=@document.pdf" -F 'include_image_data=false' \
+//!      -F 'config={"images":{"extract_images":true}}' \
+//!      http://localhost:8000/extract
+//!
 //! # Health check
 //! curl http://localhost:8000/health
 //!
@@ -80,6 +89,8 @@
 //!
 //! ```
 
+mod admission;
+pub(crate) mod auth;
 mod config;
 mod error;
 mod handlers;
@@ -88,17 +99,23 @@ pub(crate) mod jobs;
 #[cfg(feature = "api")]
 pub mod openapi;
 mod openweb;
+pub(crate) mod readiness;
+mod response;
 mod router;
 mod startup;
 mod types;
 
+pub use auth::ApiAuth;
 pub use error::ApiError;
 #[allow(unused_imports)]
-pub use router::{create_router, create_router_with_limits};
+pub use router::{create_router, create_router_with_auth, create_router_with_limits};
 #[allow(unused_imports)]
-pub use startup::{serve, serve_default, serve_with_config, serve_with_config_and_limits, serve_with_server_config};
+pub use startup::{
+    serve, serve_default, serve_with_config, serve_with_config_and_limits, serve_with_server_config,
+    serve_with_server_config_and_warm,
+};
 pub use types::{
     ApiSizeLimits, ApiState, CacheClearResponse, CacheStatsResponse, DetectResponse, DoclingCompatDocument,
-    DoclingCompatResponse, ErrorResponse, HealthResponse, InfoResponse, ManifestEntryResponse, ManifestResponse,
-    OpenWebDocumentMetadata, OpenWebDocumentResponse, VersionResponse, WarmRequest, WarmResponse,
+    DoclingCompatError, DoclingCompatResponse, ErrorResponse, HealthResponse, InfoResponse, ManifestEntryResponse,
+    ManifestResponse, OpenWebDocumentMetadata, OpenWebDocumentResponse, VersionResponse, WarmRequest, WarmResponse,
 };

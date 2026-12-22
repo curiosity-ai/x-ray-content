@@ -1,9 +1,19 @@
 {
   "name": "@xberg-io/xberg-cli",
-  "version": "1.1.3",
-  "description": "CLI proxy for xberg — downloads and runs the native xberg binary from GitHub releases.",
+  "version": "2.0.0",
+  "mcpName": "io.github.xberg-io/xberg",
+  "description": "CLI proxy for xberg — runs the native xberg binary shipped in a per-platform package, downloading it from GitHub releases only as a fallback.",
   "license": "MIT",
-  "author": "Na'aman Hirschfeld",
+  "author": {
+    "name": "Na'aman Hirschfeld",
+    "email": "naaman@xberg.io"
+  },
+  "contributors": [
+    {
+      "name": "Tobias Perlstein",
+      "email": "tobias@xberg.io"
+    }
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xberg-io/xberg.git",
@@ -12,12 +22,15 @@
   "bin": {
     "xberg": "bin/xberg.js"
   },
-  "files": ["bin/", "install.js"],
+  "files": [
+    "bin/",
+    "install.js"
+  ],
   "type": "module",
   "publishConfig": {
     "access": "public"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }

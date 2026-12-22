@@ -40,6 +40,7 @@ use std::collections::HashMap;
 /// this module — out of scope for this fix. Those two config fields remain
 /// dead; do not assume changing them affects this guard.
 const MAX_OBJECT_NESTING_DEPTH: usize = 100;
+const MAX_CONTAINER_ENTRIES: usize = 1_000_000;
 
 /// Decode escape sequences in PDF literal strings.
 ///
@@ -186,7 +187,15 @@ pub fn decode_literal_string_escapes(raw: &[u8]) -> Vec<u8> {
 /// - Nested structures are malformed (unclosed arrays/dicts)
 /// - Hex strings contain invalid hex digits
 pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
-    parse_object_at_depth(input, 0)
+    parse_object_at_depth(input, 0, false)
+}
+
+pub(crate) fn parse_strict_object(input: &[u8]) -> IResult<&[u8], Object> {
+    parse_object_at_depth(input, 0, true)
+}
+
+fn checked_reference(id: i64, generation: i64) -> Option<ObjectRef> {
+    Some(ObjectRef::new(u32::try_from(id).ok()?, u16::try_from(generation).ok()?))
 }
 
 /// Depth-tracking implementation behind [`parse_object`].
@@ -195,7 +204,39 @@ pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
 /// increases by 1 each time `parse_array`/`parse_dictionary` recurse back
 /// into this function for an element/value. See [`MAX_OBJECT_NESTING_DEPTH`]
 /// for why this exists.
-fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+fn parse_object_at_depth(input: &[u8], depth: usize, strict: bool) -> IResult<&[u8], Object> {
+    parse_object_at_depth_with(input, depth, strict, None)
+}
+
+/// Parse one lenient object whose stream payload, when `input` lies inside `source`, is a
+/// zero-copy slice of `source` rather than a copy. Falls back to copying for any payload
+/// outside `source`.
+pub(crate) fn parse_object_shared<'a>(input: &'a [u8], source: &bytes::Bytes) -> IResult<&'a [u8], Object> {
+    parse_object_at_depth_with(input, 0, false, Some(source))
+}
+
+/// The bytes of `data`: a slice of `source` when `data` lies inside it, a copy otherwise.
+pub(crate) fn shared_or_copied(source: Option<&bytes::Bytes>, data: &[u8]) -> bytes::Bytes {
+    if let Some(source) = source {
+        let base = source.as_ptr() as usize;
+        let start = (data.as_ptr() as usize).wrapping_sub(base);
+        if let Some(end) = start.checked_add(data.len())
+            && start <= source.len()
+            && end <= source.len()
+        {
+            return source.slice(start..end);
+        }
+    }
+    bytes::Bytes::copy_from_slice(data)
+}
+
+fn parse_object_at_depth_with<'a>(
+    input: &'a [u8],
+    depth: usize,
+    strict: bool,
+    source: Option<&bytes::Bytes>,
+) -> IResult<&'a [u8], Object> {
+    let object_input = input;
     let (input, tok) = token(input)?;
 
     match tok {
@@ -210,7 +251,17 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
             if let Ok((input2, Token::Integer(generation))) = token(input)
                 && let Ok((input3, Token::R)) = token(input2)
             {
-                return Ok((input3, Object::Reference(ObjectRef::new(i as u32, generation as u16))));
+                let reference = if strict {
+                    checked_reference(i, generation).ok_or_else(|| {
+                        nom::Err::Failure(nom::error::Error::new(object_input, nom::error::ErrorKind::Verify))
+                    })?
+                } else {
+                    match checked_reference(i, generation) {
+                        Some(reference) => reference,
+                        None => return Ok((input3, Object::Null)),
+                    }
+                };
+                return Ok((input3, Object::Reference(reference)));
             }
 
             Ok((input, Object::Integer(i)))
@@ -234,12 +285,12 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 
         Token::Name(name) => Ok((input, Object::Name(name))),
 
-        Token::ArrayStart => parse_array(input, depth),
+        Token::ArrayStart => parse_array(input, depth, strict),
 
         Token::DictStart => {
-            let (remaining, dict_obj) = parse_dictionary(input, depth)?;
+            let (remaining, dict_obj) = parse_dictionary(input, depth, strict)?;
 
-            if let Ok((stream_input, Token::StreamStart)) = token(remaining) {
+            if !strict && let Ok((stream_input, Token::StreamStart)) = token(remaining) {
                 let dict = match dict_obj {
                     Object::Dictionary(d) => d,
                     _ => {
@@ -258,7 +309,7 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     final_input,
                     Object::Stream {
                         dict,
-                        data: bytes::Bytes::from(stream_data),
+                        data: shared_or_copied(source, stream_data),
                     },
                 ));
             }
@@ -273,6 +324,16 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
     }
 }
 
+pub(crate) fn declared_stream_end_at(input: &[u8], length: usize) -> bool {
+    let Some(remaining) = input.get(length..) else {
+        return false;
+    };
+    let Ok((remaining, _)) = crate::lexer::skip_ws(remaining.trim_ascii_start()) else {
+        return false;
+    };
+    remaining.starts_with(b"endstream") && matches!(token(remaining), Ok((_, Token::StreamEnd)))
+}
+
 /// Parse stream data after the `stream` keyword.
 ///
 /// Stream data starts after a newline following `stream` and ends with `endstream`.
@@ -280,51 +341,75 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 ///
 /// PDF Spec: ISO 32000-1:2008, Section 7.3.8.1 - Stream Objects
 /// The keyword stream must be followed by either a CRLF or LF sequence, but not CR alone.
-fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IResult<&'a [u8], Vec<u8>> {
+fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IResult<&'a [u8], &'a [u8]> {
     // SPEC COMPLIANCE: PDF Spec ISO 32000-1:2008, Section 7.3.8.1 states that
     // the 'stream' keyword must be followed by either CRLF or LF, but NOT CR alone.
     //
     // We accept CR alone in lenient mode for compatibility with malformed PDFs,
     // but log a warning. In strict mode, this should be an error (requires ParserOptions). ~keep
 
-    let input = if input.starts_with(b"\r\n") {
-        &input[2..]
-    } else if input.starts_with(b"\n") {
-        &input[1..]
-    } else if input.starts_with(b"\r") {
-        let msg = "SPEC VIOLATION: Stream keyword followed by CR alone (should be CRLF or LF). \
-            Accepting in lenient mode for compatibility. \
-            PDF Spec: ISO 32000-1:2008, Section 7.3.8.1";
-        tracing::warn!("{}", msg);
-        // push into the process-wide structured sink
-        // so callers can retrieve via `flatten_warnings()` instead of
-        // parsing stderr from `tracing::warn`. ~keep
-        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
-            category: crate::extractors::warnings::WarningCategory::SpecViolation,
-            page: None,
-            message: msg.to_string(),
-            spec_section: Some("7.3.8.1"),
-        });
-        &input[1..]
-    } else {
-        let msg = "SPEC VIOLATION: No newline after stream keyword (should be CRLF or LF). \
-            PDF Spec: ISO 32000-1:2008, Section 7.3.8.1";
-        tracing::warn!("{}", msg);
-        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
-            category: crate::extractors::warnings::WarningCategory::SpecViolation,
-            page: None,
-            message: msg.to_string(),
-            spec_section: Some("7.3.8.1"),
-        });
-        input
+    let padding = input.iter().take_while(|&&byte| matches!(byte, b' ' | b'\t')).count();
+    let after_padding = &input[padding..];
+    let payload = after_padding
+        .strip_prefix(b"\r\n")
+        .or_else(|| after_padding.strip_prefix(b"\n"));
+
+    // A nonstandard header can also be a missing EOL followed by whitespace in the payload. ~keep
+    let payload = payload.filter(|payload| {
+        if padding == 0 {
+            return true;
+        }
+        let declared_length = dict
+            .get("Length")
+            .and_then(Object::as_integer)
+            .and_then(|length| usize::try_from(length).ok());
+        !declared_length
+            .is_some_and(|length| !declared_stream_end_at(payload, length) && declared_stream_end_at(input, length))
+    });
+
+    let (input, warning) = match payload {
+        Some(payload) if padding == 0 => (payload, None),
+        Some(payload) => (
+            payload,
+            Some(
+                "SPEC VIOLATION: Stream keyword followed by horizontal whitespace before its line ending \
+                 (should be immediate CRLF or LF). Accepting in lenient mode for compatibility. \
+                 PDF Spec: ISO 32000-1:2008, Section 7.3.8.1",
+            ),
+        ),
+        None if input.starts_with(b"\r") => (
+            &input[1..],
+            Some(
+                "SPEC VIOLATION: Stream keyword followed by CR alone (should be CRLF or LF). \
+                 Accepting in lenient mode for compatibility. \
+                 PDF Spec: ISO 32000-1:2008, Section 7.3.8.1",
+            ),
+        ),
+        None => (
+            input,
+            Some(
+                "SPEC VIOLATION: No newline after stream keyword (should be CRLF or LF). \
+                 PDF Spec: ISO 32000-1:2008, Section 7.3.8.1",
+            ),
+        ),
     };
+
+    if let Some(msg) = warning {
+        tracing::warn!("{}", msg);
+        crate::extractors::warnings::record_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+            page: None,
+            message: msg.to_string(),
+            spec_section: Some("7.3.8.1"),
+        });
+    }
 
     if let Some(length_obj) = dict.get("Length")
         && let Some(length) = length_obj.as_integer()
     {
         let length = length as usize;
         if length <= input.len() {
-            let stream_data = input[..length].to_vec();
+            let stream_data = &input[..length];
             let remaining = &input[length..];
 
             let ws_result: nom::IResult<&[u8], &[u8]> =
@@ -339,7 +424,7 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
         // /Length was wrong — fall back to scanning for 'endstream' ~keep
         let msg = format!("Stream /Length {} is incorrect, falling back to endstream scan", length);
         tracing::warn!("{}", msg);
-        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        crate::extractors::warnings::record_warning(crate::extractors::warnings::Warning {
             category: crate::extractors::warnings::WarningCategory::SpecViolation,
             page: None,
             message: msg,
@@ -354,7 +439,7 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
             if end > 0 && input[end - 1] == b'\r' {
                 end -= 1;
             }
-            let stream_data = input[..end].to_vec();
+            let stream_data = &input[..end];
             let remaining = &input[pos..];
             let (remaining, _) = token(remaining)?;
             return Ok((remaining, stream_data));
@@ -382,7 +467,7 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
         if end > 0 && input[end - 1] == b'\r' {
             end -= 1;
         }
-        let stream_data = input[..end].to_vec();
+        let stream_data = &input[..end];
         let remaining = &input[pos..];
 
         let (remaining, _) = token(remaining)?;
@@ -396,10 +481,14 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
     )))
 }
 
+/// How far past `stream` the fallback looks for `endstream`. Without a bound, each object with a
+/// missing or wrong /Length scans to end of file, which is quadratic across many such objects.
+const MAX_ENDSTREAM_SCAN: usize = 16 * 1024 * 1024;
+
 /// Find the position of 'endstream' keyword in input.
 fn find_endstream(input: &[u8]) -> Option<usize> {
-    let keyword = b"endstream";
-    input.windows(keyword.len()).position(|window| window == keyword)
+    let window = &input[..input.len().min(MAX_ENDSTREAM_SCAN)];
+    memchr::memmem::find(window, b"endstream")
 }
 
 /// Parse a PDF array: `[ obj1 obj2 ... objN ]`
@@ -425,7 +514,7 @@ fn find_endstream(input: &[u8]) -> Option<usize> {
 /// - Array is not properly closed with `]`
 /// - Array contains malformed objects
 /// - Nesting depth exceeds [`MAX_OBJECT_NESTING_DEPTH`]
-fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+fn parse_array(input: &[u8], depth: usize, strict: bool) -> IResult<&[u8], Object> {
     if depth >= MAX_OBJECT_NESTING_DEPTH {
         return Err(nom::Err::Failure(nom::error::Error::new(
             input,
@@ -445,15 +534,22 @@ fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     return Ok((inp, Object::Array(objects)));
                 }
 
+                if objects.len() >= MAX_CONTAINER_ENTRIES {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        remaining,
+                        nom::error::ErrorKind::TooLarge,
+                    )));
+                }
+
                 // Otherwise, we need to parse this as an object
                 // Put the token back by re-parsing from remaining ~keep
-                match parse_object_at_depth(remaining, depth + 1) {
+                match parse_object_at_depth(remaining, depth + 1, strict) {
                     Ok((inp, obj)) => {
                         objects.push(obj);
                         remaining = inp;
                     }
                     Err(e) => {
-                        if remaining.is_empty() {
+                        if !strict && remaining.is_empty() {
                             // Unclosed array, but return what we have ~keep
                             return Ok((remaining, Object::Array(objects)));
                         }
@@ -461,13 +557,28 @@ fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     }
                 }
             }
-            Err(nom::Err::Incomplete(_)) | Err(nom::Err::Error(_)) if remaining.is_empty() => {
+            Err(nom::Err::Incomplete(_)) | Err(nom::Err::Error(_)) if !strict && remaining.is_empty() => {
                 // Hit EOF before closing array - return what we have ~keep
                 return Ok((remaining, Object::Array(objects)));
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Parse a stream dictionary and leave its payload in the input slice.
+pub(crate) fn parse_stream_header(input: &[u8]) -> Option<(&[u8], HashMap<String, Object>)> {
+    let (input, Token::DictStart) = token(input).ok()? else {
+        return None;
+    };
+    let (input, Object::Dictionary(dict)) = parse_dictionary(input, 0, true).ok()? else {
+        return None;
+    };
+    let (input, Token::StreamStart) = token(input).ok()? else {
+        return None;
+    };
+    let payload = input.strip_prefix(b"\r\n").or_else(|| input.strip_prefix(b"\n"))?;
+    Some((payload, dict))
 }
 
 /// Parse a PDF dictionary: `<< /Key1 value1 /Key2 value2 ... >>`
@@ -494,7 +605,7 @@ fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 /// - A key is not a name
 /// - Values are malformed
 /// - Nesting depth exceeds [`MAX_OBJECT_NESTING_DEPTH`]
-fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+fn parse_dictionary(input: &[u8], depth: usize, strict: bool) -> IResult<&[u8], Object> {
     if depth >= MAX_OBJECT_NESTING_DEPTH {
         return Err(nom::Err::Failure(nom::error::Error::new(
             input,
@@ -514,11 +625,21 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     return Ok((inp, Object::Dictionary(dict)));
                 }
 
+                if dict.len() >= MAX_CONTAINER_ENTRIES {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        remaining,
+                        nom::error::ErrorKind::TooLarge,
+                    )));
+                }
+
                 match tok {
                     Token::Name(key) => {
                         // Parse the value; fall back to lenient token for bare words
                         // (e.g. `OBJR` without a `/` prefix in malformed PDFs) ~keep
-                        let value_result = parse_object_at_depth(inp, depth + 1).or_else(|_| {
+                        let value_result = parse_object_at_depth(inp, depth + 1, strict).or_else(|error| {
+                            if strict {
+                                return Err(error);
+                            }
                             token_lenient(inp).and_then(|(inp2, tok)| {
                                 if let Token::Name(name) = tok {
                                     Ok((inp2, Object::Name(name)))
@@ -529,11 +650,16 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                         });
                         match value_result {
                             Ok((inp, value)) => {
-                                dict.insert(key, value);
+                                if dict.insert(key, value).is_some() && strict {
+                                    return Err(nom::Err::Error(nom::error::Error::new(
+                                        remaining,
+                                        nom::error::ErrorKind::Verify,
+                                    )));
+                                }
                                 remaining = inp;
                             }
                             Err(e) => {
-                                if inp.is_empty() {
+                                if !strict && inp.is_empty() {
                                     // Incomplete dictionary, return what we have ~keep
                                     return Ok((inp, Object::Dictionary(dict)));
                                 }
@@ -544,7 +670,7 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     _ => {
                         // Invalid dictionary - key must be a name
                         // But if we hit EOF, return what we have ~keep
-                        if remaining.is_empty() {
+                        if !strict && remaining.is_empty() {
                             return Ok((remaining, Object::Dictionary(dict)));
                         }
                         return Err(nom::Err::Error(nom::error::Error::new(
@@ -554,7 +680,7 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     }
                 }
             }
-            Err(nom::Err::Incomplete(_)) | Err(nom::Err::Error(_)) if remaining.is_empty() => {
+            Err(nom::Err::Incomplete(_)) | Err(nom::Err::Error(_)) if !strict && remaining.is_empty() => {
                 // Hit EOF before closing dictionary - return what we have ~keep
                 return Ok((remaining, Object::Dictionary(dict)));
             }
@@ -633,497 +759,4 @@ pub fn decode_hex(hex_bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_null() {
-        let input = b"null";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Null);
-    }
-
-    #[test]
-    fn test_parse_boolean_true() {
-        let input = b"true";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Boolean(true));
-    }
-
-    #[test]
-    fn test_parse_boolean_false() {
-        let input = b"false";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Boolean(false));
-    }
-
-    #[test]
-    fn test_parse_integer() {
-        let input = b"42";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Integer(42));
-    }
-
-    #[test]
-    fn test_parse_negative_integer() {
-        let input = b"-123";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Integer(-123));
-    }
-
-    #[test]
-    #[allow(clippy::approx_constant)]
-    fn test_parse_real() {
-        let input = b"3.14";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Real(3.14));
-    }
-
-    #[test]
-    fn test_parse_name() {
-        let input = b"/Type";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Name("Type".to_string()));
-    }
-
-    #[test]
-    fn test_parse_literal_string() {
-        let input = b"(Hello World)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Hello World".to_vec()));
-    }
-
-    #[test]
-    fn test_parse_empty_literal_string() {
-        let input = b"()";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_newline() {
-        let input = b"(Line1\\nLine2)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Line1\nLine2".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_carriage_return() {
-        let input = b"(Line1\\rLine2)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Line1\rLine2".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_tab() {
-        let input = b"(Col1\\tCol2)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Col1\tCol2".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_backspace() {
-        let input = b"(Text\\bmore)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Text\x08more".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_form_feed() {
-        let input = b"(Page1\\fPage2)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Page1\x0CPage2".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_parentheses() {
-        let input = b"(Open \\( Close \\))";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Open ( Close )".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_backslash() {
-        let input = b"(Path\\\\to\\\\file)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Path\\to\\file".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_octal_three_digits() {
-        // \247 = octal 247 = decimal 167 = 0xA7 = § (section sign) ~keep
-        let input = b"(Section \\247)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Section \xa7".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_octal_two_digits() {
-        // \53 = octal 53 = decimal 43 = 0x2B = '+' ~keep
-        let input = b"(Plus \\53)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Plus +".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_octal_one_digit() {
-        // \7 = octal 7 = decimal 7 = bell character ~keep
-        let input = b"(Bell \\7)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Bell \x07".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_octal_stops_at_non_octal() {
-        // \128 = \12 (octal 12 = 10) + '8' (literal) ~keep
-        let input = b"(Value \\128)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        // \12 = octal 12 = decimal 10 = newline ~keep
-        assert_eq!(obj, Object::String(b"Value \n8".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_real_pdf_case() {
-        // This is the actual case from XYUJKKMUXDLLC6JTCXEWHK5ZMNSTPHF6.pdf
-        // \247 = § (section sign), \261 = ± (plus-minus) ~keep
-        let input = b"(\\247 71.01\\26115 Temporary certificate.)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"\xa7 71.01\xb115 Temporary certificate.".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_line_continuation() {
-        let input = b"(This is a long \\\nstring)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"This is a long string".to_vec()));
-    }
-
-    #[test]
-    fn test_escape_sequence_mixed() {
-        let input = b"(Tab:\\tNewline:\\nOctal:\\53)";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Tab:\tNewline:\nOctal:+".to_vec()));
-    }
-
-    #[test]
-    fn test_decode_literal_string_escapes_directly() {
-        assert_eq!(decode_literal_string_escapes(b"Hello"), b"Hello");
-        assert_eq!(decode_literal_string_escapes(b"\\n"), b"\n");
-        assert_eq!(decode_literal_string_escapes(b"\\247"), b"\xa7");
-        assert_eq!(decode_literal_string_escapes(b"\\(\\)"), b"()");
-        assert_eq!(decode_literal_string_escapes(b"\\\\"), b"\\");
-    }
-
-    #[test]
-    fn test_parse_hex_string() {
-        let input = b"<48656C6C6F>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Hello".to_vec()));
-    }
-
-    #[test]
-    fn test_parse_hex_string_with_whitespace() {
-        let input = b"<48 65 6C 6C 6F>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"Hello".to_vec()));
-    }
-
-    #[test]
-    fn test_parse_empty_hex_string() {
-        let input = b"<>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(b"".to_vec()));
-    }
-
-    #[test]
-    fn test_parse_hex_string_odd_length() {
-        let input = b"<ABC>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::String(vec![0xAB, 0xC0]));
-    }
-
-    #[test]
-    fn test_decode_hex() {
-        let result = decode_hex(b"48656C6C6F").unwrap();
-        assert_eq!(result, b"Hello");
-    }
-
-    #[test]
-    fn test_decode_hex_with_whitespace() {
-        let result = decode_hex(b"48 65 6C 6C 6F").unwrap();
-        assert_eq!(result, b"Hello");
-    }
-
-    #[test]
-    fn test_decode_hex_empty() {
-        let result = decode_hex(b"").unwrap();
-        assert_eq!(result, b"");
-    }
-
-    #[test]
-    fn test_decode_hex_odd_length() {
-        let result = decode_hex(b"ABC").unwrap();
-        assert_eq!(result, vec![0xAB, 0xC0]);
-    }
-
-    #[test]
-    fn test_parse_indirect_reference() {
-        let input = b"10 0 R";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Reference(ObjectRef::new(10, 0)));
-    }
-
-    #[test]
-    fn test_parse_indirect_reference_with_generation() {
-        let input = b"42 5 R";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Reference(ObjectRef::new(42, 5)));
-    }
-
-    #[test]
-    fn test_parse_integer_not_reference() {
-        let input = b"10";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Integer(10));
-    }
-
-    #[test]
-    fn test_parse_empty_array() {
-        let input = b"[]";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Array(vec![]));
-    }
-
-    #[test]
-    fn test_parse_array_with_integers() {
-        let input = b"[ 1 2 3 ]";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(
-            obj,
-            Object::Array(vec![Object::Integer(1), Object::Integer(2), Object::Integer(3),])
-        );
-    }
-
-    #[test]
-    fn test_parse_array_mixed_types() {
-        let input = b"[ 1 /Name (string) true ]";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(
-            obj,
-            Object::Array(vec![
-                Object::Integer(1),
-                Object::Name("Name".to_string()),
-                Object::String(b"string".to_vec()),
-                Object::Boolean(true),
-            ])
-        );
-    }
-
-    #[test]
-    fn test_parse_nested_arrays() {
-        let input = b"[ 1 [ 2 3 ] 4 ]";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(
-            obj,
-            Object::Array(vec![
-                Object::Integer(1),
-                Object::Array(vec![Object::Integer(2), Object::Integer(3)]),
-                Object::Integer(4),
-            ])
-        );
-    }
-
-    #[test]
-    fn test_parse_array_with_references() {
-        let input = b"[ 10 0 R 20 0 R ]";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(
-            obj,
-            Object::Array(vec![
-                Object::Reference(ObjectRef::new(10, 0)),
-                Object::Reference(ObjectRef::new(20, 0)),
-            ])
-        );
-    }
-
-    #[test]
-    fn test_parse_empty_dictionary() {
-        let input = b"<<>>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Dictionary(HashMap::new()));
-    }
-
-    #[test]
-    fn test_parse_dictionary_single_entry() {
-        let input = b"<< /Type /Page >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.len(), 1);
-        assert_eq!(dict.get("Type").unwrap().as_name(), Some("Page"));
-    }
-
-    #[test]
-    fn test_parse_dictionary_multiple_entries() {
-        let input = b"<< /Type /Page /Count 3 /Title (My Page) >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.len(), 3);
-        assert_eq!(dict.get("Type").unwrap().as_name(), Some("Page"));
-        assert_eq!(dict.get("Count").unwrap().as_integer(), Some(3));
-        assert_eq!(dict.get("Title").unwrap().as_string(), Some(&b"My Page"[..]));
-    }
-
-    #[test]
-    fn test_parse_dictionary_with_array() {
-        let input = b"<< /MediaBox [ 0 0 612 792 ] >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.len(), 1);
-        let media_box = dict.get("MediaBox").unwrap().as_array().unwrap();
-        assert_eq!(media_box.len(), 4);
-    }
-
-    #[test]
-    fn test_parse_nested_dictionaries() {
-        let input = b"<< /Outer << /Inner /Value >> >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-
-        let dict = obj.as_dict().unwrap();
-        let inner = dict.get("Outer").unwrap().as_dict().unwrap();
-        assert_eq!(inner.get("Inner").unwrap().as_name(), Some("Value"));
-    }
-
-    #[test]
-    fn test_parse_dictionary_with_reference() {
-        let input = b"<< /Pages 2 0 R >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.get("Pages").unwrap().as_reference(), Some(ObjectRef::new(2, 0)));
-    }
-
-    #[test]
-    fn test_parse_complex_nested_structure() {
-        let input = b"<< /Type /Catalog /Pages [ 1 0 R 2 0 R ] /Metadata << /Author (John) >> >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.get("Type").unwrap().as_name(), Some("Catalog"));
-
-        let pages = dict.get("Pages").unwrap().as_array().unwrap();
-        assert_eq!(pages.len(), 2);
-
-        let metadata = dict.get("Metadata").unwrap().as_dict().unwrap();
-        assert_eq!(metadata.get("Author").unwrap().as_string(), Some(&b"John"[..]));
-    }
-
-    #[test]
-    fn test_parse_unclosed_array() {
-        // Lenient parsing: unclosed arrays return what they have ~keep
-        let input = b"[ 1 2 3";
-        let result = parse_object(input);
-        assert!(result.is_ok());
-        let (_, obj) = result.unwrap();
-        let arr = obj.as_array().unwrap();
-        assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0].as_integer(), Some(1));
-        assert_eq!(arr[1].as_integer(), Some(2));
-        assert_eq!(arr[2].as_integer(), Some(3));
-    }
-
-    #[test]
-    fn test_parse_unclosed_dictionary() {
-        // Lenient parsing: unclosed dictionaries return what they have ~keep
-        let input = b"<< /Type /Page";
-        let result = parse_object(input);
-        assert!(result.is_ok());
-        let (_, obj) = result.unwrap();
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.get("Type").and_then(|o| o.as_name()), Some("Page"));
-    }
-
-    #[test]
-    fn test_parse_dictionary_missing_value() {
-        let input = b"<< /Type >>";
-        let result = parse_object(input);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_dictionary_non_name_key() {
-        let input = b"<< 123 /Value >>";
-        let result = parse_object(input);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_with_leading_whitespace() {
-        let input = b"  \n\t  42";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        assert_eq!(obj, Object::Integer(42));
-    }
-
-    #[test]
-    fn test_parse_array_with_extra_whitespace() {
-        let input = b"[  1   2    3  ]";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        let arr = obj.as_array().unwrap();
-        assert_eq!(arr.len(), 3);
-    }
-
-    #[test]
-    fn test_parse_dictionary_with_extra_whitespace() {
-        let input = b"<<  /Type   /Page  >>";
-        let (remaining, obj) = parse_object(input).unwrap();
-        assert_eq!(remaining, &b""[..]);
-        let dict = obj.as_dict().unwrap();
-        assert_eq!(dict.get("Type").unwrap().as_name(), Some("Page"));
-    }
-}
+mod tests;

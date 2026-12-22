@@ -8,15 +8,19 @@ use std::fmt::Write;
 #[cfg(feature = "chunking-tokenizers")]
 use crate::chunking::text_splitter::ChunkCapacity;
 use crate::chunking::text_splitter::{ChunkConfig, ChunkSizer, MarkdownSplitter, TextSplitter};
-use crate::error::Result;
+use crate::error::{Result, XbergError};
 use crate::types::{HeadingContext, PageBoundary};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 
+use super::boundaries::PageIndex;
 #[cfg(feature = "chunking-tokenizers")]
 use super::builder::TokenizerBackendSizer;
-use super::builder::{build_chunk_config, build_chunks, resolve_token_counter};
+use super::builder::{
+    build_chunk_config, build_chunks, resolve_token_counter, tokenizer_failure_mark, tokenizer_failure_since,
+};
 use super::classifier::classify_chunk;
 use super::config::{ChunkerType, ChunkingConfig, ChunkingResult, TableChunkingMode};
-use super::headings::{build_heading_map, resolve_heading_context};
+use super::headings::{HeadingAlignment, build_foreign_heading_map, build_heading_map, resolve_heading_context};
 use super::validation::validate_utf8_boundaries;
 
 /// Split text into chunks with optional page boundary tracking.
@@ -34,6 +38,13 @@ use super::validation::validate_utf8_boundaries;
 ///
 /// A ChunkingResult containing all chunks and their metadata.
 ///
+/// # Errors
+///
+/// Fails if the configuration or page boundaries are invalid, and if a registered tokenizer
+/// backend reports zero tokens for non-empty text. A direct caller has no `processing_warnings`
+/// to carry that, so it gets an error instead of character counts passed off as token counts.
+/// Extraction reports the same failure as a `chunking` warning and keeps the result.
+///
 /// # Examples
 ///
 /// ```rust
@@ -41,7 +52,7 @@ use super::validation::validate_utf8_boundaries;
 ///
 /// # fn example() -> xberg::Result<()> {
 /// let config = ChunkingConfig {
-///     max_characters: 500,
+///     max_size: 500,
 ///     overlap: 50,
 ///     trim: true,
 ///     chunker_type: ChunkerType::Text,
@@ -58,8 +69,48 @@ pub fn chunk_text(
     config: &ChunkingConfig,
     page_boundaries: Option<&[PageBoundary]>,
 ) -> Result<ChunkingResult> {
+    let mark = tokenizer_failure_mark();
+    let result = chunk_text_lenient(text, config, page_boundaries)?;
+    match tokenizer_failure_since(mark) {
+        Some(backend) => Err(XbergError::Plugin {
+            message: "reported zero tokens for non-empty text while chunking; chunk sizes would be \
+                      character counts, not tokens"
+                .to_string(),
+            plugin_name: backend,
+        }),
+        None => Ok(result),
+    }
+}
+
+/// [`chunk_text`] that keeps a result built while a tokenizer backend failed; the caller reports
+/// the failure with [`super::report_tokenizer_failure`].
+pub(crate) fn chunk_text_lenient(
+    text: &str,
+    config: &ChunkingConfig,
+    page_boundaries: Option<&[PageBoundary]>,
+) -> Result<ChunkingResult> {
     let resolved_config = config.resolve_preset();
-    chunk_text_with_heading_source(text, &resolved_config, page_boundaries, None)
+    chunk_text_with_heading_source(
+        text,
+        &resolved_config,
+        page_boundaries,
+        None,
+        None,
+        HeadingScope::Page,
+        &|| false,
+        &Default::default(),
+    )
+}
+
+/// How far a heading reaches in `heading_context`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadingScope {
+    /// Up to the end of its page, so concatenated documents do not share headings (#1289).
+    Page,
+    /// Across pages, for formats whose page breaks record a layout rather than a document
+    /// boundary, such as DOCX (#4357).
+    #[cfg(feature = "office")]
+    Document,
 }
 
 /// Chunk text with an optional separate markdown source for heading context resolution.
@@ -67,11 +118,69 @@ pub fn chunk_text(
 /// When `heading_source` is provided, it is used instead of `text` for building the
 /// heading map. This is needed when `text` is plain text (no markdown headings) but
 /// the original document had headings that were stripped during rendering.
+///
+/// `heading_source_boundaries` cut `heading_source` into the pages `page_boundaries` cut `text`
+/// into; chunk offsets are mapped into it page by page (#4452).
+///
+/// When a tokenizer backend fails while chunking, the document is chunked again by characters, so
+/// its boundaries are the character-sizing ones and no chunk carries a token count.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the text, config, page and heading sources, the stop check and the embedding memo are each one input of a single chunking pass; a parameter struct would touch every caller of this entry point"
+)]
 pub(crate) fn chunk_text_with_heading_source(
     text: &str,
     config: &ChunkingConfig,
     page_boundaries: Option<&[PageBoundary]>,
     heading_source: Option<&str>,
+    heading_source_boundaries: Option<&[PageBoundary]>,
+    heading_scope: HeadingScope,
+    stop: &dyn Fn() -> bool,
+    memo: &super::vectors::EmbeddingMemo,
+) -> Result<ChunkingResult> {
+    let mark = tokenizer_failure_mark();
+    let result = chunk_with_configured_sizing(
+        text,
+        config,
+        page_boundaries,
+        heading_source,
+        heading_source_boundaries,
+        heading_scope,
+        stop,
+        memo,
+    )?;
+    if tokenizer_failure_since(mark).is_none() {
+        return Ok(result);
+    }
+    let by_characters = ChunkingConfig {
+        sizing: crate::core::config::ChunkSizing::Characters,
+        ..config.clone()
+    };
+    chunk_with_configured_sizing(
+        text,
+        &by_characters,
+        page_boundaries,
+        heading_source,
+        heading_source_boundaries,
+        heading_scope,
+        stop,
+        memo,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the text, config, page and heading sources, the stop check and the embedding memo are each one input of a single chunking pass; a parameter struct would touch every caller of this function"
+)]
+fn chunk_with_configured_sizing(
+    text: &str,
+    config: &ChunkingConfig,
+    page_boundaries: Option<&[PageBoundary]>,
+    heading_source: Option<&str>,
+    heading_source_boundaries: Option<&[PageBoundary]>,
+    heading_scope: HeadingScope,
+    stop: &dyn Fn() -> bool,
+    memo: &super::vectors::EmbeddingMemo,
 ) -> Result<ChunkingResult> {
     if text.is_empty() {
         return Ok(ChunkingResult {
@@ -89,56 +198,42 @@ pub(crate) fn chunk_text_with_heading_source(
     }
 
     if config.chunker_type == ChunkerType::Semantic {
-        return super::semantic::chunk_semantic(text, config, page_boundaries);
+        return super::semantic::chunk_semantic_until(text, config, page_boundaries, heading_scope, stop, memo);
     }
 
-    let text_chunks: Vec<&str> = match &config.sizing {
-        #[cfg(feature = "chunking-tokenizers")]
-        crate::core::config::ChunkSizing::Tokenizer { model, .. } => {
-            let registered = crate::plugins::registry::get_tokenizer_backend_registry()
-                .read()
-                .lookup(model);
-            if let Some(backend) = registered {
-                let chunk_config = ChunkConfig::new(ChunkCapacity::new(config.max_characters))
-                    .with_sizer(TokenizerBackendSizer(backend))
-                    .with_overlap(config.overlap)
-                    .map(|c| c.with_trim(config.trim))
-                    .map_err(|e| crate::XbergError::validation(format!("Invalid chunking configuration: {}", e)))?;
-                split_with_config(text, &config.chunker_type, chunk_config)
-            } else {
-                let tokenizer = super::tokenizer_cache::get_or_init_tokenizer(model).map_err(|e| match e {
-                    crate::XbergError::Validation { message, source } => crate::XbergError::Validation {
-                        message: format!(
-                            "{message}. No tokenizer backend is registered under '{model}' either; \
-                             use a HuggingFace model id, or register your own tokenizer with \
-                             register_tokenizer_backend."
-                        ),
-                        source,
-                    },
-                    other => other,
-                })?;
-                let chunk_config = ChunkConfig::new(ChunkCapacity::new(config.max_characters))
-                    .with_sizer((*tokenizer).clone())
-                    .with_overlap(config.overlap)
-                    .map(|c| c.with_trim(config.trim))
-                    .map_err(|e| crate::XbergError::validation(format!("Invalid chunking configuration: {}", e)))?;
-                split_with_config(text, &config.chunker_type, chunk_config)
-            }
-        }
-        _ => {
-            let chunk_config = build_chunk_config(config.max_characters, config.overlap, config.trim)?;
-            split_with_config(text, &config.chunker_type, chunk_config)
-        }
-    };
+    let (text_chunks, mut measured_sizes) = split_text_by_sizing(text, config)?;
 
     let mut chunks = build_chunks(text, text_chunks, page_boundaries)?;
 
     if config.chunker_type == ChunkerType::Markdown {
-        let heading_map = build_heading_map(heading_source.unwrap_or(text));
+        // A heading source apart from the chunked text has its own offsets; chunks are mapped into
+        // it by page. Cut into other pages than the text, it cannot be mapped: its headings are then
+        // resolved at the chunk's plain offsets, which is approximate but keeps the heading path.
+        let mut alignment = heading_source
+            .and_then(|source| HeadingAlignment::new(text.len(), page_boundaries, source, heading_source_boundaries));
+        // Aligned offsets are the rendering's own, so its headings keep their line ends and are
+        // scoped by the rendering's pages; only unaligned offsets need the offset-only map.
+        let heading_map = match heading_source {
+            Some(source) if alignment.is_none() => build_foreign_heading_map(source),
+            Some(source) => build_heading_map(source),
+            None => build_heading_map(text),
+        };
         if !heading_map.is_empty() {
+            let scoping_boundaries = if alignment.is_some() {
+                heading_source_boundaries
+            } else {
+                page_boundaries
+            };
+            let page_index = scoping_boundaries
+                .filter(|_| heading_scope == HeadingScope::Page)
+                .map(PageIndex::new)
+                .transpose()?;
             for chunk in &mut chunks {
-                chunk.metadata.heading_context =
-                    resolve_heading_context(chunk.metadata.byte_start, &heading_map, page_boundaries);
+                let offset = match alignment.as_mut() {
+                    Some(alignment) => alignment.markdown_offset(chunk.metadata.byte_start, &chunk.content),
+                    None => chunk.metadata.byte_start,
+                };
+                chunk.metadata.heading_context = resolve_heading_context(offset, &heading_map, page_index.as_ref());
                 // Reclassify now that heading context is known: heading-context-aware
                 // rules (e.g. `is_schedule`) are dead at construction time, where
                 // `build_chunks` always classifies with `heading_context = None` (#211).
@@ -152,8 +247,14 @@ pub(crate) fn chunk_text_with_heading_source(
         }
     }
 
+    let mut content_changed: Vec<bool> = if measured_sizes.is_some() {
+        vec![false; chunks.len()]
+    } else {
+        Vec::new()
+    };
+
     if config.chunker_type == ChunkerType::Markdown && config.table_chunking == TableChunkingMode::RepeatHeader {
-        inject_table_headers(&mut chunks);
+        inject_table_headers(text, &mut chunks, measured_sizes.as_mut(), &mut content_changed);
     }
 
     // Populate `token_count` from the configured tokenizer sizer, if any (#255).
@@ -162,15 +263,73 @@ pub(crate) fn chunk_text_with_heading_source(
     // changes `content` past `build_chunks`). `token_count` must describe the
     // content it is stored next to, so it is never counted against a
     // heading-breadcrumb prefix that no longer exists in `content` (#1393).
-    if let Some(counter) = resolve_token_counter(&config.sizing) {
+    // The splitter already measured each chunk it returned with the tokenizer sizer; only a chunk
+    // whose content changed afterwards (a repeated table header) is measured again.
+    if let Some(sizes) = measured_sizes {
+        let mut counter = None;
+        for ((chunk, size), changed) in chunks.iter_mut().zip(sizes).zip(content_changed) {
+            chunk.metadata.token_count = if !changed {
+                Some(size)
+            } else {
+                counter
+                    .get_or_insert_with(|| resolve_token_counter(&config.sizing))
+                    .as_ref()
+                    .and_then(|count| count(&chunk.content))
+            };
+        }
+    } else if let Some(counter) = resolve_token_counter(&config.sizing) {
         for chunk in &mut chunks {
-            chunk.metadata.token_count = Some(counter(&chunk.content));
+            chunk.metadata.token_count = counter(&chunk.content);
         }
     }
 
     let chunk_count = chunks.len();
 
     Ok(ChunkingResult { chunks, chunk_count })
+}
+
+/// Chunk texts, with the sizes the splitter measured for them when `config.sizing` is a tokenizer.
+type SplitChunks<'a> = (Vec<&'a str>, Option<Vec<usize>>);
+
+fn split_text_by_sizing<'a>(text: &'a str, config: &ChunkingConfig) -> Result<SplitChunks<'a>> {
+    Ok(match &config.sizing {
+        #[cfg(feature = "chunking-tokenizers")]
+        crate::core::config::ChunkSizing::Tokenizer { model, .. } => {
+            let registered = crate::plugins::registry::get_tokenizer_backend_registry()
+                .read()
+                .lookup(model);
+            if let Some(backend) = registered {
+                let chunk_config = ChunkConfig::new(ChunkCapacity::new(config.max_size))
+                    .with_sizer(TokenizerBackendSizer(backend))
+                    .with_overlap(config.overlap)
+                    .map(|c| c.with_trim(config.trim))
+                    .map_err(|e| crate::XbergError::validation(format!("Invalid chunking configuration: {}", e)))?;
+                split_with_config_sized(text, &config.chunker_type, chunk_config)
+            } else {
+                let tokenizer = super::tokenizer_cache::get_or_init_tokenizer(model).map_err(|e| match e {
+                    crate::XbergError::Validation { message, source } => crate::XbergError::Validation {
+                        message: format!(
+                            "{message}. No tokenizer backend is registered under '{model}' either; \
+                             use a HuggingFace model id, or register your own tokenizer with \
+                             register_tokenizer_backend."
+                        ),
+                        source,
+                    },
+                    other => other,
+                })?;
+                let chunk_config = ChunkConfig::new(ChunkCapacity::new(config.max_size))
+                    .with_sizer(tokenizer)
+                    .with_overlap(config.overlap)
+                    .map(|c| c.with_trim(config.trim))
+                    .map_err(|e| crate::XbergError::validation(format!("Invalid chunking configuration: {}", e)))?;
+                split_with_config_sized(text, &config.chunker_type, chunk_config)
+            }
+        }
+        _ => {
+            let chunk_config = build_chunk_config(config.max_size, config.overlap, config.trim)?;
+            (split_with_config(text, &config.chunker_type, chunk_config), None)
+        }
+    })
 }
 
 /// Render `content` with its Markdown heading breadcrumb prepended.
@@ -269,30 +428,47 @@ fn split_with_config<'a, S: ChunkSizer>(
     }
 }
 
+/// [`split_with_config`], also returning the size the sizer measured for each chunk.
+#[cfg(feature = "chunking-tokenizers")]
+fn split_with_config_sized<'a, S: ChunkSizer>(
+    text: &'a str,
+    chunker_type: &ChunkerType,
+    config: ChunkConfig<S>,
+) -> SplitChunks<'a> {
+    let (chunks, sizes): (Vec<&str>, Vec<usize>) = match chunker_type {
+        ChunkerType::Text | ChunkerType::Yaml | ChunkerType::Semantic => {
+            TextSplitter::new(config).chunks_with_sizes(text).unzip()
+        }
+        ChunkerType::Markdown => MarkdownSplitter::new(config).chunks_with_sizes(text).unzip(),
+    };
+    (chunks, Some(sizes))
+}
+
 /// Prepend the table header to every chunk that is a continuation of a split table.
 ///
-/// A "table header" is two consecutive lines where the first starts with `|` and
-/// the second is a separator (`|---…` or `|:--…`). A "continuation chunk" is one
-/// that starts with a `|`-prefixed line but does NOT already have a separator line
-/// within its first two lines — i.e. it is mid-table rows without a header.
+/// Table boundaries come from the Markdown parser, so a `|` outside a table (prose, code)
+/// is not a row. A chunk is a continuation when its first non-whitespace byte lies in the
+/// body of a table, whether at the start of a row or in the middle of one, and some chunk
+/// holds that table's whole header and separator. A header the splitter had to cut is
+/// never repeated. Only tables whose rows start with `|` are handled.
 ///
 /// Only called when `table_chunking == RepeatHeader` and `chunker_type == Markdown`.
-fn inject_table_headers(chunks: &mut [crate::types::Chunk]) {
-    fn extract_table_header(content: &str) -> Option<String> {
-        let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
-
-        let mut lines = content.lines();
-        let first_raw = lines.next()?;
-        let first = strip_line_terminator(first_raw);
-        if !first.starts_with('|') {
-            return None;
-        }
-        let second_raw = lines.next()?;
-        let second = strip_line_terminator(second_raw);
-        if !is_table_separator(second) {
-            return None;
-        }
-        Some(format!("{first}{line_ending}{second}{line_ending}"))
+fn inject_table_headers(
+    source_text: &str,
+    chunks: &mut Vec<crate::types::Chunk>,
+    mut measured_sizes: Option<&mut Vec<usize>>,
+    content_changed: &mut Vec<bool>,
+) {
+    struct TableSpan {
+        start: usize,
+        header_end: usize,
+        body_start: usize,
+        rows_end: usize,
+        header: String,
+        /// Whether a chunk seen so far holds the whole header and separator.
+        header_emitted: bool,
+        /// Index and first page of a chunk that holds nothing but this header and separator.
+        header_only_chunk: Option<(usize, Option<u32>)>,
     }
 
     fn strip_line_terminator(line: &str) -> &str {
@@ -301,58 +477,113 @@ fn inject_table_headers(chunks: &mut [crate::types::Chunk]) {
             .unwrap_or(line)
     }
 
-    fn is_table_separator(line: &str) -> bool {
-        if !line.starts_with('|') {
-            return false;
-        }
-        let cells: Vec<&str> = line.split('|').filter(|c| !c.is_empty()).collect();
-        if cells.is_empty() {
-            return false;
-        }
-        cells.iter().all(|cell| is_separator_cell(cell))
-    }
-
-    fn is_separator_cell(cell: &str) -> bool {
-        let s = cell.trim_matches(|c: char| c == ' ' || c == '\t');
-        let s = s.strip_prefix(':').unwrap_or(s);
-        if !s.starts_with('-') {
-            return false;
-        }
-        let after_dashes = s.trim_start_matches('-');
-        let dash_count = s.len() - after_dashes.len();
-        if dash_count < 2 {
-            return false;
-        }
-        matches!(after_dashes, "" | ":")
-    }
-
-    fn is_table_continuation(content: &str) -> bool {
-        let trimmed = content.trim_start();
-        if !trimmed.starts_with('|') {
-            return false;
-        }
-        let mut lines = trimmed.lines();
-        let first = lines.next().unwrap_or("").trim();
-        if !first.starts_with('|') {
-            return false;
-        }
-        let second = lines.next().unwrap_or("").trim();
-        !is_table_separator(second)
-    }
-
-    let mut last_header: Option<String> = None;
-
-    for chunk in chunks.iter_mut() {
-        let content = &chunk.content;
-
-        if let Some(header) = extract_table_header(content) {
-            last_header = Some(header);
-        } else if is_table_continuation(content) {
-            if let Some(ref header) = last_header {
-                chunk.content = format!("{header}{}", chunk.content);
+    fn table_spans(source_text: &str) -> Vec<TableSpan> {
+        let mut spans = Vec::new();
+        for (event, range) in Parser::new_ext(source_text, Options::ENABLE_TABLES).into_offset_iter() {
+            if !matches!(event, Event::Start(Tag::Table(_))) {
+                continue;
             }
-        } else {
-            last_header = None;
+            let line_start = source_text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let mut lines = source_text[line_start..range.end].split_inclusive('\n');
+            let (Some(first), Some(second)) = (lines.next(), lines.next()) else {
+                continue;
+            };
+            // A table may be indented by up to three spaces, and a trimmed chunk starts at the pipe.
+            let indent = first.len() - first.trim_start_matches(' ').len();
+            let start = line_start + indent;
+            if !first[indent..].starts_with('|') {
+                continue;
+            }
+            let line_ending = if first.ends_with("\r\n") { "\r\n" } else { "\n" };
+            let separator = strip_line_terminator(second).trim_end();
+            let body_start = line_start + first.len() + second.len();
+            // GFM reads a line without pipes directly below a table as one more row.
+            // It is prose for the purpose of header repetition.
+            let rows: usize = lines
+                .take_while(|line| line.trim_start().starts_with('|'))
+                .map(str::len)
+                .sum();
+            spans.push(TableSpan {
+                start,
+                header_end: line_start + first.len() + separator.len(),
+                body_start,
+                rows_end: body_start + rows,
+                header: format!(
+                    "{}{line_ending}{separator}{line_ending}",
+                    strip_line_terminator(&first[indent..])
+                ),
+                header_emitted: false,
+                header_only_chunk: None,
+            });
+        }
+        spans
+    }
+
+    let mut tables = table_spans(source_text);
+    let mut current = 0;
+    let mut drop_indices: Vec<usize> = Vec::new();
+
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let byte_start = chunk.metadata.byte_start;
+        let byte_end = chunk.metadata.byte_end;
+        let rest = source_text.get(byte_start..).unwrap_or_default();
+        let content_start = byte_start + rest.len() - rest.trim_start().len();
+
+        // Chunks are ordered by `byte_start`, so tables that ended before this one never return.
+        while tables.get(current).is_some_and(|table| table.rows_end <= content_start) {
+            current += 1;
+        }
+
+        if let Some(table) = tables.get_mut(current)
+            && table.header_emitted
+            && table.start < content_start
+            && table.body_start < byte_end
+        {
+            // A chunk that begins on the separator line has no column names and no rows of its own there.
+            let rows = if content_start < table.body_start {
+                &source_text[table.body_start..byte_end]
+            } else {
+                chunk.content.as_str()
+            };
+            chunk.content = format!("{}{}", table.header, rows);
+            if let Some(changed) = content_changed.get_mut(idx) {
+                *changed = true;
+            }
+            if let Some((dropped, dropped_first_page)) = table.header_only_chunk.take() {
+                drop_indices.push(dropped);
+                // The continuation now carries the dropped chunk's header, so it starts on that page.
+                chunk.metadata.first_page = [chunk.metadata.first_page, dropped_first_page]
+                    .into_iter()
+                    .flatten()
+                    .min();
+            }
+        }
+
+        for table in tables[current..].iter_mut().take_while(|table| table.start < byte_end) {
+            if byte_start <= table.start && table.header_end <= byte_end {
+                table.header_emitted = true;
+                table.header_only_chunk = (content_start == table.start && byte_end <= table.body_start)
+                    .then_some((idx, chunk.metadata.first_page));
+            }
+        }
+    }
+
+    if !drop_indices.is_empty() {
+        for &idx in drop_indices.iter().rev() {
+            chunks.remove(idx);
+            if let Some(sizes) = measured_sizes.as_deref_mut()
+                && idx < sizes.len()
+            {
+                sizes.remove(idx);
+            }
+            if idx < content_changed.len() {
+                content_changed.remove(idx);
+            }
+        }
+        let total = chunks.len();
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            chunk.metadata.chunk_index = idx;
+            chunk.metadata.total_chunks = total;
         }
     }
 }
@@ -365,7 +596,7 @@ fn inject_table_headers(chunks: &mut [crate::types::Chunk]) {
 /// # Arguments
 ///
 /// * `text` - The text to split into chunks
-/// * `max_characters` - Maximum characters per chunk
+/// * `max_size` - Maximum characters per chunk
 /// * `overlap` - Character overlap between consecutive chunks
 /// * `trim` - Whether to trim whitespace from boundaries
 /// * `chunker_type` - Type of chunker to use (Text or Markdown)
@@ -392,13 +623,13 @@ fn inject_table_headers(chunks: &mut [crate::types::Chunk]) {
 #[cfg(test)]
 pub(crate) fn chunk_text_with_type(
     text: &str,
-    max_characters: usize,
+    max_size: usize,
     overlap: usize,
     trim: bool,
     chunker_type: ChunkerType,
 ) -> Result<ChunkingResult> {
     let config = ChunkingConfig {
-        max_characters,
+        max_size,
         overlap,
         trim,
         chunker_type,
@@ -447,1688 +678,4 @@ pub(crate) fn chunk_texts_batch(texts: &[String], config: &ChunkingConfig) -> Re
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::XbergError;
-
-    #[test]
-    fn test_chunk_empty_text() {
-        let config = ChunkingConfig::default();
-        let result = chunk_text("", &config, None).unwrap();
-        assert_eq!(result.chunks.len(), 0);
-        assert_eq!(result.chunk_count, 0);
-    }
-
-    #[test]
-    fn test_chunk_short_text_single_chunk() {
-        let config = ChunkingConfig {
-            max_characters: 100,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "This is a short text.";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert_eq!(result.chunks.len(), 1);
-        assert_eq!(result.chunk_count, 1);
-        assert_eq!(result.chunks[0].content, text);
-    }
-
-    #[test]
-    fn test_chunk_long_text_multiple_chunks() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunk_count >= 2);
-        assert_eq!(result.chunks.len(), result.chunk_count);
-        assert!(result.chunks.iter().all(|chunk| chunk.content.len() <= 20));
-    }
-
-    #[test]
-    fn test_chunk_text_with_overlap() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "abcdefghijklmnopqrstuvwxyz0123456789";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunk_count >= 2);
-
-        if result.chunks.len() >= 2 {
-            let first_chunk_end = &result.chunks[0].content[result.chunks[0].content.len().saturating_sub(5)..];
-            assert!(
-                result.chunks[1].content.starts_with(first_chunk_end),
-                "Expected overlap '{}' at start of second chunk '{}'",
-                first_chunk_end,
-                result.chunks[1].content
-            );
-        }
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn chunk_text_applies_fast_preset_and_preserves_trim_setting() {
-        const MANUAL_MAX_CHARACTERS: usize = 64;
-        const FAST_PRESET_MAX_CHARACTERS: usize = 512;
-        const FAST_PRESET_OVERLAP: usize = 50;
-
-        let text = format!("  {}", "abcdefghijklmnopqrstuvwxyz".repeat(100));
-        let config = ChunkingConfig {
-            max_characters: MANUAL_MAX_CHARACTERS,
-            overlap: 0,
-            trim: false,
-            preset: Some("fast".to_string()),
-            ..Default::default()
-        };
-
-        let result = chunk_text(&text, &config, None).unwrap();
-
-        assert!(result.chunks.len() > 2);
-        assert_eq!(result.chunks[0].content, "  ");
-        assert!(
-            result
-                .chunks
-                .iter()
-                .all(|chunk| chunk.content.len() <= FAST_PRESET_MAX_CHARACTERS)
-        );
-
-        let body_chunks: Vec<_> = result.chunks.iter().filter(|chunk| chunk.content.len() > 2).collect();
-        assert_eq!(body_chunks[0].content.len(), FAST_PRESET_MAX_CHARACTERS);
-        let first = &body_chunks[0].content;
-        let expected_overlap = &first[first.len() - FAST_PRESET_OVERLAP..];
-        assert!(body_chunks[1].content.starts_with(expected_overlap));
-    }
-
-    #[test]
-    fn test_chunk_markdown_preserves_structure() {
-        let config = ChunkingConfig {
-            max_characters: 50,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let markdown = "# Title\n\nParagraph one.\n\n## Section\n\nParagraph two.";
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-        assert!(result.chunks.iter().any(|chunk| chunk.content.contains("# Title")));
-    }
-
-    #[test]
-    fn test_chunk_markdown_with_code_blocks() {
-        let config = ChunkingConfig {
-            max_characters: 100,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let markdown = "# Code Example\n\n```python\nprint('hello')\n```\n\nSome text after code.";
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-        assert!(result.chunks.iter().any(|chunk| chunk.content.contains("```")));
-    }
-
-    #[test]
-    fn test_chunk_markdown_with_links() {
-        let config = ChunkingConfig {
-            max_characters: 80,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let markdown = "Check out [this link](https://example.com) for more info.";
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert_eq!(result.chunk_count, 1);
-        assert!(result.chunks[0].content.contains("[this link]"));
-    }
-
-    #[test]
-    fn test_chunk_text_with_trim() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "  Leading and trailing spaces  should be trimmed  ";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-        assert!(result.chunks.iter().all(|chunk| !chunk.content.starts_with(' ')));
-    }
-
-    #[test]
-    fn test_chunk_text_without_trim() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "  Text with spaces  ";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert_eq!(result.chunk_count, 1);
-        assert!(result.chunks[0].content.starts_with(' ') || result.chunks[0].content.len() < text.len());
-    }
-
-    #[test]
-    fn test_chunk_with_invalid_overlap() {
-        let config = ChunkingConfig {
-            max_characters: 10,
-            overlap: 20,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let result = chunk_text("Some text", &config, None);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, XbergError::Validation { .. }));
-    }
-
-    #[test]
-    fn test_chunk_text_with_type_text() {
-        let result = chunk_text_with_type("Simple text", 50, 10, true, ChunkerType::Text).unwrap();
-        assert_eq!(result.chunk_count, 1);
-        assert_eq!(result.chunks[0].content, "Simple text");
-    }
-
-    #[test]
-    fn test_chunk_text_with_type_markdown() {
-        let markdown = "# Header\n\nContent here.";
-        let result = chunk_text_with_type(markdown, 50, 10, true, ChunkerType::Markdown).unwrap();
-        assert_eq!(result.chunk_count, 1);
-        assert!(result.chunks[0].content.contains("# Header"));
-    }
-
-    #[test]
-    fn test_chunk_texts_batch_empty() {
-        let config = ChunkingConfig::default();
-        let texts: Vec<String> = vec![];
-        let results = chunk_texts_batch(&texts, &config).unwrap();
-        assert_eq!(results.len(), 0);
-    }
-
-    #[test]
-    fn test_chunk_texts_batch_multiple() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let texts: Vec<String> = vec![
-            "First text".to_string(),
-            "Second text".to_string(),
-            "Third text".to_string(),
-        ];
-        let results = chunk_texts_batch(&texts, &config).unwrap();
-        assert_eq!(results.len(), 3);
-        assert!(results.iter().all(|r| r.chunk_count >= 1));
-    }
-
-    #[test]
-    fn test_chunk_texts_batch_mixed_lengths() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let texts: Vec<String> = vec![
-            "Short".to_string(),
-            "This is a longer text that should be split into multiple chunks".to_string(),
-            String::new(),
-        ];
-        let results = chunk_texts_batch(&texts, &config).unwrap();
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].chunk_count, 1);
-        assert!(results[1].chunk_count > 1);
-        assert_eq!(results[2].chunk_count, 0);
-    }
-
-    #[test]
-    fn test_chunk_texts_batch_error_propagation() {
-        let config = ChunkingConfig {
-            max_characters: 10,
-            overlap: 20,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let texts: Vec<String> = vec!["Text one".to_string(), "Text two".to_string()];
-        let result = chunk_texts_batch(&texts, &config);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_chunking_config_default() {
-        let config = ChunkingConfig::default();
-        assert_eq!(config.max_characters, 1000);
-        assert_eq!(config.overlap, 200);
-        assert!(config.trim);
-        assert_eq!(config.chunker_type, ChunkerType::Text);
-    }
-
-    #[test]
-    fn test_chunk_very_long_text() {
-        let config = ChunkingConfig {
-            max_characters: 100,
-            overlap: 20,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "a".repeat(1000);
-        let result = chunk_text(&text, &config, None).unwrap();
-        assert!(result.chunk_count >= 10);
-        assert!(result.chunks.iter().all(|chunk| chunk.content.len() <= 100));
-    }
-
-    #[test]
-    fn test_chunk_text_with_newlines() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Line one\nLine two\nLine three\nLine four\nLine five";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-    }
-
-    #[test]
-    fn test_chunk_markdown_with_lists() {
-        let config = ChunkingConfig {
-            max_characters: 100,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let markdown = "# List Example\n\n- Item 1\n- Item 2\n- Item 3\n\nMore text.";
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-        assert!(result.chunks.iter().any(|chunk| chunk.content.contains("- Item")));
-    }
-
-    #[test]
-    fn test_chunk_markdown_with_tables() {
-        let config = ChunkingConfig {
-            max_characters: 150,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let markdown = "# Table\n\n| Col1 | Col2 |\n|------|------|\n| A    | B    |\n| C    | D    |";
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-        assert!(result.chunks.iter().any(|chunk| chunk.content.contains("|")));
-    }
-
-    #[test]
-    fn test_chunk_special_characters() {
-        let config = ChunkingConfig {
-            max_characters: 50,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Special chars: @#$%^&*()[]{}|\\<>?/~`";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert_eq!(result.chunk_count, 1);
-        assert!(result.chunks[0].content.contains("@#$%"));
-    }
-
-    #[test]
-    fn test_chunk_unicode_characters() {
-        let config = ChunkingConfig {
-            max_characters: 50,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Unicode: 你好世界 🌍 café résumé";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert_eq!(result.chunk_count, 1);
-        assert!(result.chunks[0].content.contains("你好"));
-        assert!(result.chunks[0].content.contains("🌍"));
-    }
-
-    #[test]
-    fn test_chunk_cjk_text() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "日本語のテキストです。これは長い文章で、複数のチャンクに分割されるべきです。";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-    }
-
-    #[test]
-    fn markdown_chunk_content_matches_source_span_byte_for_byte() {
-        let original_document = "# Title\n\nSome text\n\n## Section\n\nMore text that will not be merged back up";
-        let config = ChunkingConfig {
-            max_characters: 50,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-
-        let result = chunk_text(original_document, &config, None).unwrap();
-        assert!(!result.chunks.is_empty());
-
-        let mut checked_a_chunk_under_a_heading = false;
-        for chunk in &result.chunks {
-            assert_eq!(
-                chunk.content,
-                &original_document[chunk.metadata.byte_start..chunk.metadata.byte_end],
-                "chunk.content must be byte-identical to the source span it claims to cover"
-            );
-            if chunk.metadata.heading_context.is_some() {
-                checked_a_chunk_under_a_heading = true;
-            }
-        }
-        assert!(
-            checked_a_chunk_under_a_heading,
-            "test fixture must produce at least one chunk under a heading"
-        );
-    }
-
-    #[test]
-    fn render_heading_breadcrumb_reconstructs_the_expected_breadcrumb_prefixed_text() {
-        use crate::types::HeadingLevel;
-
-        let context = HeadingContext {
-            headings: vec![
-                HeadingLevel {
-                    level: 1,
-                    text: "Title".to_string(),
-                },
-                HeadingLevel {
-                    level: 2,
-                    text: "Section".to_string(),
-                },
-            ],
-        };
-        let clean_content = "## Section\n\nMore text that will not be merged back up";
-
-        let rendered = render_heading_breadcrumb(clean_content, &context);
-
-        assert_eq!(
-            rendered, "# Title > ## Section\n\nMore text that will not be merged back up",
-            "render_heading_breadcrumb must prepend the full heading path and strip the duplicated leading heading line"
-        );
-    }
-
-    #[test]
-    fn should_join_heading_levels_with_the_configured_separator() {
-        use crate::types::HeadingLevel;
-
-        let context = HeadingContext {
-            headings: vec![
-                HeadingLevel {
-                    level: 1,
-                    text: "Guide".to_string(),
-                },
-                HeadingLevel {
-                    level: 2,
-                    text: "Setup".to_string(),
-                },
-                HeadingLevel {
-                    level: 3,
-                    text: "Prerequisites".to_string(),
-                },
-            ],
-        };
-
-        let rendered = render_heading_breadcrumb("Install the dependencies.", &context);
-
-        assert_eq!(
-            rendered, "# Guide > ## Setup > ### Prerequisites\n\nInstall the dependencies.",
-            "each heading level must render as ATX hashes and join with ' > ', in order"
-        );
-    }
-
-    #[test]
-    fn should_render_single_heading_without_a_separator() {
-        use crate::types::HeadingLevel;
-
-        let context = HeadingContext {
-            headings: vec![HeadingLevel {
-                level: 2,
-                text: "Setup".to_string(),
-            }],
-        };
-
-        let rendered = render_heading_breadcrumb("Install the dependencies.", &context);
-
-        assert_eq!(
-            rendered, "## Setup\n\nInstall the dependencies.",
-            "a single heading must not have a ' > ' separator appended"
-        );
-    }
-
-    #[test]
-    fn should_prepend_only_a_blank_line_when_there_are_no_headings() {
-        let context = HeadingContext { headings: vec![] };
-
-        let rendered = render_heading_breadcrumb("Install the dependencies.", &context);
-
-        assert_eq!(
-            rendered, "\n\nInstall the dependencies.",
-            "no headings means no breadcrumb text, but the blank-line separator is still emitted \
-             and content is passed through unstripped"
-        );
-    }
-
-    #[test]
-    fn should_strip_a_leading_duplicate_of_the_deepest_heading_from_content() {
-        use crate::types::HeadingLevel;
-
-        let context = HeadingContext {
-            headings: vec![
-                HeadingLevel {
-                    level: 1,
-                    text: "Guide".to_string(),
-                },
-                HeadingLevel {
-                    level: 2,
-                    text: "Setup".to_string(),
-                },
-            ],
-        };
-
-        // The Markdown splitter commonly keeps the opening heading as the first
-        // line of a section's first chunk; render_heading_breadcrumb must strip
-        // that one leading occurrence so the heading is not duplicated.
-        let rendered = render_heading_breadcrumb("## Setup\n\nInstall the dependencies.", &context);
-
-        assert_eq!(
-            rendered, "# Guide > ## Setup\n\nInstall the dependencies.",
-            "a leading occurrence of the deepest heading in content must be stripped, not duplicated"
-        );
-    }
-
-    #[test]
-    fn test_strip_leading_heading_basic() {
-        assert_eq!(strip_leading_heading("## Section\n\nBody", 2, "Section"), "Body");
-    }
-
-    #[test]
-    fn test_strip_leading_heading_closing_atx() {
-        assert_eq!(strip_leading_heading("## Section ##\n\nBody", 2, "Section"), "Body");
-    }
-
-    #[test]
-    fn test_strip_leading_heading_no_match() {
-        let text = "Some paragraph text";
-        assert_eq!(strip_leading_heading(text, 2, "Section"), text);
-    }
-
-    #[test]
-    fn test_strip_leading_heading_wrong_level() {
-        let text = "### Section\n\nBody";
-        assert_eq!(strip_leading_heading(text, 2, "Section"), text);
-    }
-
-    #[test]
-    fn test_strip_leading_heading_single_newline() {
-        assert_eq!(strip_leading_heading("# Title\nBody", 1, "Title"), "Body");
-    }
-
-    #[test]
-    fn test_strip_leading_heading_no_body() {
-        assert_eq!(strip_leading_heading("## Section", 2, "Section"), "");
-    }
-
-    #[test]
-    fn test_strip_leading_heading_empty_input() {
-        assert_eq!(strip_leading_heading("", 2, "Section"), "");
-    }
-
-    #[test]
-    fn test_strip_leading_heading_unicode() {
-        assert_eq!(
-            strip_leading_heading("## Übersicht\n\nInhalt", 2, "Übersicht"),
-            "Inhalt"
-        );
-        assert_eq!(strip_leading_heading("# 概要\n\n本文", 1, "概要"), "本文");
-    }
-
-    #[test]
-    fn test_chunk_mixed_languages() {
-        let config = ChunkingConfig {
-            max_characters: 40,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "English text mixed with 中文文本 and some français";
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunk_count >= 1);
-    }
-
-    #[test]
-    fn test_chunk_offset_calculation_with_overlap() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 5,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "AAAAA BBBBB CCCCC DDDDD EEEEE FFFFF";
-        let result = chunk_text(text, &config, None).unwrap();
-
-        assert!(result.chunks.len() >= 2, "Expected at least 2 chunks");
-
-        for i in 0..result.chunks.len() {
-            let chunk = &result.chunks[i];
-            let metadata = &chunk.metadata;
-
-            assert_eq!(
-                metadata.byte_end - metadata.byte_start,
-                chunk.content.len(),
-                "Chunk {} offset range doesn't match content length",
-                i
-            );
-
-            assert_eq!(metadata.chunk_index, i);
-            assert_eq!(metadata.total_chunks, result.chunks.len());
-        }
-
-        for i in 0..result.chunks.len() - 1 {
-            let current_chunk = &result.chunks[i];
-            let next_chunk = &result.chunks[i + 1];
-
-            assert!(
-                next_chunk.metadata.byte_start < current_chunk.metadata.byte_end,
-                "Chunk {} and {} don't overlap: next starts at {} but current ends at {}",
-                i,
-                i + 1,
-                next_chunk.metadata.byte_start,
-                current_chunk.metadata.byte_end
-            );
-
-            let overlap_size = current_chunk.metadata.byte_end - next_chunk.metadata.byte_start;
-            assert!(
-                overlap_size <= config.overlap + 10,
-                "Overlap between chunks {} and {} is too large: {}",
-                i,
-                i + 1,
-                overlap_size
-            );
-        }
-    }
-
-    #[test]
-    fn test_chunk_offset_calculation_without_overlap() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 0,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "AAAAA BBBBB CCCCC DDDDD EEEEE FFFFF";
-        let result = chunk_text(text, &config, None).unwrap();
-
-        for i in 0..result.chunks.len() - 1 {
-            let current_chunk = &result.chunks[i];
-            let next_chunk = &result.chunks[i + 1];
-
-            assert!(
-                next_chunk.metadata.byte_start >= current_chunk.metadata.byte_end,
-                "Chunk {} and {} overlap when they shouldn't: next starts at {} but current ends at {}",
-                i,
-                i + 1,
-                next_chunk.metadata.byte_start,
-                current_chunk.metadata.byte_end
-            );
-        }
-    }
-
-    #[test]
-    fn test_chunk_offset_covers_full_text() {
-        let config = ChunkingConfig {
-            max_characters: 15,
-            overlap: 3,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "0123456789 ABCDEFGHIJ KLMNOPQRST UVWXYZ";
-        let result = chunk_text(text, &config, None).unwrap();
-
-        assert!(result.chunks.len() >= 2, "Expected multiple chunks");
-
-        assert_eq!(
-            result.chunks[0].metadata.byte_start, 0,
-            "First chunk should start at position 0"
-        );
-
-        for i in 0..result.chunks.len() - 1 {
-            let current_chunk = &result.chunks[i];
-            let next_chunk = &result.chunks[i + 1];
-
-            assert!(
-                next_chunk.metadata.byte_start <= current_chunk.metadata.byte_end,
-                "Gap detected between chunk {} (ends at {}) and chunk {} (starts at {})",
-                i,
-                current_chunk.metadata.byte_end,
-                i + 1,
-                next_chunk.metadata.byte_start
-            );
-        }
-    }
-
-    #[test]
-    fn test_chunk_offset_with_various_overlap_sizes() {
-        for overlap in [0, 5, 10, 20] {
-            let config = ChunkingConfig {
-                max_characters: 30,
-                overlap,
-                trim: false,
-                chunker_type: ChunkerType::Text,
-                ..Default::default()
-            };
-            let text = "Word ".repeat(30);
-            let result = chunk_text(&text, &config, None).unwrap();
-
-            for chunk in &result.chunks {
-                assert!(
-                    chunk.metadata.byte_end > chunk.metadata.byte_start,
-                    "Invalid offset range for overlap {}: start={}, end={}",
-                    overlap,
-                    chunk.metadata.byte_start,
-                    chunk.metadata.byte_end
-                );
-            }
-
-            for chunk in &result.chunks {
-                assert!(
-                    chunk.metadata.byte_start < text.len(),
-                    "char_start with overlap {} is out of bounds: {}",
-                    overlap,
-                    chunk.metadata.byte_start
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_chunk_last_chunk_offset() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 5,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "AAAAA BBBBB CCCCC DDDDD EEEEE";
-        let result = chunk_text(text, &config, None).unwrap();
-
-        assert!(result.chunks.len() >= 2, "Need multiple chunks for this test");
-
-        let last_chunk = result.chunks.last().unwrap();
-        let second_to_last = &result.chunks[result.chunks.len() - 2];
-
-        assert!(
-            last_chunk.metadata.byte_start < second_to_last.metadata.byte_end,
-            "Last chunk should overlap with previous chunk"
-        );
-
-        let expected_end = text.len();
-        let last_chunk_covers_end =
-            last_chunk.content.trim_end() == text.trim_end() || last_chunk.metadata.byte_end >= expected_end - 5;
-        assert!(last_chunk_covers_end, "Last chunk should cover the end of the text");
-    }
-
-    #[test]
-    fn test_chunk_with_page_boundaries() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Page one content here. Page two starts here and continues.";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 21,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 22,
-                byte_end: 58,
-                page_number: 2,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-        assert!(result.chunks.len() >= 2);
-
-        assert_eq!(result.chunks[0].metadata.first_page, Some(1));
-
-        let last_chunk = result.chunks.last().unwrap();
-        assert_eq!(last_chunk.metadata.last_page, Some(2));
-    }
-
-    #[test]
-    fn test_chunk_without_page_boundaries() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "This is some test content that should be split into multiple chunks.";
-
-        let result = chunk_text(text, &config, None).unwrap();
-        assert!(result.chunks.len() >= 2);
-
-        for chunk in &result.chunks {
-            assert_eq!(chunk.metadata.first_page, None);
-            assert_eq!(chunk.metadata.last_page, None);
-        }
-    }
-
-    #[test]
-    fn test_chunk_empty_boundaries() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Some text content here.";
-        let boundaries: Vec<PageBoundary> = vec![];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-        assert_eq!(result.chunks.len(), 1);
-
-        assert_eq!(result.chunks[0].metadata.first_page, None);
-        assert_eq!(result.chunks[0].metadata.last_page, None);
-    }
-
-    #[test]
-    fn test_chunk_spanning_multiple_pages() {
-        let config = ChunkingConfig {
-            max_characters: 50,
-            overlap: 5,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "0123456789 AAAAAAAAAA 1111111111 BBBBBBBBBB 2222222222";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 20,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 20,
-                byte_end: 40,
-                page_number: 2,
-            },
-            PageBoundary {
-                byte_start: 40,
-                byte_end: 54,
-                page_number: 3,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-        assert!(result.chunks.len() >= 2);
-
-        for chunk in &result.chunks {
-            assert!(chunk.metadata.first_page.is_some() || chunk.metadata.last_page.is_some());
-        }
-    }
-
-    #[test]
-    fn test_chunk_text_with_invalid_boundary_range() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Page one content here. Page two content.";
-
-        let boundaries = vec![PageBoundary {
-            byte_start: 10,
-            byte_end: 5,
-            page_number: 1,
-        }];
-
-        let result = chunk_text(text, &config, Some(&boundaries));
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("Invalid boundary range"));
-        assert!(err.to_string().contains("byte_start"));
-    }
-
-    #[test]
-    fn test_chunk_text_with_unsorted_boundaries() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Page one content here. Page two content.";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 22,
-                byte_end: 40,
-                page_number: 2,
-            },
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 21,
-                page_number: 1,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries));
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("not sorted"));
-        assert!(err.to_string().contains("boundaries"));
-    }
-
-    #[test]
-    fn test_chunk_text_with_overlapping_boundaries() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Page one content here. Page two content.";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 25,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 20,
-                byte_end: 40,
-                page_number: 2,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries));
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("Overlapping"));
-        assert!(err.to_string().contains("boundaries"));
-    }
-
-    #[test]
-    fn test_chunk_with_pages_basic() {
-        let config = ChunkingConfig {
-            max_characters: 25,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "First page content here.Second page content here.Third page.";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 24,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 24,
-                byte_end: 50,
-                page_number: 2,
-            },
-            PageBoundary {
-                byte_start: 50,
-                byte_end: 60,
-                page_number: 3,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-
-        if !result.chunks.is_empty() {
-            assert!(result.chunks[0].metadata.first_page.is_some());
-        }
-    }
-
-    #[test]
-    fn test_chunk_with_pages_single_page_chunk() {
-        let config = ChunkingConfig {
-            max_characters: 100,
-            overlap: 10,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "All content on single page fits in one chunk.";
-
-        let boundaries = vec![PageBoundary {
-            byte_start: 0,
-            byte_end: 45,
-            page_number: 1,
-        }];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-        assert_eq!(result.chunks.len(), 1);
-        assert_eq!(result.chunks[0].metadata.first_page, Some(1));
-        assert_eq!(result.chunks[0].metadata.last_page, Some(1));
-    }
-
-    #[test]
-    fn test_chunk_with_pages_no_overlap() {
-        let config = ChunkingConfig {
-            max_characters: 20,
-            overlap: 0,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "AAAAA BBBBB CCCCC DDDDD";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 11,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 11,
-                byte_end: 23,
-                page_number: 2,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-        assert!(!result.chunks.is_empty());
-
-        for chunk in &result.chunks {
-            if let (Some(first), Some(last)) = (chunk.metadata.first_page, chunk.metadata.last_page) {
-                assert!(first <= last);
-            }
-        }
-    }
-
-    #[test]
-    fn test_chunk_metadata_page_range_accuracy() {
-        let config = ChunkingConfig {
-            max_characters: 30,
-            overlap: 5,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "Page One Content Here.Page Two.";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 21,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 21,
-                byte_end: 31,
-                page_number: 2,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-
-        for chunk in &result.chunks {
-            assert_eq!(chunk.metadata.byte_end - chunk.metadata.byte_start, chunk.content.len());
-        }
-    }
-
-    /// Regression test for GitHub issue #439:
-    /// Chunk metadata reports wrong page numbers for documents with many pages.
-    /// The byte offset drift causes chunks near the end of the document to
-    /// reference pages far earlier than where their content actually resides.
-    #[test]
-    fn test_issue_439_chunk_page_metadata_many_pages() {
-        let num_pages = 50;
-        let mut full_text = String::new();
-        let mut boundaries = Vec::new();
-
-        for p in 1..=num_pages {
-            let page_content = format!(
-                "Page {} content. This is the text on page number {}. It has some words to fill space here. ",
-                p, p
-            );
-            let start = full_text.len();
-            full_text.push_str(&page_content);
-            let end = full_text.len();
-            boundaries.push(PageBoundary {
-                byte_start: start,
-                byte_end: end,
-                page_number: p,
-            });
-        }
-
-        let config = ChunkingConfig {
-            max_characters: 200,
-            overlap: 50,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-
-        let result = chunk_text(&full_text, &config, Some(&boundaries)).unwrap();
-
-        let last_chunk = result.chunks.last().unwrap();
-        assert!(
-            last_chunk.metadata.last_page.unwrap() >= num_pages - 2,
-            "Last chunk should reference near the last page ({}), but got {:?}",
-            num_pages,
-            last_chunk.metadata.last_page
-        );
-
-        for (i, chunk) in result.chunks.iter().enumerate() {
-            let actual_pos = full_text
-                .find(&chunk.content)
-                .expect("Chunk content must be a substring of the original text");
-            let actual_page = boundaries
-                .iter()
-                .find(|b| actual_pos >= b.byte_start && actual_pos < b.byte_end)
-                .map(|b| b.page_number);
-
-            if let (Some(reported), Some(actual)) = (chunk.metadata.first_page, actual_page) {
-                assert_eq!(
-                    reported, actual,
-                    "Chunk {} reports first_page={} but content starts on page {} \
-                     (byte_start={}, actual_pos={})",
-                    i, reported, actual, chunk.metadata.byte_start, actual_pos
-                );
-            }
-        }
-    }
-
-    /// Verify that chunk byte_start/byte_end match the actual position of the
-    /// chunk content within the original text.
-    #[test]
-    fn test_issue_439_chunk_byte_offsets_match_text_position() {
-        let text = "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. ";
-        let repeated = text.repeat(5);
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: text.len(),
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: text.len(),
-                byte_end: text.len() * 2,
-                page_number: 2,
-            },
-            PageBoundary {
-                byte_start: text.len() * 2,
-                byte_end: text.len() * 3,
-                page_number: 3,
-            },
-            PageBoundary {
-                byte_start: text.len() * 3,
-                byte_end: text.len() * 4,
-                page_number: 4,
-            },
-            PageBoundary {
-                byte_start: text.len() * 4,
-                byte_end: text.len() * 5,
-                page_number: 5,
-            },
-        ];
-
-        let config = ChunkingConfig {
-            max_characters: 80,
-            overlap: 20,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-
-        let result = chunk_text(&repeated, &config, Some(&boundaries)).unwrap();
-
-        for (i, chunk) in result.chunks.iter().enumerate() {
-            let byte_start = chunk.metadata.byte_start;
-            let byte_end = chunk.metadata.byte_end;
-            assert!(
-                byte_end <= repeated.len(),
-                "Chunk {} byte_end ({}) exceeds text length ({})",
-                i,
-                byte_end,
-                repeated.len()
-            );
-            assert_eq!(
-                &repeated[byte_start..byte_end],
-                chunk.content,
-                "Chunk {} content doesn't match text at byte_start={}..byte_end={}",
-                i,
-                byte_start,
-                byte_end
-            );
-        }
-    }
-
-    #[test]
-    fn test_chunk_page_range_boundary_edge_cases() {
-        let config = ChunkingConfig {
-            max_characters: 10,
-            overlap: 2,
-            trim: false,
-            chunker_type: ChunkerType::Text,
-            ..Default::default()
-        };
-        let text = "0123456789ABCDEFGHIJ";
-
-        let boundaries = vec![
-            PageBoundary {
-                byte_start: 0,
-                byte_end: 10,
-                page_number: 1,
-            },
-            PageBoundary {
-                byte_start: 10,
-                byte_end: 20,
-                page_number: 2,
-            },
-        ];
-
-        let result = chunk_text(text, &config, Some(&boundaries)).unwrap();
-
-        for chunk in &result.chunks {
-            let on_page1 = chunk.metadata.byte_start < 10;
-            let on_page2 = chunk.metadata.byte_end > 10;
-
-            if on_page1 && on_page2 {
-                assert_eq!(chunk.metadata.first_page, Some(1));
-                assert_eq!(chunk.metadata.last_page, Some(2));
-            } else if on_page1 {
-                assert_eq!(chunk.metadata.first_page, Some(1));
-            } else if on_page2 {
-                assert_eq!(chunk.metadata.first_page, Some(2));
-            }
-        }
-    }
-
-    fn make_large_table(rows: usize) -> String {
-        let mut s = "| Name | Value | Description |\n|------|-------|-------------|\n".to_string();
-        for i in 0..rows {
-            s.push_str(&format!(
-                "| item{i} | {i} | Description of item {i} with some extra text |\n"
-            ));
-        }
-        s
-    }
-
-    #[test]
-    fn table_repeat_header_prepends_to_continuation_chunks() {
-        let markdown = make_large_table(40);
-        let config = ChunkingConfig {
-            max_characters: 300,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(result.chunks.len() > 1, "table must split into multiple chunks");
-
-        for chunk in &result.chunks {
-            let trimmed = chunk.content.trim_start();
-            if trimmed.starts_with('|') {
-                assert!(
-                    chunk.content.contains("|------|"),
-                    "chunk missing separator row (header must be prepended):\n{:?}",
-                    chunk.content,
-                );
-                assert!(
-                    chunk.content.contains("| Name | Value | Description |"),
-                    "chunk missing header row:\n{:?}",
-                    chunk.content,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn table_split_mode_default_leaves_continuation_chunks_without_header() {
-        let markdown = make_large_table(40);
-        let config = ChunkingConfig {
-            max_characters: 300,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(result.chunks.len() > 1, "table must split into multiple chunks");
-
-        let continuation_without_header = result.chunks.iter().skip(1).any(|c| {
-            let t = c.content.trim_start();
-            t.starts_with('|') && !c.content.contains("|------|")
-        });
-        assert!(
-            continuation_without_header,
-            "default Split mode must not inject headers into continuation chunks"
-        );
-    }
-
-    #[test]
-    fn table_repeat_header_two_split_tables_each_get_own_header() {
-        let table1 = "| Name | Value | Description |\n|------|-------|-------------|\n".to_string()
-            + &"| item | val | some description text here |\n".repeat(30);
-        let separator = "\n\n---\n\n";
-        let table2 = "| Alpha | Beta | Gamma |\n|-------|------|-------|\n".to_string()
-            + &"| alpha | beta | gamma value here |\n".repeat(30);
-        let markdown = format!("{table1}{separator}{table2}");
-
-        let config = ChunkingConfig {
-            max_characters: 300,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(result.chunks.len() > 2, "both tables must produce multiple chunks");
-
-        for chunk in &result.chunks {
-            let trimmed = chunk.content.trim_start();
-            if !trimmed.starts_with('|') {
-                continue;
-            }
-            let mut lines = trimmed.lines();
-            lines.next();
-            let second = lines.next().unwrap_or("").trim();
-            assert!(
-                second.starts_with('|') && second.contains('-'),
-                "table chunk missing separator on second line:\n{:?}",
-                chunk.content,
-            );
-        }
-
-        for chunk in &result.chunks {
-            if chunk.content.contains("alpha") || chunk.content.contains("Alpha") {
-                assert!(
-                    !chunk.content.contains("Name") || chunk.content.contains("Alpha"),
-                    "table2 chunk must not be contaminated with table1 header:\n{:?}",
-                    chunk.content,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn table_repeat_header_text_chunker_is_unaffected() {
-        let markdown = make_large_table(40);
-        let config = ChunkingConfig {
-            max_characters: 300,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(!result.chunks.is_empty());
-    }
-
-    #[test]
-    fn table_repeat_header_single_chunk_table_unchanged() {
-        let markdown = "| Col1 | Col2 |\n|------|------|\n| A    | B    |\n| C    | D    |\n";
-        let config = ChunkingConfig {
-            max_characters: 5000,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert_eq!(result.chunks.len(), 1, "small table must stay in one chunk");
-        assert_eq!(
-            result.chunks[0].content.matches("|------|").count(),
-            1,
-            "header must appear exactly once, not be duplicated"
-        );
-    }
-
-    #[test]
-    fn table_repeat_header_with_overlap_prepends_header_to_continuation_chunks() {
-        let markdown = make_large_table(40);
-        let config = ChunkingConfig {
-            max_characters: 300,
-            overlap: 50,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(
-            result.chunks.len() > 2,
-            "table must split into multiple chunks with overlap"
-        );
-        for chunk in &result.chunks {
-            let lines: Vec<&str> = chunk.content.lines().filter(|l| !l.is_empty()).collect();
-            if lines.first().is_some_and(|l| l.starts_with('|')) {
-                let second_line_is_separator = lines
-                    .get(1)
-                    .is_some_and(|l| l.chars().all(|c| matches!(c, '|' | '-' | ' ')));
-                assert!(
-                    second_line_is_separator,
-                    "table chunk must have separator on 2nd line; got:\n{}",
-                    chunk.content
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn table_repeat_header_oversized_header_does_not_panic() {
-        let wide_cols: String = (0..20).map(|i| format!("| Column {i:02} ")).collect::<String>() + "|";
-        let separator: String = (0..20).map(|_| "|----------").collect::<String>() + "|";
-        let row: String = (0..20).map(|i| format!("| value  {i:02} ")).collect::<String>() + "|";
-        let rows: String = (0..20).map(|_| format!("{row}\n")).collect::<String>();
-        let markdown = format!("{wide_cols}\n{separator}\n{rows}");
-        let config = ChunkingConfig {
-            max_characters: 50,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(
-            !result.chunks.is_empty(),
-            "must produce chunks even with oversized header"
-        );
-    }
-
-    /// A data row whose cell contains a lone dash (`| - |`) must NOT be treated
-    /// as a separator row and must NOT trigger spurious header injection.
-    #[test]
-    fn table_repeat_header_single_dash_data_cell_not_misidentified_as_separator() {
-        let markdown = "| Item | Status |\n|------|--------|\n| foo  | - |\n| bar  | done |\n| baz  | :- |\n";
-        let config = ChunkingConfig {
-            max_characters: 5000,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(markdown, &config, None).unwrap();
-        assert_eq!(result.chunks.len(), 1, "small table must fit in one chunk");
-        assert_eq!(
-            result.chunks[0].content.matches("|------|").count(),
-            1,
-            "separator must appear exactly once — no spurious injection from data rows with dashes:\n{:?}",
-            result.chunks[0].content,
-        );
-        assert!(
-            result.chunks[0].content.contains("| foo  | - |"),
-            "data row with lone-dash cell must be preserved:\n{:?}",
-            result.chunks[0].content,
-        );
-        assert!(
-            result.chunks[0].content.contains("| baz  | :- |"),
-            "data row with colon-dash cell must be preserved:\n{:?}",
-            result.chunks[0].content,
-        );
-    }
-
-    /// A CRLF-input table whose rows are split across chunks must produce continuation
-    /// chunks where the injected header uses `\r\n` consistently with the body.
-    #[test]
-    fn table_repeat_header_crlf_input_header_uses_crlf_line_endings() {
-        let header = "| Name | Value |\r\n|------|-------|\r\n";
-        let data_rows: String = (0..40).map(|i| format!("| item{i:02} | {i:03} |\r\n")).collect();
-        let markdown = format!("{header}{data_rows}");
-
-        let config = ChunkingConfig {
-            max_characters: 200,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(result.chunks.len() > 1, "CRLF table must split into multiple chunks");
-
-        for (i, chunk) in result.chunks.iter().enumerate().skip(1) {
-            let trimmed = chunk.content.trim_start();
-            if !trimmed.starts_with('|') {
-                continue;
-            }
-            assert!(
-                chunk.content.contains("\r\n"),
-                "continuation chunk {} must contain \\r\\n line endings from injected header, but got:\n{:?}",
-                i,
-                chunk.content,
-            );
-            assert!(
-                chunk.content.contains("| Name | Value |\r\n"),
-                "continuation chunk {} injected header row must end with \\r\\n, not \\n:\n{:?}",
-                i,
-                chunk.content,
-            );
-            assert!(
-                chunk.content.contains("|-------|\r\n"),
-                "continuation chunk {} injected separator must end with \\r\\n, not \\n:\n{:?}",
-                i,
-                chunk.content,
-            );
-        }
-    }
-
-    /// Tables using GFM alignment separators (`:---`, `---:`, `:---:`) must still be
-    /// correctly detected and their headers injected into continuation chunks.
-    #[test]
-    fn table_repeat_header_alignment_separators_are_detected_correctly() {
-        let header = "| Left | Right | Center |\n|:-----|------:|:------:|\n";
-        let data_rows: String = (0..40).map(|i| format!("| l{i:02} | r{i:02} | c{i:02} |\n")).collect();
-        let markdown = format!("{header}{data_rows}");
-
-        let config = ChunkingConfig {
-            max_characters: 200,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            table_chunking: TableChunkingMode::RepeatHeader,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-        assert!(
-            result.chunks.len() > 1,
-            "alignment-separator table must split into multiple chunks"
-        );
-
-        for chunk in &result.chunks {
-            let trimmed = chunk.content.trim_start();
-            if !trimmed.starts_with('|') {
-                continue;
-            }
-            assert!(
-                chunk.content.contains("| Left | Right | Center |"),
-                "alignment-separator table chunk missing header row:\n{:?}",
-                chunk.content,
-            );
-            assert!(
-                chunk.content.contains("|:-----|------:|:------:|"),
-                "alignment-separator table chunk missing alignment separator row:\n{:?}",
-                chunk.content,
-            );
-        }
-    }
-
-    /// Regression test for #255: with `ChunkSizing::Tokenizer` pointed at a registered
-    /// [`crate::plugins::TokenizerBackend`], `token_count` must be populated from that
-    /// backend's count instead of staying `None` forever.
-    #[cfg(feature = "chunking-tokenizers")]
-    #[test]
-    fn test_token_count_populated_from_registered_tokenizer_backend() {
-        use crate::plugins::registry::test_support::TokenizerRegistryGuard;
-        use crate::plugins::{Plugin, TokenizerBackend, register_tokenizer_backend};
-        use std::sync::Arc;
-
-        struct WordCountTokenizer;
-        impl Plugin for WordCountTokenizer {
-            fn name(&self) -> &str {
-                "chunking-core-word-count-tokenizer"
-            }
-            fn version(&self) -> String {
-                "1.0.0".to_string()
-            }
-            fn initialize(&self) -> crate::Result<()> {
-                Ok(())
-            }
-            fn shutdown(&self) -> crate::Result<()> {
-                Ok(())
-            }
-        }
-        impl TokenizerBackend for WordCountTokenizer {
-            fn count_tokens(&self, text: &str) -> usize {
-                text.split_whitespace().count()
-            }
-        }
-
-        let _guard = TokenizerRegistryGuard::acquire();
-        register_tokenizer_backend(Arc::new(WordCountTokenizer)).unwrap();
-
-        let config = ChunkingConfig {
-            max_characters: 100,
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Text,
-            sizing: crate::core::config::ChunkSizing::Tokenizer {
-                model: "chunking-core-word-count-tokenizer".to_string(),
-                cache_dir: None,
-            },
-            ..Default::default()
-        };
-        let text = "one two three four five";
-        let result = chunk_text(text, &config, None).unwrap();
-
-        assert_eq!(result.chunks.len(), 1);
-        assert_eq!(
-            result.chunks[0].metadata.token_count,
-            Some(5),
-            "token_count must be populated from the registered tokenizer backend, not left None"
-        );
-    }
-
-    /// `token_count` has no meaningful value for character-based sizing (the default);
-    /// it must stay `None` rather than being populated with a bogus count.
-    #[test]
-    fn test_token_count_stays_none_for_character_sizing() {
-        let config = ChunkingConfig::default();
-        let result = chunk_text("hello world", &config, None).unwrap();
-        assert_eq!(result.chunks.len(), 1);
-        assert_eq!(result.chunks[0].metadata.token_count, None);
-    }
-
-    /// Regression test for #211: heading-context-aware classification rules (e.g.
-    /// `is_schedule`, which inspects the *heading text*, not just the chunk body) are
-    /// dead at `build_chunks` time because `heading_context` is always `None` there —
-    /// it is only resolved afterward. After the fix, chunks must be reclassified using
-    /// the now-known `heading_context`.
-    #[test]
-    fn test_chunk_reclassified_after_heading_context_resolved() {
-        let heading = "# Schedule 1";
-        // No schedule/annex/appendix/exhibit keyword in the body itself, and not
-        // matching any other higher-priority rule (heading/code/table/formula/
-        // definitions/signature/operative-clause/party-list), so this body classifies
-        // as `Unknown` on its own — only the heading context can make it `Schedule`.
-        let body = "This paragraph states general provisions applicable under the arrangement.";
-        let markdown = format!("{heading}\n\n{body}");
-
-        // Small enough that the heading and body land in separate chunks, so the body
-        // chunk's own content never starts with '#' (which would otherwise trip the
-        // higher-priority `is_heading` rule instead of exercising `is_schedule`).
-        let config = ChunkingConfig {
-            max_characters: body.len(),
-            overlap: 0,
-            trim: true,
-            chunker_type: ChunkerType::Markdown,
-            ..Default::default()
-        };
-        let result = chunk_text(&markdown, &config, None).unwrap();
-
-        let body_chunk = result
-            .chunks
-            .iter()
-            .find(|c| c.content.trim() == body)
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected a chunk containing exactly the body text, got: {:?}",
-                    result.chunks
-                )
-            });
-
-        assert!(
-            body_chunk.metadata.heading_context.is_some(),
-            "body chunk must have heading_context resolved"
-        );
-        assert_eq!(
-            body_chunk.chunk_type,
-            crate::types::ChunkType::Schedule,
-            "chunk under a 'Schedule 1' heading must reclassify as Schedule once heading_context is known, got {:?}",
-            body_chunk.chunk_type
-        );
-    }
-}
+mod tests;

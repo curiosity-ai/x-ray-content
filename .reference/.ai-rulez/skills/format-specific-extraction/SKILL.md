@@ -1,7 +1,16 @@
 ---
-name: format-specific-extraction
-description: "Format-specific document extraction workflows"
-priority: high
+type: Playbook
+title: Format Specific Extraction
+description: "Add or change format extractors: parsers, archive budgets and metadata."
+paths:
+  - "crates/xberg/src/extractors/**"
+  - "crates/xberg/src/extraction/**"
+x-ai-rulez:
+  kind: skill
+  id: format-specific-extraction
+  metadata:
+    priority: high
+    name: format-specific-extraction
 ---
 
 # Format-Specific Extraction Workflows
@@ -31,8 +40,8 @@ Bytes → xberg_native_pdf → Per-page text + OCR fallback → Tables → Metad
 
 1. `xberg_native_pdf::PdfDocument::from_bytes(content.to_vec())?` — the engine takes an owned
    `Vec<u8>`, not a slice.
-2. OCR is forced by `config.force_ocr` (whole document) or `config.force_ocr_pages`
-   (`Option<Vec<u32>>`); otherwise pages with no extractable text route to OCR.
+2. OCR is forced by `config.ocr_mode`: `OcrMode::Force` (whole document) or `OcrMode::ForcePages`
+   (`pages: Vec<u32>`); otherwise pages with no extractable text route to OCR.
 3. `config.pages: Option<PageConfig>` controls per-page output — it does not gate tables.
 4. Feature-gated `#[cfg(feature = "pdf")]`; the backend is `PdfConfig.backend`
    (`native` default, `pdfium` behind `pdf-pdfium`).
@@ -59,7 +68,7 @@ pretty-print to text. See `extractors/structured.rs`.
 
 Parse headers → extract body (text/html) → process attachments. Message-in-message nesting is
 bounded by the `SecurityBudget`'s `SecurityLimits`-derived `DepthValidator`, the same counter
-every other format uses. See `extraction/email.rs`, `extractors/email.rs`, `extractors/pst.rs`.
+every other format uses. See `extraction/email/`, `extractors/email.rs`, `extractors/pst.rs`.
 
 ## Common Helpers
 

@@ -1,6 +1,6 @@
 //! Renderer registry.
 
-use crate::plugins::{InternalRenderer, Plugin, Renderer};
+use crate::plugins::{InternalRenderer, Plugin, Renderer, RendererCapabilities};
 use crate::types::internal::InternalDocument;
 use crate::{Result, XbergError};
 use ahash::AHashMap;
@@ -39,12 +39,9 @@ impl RegisteredRenderer {
         // derives without document structure and never fills in `elements`, which strips
         // every layout signal a renderer needs. Derive the structure tree explicitly and
         // attach both the element list and the source document so a foreign renderer can
-        // do layout-aware rendering.
-        let mut result = crate::extraction::derive::derive_extraction_result(
-            doc.clone(),
-            true,
-            crate::core::config::OutputFormat::Plain,
-        );
+        // do layout-aware rendering. The renderer's output is the `content` the caller
+        // gets, so the pages of this document are built as for an output that is not plain.
+        let mut result = crate::extraction::derive::derive_renderer_input(doc.clone());
         result.internal_document = Some(doc.clone());
         result.elements = Some(crate::extraction::transform::transform_extraction_result_to_elements(
             &result,
@@ -111,6 +108,14 @@ impl InternalRenderer for DocTagsRenderer {
     fn render(&self, doc: &InternalDocument) -> Result<String> {
         Ok(crate::rendering::render_doctags(doc))
     }
+
+    /// A picture is written as an empty `<picture>` element.
+    fn capabilities(&self) -> RendererCapabilities {
+        RendererCapabilities {
+            picture_text: false,
+            ..Default::default()
+        }
+    }
 }
 
 /// Built-in Graphviz DOT renderer.
@@ -125,6 +130,113 @@ impl Plugin for DotRenderer {
 impl InternalRenderer for DotRenderer {
     fn render(&self, doc: &InternalDocument) -> Result<String> {
         Ok(crate::rendering::render_dot(doc))
+    }
+
+    /// DOT output holds diagrams only.
+    fn capabilities(&self) -> RendererCapabilities {
+        RendererCapabilities {
+            paragraph_text: false,
+            picture_text: false,
+            page_content: false,
+        }
+    }
+}
+
+// ~keep Liveness is configuration-dependent: `DocxRenderer` needs `office`, `PdfRenderer`
+// needs `pdf`, and the redaction engine's nested-document check needs `redaction`, so
+// `-D dead-code` fires on a leg without them. A hand-kept union-of-consumers `cfg` is what
+// drifted and failed the 1.3.0 publish (GH#1951).
+/// Name of the built-in DOCX renderer, reached through `OutputFormat::Custom`.
+#[allow(dead_code)]
+pub(crate) const DOCX_RENDERER_NAME: &str = "docx";
+
+/// Name of the built-in PDF renderer, reached through `OutputFormat::Custom`.
+#[allow(dead_code)]
+pub(crate) const PDF_RENDERER_NAME: &str = "pdf";
+
+/// How the base64 encoding of a zip archive begins: its first local file header, `PK\x03\x04`.
+#[allow(dead_code)]
+const BASE64_ZIP_PREFIX: &str = "UEsDB";
+
+/// How the base64 encoding of a PDF file begins: its `%PDF-` header.
+#[allow(dead_code)]
+const BASE64_PDF_PREFIX: &str = "JVBERi0";
+
+/// Whether a finished document's `content` is a base64-encoded binary document (DOCX or
+/// PDF) rather than text that can still be rewritten.
+///
+/// Both the recorded format and the bytes have to agree, so text that merely claims the
+/// format is still treated as text.
+#[allow(dead_code)]
+pub(crate) fn holds_encoded_package(output_format: Option<&str>, content: &str) -> bool {
+    let prefix = match output_format {
+        Some(DOCX_RENDERER_NAME) => BASE64_ZIP_PREFIX,
+        Some(PDF_RENDERER_NAME) => BASE64_PDF_PREFIX,
+        _ => return false,
+    };
+    content.starts_with(prefix)
+}
+
+/// Whether the built-in renderer `name` builds its output from the Markdown rendering.
+///
+/// An extractor that recovers headings and tables only for markup output formats has to
+/// recover them for these too, or the output carries none.
+#[allow(dead_code)]
+pub(crate) fn renders_from_markdown(name: &str) -> bool {
+    (cfg!(feature = "office") && name == DOCX_RENDERER_NAME) || (cfg!(feature = "pdf") && name == PDF_RENDERER_NAME)
+}
+
+/// Built-in DOCX renderer.
+///
+/// Renders Markdown, which the redaction processor rewrites like any other text output,
+/// then packages it in [`InternalRenderer::finish`] as base64-encoded `.docx` bytes.
+#[cfg(feature = "office")]
+struct DocxRenderer;
+
+#[cfg(feature = "office")]
+impl Plugin for DocxRenderer {
+    fn name(&self) -> &str {
+        DOCX_RENDERER_NAME
+    }
+}
+
+#[cfg(feature = "office")]
+impl InternalRenderer for DocxRenderer {
+    fn render(&self, doc: &InternalDocument) -> Result<String> {
+        Ok(crate::rendering::render_markdown(doc))
+    }
+
+    fn finish(&self, rendered: String) -> Result<String> {
+        use base64::Engine as _;
+        let package = crate::rendering::render_docx(&rendered)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(package))
+    }
+}
+
+/// Built-in PDF renderer.
+///
+/// Renders Markdown, which the redaction processor rewrites like any other text output,
+/// then lays it out in [`InternalRenderer::finish`] as a base64-encoded PDF file.
+#[cfg(feature = "pdf")]
+struct PdfRenderer;
+
+#[cfg(feature = "pdf")]
+impl Plugin for PdfRenderer {
+    fn name(&self) -> &str {
+        PDF_RENDERER_NAME
+    }
+}
+
+#[cfg(feature = "pdf")]
+impl InternalRenderer for PdfRenderer {
+    fn render(&self, doc: &InternalDocument) -> Result<String> {
+        Ok(crate::rendering::render_markdown(doc))
+    }
+
+    fn finish(&self, rendered: String) -> Result<String> {
+        use base64::Engine as _;
+        let document = crate::rendering::render_pdf(&rendered)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(document))
     }
 }
 
@@ -150,7 +262,18 @@ impl InternalRenderer for PlainRenderer {
 /// output-format dispatch path (`extraction::derive::derive_extraction_result`) looks up
 /// by name — including `"dot"`, which is reachable only through `Custom` since
 /// `OutputFormat::from_str` never maps a string directly to a dedicated variant for it. ~keep
-const BUILTIN_RENDERER_NAMES: [&str; 6] = ["markdown", "html", "djot", "doctags", "dot", "plain"];
+const BUILTIN_RENDERER_NAMES: &[&str] = &[
+    "markdown",
+    "html",
+    "djot",
+    "doctags",
+    "dot",
+    #[cfg(feature = "office")]
+    DOCX_RENDERER_NAME,
+    #[cfg(feature = "pdf")]
+    PDF_RENDERER_NAME,
+    "plain",
+];
 
 /// Registry for document renderer plugins.
 ///
@@ -168,7 +291,7 @@ const BUILTIN_RENDERER_NAMES: [&str; 6] = ["markdown", "html", "djot", "doctags"
 ///
 /// let registry = RendererRegistry::new();
 /// let available = registry.list();
-/// // Built-in renderers: "markdown", "html", "djot", "doctags", "dot", "plain"
+/// // Built-in renderers: "markdown", "html", "djot", "doctags", "dot", "docx", "pdf", "plain"
 /// ```
 #[cfg_attr(alef, alef(skip))]
 pub struct RendererRegistry {
@@ -184,6 +307,8 @@ impl RendererRegistry {
     /// - `djot` — Djot markup
     /// - `doctags` — Docling DocTags (tables as OTSL)
     /// - `dot` — Graphviz DOT (diagrams recovered from vector sources)
+    /// - `docx` — Office Open XML, base64-encoded (with the `office` feature)
+    /// - `pdf` — PDF, base64-encoded (with the `pdf` feature)
     /// - `plain` — Plain text (no formatting)
     pub fn new() -> Self {
         let mut registry = Self {
@@ -219,6 +344,16 @@ impl RendererRegistry {
         );
         self.renderers
             .insert("dot".to_string(), RegisteredRenderer::internal(Arc::new(DotRenderer)));
+        #[cfg(feature = "office")]
+        self.renderers.insert(
+            DOCX_RENDERER_NAME.to_string(),
+            RegisteredRenderer::internal(Arc::new(DocxRenderer)),
+        );
+        #[cfg(feature = "pdf")]
+        self.renderers.insert(
+            PDF_RENDERER_NAME.to_string(),
+            RegisteredRenderer::internal(Arc::new(PdfRenderer)),
+        );
         self.renderers.insert(
             "plain".to_string(),
             RegisteredRenderer::internal(Arc::new(PlainRenderer)),
@@ -267,6 +402,22 @@ impl RendererRegistry {
     /// # Returns
     ///
     /// The rendered output string, or an error if the renderer is not found or rendering fails.
+    pub(crate) fn renders_html(&self, name: &str) -> bool {
+        name == "html" && self.renderers.get(name).is_some_and(|entry| entry.internal.is_some())
+    }
+
+    /// What the renderer `name` keeps, or `None` when no renderer has that name.
+    #[cfg(any(test, all(feature = "ocr", feature = "tokio-runtime")))]
+    pub(crate) fn capabilities(&self, name: &str) -> Option<RendererCapabilities> {
+        self.renderers.get(name).map(|entry| entry.renderer.capabilities())
+    }
+
+    pub(crate) fn renders_markdown(&self, name: &str) -> bool {
+        self.renderers
+            .get(name)
+            .is_some_and(|entry| entry.internal.is_some() && matches!(name, "markdown" | "docx" | "pdf"))
+    }
+
     pub(crate) fn render(&self, name: &str, doc: &InternalDocument) -> Result<String> {
         self.renderers
             .get(name)
@@ -275,6 +426,18 @@ impl RendererRegistry {
                 plugin_name: name.to_string(),
             })?
             .render(doc)
+    }
+
+    /// Finish a rendering that [`render`](Self::render) produced, once post-processing
+    /// has run on it.
+    ///
+    /// Only a built-in renderer has a finishing step. A public renderer's output, and the
+    /// output of a name that is not registered, is returned unchanged.
+    pub(crate) fn finish(&self, name: &str, rendered: String) -> Result<String> {
+        match self.renderers.get(name).and_then(|entry| entry.internal.as_ref()) {
+            Some(internal) => internal.finish(rendered),
+            None => Ok(rendered),
+        }
     }
 
     /// List all registered renderer names.
@@ -574,5 +737,117 @@ mod tests {
 
         let result = registry.render("plain", &doc).unwrap();
         let _ = result;
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_renderer_registry_builtin_docx_finishes_into_a_base64_package() {
+        let registry = RendererRegistry::new();
+        let rendered = registry.render("docx", &InternalDocument::new("text/plain")).unwrap();
+        let finished = registry.finish("docx", rendered).unwrap();
+
+        use base64::Engine as _;
+        let package = base64::engine::general_purpose::STANDARD.decode(&finished).unwrap();
+        assert!(package.starts_with(b"PK\x03\x04"), "not a zip archive");
+        assert!(holds_encoded_package(Some("docx"), &finished));
+    }
+
+    #[test]
+    fn test_renderer_registry_finish_leaves_text_formats_unchanged() {
+        let registry = RendererRegistry::new();
+        assert_eq!(registry.finish("markdown", "# Title".to_string()).unwrap(), "# Title");
+        assert_eq!(registry.finish("unregistered", "text".to_string()).unwrap(), "text");
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn test_renderer_registry_builtin_pdf_finishes_into_a_base64_document() {
+        let registry = RendererRegistry::new();
+        let rendered = registry.render("pdf", &InternalDocument::new("text/plain")).unwrap();
+        let finished = registry.finish("pdf", rendered).unwrap();
+
+        use base64::Engine as _;
+        let document = base64::engine::general_purpose::STANDARD.decode(&finished).unwrap();
+        assert!(document.starts_with(b"%PDF-"), "not a PDF file");
+        assert!(holds_encoded_package(Some("pdf"), &finished));
+    }
+
+    #[test]
+    fn test_text_that_only_claims_the_docx_format_is_not_an_encoded_package() {
+        assert!(!holds_encoded_package(Some("docx"), "Jane Doe signed off."));
+        assert!(!holds_encoded_package(Some("markdown"), "UEsDBBQAAAAIAAAAIQ"));
+    }
+
+    #[test]
+    fn test_text_that_only_claims_the_pdf_format_is_not_an_encoded_package() {
+        assert!(!holds_encoded_package(Some("pdf"), "Jane Doe signed off."));
+        assert!(!holds_encoded_package(Some("pdf"), "UEsDBBQAAAAIAAAAIQ"));
+        assert!(!holds_encoded_package(Some("docx"), "JVBERi0xLjcKJcK1wrY"));
+        assert!(holds_encoded_package(Some("pdf"), "JVBERi0xLjcKJcK1wrY"));
+    }
+    #[test]
+    fn foreign_renderer_replacement_cannot_claim_builtin_markdown_kind() {
+        let mut registry = RendererRegistry::new();
+        assert!(registry.renders_markdown("markdown"));
+        registry
+            .register(Arc::new(MockRenderer {
+                format_name: "markdown".into(),
+            }))
+            .unwrap();
+        assert!(!registry.renders_markdown("markdown"));
+        assert_eq!(
+            registry.render("markdown", &InternalDocument::new("test")).unwrap(),
+            "mock-rendered-0-elements"
+        );
+    }
+
+    /// A name no renderer has reports no capabilities, which the pipeline reads as plain defaults.
+    #[test]
+    fn capabilities_of_an_unregistered_renderer_is_none() {
+        let registry = RendererRegistry::new();
+        assert_eq!(registry.capabilities("not-registered"), None);
+    }
+
+    /// Markdown, HTML, DOCX, PDF and plain output count as keeping picture words whatever the
+    /// image element renders as. Every other built-in renderer declares what its output does
+    /// keep of a paragraph and of a picture with OCR text.
+    #[test]
+    fn built_in_renderers_declare_the_text_their_output_keeps() {
+        use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
+
+        let mut doc = InternalDocument::new("test");
+        doc.push_element(InternalElement::text(ElementKind::Paragraph, "paragraphword", 0));
+        doc.push_element(InternalElement::text(ElementKind::Image { image_index: 0 }, "", 0));
+        doc.images = vec![crate::types::ExtractedImage {
+            ocr_result: Some(Box::new(crate::types::ExtractedDocument {
+                content: "pictureword".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let registry = RendererRegistry::new();
+        let names = registry.list();
+        assert!(names.iter().any(|name| name == "dot"), "{names:?}");
+
+        for name in names {
+            let keeps = registry.capabilities(&name).expect("a listed renderer is registered");
+            if matches!(name.as_str(), "markdown" | "html" | "docx" | "pdf" | "plain") {
+                assert_eq!(keeps, RendererCapabilities::default(), "{name}");
+                continue;
+            }
+            let rendered = registry.render(&name, &doc).expect("a built-in renderer renders");
+
+            assert_eq!(
+                keeps.paragraph_text,
+                rendered.contains("paragraphword"),
+                "{name}: {rendered:?}"
+            );
+            assert_eq!(
+                keeps.picture_text,
+                rendered.contains("pictureword"),
+                "{name}: {rendered:?}"
+            );
+            assert!(!keeps.page_content, "{name}");
+        }
     }
 }

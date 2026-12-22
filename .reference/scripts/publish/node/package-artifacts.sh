@@ -20,11 +20,6 @@ aarch64-apple-darwin)
   node_file="xberg-node.darwin-arm64.node"
   pdfium_file="libpdfium.dylib"
   ;;
-x86_64-apple-darwin)
-  platform_dir="darwin-x64"
-  node_file="xberg-node.darwin-x64.node"
-  pdfium_file="libpdfium.dylib"
-  ;;
 x86_64-pc-windows-msvc)
   platform_dir="win32-x64-msvc"
   node_file="xberg-node.win32-x64-msvc.node"
@@ -163,5 +158,10 @@ if [ ! -d "$platform_npm_dir" ]; then
   exit 1
 fi
 
+NOTICE_TOOL="$(cd "$(dirname "$0")/../../ci" && pwd)/package-notices.py"
+python3 "$NOTICE_TOOL" stage "$platform_npm_dir"
+
 echo "Creating tarball with platform directory: $platform_dir"
 tar -czf "node-bindings-${target}.tar.gz" -C crates/xberg-node/npm "${platform_dir}"
+
+python3 "$NOTICE_TOOL" verify "node-bindings-${target}.tar.gz" "$platform_dir"

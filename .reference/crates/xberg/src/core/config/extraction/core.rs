@@ -9,7 +9,7 @@ use super::super::acceleration::AccelerationConfig;
 use super::super::content_filter::ContentFilterConfig;
 use super::super::formats::{JupyterCellRendering, OutputFormat};
 use super::super::llm::LlmConfig;
-use super::super::ocr::{OcrConfig, OcrStrategy};
+use super::super::ocr::{OcrConfig, OcrMode};
 use super::super::page::PageConfig;
 use super::super::processing::{ChunkingConfig, PostProcessorConfig};
 use super::file_config::FileExtractionConfig;
@@ -34,7 +34,7 @@ use super::types::{
 /// // let config = ExtractionConfig::from_toml_file("xberg.toml")?;
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "super::wire::ExtractionConfigWire")]
 pub struct ExtractionConfig {
     /// ~keep: Controls whether MIME inference prefers content, a supported extension, or content alone.
     #[serde(default)]
@@ -52,43 +52,84 @@ pub struct ExtractionConfig {
     /// OCR configuration.
     ///
     /// `None` does not run OCR for documents that already have usable text. Under
-    /// `OcrStrategy::Auto`, a PDF with no text layer at all (a scan) is still routed
+    /// [`OcrMode::Auto`], a PDF with no text layer at all (a scan) is still routed
     /// to OCR with default settings so it is not returned empty (#1338). Set
-    /// [`Self::disable_ocr`] to hard-disable OCR regardless of the detected content.
+    /// [`Self::ocr_mode`] to [`OcrMode::Disabled`] to hard-disable OCR regardless of the
+    /// detected content.
     #[serde(default)]
     pub ocr: Option<OcrConfig>,
 
-    /// Force OCR even for searchable PDFs
-    #[serde(default)]
-    pub force_ocr: bool,
+    /// Tesseract model set (`"fast"` or `"best"`) for any OCR this extraction performs,
+    /// automatic and fallback OCR included. `ocr.tessdata_model` overrides it; `None` means
+    /// `fast`. Setting it does not enable OCR. `XBERG_OCR_TESSDATA_MODEL` sets it for every CLI
+    /// command that extracts (see `ExtractionConfig::apply_env_tessdata_model`). See
+    /// `OcrConfig::tessdata_model` for how a set is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tessdata_model: Option<super::super::ocr::TessdataModel>,
 
-    /// Which pages get OCR'd when neither `force_ocr` nor `force_ocr_pages` applies.
+    /// Which pages get OCR'd, and whether OCR runs at all.
     ///
-    /// Defaults to [`OcrStrategy::Auto`], which OCRs only pages whose native text
-    /// fails a quality check. Only applies to PDF documents. Cannot be
-    /// [`OcrStrategy::ScannedPages`] while `disable_ocr` is `true`.
-    #[serde(default, deserialize_with = "super::super::processing::deserialize_null_default")]
-    pub ocr_strategy: OcrStrategy,
-
-    /// Force OCR on specific pages only (1-indexed page numbers, must be >= 1).
-    ///
-    /// When set, only the listed pages are OCR'd regardless of text layer quality.
-    /// Unlisted pages use native text extraction. Ignored when `force_ocr` is `true`.
-    /// Only applies to PDF documents. Duplicates are automatically deduplicated.
-    /// An `ocr` config is recommended for backend/language selection; defaults are used if absent.
+    /// Defaults to [`OcrMode::Auto`], which OCRs only pages whose native text fails a
+    /// quality check. Replaces the 1.x `force_ocr`, `force_ocr_pages`, `disable_ocr` and
+    /// `ocr_strategy` switches. Those are still read from config files and other input that the
+    /// Rust core parses; a config object built in another language does not have them, and most
+    /// bindings ignore them without an error. Page selection applies to PDF documents;
+    /// [`OcrMode::Disabled`] applies to every document type.
     #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub force_ocr_pages: Option<Vec<u32>>,
+    pub ocr_mode: OcrMode,
 
-    /// Disable OCR entirely, even for images.
+    /// 1.x switches `ocr_mode` cannot express: ones a stronger switch shadows, or ones that
+    /// contradict each other across layers. Internal state; use [`Self::ocr_mode`].
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(alef, alef(skip))]
+    pub ocr_switches: Option<super::OcrSwitches>,
+
+    /// Whether a PDF whose native text layer is empty or near-empty falls back to OCR
+    /// under [`OcrMode::Auto`] (GH#1752).
     ///
-    /// When `true`, OCR is skipped for all document types. Images return metadata
-    /// only (dimensions, format, EXIF) without text extraction. PDFs use only
-    /// native text extraction without OCR fallback.
+    /// `None` (the default) derives the answer from whether [`Self::ocr`] is set, which is
+    /// exactly the behaviour shipped before this field existed: with an `ocr` block the
+    /// fallback always runs, and without one it runs only when the page's native text is
+    /// *completely* empty (#1338). That carve-out means a scanned page carrying a visible
+    /// page label, Bates number or scanner stamp keeps only that label.
     ///
-    /// Cannot be `true` simultaneously with `force_ocr`.
+    /// `Some(true)` applies the near-empty fallback without requiring an `ocr` block: the
+    /// text-quality gate decides, using [`OcrConfig::default`]'s thresholds when no block is
+    /// present, and an automatic OCR backend must be registered.
+    ///
+    /// `Some(false)` suppresses the fallback even when an `ocr` block is present.
     #[serde(default)]
-    pub disable_ocr: bool,
+    pub ocr_near_empty_fallback: Option<bool>,
+
+    /// Whether [`OcrMode::ScannedPages`] folds the per-page text-quality gate into its
+    /// page selection, on top of the pages scan detection flagged (GH#1752).
+    ///
+    /// `None` (the default) derives the answer from whether [`Self::ocr`] is set, which is
+    /// exactly the behaviour shipped before this field existed. Without an `ocr` block
+    /// `ScannedPages` therefore degrades to detected-scans-only.
+    ///
+    /// `Some(true)` runs the gate without requiring an `ocr` block, using
+    /// [`OcrConfig::default`]'s thresholds; an automatic OCR backend must be registered.
+    ///
+    /// `Some(false)` selects detected scans only even when an `ocr` block is present, which
+    /// is the setting that avoids paying for recognition across a whole mixed document.
+    #[serde(default)]
+    pub ocr_scanned_page_quality_gate: Option<bool>,
+
+    /// Whether images embedded in a container document (DOCX, PPTX, ODT, HTML, ...) are sent
+    /// to OCR (GH#1752).
+    ///
+    /// `None` (the default) derives the answer from whether [`Self::ocr`] is set, which is
+    /// exactly the behaviour shipped before this field existed. `Some(true)` recognises
+    /// picture text without requiring an `ocr` block; `Some(false)` suppresses it even when
+    /// a block is present.
+    ///
+    /// Orthogonal to [`ImageExtractionConfig::run_ocr_on_images`], which still has to be
+    /// `true` (its own default) for embedded-image OCR to run. See
+    /// [`Self::runs_ocr_on_embedded_images`].
+    #[serde(default)]
+    pub ocr_embedded_images: Option<bool>,
 
     /// Text chunking configuration (None = chunking disabled)
     #[serde(default)]
@@ -163,6 +204,12 @@ pub struct ExtractionConfig {
     /// giving slow paths (VLM-based OCR, large scanned documents) enough
     /// headroom to finish. Set to `None` to disable the timeout for trusted
     /// input or long-running workloads.
+    ///
+    /// A PDF that hits the limit while reading pages returns the pages it
+    /// finished with a `timeout` processing warning naming the first unread
+    /// page, and may run up to 10 s past the limit. Otherwise (other formats,
+    /// or a PDF that does not return in time) the extraction fails with a
+    /// timeout error, which also cancels the caller's cancellation token.
     #[serde(default = "ExtractionConfig::default_extraction_timeout")]
     pub extraction_timeout_secs: Option<u64>,
 
@@ -207,11 +254,11 @@ pub struct ExtractionConfig {
     #[serde(default = "ExtractionConfig::default_max_embedded_file_bytes")]
     pub max_embedded_file_bytes: Option<u64>,
 
-    /// Content text format (default: Plain).
+    /// Content text format (default: Markdown).
     ///
     /// Controls the format of the extracted content:
-    /// - `Plain`: Raw extracted text (default)
-    /// - `Markdown`: Markdown formatted output
+    /// - `Plain`: Raw extracted text
+    /// - `Markdown`: Markdown formatted output (default)
     /// - `Djot`: Djot markup format (requires djot feature)
     /// - `Html`: HTML formatted output
     ///
@@ -326,6 +373,18 @@ pub struct ExtractionConfig {
     /// Independent of `result_format` — can be combined with Unified or ElementBased.
     #[serde(default)]
     pub include_document_structure: bool,
+
+    /// Fail extraction when a text-like document cannot be parsed in its own format.
+    ///
+    /// Default `false` (lenient): when structured parsing of YAML, JSON, TOML or XML fails
+    /// (for example a Helm template, which is not YAML until rendered), or when the XML
+    /// entity-length or table-cell security limit trips on a text-like input, the raw content
+    /// is extracted as plain text (truncated to `security_limits.max_content_size`) and the
+    /// reason is reported in `processing_warnings`. When `true`, those cases return the
+    /// original error. Limits aimed at hostile input (archive size, nesting, XML depth) are
+    /// never relaxed by this option.
+    #[serde(default)]
+    pub strict_parse: bool,
 
     /// Hardware acceleration configuration for ONNX Runtime models.
     ///
@@ -455,26 +514,77 @@ pub struct ExtractionConfig {
     #[cfg_attr(feature = "alef-meta", alef(since = "1.0.0"))]
     pub captioning: Option<super::super::captioning::CaptioningConfig>,
 
+    /// Model-backed image-classification configuration. When set, the
+    /// image-classification post-processor runs at the Middle stage and refines
+    /// `ExtractedImage::image_kind` wherever the heuristic cascade was unsure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "alef-meta", alef(since = "2.0.0"))]
+    pub image_classification: Option<super::super::image_classification::ImageClassificationConfig>,
+
     /// Enable QR-code detection in extracted images. When `true`, the QR post-processor
     /// runs at the Middle stage and populates `ExtractedImage::qr_codes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "alef-meta", alef(since = "1.0.0"))]
     pub qr_codes: Option<bool>,
 
+    /// Spreadsheet-specific options (None = use defaults).
+    ///
+    /// `final_view` renders what a reader sees in the saved workbook instead of
+    /// the raw saved cells; see [`SpreadsheetConfig`](super::super::extraction::SpreadsheetConfig).
+    //
+    // Keep this field last: generated bindings build positional constructors in field
+    // order, so inserting a field before it would shift every later argument.
+    #[serde(default)]
+    pub spreadsheet_options: Option<super::types::SpreadsheetConfig>,
+
     /// Cooperative cancellation handle (`None` = no caller-initiated cancellation).
     ///
-    /// Rust callers may supply a [`crate::cancellation::CancellationToken`], retain a
-    /// clone, and call [`crate::cancellation::CancellationToken::cancel`] to request
-    /// that extraction stop at its next cancellation checkpoint. Cancellation is
-    /// cooperative rather than immediate, so latency depends on the extractor and
-    /// operation currently in progress.
-    ///
-    /// Xberg also installs and uses cancellation tokens internally for extraction
-    /// timeouts and REST async jobs. This field remains excluded from serialization
-    /// and Alef-generated language bindings.
+    /// Deprecated for callers: pass the token per call through
+    /// [`ExtractOptions::with_cancel`](crate::cancellation::ExtractOptions::with_cancel). The engine
+    /// still carries the token here inside one call, for per-call tokens and extraction timeouts.
+    /// This field remains excluded from serialization and Alef-generated language bindings.
     #[serde(skip)]
     #[cfg_attr(alef, alef(skip))]
+    #[deprecated(
+        since = "2.0.0",
+        note = "pass the token per call through `ExtractOptions::with_cancel`; the field is removed in 3.0"
+    )]
     pub cancel_token: Option<crate::cancellation::CancellationToken>,
+
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[cfg_attr(alef, alef(skip))]
+    pub pdf_region_ocr_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+
+    /// Work budget shared by every level of a nested archive extraction, installed by the
+    /// outermost archive extractor and inherited through the config each child is
+    /// extracted with, so `security_limits` bound the whole recursion rather than each
+    /// container separately. Internal state, not configuration.
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[cfg_attr(alef, alef(skip))]
+    pub archive_budget: Option<std::sync::Arc<crate::extractors::security::ArchiveBudget>>,
+
+    /// Page allowance of automatic VLM escalation for one document, installed by the PDF and
+    /// image extractors from `ocr.vlm_escalation_max_pages` and inherited through the config each
+    /// OCR pass, retry and layout-region read of the document runs with. Internal state, not
+    /// configuration.
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[cfg_attr(alef, alef(skip))]
+    pub vlm_escalation_budget: Option<std::sync::Arc<crate::extractors::security::VlmEscalationBudget>>,
+
+    /// Rust-only callback run before automatic mixed PDF OCR page rasterization with each page's
+    /// planned width and height in pixels.
+    ///
+    /// Return [`crate::core::config::RenderAdmissionDecision::Skip`] to omit the page from OCR
+    /// rendering, keeping any native text it already has. `None` renders every selected page as
+    /// before. Callers that budget memory can reserve only for pages the hook admits.
+    ///
+    /// Excluded from serialization and generated language bindings.
+    #[serde(skip)]
+    #[cfg_attr(alef, alef(skip))]
+    pub render_admission_hook: Option<super::super::render_admission::RenderAdmissionHook>,
 
     /// Transient source-filename hint for extension-based language detection.
     ///
@@ -537,15 +647,18 @@ impl Default for ExtractionConfig {
             use_cache: true,
             enable_quality_processing: true,
             ocr: None,
-            force_ocr: false,
-            ocr_strategy: OcrStrategy::Auto,
-            force_ocr_pages: None,
-            disable_ocr: false,
+            tessdata_model: None,
+            ocr_mode: OcrMode::Auto,
+            ocr_switches: None,
+            ocr_near_empty_fallback: None,
+            ocr_scanned_page_quality_gate: None,
+            ocr_embedded_images: None,
             chunking: None,
             content_filter: None,
             images: None,
             #[cfg(feature = "pdf")]
             pdf_options: None,
+            spreadsheet_options: None,
             token_reduction: None,
             language_detection: None,
             pages: None,
@@ -566,12 +679,13 @@ impl Default for ExtractionConfig {
             transcription: None,
             use_layout_for_markdown: false,
             result_format: crate::types::ResultFormat::Unified,
-            output_format: OutputFormat::Plain,
+            output_format: OutputFormat::Markdown,
             escape_markdown: true,
             table_anchors: false,
             jupyter_cell_rendering: JupyterCellRendering::Both,
             apply_notebook_cell_tags: true,
             include_document_structure: false,
+            strict_parse: false,
             acceleration: None,
             cache_namespace: None,
             cache_ttl_secs: None,
@@ -591,8 +705,13 @@ impl Default for ExtractionConfig {
             page_classification: None,
             chunk_classification: None,
             captioning: None,
+            image_classification: None,
             qr_codes: None,
             cancel_token: None,
+            pdf_region_ocr_calls: None,
+            archive_budget: None,
+            vlm_escalation_budget: None,
+            render_admission_hook: None,
             source_name: None,
         }
     }
@@ -600,7 +719,10 @@ impl Default for ExtractionConfig {
 
 impl ExtractionConfig {
     /// Resolve layout acceleration, preferring an explicit nested setting.
-    #[cfg(all(feature = "pdf", feature = "layout-detection"))]
+    #[cfg(all(
+        feature = "layout-detection",
+        any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+    ))]
     pub(crate) fn resolved_layout_acceleration(&self) -> Option<&AccelerationConfig> {
         self.layout
             .as_ref()
@@ -611,7 +733,10 @@ impl ExtractionConfig {
     /// Resolve layout configuration with global acceleration as its fallback.
     ///
     /// An explicit layout-specific acceleration setting always takes precedence.
-    #[cfg(all(feature = "pdf", feature = "layout-detection"))]
+    #[cfg(all(
+        feature = "layout-detection",
+        any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+    ))]
     pub(crate) fn resolved_layout_config(
         &self,
     ) -> Option<std::borrow::Cow<'_, super::super::layout::LayoutDetectionConfig>> {
@@ -624,6 +749,61 @@ impl ExtractionConfig {
         let mut resolved = layout.clone();
         resolved.acceleration = acceleration.cloned();
         Some(std::borrow::Cow::Owned(resolved))
+    }
+
+    /// The Tesseract model set OCR in this extraction uses: `ocr.tessdata_model`, else
+    /// [`Self::tessdata_model`], else `fast`.
+    #[must_use]
+    pub fn effective_tessdata_model(&self) -> super::super::ocr::TessdataModel {
+        self.ocr
+            .as_ref()
+            .and_then(|ocr| ocr.tessdata_model)
+            .or(self.tessdata_model)
+            .unwrap_or_default()
+    }
+
+    /// The `ocr` section, or the default one OCR runs with when there is none, with the
+    /// effective Tesseract model set filled in. Every fallback to a default `OcrConfig` goes
+    /// through here so the top-level set reaches automatic and fallback OCR.
+    pub(crate) fn ocr_or_default(&self) -> std::borrow::Cow<'_, OcrConfig> {
+        match self.ocr.as_ref() {
+            Some(ocr) if ocr.tessdata_model.is_some() || self.tessdata_model.is_none() => {
+                std::borrow::Cow::Borrowed(ocr)
+            }
+            ocr => {
+                let mut resolved = ocr.cloned().unwrap_or_default();
+                resolved.tessdata_model = Some(self.effective_tessdata_model());
+                std::borrow::Cow::Owned(resolved)
+            }
+        }
+    }
+
+    /// Copy the top-level Tesseract model set into an `ocr` section that does not name one, so
+    /// code that only receives the `OcrConfig` sees the inherited set. Never creates a section.
+    pub(crate) fn resolve_tessdata_model(&mut self) {
+        let inherited = self.tessdata_model;
+        if let Some(ocr) = self.ocr.as_mut()
+            && ocr.tessdata_model.is_none()
+        {
+            ocr.tessdata_model = inherited;
+        }
+    }
+
+    /// The config an extraction entry point runs with: a copy with the inherited Tesseract model set
+    /// copied into an `ocr` section that names none, or `None` when nothing needs to change. Code
+    /// that receives only `config.ocr` (for example `extraction::image_ocr::pdf_gap`) then sees
+    /// the set. Boxed because the entry points hold it across awaits.
+    pub(crate) fn resolved_for_extraction(&self) -> Option<Box<Self>> {
+        self.has_unresolved_tessdata_model().then(|| {
+            let mut resolved = Box::new(self.clone());
+            resolved.resolve_tessdata_model();
+            resolved
+        })
+    }
+
+    /// Whether [`Self::resolve_tessdata_model`] would change anything.
+    pub(crate) fn has_unresolved_tessdata_model(&self) -> bool {
+        self.tessdata_model.is_some() && self.ocr.as_ref().is_some_and(|ocr| ocr.tessdata_model.is_none())
     }
 
     /// Install an internal cancellation token when a timeout is configured but no
@@ -667,26 +847,25 @@ impl ExtractionConfig {
     ///
     /// let base = ExtractionConfig::default();
     /// let override_config = FileExtractionConfig {
-    ///     force_ocr: Some(true),
+    ///     ocr_mode: Some(xberg::OcrMode::Force),
     ///     ..Default::default()
     /// };
     /// let resolved = base.with_file_overrides(&override_config);
-    /// assert!(resolved.force_ocr);
+    /// assert!(resolved.ocr_mode.forces_all());
     /// ```
     pub(crate) fn with_file_overrides(&self, overrides: &FileExtractionConfig) -> Self {
         let FileExtractionConfig {
             ref mime_detection_policy,
             ref enable_quality_processing,
             ref ocr,
-            ref force_ocr,
-            ref ocr_strategy,
-            ref force_ocr_pages,
-            ref disable_ocr,
+            ref ocr_mode,
+            ref legacy_ocr_switches,
             ref chunking,
             ref content_filter,
             ref images,
             #[cfg(feature = "pdf")]
             ref pdf_options,
+            ref spreadsheet_options,
             ref token_reduction,
             ref language_detection,
             ref pages,
@@ -700,6 +879,7 @@ impl ExtractionConfig {
             ref result_format,
             ref output_format,
             ref include_document_structure,
+            ref strict_parse,
             #[cfg(feature = "layout-types")]
             ref layout,
             #[cfg(feature = "transcription-types")]
@@ -729,19 +909,19 @@ impl ExtractionConfig {
             config.enable_quality_processing = *v;
         }
         if let Some(v) = ocr {
-            config.ocr = Some(v.clone());
+            let mut ocr = v.clone();
+            // ~keep A per-file `ocr` section replaces the base one; an unset set inherits the
+            // base section's instead of falling back to the top-level value.
+            ocr.tessdata_model = ocr
+                .tessdata_model
+                .or_else(|| self.ocr.as_ref().and_then(|base| base.tessdata_model));
+            config.ocr = Some(ocr);
         }
-        if let Some(v) = force_ocr {
-            config.force_ocr = *v;
-        }
-        if let Some(v) = ocr_strategy {
-            config.ocr_strategy = v.clone();
-        }
-        if let Some(v) = force_ocr_pages {
-            config.force_ocr_pages = Some(v.clone());
-        }
-        if let Some(v) = disable_ocr {
-            config.disable_ocr = *v;
+        if let Some(v) = ocr_mode {
+            config.ocr_mode = v.clone();
+            config.ocr_switches = None;
+        } else if let Some(switches) = legacy_ocr_switches {
+            config.set_ocr_switches(switches.overlay_onto(self.ocr_switches()));
         }
         if let Some(v) = chunking {
             config.chunking = Some(v.clone());
@@ -755,6 +935,9 @@ impl ExtractionConfig {
         #[cfg(feature = "pdf")]
         if let Some(v) = pdf_options {
             config.pdf_options = Some(v.clone());
+        }
+        if let Some(v) = spreadsheet_options {
+            config.spreadsheet_options = Some(v.clone());
         }
         if let Some(v) = token_reduction {
             config.token_reduction = Some(v.clone());
@@ -788,6 +971,9 @@ impl ExtractionConfig {
         }
         if let Some(v) = include_document_structure {
             config.include_document_structure = *v;
+        }
+        if let Some(v) = strict_parse {
+            config.strict_parse = *v;
         }
         #[cfg(feature = "layout-types")]
         if let Some(v) = layout {
@@ -838,6 +1024,48 @@ impl ExtractionConfig {
         config
     }
 
+    /// Whether the pipeline reads the tables an extractor attaches to its pages: the result
+    /// carries the pages, a redaction pass counts its findings on them before they are dropped,
+    /// or a custom (user-registered) post-processor may inspect `pages[].tables` before unrequested
+    /// pages are dropped. The built-in post-processors are always registered and never read page
+    /// tables, so only processors registered through the public API count: gating on the whole
+    /// registry would keep every table copy for every run. Otherwise an extractor keeps one copy
+    /// of each table, in the document.
+    #[cfg(any(feature = "excel", feature = "excel-wasm", feature = "office"))]
+    pub(crate) fn needs_page_tables(&self) -> bool {
+        self.page_tables_needed(
+            crate::plugins::registry::get_post_processor_registry()
+                .read()
+                .has_custom(),
+        )
+    }
+
+    #[cfg(any(feature = "excel", feature = "excel-wasm", feature = "office"))]
+    fn page_tables_needed(&self, custom_post_processor: bool) -> bool {
+        self.normalized()
+            .pages
+            .as_ref()
+            .is_some_and(|pages| pages.extract_pages)
+            || self.redaction_runs()
+            || custom_post_processor
+    }
+
+    #[cfg(all(
+        feature = "redaction",
+        any(feature = "excel", feature = "excel-wasm", feature = "office")
+    ))]
+    fn redaction_runs(&self) -> bool {
+        self.redaction.is_some() || crate::text::redaction::external::external_redaction_is_scoped()
+    }
+
+    #[cfg(all(
+        not(feature = "redaction"),
+        any(feature = "excel", feature = "excel-wasm", feature = "office")
+    ))]
+    fn redaction_runs(&self) -> bool {
+        false
+    }
+
     /// Normalize configuration for implicit requirements.
     ///
     /// Currently handles:
@@ -846,6 +1074,8 @@ impl ExtractionConfig {
     ///   Without this, all elements would incorrectly get `page_number=1`.
     /// - Auto-enabling `extract_pages` when chunking is configured, because the chunker
     ///   needs page boundaries to assign correct page numbers to chunks.
+    /// - Auto-enabling `extract_pages` when a PDF option asks for per-page data (the heading
+    ///   hierarchy, vector geometry or plan regions), which is returned on the pages.
     pub(crate) fn normalized(&self) -> std::borrow::Cow<'_, Self> {
         let needs_pages = |cfg: &Self| -> bool {
             match &cfg.pages {
@@ -857,14 +1087,32 @@ impl ExtractionConfig {
         let needs_pages_for_elements =
             self.result_format == crate::types::ResultFormat::ElementBased && needs_pages(self);
         let needs_pages_for_chunking = self.chunking.is_some() && needs_pages(self);
+        let needs_pages_for_pdf_page_data = needs_pages(self) && self.requests_pdf_page_data();
 
-        if needs_pages_for_elements || needs_pages_for_chunking {
+        if needs_pages_for_elements || needs_pages_for_chunking || needs_pages_for_pdf_page_data {
             let mut config = self.clone();
             let page_config = config.pages.get_or_insert_with(super::super::page::PageConfig::default);
             page_config.extract_pages = true;
             return std::borrow::Cow::Owned(config);
         }
         std::borrow::Cow::Borrowed(self)
+    }
+
+    /// Whether a PDF option asks for data that is returned on `PageContent`: the heading
+    /// hierarchy, vector geometry or plan regions. Each of them already turns on per-page
+    /// tracking in the PDF extractor, so the pages that carry it must be returned.
+    #[cfg(feature = "pdf")]
+    fn requests_pdf_page_data(&self) -> bool {
+        self.pdf_options.as_ref().is_some_and(|options| {
+            options.hierarchy.as_ref().is_some_and(|hierarchy| hierarchy.enabled)
+                || options.extract_vector_geometry
+                || options.plan_regions.as_ref().is_some_and(|regions| regions.enabled)
+        })
+    }
+
+    #[cfg(not(feature = "pdf"))]
+    fn requests_pdf_page_data(&self) -> bool {
+        false
     }
 
     fn validate_nested_llm_configs(&self, validate: fn(&LlmConfig) -> crate::Result<()>) -> crate::Result<()> {
@@ -926,6 +1174,10 @@ impl ExtractionConfig {
                 self.chunk_classification.as_ref().map(|config| &config.llm),
             ),
             ("captioning.llm", self.captioning.as_ref().map(|config| &config.llm)),
+            (
+                "image_classification.llm",
+                self.image_classification.as_ref().map(|config| &config.llm),
+            ),
         ];
         for (path, llm) in configs {
             if let Some(llm) = llm {
@@ -940,22 +1192,26 @@ impl ExtractionConfig {
     /// Checks:
     /// - `ocr`: backend name, VLM backend/model requirements, language codes, and the
     ///   `vlm_fallback` quality threshold.
-    /// - `chunking`: `max_characters` is non-zero and `overlap` is smaller than it.
+    /// - `chunking`: `max_size` is non-zero and `overlap` is smaller than it.
     ///   `topic_threshold`, when set, is a finite `[0.0, 1.0]` value.
     /// - `token_reduction`: `mode` is one of the recognized reduction levels.
     /// - `images`: `target_dpi`, `min_dpi`, and `max_dpi` are all positive and within the
-    ///   supported range.
+    ///   supported range; `max_image_dimension` and `text_layer_max_image_dimension`, when set,
+    ///   are greater than zero.
     /// - `language_detection`: `min_confidence` is a `[0.0, 1.0]` value.
     /// - `csv`: `delimiter`, when set, is exactly one ASCII character.
     /// - `keywords`: the n-gram range contains positive, ordered bounds and `min_score` is a
     ///   finite `[0.0, 1.0]` value.
-    /// - `layout`: `confidence_threshold`, when set, is a finite `[0.0, 1.0]` value.
-    /// - `redaction`: custom terms are non-empty and custom patterns compile.
+    /// - `layout`: `confidence_threshold`, when set, is a finite `[0.0, 1.0]` value, and the
+    ///   selected `model` can run in this build (PP-DocLayout-V3 needs `layout-detection`).
+    /// - `redaction`: custom terms, patterns, and external findings are valid.
     /// - `pdf_options`: hierarchy cluster counts and margin fractions are in their supported ranges.
     /// - every nested LLM config: sampling ranges and target-specific authentication support.
     ///
-    /// Called automatically when a config is loaded from a file, built from a JSON override,
-    /// or passed to the public `extract` and `extract_batch` entry points. Call this method
+    /// Called automatically when a config is loaded from a file or built from a JSON override,
+    /// and by every `Engine` extraction entry point (`extract`, `extract_batch` and their
+    /// variants), including the free functions, the API server and the CLI. Per-input
+    /// `FileExtractionConfig` overrides are checked separately by the engine. Call this method
     /// explicitly before passing a typed config to lower-level processing APIs.
     ///
     /// # Errors
@@ -970,14 +1226,26 @@ impl ExtractionConfig {
         if let Some(ref ocr) = self.ocr {
             ocr.validate()?;
         }
-        self.ocr_strategy.validate()?;
+        self.ocr_mode.validate()?;
+        self.requested_strategy_mode().validate()?;
 
         #[cfg(feature = "pdf")]
         if let Some(ref pdf_options) = self.pdf_options {
             pdf_options.validate()?;
         }
 
+        if let Some(ref pages) = self.pages {
+            pages.validate()?;
+        }
+
         self.validate_nested_llm_configs(LlmConfig::validate)?;
+
+        if let Some(ref image_classification) = self.image_classification {
+            validate_unit_interval(
+                "image_classification.classify_below_confidence",
+                image_classification.classify_below_confidence,
+            )?;
+        }
 
         #[cfg(any(feature = "keywords-yake", feature = "keywords-rake"))]
         if let Some(ref keywords) = self.keywords {
@@ -990,11 +1258,11 @@ impl ExtractionConfig {
             }
 
             // Only meaningful when the raw fields are the ones that will be used. A `preset`
-            // replaces both `max_characters` and `overlap` in `ChunkingConfig::resolve_preset`,
+            // replaces both `max_size` and `overlap` in `ChunkingConfig::resolve_preset`,
             // and both fields carry serde defaults, so validating them alongside a preset would
             // reject a config on values the preset discards before anything reads them. ~keep
             if chunking.preset.is_none() {
-                validate_chunking_params(chunking.max_characters, chunking.overlap)?;
+                validate_chunking_params(chunking.max_size, chunking.overlap)?;
             }
         }
 
@@ -1003,9 +1271,24 @@ impl ExtractionConfig {
         }
 
         if let Some(ref images) = self.images {
-            validate_dpi(images.target_dpi)?;
-            validate_dpi(images.min_dpi)?;
-            validate_dpi(images.max_dpi)?;
+            for dpi in [images.target_dpi, images.min_dpi, images.max_dpi]
+                .into_iter()
+                .flatten()
+            {
+                validate_dpi(dpi)?;
+            }
+            if let Some(dimension) = images.max_image_dimension
+                && dimension <= 0
+            {
+                return Err(crate::XbergError::validation(
+                    "images.max_image_dimension must be greater than zero",
+                ));
+            }
+            if images.text_layer_max_image_dimension == Some(0) {
+                return Err(crate::XbergError::validation(
+                    "images.text_layer_max_image_dimension must be greater than zero",
+                ));
+            }
         }
 
         if let Some(ref language_detection) = self.language_detection {
@@ -1017,6 +1300,25 @@ impl ExtractionConfig {
             && let Some(confidence_threshold) = layout.confidence_threshold
         {
             validate_unit_interval("layout.confidence_threshold", confidence_threshold)?;
+        }
+
+        #[cfg(feature = "layout-types")]
+        if let Some(ref layout) = self.layout {
+            layout.validate_backend()?;
+        }
+
+        // Layout detection produces headings, lists and table structure, and plaintext rendering
+        // discards all of it. Reject the combination up front instead of paying for layout work
+        // whose result cannot reach the output.
+        #[cfg(feature = "layout-types")]
+        if self.layout.is_some() && self.output_format == OutputFormat::Plain {
+            return Err(crate::XbergError::Validation {
+                message: "layout detection cannot produce plaintext output: plaintext discards the \
+                          headings, lists and tables layout detection produces. Use markdown or json \
+                          output, or remove `layout`."
+                    .to_string(),
+                source: None,
+            });
         }
 
         if let Some(ref redaction) = self.redaction {
@@ -1032,14 +1334,24 @@ impl ExtractionConfig {
         Ok(())
     }
 
-    /// Returns the effective disable-OCR value, accounting for both the top-level
-    /// `disable_ocr` flag and the `ocr.enabled` shorthand on [`OcrConfig`].
+    /// Prevent an input's PDF page limit from reaching PDFs embedded in a different input format.
+    pub(crate) fn without_pdf_limit_for_other_formats(&self, mime: &str) -> Option<Box<Self>> {
+        if mime == "application/pdf" || self.cancel_token.as_ref()?.pdf_page_limit.is_none() {
+            return None;
+        }
+        let mut config = Box::new(self.clone());
+        config.cancel_token.as_mut()?.pdf_page_limit = None;
+        Some(config)
+    }
+
+    /// Returns the effective disable-OCR value, accounting for both
+    /// [`OcrMode::Disabled`] and the `ocr.enabled` shorthand on [`OcrConfig`].
     ///
     /// Setting `ocr.enabled = false` in configuration is treated as equivalent to
-    /// `disable_ocr = true`. This method is the single source of truth for whether
+    /// [`OcrMode::Disabled`]. This method is the single source of truth for whether
     /// OCR should be skipped.
     pub(crate) fn effective_disable_ocr(&self) -> bool {
-        self.disable_ocr || self.ocr.as_ref().is_some_and(|o| !o.enabled)
+        self.ocr_mode.is_disabled() || self.ocr.as_ref().is_some_and(|o| !o.enabled)
     }
 
     /// Check if image processing is needed by examining OCR and image extraction settings.
@@ -1053,14 +1365,72 @@ impl ExtractionConfig {
     /// For text-only extractions (no OCR, no image extraction), skipping image
     /// decompression can improve CPU utilization by 5-10% by avoiding wasteful
     /// image I/O and processing when results won't be used.
-    /// Returns `true` when image binary data should be extracted.
+    /// Returns `true` when a CONTAINER document (DOCX, PPT, PPTX, HTML, ...) needs
+    /// to read an embedded image's binary data out of its archive or source.
     ///
-    /// True when `config.images.extract_images` is set, captioning is configured, or QR-code
-    /// detection is enabled. Captioning and QR-code detection both require image bytes
-    /// regardless of whether the caller also requested image extraction.
+    /// True when `config.images.extract_images` is set, captioning or model-backed image
+    /// classification is configured, QR-code detection is enabled, or embedded images get
+    /// OCR'd. All five consume the bytes: captioning, image classification and QR-code
+    /// detection regardless of whether the caller also requested
+    /// image extraction, and embedded-image OCR because the OCR path reads the same bytes
+    /// the container would otherwise skip (GH#1662): before the OCR disjunct existed, a
+    /// container asked this question, was told no, and attached an image with an empty
+    /// buffer, which OCR then ran on and reported `Could not determine image format`.
+    ///
+    /// This governs whether a CONTAINER reads bytes it does not otherwise have. A
+    /// standalone image extractor already holds the whole file's bytes regardless of this
+    /// answer, so it must not use this method to decide whether to put its OWN bytes in the
+    /// result's `images` array; that is [`wants_own_bytes_in_result`](Self::wants_own_bytes_in_result).
     pub fn needs_image_data(&self) -> bool {
         self.images.as_ref().is_some_and(|i| i.extract_images)
+            || self.runs_ocr_on_embedded_images()
             || self.captioning.is_some()
+            || self.image_classification.is_some()
+            || self.qr_codes == Some(true)
+    }
+
+    /// Whether embedded images get OCR'd.
+    ///
+    /// This is THE condition -- `core/pipeline/mod.rs` and
+    /// `extraction::image_ocr::process_images_with_ocr` both call this method rather than
+    /// re-deriving it, because when two copies of it drifted apart a container extractor
+    /// asked `needs_image_data` and was told no, so it attached an image with an empty
+    /// buffer, and the OCR path then ran on those zero bytes and reported `Could not
+    /// determine image format` (GH#1662). A re-derived copy anywhere reopens that defect;
+    /// `embedded_image_ocr_gate_has_no_second_copy` in `core/pipeline/tests.rs` fails if
+    /// one appears. ~keep
+    ///
+    /// [`Self::ocr_embedded_images`] is the caller's explicit answer to the OCR half;
+    /// `None` derives it from whether an `ocr` block is present, which is what this
+    /// condition was before GH#1752 gave the behaviour a setting of its own.
+    ///
+    /// [`OcrMode::Disabled`] still wins regardless: it is documented as skipping OCR "for all
+    /// document types", and `ocr_embedded_images` (like the plain presence of an `ocr`
+    /// block before it) is an AUTOMATIC trigger, not an explicit request like [`OcrMode::Force`] --
+    /// see [`Self::effective_disable_ocr`]'s callers elsewhere (`needs_image_processing`,
+    /// `extractors/image.rs`, `engine/extract_impl.rs`) for the same precedent.
+    pub fn runs_ocr_on_embedded_images(&self) -> bool {
+        !self.effective_disable_ocr()
+            && self.ocr_embedded_images.unwrap_or(self.ocr.is_some())
+            && self.images.as_ref().map(|i| i.run_ocr_on_images).unwrap_or(true)
+    }
+
+    /// Returns `true` when a standalone image extraction (the whole input document IS
+    /// the image, not a container's embedded picture) should attach its own already-read
+    /// bytes to the result's `images` array.
+    ///
+    /// Deliberately narrower than [`needs_image_data`](Self::needs_image_data): a standalone
+    /// image's content is read in full before this question is ever asked, whether or not OCR
+    /// runs, so OCR being configured is not by itself a reason to echo those bytes back in the
+    /// public output. Using `needs_image_data` here (as `needs_image_data`'s own OCR disjunct
+    /// briefly did) would silently start returning every OCR'd standalone image's raw bytes in
+    /// `images`, a public output contract change with nothing asking for it. Same three
+    /// conditions as before that disjunct existed: explicit image extraction, captioning, or
+    /// QR-code detection, plus model-backed image classification, which reads the same bytes.
+    pub fn wants_own_bytes_in_result(&self) -> bool {
+        self.images.as_ref().is_some_and(|i| i.extract_images)
+            || self.captioning.is_some()
+            || self.image_classification.is_some()
             || self.qr_codes == Some(true)
     }
 
@@ -1072,7 +1442,7 @@ impl ExtractionConfig {
     /// image decompression can improve CPU utilization by 5-10% by avoiding wasteful
     /// image I/O and processing when results won't be used.
     pub fn needs_image_processing(&self) -> bool {
-        let ocr_enabled = !self.effective_disable_ocr() && (self.ocr.is_some() || self.force_ocr);
+        let ocr_enabled = !self.effective_disable_ocr() && (self.ocr.is_some() || self.ocr_mode.forces_all());
 
         #[cfg(feature = "layout-detection")]
         let layout_enabled = self.layout.is_some();
@@ -1107,35 +1477,256 @@ fn validate_nested_llm(
     })
 }
 
-fn default_true() -> bool {
+pub(super) fn default_true() -> bool {
     true
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::ocr::TessdataModel;
+
+    fn pages_requested(config: &ExtractionConfig) -> bool {
+        config
+            .normalized()
+            .pages
+            .as_ref()
+            .is_some_and(|pages| pages.extract_pages)
+    }
+
+    #[test]
+    #[cfg(any(feature = "excel", feature = "excel-wasm", feature = "office"))]
+    fn page_tables_are_kept_for_a_custom_post_processor_only() {
+        let config = ExtractionConfig::default();
+        assert!(
+            !config.page_tables_needed(false),
+            "built-ins only: one copy of each table"
+        );
+        assert!(
+            config.page_tables_needed(true),
+            "a custom post-processor sees pages[].tables"
+        );
+    }
+
+    #[test]
+    fn pages_are_requested_only_by_the_flag_or_an_option_that_needs_them() {
+        assert!(!pages_requested(&ExtractionConfig::default()));
+        assert!(pages_requested(&ExtractionConfig {
+            pages: Some(crate::core::config::PageConfig {
+                extract_pages: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        assert!(pages_requested(&ExtractionConfig {
+            chunking: Some(Default::default()),
+            ..Default::default()
+        }));
+        assert!(pages_requested(&ExtractionConfig {
+            result_format: crate::types::ResultFormat::ElementBased,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn pdf_hierarchy_and_geometry_request_the_pages_that_carry_them() {
+        use crate::core::config::{HierarchyConfig, PdfConfig};
+
+        let with_options = |options: PdfConfig| ExtractionConfig {
+            pdf_options: Some(options),
+            ..Default::default()
+        };
+        assert!(pages_requested(&with_options(PdfConfig {
+            hierarchy: Some(HierarchyConfig::default()),
+            ..Default::default()
+        })));
+        assert!(pages_requested(&with_options(PdfConfig {
+            extract_vector_geometry: true,
+            ..Default::default()
+        })));
+        assert!(!pages_requested(&with_options(PdfConfig {
+            hierarchy: Some(HierarchyConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        assert!(!pages_requested(&with_options(PdfConfig::default())));
+    }
+
+    #[test]
+    fn the_top_level_model_set_reaches_ocr_without_creating_a_section() {
+        let config = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ..Default::default()
+        };
+
+        assert!(config.ocr.is_none());
+        assert_eq!(config.effective_tessdata_model(), TessdataModel::Best);
+        assert_eq!(config.ocr_or_default().tessdata_model, Some(TessdataModel::Best));
+        assert!(!config.has_unresolved_tessdata_model());
+        assert_eq!(
+            ExtractionConfig::default().effective_tessdata_model(),
+            TessdataModel::Fast
+        );
+    }
+
+    #[test]
+    fn an_ocr_section_inherits_the_top_level_set_unless_it_names_one() {
+        let mut config = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ocr: Some(OcrConfig::default()),
+            ..Default::default()
+        };
+        assert!(config.has_unresolved_tessdata_model());
+        config.resolve_tessdata_model();
+        assert_eq!(config.ocr.as_ref().unwrap().tessdata_model, Some(TessdataModel::Best));
+
+        let own = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ocr: Some(OcrConfig {
+                tessdata_model: Some(TessdataModel::Fast),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(own.effective_tessdata_model(), TessdataModel::Fast);
+        assert!(matches!(own.ocr_or_default(), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn entry_resolution_fills_only_an_ocr_section_without_a_set() {
+        let no_section = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ..Default::default()
+        };
+        assert!(no_section.resolved_for_extraction().is_none(), "no section is created");
+        assert_eq!(no_section.effective_tessdata_model(), TessdataModel::Best);
+
+        let unset = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ocr: Some(OcrConfig::default()),
+            ..Default::default()
+        };
+        let resolved = unset.resolved_for_extraction().expect("the section inherits");
+        // Read exactly as `pdf_gap` reads it before `build_pending_ocr_tasks`.
+        let ocr = resolved.ocr.as_ref().expect("eligible explicit OCR configuration");
+        assert_eq!(ocr.tessdata_model, Some(TessdataModel::Best));
+        assert_eq!(ocr.effective_tessdata_model(), TessdataModel::Best);
+
+        let own = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ocr: Some(OcrConfig {
+                tessdata_model: Some(TessdataModel::Fast),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(own.resolved_for_extraction().is_none(), "a section's own set is kept");
+        assert_eq!(own.effective_tessdata_model(), TessdataModel::Fast);
+        assert!(ExtractionConfig::default().resolved_for_extraction().is_none());
+    }
+
+    #[test]
+    fn a_per_file_ocr_section_inherits_the_base_model_set() {
+        let file = FileExtractionConfig {
+            ocr: Some(OcrConfig {
+                language: vec!["deu".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let base_section = ExtractionConfig {
+            ocr: Some(OcrConfig {
+                tessdata_model: Some(TessdataModel::Best),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let base_top_level = ExtractionConfig {
+            tessdata_model: Some(TessdataModel::Best),
+            ..Default::default()
+        };
+        let own = FileExtractionConfig {
+            ocr: Some(OcrConfig {
+                tessdata_model: Some(TessdataModel::Fast),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            base_section.with_file_overrides(&file).effective_tessdata_model(),
+            TessdataModel::Best
+        );
+        assert_eq!(
+            base_top_level.with_file_overrides(&file).effective_tessdata_model(),
+            TessdataModel::Best
+        );
+        assert_eq!(
+            base_section.with_file_overrides(&own).effective_tessdata_model(),
+            TessdataModel::Fast
+        );
+    }
+
+    #[cfg(all(feature = "layout-types", not(feature = "layout-detection")))]
+    #[test]
+    fn pp_doclayout_v3_selection_is_rejected_without_the_ort_engine() {
+        use crate::core::config::layout::{LayoutDetectionConfig, LayoutDetectionModel};
+
+        let config = ExtractionConfig {
+            layout: Some(LayoutDetectionConfig {
+                model: LayoutDetectionModel::PpDocLayoutV3,
+                ..LayoutDetectionConfig::default()
+            }),
+            ..ExtractionConfig::default()
+        };
+        let error = config
+            .validate()
+            .expect_err("V3 must not silently fall back to RT-DETR");
+        assert!(error.to_string().contains("pp_doc_layout_v3"), "{error}");
+
+        let v4_config = ExtractionConfig {
+            layout: Some(LayoutDetectionConfig {
+                model: LayoutDetectionModel::PpDocLayoutV4,
+                ..LayoutDetectionConfig::default()
+            }),
+            ..ExtractionConfig::default()
+        };
+        let error = v4_config
+            .validate()
+            .expect_err("V4 must not silently fall back to RT-DETR");
+        assert!(error.to_string().contains("pp_doc_layout_v4"), "{error}");
+
+        let default_layout = ExtractionConfig {
+            layout: Some(LayoutDetectionConfig::default()),
+            ..ExtractionConfig::default()
+        };
+        default_layout.validate().expect("RT-DETR stays valid on tract builds");
+    }
+
     /// Polyglot bindings serialize a zero-valued mirror struct with every field
-    /// present, so `ocr_strategy` arrives as an explicit `null`. `#[serde(default)]`
+    /// present, so `ocr_mode` arrives as an explicit `null`. `#[serde(default)]`
     /// only covers a *missing* key; an internally-tagged enum rejects `null`.
     /// Caught by the Go e2e suite: "invalid type: null, expected internally tagged
-    /// enum OcrStrategy".
+    /// enum OcrMode".
     #[test]
-    fn ocr_strategy_accepts_an_explicit_null() {
-        let config: ExtractionConfig =
-            serde_json::from_str(r#"{"ocr_strategy": null}"#).expect("null must deserialize");
-        assert_eq!(config.ocr_strategy, OcrStrategy::Auto);
+    fn ocr_mode_accepts_an_explicit_null() {
+        let config: ExtractionConfig = serde_json::from_str(r#"{"ocr_mode": null}"#).expect("null must deserialize");
+        assert_eq!(config.ocr_mode, OcrMode::Auto);
     }
 
     #[test]
-    fn ocr_strategy_accepts_a_missing_key() {
+    fn ocr_mode_accepts_a_missing_key() {
         let config: ExtractionConfig = serde_json::from_str("{}").expect("missing key must deserialize");
-        assert_eq!(config.ocr_strategy, OcrStrategy::Auto);
+        assert_eq!(config.ocr_mode, OcrMode::Auto);
     }
 
     #[test]
-    fn ocr_strategy_round_trips_its_payload_variant() {
-        let json = r#"{"ocr_strategy": {"mode": "scanned_pages", "min_confidence": 0.7}}"#;
+    fn ocr_mode_round_trips_its_payload_variant() {
+        let json = r#"{"ocr_mode": {"mode": "scanned_pages", "min_confidence": 0.7}}"#;
         let config: ExtractionConfig = serde_json::from_str(json).expect("payload variant must deserialize");
-        assert_eq!(config.ocr_strategy, OcrStrategy::ScannedPages { min_confidence: 0.7 });
+        assert_eq!(config.ocr_mode, OcrMode::ScannedPages { min_confidence: 0.7 });
     }
 
     /// Regression test for task #709: without an internal fallback token, the
@@ -1177,6 +1768,35 @@ mod tests {
             "ensure_cancel_token must keep the SAME token (a clone of the same Arc), not \
              install an unrelated one that never observes the caller's cancel() call"
         );
+    }
+
+    /// The per-input PDF page limit travels on the token, so installing or keeping a token
+    /// for a timeout must not drop it.
+    #[test]
+    fn ensure_cancel_token_keeps_the_pdf_page_limit_of_a_supplied_token() {
+        let mut token = crate::cancellation::CancellationToken::new();
+        token.pdf_page_limit = Some(2);
+        let mut config = ExtractionConfig {
+            extraction_timeout_secs: Some(30),
+            cancel_token: Some(token),
+            ..Default::default()
+        };
+        config.ensure_cancel_token();
+        assert_eq!(config.cancel_token.as_ref().and_then(|t| t.pdf_page_limit), Some(2));
+    }
+
+    #[test]
+    fn without_pdf_limit_for_other_formats_clears_only_for_non_pdf() {
+        let mut token = crate::cancellation::CancellationToken::new();
+        token.pdf_page_limit = Some(2);
+        let config = ExtractionConfig {
+            cancel_token: Some(token),
+            ..Default::default()
+        };
+        assert!(config.without_pdf_limit_for_other_formats("application/pdf").is_none());
+        let scoped = config.without_pdf_limit_for_other_formats("application/zip").unwrap();
+        assert_eq!(scoped.cancel_token.as_ref().and_then(|t| t.pdf_page_limit), None);
+        assert_eq!(config.cancel_token.as_ref().and_then(|t| t.pdf_page_limit), Some(2));
     }
 
     /// Without a configured timeout, no internal timeout path needs an automatically
@@ -1413,6 +2033,36 @@ mod tests {
         }
     }
 
+    /// Plaintext rendering cannot carry headings, lists or tables, so a layout run would be
+    /// discarded work. The combination is rejected before extraction starts.
+    #[cfg(feature = "layout-types")]
+    #[test]
+    fn should_reject_layout_with_plaintext_output() {
+        let config = ExtractionConfig {
+            layout: Some(crate::core::config::LayoutDetectionConfig::default()),
+            output_format: OutputFormat::Plain,
+            ..Default::default()
+        };
+
+        let error = config
+            .validate()
+            .expect_err("plaintext cannot carry the structure layout detection produces");
+        assert!(error.to_string().contains("plaintext"), "unexpected message: {error}");
+        assert!(error.to_string().contains("layout"), "unexpected message: {error}");
+    }
+
+    #[cfg(feature = "layout-types")]
+    #[test]
+    fn should_accept_layout_with_markdown_output() {
+        let config = ExtractionConfig {
+            layout: Some(crate::core::config::LayoutDetectionConfig::default()),
+            output_format: OutputFormat::Markdown,
+            ..Default::default()
+        };
+
+        config.validate().expect("markdown keeps the layout structure");
+    }
+
     #[test]
     fn should_reject_invalid_nested_redaction_pattern() {
         let config = ExtractionConfig {
@@ -1517,7 +2167,7 @@ mod tests {
     #[test]
     fn test_effective_disable_ocr_from_top_level_flag() {
         let config = ExtractionConfig {
-            disable_ocr: true,
+            ocr_mode: crate::OcrMode::Disabled,
             ..Default::default()
         };
         assert!(config.effective_disable_ocr());
@@ -1571,6 +2221,17 @@ mod tests {
         let json = r#"{"ocr": {"backend": "tesseract"}}"#;
         let config: ExtractionConfig = serde_json::from_str(json).unwrap();
         assert!(!config.effective_disable_ocr(), "OCR should be enabled by default");
+    }
+
+    #[test]
+    fn output_format_defaults_to_markdown() {
+        assert_eq!(
+            ExtractionConfig::default().output_format,
+            OutputFormat::Markdown,
+            "the v2 default output format is Markdown"
+        );
+        let parsed: ExtractionConfig = serde_json::from_str("{}").expect("an empty config must deserialize");
+        assert_eq!(parsed.output_format, OutputFormat::Markdown);
     }
 
     #[cfg(feature = "layout-detection")]
@@ -1651,6 +2312,38 @@ mod tests {
         );
     }
 
+    /// Embedded-image OCR reads the image bytes, so a configuration that runs it
+    /// has to report that it needs them. A container extractor asks this question
+    /// to decide whether to read the image out of its archive; when the answer was
+    /// no, the image still reached the OCR path, with an empty buffer (GH#1662).
+    #[test]
+    fn a_config_that_ocrs_embedded_images_needs_the_image_data() {
+        let config = ExtractionConfig {
+            ocr: Some(OcrConfig::default()),
+            ..Default::default()
+        };
+        assert!(
+            config.needs_image_data(),
+            "OCR of embedded images consumes the bytes, so they must be read"
+        );
+    }
+
+    /// Turning embedded-image OCR off leaves the answer where it was, so a
+    /// text-only extraction still skips reading images out of the container.
+    #[test]
+    fn a_config_that_does_not_ocr_embedded_images_still_skips_the_data() {
+        let config = ExtractionConfig {
+            ocr: Some(OcrConfig::default()),
+            images: Some(ImageExtractionConfig {
+                extract_images: false,
+                run_ocr_on_images: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!config.needs_image_data());
+    }
+
     #[test]
     fn test_needs_image_data_includes_qr_codes() {
         let config = ExtractionConfig {
@@ -1701,6 +2394,7 @@ mod tests {
                 llm,
                 prompt: Some("caption".to_string()),
                 min_image_area: 42,
+                alt_text: Default::default(),
             }),
             qr_codes: Some(true),
             ..Default::default()
@@ -1763,6 +2457,53 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_nonpositive_image_dimension_bounds() {
+        for (images, field) in [
+            (
+                ImageExtractionConfig {
+                    max_image_dimension: Some(0),
+                    ..Default::default()
+                },
+                "max_image_dimension",
+            ),
+            (
+                ImageExtractionConfig {
+                    max_image_dimension: Some(-1),
+                    ..Default::default()
+                },
+                "max_image_dimension",
+            ),
+            (
+                ImageExtractionConfig {
+                    text_layer_max_image_dimension: Some(0),
+                    ..Default::default()
+                },
+                "text_layer_max_image_dimension",
+            ),
+        ] {
+            let config = ExtractionConfig {
+                images: Some(images),
+                ..Default::default()
+            };
+            let error = config.validate().expect_err("non-positive dimension must be rejected");
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_positive_image_dimension_bounds() {
+        let config = ExtractionConfig {
+            images: Some(ImageExtractionConfig {
+                max_image_dimension: Some(4096),
+                text_layer_max_image_dimension: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.validate().expect("positive dimension bounds must pass");
+    }
+
+    #[test]
     fn validate_rejects_an_empty_csv_delimiter_with_a_helpful_message() {
         let config = ExtractionConfig {
             csv: Some(crate::core::config::CsvConfig {
@@ -1776,6 +2517,226 @@ mod tests {
             err.to_string(),
             "Validation error: Invalid CSV delimiter ''. Must be exactly one ASCII character (e.g. ',', ';', '\\t', '|')."
         );
+    }
+
+    /// GH#1752. The load-bearing property of all three new settings: leaving one unset must
+    /// reproduce the derived answer bit-for-bit, for every shape of `ocr` block. Written as a
+    /// comparison against the pre-#1752 expression rather than against hard-coded booleans so
+    /// it fails if the *derivation* drifts, not merely if a literal was mistyped.
+    #[test]
+    fn ocr_behaviour_settings_left_unset_reproduce_the_derived_answer() {
+        for ocr in [None, Some(OcrConfig::default())] {
+            for images in [
+                None,
+                Some(ImageExtractionConfig::default()),
+                Some(ImageExtractionConfig {
+                    run_ocr_on_images: false,
+                    ..Default::default()
+                }),
+            ] {
+                let config = ExtractionConfig {
+                    ocr: ocr.clone(),
+                    images: images.clone(),
+                    ..Default::default()
+                };
+
+                assert_eq!(
+                    config.ocr_near_empty_fallback, None,
+                    "ocr_near_empty_fallback must default to None"
+                );
+                assert_eq!(
+                    config.ocr_scanned_page_quality_gate, None,
+                    "ocr_scanned_page_quality_gate must default to None"
+                );
+                assert_eq!(
+                    config.ocr_embedded_images, None,
+                    "ocr_embedded_images must default to None"
+                );
+
+                let pre_1752 =
+                    config.ocr.is_some() && config.images.as_ref().map(|i| i.run_ocr_on_images).unwrap_or(true);
+                assert_eq!(
+                    config.runs_ocr_on_embedded_images(),
+                    pre_1752,
+                    "with ocr_embedded_images unset the answer must stay `ocr.is_some() && run_ocr_on_images`, \
+                     for ocr={:?} images={:?}",
+                    config.ocr.is_some(),
+                    config.images.as_ref().map(|i| i.run_ocr_on_images),
+                );
+            }
+        }
+    }
+
+    /// `Some(_)` decides the OCR half outright, in both directions, and neither direction can
+    /// override `run_ocr_on_images: false` -- the two settings are orthogonal, not a fallback
+    /// chain.
+    #[test]
+    fn ocr_embedded_images_overrides_the_presence_of_an_ocr_block_in_both_directions() {
+        let on_without_block = ExtractionConfig {
+            ocr: None,
+            ocr_embedded_images: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            on_without_block.runs_ocr_on_embedded_images(),
+            "Some(true) must recognise picture text with no `ocr` block"
+        );
+        assert!(
+            on_without_block.needs_image_data(),
+            "and the container must therefore still read the bytes (GH#1662)"
+        );
+
+        let off_with_block = ExtractionConfig {
+            ocr: Some(OcrConfig::default()),
+            ocr_embedded_images: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            !off_with_block.runs_ocr_on_embedded_images(),
+            "Some(false) must suppress embedded-image OCR even with an `ocr` block"
+        );
+        assert!(
+            !off_with_block.needs_image_data(),
+            "and nothing else is asking for the bytes, so they must not be read"
+        );
+
+        let on_but_images_opted_out = ExtractionConfig {
+            ocr: None,
+            ocr_embedded_images: Some(true),
+            images: Some(ImageExtractionConfig {
+                run_ocr_on_images: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !on_but_images_opted_out.runs_ocr_on_embedded_images(),
+            "`images.run_ocr_on_images: false` still wins: the two settings are independent"
+        );
+    }
+
+    /// `disable_ocr: true` is documented as skipping OCR "for all document types" and must
+    /// win over `ocr_embedded_images: Some(true)`, the same way it already wins over a plain
+    /// `ocr` block elsewhere (`needs_image_processing`'s `ocr_enabled`, `extractors/image.rs`,
+    /// `engine/extract_impl.rs`).
+    #[test]
+    fn disable_ocr_suppresses_embedded_image_ocr_even_when_opted_in() {
+        let config = ExtractionConfig {
+            ocr: None,
+            ocr_embedded_images: Some(true),
+            ocr_mode: crate::OcrMode::Disabled,
+            ..Default::default()
+        };
+        assert!(
+            !config.runs_ocr_on_embedded_images(),
+            "disable_ocr must suppress embedded-image OCR even when explicitly opted in"
+        );
+        assert!(
+            !config.needs_image_data(),
+            "and the container must not pay for reading bytes only embedded-image OCR wanted"
+        );
+    }
+
+    #[test]
+    fn classify_below_confidence_outside_the_unit_interval_is_rejected() {
+        let build = |threshold: f32| ExtractionConfig {
+            image_classification: Some(crate::core::config::ImageClassificationConfig {
+                llm: crate::core::config::LlmConfig {
+                    model: "openai/gpt-4o-mini".to_string(),
+                    ..Default::default()
+                },
+                labels: crate::core::config::ImageClassificationConfig::default_labels(),
+                prompt: None,
+                min_image_area: 1_000,
+                classify_below_confidence: threshold,
+            }),
+            ..Default::default()
+        };
+
+        for valid in [0.0, 0.7, 1.0] {
+            assert!(
+                build(valid).validate().is_ok(),
+                "{valid} is a valid confidence threshold"
+            );
+        }
+
+        // A percentage-style mistake must be caught before any image reaches a provider.
+        let error = build(70.0)
+            .validate()
+            .expect_err("70 is not a confidence in [0.0, 1.0]");
+        assert!(
+            error
+                .to_string()
+                .contains("image_classification.classify_below_confidence"),
+            "the error names the offending field: {error}"
+        );
+        assert!(
+            build(f32::NAN).validate().is_err(),
+            "a non-finite threshold is rejected"
+        );
+    }
+
+    #[test]
+    fn image_classification_requests_image_bytes_and_keeps_them_in_the_result() {
+        let config = ExtractionConfig {
+            image_classification: Some(crate::core::config::ImageClassificationConfig {
+                llm: crate::core::config::LlmConfig {
+                    model: "openai/gpt-4o-mini".to_string(),
+                    ..Default::default()
+                },
+                labels: crate::core::config::ImageClassificationConfig::default_labels(),
+                prompt: None,
+                min_image_area: 1_000,
+                classify_below_confidence: 0.7,
+            }),
+            ..Default::default()
+        };
+        assert!(config.needs_image_data());
+        assert!(config.wants_own_bytes_in_result());
+    }
+
+    /// `wants_own_bytes_in_result` is deliberately narrower and must not start echoing a
+    /// standalone image's bytes back just because the new opt-in turned embedded-image OCR on.
+    #[test]
+    fn ocr_embedded_images_does_not_widen_wants_own_bytes_in_result() {
+        let config = ExtractionConfig {
+            ocr: None,
+            ocr_embedded_images: Some(true),
+            ..Default::default()
+        };
+        assert!(config.runs_ocr_on_embedded_images());
+        assert!(
+            !config.wants_own_bytes_in_result(),
+            "the narrower predicate must keep its three conditions (extract_images, captioning, qr_codes)"
+        );
+    }
+
+    /// `deny_unknown_fields` is on, so a config file written before these fields existed must
+    /// still deserialize -- and land on the derived behaviour.
+    #[test]
+    fn a_config_without_the_new_ocr_fields_deserializes_to_the_derived_behaviour() {
+        let config: ExtractionConfig =
+            serde_json::from_str(r#"{"ocr":{"backend":"tesseract"}}"#).expect("older config must still parse");
+        assert_eq!(config.ocr_near_empty_fallback, None);
+        assert_eq!(config.ocr_scanned_page_quality_gate, None);
+        assert_eq!(config.ocr_embedded_images, None);
+        assert!(config.runs_ocr_on_embedded_images());
+    }
+
+    /// All three round-trip through the wire format, so a binding can actually set them.
+    #[test]
+    fn the_new_ocr_fields_round_trip_through_json() {
+        let config = ExtractionConfig {
+            ocr_near_empty_fallback: Some(true),
+            ocr_scanned_page_quality_gate: Some(false),
+            ocr_embedded_images: Some(true),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).expect("serialize");
+        let round_tripped: ExtractionConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(round_tripped.ocr_near_empty_fallback, Some(true));
+        assert_eq!(round_tripped.ocr_scanned_page_quality_gate, Some(false));
+        assert_eq!(round_tripped.ocr_embedded_images, Some(true));
     }
 
     #[test]

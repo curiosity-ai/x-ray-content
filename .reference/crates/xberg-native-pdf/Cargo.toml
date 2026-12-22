@@ -3,10 +3,9 @@ name = "xberg-native-pdf"
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true
-# Upstream authorship is retained deliberately -- see ATTRIBUTIONS.md and LICENSE. ~keep
 authors = [
   "Na'aman Hirschfeld <naaman@xberg.io>",
-  "Tobias Perelstein <tobias@xberg.io>",
+  "Tobias Perlstein <tobias@xberg.io>",
 ]
 license = "MIT"
 description = "PDF parsing, extraction and rendering -- the native PDF engine behind xberg."
@@ -15,22 +14,34 @@ documentation = "https://docs.rs/xberg-native-pdf"
 readme = "README.md"
 keywords = ["pdf", "text-extraction", "pdf-parser", "pdf-rendering", "document-parser"]
 categories = ["parsing", "text-processing"]
-# `include` is load-bearing, not tidiness. tests/ is ~10 MB dominated by PDFs and TTFs that
-# compress poorly; shipping it would push the .crate past crates.io's 10 MiB ceiling. Only the
-# six fixtures the doctests and packaged unit tests actually read are listed. ~keep
 include = [
-  "/src/**/*",
+  "/src/**",
   "/Cargo.toml",
-  "/LICENSE",
-  "/README.md",
+  "/Cargo.lock",
+  "/LICENSE*",
+  "/README*",
   "/ATTRIBUTIONS.md",
-  "/CHANGELOG.md",
-  "/tests/fixtures/jpx/sample_gray.jp2",
-  "/tests/fixtures/encrypted_needs_password.pdf",
-  "/tests/fixtures/encrypted_cid_truetype.pdf",
-  "/tests/fixtures/encrypted_objstm.pdf",
-  "/tests/fixtures/simple.pdf",
-  "/tests/fixtures/fonts/StandardSymbolsPS.otf",
+  "!/src/annotation_types/tests.rs",
+  "!/src/crypto/policy/tests.rs",
+  "!/src/document/ink_dict_extractor_tests.rs",
+  "!/src/document/open_signals_tests.rs",
+  "!/src/document/tests/**",
+  "!/src/encryption/tests.rs",
+  "!/src/extractors/auto/tests.rs",
+  "!/src/extractors/forms/tests.rs",
+  "!/src/extractors/gap_statistics/tests.rs",
+  "!/src/extractors/paths/tests.rs",
+  "!/src/extractors/text/config_tests/**",
+  "!/src/extractors/text/tests/**",
+  "!/src/fonts/cff_encoding/tests.rs",
+  "!/src/fonts/cmap/tests.rs",
+  "!/src/fonts/truetype_cmap/tests.rs",
+  "!/src/fonts/truetype_parser/tests.rs",
+  "!/src/layout/text_block/tests.rs",
+  "!/src/object/tests.rs",
+  "!/src/pipeline/config/tests.rs",
+  "!/src/rendering/resolution/test_support.rs",
+  "!/src/text/word_boundary/tests.rs",
 ]
 
 [package.metadata.docs.rs]
@@ -59,25 +70,30 @@ crate-type = ["rlib"]
 default = []
 cjk-form-fonts = []
 cjk-render-fallback = []
+# Exposes `rendering::budget_probe` to tests/image_budget_peak.rs, which holds the image budget's
+# charges against a counting allocator. Test-only: no dependent enables it. ~keep
+budget-probe = []
 
 [dependencies]
 aes = "0.9"
+ahash = { workspace = true }
 base64 = "0.23"
+blake3 = { workspace = true }
 brotli = "9"
 byteorder = "1.5"
 bytes = "1.12"
 cbc = "0.2"
-chrono = "0.4"
 encoding_rs = "0.8"
 fast_image_resize = "6"
 fax = "0.3"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4"
-harfrust = "0.13"
-hayro-jbig2 = { version = "0.3", default-features = false }
-hayro-jpeg2000 = { version = "0.4", default-features = false }
+harfrust = "0.16"
+hayro-jbig2 = { version = "0.5", default-features = false }
+hayro-jpeg2000 = { version = "0.6.0", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
-jpeg-decoder = { version = "0.3", default-features = false }                               # default = ["rayon"]; this crate has no other rayon user ~keep
+jiff = "1"
+jpeg-decoder = { version = "0.3.2", default-features = false }                            # rayon is enabled per target below ~keep
 md-5 = "0.11"
 memchr = "2"
 nom = "8.0"
@@ -88,7 +104,7 @@ regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
-skrifa = "0.46"
+skrifa = { version = "0.50", features = ["type1"] }
 smallvec = "1.16"
 stringprep = "0.1"
 subsetter = { version = "0.2", default-features = false }                                  # drops the duplicate skrifa 0.42/read-fonts 0.39 stack ~keep
@@ -100,11 +116,15 @@ tracing = "0.1"
 # feature on, so it is declared here rather than relied on by unification.
 unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 unicode-normalization = "0.1"
-uuid = { version = "1.26", features = ["v4", "js"] }
+unicode-script = "0.5"
+uuid = { version = "1.29", features = ["v4", "js"] }
 weezl = "0.2"
+zeroize = "1"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# `Timestamp::now()` panics on wasm32-unknown-unknown without the `js` clock source (cbom_json). ~keep
+jiff = { version = "1", features = ["js"] }
 
 # Mirrors fontdb's own target gating for this dependency: Linux/BSD system-font
 # discovery (src/vendor/fontdb) reads the host's fontconfig config to resolve
@@ -113,14 +133,30 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies]
 fontconfig-parser = { version = "0.5", default-features = false }
 
+# jpeg-decoder's default thread-per-component worker queues full-resolution coefficient rows without a
+# bound; its rayon worker converts each row as it is read. Reduced JPEG decoding relies on that. The
+# version matches the xberg crate's, whose peak model `tests/bounded_jpeg_peak.rs` measures. ~keep
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+jpeg-decoder = { version = "0.3.2", default-features = false, features = ["rayon"] }
+
 [dev-dependencies]
 aes = "0.9"
 cbc = "0.2"
+criterion = { workspace = true }
 hex-literal = "1.1.0"
 jpeg-encoder = "0.7.1"
 sha2 = "0.11"
 tempfile = "3.27"
 tracing-subscriber = "0.3"
+xberg-child-test = { workspace = true }
+
+[[bench]]
+name = "text_extraction"
+harness = false
+
+[[test]]
+name = "image_budget_peak"
+required-features = ["budget-probe"]
 
 [lints]
 workspace = true

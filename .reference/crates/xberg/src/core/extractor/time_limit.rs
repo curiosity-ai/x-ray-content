@@ -1,0 +1,284 @@
+//! The `extraction_timeout_secs` handling shared by the file and bytes routes.
+//!
+//! These are plain functions, not one generic async wrapper: the callers' future types are
+//! already deep enough that adding another async layer to them overflows rustc's auto-trait
+//! recursion limit (E0275) when `extract` is type-erased to `dyn Future + Send`. ~keep
+
+use crate::cancellation::CancellationToken;
+use crate::types::ExtractedDocument;
+use crate::{Result, XbergError};
+use std::time::Duration;
+use web_time::Instant;
+
+/// How long extraction may keep running after the limit, to finish its page in hand and return
+/// the pages it holds. A stuck backend cannot hold the caller past it.
+///
+/// Ten seconds covers one OCR batch (a page costs 1 to 2 s, and a batch is at most the thread
+/// budget wide) plus the assembly of the finished pages, while keeping the overrun of the
+/// caller's limit short. An extraction that needs longer gets the `Timeout` error as before.
+pub(crate) const PARTIAL_RESULT_GRACE: Duration = Duration::from_secs(10);
+
+const WARNING_SOURCE: &str = "timeout";
+
+/// Starts the limit on `token`: records its deadline for the post-processing stages that check it
+/// between batches (a model call that never yields keeps the timeout future from firing).
+pub(super) fn arm(token: Option<&CancellationToken>, secs: u64) {
+    if let Some(token) = token {
+        token.set_deadline(Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+/// Build the per-call timed config before an entry point waits for its document slot.
+///
+/// The caller's token gets its own soft-stop state, and the deadline is armed before queueing so
+/// the slot wait counts toward `extraction_timeout_secs` instead of starting after acquisition.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+pub(super) fn for_entry_point(
+    config: &crate::core::config::ExtractionConfig,
+) -> Option<Box<crate::core::config::ExtractionConfig>> {
+    config.extraction_timeout_secs.map(|secs| {
+        let mut owned = Box::new(config.clone());
+        owned.ensure_cancel_token();
+        // Each timed extraction gets its own soft-stop state, so a caller's token that is
+        // reused for another extraction never starts out stopped.
+        owned.cancel_token = owned
+            .cancel_token
+            .as_ref()
+            .map(crate::cancellation::CancellationToken::scoped);
+        arm(owned.cancel_token.as_ref(), secs);
+        owned
+    })
+}
+
+/// The limit passed. Asks an extraction whose page loop is running on `token` to stop at the
+/// next page boundary and returns the token to await the extraction for [`PARTIAL_RESULT_GRACE`]
+/// more. Any other extraction is cancelled and gets the timeout error at once.
+pub(super) fn begin_grace(
+    token: Option<&CancellationToken>,
+    secs: u64,
+    started: Instant,
+) -> std::result::Result<&CancellationToken, XbergError> {
+    if token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(XbergError::Cancelled);
+    }
+    match token.filter(|token| token.page_loop_running()) {
+        Some(token) => {
+            token.request_stop();
+            Ok(token)
+        }
+        None => Err(hard_timeout(token, secs, started)),
+    }
+}
+
+/// The outcome of awaiting an extraction through its grace period. A stopped extraction returns
+/// the pages it finished with a warning naming the first page it did not read; one that did not
+/// return in time is cancelled and gets the timeout error.
+pub(super) fn finish_grace(
+    outcome: std::result::Result<Result<ExtractedDocument>, tokio::time::error::Elapsed>,
+    token: &CancellationToken,
+    secs: u64,
+    started: Instant,
+) -> Result<ExtractedDocument> {
+    if token.is_cancelled() {
+        return Err(XbergError::Cancelled);
+    }
+    match outcome {
+        Ok(Ok(mut document)) => {
+            if token.result_is_partial() {
+                // The operation-wide caches must not keep a partial document.
+                super::cacheability::invalidate_current();
+            }
+            if let Some(page) = token.first_unread_page() {
+                crate::core::diagnostics::push_warning(
+                    &mut document.processing_warnings,
+                    WARNING_SOURCE,
+                    format!(
+                        "Extraction reached extraction_timeout_secs ({secs}s) and returned the pages it finished: \
+                         page {page} is the first page that was not read."
+                    ),
+                );
+            }
+            Ok(document)
+        }
+        // A stopped run that read nothing reports the limit with the caller's numbers.
+        Ok(Err(XbergError::Timeout { .. })) => Err(timed_out(secs, started)),
+        Ok(Err(error)) => Err(error),
+        Err(_elapsed) => Err(hard_timeout(Some(token), secs, started)),
+    }
+}
+
+fn hard_timeout(token: Option<&CancellationToken>, secs: u64, started: Instant) -> XbergError {
+    if token.is_some_and(|token| !token.cancel_for_timeout()) {
+        XbergError::Cancelled
+    } else {
+        timed_out(secs, started)
+    }
+}
+
+fn timed_out(secs: u64, started: Instant) -> XbergError {
+    XbergError::Timeout {
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        limit_ms: secs * 1000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn elapsed() -> tokio::time::error::Elapsed {
+        tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("a pending future must time out")
+    }
+
+    #[test]
+    fn cancellation_at_the_deadline_takes_precedence_over_starting_grace() {
+        let token = CancellationToken::new();
+        let _guard = token.enter_page_loop();
+        token.cancel();
+
+        let result = begin_grace(Some(&token), 3, Instant::now());
+
+        assert!(matches!(result, Err(XbergError::Cancelled)));
+        assert!(!token.stop_requested());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_grace_takes_precedence_when_extraction_never_returns() {
+        let token = CancellationToken::new();
+        let _guard = token.enter_page_loop();
+        let started = Instant::now();
+        let grace_token = begin_grace(Some(&token), 3, started).unwrap();
+        let caller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PARTIAL_RESULT_GRACE / 2).await;
+            caller.cancel();
+        });
+
+        let outcome = tokio::time::timeout(PARTIAL_RESULT_GRACE, std::future::pending()).await;
+        assert!(outcome.is_err());
+        let result = finish_grace(outcome, grace_token, 3, started);
+
+        assert!(matches!(result, Err(XbergError::Cancelled)));
+    }
+
+    #[test]
+    fn begin_grace_cancels_an_extraction_without_a_page_loop() {
+        let token = CancellationToken::new();
+
+        let outcome = begin_grace(Some(&token), 3, Instant::now());
+
+        assert!(matches!(outcome, Err(XbergError::Timeout { limit_ms: 3000, .. })));
+        assert!(token.is_cancelled());
+        assert!(!token.stop_requested());
+    }
+
+    #[test]
+    fn begin_grace_asks_a_page_loop_to_stop_without_cancelling() {
+        let token = CancellationToken::new();
+        let _guard = token.enter_page_loop();
+
+        let outcome = begin_grace(Some(&token), 3, Instant::now());
+
+        assert!(outcome.is_ok());
+        assert!(token.stop_requested());
+        assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    fn begin_grace_skips_the_grace_once_the_page_loop_is_over() {
+        let token = CancellationToken::new();
+        drop(token.enter_page_loop());
+
+        let outcome = begin_grace(Some(&token), 3, Instant::now());
+
+        assert!(matches!(outcome, Err(XbergError::Timeout { limit_ms: 3000, .. })));
+        assert!(token.is_cancelled(), "a timeout after the loops is a hard timeout");
+        assert!(!token.stop_requested());
+    }
+
+    #[test]
+    fn finish_grace_names_the_first_unread_page_of_a_partial_result() {
+        let token = CancellationToken::new();
+        token.note_unread_page(7);
+        token.note_unread_page(4);
+
+        let document = finish_grace(Ok(Ok(ExtractedDocument::default())), &token, 3, Instant::now())
+            .expect("a stopped page loop must return its pages");
+
+        let warning = document
+            .processing_warnings
+            .iter()
+            .find(|warning| warning.source == WARNING_SOURCE)
+            .expect("a partial result must carry the timeout warning");
+        assert!(warning.message.contains("page 4 is the first page that was not read"));
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn finish_grace_keeps_the_operation_caches_off_when_only_a_stage_was_cut() {
+        let token = CancellationToken::new();
+        token.note_stage_cut();
+        assert!(token.first_unread_page().is_none());
+
+        super::super::cacheability::scope(async {
+            finish_grace(Ok(Ok(ExtractedDocument::default())), &token, 3, Instant::now())
+                .expect("a stage cut still returns its document");
+            assert!(!super::super::cacheability::is_cacheable());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finish_grace_leaves_the_operation_caches_on_when_nothing_was_cut() {
+        let token = CancellationToken::new();
+
+        super::super::cacheability::scope(async {
+            finish_grace(Ok(Ok(ExtractedDocument::default())), &token, 3, Instant::now())
+                .expect("a finished run is returned as it is");
+            assert!(super::super::cacheability::is_cacheable());
+        })
+        .await;
+    }
+
+    #[test]
+    fn finish_grace_adds_no_warning_when_the_run_read_every_page() {
+        let token = CancellationToken::new();
+
+        let document = finish_grace(Ok(Ok(ExtractedDocument::default())), &token, 3, Instant::now())
+            .expect("a finished run is returned as it is");
+
+        assert!(document.processing_warnings.is_empty());
+    }
+
+    #[test]
+    fn finish_grace_reports_the_callers_limit_when_nothing_was_read() {
+        let token = CancellationToken::new();
+        let nothing_read = Err(XbergError::Timeout {
+            elapsed_ms: 0,
+            limit_ms: 0,
+        });
+
+        let outcome = finish_grace(Ok(nothing_read), &token, 3, Instant::now());
+
+        assert!(matches!(outcome, Err(XbergError::Timeout { limit_ms: 3000, .. })));
+    }
+
+    #[tokio::test]
+    async fn finish_grace_cancels_an_extraction_that_outlives_the_grace() {
+        let token = CancellationToken::new();
+        let outcome = elapsed().await;
+
+        let result = finish_grace(Err(outcome), &token, 3, Instant::now());
+
+        assert!(matches!(result, Err(XbergError::Timeout { limit_ms: 3000, .. })));
+        assert!(token.is_cancelled(), "the hard bound must cancel the token");
+    }
+}
+
+#[cfg(test)]
+mod entry_point_deadline_tests;
+
+#[cfg(all(test, feature = "ocr", feature = "pdf", feature = "bundle-tessdata-eng"))]
+mod ocr_worker_deadline_tests;

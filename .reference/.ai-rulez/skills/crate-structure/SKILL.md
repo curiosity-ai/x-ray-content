@@ -1,6 +1,12 @@
 ---
-name: crate-structure
-description: The Xberg workspace layout — the version source of truth (root Cargo.toml [workspace.package] version), the 19 workspace members and 3 excluded crates, the distribution packages under packages/, the tools/ directory, and the ignore-file allowlists a new workspace member must be added to. Load when navigating the repo, deciding where code belongs, or wiring a new crate or binding package.
+type: Playbook
+title: Crate Structure
+description: "Place code or crates: workspace members, versions, package paths and ignore rules."
+x-ai-rulez:
+  kind: skill
+  id: crate-structure
+  metadata:
+    name: crate-structure
 ---
 
 # Crate Structure
@@ -19,11 +25,10 @@ Version source of truth: root `Cargo.toml` `[workspace.package] version`.
 - `xberg-wasm` — wasm-bindgen WASM bindings; `wasm-target` feature set
 - `xberg-native-pdf` — pure-Rust PDF engine, vendored into this workspace. Path dependency with **no** `package =` alias, so the extern crate name is `xberg_native_pdf`. Exports `LOG_TARGET_ROOT = module_path!()`; derive log-target filters from that constant, never a string literal
 - `xberg-pdfium-render` — pdfium FFI backend behind the `pdf-pdfium` feature. Aliased: `pdfium-render = { package = "xberg-pdfium-render", … }`, so call sites still write `pdfium_render::`
-- `xberg-paddle-ocr` — PaddleOCR; ORT and tract engines. On WASM only `paddle-ocr-types` is available, but `paddle-ocr` **is** in `windows-target`
+- `xberg-paddle-ocr` — PaddleOCR; ORT and tract engines. On WASM only the PaddleOCR config types are available (they compile in every build), but `paddle-ocr` **is** in `windows-target`
 - `xberg-tesseract` — Tesseract OCR bindings
 - `xberg-candle-ocr` — candle VLM OCR backends (TrOCR, PaddleOCR-VL, GLM-OCR, DeepSeek-OCR)
 - `xberg-gliner` — GLiNER NER inference
-- `xberg-libheif` — libheif bindings for HEIC/HEIF
 - `xberg-libwpd` — libwpd bindings for WordPerfect (`.wpd`)
 
 Two members live outside `crates/`: `packages/dart/rust` and `packages/swift/rust`.
@@ -62,7 +67,7 @@ is never committed:
    and a fresh clone will not build.
 3. Every `docker/Dockerfile.*` must either `COPY crates/<name>/` or `sed`-exclude the member
    from the workspace list.
-4. Run `task verify:docker-crates`. It checks (1) and (3) in both directions — it also catches
+4. Run `mise run verify:docker-crates`. It checks (1) and (3) in both directions — it also catches
    a `COPY` line naming a crate that no longer exists. It does **not** look at `.gitignore`;
    verify that by hand.
 

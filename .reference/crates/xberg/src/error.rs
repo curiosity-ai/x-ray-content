@@ -81,7 +81,38 @@ pub type Result<T> = std::result::Result<T, XbergError>;
 /// These numbers cross the FFI boundary and are compiled into released bindings, so they are
 /// append-only: **never renumber or reuse a code**, and give a new variant the next free number in
 /// its block rather than inserting one in declaration order. ~keep
+///
+/// The enum is `#[non_exhaustive]`: a downstream `match` needs a wildcard arm, so a new variant is
+/// not a breaking change.
+///
+/// ```compile_fail,E0004
+/// use xberg::XbergError;
+///
+/// fn code(error: XbergError) -> u8 {
+///     match error {
+///         XbergError::Io(_) => 1,
+///         XbergError::Parsing { .. } => 2,
+///         XbergError::Ocr { .. } => 3,
+///         XbergError::Validation { .. } => 4,
+///         XbergError::Cache { .. } => 5,
+///         XbergError::ImageProcessing { .. } => 6,
+///         XbergError::Serialization { .. } => 7,
+///         XbergError::MissingDependency(_) => 8,
+///         XbergError::Plugin { .. } => 9,
+///         XbergError::LockPoisoned(_) => 10,
+///         XbergError::UnsupportedFormat(_) => 11,
+///         XbergError::Embedding { .. } => 12,
+///         XbergError::Reranking { .. } => 13,
+///         XbergError::Transcription { .. } => 14,
+///         XbergError::Timeout { .. } => 15,
+///         XbergError::Cancelled => 16,
+///         XbergError::Security { .. } => 17,
+///         XbergError::Other(_) => 18,
+///     }
+/// }
+/// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum XbergError {
     /// A file system or I/O operation failed. These errors always bubble up unchanged.
     #[error("IO error: {0}")]
@@ -352,6 +383,110 @@ impl XbergError {
     error_constructor!(transcription, Transcription);
 }
 
+/// Marks a PDF OCR aggregate's private diagnostic cause while preserving the backend error
+/// itself as the next link in the typed source chain. ~keep
+#[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+#[derive(Debug, Error)]
+#[error("PDF OCR backend failure")]
+struct PdfOcrFailureCause {
+    #[source]
+    backend: XbergError,
+    // Constructed from aggregate counts and fixed text. ~keep
+    cli_message: String,
+}
+
+impl XbergError {
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) fn all_page_ocr_failure(message: String, cli_message: String, first_error: Self) -> Self {
+        Self::Ocr {
+            message,
+            source: Some(Box::new(PdfOcrFailureCause {
+                backend: first_error,
+                cli_message,
+            })),
+        }
+    }
+
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    pub(crate) fn ocr_pipeline_failure(message: String, cli_message: &str, first_error: Option<Self>) -> Self {
+        Self::Parsing {
+            message,
+            source: first_error.map(|backend| {
+                Box::new(PdfOcrFailureCause {
+                    backend,
+                    cli_message: cli_message.to_owned(),
+                }) as _
+            }),
+        }
+    }
+
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) fn is_all_page_ocr_failure(&self) -> bool {
+        #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+        {
+            matches!(self, Self::Ocr { source: Some(source), .. } if source.is::<PdfOcrFailureCause>())
+        }
+        #[cfg(not(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) fn pdf_ocr_trace_category(&self) -> String {
+        use std::error::Error as _;
+
+        match self
+            .source()
+            .and_then(|source| source.downcast_ref::<PdfOcrFailureCause>())
+        {
+            Some(cause) => cause.backend.extraction_diagnostic_category(),
+            None => self.extraction_diagnostic_category(),
+        }
+    }
+
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    #[cfg_attr(alef, alef(skip))]
+    fn extraction_diagnostic_category(&self) -> String {
+        use std::error::Error as _;
+
+        let category = self.extraction_error_type();
+        let io_error = match self {
+            Self::Io(error) => Some(error),
+            _ => self.source().and_then(|source| source.downcast_ref::<std::io::Error>()),
+        };
+        match io_error {
+            Some(error) => format!("{category} ({:?})", error.kind()),
+            None => category.to_owned(),
+        }
+    }
+
+    /// Prepare an extraction error for the CLI renderer using the aggregate's safe summary.
+    #[doc(hidden)]
+    #[cfg_attr(alef, alef(skip))]
+    pub fn into_cli_extraction_diagnostic(self) -> Self {
+        #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+        {
+            let mut error = self;
+            if let Self::Ocr { message, source } | Self::Parsing { message, source } = &mut error
+                && let Some(cause) = source
+                    .as_ref()
+                    .and_then(|cause| cause.downcast_ref::<PdfOcrFailureCause>())
+            {
+                let headline = &cause.cli_message;
+                let category = cause.backend.extraction_diagnostic_category();
+                *message = format!("{headline}; first failure category: {category}");
+                *source = None;
+            }
+            error
+        }
+        #[cfg(not(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))))]
+        self
+    }
+}
+
 /// HTTP status category for [`XbergError`], used to select the REST API response status.
 ///
 /// This is not part of the public API: it exists solely so `api::error::ApiError`'s
@@ -365,6 +500,12 @@ pub(crate) enum ApiStatusCategory {
     Validation,
     /// Maps to HTTP 422 Unprocessable Entity.
     Unprocessable,
+    /// Maps to HTTP 499 Client Closed Request (non-standard, nginx convention).
+    ClientClosedRequest,
+    /// Maps to HTTP 501 Not Implemented.
+    NotImplemented,
+    /// Maps to HTTP 504 Gateway Timeout.
+    GatewayTimeout,
     /// Maps to HTTP 500 Internal Server Error.
     Internal,
 }
@@ -380,8 +521,8 @@ pub(crate) enum ApiStatusCategory {
 pub(crate) enum McpErrorCategory {
     /// Maps to JSON-RPC code -32602 (`INVALID_PARAMS`).
     InvalidParams,
-    /// Maps to JSON-RPC code -32700 (`PARSE_ERROR`).
-    ParseError,
+    /// Maps to the server-defined code -32001 (`MCP_DOCUMENT_PARSE_ERROR`).
+    DocumentParse,
     /// Maps to JSON-RPC code -32800 (`REQUEST_CANCELLED`).
     Cancelled,
     /// Maps to JSON-RPC code -32603 (`INTERNAL_ERROR`).
@@ -399,6 +540,7 @@ impl XbergError {
         match self {
             XbergError::Validation { .. } => "ValidationError",
             XbergError::Parsing { .. } => "ParsingError",
+            XbergError::Ocr { .. } if self.is_all_page_ocr_failure() => "PluginError",
             XbergError::Ocr { .. } => "OCRError",
             XbergError::Io(_) => "IOError",
             XbergError::Cache { .. } => "CacheError",
@@ -427,7 +569,13 @@ impl XbergError {
     pub(crate) fn api_status_category(&self) -> ApiStatusCategory {
         match self {
             XbergError::Validation { .. } | XbergError::UnsupportedFormat(_) => ApiStatusCategory::Validation,
-            XbergError::Parsing { .. } | XbergError::Ocr { .. } => ApiStatusCategory::Unprocessable,
+            XbergError::Ocr { .. } if self.is_all_page_ocr_failure() => ApiStatusCategory::Internal,
+            XbergError::Parsing { .. } | XbergError::Ocr { .. } | XbergError::Security { .. } => {
+                ApiStatusCategory::Unprocessable
+            }
+            XbergError::Timeout { .. } => ApiStatusCategory::GatewayTimeout,
+            XbergError::Cancelled => ApiStatusCategory::ClientClosedRequest,
+            XbergError::MissingDependency(_) => ApiStatusCategory::NotImplemented,
             _ => ApiStatusCategory::Internal,
         }
     }
@@ -442,6 +590,7 @@ impl XbergError {
         match self {
             XbergError::Io(_) => "io",
             XbergError::Parsing { .. } => "parsing",
+            XbergError::Ocr { .. } if self.is_all_page_ocr_failure() => "plugin",
             XbergError::Ocr { .. } => "ocr",
             XbergError::Validation { .. } => "validation",
             XbergError::Cache { .. } => "cache",
@@ -463,15 +612,16 @@ impl XbergError {
 
     /// Returns the canonical numeric error code used in batch extraction error items.
     ///
-    /// These values match the stable FFI error codes declared on [`XbergError`]. This is the
-    /// single source of truth for
+    /// These values match the stable FFI error codes declared on [`XbergError`], with the
+    /// legacy plugin code retained for all-page OCR failures. This is the single source of truth for
     /// `core::config::extraction::types::ExtractionErrorItem::code`; do not duplicate this match
     /// elsewhere.
     #[cfg_attr(alef, alef(skip))]
-    pub(crate) const fn extraction_error_code(&self) -> u32 {
+    pub(crate) fn extraction_error_code(&self) -> u32 {
         match self {
             XbergError::Io(_) => 1000,
             XbergError::Parsing { .. } => 1001,
+            XbergError::Ocr { .. } if self.is_all_page_ocr_failure() => 1008,
             XbergError::Ocr { .. } => 1002,
             XbergError::Validation { .. } => 1003,
             XbergError::Cache { .. } => 1004,
@@ -503,7 +653,7 @@ impl XbergError {
             | XbergError::UnsupportedFormat(_)
             | XbergError::MissingDependency(_)
             | XbergError::Security { .. } => McpErrorCategory::InvalidParams,
-            XbergError::Parsing { .. } => McpErrorCategory::ParseError,
+            XbergError::Parsing { .. } => McpErrorCategory::DocumentParse,
             XbergError::Cancelled => McpErrorCategory::Cancelled,
             _ => McpErrorCategory::Internal,
         }
@@ -513,6 +663,48 @@ impl XbergError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    #[test]
+    fn cli_diagnostic_omits_raw_pdf_ocr_sources_from_debug() {
+        use std::error::Error as _;
+
+        const PATH: &str = "/tmp/PATH_SENTINEL/model.onnx";
+        const SECRET: &str = "SECRET_SENTINEL";
+        let backend_failure =
+            || XbergError::ocr_with_source("page read failed", std::io::Error::other(format!("{PATH} {SECRET}")));
+        let ordinary_failure =
+            XbergError::parsing_with_source("ordinary failure", std::io::Error::other("invalid header"));
+        let ordinary_debug = format!("{ordinary_failure:?}");
+        assert_eq!(
+            format!("{:?}", ordinary_failure.into_cli_extraction_diagnostic()),
+            ordinary_debug
+        );
+        assert!(ordinary_debug.contains("invalid header"));
+
+        let raw_message = format!("backend failed opening {PATH}");
+        for (error, raw_prefix, safe_message) in [
+            (
+                XbergError::all_page_ocr_failure(raw_message.clone(), "every page failed".into(), backend_failure()),
+                "OCR error",
+                "OCR error: every page failed; first failure category: ocr (Other)",
+            ),
+            (
+                XbergError::ocr_pipeline_failure(raw_message.clone(), "every stage failed", Some(backend_failure())),
+                "Parsing error",
+                "Parsing error: every stage failed; first failure category: ocr (Other)",
+            ),
+        ] {
+            let raw = format!("{error:?}");
+            assert!(raw.contains(PATH) && raw.contains(SECRET), "{raw}");
+            assert_eq!(error.to_string(), format!("{raw_prefix}: {raw_message}"));
+            let diagnostic = error.into_cli_extraction_diagnostic();
+            assert_eq!(diagnostic.to_string(), safe_message);
+            assert!(diagnostic.source().is_none());
+            let rendered = format!("{diagnostic:?}");
+            assert!(!rendered.contains(PATH) && !rendered.contains(SECRET), "{rendered}");
+        }
+    }
 
     #[test]
     fn test_io_error_from() {
@@ -812,7 +1004,6 @@ mod tests {
             XbergError::Io(std::io::Error::other("t")).api_status_category(),
             ApiStatusCategory::Internal
         );
-        assert_eq!(XbergError::Cancelled.api_status_category(), ApiStatusCategory::Internal);
         assert_eq!(
             XbergError::Other("t".to_string()).api_status_category(),
             ApiStatusCategory::Internal
@@ -922,7 +1113,7 @@ mod tests {
     fn should_categorize_parsing_as_parse_error_for_mcp() {
         assert_eq!(
             XbergError::parsing("t").mcp_error_category(),
-            McpErrorCategory::ParseError
+            McpErrorCategory::DocumentParse
         );
     }
 

@@ -4,16 +4,22 @@ requires = ["maturin>=1,<2"]
 
 [project]
 name = "xberg"
-version = "1.1.3"
+version = "2.0.0"
 description = "High-performance document intelligence library"
 keywords = ["document", "extraction", "ocr", "pdf", "text"]
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "Na'aman Hirschfeld <naaman@xberg.io>" }]
-requires-python = ">=3.10"
+authors = [
+  { name = "Na'aman Hirschfeld", email = "naaman@xberg.io" },
+  { name = "Tobias Perlstein", email = "tobias@xberg.io" },
+]
+maintainers = [
+  { name = "Na'aman Hirschfeld", email = "naaman@xberg.io" },
+  { name = "Tobias Perlstein", email = "tobias@xberg.io" },
+]
+requires-python = ">=3.11"
 classifiers = [
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -23,14 +29,14 @@ urls.repository = "https://github.com/xberg-io/xberg"
 homepage = "https://xberg.io"
 
 [dependency-groups]
-dev = ["mypy>=1.19"]
+dev = ["pyrefly>=1.4"]
 
 [tool.maturin]
 module-name = "xberg._xberg"
 manifest-path = "../../crates/xberg-py/Cargo.toml"
-# abi3-py310 produces a single wheel per platform that loads on Python 3.10+,
+# abi3-py311 produces a single wheel per platform that loads on Python 3.11+,
 # avoiding a per-Python-version build matrix. ~keep
-features = ["pyo3/extension-module", "pyo3/abi3-py310"]
+features = ["pyo3/extension-module", "pyo3/abi3-py311"]
 python-packages = ["xberg"]
 # Bundle the core Rust crate so `pip install` can build from sdist on
 # platforms without a precompiled wheel (e.g. Alpine/musl). Without this
@@ -38,19 +44,6 @@ python-packages = ["xberg"]
 # missing from the tarball and the source build fails. ~keep
 include = [{ path = "../../crates/xberg/**/*", format = "sdist" }]
 
-[tool.mypy]
-python_version = "3.10"
-strict = true
-show_error_codes = true
-implicit_reexport = false
-namespace_packages = true
-overrides = [
-  # The alef-emitted `api.py` wrapper has a structural mismatch between its
-  # `options.*` dataclass signatures and the `_internal_bindings.*` pyclass
-  # types pyo3 accepts/returns at runtime. pyo3 reconciles them dynamically via
-  # FromPyObject — the Python e2e suite exercises the runtime path — but mypy
-  # sees only the static-type discrepancy. Disable the four error codes the
-  # discrepancy raises until the codegen emits matching `_to_rust_*` calls and
-  # casts the return values. ~keep
-  { module = "xberg.api", disable_error_code = ["call-arg", "arg-type", "return-value", "attr-defined"] },
-]
+[tool.pyrefly]
+python-version = "3.11"
+preset = "strict"

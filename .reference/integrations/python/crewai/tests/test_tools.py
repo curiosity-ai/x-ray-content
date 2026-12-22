@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from xberg import ExtractedDocument, ExtractionErrorItem, ExtractionResult
+from xberg import ExtractedDocument, ExtractionErrorItem, ExtractionResult, IoError, Table
 
 from crewai_xberg.tools import (
     ExtractBatchInput,
@@ -86,7 +86,7 @@ def test_build_config_enables_requested_capabilities() -> None:
     )
     assert _build_config(options) == {
         "output_format": "plain",
-        "force_ocr": True,
+        "ocr_mode": {"mode": "force"},
         "chunking": {},
         "keywords": {},
         "ner": {},
@@ -101,7 +101,7 @@ def test_format_document_plain_returns_content_only() -> None:
 
 
 def test_format_document_appends_languages_and_tables() -> None:
-    """Detected languages and table markdown are surfaced when present.
+    """Detected languages and rendered tables are surfaced when present.
 
     The formatter is duck-typed over the extracted-document attributes, so a
     namespace stub deterministically drives the rich-result branches (the native
@@ -110,7 +110,7 @@ def test_format_document_appends_languages_and_tables() -> None:
     document = SimpleNamespace(
         content="body text",
         detected_languages=["en", "de"],
-        tables=[SimpleNamespace(markdown="| a | b |")],
+        tables=[Table(cells=[["a", "b"]])],
     )
     rendered = _format_document(document)
     assert "body text" in rendered
@@ -226,9 +226,9 @@ def test_extract_tool_sync_run_bridge() -> None:
 
 
 async def test_extract_tool_file_not_found() -> None:
-    """A missing file surfaces as a RuntimeError from xberg."""
+    """A missing file surfaces as the public IoError from xberg."""
     tool = XbergExtractTool()
-    with pytest.raises(RuntimeError, match=r"^IO error:"):
+    with pytest.raises(IoError, match=r"^IO error:"):
         await tool.arun(file_path=MISSING_FILE)
 
 
@@ -318,7 +318,7 @@ async def test_metadata_tool_includes_counts() -> None:
 
 
 async def test_metadata_tool_file_not_found() -> None:
-    """A missing file surfaces as a RuntimeError from xberg."""
+    """A missing file surfaces as the public IoError from xberg."""
     tool = XbergExtractMetadataTool()
-    with pytest.raises(RuntimeError, match=r"^IO error:"):
+    with pytest.raises(IoError, match=r"^IO error:"):
         await tool.arun(file_path=MISSING_FILE)

@@ -23,8 +23,13 @@
 mod backend;
 mod tensor;
 
+#[cfg(all(test, feature = "layout-detection", inference_ort))]
+pub(crate) mod recording;
+
 #[cfg(inference_ort)]
 mod ort_backend;
+#[cfg(all(inference_ort, model_download, unix))]
+pub(crate) mod ort_optimized;
 // — so there it is `cfg(test)`-only, keeping non-test builds dead-code-clean.
 // `pub(crate)` so sibling modules can reuse the `cfg(test)` parity helpers
 // (`parity_required` / `resolve_model` / `PARITY_REPO`) rather than re-deriving the
@@ -32,6 +37,8 @@ mod ort_backend;
 #[cfg(all(feature = "tract", any(not(inference_ort), test)))]
 pub(crate) mod tract_backend;
 
+#[cfg(test)]
+pub(crate) use backend::InferenceError;
 pub(crate) use backend::{InferenceBackend, InferenceSession};
 pub(crate) use tensor::InferenceTensor;
 

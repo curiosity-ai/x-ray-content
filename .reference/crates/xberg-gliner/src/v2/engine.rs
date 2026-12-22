@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use ndarray::{Array1, Array2};
-use ort::session::Session;
 use ort::value::Tensor;
 use parking_lot::Mutex;
+
+use crate::fork_safety::PidSession;
 
 use crate::session::build_session;
 use crate::v2::decode::decode_span_scores;
@@ -26,7 +27,7 @@ pub struct Gliner2 {
     params: Parameters,
     splitter: V2Splitter,
     tokenizer: V2Tokenizer,
-    session: Mutex<Session>,
+    session: Mutex<PidSession>,
 }
 
 impl Gliner2 {
@@ -58,7 +59,7 @@ impl Gliner2 {
             params,
             splitter: V2Splitter::new()?,
             tokenizer,
-            session: Mutex::new(session),
+            session: Mutex::new(PidSession::new(session)),
         })
     }
 
@@ -116,11 +117,13 @@ impl Gliner2 {
             &text,
             &encoded.words,
             &labels,
-            self.params.threshold,
-            self.params.max_width,
-            self.params.flat_ner,
-            self.params.dup_label,
-            self.params.multi_label,
+            crate::v2::decode::SpanDecodeOptions {
+                threshold: self.params.threshold,
+                max_width: self.params.max_width,
+                flat_ner: self.params.flat_ner,
+                dup_label: self.params.dup_label,
+                multi_label: self.params.multi_label,
+            },
         )
     }
 }

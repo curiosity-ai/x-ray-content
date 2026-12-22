@@ -32,10 +32,10 @@ fn test_archive_zip_bomb_detection() {
     {
         use zip::write::{FileOptions, ZipWriter};
         let mut zip = ZipWriter::new(&mut cursor);
-        let options = FileOptions::<'_, ()>::default();
+        let options = FileOptions::<'_, '_, ()>::default();
 
         zip.start_file("large.txt", options).expect("Operation failed");
-        let zeros = vec![0u8; 10 * 1024 * 1024];
+        let zeros = vec![0u8; 32 * 1024 * 1024];
         zip.write_all(&zeros).expect("Operation failed");
 
         zip.finish().expect("Operation failed");
@@ -47,11 +47,11 @@ fn test_archive_zip_bomb_detection() {
     let result = extract_bytes_document_blocking(&bytes, "application/zip", &config);
 
     // The default `FileOptions` uses `CompressionMethod::Deflated` (the `deflate-flate2`
-    // Cargo feature is on), and 10MB of zero bytes deflates to a tiny fraction of that,
+    // Cargo feature is on), and 32 MiB of zero bytes deflates to a tiny fraction of that,
     // so `ZipBombValidator` (crates/xberg/src/extractors/security.rs) rejects this well
     // before the 500MB `max_archive_size` ceiling is ever reached: the 100:1
     // `max_compression_ratio` fires first.
-    let error = result.expect_err("a 10MB all-zero entry deflates far past the 100:1 ratio limit");
+    let error = result.expect_err("a 32 MiB all-zero entry deflates far past the 100:1 ratio limit");
     assert!(
         matches!(error, XbergError::Validation { .. }),
         "expected a Validation error carrying the ZipBombDetected message, got: {error:?}"
@@ -68,7 +68,7 @@ fn test_archive_path_traversal_zip() {
     {
         use zip::write::{FileOptions, ZipWriter};
         let mut zip = ZipWriter::new(&mut cursor);
-        let options = FileOptions::<'_, ()>::default();
+        let options = FileOptions::<'_, '_, ()>::default();
 
         zip.start_file("../../etc/passwd", options).expect("Operation failed");
         zip.write_all(b"malicious content").expect("Operation failed");
@@ -167,7 +167,7 @@ fn test_archive_absolute_paths_rejected() {
     {
         use zip::write::{FileOptions, ZipWriter};
         let mut zip = ZipWriter::new(&mut cursor);
-        let options = FileOptions::<'_, ()>::default();
+        let options = FileOptions::<'_, '_, ()>::default();
 
         zip.start_file("/tmp/malicious.txt", options).expect("Operation failed");
         zip.write_all(b"malicious content").expect("Operation failed");
@@ -201,7 +201,7 @@ fn test_archive_deeply_nested_directories() {
     {
         use zip::write::{FileOptions, ZipWriter};
         let mut zip = ZipWriter::new(&mut cursor);
-        let options = FileOptions::<'_, ()>::default();
+        let options = FileOptions::<'_, '_, ()>::default();
 
         let deep_path = (0..100).map(|i| format!("dir{}", i)).collect::<Vec<_>>().join("/");
         let file_path = format!("{}/file.txt", deep_path);
@@ -243,7 +243,7 @@ fn test_archive_many_small_files() {
     {
         use zip::write::{FileOptions, ZipWriter};
         let mut zip = ZipWriter::new(&mut cursor);
-        let options = FileOptions::<'_, ()>::default();
+        let options = FileOptions::<'_, '_, ()>::default();
 
         for i in 0..1000 {
             zip.start_file(format!("file{}.txt", i), options)
@@ -600,7 +600,21 @@ fn test_pdf_truncated() {
 >>
 endobj";
 
-    assert_rejected_as_invalid_pdf(truncated_pdf);
+    // The header and catalog parse, so the open succeeds; the catalog has no /Pages, so
+    // reading the page tree is what rejects it.
+    let config = ExtractionConfig::default();
+    let error = extract_bytes_document_blocking(truncated_pdf, "application/pdf", &config)
+        .expect_err("must be rejected as invalid");
+    assert!(
+        matches!(error, XbergError::Parsing { .. }),
+        "expected a Parsing error, got: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("the page tree is damaged or empty; no pages could be read (Catalog missing /Pages entry)"),
+        "error must name the missing page tree, got: {error}"
+    );
 }
 
 #[test]

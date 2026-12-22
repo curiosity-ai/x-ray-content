@@ -1,5 +1,9 @@
 //! PDF embedded file (portfolio/attachment) extraction using lopdf.
 //!
+//! Attachment streams are listed first and inflated one at a time, each with an output limit of
+//! `min(max_compression_ratio x compressed size, max_embedded_file_bytes)`, so a Flate bomb is
+//! cut off at the limit instead of being fully inflated before the caps are applied.
+//!
 //! PDFs can contain file attachments via the `/Names` → `/EmbeddedFiles` name tree
 //! in the document catalog. This module extracts those files, detects their MIME
 //! type, and returns them as `ArchiveEntry` values for recursive processing.
@@ -30,7 +34,7 @@ const MAX_EMBEDDED_NAME_TREE_NODES: usize = 500;
 pub struct EmbeddedFile {
     /// The filename as stored in the PDF name tree.
     pub name: String,
-    /// Raw file bytes from the embedded stream (already decompressed by lopdf).
+    /// File bytes from the embedded stream, decompressed up to the configured caps.
     pub data: Vec<u8>,
     /// Compressed byte count of the original stream (before decompression).
     ///
@@ -41,43 +45,63 @@ pub struct EmbeddedFile {
     pub mime_type: Option<String>,
 }
 
-/// Extract embedded file descriptors from a PDF document loaded via lopdf.
+/// How an attachment stream's bytes are encoded.
+#[cfg(feature = "tokio-runtime")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEncoding {
+    Identity,
+    Flate,
+    /// Any other filter chain, or a Flate stream with a predictor; decoded by lopdf.
+    Other,
+}
+
+/// An attachment stream as stored, not yet decoded.
+#[cfg(feature = "tokio-runtime")]
+struct AttachmentSource {
+    name: String,
+    mime_type: Option<String>,
+    encoded: Vec<u8>,
+    /// The stream dictionary, which lopdf needs for [`StreamEncoding::Other`].
+    dict: lopdf::Dictionary,
+    encoding: StreamEncoding,
+}
+
+/// The caps an attachment is decoded under.
+#[cfg(feature = "tokio-runtime")]
+#[derive(Clone, Copy)]
+struct AttachmentLimits {
+    max_ratio: usize,
+    max_embedded_file_bytes: Option<u64>,
+}
+
+/// List the attachment streams of a PDF document loaded via lopdf, without decoding them.
 ///
 /// Walks the `/Names` → `/EmbeddedFiles` name tree in the catalog.
 /// Returns an empty `Vec` if the document has no embedded files.
 #[cfg(feature = "tokio-runtime")]
-pub(crate) fn extract_embedded_files(document: &Document) -> Vec<EmbeddedFile> {
+fn collect_attachment_sources(document: &Document) -> Vec<AttachmentSource> {
     let mut files = Vec::new();
-
-    let catalog = match document.catalog() {
-        Ok(cat) => cat,
-        Err(_) => return files,
-    };
-
-    let names_obj = match catalog.get(b"Names") {
-        Ok(obj) => resolve_object(document, obj),
-        Err(_) => return files,
-    };
-
-    let names_dict = match names_obj {
-        Some(Object::Dictionary(dict)) => dict,
-        _ => return files,
-    };
-
-    let ef_obj = match names_dict.get(b"EmbeddedFiles") {
-        Ok(obj) => resolve_object(document, obj),
-        Err(_) => return files,
-    };
-
-    let ef_dict = match ef_obj {
-        Some(Object::Dictionary(dict)) => dict,
-        _ => return files,
+    let Some(ef_dict) = embedded_files_name_tree(document) else {
+        return files;
     };
 
     let mut visited_nodes = 0usize;
     collect_from_name_tree(document, &ef_dict, &mut files, &mut visited_nodes, 0);
 
     files
+}
+
+#[cfg(feature = "tokio-runtime")]
+fn embedded_files_name_tree(document: &Document) -> Option<lopdf::Dictionary> {
+    let catalog = document.catalog().ok()?;
+    let names_obj = resolve_object(document, catalog.get(b"Names").ok()?);
+    let Some(Object::Dictionary(names_dict)) = names_obj else {
+        return None;
+    };
+    match resolve_object(document, names_dict.get(b"EmbeddedFiles").ok()?) {
+        Some(Object::Dictionary(dict)) => Some(dict),
+        _ => None,
+    }
 }
 
 /// Recursively collect embedded files from a PDF name tree node.
@@ -89,7 +113,7 @@ pub(crate) fn extract_embedded_files(document: &Document) -> Vec<EmbeddedFile> {
 fn collect_from_name_tree(
     document: &Document,
     dict: &lopdf::Dictionary,
-    files: &mut Vec<EmbeddedFile>,
+    files: &mut Vec<AttachmentSource>,
     visited_nodes: &mut usize,
     depth: usize,
 ) {
@@ -111,7 +135,7 @@ fn collect_from_name_tree(
 
             let filespec = resolve_object(document, &names_arr[i + 1]);
             if let Some(Object::Dictionary(fs_dict)) = filespec
-                && let Some(ef) = extract_file_from_filespec(document, &name, &fs_dict)
+                && let Some(ef) = attachment_from_filespec(document, &name, &fs_dict)
             {
                 files.push(ef);
             }
@@ -140,11 +164,11 @@ fn collect_from_name_tree(
 /// - `/EF` → `/F`: reference to the embedded file stream
 /// - `/AFRelationship`: optional relationship type
 #[cfg(feature = "tokio-runtime")]
-fn extract_file_from_filespec(
+fn attachment_from_filespec(
     document: &Document,
     tree_name: &str,
     fs_dict: &lopdf::Dictionary,
-) -> Option<EmbeddedFile> {
+) -> Option<AttachmentSource> {
     let display_name = fs_dict
         .get(b"UF")
         .or_else(|_| fs_dict.get(b"F"))
@@ -169,9 +193,7 @@ fn extract_file_from_filespec(
         _ => return None,
     };
 
-    let compressed_size = stream.content.len();
-
-    let data = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+    let encoding = stream_encoding(&stream.dict);
 
     let mime_type = stream
         .dict
@@ -187,12 +209,140 @@ fn extract_file_from_filespec(
                 .map(|m| m.to_string())
         });
 
-    Some(EmbeddedFile {
+    Some(AttachmentSource {
         name: display_name,
+        mime_type,
+        encoded: stream.content.clone(),
+        dict: stream.dict.clone(),
+        encoding,
+    })
+}
+
+/// The encoding of a stream: [`StreamEncoding::Identity`] without a filter, [`StreamEncoding::Flate`]
+/// for a lone `FlateDecode` without a predictor, [`StreamEncoding::Other`] for anything else.
+#[cfg(feature = "tokio-runtime")]
+fn stream_encoding(dict: &lopdf::Dictionary) -> StreamEncoding {
+    let is_flate = |name: &[u8]| matches!(name, b"FlateDecode" | b"Fl");
+    let encoding = match dict.get(b"Filter") {
+        Err(_) => StreamEncoding::Identity,
+        Ok(Object::Name(name)) if is_flate(name) => StreamEncoding::Flate,
+        Ok(Object::Array(filters)) => match filters.as_slice() {
+            [] => StreamEncoding::Identity,
+            [Object::Name(name)] if is_flate(name) => StreamEncoding::Flate,
+            _ => return StreamEncoding::Other,
+        },
+        Ok(_) => return StreamEncoding::Other,
+    };
+    let has_predictor = |params: &Object| matches!(params, Object::Dictionary(d) if d.get(b"Predictor").ok().and_then(|p| p.as_i64().ok()).is_some_and(|p| p > 1));
+    let predictor = match dict.get(b"DecodeParms") {
+        Ok(Object::Array(params)) => params.iter().any(has_predictor),
+        Ok(params) => has_predictor(params),
+        Err(_) => false,
+    };
+    if predictor { StreamEncoding::Other } else { encoding }
+}
+
+/// Decode `source`. A plain Flate stream is inflated to an output limit of
+/// `min(ratio x compressed, cap)` plus one byte, enough to tell that the limit was exceeded
+/// without producing the rest. Any other filter chain goes through lopdf, which cannot bound its
+/// output, so it is attempted only when the compressed length is within the byte cap, and the
+/// ratio and size checks then apply to the decoded result.
+#[cfg(feature = "tokio-runtime")]
+fn decode_attachment(source: AttachmentSource, limits: &AttachmentLimits) -> Result<EmbeddedFile, ProcessingWarning> {
+    use std::io::Read;
+
+    let AttachmentSource {
+        name,
+        mime_type,
+        encoded,
+        dict,
+        encoding,
+    } = source;
+    let compressed_size = encoded.len();
+    let ratio_limit = (compressed_size > 0).then(|| (limits.max_ratio as u64).saturating_mul(compressed_size as u64));
+    let limit = [ratio_limit, limits.max_embedded_file_bytes]
+        .into_iter()
+        .flatten()
+        .min();
+
+    let data = match encoding {
+        StreamEncoding::Identity => encoded,
+        StreamEncoding::Flate => {
+            let reader = flate2::read::ZlibDecoder::new(encoded.as_slice());
+            let mut data = Vec::new();
+            let read = match limit {
+                Some(limit) => reader.take(limit.saturating_add(1)).read_to_end(&mut data),
+                None => {
+                    let mut reader = reader;
+                    reader.read_to_end(&mut data)
+                }
+            };
+            if read.is_err() {
+                encoded
+            } else if let Some(limit) = limit.filter(|&limit| data.len() as u64 > limit) {
+                return Err(limit_reached_warning(
+                    &name,
+                    compressed_size,
+                    data.len(),
+                    limits,
+                    ratio_limit.is_some_and(|ratio| ratio == limit),
+                ));
+            } else {
+                data
+            }
+        }
+        StreamEncoding::Other => {
+            if let Some(cap) = limits.max_embedded_file_bytes
+                && compressed_size as u64 > cap
+            {
+                return Err(ProcessingWarning {
+                    source: Cow::Borrowed("pdf_embedded_files"),
+                    message: Cow::Owned(format!(
+                        "Skipped embedded file '{name}': size {compressed_size} bytes exceeds cap {cap} bytes"
+                    )),
+                });
+            }
+            let stream = lopdf::Stream::new(dict, encoded);
+            stream.decompressed_content().unwrap_or_else(|_| stream.content.clone())
+        }
+    };
+
+    let file = EmbeddedFile {
+        name,
         data,
         compressed_size,
         mime_type,
-    })
+    };
+    match embedded_file_skip_warning(&file, limits.max_ratio, limits.max_embedded_file_bytes) {
+        Some(warning) => Err(warning),
+        None => Ok(file),
+    }
+}
+
+/// The skip warning for a Flate stream whose bounded decode reached its output limit: the real
+/// decoded size is unknown, so it reports the limit and where decoding stopped.
+#[cfg(feature = "tokio-runtime")]
+fn limit_reached_warning(
+    name: &str,
+    compressed_size: usize,
+    stopped_at: usize,
+    limits: &AttachmentLimits,
+    ratio_was_binding: bool,
+) -> ProcessingWarning {
+    let message = match limits.max_embedded_file_bytes {
+        Some(cap) if !ratio_was_binding => {
+            format!("Skipped embedded file '{name}': size exceeds cap {cap} bytes (decoding stopped at {stopped_at} B)")
+        }
+        _ => format!(
+            "Skipped embedded file '{name}': decompression ratio exceeds limit {}x \
+             (compressed {compressed_size} B, decoding stopped at {stopped_at} B)",
+            limits.max_ratio
+        ),
+    };
+    ProcessingWarning {
+        source: Cow::Borrowed("pdf_embedded_files"),
+        message: Cow::Owned(message),
+    }
 }
 
 /// Resolve a PDF object through references.
@@ -204,10 +354,74 @@ fn resolve_object<'a>(document: &'a Document, obj: &'a Object) -> Option<Object>
     }
 }
 
+/// Check an embedded file against the decompression-ratio and size caps.
+///
+/// Returns the warning to record when the file must be skipped, or `None` when
+/// it is eligible for extraction.
+#[cfg(feature = "tokio-runtime")]
+fn embedded_file_skip_warning(
+    file: &EmbeddedFile,
+    max_ratio: usize,
+    max_embedded_file_bytes: Option<u64>,
+) -> Option<ProcessingWarning> {
+    if file.compressed_size > 0 {
+        let ratio = file.data.len() as f64 / file.compressed_size as f64;
+        if ratio > max_ratio as f64 {
+            return Some(ProcessingWarning {
+                source: Cow::Borrowed("pdf_embedded_files"),
+                message: Cow::Owned(format!(
+                    "Skipped embedded file '{}': decompression ratio {:.0}x exceeds limit {}x \
+                     (compressed {} B → decompressed {} B)",
+                    file.name,
+                    ratio,
+                    max_ratio,
+                    file.compressed_size,
+                    file.data.len(),
+                )),
+            });
+        }
+    }
+
+    if max_embedded_file_bytes.is_some_and(|cap| file.data.len() as u64 > cap) {
+        let cap = max_embedded_file_bytes.unwrap_or(0);
+        return Some(ProcessingWarning {
+            source: Cow::Borrowed("pdf_embedded_files"),
+            message: Cow::Owned(format!(
+                "Skipped embedded file '{}': size {} bytes exceeds cap {} bytes",
+                file.name,
+                file.data.len(),
+                cap,
+            )),
+        });
+    }
+
+    None
+}
+
+/// Load a PDF with lopdf: the empty password first, then the configured passwords in order,
+/// mirroring the native reopens. Without a password an encrypted document's attachment streams
+/// stay ciphertext and read as empty.
+#[cfg(feature = "tokio-runtime")]
+fn load_document_with_passwords(pdf_bytes: &[u8], passwords: &[String]) -> Option<Document> {
+    if let Ok(document) = Document::load_mem(pdf_bytes)
+        && !document.is_encrypted()
+    {
+        return Some(document);
+    }
+    passwords.iter().find_map(|password| {
+        Document::load_mem_with_options(pdf_bytes, lopdf::LoadOptions::with_password(password))
+            .ok()
+            .filter(|document| !document.is_encrypted())
+    })
+}
+
 /// Extract embedded files from PDF bytes and recursively process them.
 ///
 /// Returns `(children, warnings)`. The children are `ArchiveEntry` values
 /// suitable for attaching to `InternalDocument.children`.
+///
+/// The lopdf parse and every stream inflate run on the blocking pool, and attachments are
+/// inflated one at a time under [`AttachmentLimits`].
 #[cfg(feature = "tokio-runtime")]
 pub(crate) async fn extract_and_process_embedded_files(
     pdf_bytes: &[u8],
@@ -216,385 +430,129 @@ pub(crate) async fn extract_and_process_embedded_files(
     let mut children = Vec::new();
     let mut warnings = Vec::new();
 
-    let document = match Document::load_mem(pdf_bytes) {
-        Ok(doc) => doc,
-        Err(_) => return (children, warnings),
-    };
-
-    let embedded = extract_embedded_files(&document);
-    if embedded.is_empty() {
-        return (children, warnings);
-    }
-
     if config.max_archive_depth == 0 {
         return (children, warnings);
     }
 
+    let passwords = crate::extractors::pdf::configured_passwords(config).to_vec();
+    let owned = pdf_bytes.to_vec();
+    let sources = match run_blocking_work(move || {
+        load_document_with_passwords(&owned, &passwords)
+            .map(|document| collect_attachment_sources(&document))
+            .unwrap_or_default()
+    })
+    .await
+    {
+        Ok(sources) => sources,
+        Err(error) => {
+            warnings.push(embedded_scan_failure(&error));
+            return (children, warnings);
+        }
+    };
+    if sources.is_empty() {
+        return (children, warnings);
+    }
+
     let mut child_config = config.clone();
+    if let Some(token) = child_config.cancel_token.as_mut() {
+        token.pdf_page_limit = None;
+    }
     child_config.max_archive_depth = config.max_archive_depth.saturating_sub(1);
 
-    let max_ratio = config
-        .security_limits
-        .as_ref()
-        .map(|sl| sl.max_compression_ratio)
-        .unwrap_or(100);
+    let limits = AttachmentLimits {
+        max_ratio: config
+            .security_limits
+            .as_ref()
+            .map(|sl| sl.max_compression_ratio)
+            .unwrap_or(100),
+        max_embedded_file_bytes: config.max_embedded_file_bytes,
+    };
 
-    for file in embedded {
-        if file.compressed_size > 0 {
-            let ratio = file.data.len() as f64 / file.compressed_size as f64;
-            if ratio > max_ratio as f64 {
+    for source in sources {
+        let name = source.name.clone();
+        let decoded = match run_blocking_work(move || decode_attachment(source, &limits)).await {
+            Ok(decoded) => decoded,
+            Err(error) => {
                 warnings.push(ProcessingWarning {
                     source: Cow::Borrowed("pdf_embedded_files"),
-                    message: Cow::Owned(format!(
-                        "Skipped embedded file '{}': decompression ratio {:.0}x exceeds limit {}x \
-                         (compressed {} B → decompressed {} B)",
-                        file.name,
-                        ratio,
-                        max_ratio,
-                        file.compressed_size,
-                        file.data.len(),
-                    )),
+                    message: Cow::Owned(format!("Skipped embedded file '{name}': decoding failed: {error}")),
                 });
                 continue;
             }
-        }
-
-        if config
-            .max_embedded_file_bytes
-            .is_some_and(|cap| file.data.len() as u64 > cap)
-        {
-            let cap = config.max_embedded_file_bytes.unwrap_or(0);
-            warnings.push(ProcessingWarning {
-                source: Cow::Borrowed("pdf_embedded_files"),
-                message: Cow::Owned(format!(
-                    "Skipped embedded file '{}': size {} bytes exceeds cap {} bytes",
-                    file.name,
-                    file.data.len(),
-                    cap,
-                )),
-            });
-            continue;
-        }
-
-        let mime = file.mime_type.unwrap_or_else(|| {
-            std::path::Path::new(&file.name)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .and_then(|ext| mime_guess::from_ext(ext).first())
-                .map(|m| m.to_string())
-                .unwrap_or_else(|| "application/octet-stream".to_string())
-        });
-
-        if mime == "application/octet-stream" {
-            continue;
-        }
-
-        match crate::core::extractor::extract_bytes(&file.data, &mime, &child_config).await {
-            Ok(result) => {
-                children.push(ArchiveEntry {
-                    path: file.name,
-                    mime_type: mime,
-                    result: Box::new(result),
-                });
+        };
+        let file = match decoded {
+            Ok(file) => file,
+            Err(warning) => {
+                warnings.push(warning);
+                continue;
             }
-            Err(e) => {
-                warnings.push(ProcessingWarning {
-                    source: Cow::Borrowed("pdf_embedded_files"),
-                    message: Cow::Owned(format!("Failed to extract embedded '{}': {}", file.name, e)),
-                });
-            }
-        }
+        };
+
+        process_attachment(file, &child_config, &mut children, &mut warnings).await;
     }
 
     (children, warnings)
 }
 
-#[cfg(all(test, feature = "tokio-runtime"))]
-mod tests {
-    use super::*;
-    use crate::core::config::ExtractionConfig;
-    use crate::extractors::security::SecurityLimits;
-    use lopdf::dictionary;
+#[cfg(feature = "tokio-runtime")]
+async fn process_attachment(
+    file: EmbeddedFile,
+    child_config: &crate::core::config::ExtractionConfig,
+    children: &mut Vec<ArchiveEntry>,
+    warnings: &mut Vec<ProcessingWarning>,
+) {
+    let mime = file.mime_type.unwrap_or_else(|| {
+        std::path::Path::new(&file.name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(|ext| mime_guess::from_ext(ext).first())
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "application/octet-stream".to_string())
+    });
 
-    /// Build a filespec (`/EF` -> `/F` -> embedded-file stream) object graph and
-    /// return the filespec's own object id, ready to be referenced from a `/Names`
-    /// array entry.
-    fn build_filespec(doc: &mut Document, name: &str, payload: &[u8]) -> lopdf::ObjectId {
-        use lopdf::{Dictionary, Stream, StringFormat};
-
-        let mut ef_stream_dict = Dictionary::new();
-        ef_stream_dict.set("Type", Object::Name(b"EmbeddedFile".to_vec()));
-        ef_stream_dict.set("Length", Object::Integer(payload.len() as i64));
-        let ef_stream = Stream::new(ef_stream_dict, payload.to_vec());
-        let ef_stream_id = doc.add_object(ef_stream);
-
-        let mut ef_dict = Dictionary::new();
-        ef_dict.set("F", Object::Reference(ef_stream_id));
-        let ef_dict_id = doc.add_object(ef_dict);
-
-        let mut fs_dict = Dictionary::new();
-        fs_dict.set("F", Object::String(name.as_bytes().to_vec(), StringFormat::Literal));
-        fs_dict.set("EF", Object::Reference(ef_dict_id));
-        doc.add_object(fs_dict)
+    if mime == "application/octet-stream" {
+        return;
     }
 
-    /// Wire a `/EmbeddedFiles` name-tree root into the catalog of `doc`.
-    fn attach_embedded_files_root(doc: &mut Document, root: lopdf::ObjectId) {
-        let mut names_dict = lopdf::Dictionary::new();
-        names_dict.set("EmbeddedFiles", Object::Reference(root));
-        let names_id = doc.add_object(names_dict);
-        let mut catalog_dict = lopdf::Dictionary::new();
-        catalog_dict.set("Type", Object::Name(b"Catalog".to_vec()));
-        catalog_dict.set("Names", Object::Reference(names_id));
-        let catalog_id = doc.add_object(catalog_dict);
-        doc.trailer.set("Root", Object::Reference(catalog_id));
-    }
-
-    /// A `/Kids` chain nested deeper than `MAX_EMBEDDED_NAME_TREE_DEPTH` must not
-    /// let a leaf named far down the chain surface.
-    ///
-    /// Before `MAX_EMBEDDED_NAME_TREE_DEPTH`/`visited_nodes` were added,
-    /// `collect_from_name_tree` had no bound on `/Kids` recursion at all: a name
-    /// tree node whose `/Kids` array references one of its own ancestors (a
-    /// cycle a malformed or malicious PDF can trivially construct) makes the
-    /// function recurse forever, overflowing the stack and aborting the whole
-    /// process. A stack overflow cannot be caught with `catch_unwind`, so
-    /// reproducing the crash directly in a test would take the entire test
-    /// binary down with it; instead this proves the bound that prevents it: a
-    /// legal-looking chain nested past the depth cap must not be walked to its
-    /// end, which is exactly the condition that made the cycle case unbounded.
-    #[test]
-    fn deeply_nested_kids_chain_beyond_the_depth_cap_is_not_walked() {
-        let mut doc = Document::with_version("1.7");
-
-        let leaf_fs_id = build_filespec(&mut doc, "after-budget.txt", b"unreachable");
-        let mut current = doc.add_object(dictionary! {
-            "Names" => vec![Object::string_literal("after-budget.txt"), Object::Reference(leaf_fs_id)],
-        });
-        for _ in 0..(MAX_EMBEDDED_NAME_TREE_DEPTH + 5) {
-            current = doc.add_object(dictionary! { "Kids" => vec![Object::Reference(current)] });
+    match crate::core::extractor::extract_bytes(&file.data, &mime, child_config).await {
+        Ok(result) => {
+            children.push(ArchiveEntry {
+                path: file.name,
+                mime_type: mime,
+                result: Box::new(result),
+            });
         }
-        attach_embedded_files_root(&mut doc, current);
-
-        let files = extract_embedded_files(&doc);
-        assert!(
-            files.iter().all(|f| f.name != "after-budget.txt"),
-            "leaf beyond the {MAX_EMBEDDED_NAME_TREE_DEPTH}-deep traversal cap must not be reached, got {:?}",
-            files.iter().map(|f| &f.name).collect::<Vec<_>>()
-        );
-    }
-
-    /// Positive control: an ordinary, shallow `/Kids` chain (well within the
-    /// depth cap) must still surface its embedded file exactly as before the
-    /// cap was added — this is a crash fix, not a tightening of what resolves.
-    #[test]
-    fn shallow_kids_chain_still_resolves_embedded_file() {
-        let mut doc = Document::with_version("1.7");
-        let fs_id = build_filespec(&mut doc, "report.txt", b"hello");
-        let leaf = doc.add_object(dictionary! {
-            "Names" => vec![Object::string_literal("report.txt"), Object::Reference(fs_id)],
-        });
-        let mid = doc.add_object(dictionary! { "Kids" => vec![Object::Reference(leaf)] });
-        let root = doc.add_object(dictionary! { "Kids" => vec![Object::Reference(mid)] });
-        attach_embedded_files_root(&mut doc, root);
-
-        let files = extract_embedded_files(&doc);
-        assert_eq!(
-            files.len(),
-            1,
-            "expected the shallow chain's leaf file to be found, got {:?}",
-            files.iter().map(|f| &f.name).collect::<Vec<_>>()
-        );
-        assert_eq!(files[0].name, "report.txt");
-        assert_eq!(files[0].data.as_slice(), b"hello".as_slice());
-    }
-
-    #[test]
-    fn test_extract_embedded_files_no_names() {
-        let doc = Document::with_version("1.5");
-        let files = extract_embedded_files(&doc);
-        assert!(files.is_empty());
-    }
-
-    /// Build a synthetic `EmbeddedFile` with a given compressed and decompressed size
-    /// and check whether the ratio guard would fire.
-    fn ratio_would_skip(compressed: usize, decompressed: usize, max_ratio: usize) -> bool {
-        if compressed == 0 {
-            return false;
+        Err(e) => {
+            warnings.push(ProcessingWarning {
+                source: Cow::Borrowed("pdf_embedded_files"),
+                message: Cow::Owned(format!("Failed to extract embedded '{}': {}", file.name, e)),
+            });
         }
-        let ratio = decompressed as f64 / compressed as f64;
-        ratio > max_ratio as f64
-    }
-
-    #[test]
-    fn test_ratio_guard_fires_above_limit() {
-        assert!(ratio_would_skip(1, 1001, 1000));
-    }
-
-    #[test]
-    fn test_ratio_guard_passes_at_exact_limit() {
-        assert!(!ratio_would_skip(1, 1000, 1000));
-    }
-
-    #[test]
-    fn test_ratio_guard_passes_when_compressed_zero() {
-        assert!(!ratio_would_skip(0, 50_000, 100));
-    }
-
-    #[test]
-    fn test_ratio_guard_passes_below_limit() {
-        assert!(!ratio_would_skip(100, 9_999, 100));
-        assert!(ratio_would_skip(100, 10_001, 100));
-    }
-
-    #[tokio::test]
-    async fn test_no_embedded_files_returns_empty() {
-        let doc_bytes = {
-            let mut doc = Document::with_version("1.5");
-            let mut buf = Vec::new();
-            doc.save_to(&mut buf).unwrap();
-            buf
-        };
-        let config = ExtractionConfig::default();
-        let (children, warnings) = extract_and_process_embedded_files(&doc_bytes, &config).await;
-        assert!(children.is_empty());
-        assert!(warnings.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_embedded_file_over_size_cap_skipped_with_warning() {
-        use lopdf::{Dictionary, Object, Stream};
-
-        let mut doc = Document::with_version("1.5");
-
-        let payload: Vec<u8> = vec![0u8; 200];
-
-        let mut ef_stream_dict = Dictionary::new();
-        ef_stream_dict.set("Type", Object::Name(b"EmbeddedFile".to_vec()));
-        ef_stream_dict.set("Length", Object::Integer(payload.len() as i64));
-        let ef_stream = Stream::new(ef_stream_dict, payload.clone());
-        let ef_stream_id = doc.add_object(ef_stream);
-
-        let mut ef_dict = Dictionary::new();
-        ef_dict.set("F", Object::Reference(ef_stream_id));
-        let ef_dict_id = doc.add_object(ef_dict);
-
-        let mut fs_dict = Dictionary::new();
-        fs_dict.set("Type", Object::Name(b"Filespec".to_vec()));
-        fs_dict.set("F", Object::String(b"test.txt".to_vec(), lopdf::StringFormat::Literal));
-        fs_dict.set("EF", Object::Reference(ef_dict_id));
-        let fs_dict_id = doc.add_object(fs_dict);
-
-        let names_arr = Object::Array(vec![
-            Object::String(b"test.txt".to_vec(), lopdf::StringFormat::Literal),
-            Object::Reference(fs_dict_id),
-        ]);
-        let mut ef_names_dict = Dictionary::new();
-        ef_names_dict.set("Names", names_arr);
-        let ef_names_id = doc.add_object(ef_names_dict);
-
-        let mut names_dict = Dictionary::new();
-        names_dict.set("EmbeddedFiles", Object::Reference(ef_names_id));
-        let names_id = doc.add_object(names_dict);
-
-        let mut pages_dict = Dictionary::new();
-        pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
-        pages_dict.set("Kids", Object::Array(vec![]));
-        pages_dict.set("Count", Object::Integer(0));
-        let pages_id = doc.add_object(pages_dict);
-
-        let mut catalog_dict = Dictionary::new();
-        catalog_dict.set("Type", Object::Name(b"Catalog".to_vec()));
-        catalog_dict.set("Pages", Object::Reference(pages_id));
-        catalog_dict.set("Names", Object::Reference(names_id));
-        let catalog_id = doc.add_object(catalog_dict);
-        doc.trailer.set("Root", Object::Reference(catalog_id));
-
-        let mut buf = Vec::new();
-        doc.save_to(&mut buf).unwrap();
-
-        let config = ExtractionConfig {
-            max_embedded_file_bytes: Some(10),
-            ..Default::default()
-        };
-        let (_children, warnings) = extract_and_process_embedded_files(&buf, &config).await;
-
-        let cap_warnings: Vec<_> = warnings.iter().filter(|w| w.message.contains("exceeds cap")).collect();
-        assert_eq!(
-            cap_warnings.len(),
-            1,
-            "expected one size-cap warning, got: {:?}",
-            warnings
-        );
-        assert!(
-            cap_warnings[0].message.contains("test.txt"),
-            "warning must name the file: {}",
-            cap_warnings[0].message
-        );
-    }
-
-    #[tokio::test]
-    async fn test_embedded_file_ratio_exceeded_skipped_with_warning() {
-        use lopdf::{Dictionary, Object, Stream};
-
-        let mut doc = Document::with_version("1.5");
-        let payload: Vec<u8> = b"Hello".to_vec();
-        let mut ef_stream_dict = Dictionary::new();
-        ef_stream_dict.set("Type", Object::Name(b"EmbeddedFile".to_vec()));
-        ef_stream_dict.set("Length", Object::Integer(payload.len() as i64));
-        let ef_stream = Stream::new(ef_stream_dict, payload.clone());
-        let ef_stream_id = doc.add_object(ef_stream);
-
-        let mut ef_dict = Dictionary::new();
-        ef_dict.set("F", Object::Reference(ef_stream_id));
-        let ef_dict_id = doc.add_object(ef_dict);
-
-        let mut fs_dict = Dictionary::new();
-        fs_dict.set("F", Object::String(b"note.txt".to_vec(), lopdf::StringFormat::Literal));
-        fs_dict.set("EF", Object::Reference(ef_dict_id));
-        let fs_dict_id = doc.add_object(fs_dict);
-
-        let names_arr = Object::Array(vec![
-            Object::String(b"note.txt".to_vec(), lopdf::StringFormat::Literal),
-            Object::Reference(fs_dict_id),
-        ]);
-        let mut ef_names_dict = Dictionary::new();
-        ef_names_dict.set("Names", names_arr);
-        let ef_names_id = doc.add_object(ef_names_dict);
-
-        let mut names_dict = Dictionary::new();
-        names_dict.set("EmbeddedFiles", Object::Reference(ef_names_id));
-        let names_id = doc.add_object(names_dict);
-
-        let mut pages_dict = Dictionary::new();
-        pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
-        pages_dict.set("Kids", Object::Array(vec![]));
-        pages_dict.set("Count", Object::Integer(0));
-        let pages_id = doc.add_object(pages_dict);
-
-        let mut catalog_dict = Dictionary::new();
-        catalog_dict.set("Type", Object::Name(b"Catalog".to_vec()));
-        catalog_dict.set("Pages", Object::Reference(pages_id));
-        catalog_dict.set("Names", Object::Reference(names_id));
-        let catalog_id = doc.add_object(catalog_dict);
-        doc.trailer.set("Root", Object::Reference(catalog_id));
-
-        let mut buf = Vec::new();
-        doc.save_to(&mut buf).unwrap();
-
-        let config = ExtractionConfig {
-            security_limits: Some(SecurityLimits {
-                max_compression_ratio: 1,
-                ..SecurityLimits::default()
-            }),
-            ..Default::default()
-        };
-        let (_children, warnings) = extract_and_process_embedded_files(&buf, &config).await;
-        let ratio_warnings: Vec<_> = warnings.iter().filter(|w| w.message.contains("ratio")).collect();
-        assert!(
-            ratio_warnings.is_empty(),
-            "stored-mode stream must not trigger ratio guard: {:?}",
-            ratio_warnings
-        );
     }
 }
+
+/// Run synchronous work on the blocking pool.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+async fn run_blocking_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
+/// wasm32 has no tokio runtime, so `spawn_blocking` panics there and leaves the extract promise
+/// pending forever; the work runs inline on the single thread instead. ~keep
+#[cfg(all(feature = "tokio-runtime", target_arch = "wasm32"))]
+async fn run_blocking_work<T>(work: impl FnOnce() -> T) -> Result<T, std::convert::Infallible> {
+    Ok(work())
+}
+
+#[cfg(feature = "tokio-runtime")]
+fn embedded_scan_failure(error: &impl std::fmt::Display) -> ProcessingWarning {
+    ProcessingWarning {
+        source: Cow::Borrowed("pdf_embedded_files"),
+        message: Cow::Owned(format!("Embedded file scan failed: {error}")),
+    }
+}
+
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod tests;

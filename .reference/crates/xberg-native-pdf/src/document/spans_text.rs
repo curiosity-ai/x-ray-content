@@ -5,6 +5,20 @@
 //! `impl` is the same inherent impl and sees the parent's private items unchanged. ~keep
 
 use super::*;
+use crate::text::complex_script_detector::is_han_or_kana;
+
+/// What the geometry at a soft-hyphen seam says about the wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SoftHyphenSeam {
+    /// The baseline dropped by about one line and the continuation returned to
+    /// the left of where the previous run ended.
+    Close,
+    /// Neither a wrap nor contiguous glyphs: the marker survives and the seam
+    /// is made non-empty.
+    Keep,
+    /// Contiguous glyphs on one line, a word the file split into two runs.
+    Contiguous,
+}
 
 impl PdfDocument {
     /// Normalize Kangxi Radical characters to CJK Unified Ideographs.
@@ -98,6 +112,7 @@ impl PdfDocument {
             if has_presentation_form && has_internal_whitespace && total >= 4 && rtl_count * 2 > total {
                 let reversed: String = span.text.chars().rev().collect();
                 span.text = reversed;
+                span.inferred_space_offsets.clear();
             }
         }
 
@@ -188,6 +203,7 @@ impl PdfDocument {
                 let last_span = &spans[run_end - 1];
                 let new_width = (last_span.bbox.x + last_span.bbox.width) - spans[run_start].bbox.x;
                 spans[run_start].text = reversed_text;
+                spans[run_start].inferred_space_offsets.clear();
                 spans[run_start].bbox.width = new_width;
 
                 spans.drain(run_start + 1..run_end);
@@ -587,10 +603,36 @@ impl PdfDocument {
             }
     }
 
+    /// Keep a small, separate numeric script from changing the value of a
+    /// preceding number in plain text (`comma 3` + footnote `5` is not `35`).
+    /// A text-rise operator can mark the script even without a smaller font.
+    fn needs_numeric_script_boundary(base: &TextSpan, script: &TextSpan) -> bool {
+        if !base.text.chars().next_back().is_some_and(|c| c.is_ascii_digit())
+            || script.text.is_empty()
+            || script.text.chars().count() > 3
+            || !script.text.chars().all(|c| c.is_ascii_digit())
+            || (script.font_size >= base.font_size * 0.8 && script.text_rise.abs() < 0.10)
+        {
+            return false;
+        }
+
+        let gap = script.bbox.x - (base.bbox.x + base.bbox.width);
+        let y_diff = (base.bbox.y - script.bbox.y).abs();
+        gap >= -0.1 * base.font_size && gap <= 0.25 * base.font_size && y_diff <= 0.75 * base.font_size
+    }
+
     /// # Returns
     /// `true` if a space should be inserted between the spans
     pub(super) fn should_insert_space(prev: &TextSpan, current: &TextSpan) -> bool {
-        let font_size = prev.font_size.max(current.font_size).max(1.0);
+        // The smaller run sets the threshold: too large fuses two words the page
+        // draws apart (`And` 13 pt beside `welcomes` 9 pt gave `Andwelcomes`),
+        // too small only separates what is already separate. A missing size
+        // falls back to the larger. ~keep
+        let font_size = if prev.font_size > 0.0 && current.font_size > 0.0 {
+            prev.font_size.min(current.font_size).max(1.0)
+        } else {
+            prev.font_size.max(current.font_size).max(1.0)
+        };
 
         // Same-line gate. Uses the shared threshold so the assembly
         // loop's same-line decision and the space-insertion decision
@@ -605,19 +647,8 @@ impl PdfDocument {
         // inserting a space would produce incorrect tokenisation. ~keep
         let prev_tail = prev.text.chars().next_back();
         let curr_head = current.text.chars().next();
-        let is_cjk = |c: char| {
-            matches!(
-                c as u32,
-                0x3040..=0x309F
-                | 0x30A0..=0x30FF
-                | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xAC00..=0xD7AF
-                | 0x20000..=0x2A6DF
-                | 0xFF00..=0xFFEF
-                | 0x3000..=0x303F
-            )
-        };
+        let is_cjk =
+            |c: char| is_han_or_kana(c) || matches!(c as u32, 0xAC00..=0xD7AF | 0xFF00..=0xFFEF | 0x3000..=0x303F);
         if prev_tail.is_some_and(is_cjk) && curr_head.is_some_and(is_cjk) {
             return false;
         }
@@ -660,6 +691,10 @@ impl PdfDocument {
         let prev_end_x = prev.bbox.x + prev.bbox.width;
         let gap = current.bbox.x - prev_end_x;
 
+        if Self::needs_numeric_script_boundary(prev, current) {
+            return true;
+        }
+
         // CJK script ↔ non-CJK boundary: pdftotext (and the GT it produces)
         // inserts a space wherever a CJK *script* glyph (ideograph, kana, or
         // hangul) meets a Latin/digit character on the same line, regardless
@@ -675,18 +710,7 @@ impl PdfDocument {
         // technical documents — pdftotext keeps "60000≤Q＜80000"
         // "20＜μ≤30" as compound tokens (issue 484, issue-336). Forcing a
         // boundary space there destroys the compound and regresses Jaccard. ~keep
-        let is_cjk_script = |c: char| {
-            matches!(
-                c as u32,
-                0x3040..=0x309F
-                | 0x30A0..=0x30FF
-                | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xAC00..=0xD7AF
-                | 0x20000..=0x2A6DF
-                | 0xFF66..=0xFF9F
-            )
-        };
+        let is_cjk_script = |c: char| is_han_or_kana(c) || matches!(c as u32, 0xAC00..=0xD7AF | 0xFF66..=0xFF9F);
         let crosses_cjk_boundary = match (prev_tail, curr_head) {
             (Some(p), Some(c)) => is_cjk_script(p) != is_cjk_script(c),
             _ => false,
@@ -729,7 +753,20 @@ impl PdfDocument {
         // Space threshold: 0.15 × font size
         // Typical space width is ~0.25em, so 0.15em catches gaps > 60% of a space.
         // This aligns with the text extractor's font-aware threshold (~50% of space width). ~keep
-        let space_threshold = font_size * 0.15;
+        // Only a ligature drawn as its own run is relaxed; a word-final ligature inside a
+        // longer run sits next to a real word gap that is nearly as narrow. A run is a ligature
+        // by its code point or by the mark the decoder set when it expanded the glyph to letters,
+        // never by its letters: real words contain `ff` and `fi`. The mark counts only while the
+        // text is still the expansion, so a run that gained text since the decode is no ligature. ~keep
+        let is_bare_ligature = |span: &TextSpan| {
+            span.is_expanded_ligature() || crate::extractors::text::starts_with_agl_ligature(&span.text)
+        };
+        let bare_ligature_run = is_bare_ligature(prev) || is_bare_ligature(current);
+        let space_threshold = if bare_ligature_run {
+            font_size * 0.15 * crate::extractors::text::LIGATURE_BOUNDARY_GAP_FACTOR
+        } else {
+            font_size * 0.15
+        };
 
         // Insert space if gap is significant. Previously the upper bound was
         // `gap < font_size * 5.0` on the rationale that very large gaps mean
@@ -1031,6 +1068,9 @@ impl PdfDocument {
                 if !is_valid_base {
                     continue;
                 }
+                if Self::needs_numeric_script_boundary(base, sub) {
+                    continue;
+                }
                 let base_right = base.bbox.x + base.bbox.width;
                 let x_dist = sub_x - base_right;
                 let y_diff_abs = (base.bbox.y - sub_y).abs();
@@ -1070,9 +1110,9 @@ impl PdfDocument {
             return;
         }
 
-        // Collect (base_idx, sub_idx, sub_text, sub_right_edge, sub_char_widths, sub_fs)
+        // Collect (base_idx, sub_idx, sub_text, sub_right_edge, sub_char_widths, sub_fs, sub_inferred_spaces)
         // before mutating spans. ~keep
-        let ops: Vec<(usize, usize, String, f32, Vec<f32>, f32)> = to_merge
+        let ops: Vec<(usize, usize, String, f32, Vec<f32>, f32, Vec<usize>)> = to_merge
             .iter()
             .map(|pair| {
                 let (bi, si) = *pair;
@@ -1084,6 +1124,7 @@ impl PdfDocument {
                     sub.bbox.x + sub.bbox.width,
                     sub.char_widths.clone(),
                     sub.font_size,
+                    sub.inferred_space_offsets.clone(),
                 )
             })
             .collect();
@@ -1097,9 +1138,13 @@ impl PdfDocument {
         // After merging sub text, char_count grows but cw_len stays the same, which would
         // cause the split to re-separate the merged token (e.g. "k1" → "k 1"). Adding
         // estimated widths for the sub characters prevents this. ~keep
-        for (base_idx, _, sub_text, sub_right, sub_cw, sub_fs) in &ops {
+        for (base_idx, _, sub_text, sub_right, sub_cw, sub_fs, sub_inferred) in &ops {
             let base = &mut spans[*base_idx];
+            let offset = base.text.len();
             base.text.push_str(sub_text);
+            for &inferred in sub_inferred {
+                base.mark_inferred_space(offset + inferred);
+            }
             let base_right = base.bbox.x + base.bbox.width;
             if *sub_right > base_right {
                 base.bbox.width = sub_right - base.bbox.x;
@@ -1118,7 +1163,7 @@ impl PdfDocument {
             }
         }
 
-        let to_remove: std::collections::HashSet<usize> = ops.iter().map(|(_, si, _, _, _, _)| *si).collect();
+        let to_remove: std::collections::HashSet<usize> = ops.iter().map(|(_, si, _, _, _, _, _)| *si).collect();
         let mut idx = 0usize;
         spans.retain(|_| {
             let keep = !to_remove.contains(&idx);
@@ -1144,31 +1189,89 @@ impl PdfDocument {
         }
         if Self::is_column_spanning_decimal(span) {
             let dot = span.text.find('.').unwrap();
-            Self::push_str_without_soft_hyphens(out, &span.text[..dot]);
+            out.push_str(&span.text[..dot]);
             out.push(' ');
-            Self::push_str_without_soft_hyphens(out, &span.text[dot + 1..]);
+            out.push_str(&span.text[dot + 1..]);
         } else if let Some(split) = Self::char_widths_boundary_split(span) {
-            Self::push_str_without_soft_hyphens(out, &span.text[..split]);
+            out.push_str(&span.text[..split]);
             out.push(' ');
-            Self::push_str_without_soft_hyphens(out, &span.text[split..]);
+            out.push_str(&span.text[split..]);
         } else {
-            Self::push_str_without_soft_hyphens(out, &span.text);
+            out.push_str(&span.text);
         }
     }
 
-    /// Append `s` to `out`, dropping U+00AD (SOFT HYPHEN). Per ISO 32000-1
-    /// §14.8.2.2.3 a soft hyphen only marks a discretionary line-break point —
-    /// it is never meaningful rendered content, so it must not survive into
-    /// flat-text output regardless of whether it sits at a line boundary (the
-    /// PDF's own line wrap is not preserved here) or mid-word within a span
-    /// whose glyphs were positioned individually.
-    #[inline]
-    fn push_str_without_soft_hyphens(out: &mut String, s: &str) {
-        if s.contains('\u{00AD}') {
-            out.extend(s.chars().filter(|&c| c != '\u{00AD}'));
-        } else {
-            out.push_str(s);
+    /// Act on a soft-hyphen seam between `prev` and `span`, and report whether
+    /// `span` has been consumed.
+    ///
+    /// U+00AD marks a break offered *inside* a word (ISO 32000-1:2008
+    /// §14.8.2.2.3), but WinAnsi code 255 "shall be typographically the same as
+    /// hyphen" (Annex D note 5), so a marker inside one span is a painted
+    /// character and is kept. Only a seam between two spans can be a wrap, and
+    /// the only evidence is geometry that is gone once the text is assembled.
+    /// On a wrap the marker is dropped and `span` written here; otherwise
+    /// `text` is left for the caller's own cascade to append `span`.
+    pub(super) fn apply_soft_hyphen_seam(text: &mut String, prev: &TextSpan, span: &TextSpan) -> bool {
+        let marker_seam = text
+            .strip_suffix('\u{00AD}')
+            .is_some_and(|t| t.ends_with(char::is_alphabetic))
+            && span.text.starts_with(char::is_alphabetic);
+        if !marker_seam || (prev.rotation_degrees - span.rotation_degrees).abs() > 0.5 {
+            return false;
         }
+        let em = prev.font_size.max(span.font_size).max(6.0);
+        let drop = prev.bbox.y - span.bbox.y;
+        let seam_gap = span.bbox.x - (prev.bbox.x + prev.bbox.width);
+        match Self::soft_hyphen_seam(em, drop, seam_gap) {
+            SoftHyphenSeam::Close => {
+                text.pop();
+                Self::push_span_text(text, span);
+                true
+            }
+            SoftHyphenSeam::Keep => {
+                // An empty seam reads downstream as proof the runs are
+                // contiguous; on a re-ordered scan the next run can start 40 pt
+                // left of where this one ended, so make the seam non-empty. ~keep
+                text.push(' ');
+                false
+            }
+            SoftHyphenSeam::Contiguous => {
+                // A marker with a real advance was painted, so joining across it
+                // would delete a character the page draws (`Campus<shy>Main`).
+                // One without an advance was never drawn: a true break
+                // opportunity, closed by the existing rule. ~keep
+                if Self::soft_hyphen_was_painted(prev) {
+                    let cut = text.len() - '\u{00AD}'.len_utf8();
+                    text.truncate(cut);
+                    Self::push_span_text(text, span);
+                    text.insert(cut, '\u{00AD}');
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// `char_widths` holds per-character advances and is only trustworthy when
+    /// it matches the text length, the same condition `to_chars` applies.
+    fn soft_hyphen_was_painted(prev: &TextSpan) -> bool {
+        prev.char_widths.len() == prev.text.chars().count() && prev.char_widths.last().is_some_and(|w| *w > 0.0)
+    }
+
+    /// Classify a soft-hyphen seam from the geometry either side of it: `em` is
+    /// the larger font size, `drop` the baseline fall from the previous run, and
+    /// `seam_gap` the distance from where the previous run ended to where this
+    /// one starts (negative when it begins to the left). Real wraps sit at
+    /// 1.08-1.40 em of drop; the false joins on re-ordered scans at -0.29 to
+    /// +0.59 em, which is band jitter rather than a line advance.
+    pub(super) fn soft_hyphen_seam(em: f32, drop: f32, seam_gap: f32) -> SoftHyphenSeam {
+        if drop >= em * 0.6 && drop <= em * 1.6 && seam_gap < -em {
+            return SoftHyphenSeam::Close;
+        }
+        if drop.abs() <= em * 0.35 && seam_gap > -em * 0.35 && seam_gap < em * 0.6 {
+            return SoftHyphenSeam::Contiguous;
+        }
+        SoftHyphenSeam::Keep
     }
 
     /// Append a span's text to the structure-tree assembly, reversing a

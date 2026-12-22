@@ -11,6 +11,15 @@ homepage = "https://xberg.io"
 documentation = "https://docs.xberg.io"
 keywords = ["document", "extraction", "cli", "tool", "parser"]
 categories = ["command-line-utilities", "text-processing"]
+include = [
+  "/src/**",
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/LICENSE*",
+  "/README*",
+  "/build.rs",
+  "!/src/commands/overrides/tests/**",
+]
 
 [package.metadata.cargo-machete]
 ignored = ["serde_toon_format"]
@@ -29,14 +38,12 @@ name = "xberg"
 path = "src/main.rs"
 
 [features]
-# `formats-no-heic`, not `formats`: HEIC/HEIF decoding links native `libheif`
-# (libheif-sys), which has no build path on a stock Windows toolchain, so
-# `cargo install xberg-cli` failed there building `libheif-sys` (#1361). The
-# default now installs cleanly on every platform; HEIC is opt-in via
-# `--features heic` (or `all`). The prebuilt release binaries, Docker `all`
-# image, and Homebrew bottle re-add `heic` explicitly (CI has libheif). ~keep
+# `formats` includes pure-Rust HEIC/HEIF/AVIF (`heifer`, which replaced native
+# libheif and its #1361 Windows toolchain blocker), so `cargo install xberg-cli`
+# supports HEIC out of the box. `formats-no-heic` stays for the slim `binstall`
+# profile and opt-out builds. ~keep
 default = [
-    "formats-no-heic",
+    "formats",
     "analysis",
     "core-cli",
     "embeddings",
@@ -53,6 +60,7 @@ default = [
     "layout-detection",
     "chunking-tokenizers",
     "tree-sitter",
+    "redaction",
 ]
 pdf-surface = ["xberg/pdf"]
 # Gates `--pdf-backend pdfium` (#700): PdfBackend::Pdfium always exists once
@@ -75,38 +83,32 @@ pdf-pdfium-surface = ["pdf-surface", "xberg/pdf-pdfium"]
 pdf-heuristic = ["pdf-surface"]
 pdf-ocr = ["pdf-heuristic", "ocr-surface", "xberg/ocr"]
 formula-recognition = ["layout-detection", "xberg/formula-recognition"]
-formats = ["pdf-surface", "xberg/formats"]
+formats = ["formats-no-heic", "pdf-surface", "xberg/formats"]
 # `formats` minus `heic`: the same pure-Rust extractor set (pdf, office, excel,
 # email, html, xml, archives, notebook, hwp/hwpx, iwork, wordperfect, svg, mdx)
-# with NO libheif link-time dependency. Backs `legacy-base` (so the base carries
-# no native heic link) and the self-contained `binstall` profile. HEIC stays
-# available wherever `formats`/`heic`/`default` are listed explicitly. ~keep
+# without the HEIC decoder. Backs `legacy-base` and the self-contained `binstall`
+# profile. ~keep
 formats-no-heic = ["pdf-surface", "xberg/formats-no-heic"]
 analysis = ["xberg/analysis"]
 url-surface = []
 core-cli = ["url-surface", "xberg/url-ingestion", "xberg/cli"]
 # Internal compatibility aggregate. Before lean PDF profiles existed, every
 # xberg-cli feature inherited these capabilities from the dependency declaration.
-# Uses `formats-no-heic` (not `formats`) so the base every feature pulls carries
-# no libheif link-time dep; `default`/`all`/`heic` re-add HEIC explicitly. This is
-# what lets the `binstall` profile produce a fully static, dylib-free binary. ~keep
+# Uses `formats-no-heic` (not `formats`); `default`/`all`/`heic` re-add HEIC
+# explicitly. The `binstall` profile builds on it for a fully static binary. ~keep
 legacy-base = ["formats-no-heic", "analysis", "core-cli", "ocr-surface"]
 ort-bundled = ["legacy-base", "xberg/ort-bundled"]
-# Load ONNX Runtime at runtime (dlopen) instead of static-linking a prebuilt.
-# The x86_64-apple-darwin CLI is built with the normal default features PLUS
-# this, so it keeps full feature parity with the aarch64 CLI: ort-sys
+# Load ONNX Runtime at runtime (dlopen) instead of linking it, so a process that
+# never builds a model session never maps the library. The Linux gnu and macOS
+# release CLIs are built with their normal features PLUS this: ort-sys
 # `disable-linking` (pulled by load-dynamic) short-circuits its build script
-# before the (nonexistent) x86_64-mac prebuilt is ever resolved. ort finds
-# libonnxruntime.dylib relative to the executable, so the release tarball just
-# ships the dylib next to the `xberg` binary — no ORT_DYLIB_PATH needed.
-ort-dynamic = ["legacy-base", "xberg/ort-dynamic"]
-
-# Native Intel macOS (x86_64-apple-darwin) platform aggregate. Passthrough to
-# the xberg `macos-intel-target` set (full feature parity, ort loaded
-# dynamically). Used by the bindings via alef target overrides; the CLI release
-# build instead keeps its default features and adds `ort-dynamic` for exact
-# parity with the aarch64 CLI.
-macos-intel = ["legacy-base", "ocr-surface", "pdf-surface", "xberg/macos-intel-target"]
+# before any prebuilt is resolved, so feature parity is unchanged. xberg loads
+# the library on first model use from an absolute ORT_DYLIB_PATH, else from
+# beside the executable or, for `<prefix>/bin/xberg`, `<prefix>/lib`, which is
+# where the release archives and images ship Microsoft's pinned runtime; only
+# files owned by root or the user and not writable by other users are loaded
+# (`ort-strict-discovery`, `ort_discovery::resolve_ort_library`). ~keep
+ort-dynamic = ["legacy-base", "xberg/ort-dynamic", "xberg/ort-strict-discovery"]
 
 # Dependency-free marker for OCR-capable CLI flags. Candle/VLM backends enable
 # this without pulling the native Tesseract implementation.
@@ -142,6 +144,10 @@ liter-llm = ["legacy-base", "ocr-surface", "xberg/liter-llm"]
 # containers built with `--features all` ship it. It stays opt-in at runtime —
 # it runs only when a classification LLM config is supplied.
 classification = ["legacy-base", "xberg/classification"]
+# Experimental local CPU ONNX adapters. Deliberately absent from `default`/`all`: they link ONNX
+# Runtime and load multi-gigabyte, unqualified candidate artifacts only when explicitly selected.
+classification-onnx = ["classification", "xberg/classification-onnx"]
+captioning-onnx = ["captioning", "xberg/captioning-onnx"]
 # VLM image captioning (issue #1382): like classification it rides the already-
 # enabled `liter-llm` HTTP path (no ORT/model deps). It was silently absent from
 # container builds — `all` never enabled it, so the processor was compiled out and
@@ -156,20 +162,28 @@ ner-onnx = ["legacy-base", "xberg/ner-onnx"]
 # summarization, so these stages actually run in `--features all` containers.
 ner-llm = ["legacy-base", "xberg/ner-llm"]
 summarization = ["legacy-base", "xberg/summarization"]
+# Redaction was absent from every CLI build, so a `redaction` block in a CLI config was
+# silently dropped, the same failure #1336 describes for NER. Pure Rust, so it also ships
+# in `binstall`. ~keep
+redaction = ["legacy-base", "xberg/redaction"]
 summarization-llm = ["legacy-base", "xberg/summarization-llm"]
 # Audio transcription is intentionally opt-in because it adds the Whisper/ORT
 # inference stack. The `all` release and container profile enables it so the CLI
 # exposes every capability included by xberg's corresponding full feature set.
 transcription = ["legacy-base", "xberg/transcription"]
 heic = ["legacy-base", "formats", "xberg/heic"]
+# Same as `heic`, kept so existing feature lists still build. It opened a native HEIF library on
+# the first decode (ADR-0019); heifer is compiled in and needs no library. ~keep
+heic-dynamic = ["heic", "xberg/heic-dynamic"]
 # Self-contained static single-file CLI for `cargo binstall xberg-cli`. Every
 # capability here is pure-Rust and statically linkable on musl: document
-# extraction (formats-no-heic), analysis, chunking, tree-sitter, URL ingestion,
+# extraction (`formats-no-heic`), analysis, chunking, tree-sitter, URL ingestion,
 # and LLM-http post-processing. Deliberately EXCLUDES everything that needs a
-# shared native library binstall cannot place: no ONNX (`embeddings`,
-# `layout-detection`, `paddle-ocr`, `ner-onnx`), no Tesseract `ocr`, no `heic`.
+# shared native library binstall cannot place -- no ONNX (`embeddings`,
+# `layout-detection`, `paddle-ocr`, `ner-onnx`) and no Tesseract `ocr` -- and
+# omits `heic` (`heifer`, pure Rust) to keep the static binstall binary slimmer.
 # Built with `--no-default-features --features binstall` on both musl arches.
-# ONNX/Tesseract/HEIC remain available via Homebrew and the bundled tarballs. ~keep
+# `heic` ships in `default`, `cargo install xberg-cli`, Homebrew, and the bundled tarballs. ~keep
 binstall = [
     "formats-no-heic",
     "analysis",
@@ -179,6 +193,7 @@ binstall = [
     "liter-llm",
     "chunking-tokenizers",
     "tree-sitter",
+    "redaction",
 ]
 # `binstall` plus Candle's pure-Rust VLM OCR (TrOCR + PaddleOCR-VL). These two
 # backends run CPU inference with NO ONNX/native deps (unlike `candle-vlm-ocr`,
@@ -187,6 +202,7 @@ binstall = [
 # target feature that the musl aarch64 baseline lacks, so aarch64 ships plain
 # `binstall` (extraction, no Candle OCR). ~keep
 binstall-ocr = ["binstall", "candle-trocr", "candle-paddleocr-vl"]
+mimalloc = ["dep:mimalloc"]
 all = [
     "default",
     "api",
@@ -222,6 +238,7 @@ libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_toon_format = { workspace = true }
+tempfile = { workspace = true }
 # xberg-cli is native-only (never built for wasm32); restore the OS-dependent tokio features
 # trimmed from the workspace-level baseline (see root Cargo.toml).
 tokio = { workspace = true, features = ["process", "fs", "rt-multi-thread"] }
@@ -230,7 +247,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tree-sitter-language-pack = { workspace = true, features = ["dynamic-loading", "download", "serde"], optional = true }
 xberg = { workspace = true, features = ["tokio-runtime", "simd-utf8"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
+
 [dev-dependencies]
+async-trait = { workspace = true }
 bytes = { workspace = true }
-tempfile = { workspace = true }
-ureq = { version = "3.4", features = ["json"] }
+ureq = { version = "3.6", features = ["json"] }
+xberg-child-test = { workspace = true }
+
+[lints]
+workspace = true

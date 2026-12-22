@@ -23,6 +23,9 @@ use std::path::Path;
 pub struct FrameworkScore {
     pub framework: String,
     pub success: bool,
+    /// Whether the scores below count in comparisons: a success, or a zero-overlap failure,
+    /// which returned the wrong text and counts at the TF1 of 0 it was scored with.
+    pub scored: bool,
     /// Text token F1 (`f1_score_text`).
     pub tf1: Option<f64>,
     /// Numeric token F1 (`f1_score_numeric`).
@@ -88,6 +91,7 @@ fn score_from_result(result: &BenchmarkResult) -> FrameworkScore {
     FrameworkScore {
         framework: base_framework(&result.framework).to_string(),
         success: result.success,
+        scored: crate::types::has_quality_result(result),
         tf1: quality.map(|q| q.f1_score_text),
         numeric_f1: quality.map(|q| q.f1_score_numeric),
         sf1: quality.and_then(|q| q.f1_score_layout),
@@ -122,13 +126,13 @@ pub fn build_document_rows(results: &[BenchmarkResult], config: &GapConfig) -> V
         let file_size = frameworks.values().map(|(_, size)| *size).max().unwrap_or(0);
 
         let xberg = frameworks.get(&config.baseline).map(|(s, _)| s);
-        let xberg_combined = xberg.and_then(|s| s.combined.filter(|_| s.success));
+        let xberg_combined = xberg.and_then(|s| s.combined.filter(|_| s.scored));
 
         let best = config
             .competitors
             .iter()
             .filter_map(|name| frameworks.get(name).map(|(s, _)| s))
-            .filter(|s| s.success)
+            .filter(|s| s.scored)
             .filter_map(|s| s.combined.map(|c| (s, c)))
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -181,9 +185,37 @@ fn fmt_delta(value: Option<f64>) -> String {
     }
 }
 
+/// How far TF1 and SF1 deficits must diverge before the loss is attributed to one of them
+/// rather than to both.
+const LOSING_SIDE_MARGIN: f64 = 0.02;
+
+/// Number of worst-losing documents the token-loss section itemises.
+const TOKEN_DIAGNOSTIC_ROWS: usize = 10;
+
 /// Render the gap report markdown from the per-document rows.
 pub fn render_markdown(rows: &[DocumentRow], config: &GapConfig) -> String {
     let mut out = String::new();
+    push_header(&mut out, config);
+
+    let mut losses: Vec<&DocumentRow> = rows
+        .iter()
+        .filter(|r| r.combined_deficit.map(|d| d > 0.0).unwrap_or(false))
+        .collect();
+    losses.sort_by(|a, b| {
+        b.combined_deficit
+            .partial_cmp(&a.combined_deficit)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    push_summary(&mut out, rows, &losses);
+    push_loss_table(&mut out, &losses);
+    push_token_diagnostics(&mut out, &losses, config);
+    push_layout_vs_docling(&mut out, rows, config);
+
+    out
+}
+
+fn push_header(out: &mut String, config: &GapConfig) {
     out.push_str("# PDF quality gap report\n\n");
     out.push_str(&format!(
         "Heuristics path: `{}` — Layout path: `{}` — Competitors: {}\n\n",
@@ -196,17 +228,9 @@ pub fn render_markdown(rows: &[DocumentRow], config: &GapConfig) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     ));
+}
 
-    let mut losses: Vec<&DocumentRow> = rows
-        .iter()
-        .filter(|r| r.combined_deficit.map(|d| d > 0.0).unwrap_or(false))
-        .collect();
-    losses.sort_by(|a, b| {
-        b.combined_deficit
-            .partial_cmp(&a.combined_deficit)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+fn push_summary(out: &mut String, rows: &[DocumentRow], losses: &[&DocumentRow]) {
     let comparable = rows.iter().filter(|r| r.combined_deficit.is_some()).count();
     let wins = comparable - losses.len();
     out.push_str("## Summary\n\n");
@@ -225,16 +249,18 @@ pub fn render_markdown(rows: &[DocumentRow], config: &GapConfig) -> String {
         ));
     }
     out.push('\n');
+}
 
+fn push_loss_table(out: &mut String, losses: &[&DocumentRow]) {
     out.push_str("## Where competitors beat our heuristics path (worst first)\n\n");
     out.push_str(
         "| Document | Best competitor | Δcombined | Δtext (TF1) | Δstruct (SF1) | us combined | comp combined | likely losing |\n",
     );
     out.push_str("|---|---|--:|--:|--:|--:|--:|---|\n");
-    for row in &losses {
+    for row in losses {
         let losing = match (row.tf1_deficit, row.sf1_deficit) {
-            (Some(t), Some(s)) if t > s + 0.02 => "text",
-            (Some(t), Some(s)) if s > t + 0.02 => "structure",
+            (Some(t), Some(s)) if t > s + LOSING_SIDE_MARGIN => "text",
+            (Some(t), Some(s)) if s > t + LOSING_SIDE_MARGIN => "structure",
             (Some(_), Some(_)) => "both",
             _ => "—",
         };
@@ -251,9 +277,13 @@ pub fn render_markdown(rows: &[DocumentRow], config: &GapConfig) -> String {
         ));
     }
     out.push('\n');
+}
 
-    out.push_str("## Token-loss diagnostics (worst 10 lost docs)\n\n");
-    for row in losses.iter().take(10) {
+fn push_token_diagnostics(out: &mut String, losses: &[&DocumentRow], config: &GapConfig) {
+    out.push_str(&format!(
+        "## Token-loss diagnostics (worst {TOKEN_DIAGNOSTIC_ROWS} lost docs)\n\n"
+    ));
+    for row in losses.iter().take(TOKEN_DIAGNOSTIC_ROWS) {
         if let Some(us) = row.scores.iter().find(|s| s.framework == config.baseline)
             && !us.top_missing_tokens.is_empty()
         {
@@ -265,14 +295,16 @@ pub fn render_markdown(rows: &[DocumentRow], config: &GapConfig) -> String {
         }
     }
     out.push('\n');
+}
 
+fn push_layout_vs_docling(out: &mut String, rows: &[DocumentRow], config: &GapConfig) {
     out.push_str("## Where `xberg-layout` trails Docling\n\n");
     out.push_str("| Document | xberg-layout combined | docling combined | Δcombined |\n");
     out.push_str("|---|--:|--:|--:|\n");
     let mut layout_rows: Vec<(&DocumentRow, f64, f64, f64)> = Vec::new();
     for row in rows {
-        let layout = row.scores.iter().find(|s| s.framework == config.layout && s.success);
-        let docling = row.scores.iter().find(|s| s.framework == "docling" && s.success);
+        let layout = row.scores.iter().find(|s| s.framework == config.layout && s.scored);
+        let docling = row.scores.iter().find(|s| s.framework == "docling" && s.scored);
         if let (Some(l), Some(d)) = (layout, docling)
             && let (Some(lc), Some(dc)) = (l.combined, d.combined)
             && dc > lc
@@ -291,8 +323,6 @@ pub fn render_markdown(rows: &[DocumentRow], config: &GapConfig) -> String {
         out.push_str("| _(none — layout matches or beats Docling everywhere it ran)_ |  |  |  |\n");
     }
     out.push('\n');
-
-    out
 }
 
 /// Load-per-core mean spread above which two frameworks are considered to have
@@ -446,6 +476,7 @@ mod tests {
                 p50_memory_bytes: 0,
                 p95_memory_bytes: 0,
                 p99_memory_bytes: 0,
+                ..Default::default()
             },
             quality: success.then(|| QualityMetrics {
                 f1_score_text: tf1,
@@ -456,6 +487,14 @@ mod tests {
                 extra_tokens: vec![],
                 correct: combined >= 0.95,
                 reading_order_score: None,
+                f1_score_text_excluding_ignorable: None,
+                table_teds: None,
+                table_teds_structure: None,
+                table_count: None,
+                formula_edit_distance_hungarian: None,
+                formula_count: None,
+                cer: None,
+                wer: None,
             }),
             iterations: vec![],
             statistics: None,
@@ -466,6 +505,7 @@ mod tests {
             ocr_status: Default::default(),
             extracted_text: None,
             system_load: None,
+            fixture_family: None,
         }
     }
 
@@ -505,6 +545,20 @@ mod tests {
         let rows = build_document_rows(&results, &GapConfig::default());
         assert!(rows[0].best_competitor.is_none());
         assert!(rows[0].combined_deficit.is_none());
+    }
+
+    #[test]
+    fn should_count_a_zero_overlap_heuristics_run_as_a_loss_at_tf1_zero() {
+        let mut zero_overlap = result("xberg-markdown-baseline", "a.pdf", 0.0, 0.0, 0.0, true);
+        zero_overlap.success = false;
+        zero_overlap.error_kind = crate::types::ErrorKind::ZeroOverlap;
+        let results = vec![zero_overlap, result("liteparse", "a.pdf", 1.0, 1.0, 1.0, true)];
+
+        let rows = build_document_rows(&results, &GapConfig::default());
+
+        assert_eq!(rows[0].xberg_combined, Some(0.0));
+        assert_eq!(rows[0].combined_deficit, Some(1.0));
+        assert_eq!(rows[0].tf1_deficit, Some(1.0));
     }
 
     #[test]

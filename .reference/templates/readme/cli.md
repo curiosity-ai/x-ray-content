@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/xberg-io/assets@v1/banner/readme-banner-dark.svg">
+    <img alt="Xberg" width="420" src="https://cdn.jsdelivr.net/gh/xberg-io/assets@v1/banner/readme-banner-light.svg">
+  </picture>
+</p>
+
 # xberg-cli
 
 [![Built with alef](https://img.shields.io/badge/built%20with-alef%20%D7%90-007ec6)](https://github.com/xberg-io/alef)
@@ -11,7 +18,7 @@ Command-line interface for the Xberg document intelligence library.
 
 This crate provides a production-ready CLI tool for document extraction, MIME type detection, batch processing, embeddings, chunking, and cache management. It exposes the core extraction capabilities of the Xberg Rust library through an easy-to-use command-line interface.
 
-The CLI supports 107 file formats across 141 file extensions including PDF, DOCX, PPTX, XLSX, images, HTML, and more, with optional OCR support for scanned documents.
+The CLI supports 116 file formats across 152 file extensions including PDF, DOCX, PPTX, XLSX, images, HTML, and more, with optional OCR support for scanned documents.
 
 ## Architecture
 
@@ -106,23 +113,14 @@ cargo build --release -p xberg-cli
 
 ### Platform-Specific Requirements
 
-#### ONNX Runtime (for embeddings)
+#### ONNX Runtime (for embeddings, layout detection and ONNX OCR)
 
-If using embeddings functionality, ONNX Runtime must be installed:
-
-```bash
-# macOS
-brew install onnxruntime
-
-# Ubuntu/Debian
-sudo apt install libonnxruntime libonnxruntime-dev
-
-# Windows (MSVC)
-scoop install onnxruntime
-# OR download from https://github.com/microsoft/onnxruntime/releases
-```
-
-Without ONNX Runtime, embeddings will raise `MissingDependencyError` with installation instructions.
+No separate install is needed. `cargo install xberg-cli` links ONNX Runtime into the binary. The
+Linux (glibc) and macOS release archives ship `libonnxruntime` next to the `xberg` binary instead,
+and xberg loads it only the first time a model runs, so text-only extraction never loads it. Keep
+the library beside the binary when you move it, or set `ORT_DYLIB_PATH` to the absolute path of an
+ONNX Runtime library (for example a GPU-enabled build from
+<https://github.com/microsoft/onnxruntime/releases>).
 
 #### OCR Support (Optional)
 
@@ -219,6 +217,9 @@ xberg cache warm --all-embeddings
 
 # Show model manifest (paths, checksums, sizes)
 xberg cache manifest
+
+# Seed the complete PaddleOCR and Sceptre catalog for offline use
+xberg cache seed-classic-ocr --cache-dir /opt/xberg/ocr-models --format json
 ```
 
 ### Shell Completions
@@ -296,7 +297,7 @@ Configuration precedence (highest to lowest):
 # Basic extraction settings
 use_cache = true
 enable_quality_processing = true
-force_ocr = false
+ocr_mode = { mode = "auto" }
 
 # OCR configuration
 [ocr]
@@ -310,8 +311,8 @@ min_confidence = 50.0
 
 # Text chunking (useful for LLM processing)
 [chunking]
-max_chars = 1000
-max_overlap = 200
+max_size = 1000
+overlap = 200
 
 # PDF-specific options
 [pdf_options]
@@ -392,6 +393,7 @@ xberg extract <PATH> [OPTIONS]
 | `--acceleration <PROVIDER>`            | ONNX execution provider: `auto`, `cpu`, `coreml`, `cuda`, `tensorrt`                                       |
 | `--max-concurrent <N>`                 | Max parallel extractions in batch mode                                                                     |
 | `--max-threads <N>`                    | Cap all internal thread pools                                                                              |
+| `--max-concurrent-ocr <N>`             | Set concurrent Tesseract recognition sessions, not capped by `--max-threads`; fixed on first use           |
 | `--extract-pages <true\|false>`        | Extract pages as separate array                                                                            |
 | `--page-markers <true\|false>`         | Insert page marker comments                                                                                |
 | `--extract-images <true\|false>`       | Enable image extraction                                                                                    |
@@ -574,6 +576,20 @@ xberg cache manifest [--format <FORMAT>]
 
 - `--format <FORMAT>`: Output format (`text`, `json`, or `toon`), default: `json`
 
+#### seed-classic-ocr
+
+Download and SHA-256 verify the complete pinned PaddleOCR and Sceptre model catalog. The deterministic manifest on
+stdout is suitable for container build stages and offline deployment audits.
+
+```bash
+xberg cache seed-classic-ocr --cache-dir <DIR> [--format <FORMAT>]
+```
+
+**Options:**
+
+- `--cache-dir <DIR>`: Required, non-empty dedicated Hugging Face cache root to populate
+- `--format <FORMAT>`: Output format (`text`, `json`, or `toon`), default: `json`
+
 **Examples:**
 
 ```bash
@@ -594,6 +610,9 @@ xberg cache warm --embedding-model fast
 
 # Get model manifest as JSON
 xberg cache manifest
+
+# Seed every classic OCR model into a dedicated image layer
+xberg cache seed-classic-ocr --cache-dir /opt/xberg/ocr-models --format json
 ```
 
 ### tree-sitter (requires `tree-sitter` feature)
@@ -840,7 +859,7 @@ xberg extract document.pdf --format json
 #   "content": "Document content...",
 #   "mime_type": "application/pdf",
 #   "metadata": { "title": "...", "author": "..." },
-#   "tables": [{ "markdown": "...", "cells": [...], "page_number": 0 }]
+#   "tables": [{ "cells": [...], "page_number": 0 }]
 # }
 ```
 

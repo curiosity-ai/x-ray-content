@@ -1,18 +1,17 @@
 //! Vendored text embedding engine.
 //!
 //! Core inference pipeline for ONNX-based text embedding generation.
-//! Key design: `embed()` takes `&self` instead of `&mut self`, enabling
-//! concurrent inference from multiple threads without mutex contention.
+//! `embed()` takes `&self` so one engine can be shared via `Arc`; the session
+//! sits behind a mutex (one per pooled session) because `ort::Session::run()` takes `&mut self`.
 //!
-//! This is safe because `ort::Session::run()` takes `&mut self` purely as
-//! an API constraint — its internal `run_inner()` takes `&self`, and the
-//! ONNX Runtime C API (`OrtApi::Run`) is documented as thread-safe for
-//! concurrent calls on the same session.
-//!
-//! See ATTRIBUTIONS.md for original source attribution.
+//! Derived from fastembed-rs (Apache-2.0, Copyright 2026 Anush008 and contributors), and
+//! modified by Xberg: `embed()` takes `&self` instead of `&mut self` for concurrent
+//! inference without mutex contention, and the engine is adapted to Xberg's ONNX Runtime
+//! integration, error handling, embedding configuration and model management. It carries the
+//! applicable fastembed-rs fixes up to v7.7.1, which ATTRIBUTIONS.md lists. The Apache-2.0 text
+//! ships in `LICENSE-THIRD-PARTY`.
 
 use ndarray::{Array2, ArrayView, Dim, Dimension, IxDynImpl, s};
-use ort::session::Session;
 use ort::value::Value;
 use tokenizers::Tokenizer;
 /// Pooling strategy for extracting a single fixed-length vector from per-token embeddings.
@@ -31,25 +30,51 @@ pub enum Pooling {
 #[cfg_attr(alef, alef(skip))]
 /// Text embedding model with thread-safe inference.
 ///
-/// The `embed()` method takes `&self` instead of `&mut self`, allowing it to
-/// be shared across threads via `Arc<EmbeddingEngine>` without mutex contention.
+/// The `embed()` method takes `&self`, allowing it to be shared across threads
+/// via `Arc<EmbeddingEngine>`; concurrent calls run on separate sessions up to the configured
+/// sessions per model (default 1, so they serialize on the one session lock).
 pub struct EmbeddingEngine {
     tokenizer: Tokenizer,
-    session: Session,
+    sessions: crate::onnx::SessionPool,
     pooling: Pooling,
     need_token_type_ids: bool,
+    /// Dynamically quantized graphs scale activations per batch tensor, so a text's vector
+    /// depends on its batch mates; such models run one text per batch.
+    dynamic_quantized: bool,
 }
 
 impl EmbeddingEngine {
     /// Create a new embedding engine from a pre-built session and tokenizer.
-    pub(crate) fn new(tokenizer: Tokenizer, session: Session, pooling: Pooling) -> Self {
-        let need_token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
+    #[cfg(test)]
+    pub(crate) fn new(
+        tokenizer: Tokenizer,
+        session: ort::session::Session,
+        pooling: Pooling,
+        dynamic_quantized: bool,
+    ) -> Self {
+        Self::pooled(
+            tokenizer,
+            crate::onnx::SessionPool::new(vec![session]),
+            pooling,
+            dynamic_quantized,
+        )
+    }
+
+    /// Create an engine served by several sessions of one model.
+    pub(crate) fn pooled(
+        tokenizer: Tokenizer,
+        sessions: crate::onnx::SessionPool,
+        pooling: Pooling,
+        dynamic_quantized: bool,
+    ) -> Self {
+        let need_token_type_ids = sessions.has_input("token_type_ids");
 
         Self {
             tokenizer,
-            session,
+            sessions,
             pooling,
             need_token_type_ids,
+            dynamic_quantized,
         }
     }
 
@@ -57,19 +82,12 @@ impl EmbeddingEngine {
     ///
     /// This method is **thread-safe** — multiple threads can call `embed()`
     /// concurrently on the same `EmbeddingEngine` instance.
-    ///
-    /// # Safety note
-    ///
-    /// Uses an internal unsafe cast because `ort::Session::run()` takes
-    /// `&mut self` despite performing no mutation (its `run_inner()` takes
-    /// `&self`). The ONNX Runtime C API is documented as thread-safe for
-    /// concurrent `Run()` calls on the same session.
     pub(crate) fn embed<S: AsRef<str>>(&self, texts: &[S], batch_size: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
 
-        let batch_size = if batch_size == 0 { 32 } else { batch_size };
+        let batch_size = effective_batch_size(self.dynamic_quantized, batch_size);
 
         let mut all_embeddings = Vec::with_capacity(texts.len());
 
@@ -98,17 +116,17 @@ impl EmbeddingEngine {
 
         let mut ids_array = Vec::with_capacity(max_size);
         let mut mask_array = Vec::with_capacity(max_size);
-        let mut type_ids_array = Vec::with_capacity(max_size);
+        let mut type_ids_array = Vec::with_capacity(if self.need_token_type_ids { max_size } else { 0 });
 
         for encoding in &encodings {
             ids_array.extend(encoding.get_ids().iter().map(|&x| x as i64));
             mask_array.extend(encoding.get_attention_mask().iter().map(|&x| x as i64));
-            type_ids_array.extend(encoding.get_type_ids().iter().map(|&x| x as i64));
+            if self.need_token_type_ids {
+                type_ids_array.extend(encoding.get_type_ids().iter().map(|&x| x as i64));
+            }
         }
 
         let ids_tensor = ndarray::Array::from_shape_vec((batch_size, encoding_length), ids_array)
-            .map_err(|e| EmbedError::Shape(e.to_string()))?;
-        let type_ids_tensor = ndarray::Array::from_shape_vec((batch_size, encoding_length), type_ids_array)
             .map_err(|e| EmbedError::Shape(e.to_string()))?;
 
         let mask_nd = ndarray::Array::from_shape_vec((batch_size, encoding_length), mask_array)
@@ -126,17 +144,19 @@ impl EmbeddingEngine {
         ];
 
         if self.need_token_type_ids {
+            let type_ids_tensor = ndarray::Array::from_shape_vec((batch_size, encoding_length), type_ids_array)
+                .map_err(|e| EmbedError::Shape(e.to_string()))?;
             session_inputs.push(("token_type_ids".into(), Value::from_array(type_ids_tensor)?.into()));
         }
 
-        #[allow(unsafe_code)]
-        let outputs = unsafe {
-            let session_ptr = &self.session as *const Session as *mut Session;
-            (*session_ptr).run(session_inputs)
+        let output_value = {
+            let mut session = self.sessions.acquire();
+            let mut outputs = session.run(session_inputs).map_err(EmbedError::Ort)?;
+            let names: Vec<&str> = outputs.keys().collect();
+            let selected = crate::onnx::select_output_name(&names, DENSE_OUTPUT_PRECEDENCE).map(str::to_owned);
+            selected.and_then(|name| outputs.remove(name))
         }
-        .map_err(EmbedError::Ort)?;
-
-        let (_, output_value) = outputs.iter().next().ok_or(EmbedError::NoOutput)?;
+        .ok_or(EmbedError::NoOutput)?;
 
         let tensor: ArrayView<f32, Dim<IxDynImpl>> = output_value.try_extract_array().map_err(EmbedError::Ort)?;
 
@@ -154,29 +174,55 @@ impl EmbeddingEngine {
             }
         };
 
-        let embeddings: Vec<Vec<f32>> = pooled
-            .rows()
-            .into_iter()
-            .map(|row| row.as_slice().unwrap_or(&[]).to_vec())
-            .collect();
-
-        Ok(embeddings)
+        pooled_rows(&pooled, batch_size)
     }
 }
 
-#[allow(unsafe_code)]
-unsafe impl Send for EmbeddingEngine {}
-#[allow(unsafe_code)]
-unsafe impl Sync for EmbeddingEngine {}
+/// One vector per text from the pooled `[batch, hidden]` output.
+///
+/// # Errors
+///
+/// [`EmbedError::Shape`] when the model returned a different number of rows than texts.
+fn pooled_rows(pooled: &Array2<f32>, texts: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
+    if pooled.nrows() != texts {
+        return Err(EmbedError::Shape(format!(
+            "Expected one embedding per text, got pooled output of shape {:?} for {texts} texts",
+            pooled.shape()
+        )));
+    }
+    Ok(pooled.rows().into_iter().map(|row| row.to_vec()).collect())
+}
+
+/// Output names a dense embedding model may expose its pooled or token embeddings under, best first.
+/// A model with a single output uses it regardless of name; otherwise the first output is the fallback.
+const DENSE_OUTPUT_PRECEDENCE: &[&str] = &["text_embeds", "last_hidden_state", "sentence_embedding"];
+
+/// Texts per ONNX run: one for dynamically quantized models, the caller's size (default 32) otherwise.
+///
+/// Running a dynamically quantized model on one text keeps its vector independent of the other
+/// texts and of `batch_size`, and bounds memory; one batch over the whole input would not.
+fn effective_batch_size(dynamic_quantized: bool, requested: usize) -> usize {
+    if dynamic_quantized {
+        1
+    } else if requested == 0 {
+        32
+    } else {
+        requested
+    }
+}
 
 /// CLS pooling — extract the first token's embedding.
 fn cls_pool(tensor: &ArrayView<f32, Dim<IxDynImpl>>) -> Result<Array2<f32>, EmbedError> {
     match tensor.dim().ndim() {
         2 => Ok(tensor.slice(s![.., ..]).to_owned()),
+        3 if tensor.shape()[1] == 0 => Err(EmbedError::Shape(format!(
+            "Cannot CLS-pool a tensor with zero tokens, got {:?}",
+            tensor.shape()
+        ))),
         3 => Ok(tensor.slice(s![.., 0, ..]).to_owned()),
         _ => Err(EmbedError::Shape(format!(
             "Expected 2D or 3D tensor, got {:?}",
-            tensor.dim()
+            tensor.shape()
         ))),
     }
 }
@@ -189,30 +235,38 @@ fn mean_pool(tensor: &ArrayView<f32, Dim<IxDynImpl>>, attention_mask: Array2<i64
     if tensor.dim().ndim() != 3 {
         return Err(EmbedError::Shape(format!(
             "Expected 2D or 3D tensor, got {:?}",
-            tensor.dim()
+            tensor.shape()
         )));
     }
 
-    let token_embeddings = tensor.slice(s![.., .., ..]);
-    let mask_dim = attention_mask.dim();
-    let mask_expanded = attention_mask
-        .insert_axis(ndarray::Axis(2))
-        .broadcast(token_embeddings.dim())
-        .ok_or_else(|| {
-            EmbedError::Shape(format!(
-                "Cannot broadcast attention mask {:?} to {:?}",
-                mask_dim,
-                token_embeddings.dim()
-            ))
-        })?
-        .mapv(|x| x as f32);
+    let token_embeddings = tensor
+        .view()
+        .into_dimensionality::<ndarray::Ix3>()
+        .map_err(|e| EmbedError::Shape(e.to_string()))?;
+    let (batch, tokens, hidden) = token_embeddings.dim();
+    if attention_mask.dim() != (batch, tokens) {
+        return Err(EmbedError::Shape(format!(
+            "Cannot broadcast attention mask {:?} to {:?}",
+            attention_mask.dim(),
+            token_embeddings.shape()
+        )));
+    }
 
-    let masked = &mask_expanded * &token_embeddings;
-    let sum = masked.sum_axis(ndarray::Axis(1));
-    let mask_sum = mask_expanded.sum_axis(ndarray::Axis(1));
-    let mask_sum = mask_sum.mapv(|x| if x == 0.0 { 1.0 } else { x });
+    let mut pooled = Array2::<f32>::zeros((batch, hidden));
+    for (b, mut out) in pooled.rows_mut().into_iter().enumerate() {
+        let mut weight_sum = 0.0f32;
+        for t in 0..tokens {
+            let weight = attention_mask[[b, t]] as f32;
+            if weight == 0.0 {
+                continue;
+            }
+            weight_sum += weight;
+            out.scaled_add(weight, &token_embeddings.slice(s![b, t, ..]));
+        }
+        out /= if weight_sum == 0.0 { 1.0 } else { weight_sum };
+    }
 
-    Ok(&sum / &mask_sum)
+    Ok(pooled)
 }
 
 /// Last-token pooling — extract the final non-padding token's embedding per row.
@@ -229,12 +283,25 @@ fn last_pool(tensor: &ArrayView<f32, Dim<IxDynImpl>>, attention_mask: Array2<i64
     if tensor.dim().ndim() != 3 {
         return Err(EmbedError::Shape(format!(
             "Expected 2D or 3D tensor, got {:?}",
-            tensor.dim()
+            tensor.shape()
         )));
     }
 
     let tensor3 = tensor.slice(s![.., .., ..]);
     let (batch, seq_len, hidden) = tensor3.dim();
+    if seq_len == 0 {
+        return Err(EmbedError::Shape(format!(
+            "Cannot last-token-pool a tensor with zero tokens, got {:?}",
+            tensor3.shape()
+        )));
+    }
+    if attention_mask.dim() != (batch, seq_len) {
+        return Err(EmbedError::Shape(format!(
+            "Attention mask {:?} does not match the output {:?}",
+            attention_mask.shape(),
+            tensor3.shape()
+        )));
+    }
     let mut pooled = Array2::<f32>::zeros((batch, hidden));
     for b in 0..batch {
         let last_index = (0..seq_len)
@@ -299,6 +366,85 @@ impl std::error::Error for EmbedError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Engines are shared via `Arc` from a global cache, so they must be thread-safe
+    /// without a manual `unsafe impl`.
+    #[test]
+    fn embedding_engine_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<EmbeddingEngine>();
+    }
+
+    #[test]
+    fn dynamic_quantized_models_run_one_text_per_batch() {
+        assert_eq!(effective_batch_size(true, 0), 1);
+        assert_eq!(effective_batch_size(true, 64), 1);
+        assert_eq!(effective_batch_size(false, 0), 32);
+        assert_eq!(effective_batch_size(false, 8), 8);
+    }
+
+    #[test]
+    fn cls_pool_rejects_a_tensor_with_zero_tokens() {
+        let tensor = ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[2, 0, 4]));
+        let err = cls_pool(&tensor.view()).expect_err("zero-token tensor must error, not panic");
+        assert!(matches!(err, EmbedError::Shape(_)));
+    }
+
+    #[test]
+    fn last_pool_rejects_a_tensor_with_zero_tokens() {
+        let tensor = ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[1, 0, 4]));
+        let mask = Array2::<i64>::zeros((1, 0));
+        let err = last_pool(&tensor.view(), mask).expect_err("zero-token tensor must error, not panic");
+        assert!(matches!(err, EmbedError::Shape(_)));
+    }
+
+    #[test]
+    fn last_pool_rejects_a_mask_that_does_not_match_the_output() {
+        let tensor = ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[2, 3, 2]));
+        for mask in [Array2::<i64>::ones((1, 3)), Array2::<i64>::ones((2, 2))] {
+            let err = last_pool(&tensor.view(), mask).expect_err("a short mask must error, not panic");
+            assert!(matches!(err, EmbedError::Shape(_)));
+        }
+    }
+
+    #[test]
+    fn pooling_shape_errors_name_the_shape() {
+        let tensor = ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[2]));
+        let mask = Array2::<i64>::zeros((2, 1));
+        for err in [
+            cls_pool(&tensor.view()).unwrap_err(),
+            mean_pool(&tensor.view(), mask.clone()).unwrap_err(),
+            last_pool(&tensor.view(), mask).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("got [2]"), "error message was: {err}");
+        }
+    }
+
+    #[test]
+    fn embed_rejects_a_pooled_output_without_one_row_per_text() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        let model = constant_outputs_model(&[("sentence_embedding", &[3, 2], &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0])]);
+        let Some(session) = session("embed_rejects_a_pooled_output_without_one_row_per_text", &model) else {
+            return;
+        };
+        let engine = EmbeddingEngine::new(word_tokenizer(), session, Pooling::Cls, false);
+
+        let rows = engine.embed(&["hello", "world", "hello"], 8).unwrap();
+        assert_eq!(rows, [vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]]);
+        let err = engine
+            .embed(&["hello", "world"], 8)
+            .expect_err("three pooled rows for two texts must error");
+        assert!(matches!(err, EmbedError::Shape(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn pooled_rows_requires_one_row_per_text() {
+        let pooled = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert_eq!(pooled_rows(&pooled, 2).unwrap(), vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        let err = pooled_rows(&pooled, 3).expect_err("two rows for three texts must error");
+        assert!(matches!(err, EmbedError::Shape(_)));
+    }
 
     /// Test normalization of a known vector produces unit vector (L2 norm ≈ 1.0).
     #[test]
@@ -528,5 +674,37 @@ mod tests {
         let view = tensor.view().into_dyn();
         let pooled = mean_pool(&view, mask).unwrap();
         assert_eq!(pooled.row(0).to_vec(), vec![3.0, 6.0]);
+    }
+
+    #[test]
+    fn mean_pool_matches_the_broadcast_reference_with_padding() {
+        let (b, t, h) = (3, 5, 4);
+        let data: Vec<f32> = (0..b * t * h).map(|i| (i as f32 * 0.37).sin()).collect();
+        let tensor = ndarray::Array3::from_shape_vec((b, t, h), data).unwrap();
+        let mask = Array2::from_shape_vec((b, t), vec![1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0]).unwrap();
+
+        let mask_f = mask.mapv(|x| x as f32).insert_axis(ndarray::Axis(2));
+        let expected_sum = (&mask_f * &tensor).sum_axis(ndarray::Axis(1));
+        let expected_count = mask_f.sum_axis(ndarray::Axis(1)).mapv(|x| x.max(1.0));
+        let expected = &expected_sum / &expected_count;
+
+        let pooled = mean_pool(&tensor.view().into_dyn(), mask).unwrap();
+        assert_eq!(pooled.dim(), (b, h));
+        for (got, want) in pooled.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+        }
+        assert!(
+            pooled.row(2).iter().all(|&x| x == 0.0),
+            "an all-masked row pools to zeros"
+        );
+    }
+
+    #[test]
+    fn mean_pool_rejects_a_mask_that_does_not_match_the_output() {
+        let tensor = ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[2, 3, 2]));
+        for mask in [Array2::<i64>::ones((1, 3)), Array2::<i64>::ones((2, 2))] {
+            let err = mean_pool(&tensor.view(), mask).expect_err("a mismatched mask must error, not panic");
+            assert!(matches!(err, EmbedError::Shape(_)));
+        }
     }
 }

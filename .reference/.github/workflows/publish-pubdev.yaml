@@ -48,8 +48,10 @@ jobs:
           ref: ${{ inputs.ref || github.ref_name }}
           submodules: recursive
 
+      # Dart/Flutter stay on their setup action (toolchain-management rule). ~keep
       - uses: dart-lang/setup-dart@v1
 
-      - uses: xberg-io/actions/publish-pub@a25ae95253ee755ac5f691f7e1053dcb104cdee7 # v1.8.146
+      - uses: xberg-io/actions/publish-pub@v1
         with:
           package-dir: packages/dart
+          expected-version: ${{ github.ref_name }}

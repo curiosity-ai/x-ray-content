@@ -1,5 +1,5 @@
 # =============================================================================
-# .dockerignore — Docker builds only need Cargo.toml, Cargo.lock, and crates/
+# .dockerignore — Docker builds need Cargo manifests, crates, and local patches.
 # Exclude everything else to minimize context and speed up builds.
 # =============================================================================
 
@@ -9,6 +9,11 @@
 # Allow only what Docker builds need
 !Cargo.toml
 !Cargo.lock
+!LICENSE
+!THIRD_PARTY_LICENSES.md
+!vendored/
+!vendored/sysinfo/
+!vendored/model2vec-rs/
 !crates/xberg/
 !crates/xberg-gliner/
 !crates/xberg-cli/
@@ -18,7 +23,6 @@
 !crates/xberg-pdfium-render/
 !crates/xberg-native-pdf/
 !crates/xberg-ffi/
-!crates/xberg-libheif/
 !crates/xberg-libwpd/
 !crates/xberg-py/
 !packages/python/
@@ -27,6 +31,20 @@
 !packages/elixir/native/xberg_nif/
 !docker/
 !scripts/ci/vendor-native-closure.sh
+!scripts/ci/rewrite_wheel_record.py
+!scripts/ci/verify_no_gpl_codecs.py
+!scripts/ci/actions/setup-onnx-runtime/checksums.sha256
+!scripts/ci/actions/setup-onnx-runtime/verify-archive.sh
+!scripts/ci/actions/setup-onnx-runtime/stage-runtime.sh
+!scripts/pdfium-runtime-checksums.sha256
+!scripts/ci/install-system-deps/build-ocr-linux.sh
+!scripts/ci/install-system-deps/verify-ocr-linux.py
+!scripts/ci/install-system-deps/verify-ocr-fixture.sh
+!scripts/ci/tessdata/tessdata_best.revision
+!scripts/ci/tessdata/tessdata_best.sha256
+!scripts/ci/tessdata/tessdata_best.all.sha256
+!scripts/ci/tessdata/fetch_best.sh
+!scripts/ci/tessdata/fetch_fast_fraktur.sh
 
 # Re-exclude build artifacts inside allowed dirs
 **/target/

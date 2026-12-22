@@ -30,17 +30,19 @@ pub async fn complete_text(
     let client = super::client::create_client(llm_config)?;
 
     let mut request = liter_llm::ChatCompletionRequest::default();
-    request.model = llm_config.model.clone();
+    request.model = super::client::request_model(llm_config);
     request.messages = vec![liter_llm::Message::User(liter_llm::UserMessage {
         content: liter_llm::UserContent::Text(prompt.to_string()),
         name: None,
     })];
     super::client::apply_request_time_params(&mut request, llm_config)?;
 
-    let response = client
-        .chat(request)
-        .await
-        .map_err(|e| crate::XbergError::parsing(format!("LLM text completion request failed ({source}): {e}")))?;
+    let response = client.chat(request).await.map_err(|e| {
+        crate::XbergError::parsing_with_source(
+            format!("LLM text completion request failed ({source}): {e}"),
+            super::provider_failure::ProviderCallFailure::new(e),
+        )
+    })?;
 
     let usage = super::usage::extract_usage_from_chat(&response, source);
 

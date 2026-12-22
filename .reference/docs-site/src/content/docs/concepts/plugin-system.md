@@ -149,6 +149,11 @@ Four friendly presets ship out of the box, aliasing an underlying catalog of ONN
 The catalog also exposes `bge-reranker-base` (278M params, English/Chinese) and
 `qwen3-reranker-0.6b` (generative reranker, multilingual) directly by name.
 
+`fast` is the most sensitive preset to keyword stuffing. In a small synthetic probe (one procedure against one
+distractor that repeats the query words, 6 query/repetition pairs), `fast` ranked the stuffed distractor first in 2 of 6
+pairs, both with a short topical query and three or more repetitions. `bge-reranker-base` and `quality` ranked the
+procedure first in all 6. Use one of those when the corpus can contain keyword-stuffed text.
+
 Custom backends can wrap HuggingFace models, LLM APIs (Cohere, Jina, Voyage), or domain-specific
 rerankers. Unlike extraction, reranking is not part of the extraction pipeline — it's a query-time
 operation for RAG workflows to reorder retrieved documents before LLM context.
@@ -214,8 +219,18 @@ declares a name and provides a render method.
 pub trait Renderer: Send + Sync {
     fn name(&self) -> &str;
     fn render_result(&self, result: &ExtractedDocument) -> Result<String>;
+    fn capabilities(&self) -> RendererCapabilities { /* default: paragraph and picture text */ }
 }
 ```
+
+`capabilities` states what the output keeps of a document: `paragraph_text`, `picture_text` (the
+OCR text of a picture) and `page_content`. The pipeline reads it to decide whether picture words go
+into the extracted content. The default matches the plain rendering (`paragraph_text` and
+`picture_text`); override it when your output leaves either out. `page_content` defaults to
+`false`. A renderer that writes the page content and declares `paragraph_text` or `picture_text`
+as `false` must set `page_content: true`, or the pages it writes can miss the picture words. In the
+JSON form that WebAssembly and C renderers return, a key left out takes its default and an unknown key
+rejects the declaration.
 
 Xberg ships with four built-in renderers:
 

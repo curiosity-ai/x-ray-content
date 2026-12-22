@@ -10,12 +10,11 @@ use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
-use ahash::AHashMap;
 use async_trait::async_trait;
-use parking_lot::RwLock;
 use xberg_gliner::{Gliner, Parameters, RuntimeConfig, TextInput};
 
 use crate::Result;
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
 use crate::types::entity::{Entity, EntityCategory};
 
 use super::backend::NerBackend;
@@ -54,9 +53,8 @@ const DEFAULT_LABELS: &[&str] = &["person", "organization", "location", "date", 
 /// of one enormous padded batch.
 const WINDOW_BATCH_SIZE: usize = 8;
 
-type BackendCache = AHashMap<GlineBackendCacheKey, Arc<GlineBackend>>;
-
-static BACKEND_CACHE: LazyLock<RwLock<BackendCache>> = LazyLock::new(|| RwLock::new(AHashMap::default()));
+static BACKEND_CACHE: LazyLock<EngineCache<GlineBackendCacheKey, GlineBackend>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 #[derive(Debug, Clone, Copy)]
 struct GlinerModelDefinition {
@@ -358,28 +356,6 @@ fn prepare_labels(categories: &[EntityCategory], custom_labels: &[String]) -> Ve
     if labels.is_empty() { default_labels() } else { labels }
 }
 
-fn get_or_insert_arc<K, V, F>(cache: &RwLock<AHashMap<K, Arc<V>>>, key: K, build: F) -> Result<Arc<V>>
-where
-    K: Clone + Eq + Hash,
-    F: FnOnce() -> Result<V>,
-{
-    {
-        let cache = cache.read();
-        if let Some(value) = cache.get(&key) {
-            return Ok(Arc::clone(value));
-        }
-    }
-
-    let mut cache = cache.write();
-    if let Some(value) = cache.get(&key) {
-        return Ok(Arc::clone(value));
-    }
-
-    let value = Arc::new(build()?);
-    cache.insert(key, Arc::clone(&value));
-    Ok(value)
-}
-
 /// `xberg-gliner` ONNX backend wrapper.
 ///
 /// Holds an initialised GLiNER span-mode model. Inference is synchronous and
@@ -412,6 +388,10 @@ impl GlineBackend {
     fn new_with_thread_budget(model_name: Option<&str>, thread_budget: usize) -> Result<Self> {
         let requested = requested_model_name(model_name)?;
         let files = ensure_model(&requested, None)?;
+        crate::ort_discovery::ort_environment().map_err(|error| crate::XbergError::Plugin {
+            message: format!("Failed to initialise ONNX Runtime for GLiNER: {error}"),
+            plugin_name: "ner-gliner".to_string(),
+        })?;
         let parameters = Parameters::default();
         // `TokenizedInput::from` truncates the word stream at `max_length`, so this
         // is the hard ceiling a single inference call can actually see. ~keep
@@ -436,14 +416,43 @@ impl GlineBackend {
     }
 }
 
-pub(crate) fn get_or_init_backend(model_name: Option<&str>) -> Result<Arc<GlineBackend>> {
+pub(crate) fn get_or_init_backend_blocking(model_name: Option<&str>) -> Result<Arc<GlineBackend>> {
     let thread_budget = crate::core::config::concurrency::resolve_thread_budget(None);
     let key = backend_cache_key(model_name, thread_budget)?;
     let model_id = key.model_id.clone();
 
-    get_or_insert_arc(&BACKEND_CACHE, key, || {
+    BACKEND_CACHE.get_or_try_init(key, || {
         GlineBackend::new_with_thread_budget(Some(&model_id), thread_budget)
     })
+}
+
+/// Return the process-wide cached GLiNER backend for the requested model. ~keep
+///
+/// Model download and ONNX initialization run on Tokio's blocking pool. Concurrent
+/// callers requesting the same canonical model and runtime thread budget receive
+/// clones of the same Arc. Initialization errors are not cached, so a later call
+/// can retry after a transient download or filesystem failure. Warm cache hits return
+/// immediately without scheduling work on the blocking pool.
+///
+/// # Errors
+///
+/// Returns an error when the model name is invalid, its artifacts cannot be loaded,
+/// ONNX initialization fails, or the blocking initialization task cannot complete.
+#[cfg_attr(alef, alef(skip))]
+pub async fn get_or_init_backend(model_name: Option<&str>) -> Result<Arc<GlineBackend>> {
+    let thread_budget = crate::core::config::concurrency::resolve_thread_budget(None);
+    let key = backend_cache_key(model_name, thread_budget)?;
+    if let Some(backend) = BACKEND_CACHE.get(&key) {
+        return Ok(backend);
+    }
+
+    let model_name = model_name.map(str::to_owned);
+    tokio::task::spawn_blocking(move || get_or_init_backend_blocking(model_name.as_deref()))
+        .await
+        .map_err(|error| crate::XbergError::Plugin {
+            message: format!("GLiNER initialization task failed: {error}"),
+            plugin_name: "ner-gliner".to_string(),
+        })?
 }
 
 #[async_trait]
@@ -492,35 +501,22 @@ impl GlineBackend {
         let model_path = self.model_path.clone();
         let tokenizer_path = self.tokenizer_path.clone();
 
+        let cancel = current_cancel();
         let per_window = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<Entity>>> {
             let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let mut per_window: Vec<Vec<Entity>> = Vec::with_capacity(windows.len());
-
-            for batch in windows.chunks(WINDOW_BATCH_SIZE) {
-                let texts: Vec<&str> = batch.iter().map(|window| window.text.as_str()).collect();
-                let input = TextInput::from_str(&texts, &label_refs).map_err(|error| crate::XbergError::Plugin {
-                    message: format!("Failed to build GLiNER input: {error}"),
-                    plugin_name: "ner-gliner".to_string(),
-                })?;
-                let output = backend.inference(input).map_err(|error| crate::XbergError::Plugin {
-                    message: format!(
-                        "GLiNER inference failed for model '{}' (tokenizer '{}'): {error}",
-                        model_path.display(),
-                        tokenizer_path.display()
-                    ),
-                    plugin_name: "ner-gliner".to_string(),
-                })?;
-
-                // One span list per batched window; pad if the engine returns fewer so
-                // window offsets stay aligned with their detections. ~keep
-                let mut batch_spans = output.spans;
-                batch_spans.resize_with(batch.len(), Vec::new);
-                for spans in batch_spans.into_iter().take(batch.len()) {
-                    per_window.push(spans_to_entities(spans)?);
-                }
-            }
-
-            Ok(per_window)
+            infer_windows(&windows, &label_refs, cancel.as_ref(), &mut |input| {
+                backend
+                    .inference(input)
+                    .map(|output| output.spans)
+                    .map_err(|error| crate::XbergError::Plugin {
+                        message: format!(
+                            "GLiNER inference failed for model '{}' (tokenizer '{}'): {error}",
+                            model_path.display(),
+                            tokenizer_path.display()
+                        ),
+                        plugin_name: "ner-gliner".to_string(),
+                    })
+            })
         })
         .await
         .map_err(|error| crate::XbergError::Plugin {
@@ -528,8 +524,57 @@ impl GlineBackend {
             plugin_name: "ner-gliner".to_string(),
         })??;
 
-        Ok(offsets::merge_windowed_entities(&window_offsets, per_window))
+        let entities = offsets::merge_windowed_entities(&window_offsets, per_window);
+        Ok(super::validation::drop_unanchored_emails(text, entities))
     }
+}
+
+tokio::task_local! {
+    static NER_CANCEL: Option<crate::cancellation::CancellationToken>;
+}
+
+/// Runs `future` so GLiNER inference stops between batches once `token` is cancelled or the
+/// extraction time limit is reached. A task-local keeps the public [`NerBackend`] methods
+/// unchanged.
+pub(crate) async fn with_cancel<F: std::future::Future>(
+    token: Option<crate::cancellation::CancellationToken>,
+    future: F,
+) -> F::Output {
+    NER_CANCEL.scope(token, future).await
+}
+
+fn current_cancel() -> Option<crate::cancellation::CancellationToken> {
+    NER_CANCEL.try_with(Clone::clone).ok().flatten()
+}
+
+/// Run `infer` over `windows` in batches of [`WINDOW_BATCH_SIZE`], asking `cancel` before each
+/// batch, and decode every window's spans.
+fn infer_windows(
+    windows: &[offsets::TextWindow],
+    labels: &[&str],
+    cancel: Option<&crate::cancellation::CancellationToken>,
+    infer: &mut dyn FnMut(TextInput) -> Result<Vec<Vec<xberg_gliner::Span>>>,
+) -> Result<Vec<Vec<Entity>>> {
+    let mut per_window: Vec<Vec<Entity>> = Vec::with_capacity(windows.len());
+
+    for batch in windows.chunks(WINDOW_BATCH_SIZE) {
+        crate::cancellation::check_stopped(cancel)?;
+        let texts: Vec<&str> = batch.iter().map(|window| window.text.as_str()).collect();
+        let input = TextInput::from_str(&texts, labels).map_err(|error| crate::XbergError::Plugin {
+            message: format!("Failed to build GLiNER input: {error}"),
+            plugin_name: "ner-gliner".to_string(),
+        })?;
+        let mut batch_spans = infer(input)?;
+
+        // One span list per batched window; pad if the engine returns fewer so
+        // window offsets stay aligned with their detections. ~keep
+        batch_spans.resize_with(batch.len(), Vec::new);
+        for spans in batch_spans.into_iter().take(batch.len()) {
+            per_window.push(spans_to_entities(spans)?);
+        }
+    }
+
+    Ok(per_window)
 }
 
 /// Convert one window's decoded spans into window-relative entities.
@@ -554,6 +599,72 @@ fn spans_to_entities(spans: Vec<xberg_gliner::Span>) -> Result<Vec<Entity>> {
 #[cfg(all(test, feature = "ner-onnx"))]
 mod tests {
     use super::*;
+
+    fn test_windows(count: usize) -> Vec<offsets::TextWindow> {
+        (0..count)
+            .map(|index| offsets::TextWindow {
+                byte_offset: index,
+                text: format!("window {index}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn infer_windows_stops_between_batches_once_the_token_is_cancelled() {
+        let windows = test_windows(WINDOW_BATCH_SIZE * 3);
+        let token = crate::cancellation::CancellationToken::new();
+        let mut calls = 0;
+
+        let result = infer_windows(&windows, &["person"], Some(&token), &mut |_| {
+            calls += 1;
+            token.cancel();
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(result, Err(crate::XbergError::Cancelled)));
+        assert_eq!(calls, 1, "no batch may start after the token was cancelled");
+    }
+
+    #[test]
+    fn infer_windows_stops_between_batches_once_the_time_limit_is_reached() {
+        let windows = test_windows(WINDOW_BATCH_SIZE * 3);
+        let token = crate::cancellation::CancellationToken::new();
+        let mut calls = 0;
+
+        let result = infer_windows(&windows, &["person"], Some(&token), &mut |_| {
+            calls += 1;
+            token.request_stop();
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(result, Err(crate::XbergError::Cancelled)));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn infer_windows_runs_every_batch_without_a_cancelled_token() {
+        let windows = test_windows(WINDOW_BATCH_SIZE * 2 + 1);
+        let token = crate::cancellation::CancellationToken::new();
+        let mut calls = 0;
+
+        let per_window = infer_windows(&windows, &["person"], Some(&token), &mut |_| {
+            calls += 1;
+            Ok(Vec::new())
+        })
+        .expect("an uncancelled run completes");
+
+        assert_eq!(calls, 3);
+        assert_eq!(per_window.len(), windows.len());
+    }
+
+    #[tokio::test]
+    async fn with_cancel_exposes_the_token_to_the_running_future_only() {
+        assert!(current_cancel().is_none());
+        let token = crate::cancellation::CancellationToken::new();
+        token.cancel();
+        let seen = with_cancel(Some(token), async { current_cancel() }).await;
+        assert!(seen.is_some_and(|token| token.is_cancelled()));
+    }
 
     #[test]
     fn category_to_label_maps_all_canonical_variants() {
@@ -798,24 +909,98 @@ mod tests {
     fn backend_cache_helper_reuses_arc_without_rebuilding() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = RwLock::new(AHashMap::default());
+        let cache = EngineCache::unbounded();
         let key = backend_cache_key(Some("balanced"), 4).expect("key");
         let build_count = AtomicUsize::new(0);
 
-        let first = get_or_insert_arc(&cache, key.clone(), || {
-            build_count.fetch_add(1, Ordering::Relaxed);
-            Ok(7usize)
-        })
-        .expect("first build");
-        let second = get_or_insert_arc(&cache, key, || {
-            build_count.fetch_add(1, Ordering::Relaxed);
-            Ok(9usize)
-        })
-        .expect("cache hit");
+        let first = cache
+            .get_or_try_init(key.clone(), || {
+                build_count.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, crate::XbergError>(7usize)
+            })
+            .expect("first build");
+        let second = cache
+            .get_or_try_init(key, || {
+                build_count.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, crate::XbergError>(9usize)
+            })
+            .expect("cache hit");
 
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(*second, 7);
         assert_eq!(build_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_slow_backend_build_does_not_block_another_model() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = Arc::new(EngineCache::<GlineBackendCacheKey, usize>::unbounded());
+        let slow_key = backend_cache_key(Some("fast"), 4).expect("key");
+        let fast_key = backend_cache_key(Some("balanced"), 4).expect("key");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let slow = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                cache
+                    .get_or_try_init(slow_key, || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok::<_, crate::XbergError>(1)
+                    })
+                    .unwrap()
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("slow build started");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let fast = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let value = cache
+                    .get_or_try_init(fast_key, || Ok::<_, crate::XbergError>(2))
+                    .unwrap();
+                done_tx.send(()).unwrap();
+                value
+            })
+        };
+        let finished_while_slow_builds = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        release_tx.send(()).unwrap();
+        slow.join().unwrap();
+        fast.join().unwrap();
+        assert!(
+            finished_while_slow_builds,
+            "a build of another model waited on the slow one"
+        );
+    }
+
+    #[test]
+    fn backend_cache_helper_retries_after_initialization_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = EngineCache::unbounded();
+        let key = backend_cache_key(Some("balanced"), 4).expect("key");
+        let build_count = AtomicUsize::new(0);
+
+        let first = cache.get_or_try_init(key.clone(), || {
+            build_count.fetch_add(1, Ordering::Relaxed);
+            Err(crate::XbergError::validation("transient initialization failure"))
+        });
+        assert!(first.is_err());
+
+        let second = cache
+            .get_or_try_init(key, || {
+                build_count.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, crate::XbergError>(7usize)
+            })
+            .expect("retry succeeds");
+
+        assert_eq!(*second, 7);
+        assert_eq!(build_count.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -890,4 +1075,14 @@ mod tests {
             "expected at least one known entity, got: {texts:?}"
         );
     }
+}
+
+/// Bound the resident engines of this module's cache, or lift the bound with `None`.
+pub(crate) fn set_resident_limit(max_resident: Option<std::num::NonZeroUsize>) {
+    BACKEND_CACHE.set_limit(max_resident);
+}
+
+#[cfg(test)]
+pub(crate) fn resident_limit() -> std::num::NonZeroUsize {
+    BACKEND_CACHE.limit()
 }

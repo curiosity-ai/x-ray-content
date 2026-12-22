@@ -11,9 +11,30 @@ pub(crate) mod version;
 
 pub use cleanup::{clear_cache_directory, get_cache_metadata};
 pub use core::{CacheStats, GenericCache};
+
+/// Resolve the xberg cache base directory, the parent of every per-module cache.
+///
+/// Resolution order: `XBERG_CACHE_DIR`, the platform cache directory
+/// (`~/Library/Caches/xberg` on macOS, `$XDG_CACHE_HOME/xberg` or `~/.cache/xberg`
+/// on Linux, `%LOCALAPPDATA%/xberg` on Windows), then `~/.cache/xberg`.
+///
+/// Exposed so the CLI's `cache warm` and every in-process reader agree on one root.
+#[cfg_attr(alef, alef(skip))]
+pub fn resolve_cache_base_dir() -> std::path::PathBuf {
+    crate::cache_dir::resolve_cache_base()
+}
+
 #[cfg(feature = "ocr")]
 pub(crate) use utilities::blake3_hash_bytes;
 pub(crate) use utilities::blake3_hash_file;
+#[cfg(feature = "ocr")]
+pub(crate) use utilities::blake3_hash_opened;
+#[cfg(feature = "ocr")]
+pub(crate) use utilities::blake3_hash_rgb8;
+#[cfg(feature = "ocr")]
+pub(crate) use utilities::open_regular_file;
+#[cfg(all(test, feature = "ocr"))]
+pub(crate) use utilities::unreadable_for_tests;
 #[cfg(test)]
 pub(crate) use utilities::{fast_hash, generate_cache_key, validate_cache_key};
 
@@ -22,6 +43,7 @@ mod tests {
     use super::*;
     use cleanup::cleanup_cache;
     use std::fs::File;
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -288,6 +310,79 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    #[test]
+    fn meta_ttl_overrides_the_default_age_and_a_source_change_still_invalidates() {
+        let temp_dir = tempdir().unwrap();
+        let source = temp_dir.path().join("source.txt");
+        std::fs::write(&source, b"one").unwrap();
+        let source = source.to_str().unwrap();
+        let cache = GenericCache::new(
+            "test".to_string(),
+            Some(temp_dir.path().to_str().unwrap().to_string()),
+            30.0,
+            500.0,
+            1000.0,
+        )
+        .unwrap();
+
+        cache
+            .set("ttl_key", b"data".to_vec(), Some(source), None, Some(5))
+            .unwrap();
+        assert!(cache.get("ttl_key", Some(source), None, None).unwrap().is_some());
+
+        let entry = cache
+            .cache_dir()
+            .join(format!("{}.msgpack", version::versioned_cache_key("ttl_key")));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        filetime::set_file_mtime(&entry, filetime::FileTime::from_system_time(old)).unwrap();
+        assert_eq!(
+            cache.get("ttl_key", Some(source), None, None).unwrap(),
+            None,
+            "the TTL stored in the sidecar (5s) must expire a 60s-old entry well inside the 30-day default"
+        );
+        assert!(
+            cache.get("ttl_key", Some(source), None, Some(3600)).unwrap().is_some(),
+            "a caller TTL override must win over the sidecar TTL"
+        );
+
+        std::fs::write(source, b"changed length").unwrap();
+        assert_eq!(cache.get("ttl_key", Some(source), None, Some(3600)).unwrap(), None);
+    }
+
+    #[test]
+    fn set_enforces_the_size_limit_in_the_background() {
+        let temp_dir = tempdir().unwrap();
+        let cache = GenericCache::new(
+            "test".to_string(),
+            Some(temp_dir.path().to_str().unwrap().to_string()),
+            30.0,
+            0.001,
+            0.0,
+        )
+        .unwrap();
+
+        for i in 0..8 {
+            cache.set(&format!("k{i}"), vec![7u8; 4096], None, None, None).unwrap();
+        }
+
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let remaining = std::fs::read_dir(cache.cache_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "msgpack"))
+                .count();
+            if remaining < 8 {
+                break;
+            }
+            assert!(
+                web_time::Instant::now() < deadline,
+                "cleanup never evicted: {remaining} left"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// Build a cache rooted at `dir` with limits that never trigger cleanup.
     fn cache_at(dir: &std::path::Path) -> GenericCache {
         GenericCache::new(
@@ -298,6 +393,89 @@ mod tests {
             1000.0,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_torn_entry_while_the_entry_is_rewritten() {
+        let temp_dir = tempdir().unwrap();
+        let cache = Arc::new(cache_at(temp_dir.path()));
+        let small = vec![1u8; 16];
+        let large = vec![2u8; 8 * 1024 * 1024];
+        cache.set_default("shared", small.clone(), None).unwrap();
+
+        let writer = {
+            let cache = Arc::clone(&cache);
+            let (small, large) = (small.clone(), large.clone());
+            std::thread::spawn(move || {
+                for round in 0..40 {
+                    let data = if round % 2 == 0 { large.clone() } else { small.clone() };
+                    cache.set_default("shared", data, None).unwrap();
+                }
+            })
+        };
+        let mut torn = 0;
+        while !writer.is_finished() {
+            if let Some(data) = cache.get_default("shared", None).unwrap()
+                && data != small
+                && data != large
+            {
+                torn += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(torn, 0, "readers observed partially written entries");
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_torn_metadata_sidecar_while_it_is_rewritten() {
+        const SIDECAR_LEN: usize = 24;
+
+        let temp_dir = tempdir().unwrap();
+        let cache = Arc::new(cache_at(temp_dir.path()));
+        cache.set_default("shared", vec![1u8; 16], None).unwrap();
+        let sidecar = std::fs::read_dir(cache.cache_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "meta"))
+            .expect("set writes a metadata sidecar");
+
+        let writer = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                for round in 0..5000usize {
+                    cache
+                        .set("shared", vec![1u8; 16], None, None, Some(60 + round as u64))
+                        .unwrap();
+                }
+            })
+        };
+        let mut torn = 0;
+        let mut reads = 0;
+        while !writer.is_finished() {
+            if let Ok(bytes) = std::fs::read(&sidecar) {
+                reads += 1;
+                if bytes.len() != SIDECAR_LEN {
+                    torn += 1;
+                }
+            }
+        }
+        writer.join().unwrap();
+        assert!(reads > 0, "the reader never observed the sidecar");
+        assert_eq!(torn, 0, "readers observed partially written sidecars");
+    }
+
+    #[test]
+    fn set_leaves_no_temp_file_behind() {
+        let temp_dir = tempdir().unwrap();
+        let cache = cache_at(temp_dir.path());
+        cache.set_default("clean", b"payload".to_vec(), None).unwrap();
+        cache.set_default("clean", b"payload two".to_vec(), None).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(cache.cache_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
     }
 
     // ---------------------------------------------------------------------

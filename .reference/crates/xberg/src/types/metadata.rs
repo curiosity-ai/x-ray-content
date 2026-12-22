@@ -17,7 +17,7 @@ use super::page::PageStructure;
 /// Custom serialization and deserialization for AHashMap<Cow<'static, str>, Value>.
 ///
 /// serde doesn't natively support serializing Cow keys, so we convert to/from
-/// a HashMap<String, Value> for the wire format, while keeping the in-memory
+/// a map for the wire format (serialized in sorted key order), while keeping the in-memory
 /// representation optimized with Cow keys (avoiding allocations for static strings).
 mod additional_serde {
     use super::*;
@@ -29,9 +29,8 @@ mod additional_serde {
     where
         S: Serializer,
     {
-        let converted: HashMap<String, serde_json::Value> =
-            map.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        converted.serialize(serializer)
+        let sorted: BTreeMap<&str, &serde_json::Value> = map.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+        sorted.serialize(serializer)
     }
 
     pub(crate) fn deserialize<'de, D>(
@@ -135,6 +134,7 @@ pub struct CodeMetadata {
     /// Hierarchical key/value data tree extracted from data-format source
     /// (JSON, YAML, TOML, XML, CSV, etc.), when data extraction was enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub data: Option<CodeDataNode>,
 }
 
@@ -489,6 +489,7 @@ pub struct Metadata {
 
     /// Page/slide/sheet structure with boundaries
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub pages: Option<PageStructure>,
 
     /// Format-specific metadata (discriminated union)
@@ -496,10 +497,12 @@ pub struct Metadata {
     /// Contains detailed metadata specific to the document format.
     /// Serialized as a nested `"format"` object with a `format_type` discriminator field.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub format: Option<FormatMetadata>,
 
     /// Image preprocessing metadata (when OCR preprocessing was applied)
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub image_preprocessing: Option<ImagePreprocessingMetadata>,
 
     /// JSON schema (for structured data extraction)
@@ -508,6 +511,7 @@ pub struct Metadata {
 
     /// Error metadata (for batch operations)
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub error: Option<ErrorMetadata>,
 
     /// Extraction duration in milliseconds (for benchmarking).
@@ -1105,6 +1109,7 @@ pub struct HtmlMetadata {
 
     /// Document text direction from `dir` attribute
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub text_direction: Option<TextDirection>,
 
     /// Open Graph metadata (og:* properties) for social media
@@ -1164,10 +1169,15 @@ impl HtmlMetadata {
 #[cfg(feature = "html")]
 impl From<html_to_markdown_rs::HtmlMetadata> for HtmlMetadata {
     fn from(metadata: html_to_markdown_rs::HtmlMetadata) -> Self {
-        let text_dir = metadata.document.text_direction.map(|td| match td {
-            html_to_markdown_rs::TextDirection::LeftToRight => TextDirection::LeftToRight,
-            html_to_markdown_rs::TextDirection::RightToLeft => TextDirection::RightToLeft,
-            html_to_markdown_rs::TextDirection::Auto => TextDirection::Auto,
+        // A direction added upstream later must not stop the build; it degrades to Auto.
+        let text_dir = metadata.document.text_direction.map(|td| {
+            #[allow(unreachable_patterns)]
+            match td {
+                html_to_markdown_rs::TextDirection::LeftToRight => TextDirection::LeftToRight,
+                html_to_markdown_rs::TextDirection::RightToLeft => TextDirection::RightToLeft,
+                html_to_markdown_rs::TextDirection::Auto => TextDirection::Auto,
+                _ => TextDirection::Auto,
+            }
         });
 
         HtmlMetadata {
@@ -1200,13 +1210,18 @@ impl From<html_to_markdown_rs::HtmlMetadata> for HtmlMetadata {
                     href: l.href,
                     text: l.text,
                     title: l.title,
-                    link_type: match l.link_type {
-                        html_to_markdown_rs::LinkType::Anchor => LinkType::Anchor,
-                        html_to_markdown_rs::LinkType::Internal => LinkType::Internal,
-                        html_to_markdown_rs::LinkType::External => LinkType::External,
-                        html_to_markdown_rs::LinkType::Email => LinkType::Email,
-                        html_to_markdown_rs::LinkType::Phone => LinkType::Phone,
-                        html_to_markdown_rs::LinkType::Other => LinkType::Other,
+                    // A link kind added upstream later must not stop the build; it is Other.
+                    link_type: {
+                        #[allow(unreachable_patterns)]
+                        match l.link_type {
+                            html_to_markdown_rs::LinkType::Anchor => LinkType::Anchor,
+                            html_to_markdown_rs::LinkType::Internal => LinkType::Internal,
+                            html_to_markdown_rs::LinkType::External => LinkType::External,
+                            html_to_markdown_rs::LinkType::Email => LinkType::Email,
+                            html_to_markdown_rs::LinkType::Phone => LinkType::Phone,
+                            html_to_markdown_rs::LinkType::Other => LinkType::Other,
+                            _ => LinkType::Other,
+                        }
                     },
                     rel: l.rel,
                     attributes: l.attributes.into_iter().map(Into::into).collect(),
@@ -1365,6 +1380,7 @@ pub struct BibtexMetadata {
     pub authors: Vec<String>,
     /// Earliest and latest publication years found in the bibliography.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub year_range: Option<YearRange>,
     /// Count of entries grouped by BibTeX entry type (e.g. `"article"` → 5).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1385,6 +1401,7 @@ pub struct CitationMetadata {
     pub authors: Vec<String>,
     /// Earliest and latest publication years found in the file.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub year_range: Option<YearRange>,
     /// DOI identifiers found in the citation records.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -1715,5 +1732,30 @@ mod binding_value_serde_tests {
         assert_eq!(dimensions.height, 480);
         assert_eq!(named_attribute, attribute);
         assert_eq!(named_dimensions, dimensions);
+    }
+}
+
+#[cfg(test)]
+mod additional_serde_tests {
+    use super::Metadata;
+    use serde_json::json;
+    use std::borrow::Cow;
+
+    #[test]
+    fn should_serialize_additional_in_sorted_key_order() {
+        let mut metadata = Metadata::default();
+        for (key, value) in [("zeta", 3), ("alpha", 1), ("mid", 2), ("beta", 4)] {
+            metadata.additional.insert(Cow::Borrowed(key), json!(value));
+        }
+
+        let serialized = serde_json::to_string(&metadata).expect("metadata serializes");
+        assert!(
+            serialized.contains(r#""additional":{"alpha":1,"beta":4,"mid":2,"zeta":3}"#),
+            "additional keys must be sorted, got {serialized}"
+        );
+
+        let round_trip: Metadata = serde_json::from_str(&serialized).expect("metadata deserializes");
+        assert_eq!(round_trip.additional.len(), 4);
+        assert_eq!(round_trip.additional.get("mid"), Some(&json!(2)));
     }
 }

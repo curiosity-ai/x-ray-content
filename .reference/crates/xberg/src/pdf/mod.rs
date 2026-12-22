@@ -31,6 +31,8 @@ pub(crate) mod native;
 #[cfg(all(feature = "pdf", feature = "tokio-runtime"))]
 pub(crate) mod native_text;
 #[cfg(feature = "pdf")]
+pub(crate) mod object_graph;
+#[cfg(feature = "pdf")]
 /// PDF page rendering to raster images.
 pub mod render;
 #[cfg(feature = "pdf")]
@@ -57,4 +59,7 @@ pub use crate::core::config::HierarchyConfig;
 #[cfg(feature = "pdf")]
 pub use error::PdfError;
 #[cfg(feature = "pdf")]
-pub use render::PdfRenderSession;
+pub use render::{
+    BoundedPdfRenderSession, PdfPageRenderLimits, PdfRenderSession, PdfRenderSessionLimits,
+    render_pdf_page_to_png_with_limits,
+};

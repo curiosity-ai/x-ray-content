@@ -119,8 +119,13 @@
       background: #9a94ad;
     }
     @keyframes pulse {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.25; }
+      0%,
+      100% {
+        opacity: 1;
+      }
+      50% {
+        opacity: 0.25;
+      }
     }
     </style>
   </head>
@@ -251,9 +256,9 @@
                   File is over the demo's size limit
                 </p>
                 <p id="error-desc" class="text-sm font-light text-white">
-                  This demo caps uploads at 10MB so one document can't freeze the browser tab — it is a limit chosen
-                  for the demo, not a limit of Xberg or WebAssembly, and the library handles far larger files. Extract
-                  it anyway below, or use the CLI (`xberg extract &lt;file&gt;`) or API (`curl -F "files=@document.pdf"
+                  This demo caps uploads at 10MB so one document can't freeze the browser tab — it is a limit chosen for
+                  the demo, not a limit of Xberg or WebAssembly, and the library handles far larger files. Extract it
+                  anyway below, or use the CLI (`xberg extract &lt;file&gt;`) or API (`curl -F "files=@document.pdf"
                   http://localhost:8000/extract`).
                 </p>
               </div>
@@ -396,7 +401,7 @@
     // release we resolved and display in the header badge.
     //
     // WASM_CDN_ORIGIN is the only URL that changes between prod and dev.
-    // patch-demo-dev.mjs rewrites it to http://localhost:PORT for local dev;
+    // Point it at http://localhost:PORT to serve a local pkg/ build;
     // in that mode we skip the registry lookup and serve pkg/ from that origin.
     const WASM_PKG = "@xberg-io/xberg-wasm";
     const WASM_CDN_ORIGIN = "https://cdn.jsdelivr.net/npm/@xberg-io/xberg-wasm";

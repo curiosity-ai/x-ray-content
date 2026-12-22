@@ -3,7 +3,7 @@
 use super::config::{KeywordConfig, RakeParams};
 use super::types::{Keyword, KeywordAlgorithm};
 use crate::Result;
-use crate::stopwords::{STOPWORDS, get_stopwords};
+use crate::stopwords::{get_stopwords, language_stopwords};
 use rake::*;
 use std::collections::HashSet;
 
@@ -46,8 +46,7 @@ fn stopwords_for_language(lang: &str) -> StopWords {
         return StopWords::from(set);
     }
 
-    let english: HashSet<String> = STOPWORDS
-        .get("en")
+    let english: HashSet<String> = language_stopwords("en")
         .map(|set| set.iter().cloned().collect())
         .unwrap_or_default();
     StopWords::from(english)
@@ -122,7 +121,12 @@ fn finalize_rake_keywords(
                 0.0
             };
 
-            Keyword::with_positions(keyword, normalized_score as f32, KeywordAlgorithm::Rake, source_text)
+            Keyword {
+                text: keyword,
+                score: normalized_score as f32,
+                algorithm: KeywordAlgorithm::Rake,
+                positions: None,
+            }
         })
         .collect();
 
@@ -133,6 +137,8 @@ fn finalize_rake_keywords(
     keywords.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     keywords.truncate(config.max_keywords);
+
+    super::types::locate_all(&mut keywords, source_text);
 
     keywords
 }

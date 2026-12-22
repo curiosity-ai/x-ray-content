@@ -82,19 +82,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 #[cfg(feature = "embeddings")]
-use ahash::AHashMap;
-#[cfg(feature = "embeddings")]
 use engine::EmbeddingEngine;
 #[cfg(any(
     feature = "embeddings",
     all(feature = "static-embeddings", feature = "tokio-runtime")
 ))]
 use std::sync::Arc;
-#[cfg(feature = "embeddings")]
-use std::sync::RwLock;
 
-#[cfg(feature = "embeddings")]
-type CachedEngine = Arc<EmbeddingEngine>;
+#[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
 
 #[cfg(feature = "embeddings")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -113,6 +109,7 @@ struct EmbeddingEngineCacheKey {
 mod engine_cache_key_tests {
     use super::*;
     use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
+    use ahash::AHashMap;
 
     fn key(
         additional_files: &[String],
@@ -189,8 +186,8 @@ impl EmbeddingEngineCacheKey {
 }
 
 #[cfg(feature = "embeddings")]
-static ENGINE_CACHE: LazyLock<RwLock<AHashMap<EmbeddingEngineCacheKey, CachedEngine>>> =
-    LazyLock::new(|| RwLock::new(AHashMap::new()));
+static ENGINE_CACHE: LazyLock<EngineCache<EmbeddingEngineCacheKey, EmbeddingEngine>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Global semaphore that limits concurrent ONNX embedding inference calls.
 ///
@@ -198,15 +195,23 @@ static ENGINE_CACHE: LazyLock<RwLock<AHashMap<EmbeddingEngineCacheKey, CachedEng
 /// against the local (Preset/Custom, ONNX or static) path simultaneously. The Llm
 /// and Plugin variants short-circuit out of `embed_texts_async` before reaching
 /// the semaphore — they don't share the local-inference resource pool. The permit
-/// count is set once on first access using the thread budget, matching the pattern
-/// used elsewhere (e.g., image OCR, batch extraction).
+/// count is set once on first access to the number of model sessions the thread
+/// budget supports ([`resolve_batch_concurrency`]), as the reranker does: each
+/// engine runs one session behind a mutex, so more permits only park blocking
+/// threads on that mutex.
+///
+/// [`resolve_batch_concurrency`]: crate::core::config::concurrency::resolve_batch_concurrency
 #[cfg(all(
     any(feature = "embeddings", feature = "static-embeddings"),
     feature = "tokio-runtime"
 ))]
 static EMBED_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
-    let budget = crate::core::config::concurrency::resolve_thread_budget(None);
-    Arc::new(tokio::sync::Semaphore::new(budget))
+    #[cfg(not(target_arch = "wasm32"))]
+    let permits = crate::core::config::concurrency::resolve_batch_concurrency(None, true);
+    // One thread runs the inline work on wasm32. ~keep
+    #[cfg(target_arch = "wasm32")]
+    let permits = 1;
+    Arc::new(tokio::sync::Semaphore::new(permits))
 });
 
 /// Inference backend that an [`EmbeddingPreset`] runs on.
@@ -270,6 +275,17 @@ pub struct EmbeddingPreset {
     /// prefixed. `None` for symmetric models.
     #[serde(default)]
     pub query_prefix: Option<String>,
+    /// Instruction prefix prepended to *document-side* text (chunks) before
+    /// encoding. E5 models are trained with `"passage: "` on documents and
+    /// `"query: "` on queries. `None` for models that take documents verbatim.
+    #[serde(default)]
+    pub document_prefix: Option<String>,
+    /// Whether the ONNX file is dynamically quantized (`DynamicQuantizeLinear`
+    /// activations). Activation scales are computed per batch tensor, so a
+    /// text's vector depends on the rest of its batch; the engine embeds such
+    /// presets one text per run.
+    #[serde(default)]
+    pub dynamic_quantized: bool,
 }
 
 /// All available embedding presets.
@@ -299,6 +315,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Onnx,
             additional_files: Vec::new(),
             query_prefix: None,
+            document_prefix: None,
+            dynamic_quantized: true,
         },
         EmbeddingPreset {
             name: "balanced".to_string(),
@@ -312,6 +330,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Onnx,
             additional_files: Vec::new(),
             query_prefix: None,
+            document_prefix: None,
+            dynamic_quantized: false,
         },
         EmbeddingPreset {
             name: "quality".to_string(),
@@ -325,6 +345,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Onnx,
             additional_files: Vec::new(),
             query_prefix: None,
+            document_prefix: None,
+            dynamic_quantized: false,
         },
         EmbeddingPreset {
             name: "multilingual".to_string(),
@@ -334,10 +356,12 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             pooling: "mean".to_string(),
             model_file: "multilingual-e5-base/model.onnx".to_string(),
             dimensions: 768,
-            description: "Multilingual support (768 dims, 100+ languages). Best for: International documents, mixed-language content, global applications.".to_string(),
+            description: "Multilingual E5 (768 dims, 100+ languages). Asymmetric retrieval: queries are prefixed with \"query: \" and documents with \"passage: \". Best for: International documents, mixed-language content, global applications.".to_string(),
             backend: EmbeddingBackend::Onnx,
             additional_files: Vec::new(),
-            query_prefix: None,
+            query_prefix: Some("query: ".to_string()),
+            document_prefix: Some("passage: ".to_string()),
+            dynamic_quantized: false,
         },
         EmbeddingPreset {
             name: "gte-modernbert-base".to_string(),
@@ -351,6 +375,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Onnx,
             additional_files: Vec::new(),
             query_prefix: None,
+            document_prefix: None,
+            dynamic_quantized: false,
         },
         EmbeddingPreset {
             name: "lightweight".to_string(),
@@ -364,6 +390,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Static,
             additional_files: Vec::new(),
             query_prefix: None,
+            document_prefix: None,
+            dynamic_quantized: false,
         },
         EmbeddingPreset {
             name: "arctic-embed-m-v2.0".to_string(),
@@ -377,6 +405,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Onnx,
             additional_files: vec!["arctic-embed-m-v2.0/model.onnx.data".to_string()],
             query_prefix: Some("query: ".to_string()),
+            document_prefix: None,
+            dynamic_quantized: false,
         },
         EmbeddingPreset {
             name: "qwen3-embedding-0.6b".to_string(),
@@ -390,6 +420,8 @@ pub static EMBEDDING_PRESETS: LazyLock<Vec<EmbeddingPreset>> = LazyLock::new(|| 
             backend: EmbeddingBackend::Onnx,
             additional_files: vec!["qwen3-embedding-0.6b/model.onnx.data".to_string()],
             query_prefix: None,
+            document_prefix: None,
+            dynamic_quantized: false,
         },
     ]
 });
@@ -412,6 +444,39 @@ pub fn embedding_query_prefix(config: &crate::core::config::EmbeddingConfig) -> 
         crate::core::config::EmbeddingModelType::Preset { name } => get_preset(name).and_then(|p| p.query_prefix),
         _ => None,
     }
+}
+
+/// Document-side instruction prefix for the given embedding config, if the
+/// resolved preset defines one (E5 models take `"passage: "` on chunks).
+///
+/// Applied when chunks are embedded; queries use [`embedding_query_prefix`].
+#[cfg(feature = "embeddings")]
+fn embedding_document_prefix(config: &crate::core::config::EmbeddingConfig) -> Option<String> {
+    match &config.model {
+        crate::core::config::EmbeddingModelType::Preset { name } => get_preset(name).and_then(|p| p.document_prefix),
+        _ => None,
+    }
+}
+
+/// Prepend `prefix` to every text; borrowed texts are copied only when a prefix is set.
+#[cfg(feature = "embeddings")]
+fn prefixed_texts<'a>(texts: &[&'a str], prefix: Option<&str>) -> Vec<std::borrow::Cow<'a, str>> {
+    texts
+        .iter()
+        .map(|&text| match prefix {
+            // An empty text stays empty so `embed_texts` still rejects it.
+            Some(prefix) if !text.is_empty() => std::borrow::Cow::Owned(format!("{prefix}{text}")),
+            _ => std::borrow::Cow::Borrowed(text),
+        })
+        .collect()
+}
+
+/// Whether the ONNX file `model_file` of `repo` is a dynamically quantized preset.
+#[cfg(feature = "embeddings")]
+fn is_dynamic_quantized(repo: &str, model_file: &str) -> bool {
+    EMBEDDING_PRESETS
+        .iter()
+        .any(|p| p.dynamic_quantized && p.model_repo == repo && p.model_file == model_file)
 }
 
 /// Get the chunk_size for a preset by name.
@@ -464,7 +529,7 @@ fn resolve_model_info(
         }
         crate::core::config::EmbeddingModelType::Custom { model_id, .. } => Ok((
             model_id.clone(),
-            "onnx/model.onnx".to_string(),
+            CUSTOM_MODEL_FILE.to_string(),
             Vec::new(),
             engine::Pooling::Mean,
         )),
@@ -505,32 +570,7 @@ fn get_or_init_engine(
         crate::onnx::OnnxAccelerationCacheKey::new(accel.as_ref()),
     );
 
-    {
-        match ENGINE_CACHE.read() {
-            Ok(cache) => {
-                if let Some(cached) = cache.get(&engine_key) {
-                    return Ok(Arc::clone(cached));
-                }
-            }
-            Err(poison_error) => {
-                let cache = poison_error.get_ref();
-                if let Some(cached) = cache.get(&engine_key) {
-                    return Ok(Arc::clone(cached));
-                }
-            }
-        }
-    }
-
-    {
-        let mut cache = match ENGINE_CACHE.write() {
-            Ok(guard) => guard,
-            Err(poison_error) => poison_error.into_inner(),
-        };
-
-        if let Some(cached) = cache.get(&engine_key) {
-            return Ok(Arc::clone(cached));
-        }
-
+    ENGINE_CACHE.get_or_try_init(engine_key, || {
         crate::ort_discovery::ensure_ort_available();
 
         let files = crate::onnx::download_model_files(
@@ -544,13 +584,11 @@ fn get_or_init_engine(
             embed_err,
         )?;
         let tokenizer = crate::onnx::load_tokenizer(&files, max_sequence_length, embed_err)?;
-        let session = crate::onnx::build_session(&files.model, accel.as_ref(), embed_err)?;
+        let sessions = crate::onnx::build_session_pool(&files.model, accel.as_ref(), embed_err)?;
 
-        let new_engine = Arc::new(EmbeddingEngine::new(tokenizer, session, pooling));
-        cache.insert(engine_key, Arc::clone(&new_engine));
-
-        Ok(new_engine)
-    }
+        let dynamic_quantized = is_dynamic_quantized(repo_name, model_file);
+        Ok(EmbeddingEngine::pooled(tokenizer, sessions, pooling, dynamic_quantized))
+    })
 }
 
 /// Eagerly download and cache an embedding model without returning the handle.
@@ -581,6 +619,24 @@ pub fn warm_model(
     )
     .map(|_| ())
 }
+
+/// Path of the ONNX model inside a `Custom` embedding repository.
+#[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
+const CUSTOM_MODEL_FILE: &str = "onnx/model.onnx";
+
+// The cache functions live in their own module so the feature gate sits on the module
+// declaration: alef copies a feature named in a function's own `#[cfg]` into every binding
+// manifest, and `static-embeddings` is not a binding feature. ~keep
+#[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
+mod eviction;
+#[cfg(feature = "embeddings")]
+pub(crate) use eviction::clear_onnx_engine_cache;
+#[cfg(all(test, feature = "embeddings"))]
+pub(crate) use eviction::resident_limit;
+#[cfg(all(test, feature = "static-embeddings"))]
+pub(crate) use eviction::static_resident_limit;
+#[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
+pub use eviction::{clear_engine_cache, evict_model, set_engine_cache_limit};
 
 /// Normalize an embedding vector in-place (L2 normalization).
 #[cfg(any(feature = "embeddings", feature = "static-embeddings"))]
@@ -645,37 +701,79 @@ fn normalize_embeddings(embeddings: &mut [Vec<f32>]) {
     #[cfg(not(target_arch = "wasm32"))]
     if embeddings.len() >= PARALLEL_THRESHOLD {
         use rayon::prelude::*;
-        embeddings.par_iter_mut().for_each(|v| normalize_in_place(v));
+        crate::core::config::concurrency::run_parallel(|| {
+            embeddings.par_iter_mut().for_each(|v| normalize_in_place(v))
+        });
         return;
     }
     embeddings.iter_mut().for_each(|v| normalize_in_place(v));
 }
 
-/// Generate embeddings for text chunks using the specified configuration.
+/// The batch size the ONNX engine falls back to for a `batch_size` of zero.
+#[cfg(feature = "embeddings")]
+const DEFAULT_ENGINE_BATCH_SIZE: usize = 32;
+
+/// Number of texts one embedding call takes: the engine batch size for a local model, every
+/// text at once for a hosted or plugin backend, which cannot be split.
+#[cfg(feature = "embeddings")]
+pub(crate) fn embedding_window(config: &crate::core::config::EmbeddingConfig, count: usize) -> usize {
+    match &config.model {
+        crate::core::config::EmbeddingModelType::Preset { .. }
+        | crate::core::config::EmbeddingModelType::Custom { .. } => {
+            if config.batch_size == 0 {
+                DEFAULT_ENGINE_BATCH_SIZE
+            } else {
+                config.batch_size
+            }
+        }
+        crate::core::config::EmbeddingModelType::Llm { .. }
+        | crate::core::config::EmbeddingModelType::Plugin { .. } => count.max(1),
+    }
+}
+
+/// Whether `config` runs a local model, whose tokenizer pads each batch to its longest text.
+/// A hosted or plugin backend sees its texts in document order.
+#[cfg(feature = "embeddings")]
+pub(crate) fn embeds_locally(config: &crate::core::config::EmbeddingConfig) -> bool {
+    matches!(
+        config.model,
+        crate::core::config::EmbeddingModelType::Preset { .. } | crate::core::config::EmbeddingModelType::Custom { .. }
+    )
+}
+
+/// Generate embeddings for text chunks using the specified configuration, populating their
+/// `embedding` field in place. A local model is run one batch at a time, and `stop` is asked
+/// before every batch: the stage is abandoned when it answers `true`.
 ///
-/// This function modifies chunks in-place, populating their `embedding` field
-/// with generated embedding vectors. It uses batch processing for efficiency.
-///
-/// # Arguments
-///
-/// * `chunks` - Mutable reference to vector of chunks to generate embeddings for
-/// * `config` - Embedding configuration specifying model and parameters
-///
-/// # Returns
-///
-/// Returns `Ok(())` if embeddings were generated successfully, or an error if
-/// model initialization or embedding generation fails.
+/// Returns `Ok(true)` once every chunk holds its vector and `Ok(false)` when `stop` ended the
+/// stage; a stopped stage attaches no vector at all, because a document where only the first
+/// chunks are embedded would silently mislead a retrieval index. A hosted or plugin backend is
+/// one call that cannot be split, so `stop` is asked once before it.
 #[cfg(feature = "embeddings")]
 pub(crate) fn generate_embeddings_for_chunks(
     chunks: &mut [crate::types::Chunk],
     config: &crate::core::config::EmbeddingConfig,
-) -> crate::Result<()> {
+    stop: &dyn Fn() -> bool,
+    memo: &crate::chunking::vectors::EmbeddingMemo,
+) -> crate::Result<bool> {
     if chunks.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
 
+    let window = embedding_window(config, chunks.len());
+    let sort_by_length = embeds_locally(config);
+
+    let document_prefix = embedding_document_prefix(config);
     let texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
-    let embeddings_result = embed_texts(&texts, config)?;
+    let Some(embeddings_result) =
+        crate::chunking::vectors::embed_in_windows(&texts, window, sort_by_length, stop, &mut |texts| {
+            memo.embed(&prefixed_texts(texts, document_prefix.as_deref()), |texts| {
+                embed_texts(texts, config)
+            })
+        })?
+    else {
+        return Ok(false);
+    };
 
     if embeddings_result.len() != chunks.len() {
         return Err(crate::XbergError::Validation {
@@ -693,7 +791,7 @@ pub(crate) fn generate_embeddings_for_chunks(
         chunk.embedding = Some(embedding);
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Generate embeddings for a list of raw text strings (standalone, no chunking pipeline).
@@ -880,6 +978,64 @@ fn resolve_local_backend(model_type: &crate::core::config::EmbeddingModelType) -
     }
 }
 
+/// Sequence length the ONNX engine is built with; part of the engine cache key.
+#[cfg(feature = "embeddings")]
+fn engine_max_sequence_length(config: &crate::core::config::EmbeddingConfig) -> usize {
+    config
+        .max_sequence_length
+        .unwrap_or(DEFAULT_EMBEDDING_MAX_SEQUENCE_LENGTH)
+}
+
+/// Fetch or build the cached ONNX engine for `config`; extraction and [`warm_embedding_config`]
+/// share it so both resolve the same cache key.
+#[cfg(feature = "embeddings")]
+fn onnx_engine(config: &crate::core::config::EmbeddingConfig) -> crate::Result<Arc<EmbeddingEngine>> {
+    let (repo, model_file, additional_files, pooling) = resolve_model_info(&config.model)?;
+    get_or_init_engine(
+        &repo,
+        &model_file,
+        &additional_files,
+        pooling,
+        engine_max_sequence_length(config),
+        config.cache_dir.clone(),
+        config.into(),
+        config.acceleration.clone(),
+    )
+}
+
+/// Build the engine an extraction with `config` will request, so its first request is a cache hit.
+///
+/// Unlike [`warm_model`], this honours `max_sequence_length` and `acceleration`, which are part of
+/// the engine cache key. Excluded from the language bindings via alef.toml `[exclude].functions`.
+#[cfg(feature = "embeddings")]
+#[cfg_attr(alef, alef(skip))]
+pub fn warm_embedding_config(config: &crate::core::config::EmbeddingConfig) -> crate::Result<()> {
+    match warmable_backend(config)? {
+        EmbeddingBackend::Onnx => onnx_engine(config).map(|_| ()),
+        #[cfg(feature = "static-embeddings")]
+        EmbeddingBackend::Static => static_engine_for(config).map(|_| ()),
+        #[cfg(not(feature = "static-embeddings"))]
+        EmbeddingBackend::Static => Err(crate::XbergError::MissingDependency(
+            "Static (model2vec) embedding presets require the 'static-embeddings' feature. \
+             Rebuild with --features static-embeddings"
+                .into(),
+        )),
+    }
+}
+
+/// The local backend startup warming loads `config` through; hosted models (`Llm`, `Plugin`) have no
+/// local engine to warm and are rejected.
+#[cfg(feature = "embeddings")]
+pub(crate) fn warmable_backend(config: &crate::core::config::EmbeddingConfig) -> crate::Result<EmbeddingBackend> {
+    match &config.model {
+        crate::core::config::EmbeddingModelType::Llm { .. }
+        | crate::core::config::EmbeddingModelType::Plugin { .. } => Err(crate::XbergError::validation(
+            "startup warming supports local preset and custom embedding models, not hosted or plugin backends",
+        )),
+        model => resolve_local_backend(model),
+    }
+}
+
 /// ONNX-backed local embedding path (the historical `Preset`/`Custom` behavior).
 #[cfg(feature = "embeddings")]
 fn embed_texts_onnx<T: AsRef<str>>(
@@ -887,19 +1043,7 @@ fn embed_texts_onnx<T: AsRef<str>>(
     config: &crate::core::config::EmbeddingConfig,
 ) -> crate::Result<Vec<Vec<f32>>> {
     let chunk_count = texts.len();
-    let (repo, model_file, additional_files, pooling) = resolve_model_info(&config.model)?;
-    let engine = get_or_init_engine(
-        &repo,
-        &model_file,
-        &additional_files,
-        pooling,
-        config
-            .max_sequence_length
-            .unwrap_or(DEFAULT_EMBEDDING_MAX_SEQUENCE_LENGTH),
-        config.cache_dir.clone(),
-        config.into(),
-        config.acceleration.clone(),
-    )?;
+    let engine = onnx_engine(config)?;
 
     let text_refs: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
     let mut embeddings = engine.embed(&text_refs, config.batch_size).map_err(|e| {
@@ -924,6 +1068,26 @@ fn embed_texts_static<T: AsRef<str>>(
     texts: &[T],
     config: &crate::core::config::EmbeddingConfig,
 ) -> crate::Result<Vec<Vec<f32>>> {
+    let (preset, engine) = static_engine_for(config)?;
+
+    let text_refs: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
+    let mut embeddings = engine.embed(&text_refs, config.batch_size, config.max_sequence_length);
+
+    validate_embedding_shape(&embeddings, texts.len(), preset.dimensions, &preset.name)?;
+
+    if config.normalize {
+        normalize_embeddings(&mut embeddings);
+    }
+
+    Ok(embeddings)
+}
+
+/// Resolve the static preset for `config` and fetch or build its cached engine; extraction and
+/// [`warm_embedding_config`] share it so both resolve the same cache key.
+#[cfg(feature = "static-embeddings")]
+fn static_engine_for(
+    config: &crate::core::config::EmbeddingConfig,
+) -> crate::Result<(EmbeddingPreset, CachedStaticEngine)> {
     let crate::core::config::EmbeddingModelType::Preset { name } = &config.model else {
         return Err(crate::XbergError::embedding(
             "Static embedding backend only supports EmbeddingModelType::Preset, not Custom".to_string(),
@@ -939,17 +1103,7 @@ fn embed_texts_static<T: AsRef<str>>(
         cache_directory.as_deref(),
         config.into(),
     )?;
-
-    let text_refs: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
-    let mut embeddings = engine.embed(&text_refs, config.batch_size, config.max_sequence_length);
-
-    validate_embedding_shape(&embeddings, texts.len(), preset.dimensions, &preset.name)?;
-
-    if config.normalize {
-        normalize_embeddings(&mut embeddings);
-    }
-
-    Ok(embeddings)
+    Ok((preset, engine))
 }
 
 /// Preserve an explicit alternate Hugging Face cache root. `None` delegates
@@ -974,9 +1128,19 @@ fn static_engine_cache_key(cache_dir: Option<&std::path::Path>) -> String {
 #[cfg(feature = "static-embeddings")]
 type CachedStaticEngine = std::sync::Arc<static_engine::StaticEmbeddingEngine>;
 
+/// Identifies a loaded static (model2vec) engine.
 #[cfg(feature = "static-embeddings")]
-static STATIC_ENGINE_CACHE: LazyLock<std::sync::RwLock<ahash::AHashMap<String, CachedStaticEngine>>> =
-    LazyLock::new(|| std::sync::RwLock::new(ahash::AHashMap::new()));
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StaticEngineCacheKey {
+    repo_name: String,
+    model_file: String,
+    revision: String,
+    cache_root: String,
+}
+
+#[cfg(feature = "static-embeddings")]
+static STATIC_ENGINE_CACHE: LazyLock<EngineCache<StaticEngineCacheKey, static_engine::StaticEmbeddingEngine>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Get or initialize a static-embedding engine from cache, downloading model
 /// files on first use (native/Android only — see [`static_engine`]).
@@ -987,40 +1151,15 @@ fn get_or_init_static_engine(
     cache_directory: Option<&std::path::Path>,
     progress: crate::core::config::DownloadProgress,
 ) -> crate::Result<CachedStaticEngine> {
-    let cache_key = static_engine_cache_key(cache_directory);
-    let engine_key = format!("{repo_name}_{model_file}_{EMBEDDING_MODEL_REVISION}_{cache_key}");
-
-    {
-        match STATIC_ENGINE_CACHE.read() {
-            Ok(cache) => {
-                if let Some(cached) = cache.get(&engine_key) {
-                    return Ok(std::sync::Arc::clone(cached));
-                }
-            }
-            Err(poison) => {
-                if let Some(cached) = poison.get_ref().get(&engine_key) {
-                    return Ok(std::sync::Arc::clone(cached));
-                }
-            }
-        }
-    }
-
-    let mut cache = match STATIC_ENGINE_CACHE.write() {
-        Ok(guard) => guard,
-        Err(poison) => poison.into_inner(),
+    let engine_key = StaticEngineCacheKey {
+        repo_name: repo_name.to_string(),
+        model_file: model_file.to_string(),
+        revision: EMBEDDING_MODEL_REVISION.to_string(),
+        cache_root: static_engine_cache_key(cache_directory),
     };
-    if let Some(cached) = cache.get(&engine_key) {
-        return Ok(std::sync::Arc::clone(cached));
-    }
-
-    let engine = std::sync::Arc::new(static_engine::download_and_build(
-        repo_name,
-        model_file,
-        cache_directory,
-        progress,
-    )?);
-    cache.insert(engine_key, std::sync::Arc::clone(&engine));
-    Ok(engine)
+    STATIC_ENGINE_CACHE.get_or_try_init(engine_key, || {
+        static_engine::download_and_build(repo_name, model_file, cache_directory, progress)
+    })
 }
 
 /// Generate embeddings asynchronously for a list of text strings.
@@ -1124,27 +1263,168 @@ pub async fn embed_texts_async<T: AsRef<str> + Send + 'static>(
         | crate::core::config::EmbeddingModelType::Custom { .. } => {}
     }
 
-    let _permit = EMBED_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|_| crate::XbergError::embedding("Embedding semaphore closed".to_string()))?;
-
     #[cfg(not(target_arch = "wasm32"))]
     {
         let config = Arc::new(config.clone());
-        tokio::task::spawn_blocking(move || embed_texts(&texts, &config))
-            .await
-            .map_err(|e| crate::XbergError::embedding(format!("Embedding task panicked: {e}")))?
+        embed_holding_permit(EMBED_SEMAPHORE.clone(), move || embed_texts(&texts, &config)).await
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // No blocking pool on wasm32: the work runs inline, so a permit held by this future
+        // is released exactly when the work it bounds finishes. ~keep
+        let _permit = EMBED_SEMAPHORE
+            .acquire()
+            .await
+            .map_err(|_| crate::XbergError::embedding("Embedding semaphore closed".to_string()))?;
         embed_texts(&texts, config)
+    }
+}
+
+/// Runs `task` on the blocking pool while holding a permit from `semaphore`.
+///
+/// The permit is moved *into* the blocking closure rather than held by this future. A
+/// `spawn_blocking` task cannot be cancelled -- dropping its `JoinHandle` detaches it and the
+/// closure still runs to completion -- so a permit owned by the awaiting future is released the
+/// moment a caller times out or drops, while the model load and ONNX inference it was bounding
+/// continue. Repeated abandoned calls then exceed the configured concurrency and keep several
+/// models resident. Same defect as GH#1641, which fixed the reranker; this is the embedding
+/// half. Taking the semaphore as a parameter also gives the tests a locally-owned semaphore,
+/// since the global one's permit count is 1 on a small host. ~keep
+#[cfg(all(
+    feature = "tokio-runtime",
+    any(feature = "embeddings", feature = "static-embeddings"),
+    not(target_arch = "wasm32")
+))]
+async fn embed_holding_permit<F>(semaphore: Arc<tokio::sync::Semaphore>, task: F) -> crate::Result<Vec<Vec<f32>>>
+where
+    F: FnOnce() -> crate::Result<Vec<Vec<f32>>> + Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| crate::XbergError::embedding("Embedding semaphore closed".to_string()))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(|e| crate::XbergError::embedding(format!("Embedding task panicked: {e}")))?
+}
+
+#[cfg(all(
+    test,
+    feature = "tokio-runtime",
+    any(feature = "embeddings", feature = "static-embeddings"),
+    not(target_arch = "wasm32")
+))]
+mod permit_tests {
+    use super::*;
+    use std::future::Future;
+    use std::sync::Barrier;
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn permit_stays_with_the_blocking_task_when_the_waiter_is_cancelled() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let release = Arc::new(Barrier::new(2));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+
+        let mut waiter = Box::pin(embed_holding_permit(Arc::clone(&semaphore), {
+            let release = Arc::clone(&release);
+            move || {
+                let _ = started_tx.send(());
+                release.wait();
+                Ok(Vec::new())
+            }
+        }));
+
+        let first = std::future::poll_fn(|cx| Poll::Ready(Future::poll(waiter.as_mut(), cx))).await;
+        assert!(
+            first.is_pending(),
+            "the blocking task must still be running after the first poll"
+        );
+        started_rx.await.expect("the blocking task must have started");
+
+        drop(waiter);
+
+        // Observe first, release the barrier second, assert last. Asserting before the
+        // `release.wait()` below parks the blocking-pool thread on the barrier forever when the
+        // assertion fails, so the test binary never exits and the whole job dies on a timeout --
+        // which CI reports as `cancelled`, not as this failure. ~keep
+        let permit_withheld = Arc::clone(&semaphore).try_acquire_owned().is_err();
+
+        release.wait();
+
+        assert!(
+            permit_withheld,
+            "a cancelled waiter must not return the permit while its blocking task is still running"
+        );
+        let regained = tokio::time::timeout(std::time::Duration::from_secs(5), semaphore.acquire()).await;
+        assert!(
+            regained.is_ok(),
+            "the permit must return once the blocking task finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn permit_is_returned_after_a_completed_call() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let results = embed_holding_permit(Arc::clone(&semaphore), || Ok(Vec::new()))
+            .await
+            .expect("the task must succeed");
+
+        assert_eq!(results.len(), 0, "the stub task returns no embeddings");
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "a completed call must release its permit"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn engine_max_sequence_length_honours_config_and_defaults() {
+        let mut config = crate::core::config::EmbeddingConfig::default();
+        assert_eq!(
+            engine_max_sequence_length(&config),
+            DEFAULT_EMBEDDING_MAX_SEQUENCE_LENGTH
+        );
+        config.max_sequence_length = Some(256);
+        assert_eq!(engine_max_sequence_length(&config), 256);
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn warmable_backend_follows_the_preset_backend_and_rejects_hosted_models() {
+        use crate::core::config::{EmbeddingConfig, EmbeddingModelType};
+        let preset = |name: &str| EmbeddingConfig {
+            model: EmbeddingModelType::Preset { name: name.to_string() },
+            ..Default::default()
+        };
+        assert_eq!(warmable_backend(&preset("balanced")).unwrap(), EmbeddingBackend::Onnx);
+        assert_eq!(
+            warmable_backend(&preset("lightweight")).unwrap(),
+            EmbeddingBackend::Static
+        );
+        assert!(warmable_backend(&preset("no-such-preset")).is_err());
+        let plugin = EmbeddingConfig {
+            model: EmbeddingModelType::Plugin { name: "p".to_string() },
+            ..Default::default()
+        };
+        assert!(
+            warmable_backend(&plugin)
+                .unwrap_err()
+                .to_string()
+                .contains("not hosted")
+        );
+    }
 
     /// Fail-closed guarantee: every hosted preset's weight file (and any external-data
     /// sibling) must be pinned in `presets.sha256sum`, so `download_model_files` can
@@ -1212,6 +1492,39 @@ mod tests {
         assert!(presets.iter().any(|n| n == "lightweight"));
         assert!(presets.iter().any(|n| n == "arctic-embed-m-v2.0"));
         assert!(presets.iter().any(|n| n == "qwen3-embedding-0.6b"));
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn e5_preset_prefixes_queries_and_documents() {
+        let preset = get_preset("multilingual").expect("multilingual preset must exist");
+        assert_eq!(preset.query_prefix.as_deref(), Some("query: "));
+        assert_eq!(preset.document_prefix.as_deref(), Some("passage: "));
+        assert_eq!(get_preset("balanced").unwrap().document_prefix, None);
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn prefixed_texts_prefixes_documents_but_keeps_empty_text_rejectable() {
+        let out = prefixed_texts(&["alpha", ""], Some("passage: "));
+        assert_eq!(out, ["passage: alpha", ""]);
+        let verbatim = prefixed_texts(&["alpha"], None);
+        assert_eq!(verbatim, ["alpha"]);
+        assert!(matches!(verbatim[0], std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn only_the_quantized_fast_preset_is_dynamic_quantized() {
+        let fast = get_preset("fast").unwrap();
+        assert!(fast.dynamic_quantized);
+        assert!(is_dynamic_quantized(&fast.model_repo, &fast.model_file));
+        assert!(!is_dynamic_quantized(&fast.model_repo, "bge-base-en-v1.5/model.onnx"));
+        assert!(!is_dynamic_quantized("custom/repo", &fast.model_file));
+        let others = EMBEDDING_PRESETS
+            .iter()
+            .filter(|p| p.name != "fast" && p.dynamic_quantized);
+        assert_eq!(others.count(), 0);
     }
 
     #[test]
@@ -1820,5 +2133,95 @@ mod tests {
     #[test]
     fn validate_shape_empty_expected_count_ok() {
         super::validate_embedding_shape(&[], 0, 4, "empty").unwrap();
+    }
+
+    #[cfg(feature = "embeddings")]
+    fn chunks(count: usize) -> Vec<crate::types::Chunk> {
+        (0..count)
+            .map(|index| crate::types::Chunk {
+                content: format!("chunk {index}"),
+                chunk_type: crate::types::ChunkType::default(),
+                embedding: None,
+                sparse_embedding: None,
+                late_interaction: None,
+                metadata: crate::types::ChunkMetadata {
+                    byte_start: 0,
+                    byte_end: 0,
+                    token_count: None,
+                    chunk_index: index,
+                    total_chunks: count,
+                    first_page: None,
+                    last_page: None,
+                    heading_context: None,
+                    heading_path: Vec::new(),
+                    image_indices: Vec::new(),
+                    node_ids: Vec::new(),
+                    page_spans: Vec::new(),
+                    classifications: Vec::new(),
+                },
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn a_stop_requested_between_windows_abandons_the_run_without_a_partial_list() {
+        let chunks = chunks(7);
+        let windows = std::cell::Cell::new(0);
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+
+        let texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
+        let outcome = crate::chunking::vectors::embed_in_windows(&texts, 3, false, &stop, &mut |texts| {
+            windows.set(windows.get() + 1);
+            Ok(vec![vec![1.0]; texts.len()])
+        })
+        .expect("the stub never fails");
+
+        assert!(outcome.is_none(), "a stopped run returns no vectors at all");
+        assert_eq!(windows.get(), 2, "the model ran for the two windows before the stop");
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn every_window_is_embedded_in_order_when_no_stop_is_requested() {
+        let chunks = chunks(7);
+        let mut sizes = Vec::new();
+
+        let texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
+        let vectors = crate::chunking::vectors::embed_in_windows(&texts, 3, false, &|| false, &mut |texts| {
+            sizes.push(texts.len());
+            Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+        })
+        .expect("the stub never fails")
+        .expect("no stop was requested");
+
+        assert_eq!(sizes, [3, 3, 1]);
+        assert_eq!(vectors.len(), 7);
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn a_stopped_chunk_embedding_stage_attaches_nothing_and_never_loads_the_model() {
+        let mut chunks = chunks(3);
+        let config = crate::core::config::EmbeddingConfig {
+            model: crate::core::config::EmbeddingModelType::Preset {
+                name: "no-such-embedding-preset".to_string(),
+            },
+            ..crate::core::config::EmbeddingConfig::default()
+        };
+
+        let stopped = generate_embeddings_for_chunks(&mut chunks, &config, &|| true, &Default::default());
+        assert!(matches!(stopped, Ok(false)), "got {stopped:?}");
+        assert!(chunks.iter().all(|chunk| chunk.embedding.is_none()));
+
+        let unstopped = generate_embeddings_for_chunks(&mut chunks, &config, &|| false, &Default::default());
+        assert!(
+            unstopped.is_err(),
+            "without a stop the unknown preset is reached and fails"
+        );
     }
 }

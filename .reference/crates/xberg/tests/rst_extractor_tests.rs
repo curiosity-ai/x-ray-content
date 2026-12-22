@@ -17,29 +17,17 @@
 use xberg::core::config::ExtractionConfig;
 
 mod helpers;
-use helpers::{extract_bytes_document, get_test_file_path};
+use helpers::{extract_bytes_document, get_test_file_path, skip_if_missing};
 
 const RST_FIXTURE_PATH: &str = "rst/rst-reader.rst";
 
-/// Read the RST fixture at runtime, skipping the calling test with a greppable
-/// message when the corpus is absent.
-///
-/// `test_documents/` is bucket-fetched (see `test_documents/scripts/fetch_corpus.py`)
-/// and is not present in a bare checkout, so baking this in with `include_str!` made
-/// the whole test binary fail to *compile* there -- which is what broke the `validate
-/// (poly)` job, since its workspace clippy has to build every target.
 fn rst_fixture_bytes() -> Option<Vec<u8>> {
-    let path = get_test_file_path(RST_FIXTURE_PATH);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) => {
-            eprintln!(
-                "SKIP: fixture {} not available ({e}); run `python3 test_documents/scripts/fetch_corpus.py` to fetch it",
-                path.display()
-            );
-            None
-        }
+    if skip_if_missing(RST_FIXTURE_PATH) {
+        return None;
     }
+
+    let path = get_test_file_path(RST_FIXTURE_PATH);
+    Some(std::fs::read(&path).unwrap_or_else(|error| panic!("could not read RST fixture {}: {error}", path.display())))
 }
 
 /// Test extraction of document title from RST file structure
@@ -299,6 +287,35 @@ async fn test_rst_simple_table_extraction() {
     );
 
     println!("✅ RST simple table extraction test passed!");
+}
+
+/// A simple table's columns are display columns, and the last column runs to the
+/// end of the line, so accented or CJK text and a long last cell keep every character.
+#[tokio::test]
+async fn test_rst_simple_table_keeps_non_ascii_cells_and_the_open_last_column() {
+    let rst = "\
+=========  ======  ===========
+Product    Price   Notes
+=========  ======  ===========
+Café       3.50    served hot all day
+Größe XL   12.00   limited stock
+東京       8.00    首都です
+=========  ======  ===========
+";
+    let result = extract_bytes_document(rst.as_bytes(), "text/x-rst", &ExtractionConfig::default())
+        .await
+        .expect("Should extract RST successfully");
+
+    assert_eq!(result.tables.len(), 1, "expected one table: {:?}", result.tables);
+    assert_eq!(
+        result.tables[0].cells,
+        vec![
+            vec!["Product", "Price", "Notes"],
+            vec!["Café", "3.50", "served hot all day"],
+            vec!["Größe XL", "12.00", "limited stock"],
+            vec!["東京", "8.00", "首都です"],
+        ]
+    );
 }
 
 /// Test grid table extraction

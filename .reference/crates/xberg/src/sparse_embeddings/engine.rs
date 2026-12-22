@@ -6,11 +6,10 @@
 //! L2-normalized, then thresholded to keep only the non-zero terms.
 //!
 //! Like [`crate::embeddings::engine::EmbeddingEngine`], `embed()` takes `&self`
-//! so a single engine can serve concurrent callers via `Arc` — `ort::Session::run`
-//! is thread-safe despite its `&mut self` signature.
+//! so a single engine can serve concurrent callers via `Arc`; the sessions sit
+//! behind a pool because `ort::Session::run` takes `&mut self`.
 
 use ndarray::{ArrayView, Axis, Dim, IxDynImpl};
-use ort::session::Session;
 use ort::value::Value;
 use tokenizers::Tokenizer;
 
@@ -47,17 +46,23 @@ impl From<ort::Error> for SparseEmbedError {
 #[cfg_attr(alef, alef(skip))]
 pub struct SparseEmbeddingEngine {
     tokenizer: Tokenizer,
-    session: Session,
+    sessions: crate::onnx::SessionPool,
     need_token_type_ids: bool,
 }
 
 impl SparseEmbeddingEngine {
-    /// Create a new engine from a pre-built session and tokenizer.
-    pub(crate) fn new(tokenizer: Tokenizer, session: Session) -> Self {
-        let need_token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
+    /// Create a new engine from one pre-built session and tokenizer.
+    #[cfg(test)]
+    pub(crate) fn new(tokenizer: Tokenizer, session: ort::session::Session) -> Self {
+        Self::pooled(tokenizer, crate::onnx::SessionPool::new(vec![session]))
+    }
+
+    /// Create an engine served by several sessions of one model.
+    pub(crate) fn pooled(tokenizer: Tokenizer, sessions: crate::onnx::SessionPool) -> Self {
+        let need_token_type_ids = sessions.has_input("token_type_ids");
         Self {
             tokenizer,
-            session,
+            sessions,
             need_token_type_ids,
         }
     }
@@ -127,14 +132,14 @@ impl SparseEmbeddingEngine {
             session_inputs.push(("token_type_ids".into(), Value::from_array(type_ids_tensor)?.into()));
         }
 
-        #[allow(unsafe_code)]
-        let outputs = unsafe {
-            let session_ptr = &self.session as *const Session as *mut Session;
-            (*session_ptr).run(session_inputs)
+        let output_value = {
+            let mut session = self.sessions.acquire();
+            let mut outputs = session.run(session_inputs).map_err(SparseEmbedError::Ort)?;
+            let names: Vec<&str> = outputs.keys().collect();
+            let selected = crate::onnx::select_output_name(&names, SPARSE_OUTPUT_PRECEDENCE).map(str::to_owned);
+            selected.and_then(|name| outputs.remove(name))
         }
-        .map_err(SparseEmbedError::Ort)?;
-
-        let (_, output_value) = outputs.iter().next().ok_or(SparseEmbedError::NoOutput)?;
+        .ok_or(SparseEmbedError::NoOutput)?;
         let logits: ArrayView<f32, Dim<IxDynImpl>> = output_value.try_extract_array().map_err(SparseEmbedError::Ort)?;
         let logits = logits
             .into_dimensionality::<ndarray::Ix3>()
@@ -143,6 +148,14 @@ impl SparseEmbeddingEngine {
         splade_pool(&logits, &mask_nd)
     }
 }
+
+/// Output names a SPLADE model may expose its `[batch, seq, vocab]` MLM logits under, best first.
+/// A model with a single output uses it regardless of name; otherwise the first output is the
+/// fallback. fastembed-rs picks the name per model: `last_hidden_state` for its SPLADE++ export,
+/// which names its MLM logits that, and `logits` for OpenSearch. This engine has no per-model
+/// branch, so `logits` leads: in a standard masked-LM export holding both outputs,
+/// `last_hidden_state` is the encoder's `[batch, seq, hidden]` state, not vocabulary logits.
+const SPARSE_OUTPUT_PRECEDENCE: &[&str] = &["logits", "last_hidden_state"];
 
 /// SPLADE pooling: `log(1 + relu(x))` → attention-masked → max-pool over the
 /// sequence → L2-normalize → keep strictly-positive terms as a sparse vector.
@@ -179,7 +192,7 @@ fn splade_pool(
             for s in 0..seq {
                 let masked = if mask_b[s] != 0 {
                     let x = logits_b[[s, v]];
-                    (1.0_f32 + x.max(0.0)).ln()
+                    x.max(0.0).ln_1p()
                 } else {
                     0.0_f32
                 };
@@ -216,6 +229,56 @@ mod tests {
     use ndarray::{Array2, Array3};
 
     #[test]
+    fn sparse_embedding_engine_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SparseEmbeddingEngine>();
+    }
+
+    #[test]
+    fn embed_reads_splade_logits_from_last_hidden_state_when_it_is_not_the_first_output() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        // "hello" encodes to three tokens. Pooling `pooler_output` would keep term 0,
+        // pooling `last_hidden_state` keeps term 2.
+        let model = constant_outputs_model(&[
+            (
+                "pooler_output",
+                &[1, 3, 3],
+                &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "last_hidden_state",
+                &[1, 3, 3],
+                &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            ),
+        ]);
+        let Some(session) = session(
+            "embed_reads_splade_logits_from_last_hidden_state_when_it_is_not_the_first_output",
+            &model,
+        ) else {
+            return;
+        };
+        let engine = SparseEmbeddingEngine::new(word_tokenizer(), session);
+
+        let embeddings = engine.embed(&["hello"], 8).unwrap();
+        assert_eq!(embeddings.len(), 1);
+        assert_eq!(embeddings[0].indices, [2]);
+        assert_eq!(embeddings[0].values, [1.0]);
+    }
+
+    #[test]
+    fn sparse_output_precedence_reads_logits_then_last_hidden_state() {
+        fn select(names: &[&'static str]) -> Option<&'static str> {
+            crate::onnx::select_output_name(names, SPARSE_OUTPUT_PRECEDENCE)
+        }
+        assert_eq!(
+            select(&["pooler_output", "last_hidden_state"]),
+            Some("last_hidden_state")
+        );
+        assert_eq!(select(&["last_hidden_state", "logits"]), Some("logits"));
+    }
+
+    #[test]
     fn splade_pool_produces_normalized_sparse_vector() {
         let logits = Array3::from_shape_vec((1, 2, 3), vec![2.0, -1.0, 0.5, 0.0, 3.0, -2.0]).unwrap();
         let mask = Array2::from_shape_vec((1, 2), vec![1_i64, 1]).unwrap();
@@ -247,6 +310,15 @@ mod tests {
         assert_eq!(se.indices, vec![0]);
         assert_eq!(se.values.len(), 1);
         assert!((se.values[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn splade_pool_keeps_terms_below_f32_epsilon() {
+        let logits = Array3::from_shape_vec((1, 1, 2), vec![5e-8, 1.0]).unwrap();
+        let mask = Array2::from_shape_vec((1, 1), vec![1_i64]).unwrap();
+        let out = splade_pool(&logits.view(), &mask).unwrap();
+        assert_eq!(out[0].indices, vec![0, 1]);
+        assert!(out[0].values[0] > 0.0);
     }
 
     #[test]
@@ -289,5 +361,36 @@ mod tests {
         assert_eq!(out[1].values.len(), 2);
         assert!((out[1].values[0] - v0 / norm).abs() < 1e-5);
         assert!((out[1].values[1] - v1 / norm).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pooled_engine_uses_a_free_session_while_another_is_busy() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        let name = "pooled_engine_uses_a_free_session_while_another_is_busy";
+        let model = constant_outputs_model(&[("logits", &[1, 3, 3], &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])]);
+        let Some(first) = session(name, &model) else {
+            return;
+        };
+        let Some(second) = session(name, &model) else {
+            return;
+        };
+        let engine = std::sync::Arc::new(SparseEmbeddingEngine::pooled(
+            word_tokenizer(),
+            crate::onnx::SessionPool::new(vec![first, second]),
+        ));
+        let held = engine.sessions.acquire();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::sync::Arc::clone(&engine);
+        let handle = std::thread::spawn(move || {
+            let result = worker.embed(&["hello"], 8);
+            let _ = sender.send(());
+            result
+        });
+        let finished = receiver.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        drop(held);
+        let result = handle.join().unwrap().expect("embed must succeed");
+        assert!(finished, "a second pooled session must serve the concurrent call");
+        assert_eq!(result[0].indices, [2]);
     }
 }

@@ -5,6 +5,8 @@
 //! arrows, set notation, etc.) so a given symbol always maps to the same LaTeX
 //! command regardless of which source format it came from.
 
+use std::borrow::Cow;
+
 /// Render run text, mapping Unicode math symbols to LaTeX commands and
 /// escaping TeX structural characters.
 ///
@@ -68,14 +70,29 @@ fn combining_accent_to_latex(ch: char) -> Option<&'static str> {
     }
 }
 
+/// The byte offset of the control word (`\` and ASCII letters) that `latex` ends with, if any.
+fn trailing_control_word(latex: &str) -> Option<usize> {
+    let start = latex.rfind('\\')?;
+    let word = &latex[start + 1..];
+    (!word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic())).then_some(start)
+}
+
+/// Whether `next` needs a space after `latex`: a letter right after a trailing control word would
+/// read as one longer command (`\alpha` then `b` is `\alphab`). Any letter counts, since XeTeX and
+/// LuaTeX read non-ASCII letters into a control word too.
+#[cfg(feature = "office")]
+pub(crate) fn needs_space_after_latex(latex: &str, next: &str) -> bool {
+    trailing_control_word(latex).is_some() && next.starts_with(char::is_alphabetic)
+}
+
 /// Wrap the trailing atom of `out` (one trailing LaTeX command, else one
 /// trailing char) in `cmd{...}`. No-op on empty output.
 fn wrap_trailing_atom(cmd: &str, out: &mut String) {
     let trimmed_len = out.trim_end().len();
     let trailing_ws = out.split_off(trimmed_len);
-    let atom_start = match out.rfind('\\') {
-        Some(i) if out[i + 1..].chars().all(|c| c.is_ascii_alphabetic()) && i + 1 < out.len() => i,
-        _ => match out.chars().last() {
+    let atom_start = match trailing_control_word(out) {
+        Some(i) => i,
+        None => match out.chars().last() {
             Some(last) => out.len() - last.len_utf8(),
             None => {
                 out.push_str(&trailing_ws);
@@ -98,6 +115,9 @@ fn wrap_trailing_atom(cmd: &str, out: &mut String) {
 }
 
 /// Escape a TeX structural character appearing as literal content.
+///
+/// Math mode has no escape for `^` and `~`: raw they start a superscript or set a space, so each becomes the
+/// glyph it shows.
 pub(crate) fn escape_tex_structural(ch: char) -> Option<&'static str> {
     match ch {
         '{' => Some("\\{"),
@@ -108,12 +128,29 @@ pub(crate) fn escape_tex_structural(ch: char) -> Option<&'static str> {
         '$' => Some("\\$"),
         '_' => Some("\\_"),
         '\\' => Some("\\backslash "),
+        '^' => Some("\\hat{}"),
+        '~' => Some("\\sim "),
         _ => None,
     }
 }
 
 /// Map a Unicode character to its LaTeX command (if any).
+///
+/// Delegates to one table per symbol family (Greek letters, operators, relations, arrows,
+/// calculus/logic/set notation, letter-like/delimiter forms, big operators) so no single match
+/// grows unwieldy; the families are disjoint over `char`, so lookup order does not affect the
+/// result. ~keep
 pub(crate) fn unicode_to_latex(ch: char) -> Option<&'static str> {
+    greek_letter_to_latex(ch)
+        .or_else(|| operator_and_relation_to_latex(ch))
+        .or_else(|| membership_and_arrow_to_latex(ch))
+        .or_else(|| calculus_logic_and_set_to_latex(ch))
+        .or_else(|| letter_like_and_delimiter_to_latex(ch))
+        .or_else(|| big_operator_to_latex(ch))
+}
+
+/// Greek letters (lowercase, uppercase, and the upsilon-with-hook variant `ϒ`).
+fn greek_letter_to_latex(ch: char) -> Option<&'static str> {
     match ch {
         '\u{03B1}' => Some("\\alpha "),
         '\u{03B2}' => Some("\\beta "),
@@ -151,6 +188,14 @@ pub(crate) fn unicode_to_latex(ch: char) -> Option<&'static str> {
         '\u{03A6}' => Some("\\Phi "),
         '\u{03A8}' => Some("\\Psi "),
         '\u{03A9}' => Some("\\Omega "),
+        '\u{03D2}' => Some("\\Upsilon "),
+        _ => None,
+    }
+}
+
+/// Arithmetic/comparison operators and set-inclusion relations.
+fn operator_and_relation_to_latex(ch: char) -> Option<&'static str> {
+    match ch {
         '\u{00B1}' => Some("\\pm "),
         '\u{2213}' => Some("\\mp "),
         '\u{00D7}' => Some("\\times "),
@@ -170,6 +215,13 @@ pub(crate) fn unicode_to_latex(ch: char) -> Option<&'static str> {
         '\u{2287}' => Some("\\supseteq "),
         '\u{2282}' => Some("\\subset "),
         '\u{2283}' => Some("\\supset "),
+        _ => None,
+    }
+}
+
+/// Set-membership symbols and directional arrows.
+fn membership_and_arrow_to_latex(ch: char) -> Option<&'static str> {
+    match ch {
         '\u{2208}' => Some("\\in "),
         '\u{2209}' => Some("\\notin "),
         '\u{220B}' => Some("\\ni "),
@@ -182,6 +234,13 @@ pub(crate) fn unicode_to_latex(ch: char) -> Option<&'static str> {
         '\u{21D2}' => Some("\\Rightarrow "),
         '\u{21D4}' => Some("\\Leftrightarrow "),
         '\u{21A6}' => Some("\\mapsto "),
+        _ => None,
+    }
+}
+
+/// Calculus operators, quantifiers/logic connectives, set operations, and ellipses.
+fn calculus_logic_and_set_to_latex(ch: char) -> Option<&'static str> {
+    match ch {
         '\u{221E}' => Some("\\infty "),
         '\u{2202}' => Some("\\partial "),
         '\u{2207}' => Some("\\nabla "),
@@ -197,6 +256,13 @@ pub(crate) fn unicode_to_latex(ch: char) -> Option<&'static str> {
         '\u{22EF}' => Some("\\cdots "),
         '\u{22EE}' => Some("\\vdots "),
         '\u{22F1}' => Some("\\ddots "),
+        _ => None,
+    }
+}
+
+/// Prime marks, letter-like symbols (ℏ, ℓ, ℜ, ℑ, ℘, ℵ), and paired delimiters.
+fn letter_like_and_delimiter_to_latex(ch: char) -> Option<&'static str> {
+    match ch {
         '\u{2032}' => Some("'"),
         '\u{2033}' => Some("''"),
         '\u{210F}' => Some("\\hbar "),
@@ -210,7 +276,85 @@ pub(crate) fn unicode_to_latex(ch: char) -> Option<&'static str> {
         '\u{2329}' | '\u{27E8}' => Some("\\langle "),
         '\u{232A}' | '\u{27E9}' => Some("\\rangle "),
         '\u{204E}' => Some("\\ast "),
-        '\u{03D2}' => Some("\\Upsilon "),
+        _ => None,
+    }
+}
+
+/// The LaTeX command of a named operator (`sin`, `lim`, `det`), and whether it takes its under and over
+/// scripts as limits (`\lim_{n}`). Whitespace is ignored, since producers write `\liminf` as `lim inf`.
+pub(crate) fn operator_name_to_latex(name: &str) -> Option<(&'static str, bool)> {
+    let name: Cow<'_, str> = if name.chars().any(char::is_whitespace) {
+        Cow::Owned(name.chars().filter(|c| !c.is_whitespace()).collect())
+    } else {
+        Cow::Borrowed(name)
+    };
+    let latex = match name.as_ref() {
+        "lim" => ("\\lim", true),
+        "liminf" => ("\\liminf", true),
+        "limsup" => ("\\limsup", true),
+        "max" => ("\\max", true),
+        "min" => ("\\min", true),
+        "sup" => ("\\sup", true),
+        "inf" => ("\\inf", true),
+        "det" => ("\\det", true),
+        "gcd" => ("\\gcd", true),
+        // Content MathML names arrive lowercased, so only presentation MathML and OMML reach this
+        // case-sensitive arm. ~keep
+        "Pr" => ("\\Pr", true),
+        "sin" => ("\\sin", false),
+        "cos" => ("\\cos", false),
+        "tan" => ("\\tan", false),
+        "cot" => ("\\cot", false),
+        "sec" => ("\\sec", false),
+        "csc" => ("\\csc", false),
+        "arcsin" => ("\\arcsin", false),
+        "arccos" => ("\\arccos", false),
+        "arctan" => ("\\arctan", false),
+        "sinh" => ("\\sinh", false),
+        "cosh" => ("\\cosh", false),
+        "tanh" => ("\\tanh", false),
+        "coth" => ("\\coth", false),
+        "exp" => ("\\exp", false),
+        "ln" => ("\\ln", false),
+        "lg" => ("\\lg", false),
+        "log" => ("\\log", false),
+        "deg" => ("\\deg", false),
+        "dim" => ("\\dim", false),
+        "hom" => ("\\hom", false),
+        "ker" => ("\\ker", false),
+        "arg" => ("\\arg", false),
+        _ => return None,
+    };
+    Some(latex)
+}
+
+/// The LaTeX of an operator whose under and over scripts are its limits: a big operator (a sum, an integral) or
+/// a name that takes limits (`lim`, `max`, `det`).
+///
+/// MathML's operator dictionary gives integrals no `movablelimits`, so their limits stack in every style,
+/// while TeX sets `\int_{a}^{b}` to the side; the integral family therefore carries `\limits`. An `mi`
+/// `lim` also stacks in every style, but is left as `\lim_{n}`, which matches it in display style.
+pub(crate) fn limits_operator_to_latex(text: &str) -> Option<&'static str> {
+    if let Some((latex, true)) = operator_name_to_latex(text) {
+        return Some(latex);
+    }
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match first {
+        '\u{222B}' => Some("\\int\\limits"),
+        '\u{222C}' => Some("\\iint\\limits"),
+        '\u{222D}' => Some("\\iiint\\limits"),
+        '\u{222E}' => Some("\\oint\\limits"),
+        _ => big_operator_to_latex(first).map(str::trim_end),
+    }
+}
+
+/// N-ary big operators (sums, products, integrals, and their "big" logic/set variants).
+pub(crate) fn big_operator_to_latex(ch: char) -> Option<&'static str> {
+    match ch {
         '\u{2211}' => Some("\\sum "),
         '\u{220F}' => Some("\\prod "),
         '\u{222B}' => Some("\\int "),

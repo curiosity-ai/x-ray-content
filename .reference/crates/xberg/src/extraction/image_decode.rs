@@ -29,11 +29,24 @@ impl ImageDecodeBudget {
         }
     }
 
+    /// Reject an image whose dimensions are degenerate or whose live
+    /// image-processing footprint exceeds the budget.
+    ///
+    /// `decoded_bytes` and the budget are both byte counts. GH#1761: the
+    /// pixel count `width * height` used to be compared against the byte
+    /// budget as well — different units. It decided nothing, because every
+    /// caller passes a byte count at least as large as the pixel count and
+    /// the byte clause therefore always rejected first, but it would have
+    /// become wrong the moment either side changed. Callers that only have
+    /// a byte count to check pass `1, 1` for the dimensions. ~keep
     pub(crate) fn validate(self, width: u32, height: u32, decoded_bytes: u64) -> Result<()> {
-        let pixels = u64::from(width)
+        // A backstop for a future widening of the dimension types: with
+        // u32 extents widened to u64 the product cannot overflow, since
+        // u32::MAX squared is just under u64::MAX. ~keep
+        u64::from(width)
             .checked_mul(u64::from(height))
             .ok_or_else(|| image_dimension_error(width, height, decoded_bytes, self.max_decoded_bytes))?;
-        if width == 0 || height == 0 || pixels > self.max_decoded_bytes || decoded_bytes > self.max_decoded_bytes {
+        if width == 0 || height == 0 || decoded_bytes > self.max_decoded_bytes {
             return Err(image_dimension_error(
                 width,
                 height,
@@ -60,39 +73,6 @@ pub(crate) fn decoded_byte_count(width: u32, height: u32, bytes_per_pixel: u64) 
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
         .ok_or_else(|| image_dimension_error(width, height, u64::MAX, u64::MAX))
-}
-
-#[cfg(feature = "heic")]
-pub(crate) fn copy_decoded_rows(
-    data: &[u8],
-    stride: usize,
-    width: u32,
-    height: u32,
-    bytes_per_pixel: u64,
-) -> Result<Vec<u8>> {
-    let row_bytes = usize::try_from(decoded_byte_count(width, 1, bytes_per_pixel)?)
-        .map_err(|error| XbergError::parsing(format!("Decoded image row size is not addressable: {error}")))?;
-    let buffer_bytes = usize::try_from(decoded_byte_count(width, height, bytes_per_pixel)?)
-        .map_err(|error| XbergError::parsing(format!("Decoded image buffer size is not addressable: {error}")))?;
-    let row_count = usize::try_from(height)
-        .map_err(|error| XbergError::parsing(format!("Decoded image height is not addressable: {error}")))?;
-    let mut packed = Vec::new();
-    packed
-        .try_reserve_exact(buffer_bytes)
-        .map_err(|error| XbergError::parsing(format!("Failed to reserve decoded image buffer: {error}")))?;
-    for row in 0..row_count {
-        let start = row
-            .checked_mul(stride)
-            .ok_or_else(|| XbergError::parsing("Decoded image row offset overflowed".to_string()))?;
-        let end = start
-            .checked_add(row_bytes)
-            .ok_or_else(|| XbergError::parsing("Decoded image row end overflowed".to_string()))?;
-        let row = data.get(start..end).ok_or_else(|| {
-            XbergError::parsing("Decoded image plane is shorter than declared dimensions".to_string())
-        })?;
-        packed.extend_from_slice(row);
-    }
-    Ok(packed)
 }
 
 fn image_decode_limits(budget: ImageDecodeBudget) -> image::Limits {
@@ -137,6 +117,15 @@ fn probe_standard_image(
     budget: ImageDecodeBudget,
     format: Option<ImageFormat>,
 ) -> Result<StandardImageProbe> {
+    probe_standard_image_with_decoder_budget(bytes, budget, format, budget)
+}
+
+fn probe_standard_image_with_decoder_budget(
+    bytes: &[u8],
+    budget: ImageDecodeBudget,
+    format: Option<ImageFormat>,
+    decoder_budget: ImageDecodeBudget,
+) -> Result<StandardImageProbe> {
     let encoded_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     budget.validate(1, 1, encoded_bytes)?;
     let mut reader = match format {
@@ -148,7 +137,7 @@ fn probe_standard_image(
     let format = reader
         .format()
         .ok_or_else(|| XbergError::parsing("Could not determine image format".to_string()))?;
-    reader.limits(image_decode_limits(budget));
+    reader.limits(image_decode_limits(decoder_budget));
     let decoder = reader.into_decoder().map_err(map_image_decode_error)?;
     let (width, height) = decoder.dimensions();
     let decoded_bytes = decoder.total_bytes();
@@ -174,6 +163,7 @@ fn probe_standard_image(
 }
 
 #[cfg(any(
+    all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")),
     all(feature = "liter-llm", not(target_arch = "wasm32")),
     feature = "candle-trocr",
     feature = "candle-paddleocr-vl",
@@ -236,7 +226,7 @@ pub(crate) fn decode_standard_image_with_security_limits(
 
 // Same reasoning as `decode_standard_image_with_security_limits` above; this one is additionally
 // reached from `clone_dynamic_image_to_rgb8_with_security_limits`, whose own gate
-// (`layout-detection` + `ocr`/`ocr-wasm`) is already covered by the `ocr` arms here. ~keep
+// (`layout-detection` + `pdf` + `ocr`/`ocr-wasm`) is already covered by the `pdf` arm here. ~keep
 #[cfg(any(
     test,
     feature = "image-encode",
@@ -274,7 +264,11 @@ pub(crate) fn validate_image_live_bytes(
     ImageDecodeBudget::from_security_limits(limits).validate(width, height, peak_bytes)
 }
 
-#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")))]
+#[cfg(all(
+    feature = "layout-detection",
+    feature = "pdf",
+    any(feature = "ocr", feature = "ocr-wasm")
+))]
 pub(crate) fn clone_dynamic_image_to_rgb8_with_security_limits(
     image: &image::DynamicImage,
     limits: &SecurityLimits,
@@ -299,16 +293,30 @@ fn decode_standard_image(
 ) -> Result<image::DynamicImage> {
     let budget = ImageDecodeBudget::from_security_limits(limits);
     let probe = probe_standard_image(bytes, budget, format)?;
-    let encoded_bytes =
-        u64::try_from(bytes.len()).map_err(|_| image_dimension_error(probe.width, probe.height, u64::MAX, u64::MAX))?;
+    validate_standard_decode_peak(u64::try_from(bytes.len()).unwrap_or(u64::MAX), budget, probe)?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), probe.format);
+    reader.limits(image_decode_limits(budget));
+    reader.decode().map_err(map_image_decode_error)
+}
+
+#[cfg(any(
+    test,
+    feature = "image-encode",
+    feature = "pdf",
+    feature = "ocr",
+    feature = "ocr-wasm",
+    feature = "ocr-pipeline"
+))]
+fn validate_standard_decode_peak(
+    encoded_bytes: u64,
+    budget: ImageDecodeBudget,
+    probe: StandardImageProbe,
+) -> Result<()> {
     let peak_bytes = probe
         .decoded_bytes
         .checked_add(encoded_bytes)
         .ok_or_else(|| image_dimension_error(probe.width, probe.height, u64::MAX, u64::MAX))?;
-    budget.validate(probe.width, probe.height, peak_bytes)?;
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), probe.format);
-    reader.limits(image_decode_limits(budget));
-    reader.decode().map_err(map_image_decode_error)
+    budget.validate(probe.width, probe.height, peak_bytes)
 }
 
 #[cfg(any(
@@ -359,16 +367,121 @@ fn conversion_peak_bytes(
 fn decode_standard_rgb8(bytes: &[u8], limits: &SecurityLimits, additional_live_bytes: u64) -> Result<image::RgbImage> {
     let budget = ImageDecodeBudget::from_security_limits(limits);
     let probe = probe_standard_image(bytes, budget, None)?;
-    let encoded_live_bytes =
-        u64::try_from(bytes.len()).map_err(|_| image_dimension_error(probe.width, probe.height, u64::MAX, u64::MAX))?;
-    let peak_bytes = conversion_peak_bytes(probe, ColorType::Rgb8, encoded_live_bytes, additional_live_bytes)?;
-    budget.validate(probe.width, probe.height, peak_bytes)?;
+    validate_standard_rgb8_peak(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        budget,
+        probe,
+        additional_live_bytes,
+    )?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), probe.format);
     reader.limits(image_decode_limits(budget));
     reader
         .decode()
         .map_err(map_image_decode_error)
         .map(image::DynamicImage::into_rgb8)
+}
+
+#[cfg(any(
+    test,
+    feature = "ocr",
+    feature = "ocr-wasm",
+    feature = "ocr-pipeline",
+    layout_detection,
+    auto_rotate,
+    sceptre_ocr,
+    feature = "sceptre-wasm"
+))]
+fn validate_standard_rgb8_peak(
+    encoded_live_bytes: u64,
+    budget: ImageDecodeBudget,
+    probe: StandardImageProbe,
+    additional_live_bytes: u64,
+) -> Result<()> {
+    let peak_bytes = conversion_peak_bytes(probe, ColorType::Rgb8, encoded_live_bytes, additional_live_bytes)?;
+    budget.validate(probe.width, probe.height, peak_bytes)
+}
+
+#[cfg(any(
+    feature = "candle-paddleocr-vl",
+    feature = "candle-trocr",
+    all(
+        not(target_arch = "wasm32"),
+        any(feature = "candle-deepseek-ocr", feature = "candle-glm-ocr")
+    )
+))]
+pub(crate) struct PreparedCandleImageDecode<'a> {
+    bytes: &'a [u8],
+    probe: StandardImageProbe,
+    decoder_budget: ImageDecodeBudget,
+}
+
+#[cfg(any(
+    feature = "candle-paddleocr-vl",
+    feature = "candle-trocr",
+    all(
+        not(target_arch = "wasm32"),
+        any(feature = "candle-deepseek-ocr", feature = "candle-glm-ocr")
+    )
+))]
+impl<'a> PreparedCandleImageDecode<'a> {
+    pub(crate) fn new(bytes: &'a [u8], limits: &SecurityLimits, convert_to_rgb8: bool) -> Result<Self> {
+        let budget = ImageDecodeBudget::from_security_limits(limits);
+        let format = image::guess_format(bytes).ok();
+        let encoded_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        // image's JPEG decoder retains its own copy of the entire encoded buffer. ~keep
+        let encoded_live_bytes = if format == Some(ImageFormat::Jpeg) {
+            encoded_bytes
+                .checked_mul(2)
+                .ok_or_else(|| image_dimension_error(1, 1, u64::MAX, budget.max_decoded_bytes))?
+        } else {
+            encoded_bytes
+        };
+        budget.validate(1, 1, encoded_live_bytes)?;
+        let decoder_budget = ImageDecodeBudget {
+            max_decoded_bytes: budget.max_decoded_bytes - encoded_live_bytes,
+        };
+        let probe = probe_standard_image_with_decoder_budget(bytes, budget, format, decoder_budget)?;
+        if convert_to_rgb8 {
+            validate_standard_rgb8_peak(encoded_live_bytes, budget, probe, 0)?;
+        } else {
+            validate_standard_decode_peak(encoded_live_bytes, budget, probe)?;
+        }
+        Ok(Self {
+            bytes,
+            probe,
+            decoder_budget,
+        })
+    }
+
+    #[cfg(feature = "candle-trocr")]
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.probe.width, self.probe.height)
+    }
+
+    #[cfg(any(
+        feature = "candle-trocr",
+        all(feature = "candle-deepseek-ocr", not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn validate_preprocessing_peak(
+        &self,
+        limits: &SecurityLimits,
+        working_bytes: impl FnOnce(u32, u32, u8) -> Option<u64>,
+    ) -> Result<()> {
+        let probe = self.probe;
+        let budget = ImageDecodeBudget::from_security_limits(limits);
+        let peak = working_bytes(probe.width, probe.height, probe.color_type.bytes_per_pixel())
+            .and_then(|working| working.checked_add(probe.decoded_bytes))
+            .and_then(|live| live.checked_add(u64::try_from(self.bytes.len()).ok()?))
+            .ok_or_else(|| image_dimension_error(probe.width, probe.height, u64::MAX, budget.max_decoded_bytes))?;
+        budget.validate(probe.width, probe.height, peak)
+    }
+
+    pub(crate) fn decode(self) -> Result<image::DynamicImage> {
+        let limits = image_decode_limits(self.decoder_budget);
+        let mut reader = ImageReader::with_format(Cursor::new(self.bytes), self.probe.format);
+        reader.limits(limits);
+        reader.decode().map_err(map_image_decode_error)
+    }
 }
 
 #[cfg(any(
@@ -441,6 +554,32 @@ pub(crate) fn decode_standard_luma8_with_security_limits(
         .map(image::DynamicImage::into_luma8)
 }
 
+/// Decode to RGB8 an image of at most `max_pixels` pixels, refusing a larger one from its header.
+///
+/// The decoder may allocate four bytes per admitted pixel: the widest 8-bit layout (RGBA8) the
+/// caller's former inline decode admitted.
+#[cfg(feature = "captioning-onnx")]
+pub(crate) fn decode_standard_rgb8_within_pixels(bytes: &[u8], max_pixels: u32) -> Result<image::RgbImage> {
+    let budget = ImageDecodeBudget {
+        max_decoded_bytes: u64::from(max_pixels).saturating_mul(4),
+    };
+    let probe = probe_standard_image(bytes, budget, None)?;
+    if decoded_byte_count(probe.width, probe.height, 1)? > u64::from(max_pixels) {
+        return Err(image_dimension_error(
+            probe.width,
+            probe.height,
+            probe.decoded_bytes,
+            budget.max_decoded_bytes,
+        ));
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), probe.format);
+    reader.limits(image_decode_limits(budget));
+    reader
+        .decode()
+        .map_err(map_image_decode_error)
+        .map(image::DynamicImage::into_rgb8)
+}
+
 #[cfg(feature = "qr-codes")]
 pub(crate) fn decode_standard_luma8_with_default_security_limits(bytes: &[u8]) -> Result<image::GrayImage> {
     decode_standard_luma8_with_security_limits(bytes, &SecurityLimits::default())
@@ -462,14 +601,140 @@ pub(crate) fn standard_image_is_single_frame(bytes: &[u8], mime_type: &str) -> b
     }
 }
 
-#[cfg(feature = "candle-glm-ocr")]
-pub(crate) fn validate_standard_image_with_default_security_limits(bytes: &[u8]) -> Result<()> {
-    validate_standard_image_with_security_limits(bytes, &SecurityLimits::default())
+/// Luma at or above which visible ink would vanish on a white background.
+#[cfg(feature = "image-encode")]
+const LIGHT_INK_LUMA: u64 = 192;
+
+/// Bytes per pixel [`flatten_alpha`] holds beside its source: an RGBA copy and an RGB result.
+#[cfg(feature = "image-encode")]
+pub(crate) const FLATTEN_ALPHA_BYTES_PER_PIXEL: u64 = 4 + 3;
+
+/// Alpha at or above which a pixel is visible ink for [`flatten_alpha`].
+#[cfg(feature = "image-encode")]
+const VISIBLE_ALPHA: u8 = 128;
+
+/// A visible image with fewer than one dark pixel in this many has no dark ink to keep.
+#[cfg(feature = "image-encode")]
+const DARK_INK_ONE_IN: usize = 500;
+
+/// Composite a transparent image onto a background for a consumer that ignores alpha: white, or
+/// black when the visible ink is light and has no dark ink with it. OCR reads dark ink on white;
+/// black is only for ink that would vanish on white, so any dark ink among the visible pixels
+/// (above [`DARK_INK_ONE_IN`], to ignore a stray pixel) keeps the background white. The share of
+/// dark ink is not the test, since a large light interior with a few dark labels in a transparent
+/// margin, or dark glyphs in a light halo, are mostly light and still need white. Dropping alpha
+/// instead loses a shape that only the alpha channel carries, such as a flat color layer under a
+/// soft mask. `None` when every pixel is opaque.
+#[cfg(feature = "image-encode")]
+pub(crate) fn flatten_alpha(image: &image::DynamicImage) -> Option<image::DynamicImage> {
+    if !image.color().has_alpha() {
+        return None;
+    }
+    flatten_rgba(&image.to_rgba8(), image.color().has_color())
 }
 
-#[cfg(feature = "candle-glm-ocr")]
-fn validate_standard_image_with_security_limits(bytes: &[u8], limits: &SecurityLimits) -> Result<()> {
-    probe_standard_image(bytes, ImageDecodeBudget::from_security_limits(limits), None).map(|_| ())
+/// Whether the visible pixels all hold one flat colour, so the colour channels carry no content of
+/// their own and only the alpha channel shapes the picture. The visibility bar matches
+/// [`flatten_rgba`]: pixels at or above [`VISIBLE_ALPHA`] when there are any, otherwise alpha 1,
+/// so faint shadows and antialiasing below the bar do not count as colour content.
+#[cfg(all(
+    feature = "image-encode",
+    any(
+        all(feature = "ocr", feature = "tokio-runtime"),
+        all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+    )
+))]
+fn visible_pixels_are_one_color(rgba: &image::RgbaImage) -> bool {
+    let min_alpha = if rgba.pixels().any(|pixel| pixel[3] >= VISIBLE_ALPHA) {
+        VISIBLE_ALPHA
+    } else {
+        1
+    };
+    let mut ink: Option<[u8; 3]> = None;
+    rgba.pixels().filter(|pixel| pixel[3] >= min_alpha).all(|pixel| {
+        let color = [pixel[0], pixel[1], pixel[2]];
+        *ink.get_or_insert(color) == color
+    })
+}
+
+#[cfg(feature = "image-encode")]
+fn flatten_rgba(rgba: &image::RgbaImage, has_color: bool) -> Option<image::DynamicImage> {
+    if rgba.pixels().all(|pixel| pixel[3] == u8::MAX) {
+        return None;
+    }
+    let count = |min_alpha: u8| {
+        rgba.pixels()
+            .filter(|pixel| pixel[3] >= min_alpha)
+            .fold((0usize, 0usize), |(dark, visible), pixel| {
+                let [r, g, b, _] = pixel.0.map(u64::from);
+                (
+                    dark + usize::from((299 * r + 587 * g + 114 * b) / 1000 < LIGHT_INK_LUMA),
+                    visible + 1,
+                )
+            })
+    };
+    // a shape drawn only by faint alpha has no pixel above the visible threshold
+    let (dark, visible) = match count(VISIBLE_ALPHA) {
+        (_, 0) => count(1),
+        counted => counted,
+    };
+    let background: u16 = if visible > 0 && dark * DARK_INK_ONE_IN < visible {
+        0
+    } else {
+        255
+    };
+    let flattened = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0.map(u16::from);
+        image::Rgb([r, g, b].map(|channel| ((channel * a + background * (255 - a) + 127) / 255) as u8))
+    });
+    let flattened = image::DynamicImage::ImageRgb8(flattened);
+    Some(if has_color {
+        flattened
+    } else {
+        image::DynamicImage::ImageLuma8(flattened.into_luma8())
+    })
+}
+
+/// The bytes an OCR backend should read for an embedded image: a PNG of the flattened image when
+/// it is a flat colour layer shaped only by its alpha, and `data` itself otherwise or when it
+/// cannot be flattened. A picture whose colour channels carry the content is handed over as stored.
+#[cfg(any(
+    all(feature = "ocr", feature = "tokio-runtime"),
+    all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+))]
+pub(crate) fn flatten_alpha_for_ocr(data: &bytes::Bytes, limits: &SecurityLimits) -> bytes::Bytes {
+    let budget = ImageDecodeBudget::from_security_limits(limits);
+    if !probe_standard_image(data, budget, None).is_ok_and(|probe| probe.color_type.has_alpha()) {
+        return data.clone();
+    }
+    let flattened = || -> Result<Option<bytes::Bytes>> {
+        let image = decode_standard_image_with_security_limits(data, limits)?;
+        let encoded = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        validate_dynamic_image_additional_live_bytes(&image, limits, FLATTEN_ALPHA_BYTES_PER_PIXEL, encoded)?;
+        if !image.color().has_alpha() {
+            return Ok(None);
+        }
+        let rgba = image.to_rgba8();
+        if !visible_pixels_are_one_color(&rgba) {
+            return Ok(None);
+        }
+        let Some(flattened) = flatten_rgba(&rgba, image.color().has_color()) else {
+            return Ok(None);
+        };
+        let mut png = Vec::new();
+        flattened
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .map_err(|error| XbergError::parsing(format!("Failed to encode flattened image: {error}")))?;
+        Ok(Some(png.into()))
+    };
+    match flattened() {
+        Ok(Some(png)) => png,
+        Ok(None) => data.clone(),
+        Err(error) => {
+            tracing::debug!(%error, "transparent image could not be flattened for OCR");
+            data.clone()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -486,560 +751,4 @@ pub(crate) fn bmp_with_declared_dimensions(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::path::Path;
-
-    use image::ImageEncoder;
-
-    use super::*;
-
-    fn grayscale_png(width: u32, height: u32) -> Vec<u8> {
-        let pixels = vec![127_u8; usize::try_from(u64::from(width) * u64::from(height)).unwrap()];
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
-            .expect("encode grayscale PNG");
-        bytes
-    }
-
-    fn decode_for_encode_under_test(
-        bytes: &[u8],
-        limits: &SecurityLimits,
-        additional_bytes_per_pixel: u64,
-    ) -> Result<image::DynamicImage> {
-        let image = decode_standard_image_with_security_limits(bytes, limits)?;
-        validate_dynamic_image_additional_live_bytes(&image, limits, additional_bytes_per_pixel, 0)?;
-        Ok(image)
-    }
-
-    #[test]
-    fn encode_decode_rejects_peak_when_output_buffer_exceeds_budget() {
-        let bytes = grayscale_png(10, 10);
-        let limits = SecurityLimits {
-            max_content_size: 399,
-            ..Default::default()
-        };
-
-        let error = decode_for_encode_under_test(&bytes, &limits, 3)
-            .expect_err("100-byte luma plus 300-byte encoded-output budget must exceed 399 bytes");
-
-        assert!(matches!(error, XbergError::Validation { .. }));
-    }
-
-    #[test]
-    fn rgb_decode_rejects_peak_when_source_alone_fits() {
-        let bytes = grayscale_png(10, 10);
-        let limits = SecurityLimits {
-            max_content_size: 399,
-            ..Default::default()
-        };
-
-        let error = decode_standard_rgb8_with_security_limits(&bytes, &limits)
-            .expect_err("100-byte luma plus 300-byte RGB conversion must exceed 399 bytes");
-
-        assert!(matches!(error, XbergError::Validation { .. }));
-        assert!(error.to_string().contains("live image-processing bytes"));
-    }
-
-    #[test]
-    fn rgb_decode_accepts_peak_at_exact_budget() {
-        let bytes = grayscale_png(10, 10);
-        let exact_peak = bytes.len() + 400;
-        let limits = SecurityLimits {
-            max_content_size: exact_peak,
-            ..Default::default()
-        };
-
-        let rgb = decode_standard_rgb8_with_security_limits(&bytes, &limits)
-            .expect("the exact source-plus-RGB peak must fit");
-
-        assert_eq!(rgb.dimensions(), (10, 10));
-        assert_eq!(rgb.as_raw().len(), 300);
-    }
-
-    #[test]
-    fn rgb_decode_counts_still_live_encoded_input() {
-        let bytes = grayscale_png(10, 10);
-        let limits = SecurityLimits {
-            max_content_size: bytes.len() + 399,
-            ..Default::default()
-        };
-
-        let error = decode_standard_rgb8_with_security_limits(&bytes, &limits)
-            .expect_err("encoded input must remain in the live peak during pixel conversion");
-
-        assert!(matches!(error, XbergError::Validation { .. }));
-    }
-
-    #[test]
-    fn luma_decode_rejects_peak_when_rgba_source_alone_fits() {
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(&[0_u8; 400], 10, 10, image::ExtendedColorType::Rgba8)
-            .expect("encode RGBA PNG");
-        let limits = SecurityLimits {
-            max_content_size: 499,
-            ..Default::default()
-        };
-
-        let error = decode_standard_luma8_with_security_limits(&bytes, &limits)
-            .expect_err("400-byte RGBA plus 100-byte luma conversion must exceed 499 bytes");
-
-        assert!(matches!(error, XbergError::Validation { .. }));
-        assert!(error.to_string().contains("live image-processing bytes"));
-    }
-
-    #[test]
-    fn source_audit_detects_aliases_multiline_calls_and_decoder_families() {
-        let source = r#"
-            use image::load_from_memory as decode_pixels;
-            fn decode_all(bytes: &[u8], cursor: std::io::Cursor<&[u8]>) {
-                let _ = image::
-                    load_from_memory(bytes);
-                let _ = decode_pixels(bytes);
-                let _ = image::codecs::png::PngDecoder::new(cursor);
-                let _ = image::codecs::bmp::BmpDecoder::new_without_file_header(cursor);
-                let _ = tiff::decoder::Decoder::new(cursor);
-                let _ = sceptre::Image::from_bytes(bytes);
-                let renamed_primary = context.primary_image_handle().unwrap();
-                let _ = lib.decode(&renamed_primary, color_space, None);
-            }
-        "#;
-
-        let calls = direct_decoder_calls(source);
-
-        assert_eq!(calls.len(), 7, "every direct decoder family must be denied");
-    }
-
-    #[test]
-    fn source_audit_recognizes_image_reader_open() {
-        let source = r#"
-            fn unchecked(path: &std::path::Path) {
-                let _ = image::ImageReader::open(path);
-            }
-        "#;
-
-        let calls = direct_decoder_calls(source);
-
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].path, "image::ImageReader::open");
-    }
-
-    #[test]
-    fn source_audit_ignores_comments_and_string_literals() {
-        let source = r#"
-            fn messages() {
-                // image::load_from_memory(bytes)
-                let message = "tiff::decoder::Decoder::new(cursor)";
-            }
-        "#;
-
-        assert!(direct_decoder_calls(source).is_empty());
-    }
-
-    #[test]
-    fn source_audit_requires_guard_in_same_approved_function() {
-        let source = r#"
-            fn guarded_elsewhere(budget: Budget) {
-                budget.validate(10, 10, 300).unwrap();
-            }
-            fn decode_standard_image(bytes: &[u8]) {
-                let _ = image::ImageReader::new(std::io::Cursor::new(bytes));
-            }
-        "#;
-        let calls = direct_decoder_calls(source);
-
-        assert_eq!(calls.len(), 1);
-        assert!(!calls[0].guards.contains("method::validate"));
-    }
-
-    #[test]
-    fn production_audit_fires_when_guard_is_removed_or_moved() {
-        let removed = r#"
-            fn decode_standard_image(bytes: &[u8]) {
-                let _ = image::ImageReader::new(std::io::Cursor::new(bytes));
-            }
-        "#;
-        let moved = r#"
-            fn sibling(bytes: &[u8], limits: Limits) { let _ = probe_standard_image(bytes, limits, None); }
-            fn decode_standard_image(bytes: &[u8]) {
-                let _ = image::ImageReader::new(std::io::Cursor::new(bytes));
-            }
-        "#;
-        let moved_after_allocation = r#"
-            fn decode_standard_image(bytes: &[u8], limits: Limits) {
-                let _ = image::load_from_memory(bytes);
-                let _ = probe_standard_image(bytes, limits, None);
-            }
-        "#;
-        let guarded = r#"
-            fn decode_standard_image(bytes: &[u8], limits: Limits) {
-                let _ = probe_standard_image(bytes, limits, None);
-                let _ = image::ImageReader::new(std::io::Cursor::new(bytes));
-            }
-        "#;
-
-        assert_eq!(decoder_audit_violations("extraction/image_decode.rs", removed).len(), 1);
-        assert_eq!(decoder_audit_violations("extraction/image_decode.rs", moved).len(), 1);
-        assert_eq!(
-            decoder_audit_violations("extraction/image_decode.rs", moved_after_allocation).len(),
-            1
-        );
-        assert!(decoder_audit_violations("extraction/image_decode.rs", guarded).is_empty());
-    }
-
-    fn rust_sources(root: &Path, files: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(root).expect("read source directory") {
-            let path = entry.expect("read source entry").path();
-            if path.is_dir() {
-                rust_sources(&path, files);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                files.push(path);
-            }
-        }
-    }
-
-    type UseAliases = BTreeMap<String, Vec<String>>;
-
-    fn collect_use_aliases(tree: &syn::UseTree, prefix: &mut Vec<String>, aliases: &mut UseAliases) {
-        match tree {
-            syn::UseTree::Path(path) => {
-                prefix.push(path.ident.to_string());
-                collect_use_aliases(&path.tree, prefix, aliases);
-                prefix.pop();
-            }
-            syn::UseTree::Name(name) => {
-                let mut full_path = prefix.clone();
-                full_path.push(name.ident.to_string());
-                aliases
-                    .entry(name.ident.to_string())
-                    .or_default()
-                    .push(full_path.join("::"));
-            }
-            syn::UseTree::Rename(rename) => {
-                let mut full_path = prefix.clone();
-                full_path.push(rename.ident.to_string());
-                aliases
-                    .entry(rename.rename.to_string())
-                    .or_default()
-                    .push(full_path.join("::"));
-            }
-            syn::UseTree::Group(group) => {
-                for item in &group.items {
-                    collect_use_aliases(item, prefix, aliases);
-                }
-            }
-            syn::UseTree::Glob(_) => {}
-        }
-    }
-
-    fn resolved_paths(path: &syn::Path, aliases: &UseAliases) -> Vec<String> {
-        let mut segments = path.segments.iter().map(|segment| segment.ident.to_string());
-        let Some(first) = segments.next() else {
-            return Vec::new();
-        };
-        let suffix: Vec<_> = segments.collect();
-        let Some(prefixes) = aliases.get(&first) else {
-            return vec![std::iter::once(first).chain(suffix).collect::<Vec<_>>().join("::")];
-        };
-        prefixes
-            .iter()
-            .map(|prefix| {
-                std::iter::once(prefix.clone())
-                    .chain(suffix.clone())
-                    .collect::<Vec<_>>()
-                    .join("::")
-            })
-            .collect()
-    }
-
-    fn is_direct_decoder_path(path: &str) -> bool {
-        matches!(
-            path,
-            "image::open"
-                | "image::load_from_memory"
-                | "image::load_from_memory_with_format"
-                | "image::ImageReader::new"
-                | "image::ImageReader::with_format"
-                | "image::ImageReader::open"
-                | "hayro_jbig2::Image::new"
-                | "hayro_jpeg2000::Image::new"
-                | "tiff::decoder::Decoder::new"
-                | "sceptre::Image::from_bytes"
-                | "xberg_libheif::HeifContext::read_from_bytes"
-        ) || (path.starts_with("image::codecs::")
-            && (path.ends_with("Decoder::new") || path.ends_with("Decoder::new_without_file_header")))
-    }
-
-    struct UseAliasVisitor {
-        aliases: UseAliases,
-    }
-
-    impl<'ast> syn::visit::Visit<'ast> for UseAliasVisitor {
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            if item.ident != "tests" {
-                syn::visit::visit_item_mod(self, item);
-            }
-        }
-
-        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-            collect_use_aliases(&item.tree, &mut Vec::new(), &mut self.aliases);
-        }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct DecoderCall {
-        function: String,
-        path: String,
-        guards: std::collections::BTreeSet<String>,
-    }
-
-    struct DecoderCallVisitor<'a> {
-        aliases: &'a UseAliases,
-        current_function: Option<String>,
-        calls: Vec<DecoderCall>,
-        current_guards: std::collections::BTreeSet<String>,
-        heif_handles: std::collections::BTreeSet<String>,
-        decoder_handles: std::collections::BTreeSet<String>,
-    }
-
-    impl<'ast> syn::visit::Visit<'ast> for DecoderCallVisitor<'_> {
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            if item.ident != "tests" {
-                syn::visit::visit_item_mod(self, item);
-            }
-        }
-
-        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-            if let syn::Expr::Path(function) = call.func.as_ref() {
-                for path in resolved_paths(&function.path, self.aliases) {
-                    if let Some(current) = &self.current_function {
-                        self.current_guards.insert(path.clone());
-                        if is_direct_decoder_path(&path) {
-                            self.calls.push(DecoderCall {
-                                function: current.clone(),
-                                path,
-                                guards: self.current_guards.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            syn::visit::visit_expr_call(self, call);
-        }
-
-        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            let decodes_heif_handle = call.method == "decode"
-                && call.args.first().is_some_and(|argument| {
-                    matches!(argument, syn::Expr::Reference(reference) if matches!(reference.expr.as_ref(), syn::Expr::Path(path) if path.path.get_ident().is_some_and(|ident| self.heif_handles.contains(&ident.to_string()))))
-                });
-            if decodes_heif_handle && let Some(current) = &self.current_function {
-                self.calls.push(DecoderCall {
-                    function: current.clone(),
-                    path: "xberg_libheif::LibHeif::decode".to_string(),
-                    guards: self.current_guards.clone(),
-                });
-            }
-            let decodes_tracked_decoder = matches!(call.method.to_string().as_str(), "decode" | "read_image")
-                && matches!(call.receiver.as_ref(), syn::Expr::Path(path) if path.path.get_ident().is_some_and(|ident| self.decoder_handles.contains(&ident.to_string())));
-            if decodes_tracked_decoder && let Some(current) = &self.current_function {
-                self.calls.push(DecoderCall {
-                    function: current.clone(),
-                    path: format!("decoder::{}", call.method),
-                    guards: self.current_guards.clone(),
-                });
-            }
-            if self.current_function.is_some() {
-                self.current_guards.insert(format!("method::{}", call.method));
-            }
-            syn::visit::visit_expr_method_call(self, call);
-        }
-
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if let syn::Pat::Ident(binding) = &local.pat
-                && local
-                    .init
-                    .as_ref()
-                    .is_some_and(|init| expression_calls_method(&init.expr, "primary_image_handle"))
-            {
-                self.heif_handles.insert(binding.ident.to_string());
-            }
-            if let syn::Pat::Ident(binding) = &local.pat
-                && local
-                    .init
-                    .as_ref()
-                    .is_some_and(|init| expression_contains_direct_decoder(&init.expr, self.aliases))
-            {
-                self.decoder_handles.insert(binding.ident.to_string());
-            }
-            syn::visit::visit_local(self, local);
-        }
-
-        fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
-            let function_name = function.sig.ident.to_string();
-            let previous = self.current_function.replace(function_name.clone());
-            let previous_guards = std::mem::take(&mut self.current_guards);
-            let previous_handles = std::mem::take(&mut self.heif_handles);
-            let previous_decoder_handles = std::mem::take(&mut self.decoder_handles);
-            syn::visit::visit_block(self, &function.block);
-            self.current_guards = previous_guards;
-            self.heif_handles = previous_handles;
-            self.decoder_handles = previous_decoder_handles;
-            self.current_function = previous;
-        }
-
-        fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
-            let function_name = function.sig.ident.to_string();
-            let previous = self.current_function.replace(function_name.clone());
-            let previous_guards = std::mem::take(&mut self.current_guards);
-            let previous_handles = std::mem::take(&mut self.heif_handles);
-            let previous_decoder_handles = std::mem::take(&mut self.decoder_handles);
-            syn::visit::visit_block(self, &function.block);
-            self.current_guards = previous_guards;
-            self.heif_handles = previous_handles;
-            self.decoder_handles = previous_decoder_handles;
-            self.current_function = previous;
-        }
-    }
-
-    fn expression_contains_direct_decoder(expression: &syn::Expr, aliases: &UseAliases) -> bool {
-        struct DecoderFinder<'a> {
-            aliases: &'a UseAliases,
-            found: bool,
-        }
-        impl<'ast> syn::visit::Visit<'ast> for DecoderFinder<'_> {
-            fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-                if let syn::Expr::Path(function) = call.func.as_ref() {
-                    self.found |= resolved_paths(&function.path, self.aliases)
-                        .iter()
-                        .any(|path| is_direct_decoder_path(path));
-                }
-                syn::visit::visit_expr_call(self, call);
-            }
-        }
-        use syn::visit::Visit;
-        let mut finder = DecoderFinder { aliases, found: false };
-        finder.visit_expr(expression);
-        finder.found
-    }
-
-    fn expression_calls_method(expression: &syn::Expr, method: &str) -> bool {
-        struct MethodFinder<'a> {
-            method: &'a str,
-            found: bool,
-        }
-        impl<'ast> syn::visit::Visit<'ast> for MethodFinder<'_> {
-            fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-                self.found |= call.method == self.method;
-                syn::visit::visit_expr_method_call(self, call);
-            }
-        }
-        use syn::visit::Visit;
-        let mut finder = MethodFinder { method, found: false };
-        finder.visit_expr(expression);
-        finder.found
-    }
-
-    fn direct_decoder_calls(source: &str) -> Vec<DecoderCall> {
-        use syn::visit::Visit;
-
-        let syntax = syn::parse_file(source).expect("Rust source must parse");
-        let mut alias_visitor = UseAliasVisitor {
-            aliases: BTreeMap::new(),
-        };
-        alias_visitor.visit_file(&syntax);
-        let mut visitor = DecoderCallVisitor {
-            aliases: &alias_visitor.aliases,
-            current_function: None,
-            calls: Vec::new(),
-            current_guards: std::collections::BTreeSet::new(),
-            heif_handles: std::collections::BTreeSet::new(),
-            decoder_handles: std::collections::BTreeSet::new(),
-        };
-        visitor.visit_file(&syntax);
-        visitor.calls
-    }
-
-    #[test]
-    fn direct_image_decode_api_calls_are_audited() {
-        let test_only_sources = ["paddle_ocr/tract_parity.rs"];
-        let source_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        rust_sources(&source_root, &mut files);
-        let mut violations = BTreeMap::new();
-        for path in files {
-            let relative = path
-                .strip_prefix(&source_root)
-                .expect("source path under root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            if test_only_sources.contains(&relative.as_str()) {
-                continue;
-            }
-            let source = std::fs::read_to_string(&path).expect("read Rust source");
-            let file_violations = decoder_audit_violations(&relative, &source);
-            if !file_violations.is_empty() {
-                violations.insert(relative, file_violations);
-            }
-        }
-        assert_eq!(
-            violations,
-            BTreeMap::new(),
-            "direct image decoder calls must live in an audited wrapper"
-        );
-    }
-
-    fn decoder_audit_violations(relative: &str, source: &str) -> Vec<String> {
-        direct_decoder_calls(source)
-            .into_iter()
-            .filter_map(|call| {
-                let approved = approved_decoder_guard(relative, &call.function, &call.path)
-                    .is_some_and(|guard| guard == "header-only" || call.guards.contains(guard));
-                (!approved).then(|| format!("{}: {} (guards: {:?})", call.function, call.path, call.guards))
-            })
-            .collect()
-    }
-
-    fn approved_decoder_guard(relative: &str, function: &str, path: &str) -> Option<&'static str> {
-        match (relative, function, path) {
-            ("extraction/image_decode.rs", "probe_standard_image", _) => Some("method::validate"),
-            ("extraction/image_decode.rs", "decode_standard_image", _)
-            | ("extraction/image_decode.rs", "decode_standard_rgb8", _)
-            | ("extraction/image_decode.rs", "decode_standard_luma8_with_security_limits", _) => {
-                Some("probe_standard_image")
-            }
-            ("extraction/image_decode.rs", "standard_image_is_single_frame", _) => Some("header-only"),
-            ("extraction/image.rs", "decode_jp2_to_rgb_with_security_limits", "hayro_jpeg2000::Image::new")
-            | ("extraction/image.rs", "decode_jbig2_to_gray_with_security_limits", "hayro_jbig2::Image::new") => {
-                Some("validate_encoded_image_input")
-            }
-            ("extraction/image.rs", "decode_jp2_to_rgb_with_security_limits", "decoder::decode")
-            | ("extraction/image.rs", "decode_jbig2_to_gray_with_security_limits", "decoder::decode") => {
-                Some("method::validate")
-            }
-            ("extraction/image.rs", "extract_image_metadata_with_security_limits", _) => Some("method::validate"),
-            ("extraction/image.rs", "detect_tiff_frame_count", _) => Some("header-only"),
-            ("extraction/heif.rs", "decode_heic_to_png", "xberg_libheif::HeifContext::read_from_bytes") => {
-                Some("validate_heif_encoded_input_budget")
-            }
-            ("extraction/heif.rs", "decode_heic_to_png", "xberg_libheif::LibHeif::decode") => {
-                Some("validate_heif_decode_budget")
-            }
-            ("core/image_encode.rs", "decode_heic", "xberg_libheif::HeifContext::read_from_bytes") => {
-                Some("validate_heic_encoded_input_budget")
-            }
-            ("core/image_encode.rs", "decode_heic", "xberg_libheif::LibHeif::decode") => {
-                Some("validate_heic_decode_budget")
-            }
-            ("ocr/tesseract_wasm_backend.rs", "decode_wasm_ocr_image", "image::ImageReader::new") => {
-                Some("wasm_ocr_decode_limits")
-            }
-            ("ocr/tesseract_wasm_backend.rs", "decode_wasm_ocr_image", "image::ImageReader::with_format")
-            | ("ocr/tesseract_wasm_backend.rs", "decode_wasm_ocr_image", "decoder::decode") => {
-                Some("validate_wasm_ocr_dimensions")
-            }
-            _ => None,
-        }
-    }
-}
+mod tests;

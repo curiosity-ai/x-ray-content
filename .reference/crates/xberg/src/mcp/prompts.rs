@@ -18,7 +18,19 @@ where
 {
     let mut router = PromptRouter::new();
 
-    router.add_route(PromptRoute::new_dyn(
+    router.add_route(extract_document_route());
+    router.add_route(extract_with_ocr_route());
+    router.add_route(semantic_search_route());
+
+    router
+}
+
+/// Route for the `extract_document` prompt: a Xberg extraction call for a document path.
+fn extract_document_route<S>() -> PromptRoute<S>
+where
+    S: Send + Sync + 'static,
+{
+    PromptRoute::new_dyn(
         Prompt::new(
             "extract_document",
             Some("Generate a Xberg extraction call for a document"),
@@ -59,9 +71,15 @@ where
                 .into())
             })
         },
-    ));
+    )
+}
 
-    router.add_route(PromptRoute::new_dyn(
+/// Route for the `extract_with_ocr` prompt: extraction with explicit OCR language configuration.
+fn extract_with_ocr_route<S>() -> PromptRoute<S>
+where
+    S: Send + Sync + 'static,
+{
+    PromptRoute::new_dyn(
         Prompt::new(
             "extract_with_ocr",
             Some("Extract a document with explicit OCR language configuration"),
@@ -100,26 +118,36 @@ where
                     .and_then(|v| v.as_str())
                     .map(|s| s.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
-                let lang_list: Vec<String> = languages.split(',').map(|s| format!("\"{s}\"")).collect();
-                let force_ocr_str = if force_ocr { "true" } else { "false" };
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                     Role::User,
-                    format!(
-                        "Extract content from {path} using OCR.\n\
-                         Use the extract tool with:\n\
-                         - input={{\"kind\":\"uri\",\"uri\":\"{path}\"}}\n\
-                         - config={{\"enable_ocr\":true,\"force_ocr\":{force_ocr_str},\
-                           \"ocr\":{{\"language\":[{langs}]}}}}\n\
-                         OCR languages: {languages}",
-                        langs = lang_list.join(","),
-                    ),
+                    extract_with_ocr_text(&path, &languages, force_ocr),
                 )])
                 .into())
             })
         },
-    ));
+    )
+}
 
-    router.add_route(PromptRoute::new_dyn(
+/// The `extract_with_ocr` message, with a config the `extract` tool accepts.
+fn extract_with_ocr_text(path: &str, languages: &str, force_ocr: bool) -> String {
+    let langs: Vec<String> = languages.split(',').map(|s| format!("\"{s}\"")).collect();
+    let langs = langs.join(",");
+    let mode = if force_ocr { "force" } else { "auto" };
+    format!(
+        "Extract content from {path} using OCR.\n\
+         Use the extract tool with:\n\
+         - input={{\"kind\":\"uri\",\"uri\":\"{path}\"}}\n\
+         - config={{\"ocr_mode\":{{\"mode\":\"{mode}\"}},\"ocr\":{{\"language\":[{langs}]}}}}\n\
+         OCR languages: {languages}"
+    )
+}
+
+/// Route for the `semantic_search` prompt: preparing a document for semantic search.
+fn semantic_search_route<S>() -> PromptRoute<S>
+where
+    S: Send + Sync + 'static,
+{
+    PromptRoute::new_dyn(
         Prompt::new(
             "semantic_search",
             Some("Prepare a document for semantic search through unified extraction"),
@@ -135,7 +163,7 @@ where
                 PromptArgument::new("chunker_type")
                     .with_description("Chunker strategy: 'text' (default), 'markdown', 'yaml', or 'semantic'")
                     .with_required(false),
-                PromptArgument::new("max_characters")
+                PromptArgument::new("max_size")
                     .with_description("Maximum characters per chunk (default: 2000)")
                     .with_required(false),
             ]),
@@ -163,10 +191,10 @@ where
                     .and_then(|v| v.as_str())
                     .unwrap_or("text")
                     .to_string();
-                let max_characters = context
+                let max_size = context
                     .arguments
                     .as_ref()
-                    .and_then(|a| a.get("max_characters"))
+                    .and_then(|a| a.get("max_size"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("2000")
                     .to_string();
@@ -175,16 +203,14 @@ where
                     format!(
                         "Index {path} for semantic search:\n\
                          1. Call extract with input={{\"kind\":\"uri\",\"uri\":\"{path}\"}}.\n\
-                         2. Pass config={{\"chunking\":{{\"chunker_type\":\"{chunker_type}\",\"max_characters\":{max_characters}}},\"embedding\":{{\"model\":{{\"type\":\"preset\",\"name\":\"{preset}\"}}}}}}.\n\
+                         2. Pass config={{\"chunking\":{{\"chunker_type\":\"{chunker_type}\",\"max_size\":{max_size}}},\"embedding\":{{\"model\":{{\"type\":\"preset\",\"name\":\"{preset}\"}}}}}}.\n\
                          3. Store output.results[*].chunks and each chunk embedding in your vector store."
                     ),
                 )])
                 .into())
             })
         },
-    ));
-
-    router
+    )
 }
 
 #[cfg(test)]
@@ -251,6 +277,25 @@ mod tests {
         let args = prompt.arguments.expect("extract_with_ocr should have arguments");
         let path_arg = args.iter().find(|a| a.name == "path").expect("path argument missing");
         assert_eq!(path_arg.required, Some(true));
+    }
+
+    #[test]
+    fn extract_with_ocr_names_a_config_the_tool_accepts() {
+        for (force_ocr, expected) in [(true, crate::OcrMode::Force), (false, crate::OcrMode::Auto)] {
+            let text = extract_with_ocr_text("scan.pdf", "eng,deu", force_ocr);
+            let config = text
+                .lines()
+                .find_map(|line| line.strip_prefix("- config="))
+                .expect("the prompt names a config");
+            let config = super::super::format::build_config(
+                &crate::ExtractionConfig::default(),
+                Some(serde_json::from_str(config).expect("the config is JSON")),
+            )
+            .expect("the extract tool accepts the config");
+
+            assert_eq!(config.ocr_mode, expected);
+            assert_eq!(config.ocr.expect("an ocr block").language, ["eng", "deu"]);
+        }
     }
 
     #[test]

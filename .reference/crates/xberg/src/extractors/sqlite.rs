@@ -2,13 +2,14 @@
 
 use std::collections::HashSet;
 use std::io::Cursor;
+use std::path::Path;
 
 use async_trait::async_trait;
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, MAIN_DB};
 
-use crate::cancellation::CancellationToken;
+use crate::cancellation::{CancellationToken, check_cancelled};
 use crate::core::config::ExtractionConfig;
 use crate::core::mime::{GEOPACKAGE_MIME_TYPE, SQLITE_MIME_TYPE};
 use crate::error::XbergError;
@@ -106,15 +107,44 @@ impl InternalDocumentExtractor for SqliteExtractor {
         check_cancelled(config.cancel_token.as_ref())?;
 
         let geopackage = has_geopackage_application_id(content);
-        let owned_content = content.to_vec();
+        // Copy straight into SQLite's own buffer here: the connection owns it and can move to the
+        // blocking task, while the borrowed input cannot.
+        let connection = open_database(content, config.cancel_token.as_ref())?;
         let cancel_token = config.cancel_token.clone();
-        let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || {
-            let _guard = span.entered();
-            extract_database(owned_content, geopackage, &limits, cancel_token)
+        let work_token = cancel_token.clone();
+        crate::core::runtime::run_blocking(&tokio::runtime::Handle::current(), cancel_token.as_ref(), move |_| {
+            extract_database(connection, geopackage, &limits, work_token)
         })
         .await
-        .map_err(|error| XbergError::parsing(format!("SQLite extraction task failed: {error}")))?
+    }
+
+    /// Hands the shared buffer to the blocking task and opens the database there, so the copy into
+    /// SQLite's own buffer runs off the async worker and nothing is copied for the hop.
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        _mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        let limits = config.security_limits.clone().unwrap_or_default();
+        enforce_input_size(content.len(), &limits)?;
+        ensure_sqlite_magic(&content)?;
+        check_cancelled(config.cancel_token.as_ref())?;
+
+        let cancel_token = config.cancel_token.clone();
+        let work_token = cancel_token.clone();
+        crate::core::runtime::run_blocking(&tokio::runtime::Handle::current(), cancel_token.as_ref(), move |_| {
+            let connection = open_database(&content, work_token.as_ref())?;
+            extract_database(connection, has_geopackage_application_id(&content), &limits, work_token)
+        })
+        .await
+    }
+
+    /// Opens the file inside the blocking task and deserializes it straight from the mapped file,
+    /// so the database is copied once (into SQLite's own buffer) instead of through an owned
+    /// `Vec` first.
+    async fn extract_path(&self, path: &Path, mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+        crate::core::io::extract_path_blocking(path, mime_type, config, extract_sqlite_bytes).await
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -124,6 +154,19 @@ impl InternalDocumentExtractor for SqliteExtractor {
     fn priority(&self) -> i32 {
         50
     }
+}
+
+fn extract_sqlite_bytes(content: &[u8], _mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+    let limits = config.security_limits.clone().unwrap_or_default();
+    enforce_input_size(content.len(), &limits)?;
+    ensure_sqlite_magic(content)?;
+    check_cancelled(config.cancel_token.as_ref())?;
+    extract_database(
+        open_database(content, config.cancel_token.as_ref())?,
+        has_geopackage_application_id(content),
+        &limits,
+        config.cancel_token.clone(),
+    )
 }
 
 fn enforce_input_size(content_size: usize, limits: &SecurityLimits) -> Result<()> {
@@ -156,16 +199,15 @@ fn has_geopackage_application_id(content: &[u8]) -> bool {
 }
 
 fn extract_database(
-    content: Vec<u8>,
+    mut connection: Connection,
     geopackage: bool,
     limits: &SecurityLimits,
     cancel_token: Option<CancellationToken>,
 ) -> Result<InternalDocument> {
     check_cancelled(cancel_token.as_ref())?;
-    let connection = open_database(content, cancel_token.as_ref())?;
     configure_connection(&connection, cancel_token.as_ref())?;
     if let Some(token) = cancel_token.clone() {
-        install_progress_handler(&connection, move || token.is_cancelled())
+        install_progress_handler(&mut connection, move || token.is_cancelled())
             .map_err(|error| sqlite_error("install the cancellation handler for", error, cancel_token.as_ref()))?;
     }
 
@@ -179,7 +221,7 @@ fn extract_database(
     Ok(build_document(tables, geopackage))
 }
 
-fn open_database(content: Vec<u8>, cancel_token: Option<&CancellationToken>) -> Result<Connection> {
+fn open_database(content: &[u8], cancel_token: Option<&CancellationToken>) -> Result<Connection> {
     let content_size = content.len();
     let mut connection = Connection::open_in_memory()
         .map_err(|error| sqlite_error("open an in-memory connection for", error, cancel_token))?;
@@ -209,7 +251,7 @@ fn configure_connection(connection: &Connection, cancel_token: Option<&Cancellat
 }
 
 fn install_progress_handler(
-    connection: &Connection,
+    connection: &mut Connection,
     should_cancel: impl FnMut() -> bool + Send + 'static,
 ) -> rusqlite::Result<()> {
     connection.progress_handler(SQLITE_PROGRESS_HANDLER_OPS, Some(should_cancel))
@@ -272,7 +314,6 @@ fn extract_table(
     cancel_token: Option<&CancellationToken>,
 ) -> Result<ExtractedTable> {
     let columns = table_columns(connection, &spec, budget, cancel_token)?;
-    let column_names: Vec<String> = columns.visible.iter().map(|column| column.name.clone()).collect();
     let projection = columns
         .visible
         .iter()
@@ -280,6 +321,8 @@ fn extract_table(
         .collect::<Result<Vec<_>>>()?
         .join(", ");
     let order_by = table_order_by(&spec, &columns)?;
+    // The names move out of the column list once the query is built, so they are not cloned a second time.
+    let column_names: Vec<String> = columns.visible.into_iter().map(|column| column.name).collect();
     let query = format!(
         "SELECT {projection} FROM {} ORDER BY {order_by}",
         quote_identifier(&spec.name)?
@@ -302,13 +345,11 @@ fn extract_table(
         account_row(&values, budget)?;
         cells.push(values);
     }
-    let markdown = rendering::common::render_table_markdown(&cells);
-    budget.account_text(markdown.len())?;
+    budget.account_text(rendering::common::table_markdown_len(&cells))?;
     Ok(ExtractedTable {
         name: spec.name,
         table: Table {
             cells,
-            markdown,
             page_number: 0,
             columns: Some(column_names),
             ..Default::default()
@@ -447,13 +488,6 @@ fn build_document(tables: Vec<ExtractedTable>, geopackage: bool) -> InternalDocu
     builder.build()
 }
 
-fn check_cancelled(cancel_token: Option<&CancellationToken>) -> Result<()> {
-    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err(XbergError::Cancelled);
-    }
-    Ok(())
-}
-
 fn sqlite_error(action: &str, error: rusqlite::Error, cancel_token: Option<&CancellationToken>) -> XbergError {
     if cancel_token.is_some_and(CancellationToken::is_cancelled)
         && error.sqlite_error_code() == Some(rusqlite::ffi::ErrorCode::OperationInterrupted)
@@ -490,12 +524,12 @@ mod tests {
 
     #[test]
     fn should_interrupt_sqlite_work_through_the_progress_handler() {
-        let connection = Connection::open_in_memory().expect("in-memory SQLite should open");
+        let mut connection = Connection::open_in_memory().expect("in-memory SQLite should open");
         let token = CancellationToken::new();
         token.cancel();
         let callback_count = Arc::new(AtomicUsize::new(0));
         let observed_count = Arc::clone(&callback_count);
-        install_progress_handler(&connection, move || {
+        install_progress_handler(&mut connection, move || {
             observed_count.fetch_add(1, Ordering::Relaxed);
             token.is_cancelled()
         })

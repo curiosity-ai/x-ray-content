@@ -12,7 +12,7 @@ fn span(text: &str, x: f32, y: f32, mcid: u32, seq: usize) -> TextSpan {
         artifact_type: None,
         text: text.to_string(),
         bbox: xberg_native_pdf::geometry::Rect::new(x, y, 30.0, 12.0),
-        font_name: "Helvetica".to_string(),
+        font_name: "Helvetica".into(),
         font_size: 12.0,
         font_weight: FontWeight::Normal,
         is_italic: false,
@@ -28,14 +28,18 @@ fn span(text: &str, x: f32, y: f32, mcid: u32, seq: usize) -> TextSpan {
         horizontal_scaling: 100.0,
         primary_detected: false,
         char_widths: vec![],
+        inferred_space_offsets: Vec::new(),
         char_x_offsets: Vec::new(),
         heading_level: None,
         rotation_degrees: 0.0,
         wmode: 0,
         text_rise: 0.0,
         rtl_draw_logical: false,
+        ligature_glyph: false,
+        sheared: false,
         mirrored: false,
         page_rotation_applied: 0,
+        ink_extent: None,
     }
 }
 

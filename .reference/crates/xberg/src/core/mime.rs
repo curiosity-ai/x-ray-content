@@ -170,12 +170,42 @@ fn xml_vocabulary(trimmed: &str) -> Option<&'static str> {
     if root_has_name_in_namespace(root, "kml", "http://www.opengis.net/kml/2.2") {
         return Some(KML_MIME_TYPE);
     }
+    if root_has_name_in_namespace(root, "gpx", "http://www.topografix.com/GPX/1/1")
+        || root_has_name_in_namespace(root, "gpx", "http://www.topografix.com/GPX/1/0")
+    {
+        return Some(GPX_MIME_TYPE);
+    }
+    if root_is_gml(root) {
+        return Some(GML_MIME_TYPE);
+    }
     if root_has_name_in_namespace(root, "document", ODF_OFFICE_NAMESPACE)
         && root_attribute_value(root, "office:mimetype") == Some(ODG_MIME_TYPE)
     {
         return Some(ODG_FLAT_MIME_TYPE);
     }
     root_has_name_in_namespace(root, "html", "http://www.w3.org/1999/xhtml").then_some("application/xhtml+xml")
+}
+
+const GML_NAMESPACES: [&str; 2] = ["http://www.opengis.net/gml", "http://www.opengis.net/gml/3.2"];
+
+/// A GML document's root is a GML element (`gml:FeatureCollection`) or, for a WFS response or an
+/// application schema, a `FeatureCollection` that binds the `gml` prefix to a GML namespace.
+/// A stylesheet that merely declares the prefix keeps its generic XML routing.
+fn root_is_gml(root: &str) -> bool {
+    GML_NAMESPACES.iter().any(|namespace| {
+        root_is_in_namespace(root, namespace)
+            || (root_has_local_name(root, "FeatureCollection")
+                && root_attribute_value(root, "xmlns:gml").is_some_and(|uri| uri == *namespace))
+    })
+}
+
+fn root_has_local_name(root: &str, expected_name: &str) -> bool {
+    let qualified_name = root
+        .trim_start_matches('<')
+        .split([' ', '\t', '\n', '\r', '>', '/'])
+        .next()
+        .unwrap_or_default();
+    qualified_name.rsplit(':').next() == Some(expected_name)
 }
 
 fn root_has_name_in_namespace(root: &str, expected_name: &str, namespace: &str) -> bool {
@@ -292,7 +322,23 @@ pub(crate) const SQLITE_MIME_TYPE: &str = "application/vnd.sqlite3";
 pub(crate) const GEOPACKAGE_MIME_TYPE: &str = "application/geopackage+sqlite3";
 pub(crate) const XML_MIME_TYPE: &str = "application/xml";
 pub(crate) const KML_MIME_TYPE: &str = "application/vnd.google-earth.kml+xml";
-#[cfg(feature = "tree-sitter")]
+pub(crate) const KMZ_MIME_TYPE: &str = "application/vnd.google-earth.kmz";
+pub(crate) const GPX_MIME_TYPE: &str = "application/gpx+xml";
+pub(crate) const SHP_MIME_TYPE: &str = "application/vnd.shp";
+pub(crate) const SHAPEFILE_ZIP_MIME_TYPE: &str = "application/vnd.shp+zip";
+pub(crate) const GML_MIME_TYPE: &str = "application/gml+xml";
+pub(crate) const DXF_MIME_TYPE: &str = "image/vnd.dxf";
+const DXF_SNIFF_BYTES: usize = 4096;
+const BINARY_DXF_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\x00";
+pub(crate) const IGES_MIME_TYPE: &str = "model/iges";
+const IGES_RECORD_BYTES: usize = 80;
+const IGES_SECTION_COLUMN: usize = 72;
+const IGES_HEAD_RECORDS: usize = 16;
+const IGES_HEAD_MIN_RECORDS: usize = 4;
+pub(crate) const IFC_MIME_TYPE: &str = "application/x-ifc";
+pub(crate) const STEP_MIME_TYPE: &str = "model/step";
+const STEP_SNIFF_BYTES: usize = 64 * 1024;
+const STEP_MAGIC: &[u8] = b"ISO-10303-21;";
 pub(crate) const SOURCE_CODE_MIME_TYPE: &str = "text/x-source-code";
 
 pub(crate) const EXCEL_MIME_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -721,6 +767,51 @@ static FORMATS: &[FormatEntry] = &[
         aliases: &[],
     },
     FormatEntry {
+        extensions: &["kmz"],
+        mime_type: KMZ_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["gpx"],
+        mime_type: GPX_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["gml"],
+        mime_type: GML_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["shp"],
+        mime_type: SHP_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["shz"],
+        mime_type: SHAPEFILE_ZIP_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["dxf"],
+        mime_type: DXF_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["igs", "iges"],
+        mime_type: IGES_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["ifc"],
+        mime_type: IFC_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
+        extensions: &["stp", "step"],
+        mime_type: STEP_MIME_TYPE,
+        aliases: &[],
+    },
+    FormatEntry {
         extensions: &["svg"],
         mime_type: "image/svg+xml",
         aliases: &[],
@@ -828,7 +919,7 @@ static FORMATS: &[FormatEntry] = &[
     FormatEntry {
         extensions: &["tex", "latex"],
         mime_type: "application/x-latex",
-        aliases: &["text/x-tex"],
+        aliases: &["text/x-tex", "application/x-tex"],
     },
     FormatEntry {
         extensions: &["typst", "typ"],
@@ -838,17 +929,17 @@ static FORMATS: &[FormatEntry] = &[
     FormatEntry {
         extensions: &["pages"],
         mime_type: "application/x-iwork-pages-sffpages",
-        aliases: &[],
+        aliases: &["application/vnd.apple.pages"],
     },
     FormatEntry {
         extensions: &["numbers"],
         mime_type: "application/x-iwork-numbers-sffnumbers",
-        aliases: &[],
+        aliases: &["application/vnd.apple.numbers"],
     },
     FormatEntry {
         extensions: &["key"],
         mime_type: "application/x-iwork-keynote-sffkey",
-        aliases: &[],
+        aliases: &["application/vnd.apple.keynote"],
     },
     FormatEntry {
         extensions: &["mp3", "mpga"],
@@ -883,7 +974,16 @@ static FORMATS: &[FormatEntry] = &[
     FormatEntry {
         extensions: &[],
         mime_type: "text/x-source-code",
-        aliases: &["text/x-python", "text/x-r-source", "text/x-julia"],
+        aliases: &[
+            "application/x-sh",
+            "text/x-sh",
+            "text/x-shellscript",
+            "text/x-python",
+            "text/x-r-source",
+            "text/x-julia",
+            "text/vnd.graphviz",
+            "text/x-plantuml",
+        ],
     },
 ];
 
@@ -1041,7 +1141,24 @@ pub fn detect_mime_type(path: impl AsRef<Path>, check_exists: bool) -> Result<St
 ///
 /// # Returns
 ///
-/// The validated MIME type (may be normalized).
+/// The registered MIME spelling, without parameters. Matching ignores letter case and
+/// surrounding whitespace. Existing aliases retain their registered spelling for
+/// backward compatibility: for example, `text/x-tex`, `audio/mp3`, `text/x-python`,
+/// `image/jpg`, and `text/yaml` are returned as those aliases, not their canonical types.
+/// Extraction results may therefore retain the declared alias in `mime_type`.
+///
+/// Seven newer client spellings instead return their canonical routing types:
+/// `application/x-tex` becomes `application/x-latex`; `application/x-sh`, `text/x-sh`,
+/// and `text/x-shellscript` become `text/x-source-code`; and `application/vnd.apple.pages`,
+/// `application/vnd.apple.numbers`, and `application/vnd.apple.keynote` become
+/// `application/x-iwork-pages-sffpages`, `application/x-iwork-numbers-sffnumbers`, and
+/// `application/x-iwork-keynote-sffkey`, respectively.
+///
+/// Validation checks the format catalogue, not whether this build has an extractor.
+/// Without `tree-sitter`, canonical `text/x-source-code` and the three shell spellings
+/// mapped to it above use plain-text extraction. With that feature, the code extractor
+/// handles them. Legacy aliases retain their extractor feature requirements: for example,
+/// `text/x-python` still requires `tree-sitter`.
 ///
 /// # Errors
 ///
@@ -1058,11 +1175,30 @@ pub fn validate_mime_type(mime_type: &str) -> Result<String> {
         .find(|supported| supported.eq_ignore_ascii_case(essence))
     {
         tracing::trace!(mime_type = %mime_type, matched = %supported, "MIME type validated by essence");
-        return Ok((*supported).to_string());
+        return Ok(normalize_registered_mime_type(supported).to_string());
     }
 
     tracing::debug!(mime_type = %mime_type, essence, "MIME type not in supported set");
     Err(XbergError::UnsupportedFormat(mime_type.to_string()))
+}
+
+fn normalize_registered_mime_type(mime_type: &str) -> &str {
+    // ~keep Preserve existing alias return values; added client spellings use canonical routing.
+    match mime_type {
+        "application/x-tex" => "application/x-latex",
+        "application/x-sh" | "text/x-sh" | "text/x-shellscript" => SOURCE_CODE_MIME_TYPE,
+        "application/vnd.apple.pages" => IWORK_PAGES_MIME_TYPE,
+        "application/vnd.apple.numbers" => IWORK_NUMBERS_MIME_TYPE,
+        "application/vnd.apple.keynote" => IWORK_KEYNOTE_MIME_TYPE,
+        _ => mime_type,
+    }
+}
+
+pub(crate) fn is_generic_mime_type(mime_type: &str) -> bool {
+    mime_type
+        .trim()
+        .parse::<mime::Mime>()
+        .is_ok_and(|parsed| parsed.essence_str().eq_ignore_ascii_case(OCTET_STREAM_MIME_TYPE))
 }
 
 /// Detect or validate MIME type.
@@ -1099,7 +1235,7 @@ pub(crate) fn detect_or_validate_file(
     mime_type: Option<&str>,
     policy: crate::core::config::MimeDetectionPolicy,
 ) -> Result<String> {
-    if let Some(mime) = mime_type.filter(|mime| *mime != OCTET_STREAM_MIME_TYPE) {
+    if let Some(mime) = mime_type.filter(|mime| !is_generic_mime_type(mime)) {
         tracing::debug!(mime_type = %mime, "validating caller-provided MIME type");
         return validate_mime_type(mime);
     }
@@ -1129,7 +1265,7 @@ pub(crate) fn detect_or_validate_bytes(
     mime_type: Option<&str>,
     policy: crate::core::config::MimeDetectionPolicy,
 ) -> Result<String> {
-    if let Some(mime) = mime_type {
+    if let Some(mime) = mime_type.filter(|mime| !is_generic_mime_type(mime)) {
         tracing::debug!(mime_type = %mime, "validating caller-provided MIME type");
         return validate_mime_type(mime);
     }
@@ -1152,7 +1288,9 @@ pub(crate) fn detect_or_validate_bytes(
             let extension = filename.and_then(|name| detect_mime_type(name, false).ok());
             let from_content = detect_mime_type_from_bytes(content);
             match (extension, from_content) {
-                (Some(extension), Ok(content_mime)) => prefer_content_mime(&extension, &content_mime),
+                (Some(extension), Ok(content_mime)) => {
+                    prefer_content_mime(&extension, &content_mime, filename.map(Path::new))
+                }
                 (Some(extension), Err(_)) => validate_mime_type(&extension),
                 (None, Ok(content_mime)) => validate_mime_type(&content_mime),
                 (None, Err(error)) => Err(error),
@@ -1163,12 +1301,13 @@ pub(crate) fn detect_or_validate_bytes(
 
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
 pub(crate) async fn resolve_owned_bytes_mime(
-    content: Vec<u8>,
+    content: impl Into<bytes::Bytes>,
     filename: Option<String>,
     mime_type: Option<String>,
     policy: crate::core::config::MimeDetectionPolicy,
-) -> Result<(Vec<u8>, String)> {
-    if let Some(explicit) = mime_type.as_deref().filter(|mime| *mime != OCTET_STREAM_MIME_TYPE) {
+) -> Result<(bytes::Bytes, String)> {
+    let content = content.into();
+    if let Some(explicit) = mime_type.as_deref().filter(|mime| !is_generic_mime_type(mime)) {
         return validate_mime_type(explicit).map(|validated| (content, validated));
     }
     if policy == crate::core::config::MimeDetectionPolicy::TrustExtension
@@ -1180,8 +1319,7 @@ pub(crate) async fn resolve_owned_bytes_mime(
     }
 
     tokio::task::spawn_blocking(move || {
-        let explicit = mime_type.as_deref().filter(|mime| *mime != OCTET_STREAM_MIME_TYPE);
-        let detected = detect_or_validate_bytes(&content, filename.as_deref(), explicit, policy)?;
+        let detected = detect_or_validate_bytes(&content, filename.as_deref(), mime_type.as_deref(), policy)?;
         Ok((content, detected))
     })
     .await
@@ -1193,17 +1331,30 @@ pub(crate) async fn resolve_owned_bytes_mime(
 
 #[cfg(any(not(feature = "tokio-runtime"), target_arch = "wasm32"))]
 pub(crate) async fn resolve_owned_bytes_mime(
-    content: Vec<u8>,
+    content: impl Into<bytes::Bytes>,
     filename: Option<String>,
     mime_type: Option<String>,
     policy: crate::core::config::MimeDetectionPolicy,
-) -> Result<(Vec<u8>, String)> {
-    let explicit = mime_type.as_deref().filter(|mime| *mime != OCTET_STREAM_MIME_TYPE);
-    let detected = detect_or_validate_bytes(&content, filename.as_deref(), explicit, policy)?;
+) -> Result<(bytes::Bytes, String)> {
+    let content = content.into();
+    let detected = detect_or_validate_bytes(&content, filename.as_deref(), mime_type.as_deref(), policy)?;
     Ok((content, detected))
 }
 
-fn prefer_content_mime(extension_mime: &str, content_mime: &str) -> Result<String> {
+#[cfg(feature = "tree-sitter")]
+fn is_plain_graphviz_dot(path: Option<&Path>, content_mime: &str) -> bool {
+    content_mime == PLAIN_TEXT_MIME_TYPE
+        && path
+            .and_then(Path::extension)
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dot"))
+}
+
+fn prefer_content_mime(extension_mime: &str, content_mime: &str, _path: Option<&Path>) -> Result<String> {
+    #[cfg(feature = "tree-sitter")]
+    if is_plain_graphviz_dot(_path, content_mime) {
+        return Ok(SOURCE_CODE_MIME_TYPE.to_string());
+    }
     let extension_supported = SUPPORTED_MIME_TYPES.contains(extension_mime);
     if extension_supported
         && (content_mime == PLAIN_TEXT_MIME_TYPE
@@ -1231,7 +1382,7 @@ fn resolve_file_mime(path: &Path, path_detection: Result<String>, file: Option<&
             return Err(path_error);
         }
     };
-    let resolved = match file.and_then(|file| magic_override(file, &detected)) {
+    let resolved = match file.and_then(|file| magic_override(file, &detected, path)) {
         Some(from_magic) => {
             tracing::debug!(path = %path.display(), extension_mime = %detected, magic_mime = %from_magic,
                     "extension/content MIME disagree; preferring content");
@@ -1245,9 +1396,13 @@ fn resolve_file_mime(path: &Path, path_detection: Result<String>, file: Option<&
 /// If the file's magic bytes confidently indicate a different supported MIME
 /// type than the extension did, return it. Returns `None` when the content has
 /// no signature, the read fails, or content and extension agree.
-fn magic_override(file: &mut std::fs::File, extension_mime: &str) -> Option<String> {
+fn magic_override(file: &mut std::fs::File, extension_mime: &str, _path: &Path) -> Option<String> {
     let from_magic = detect_mime_type_from_file_content(file, PackageInspection::FullArchive)?;
 
+    #[cfg(feature = "tree-sitter")]
+    if is_plain_graphviz_dot(Some(_path), &from_magic) {
+        return Some(SOURCE_CODE_MIME_TYPE.to_string());
+    }
     if from_magic == PLAIN_TEXT_MIME_TYPE && SUPPORTED_MIME_TYPES.contains(extension_mime) {
         return None;
     }
@@ -1290,8 +1445,10 @@ fn detect_mime_type_from_file_content(
             .metadata()
             .ok()
             .is_some_and(|metadata| metadata.len() > bytes_read as u64);
-    let json_candidate = header_may_start_json(file, header, content_continues);
+    let json_candidate = bounded_content_may_be_json(file, header, content_continues);
+    let iges_head = content_continues && looks_like_iges_head(header);
     let mut from_magic = match detect_mime_type_from_bytes_with_inspection(header, package_inspection) {
+        _ if iges_head => IGES_MIME_TYPE.to_string(),
         Ok(detected) => detected,
         Err(_) if json_candidate => JSON_MIME_TYPE.to_string(),
         Err(_) => {
@@ -1322,26 +1479,30 @@ fn detect_mime_type_from_file_content(
     Some(from_magic)
 }
 
-fn header_may_start_json(file: &mut std::fs::File, header: &[u8], content_continues: bool) -> bool {
-    if let Some(byte) = header
-        .iter()
-        .copied()
-        .find(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
-    {
-        return content_continues && matches!(byte, b'{' | b'[');
-    }
-    if !content_continues {
-        return false;
+fn bounded_content_may_be_json(file: &mut std::fs::File, header: &[u8], content_continues: bool) -> bool {
+    let mut probe = Vec::with_capacity(MIME_SNIFF_LENGTH * 2);
+    probe.extend_from_slice(header);
+    if content_continues {
+        let mut continuation = [0_u8; MIME_SNIFF_LENGTH];
+        let bytes_read = file.read(&mut continuation).unwrap_or_default();
+        probe.extend_from_slice(&continuation[..bytes_read]);
+        let _ = file.seek(SeekFrom::Start(header.len() as u64));
     }
 
-    let mut continuation = [0_u8; MIME_SNIFF_LENGTH];
-    let bytes_read = file.read(&mut continuation).unwrap_or_default();
-    let _ = file.seek(SeekFrom::Start(header.len() as u64));
-    continuation[..bytes_read]
+    if !probe
         .iter()
         .copied()
         .find(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
         .is_some_and(|byte| matches!(byte, b'{' | b'['))
+    {
+        return false;
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_slice(&probe);
+    match serde::de::IgnoredAny::deserialize(&mut deserializer) {
+        Ok(_) => deserializer.end().is_ok(),
+        Err(error) => error.is_eof() && content_continues,
+    }
 }
 
 /// Generic XML signatures cannot distinguish specialized XML vocabularies.
@@ -1419,6 +1580,204 @@ pub fn detect_mime_type_from_bytes(content: &[u8]) -> Result<String> {
     detect_mime_type_from_bytes_with_inspection(content, PackageInspection::FullArchive)
 }
 
+/// The lines of an ASCII DXF head. Leading blank lines are skipped; a blank line after that is a
+/// real, empty group value (`999` with an empty comment), and CRLF is one break.
+fn ascii_dxf_lines(head: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let head = head.trim_ascii_start();
+    let mut rest = Some(head);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        match text.iter().position(|byte| *byte == b'\n' || *byte == b'\r') {
+            Some(end) => {
+                let line = &text[..end];
+                let after = &text[end..];
+                let skip = if after.starts_with(b"\r\n") { 2 } else { 1 };
+                rest = Some(&after[skip..]);
+                Some(line.trim_ascii())
+            }
+            None => {
+                rest = None;
+                (!text.is_empty()).then(|| text.trim_ascii())
+            }
+        }
+    })
+}
+
+/// An ASCII DXF starts with the group-code pair `0` / `SECTION`, optionally after `999`
+/// comment pairs and a UTF-8 BOM. Lines end in LF, CRLF or a bare CR.
+pub(crate) fn looks_like_ascii_dxf(content: &[u8]) -> bool {
+    let head = &content[..content.len().min(DXF_SNIFF_BYTES)];
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let mut lines = ascii_dxf_lines(head);
+    loop {
+        let (Some(code), Some(value)) = (lines.next(), lines.next()) else {
+            return false;
+        };
+        match code {
+            b"999" => {}
+            b"0" => return value == b"SECTION",
+            _ => return false,
+        }
+    }
+}
+
+/// The record split of an IGES file: on line endings or, when the file has none at all,
+/// every 80 bytes.
+pub(crate) fn iges_is_fixed_length(content: &[u8]) -> bool {
+    !trim_iges_tail(content).iter().any(iges_is_break)
+}
+
+fn iges_is_break(byte: &u8) -> bool {
+    *byte == b'\n' || *byte == b'\r'
+}
+
+/// Drops the trailing whitespace and the single trailing `0x1A` (DOS end-of-file) that older
+/// IGES writers append, so the sniffer and the extractor agree on where the last record ends.
+pub(crate) fn trim_iges_tail(content: &[u8]) -> &[u8] {
+    let trimmed = content.trim_ascii_end();
+    let trimmed = trimmed.strip_suffix(&[0x1A]).unwrap_or(trimmed);
+    trimmed.trim_ascii_end()
+}
+
+/// The section letter and sequence number of one IGES record, or `None` when the record is not
+/// 80-column printable text with a numeric sequence field.
+fn iges_record_section(record: &[u8]) -> Option<(u8, u32)> {
+    if record.len() <= IGES_SECTION_COLUMN + 1
+        || record.len() > IGES_RECORD_BYTES
+        || !record[..IGES_SECTION_COLUMN]
+            .iter()
+            .all(|byte| (0x20..0x7F).contains(byte))
+    {
+        return None;
+    }
+    let sequence = record[IGES_SECTION_COLUMN + 1..].trim_ascii();
+    if sequence.is_empty() || !sequence.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let sequence = std::str::from_utf8(sequence).ok()?.parse().ok()?;
+    Some((record[IGES_SECTION_COLUMN], sequence))
+}
+
+fn iges_first_record(content: &[u8]) -> Option<&[u8]> {
+    if iges_is_fixed_length(content) {
+        content.get(..IGES_RECORD_BYTES)
+    } else {
+        content.split(iges_is_break).next()
+    }
+}
+
+/// An IGES file is 80-column text whose records end in a section letter in column 73 and a
+/// sequence number: the first record is `S` number 1 and the last is the `T` terminate record.
+/// Records are split on line endings or, when the file has none, every 80 bytes.
+pub(crate) fn looks_like_iges(content: &[u8]) -> bool {
+    if iges_first_record(content).and_then(iges_record_section) != Some((b'S', 1)) {
+        return false;
+    }
+    let trimmed = trim_iges_tail(content);
+    let last = if iges_is_fixed_length(content) {
+        if !trimmed.len().is_multiple_of(IGES_RECORD_BYTES) {
+            return false;
+        }
+        trimmed.get(trimmed.len().saturating_sub(IGES_RECORD_BYTES)..)
+    } else {
+        trimmed.rsplit(iges_is_break).next()
+    };
+    last.is_some_and(|record| record.len() > IGES_SECTION_COLUMN && record[IGES_SECTION_COLUMN] == b'T')
+}
+
+/// The lenient IGES check the extractor applies to input already typed as IGES: only a first
+/// record with `S` in column 73. Damage elsewhere (a missing terminate record, a partial last
+/// record, stray non-ASCII bytes) is left for the extractor to report as warnings.
+#[cfg(feature = "office")]
+pub(crate) fn has_iges_start_record(content: &[u8]) -> bool {
+    let first = if iges_is_fixed_length(content) {
+        &content[..content.len().min(IGES_RECORD_BYTES)]
+    } else {
+        content.split(iges_is_break).next().unwrap_or_default()
+    };
+    first.len() > IGES_SECTION_COLUMN && first[IGES_SECTION_COLUMN] == b'S'
+}
+
+/// The IGES check for a truncated head, which holds no `T` terminate record: the first record
+/// is `S` number 1 and the next complete records name sections in the order S, G, D, P with
+/// consecutive sequence numbers within each section. A global (`G`) record must appear among
+/// them, so a run of prose lines that all carry an `S` in column 73 is not enough.
+pub(crate) fn looks_like_iges_head(content: &[u8]) -> bool {
+    let records: Vec<&[u8]> = if iges_is_fixed_length(content) {
+        content
+            .as_chunks::<IGES_RECORD_BYTES>()
+            .0
+            .iter()
+            .take(IGES_HEAD_RECORDS)
+            .map(|record| &record[..])
+            .collect()
+    } else {
+        let mut parts: Vec<&[u8]> = content.split(iges_is_break).collect();
+        parts.pop();
+        parts
+            .into_iter()
+            .enumerate()
+            .filter(|(index, record)| *index == 0 || !record.is_empty())
+            .map(|(_, record)| record)
+            .take(IGES_HEAD_RECORDS)
+            .collect()
+    };
+    if records.len() < IGES_HEAD_MIN_RECORDS {
+        return false;
+    }
+    let mut previous: Option<(u8, u32)> = None;
+    let mut saw_global = false;
+    for record in records {
+        let Some((letter, sequence)) = iges_record_section(record) else {
+            return false;
+        };
+        let Some(rank) = b"SGDP".iter().position(|section| *section == letter) else {
+            return false;
+        };
+        let valid = match previous {
+            None => (letter, sequence) == (b'S', 1),
+            Some((last_letter, last_sequence)) if last_letter == letter => sequence == last_sequence + 1,
+            Some((last_letter, _)) => {
+                let last_rank = b"SGDP".iter().position(|section| *section == last_letter);
+                last_rank.is_some_and(|last_rank| rank > last_rank) && sequence == 1
+            }
+        };
+        if !valid {
+            return false;
+        }
+        saw_global |= letter == b'G';
+        previous = Some((letter, sequence));
+    }
+    saw_global
+}
+
+/// An ISO 10303-21 exchange file (STEP, IFC) starts with `ISO-10303-21;`, optionally after a
+/// UTF-8 BOM, whitespace and `/* */` comments. An IFC file names an `IFC*` schema in `FILE_SCHEMA`.
+/// Returns `None` for anything else, and the STEP type when no schema is named.
+pub(crate) fn sniff_step_family(content: &[u8]) -> Option<&'static str> {
+    let head = &content[..content.len().min(STEP_SNIFF_BYTES)];
+    let mut rest = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head).trim_ascii_start();
+    while let Some(after) = rest.strip_prefix(b"/*") {
+        let end = after.windows(2).position(|pair| pair == b"*/")?;
+        rest = after[end + 2..].trim_ascii_start();
+    }
+    if !rest.starts_with(STEP_MAGIC) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(rest).to_ascii_uppercase();
+    // FILE_SCHEMA belongs to the HEADER section, which ends at the first ENDSEC.
+    let text = &text[..text.find("ENDSEC").unwrap_or(text.len())];
+    let Some(schema) = text.find("FILE_SCHEMA").map(|at| &text[at..]) else {
+        return Some(STEP_MIME_TYPE);
+    };
+    let schema = &schema[..schema.find(';').unwrap_or(schema.len())];
+    Some(if schema.contains("'IFC") {
+        IFC_MIME_TYPE
+    } else {
+        STEP_MIME_TYPE
+    })
+}
+
 fn detect_mime_type_from_bytes_with_inspection(
     content: &[u8],
     package_inspection: PackageInspection,
@@ -1437,6 +1796,11 @@ fn detect_mime_type_from_bytes_with_inspection(
     }
     if content.starts_with(J2C_CODESTREAM_MAGIC) {
         return Ok("image/j2c".to_string());
+    }
+
+    // Before `infer`: the free-text first record of an IGES file may start with a magic such as `BM`.
+    if looks_like_iges(content) {
+        return Ok(IGES_MIME_TYPE.to_string());
     }
 
     if let Some(kind) = infer::get(content) {
@@ -1475,6 +1839,25 @@ fn detect_mime_type_from_bytes_with_inspection(
 
     if content.len() >= 4 && content[..4] == [0x21, 0x42, 0x44, 0x4E] {
         return Ok(PST_MIME_TYPE.to_string());
+    }
+
+    // File code 9994 (big-endian) plus version 1000 (little-endian) at byte 28 and a full
+    // 100-byte header. The `.shx` index shares this header but its first word is an offset, not record number 1,
+    // so the first record header is checked too.
+    if content.len() >= 100
+        && content[..4] == [0x00, 0x00, 0x27, 0x0A]
+        && content[28..32] == [0xE8, 0x03, 0x00, 0x00]
+        && (content.len() < 104 || content[100..104] == [0x00, 0x00, 0x00, 0x01])
+    {
+        return Ok(SHP_MIME_TYPE.to_string());
+    }
+
+    if looks_like_ascii_dxf(content) || content.starts_with(BINARY_DXF_SENTINEL) {
+        return Ok(DXF_MIME_TYPE.to_string());
+    }
+
+    if let Some(step_family) = sniff_step_family(content) {
+        return Ok(step_family.to_string());
     }
 
     // WordPerfect (Windows/DOS variants): magic bytes `\xffWPC`. The Mac
@@ -1526,9 +1909,59 @@ fn detect_mime_type_from_bytes_with_inspection(
         return Ok(PLAIN_TEXT_MIME_TYPE.to_string());
     }
 
+    // The bytes are not valid UTF-8, but a legacy single-byte encoding (Windows-1252,
+    // ISO-8859-1) can still be text our extractors read -- e.g. the CSV extractor's own
+    // `encoding_rs`/`chardetng` decoding (xberg-io/xberg#1625). Detecting that encoding
+    // here would duplicate that decoder, so this only asks whether the raw bytes are
+    // plausibly text at all, via the byte-value distribution a real single-byte-encoded
+    // document has. ~keep
+    if looks_like_legacy_encoded_text(content) {
+        return Ok(PLAIN_TEXT_MIME_TYPE.to_string());
+    }
+
     Err(XbergError::UnsupportedFormat(
         "Could not determine MIME type from bytes".to_string(),
     ))
+}
+
+/// Minimum fraction of `content` bytes that must fall in [`is_legacy_text_byte`]'s range for
+/// non-UTF-8 `content` to be accepted as legacy-encoded plain text (#1625).
+///
+/// Genuine prose in a single-byte Western encoding is close to 100% printable ASCII plus a
+/// small fraction of accented high bytes; unrelated binary formats mix in enough control and
+/// otherwise-unmapped bytes to fall well short of this even though single-byte encodings like
+/// Windows-1252 map every byte value and so "decode" without error either way.
+const LEGACY_TEXT_PRINTABLE_BYTE_RATIO: f64 = 0.95;
+
+/// The five byte values in `0x80..=0x9F` that Windows-1252 leaves undefined. Every other byte in
+/// that range maps to a printable character -- including the curly quotes, en/em dashes and
+/// ellipsis that Word and Excel emit, which are the most common marker that a file is CP1252 and
+/// not ISO-8859-1. Treating the whole range as non-text rejected a 38-byte CP1252 sentence
+/// containing one pair of curly quotes, because two bytes out of 38 already exceed
+/// [`LEGACY_TEXT_PRINTABLE_BYTE_RATIO`]. ~keep
+const WINDOWS_1252_UNDEFINED_BYTES: [u8; 5] = [0x81, 0x8D, 0x8F, 0x90, 0x9D];
+
+/// Whether `byte` is one that a legacy single-byte text encoding (Windows-1252, ISO-8859-1) maps
+/// to a printable character, or is common whitespace.
+fn is_legacy_text_byte(byte: u8) -> bool {
+    match byte {
+        0x09 | 0x0A | 0x0D | 0x20..=0x7E | 0xA0..=0xFF => true,
+        0x80..=0x9F => !WINDOWS_1252_UNDEFINED_BYTES.contains(&byte),
+        _ => false,
+    }
+}
+
+/// Heuristic check for legacy-encoded (non-UTF-8) plain text, used only after the UTF-8 fast
+/// path above has already failed. A NUL byte rules out text outright; otherwise the content is
+/// accepted when at least [`LEGACY_TEXT_PRINTABLE_BYTE_RATIO`] of its bytes are printable
+/// (see [`is_legacy_text_byte`]).
+fn looks_like_legacy_encoded_text(content: &[u8]) -> bool {
+    if content.is_empty() || content.contains(&0) {
+        return false;
+    }
+
+    let printable_count = content.iter().filter(|&&byte| is_legacy_text_byte(byte)).count();
+    (printable_count as f64 / content.len() as f64) >= LEGACY_TEXT_PRINTABLE_BYTE_RATIO
 }
 
 fn is_geojson(value: &serde_json::Value) -> bool {
@@ -1647,12 +2080,55 @@ fn detect_office_format_from_archive<R: Read + Seek>(archive: &mut zip::ZipArchi
     if has(archive, "Index/Presentation.iwa")
         || archive
             .file_names()
-            .any(|n| n.starts_with("Index/Slide-") || n.starts_with("Index/Slide_"))
+            .any(|name| name.is_ok_and(|name| name.starts_with("Index/Slide-") || name.starts_with("Index/Slide_")))
     {
         return Some(IWORK_KEYNOTE_MIME_TYPE);
     }
     if has(archive, "Index/Document.iwa") {
         return Some(IWORK_PAGES_MIME_TYPE);
+    }
+    // Last, so an office package that happens to carry a stray `.kml` keeps its own type.
+    // A bare ZIP is only a KMZ when every root-level entry is a `.kml` document (the KMZ
+    // extractor's main document is a root `.kml`; overlays and icons live in directories).
+    // A root `.kml` beside other root files is an ordinary archive and keeps its listing;
+    // the `.kmz` extension still selects the KMZ type directly.
+    #[cfg(all(feature = "xml", feature = "archives"))]
+    {
+        let mut root_kml = false;
+        let mut root_other = false;
+        for name in archive.file_names().filter_map(|name| name.ok()) {
+            if name.ends_with('/') || name.contains('/') || name.contains('\\') {
+                continue;
+            }
+            if name.to_ascii_lowercase().ends_with(".kml") {
+                root_kml = true;
+            } else {
+                root_other = true;
+            }
+        }
+        if root_kml && !root_other {
+            return Some(KMZ_MIME_TYPE);
+        }
+    }
+    // A shapefile bundle carries a root-level `.shp` and a same-named `.dbf`.
+    #[cfg(feature = "office")]
+    {
+        let root_stems = |extension: &str| -> Vec<String> {
+            archive
+                .file_names()
+                .filter_map(|name| name.ok())
+                .filter(|name| !name.contains('/') && !name.contains('\\'))
+                .filter_map(|name| {
+                    name.rsplit_once('.')
+                        .filter(|(_, found)| found.eq_ignore_ascii_case(extension))
+                        .map(|(stem, _)| stem.to_ascii_lowercase())
+                })
+                .collect()
+        };
+        let dbf_stems = root_stems("dbf");
+        if root_stems("shp").iter().any(|stem| dbf_stems.contains(stem)) {
+            return Some(SHAPEFILE_ZIP_MIME_TYPE);
+        }
     }
     None
 }
@@ -1711,7 +2187,7 @@ fn detect_ooxml_content_type<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -
     let mut content_types_index = None;
     for index in 0..archive.len() {
         let entry = archive.by_index(index).ok()?;
-        if entry.name() == CONTENT_TYPES_PATH && content_types_index.replace(index).is_some() {
+        if entry.name().ok()?.as_ref() == CONTENT_TYPES_PATH && content_types_index.replace(index).is_some() {
             return None;
         }
     }
@@ -1818,7 +2294,8 @@ fn detect_zip_mimetype_entry<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -
 
     let mut mimetype_index = None;
     for index in 0..archive.len() {
-        if archive.by_index(index).ok()?.name() == "mimetype" && mimetype_index.replace(index).is_some() {
+        if archive.by_index(index).ok()?.name().ok()?.as_ref() == "mimetype" && mimetype_index.replace(index).is_some()
+        {
             return None;
         }
     }
@@ -2069,11 +2546,11 @@ mod tests {
     use std::fs::File;
     use std::io::{Cursor, Write};
     use tempfile::tempdir;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = FileOptions::<'_, ()>::default().compression_method(zip::CompressionMethod::Stored);
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for (name, content) in entries {
             archive.start_file(*name, options).unwrap();
             archive.write_all(content).unwrap();
@@ -2351,6 +2828,687 @@ mod tests {
 
     #[cfg(all(feature = "xml", feature = "tokio-runtime", not(target_arch = "wasm32")))]
     #[tokio::test]
+    async fn should_route_gpx_through_the_gpx_extractor() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
+  <wpt lat="52.52" lon="13.405"><name>Berlin</name></wpt>
+</gpx>"#;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("route.gpx");
+        std::fs::write(&path, content).unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: false,
+            ..Default::default()
+        };
+
+        let result = crate::core::extractor::extract_file(&path, None, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(result.mime_type, GPX_MIME_TYPE);
+        assert!(result.content.contains("Berlin"), "{}", result.content);
+        assert!(result.content.contains("52.520000"), "{}", result.content);
+    }
+
+    #[cfg(all(
+        feature = "xml",
+        feature = "archives",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn should_route_kmz_through_the_kmz_extractor() {
+        let kml = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><name>Berlin</name></Placemark></kml>"#;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("places.kmz");
+        std::fs::write(&path, build_zip(&[("doc.kml", kml.as_bytes())])).unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: false,
+            ..Default::default()
+        };
+
+        let result = crate::core::extractor::extract_file(&path, None, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(result.mime_type, KMZ_MIME_TYPE);
+        assert!(result.content.contains("Berlin"), "{}", result.content);
+    }
+
+    #[test]
+    #[cfg(all(feature = "xml", feature = "archives"))]
+    fn should_detect_kmz_from_its_doc_kml_entry_only() {
+        let kmz = build_zip(&[("doc.kml", b"<kml/>")]);
+        assert_eq!(detect_mime_type_from_bytes(&kmz).unwrap(), KMZ_MIME_TYPE);
+
+        let plain = build_zip(&[("notes/doc.kml", b"<kml/>")]);
+        assert_eq!(detect_mime_type_from_bytes(&plain).unwrap(), ZIP_MIME_TYPE);
+    }
+
+    #[test]
+    #[cfg(all(feature = "xml", feature = "archives"))]
+    fn should_detect_kmz_whose_main_document_is_not_named_doc_kml() {
+        let kmz = build_zip(&[("Tour.KML", b"<kml/>"), ("images/a.png", b"png")]);
+        assert_eq!(detect_mime_type_from_bytes(&kmz).unwrap(), KMZ_MIME_TYPE);
+    }
+
+    #[test]
+    #[cfg(all(feature = "xml", feature = "archives"))]
+    fn should_keep_a_zip_with_a_root_kml_and_other_root_files_as_a_zip() {
+        let archive = build_zip(&[
+            ("route.kml", b"<kml/>"),
+            ("notes.txt", b"Meeting notes"),
+            ("data.csv", b"id,item\n1,ladder\n"),
+        ]);
+        assert_eq!(detect_mime_type_from_bytes(&archive).unwrap(), ZIP_MIME_TYPE);
+    }
+
+    #[test]
+    #[cfg(all(feature = "xml", feature = "archives"))]
+    fn should_detect_kmz_with_a_root_kml_and_nested_resources_only() {
+        let kmz = build_zip(&[("doc.kml", b"<kml/>"), ("files/icon.png", b"png")]);
+        assert_eq!(detect_mime_type_from_bytes(&kmz).unwrap(), KMZ_MIME_TYPE);
+    }
+
+    #[test]
+    #[cfg(all(feature = "xml", feature = "archives"))]
+    fn should_keep_the_office_type_of_a_package_with_a_stray_doc_kml() {
+        let docx = build_zip(&[("word/document.xml", b"<w:document/>"), ("doc.kml", b"<kml/>")]);
+        assert_eq!(detect_mime_type_from_bytes(&docx).unwrap(), DOCX_MIME_TYPE);
+    }
+
+    #[test]
+    fn should_detect_gpx_from_the_root_namespace() {
+        let gpx11 = br#"<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="1" lon="2"/></gpx>"#;
+        assert_eq!(detect_mime_type_from_bytes(gpx11).unwrap(), GPX_MIME_TYPE);
+        let gpx10 = br#"<?xml version="1.0"?><gpx version="1.0" xmlns="http://www.topografix.com/GPX/1/0"/>"#;
+        assert_eq!(detect_mime_type_from_bytes(gpx10).unwrap(), GPX_MIME_TYPE);
+        let decoy = br#"<?xml version="1.0"?><gpx xmlns="http://example.com/other"/>"#;
+        assert_ne!(detect_mime_type_from_bytes(decoy).unwrap(), GPX_MIME_TYPE);
+    }
+
+    #[test]
+    fn should_detect_gml_from_the_root_namespace() {
+        for gml in [
+            r#"<?xml version="1.0"?><gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml"/>"#,
+            r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" gml:id="a"/>"#,
+            r#"<?xml version="1.0"?><Point xmlns="http://www.opengis.net/gml"/>"#,
+            r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" xmlns:gml="http://www.opengis.net/gml"/>"#,
+        ] {
+            assert_eq!(
+                detect_mime_type_from_bytes(gml.as_bytes()).unwrap(),
+                GML_MIME_TYPE,
+                "{gml}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_not_route_other_xml_to_gml() {
+        for xml in [
+            r#"<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"/>"#,
+            r#"<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Placemark/></kml>"#,
+            r#"<?xml version="1.0"?><xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:gml="http://www.opengis.net/gml"/>"#,
+            r#"<?xml version="1.0"?><root xmlns="http://example.com/other"><gml:Point xmlns:gml="http://www.opengis.net/gml"/></root>"#,
+            r#"<?xml version="1.0"?><gml:Point xmlns:gml="http://example.com/not-gml"/>"#,
+        ] {
+            assert_ne!(
+                detect_mime_type_from_bytes(xml.as_bytes()).unwrap(),
+                GML_MIME_TYPE,
+                "{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_map_the_gml_extension() {
+        assert_eq!(EXT_TO_MIME.get("gml"), Some(&GML_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(GML_MIME_TYPE));
+    }
+
+    #[cfg(all(feature = "xml", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn should_route_gml_through_the_gml_extractor() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("roads.gml");
+        std::fs::write(
+            &path,
+            r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml" xmlns:a="urn:a"><gml:featureMember><a:Road><a:label>Elm Street</a:label></a:Road></gml:featureMember></gml:FeatureCollection>"#,
+        )
+        .unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: false,
+            ..Default::default()
+        };
+
+        let result = crate::core::extractor::extract_file(&path, None, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(result.mime_type, GML_MIME_TYPE);
+        assert!(result.content.contains("Elm Street"), "{}", result.content);
+    }
+
+    const IFC_SAMPLE: &str = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition'),'2;1');\nFILE_NAME('a.ifc','2026-01-01T00:00:00',('Ada'),('Org'),'pp','sys','auth');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+    const STEP_SAMPLE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn should_detect_ifc_and_step_by_their_part_21_header() {
+        assert_eq!(
+            detect_mime_type_from_bytes(IFC_SAMPLE.as_bytes()).unwrap(),
+            IFC_MIME_TYPE
+        );
+        assert_eq!(
+            detect_mime_type_from_bytes(STEP_SAMPLE.as_bytes()).unwrap(),
+            STEP_MIME_TYPE
+        );
+        let ifc2x3 = "/* exported */\n  ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('ifc2x3'));\nENDSEC;\n";
+        assert_eq!(detect_mime_type_from_bytes(ifc2x3.as_bytes()).unwrap(), IFC_MIME_TYPE);
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(IFC_SAMPLE.as_bytes());
+        assert_eq!(detect_mime_type_from_bytes(&with_bom).unwrap(), IFC_MIME_TYPE);
+        assert_eq!(
+            detect_mime_type_from_bytes(b"ISO-10303-21;\nHEADER;\n").unwrap(),
+            STEP_MIME_TYPE
+        );
+    }
+
+    #[test]
+    fn should_find_the_ifc_schema_past_a_long_header() {
+        let padding = "/* ".to_string() + &"x".repeat(8000) + " */\n";
+        let ifc = format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('{padding}'),'2;1');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
+        );
+        assert!(ifc.find("FILE_SCHEMA").unwrap() > 4096);
+        assert_eq!(sniff_step_family(ifc.as_bytes()), Some(IFC_MIME_TYPE));
+        let data_schema = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=X('FILE_SCHEMA(('IFC4'))');\n";
+        assert_eq!(sniff_step_family(data_schema.as_bytes()), Some(STEP_MIME_TYPE));
+    }
+
+    #[test]
+    fn should_not_detect_step_without_the_magic_start() {
+        for text in [
+            "HEADER;\nFILE_SCHEMA(('IFC4'));\n",
+            "see ISO-10303-21; in the text",
+            "/* unterminated ISO-10303-21;",
+            "ISO-10303-2;",
+        ] {
+            assert_eq!(sniff_step_family(text.as_bytes()), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn should_map_the_ifc_and_step_extensions() {
+        assert_eq!(EXT_TO_MIME.get("ifc"), Some(&IFC_MIME_TYPE));
+        assert_eq!(EXT_TO_MIME.get("stp"), Some(&STEP_MIME_TYPE));
+        assert_eq!(EXT_TO_MIME.get("step"), Some(&STEP_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(IFC_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(STEP_MIME_TYPE));
+    }
+
+    #[cfg(all(feature = "office", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn should_route_ifc_and_step_through_the_ifc_extractor() {
+        let directory = tempdir().unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: false,
+            ..Default::default()
+        };
+        for (name, content, expected) in [
+            ("model.ifc", IFC_SAMPLE, IFC_MIME_TYPE),
+            ("part.stp", STEP_SAMPLE, STEP_MIME_TYPE),
+            ("part.step", STEP_SAMPLE, STEP_MIME_TYPE),
+        ] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            let result = crate::core::extractor::extract_file(&path, None, &config)
+                .await
+                .unwrap();
+            assert_eq!(result.mime_type, expected, "{name}");
+        }
+    }
+
+    #[cfg(all(feature = "office", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    fn empty_dbf() -> Vec<u8> {
+        let mut dbf = vec![0u8; 33];
+        dbf[0] = 0x03;
+        dbf[8..10].copy_from_slice(&33u16.to_le_bytes());
+        dbf[10..12].copy_from_slice(&1u16.to_le_bytes());
+        dbf[32] = 0x0D;
+        dbf
+    }
+
+    fn minimal_shp_header() -> Vec<u8> {
+        let mut header = vec![0_u8; 100];
+        header[..4].copy_from_slice(&[0x00, 0x00, 0x27, 0x0A]);
+        header[24..28].copy_from_slice(&50_u32.to_be_bytes());
+        header[28..32].copy_from_slice(&1000_u32.to_le_bytes());
+        header[32..36].copy_from_slice(&1_i32.to_le_bytes());
+        header
+    }
+
+    #[test]
+    fn should_detect_shp_from_its_file_code_and_version() {
+        assert_eq!(
+            detect_mime_type_from_bytes(&minimal_shp_header()).unwrap(),
+            SHP_MIME_TYPE
+        );
+
+        let mut wrong_version = minimal_shp_header();
+        wrong_version[28] = 0;
+        assert_ne!(
+            detect_mime_type_from_bytes(&wrong_version).ok().as_deref(),
+            Some(SHP_MIME_TYPE)
+        );
+
+        let truncated = &minimal_shp_header()[..60];
+        assert_ne!(
+            detect_mime_type_from_bytes(truncated).ok().as_deref(),
+            Some(SHP_MIME_TYPE)
+        );
+    }
+
+    #[test]
+    fn should_not_type_a_shx_index_as_a_shp() {
+        let mut shx = minimal_shp_header();
+        shx.extend_from_slice(&50_u32.to_be_bytes());
+        shx.extend_from_slice(&10_u32.to_be_bytes());
+        assert_ne!(detect_mime_type_from_bytes(&shx).ok().as_deref(), Some(SHP_MIME_TYPE));
+    }
+
+    #[test]
+    #[cfg(feature = "office")]
+    fn should_detect_a_shapefile_bundle_from_a_root_shp_and_matching_dbf() {
+        let bundle = build_zip(&[("Roads.SHP", b"shp"), ("roads.dbf", b"dbf"), ("roads.shx", b"shx")]);
+        assert_eq!(detect_mime_type_from_bytes(&bundle).unwrap(), SHAPEFILE_ZIP_MIME_TYPE);
+
+        let no_dbf = build_zip(&[("roads.shp", b"shp")]);
+        assert_eq!(detect_mime_type_from_bytes(&no_dbf).unwrap(), ZIP_MIME_TYPE);
+        let other_stem = build_zip(&[("roads.shp", b"shp"), ("rivers.dbf", b"dbf")]);
+        assert_eq!(detect_mime_type_from_bytes(&other_stem).unwrap(), ZIP_MIME_TYPE);
+        let nested = build_zip(&[("data/roads.shp", b"shp"), ("data/roads.dbf", b"dbf")]);
+        assert_eq!(detect_mime_type_from_bytes(&nested).unwrap(), ZIP_MIME_TYPE);
+    }
+
+    #[test]
+    fn should_map_shp_and_shz_extensions() {
+        assert_eq!(EXT_TO_MIME.get("shp"), Some(&SHP_MIME_TYPE));
+        assert_eq!(EXT_TO_MIME.get("shz"), Some(&SHAPEFILE_ZIP_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(SHP_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(SHAPEFILE_ZIP_MIME_TYPE));
+    }
+
+    #[cfg(all(feature = "office", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn should_route_shp_and_zipped_shapefiles_through_the_shapefile_extractors() {
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: false,
+            ..Default::default()
+        };
+        let directory = tempdir().unwrap();
+
+        let shp_path = directory.path().join("points.shp");
+        std::fs::write(&shp_path, minimal_shp_header()).unwrap();
+        let result = crate::core::extractor::extract_file(&shp_path, None, &config)
+            .await
+            .unwrap();
+        assert_eq!(result.mime_type, SHP_MIME_TYPE);
+        assert!(result.content.contains("Point"), "{}", result.content);
+
+        let shz_path = directory.path().join("points.shz");
+        std::fs::write(
+            &shz_path,
+            build_zip(&[("points.shp", &minimal_shp_header()), ("points.dbf", &empty_dbf())]),
+        )
+        .unwrap();
+        let result = crate::core::extractor::extract_file(&shz_path, None, &config)
+            .await
+            .unwrap();
+        assert_eq!(result.mime_type, SHAPEFILE_ZIP_MIME_TYPE);
+        assert!(result.content.contains("Point"), "{}", result.content);
+    }
+
+    #[test]
+    fn should_detect_ascii_dxf_by_its_section_start_in_every_line_ending() {
+        for text in [
+            "0\nSECTION\n2\nHEADER\n",
+            "0\r\nSECTION\r\n2\r\nHEADER\r\n",
+            "0\rSECTION\r2\rHEADER\r",
+            "  0\n  SECTION\n",
+            "999\nwritten by a test\n0\nSECTION\n",
+        ] {
+            assert_eq!(
+                detect_mime_type_from_bytes(text.as_bytes()).unwrap(),
+                DXF_MIME_TYPE,
+                "{text:?}"
+            );
+        }
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(b"0\nSECTION\n");
+        assert_eq!(detect_mime_type_from_bytes(&with_bom).unwrap(), DXF_MIME_TYPE);
+
+        for text in ["0\nHELLO\n", "SECTION\n0\n", "0\n", "2\nSECTION\n", "hello world\n"] {
+            assert_ne!(
+                detect_mime_type_from_bytes(text.as_bytes()).ok().as_deref(),
+                Some(DXF_MIME_TYPE),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_detect_binary_dxf_by_its_sentinel() {
+        let mut binary = BINARY_DXF_SENTINEL.to_vec();
+        binary.extend_from_slice(&[0, 0, b'S', b'E', b'C', b'T', b'I', b'O', b'N', 0]);
+        assert_eq!(detect_mime_type_from_bytes(&binary).unwrap(), DXF_MIME_TYPE);
+        assert_ne!(
+            detect_mime_type_from_bytes(b"AutoCAD Binary DXF").ok().as_deref(),
+            Some(DXF_MIME_TYPE)
+        );
+    }
+
+    fn iges_record(payload: &str, section: char, sequence: u32) -> String {
+        format!("{payload:<72}{section}{sequence:>7}")
+    }
+
+    fn iges_sample() -> Vec<String> {
+        vec![
+            iges_record("a drawing", 'S', 1),
+            iges_record("1H,,1H;,4HPART;", 'G', 1),
+            iges_record("S0000001G0000001D0000000P0000000", 'T', 1),
+        ]
+    }
+
+    #[test]
+    fn should_detect_iges_by_its_section_column_in_every_line_ending() {
+        let records = iges_sample();
+        for newline in ["\n", "\r\n", "\r", ""] {
+            let text = records.join(newline);
+            assert_eq!(
+                detect_mime_type_from_bytes(text.as_bytes()).unwrap(),
+                IGES_MIME_TYPE,
+                "{newline:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_not_detect_iges_without_both_ends() {
+        let records = iges_sample();
+        let no_terminate = records[..2].join("\n");
+        let no_start = records[1..].join("\n");
+        let wrong_sequence = format!("{}\n{}", iges_record("a drawing", 'S', 7), records[2]);
+        let short_line = format!("S\n{}", records[2]);
+        for text in [
+            no_terminate,
+            no_start,
+            wrong_sequence,
+            short_line,
+            "hello world\n".to_string(),
+        ] {
+            assert_ne!(
+                detect_mime_type_from_bytes(text.as_bytes()).ok().as_deref(),
+                Some(IGES_MIME_TYPE),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// An IGES file of `pairs` directory pairs and as many parameter records, large enough to
+    /// pass the sniff window, with the given free-text first start record.
+    fn iges_large(first: &str, pairs: u32) -> Vec<String> {
+        let mut records = vec![iges_record(first, 'S', 1), iges_record("1H,,1H;,4HPART;", 'G', 1)];
+        records.extend((1..=pairs * 2).map(|sequence| iges_record("     110       1", 'D', sequence)));
+        records.extend((1..=pairs).map(|sequence| iges_record("110,0.0,0.0,0.0,1.0,1.0,0.0;", 'P', sequence)));
+        records.push(iges_record(
+            &format!("S0000001G0000001D{:07}P{:07}", pairs * 2, pairs),
+            'T',
+            1,
+        ));
+        records
+    }
+
+    #[test]
+    fn should_detect_iges_whose_first_record_starts_with_another_magic() {
+        let records = {
+            let mut records = iges_sample();
+            records[0] = iges_record("BM part", 'S', 1);
+            records
+        };
+        let content = records.join("\n");
+        assert_eq!(
+            infer::get(content.as_bytes()).map(|kind| kind.mime_type()),
+            Some("image/bmp")
+        );
+        assert_eq!(detect_mime_type_from_bytes(content.as_bytes()).unwrap(), IGES_MIME_TYPE);
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("part.bin");
+        std::fs::write(&path, &content).unwrap();
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(
+            detect_or_validate_file(
+                &path,
+                &mut file,
+                None,
+                crate::core::config::MimeDetectionPolicy::ContentOnly
+            )
+            .unwrap(),
+            IGES_MIME_TYPE
+        );
+    }
+
+    #[test]
+    fn should_detect_a_large_iges_file_from_its_truncated_head_without_an_extension() {
+        for newline in ["\n", "\r\n", ""] {
+            let content = iges_large("BM part", 40).join(newline);
+            assert!(content.len() > MIME_SNIFF_LENGTH * 2, "{newline:?}");
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("model");
+            std::fs::write(&path, &content).unwrap();
+
+            let mut file = File::open(&path).unwrap();
+            assert_eq!(
+                detect_mime_type_from_file_content(&mut file, PackageInspection::FullArchive).as_deref(),
+                Some(IGES_MIME_TYPE),
+                "{newline:?}"
+            );
+            let mut file = File::open(&path).unwrap();
+            assert_eq!(
+                detect_or_validate_file(
+                    &path,
+                    &mut file,
+                    None,
+                    crate::core::config::MimeDetectionPolicy::ContentOnly
+                )
+                .unwrap(),
+                IGES_MIME_TYPE,
+                "{newline:?}"
+            );
+            assert_eq!(detect_mime_type_from_bytes(content.as_bytes()).unwrap(), IGES_MIME_TYPE);
+        }
+    }
+
+    #[test]
+    fn should_not_take_prose_with_an_s_in_column_73_for_an_iges_head() {
+        let prose = |index: u32| {
+            format!(
+                "{:<72}",
+                format!("Line {index} of ordinary prose that fills the record")
+            )
+        };
+        let all_start: Vec<String> = (1..=60).map(|index| format!("{}S{index:>7}", prose(index))).collect();
+        let only_first: Vec<String> = (1..=60)
+            .map(|index| {
+                if index == 1 {
+                    format!("{}S{index:>7}", prose(index))
+                } else {
+                    prose(index)
+                }
+            })
+            .collect();
+        let mut gap = iges_large("a drawing", 40);
+        gap[3] = iges_record("     110       1", 'D', 9);
+        let mut out_of_order = iges_large("a drawing", 40);
+        out_of_order.swap(1, 2);
+        let mut no_global = iges_large("a drawing", 40);
+        no_global.remove(1);
+        for (name, records) in [
+            ("all start", all_start),
+            ("only first", only_first),
+            ("sequence gap", gap),
+            ("out of order", out_of_order),
+            ("no global", no_global),
+        ] {
+            let content = records.join("\n");
+            assert!(content.len() > MIME_SNIFF_LENGTH, "{name}");
+            assert!(!looks_like_iges_head(content.as_bytes()), "{name}");
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("notes");
+            std::fs::write(&path, &content).unwrap();
+            let mut file = File::open(&path).unwrap();
+            assert_ne!(
+                detect_mime_type_from_file_content(&mut file, PackageInspection::FullArchive).as_deref(),
+                Some(IGES_MIME_TYPE),
+                "{name}"
+            );
+        }
+        assert!(!looks_like_iges_head(b""));
+        assert!(!looks_like_iges_head(
+            b"hello world\nhello world\nhello world\nhello world\n"
+        ));
+    }
+
+    #[test]
+    fn should_accept_an_iges_head_cut_inside_a_record() {
+        let content = iges_large("a drawing", 40).join("\n");
+        assert!(looks_like_iges_head(&content.as_bytes()[..MIME_SNIFF_LENGTH]));
+        assert!(!looks_like_iges_head(&content.as_bytes()[..3 * 81]));
+    }
+
+    #[test]
+    fn should_detect_iges_with_a_dos_end_of_file_byte_in_every_layout() {
+        let records = iges_sample();
+        for (newline, tail) in [
+            ("\n", "\n\x1a"),
+            ("\r\n", "\r\n\x1a"),
+            ("", "\x1a"),
+            ("", "\n"),
+            ("\n", "\x1a"),
+            ("\n", "\n\x1a\n"),
+            ("\r\n", "\r\n\x1a\r\n"),
+        ] {
+            let text = format!("{}{tail}", records.join(newline));
+            assert_eq!(
+                detect_mime_type_from_bytes(text.as_bytes()).unwrap(),
+                IGES_MIME_TYPE,
+                "{newline:?} {tail:?}"
+            );
+        }
+        assert_eq!(trim_iges_tail(b"abc \n\x1a \r\n"), b"abc");
+        assert_eq!(trim_iges_tail(b"abc\x1a\x1a"), b"abc\x1a");
+    }
+
+    #[test]
+    fn should_reject_iges_first_records_that_are_not_80_column_printable_text() {
+        let valid = iges_sample();
+        let mut overlong = iges_record("a drawing", 'S', 1).into_bytes();
+        overlong.extend_from_slice(b"xxxx");
+        let mut control = iges_record("a drawing", 'S', 1).into_bytes();
+        control[10] = 0x01;
+        let mut high = iges_record("a drawing", 'S', 1).into_bytes();
+        high[20] = 0x80;
+        let mut delete = iges_record("a drawing", 'S', 1).into_bytes();
+        delete[30] = 0x7F;
+        for (name, first) in [
+            ("over 80 bytes", overlong),
+            ("control byte", control),
+            ("high byte", high),
+            ("delete byte", delete),
+            ("blank sequence", format!("{:<72}S       ", "a drawing").into_bytes()),
+            ("sequence 2", iges_record("a drawing", 'S', 2).into_bytes()),
+            ("signed sequence", format!("{:<72}S     +1", "a drawing").into_bytes()),
+        ] {
+            let raw = [first.as_slice(), b"\n", valid[1].as_bytes(), b"\n", valid[2].as_bytes()].concat();
+            assert!(!looks_like_iges(&raw), "{name}");
+            assert_ne!(
+                detect_mime_type_from_bytes(&raw).ok().as_deref(),
+                Some(IGES_MIME_TYPE),
+                "{name}"
+            );
+        }
+        let ok = [
+            valid[0].as_bytes(),
+            b"\n",
+            valid[1].as_bytes(),
+            b"\n",
+            valid[2].as_bytes(),
+        ]
+        .concat();
+        assert!(looks_like_iges(&ok));
+    }
+
+    #[test]
+    fn should_detect_binary_dxf_only_with_the_whole_22_byte_sentinel() {
+        for length in 18..BINARY_DXF_SENTINEL.len() {
+            assert_ne!(
+                detect_mime_type_from_bytes(&BINARY_DXF_SENTINEL[..length])
+                    .ok()
+                    .as_deref(),
+                Some(DXF_MIME_TYPE),
+                "{length}"
+            );
+        }
+        assert_eq!(BINARY_DXF_SENTINEL.len(), 22);
+        assert_eq!(detect_mime_type_from_bytes(BINARY_DXF_SENTINEL).unwrap(), DXF_MIME_TYPE);
+    }
+
+    #[test]
+    fn should_map_the_iges_extensions() {
+        assert_eq!(EXT_TO_MIME.get("igs"), Some(&IGES_MIME_TYPE));
+        assert_eq!(EXT_TO_MIME.get("iges"), Some(&IGES_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(IGES_MIME_TYPE));
+    }
+
+    #[test]
+    fn should_map_the_dxf_extension() {
+        assert_eq!(EXT_TO_MIME.get("dxf"), Some(&DXF_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(DXF_MIME_TYPE));
+    }
+
+    #[cfg(all(feature = "office", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn should_route_dxf_through_the_dxf_extractor() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("plan.dxf");
+        std::fs::write(
+            &path,
+            "0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n1\nGround floor plan\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let config = crate::core::config::ExtractionConfig {
+            use_cache: false,
+            ..Default::default()
+        };
+
+        let result = crate::core::extractor::extract_file(&path, None, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(result.mime_type, DXF_MIME_TYPE);
+        assert!(result.content.contains("Ground floor plan"), "{}", result.content);
+    }
+
+    #[test]
+    fn should_map_gpx_and_kmz_extensions() {
+        assert_eq!(EXT_TO_MIME.get("gpx"), Some(&GPX_MIME_TYPE));
+        assert_eq!(EXT_TO_MIME.get("kmz"), Some(&KMZ_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(GPX_MIME_TYPE));
+        assert!(SUPPORTED_MIME_TYPES.contains(KMZ_MIME_TYPE));
+    }
+
+    #[cfg(all(feature = "xml", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
     async fn should_route_kml_through_the_xml_extractor() {
         let content = r#"<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2">
@@ -2391,7 +3549,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.mime_type, "application/geo+json");
-        assert_eq!(result.content, "type: Point\n\ncoordinates\n13.4\n52.5");
+        assert_eq!(result.content, "type: Point\n\n# coordinates\n\n- 13.4\n- 52.5\n");
     }
 
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
@@ -2966,6 +4124,7 @@ mod tests {
         let split_multibyte = format!("{}{}é\"}}", prefix, "x".repeat(MIME_SNIFF_LENGTH - prefix.len() - 1));
         let cases = [
             format!(r#"{{"payload":"{}"}}"#, "x".repeat(MIME_SNIFF_LENGTH)),
+            format!(r#"["{}"]"#, "x".repeat(MIME_SNIFF_LENGTH * 2)),
             format!("{}{{\"payload\":true}}", " ".repeat(MIME_SNIFF_LENGTH + 1)),
             split_multibyte,
         ];
@@ -2979,6 +4138,32 @@ mod tests {
                 assert_eq!(
                     detected, JSON_MIME_TYPE,
                     "unexpected MIME for case {index} with {policy:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_detection_does_not_treat_large_array_like_text_as_json() {
+        use crate::core::config::MimeDetectionPolicy;
+
+        let dir = tempdir().unwrap();
+        let cases = [
+            ("styles.css", "[slot='header'] .logo { margin: 0; }\n".repeat(130)),
+            ("settings.toml", "[database]\nserver = 'localhost'\n".repeat(150)),
+        ];
+
+        for (filename, content) in cases {
+            assert!(content.len() > MIME_SNIFF_LENGTH);
+            let path = dir.path().join(filename);
+            std::fs::write(&path, content).unwrap();
+
+            for policy in [MimeDetectionPolicy::PreferContent, MimeDetectionPolicy::ContentOnly] {
+                let mut file = File::open(&path).unwrap();
+                let detected = detect_or_validate_file(&path, &mut file, None, policy).unwrap();
+                assert_ne!(
+                    detected, JSON_MIME_TYPE,
+                    "unexpected JSON MIME for {filename} with {policy:?}"
                 );
             }
         }
@@ -3371,8 +4556,17 @@ mod tests {
         assert!(SUPPORTED_MIME_TYPES.contains("text/x-julia"), "Julia source alias");
     }
 
-    /// Every alias in [`FORMATS`] must route to the same extractor as its canonical MIME
-    /// type.
+    #[cfg(not(feature = "tree-sitter"))]
+    const LEGACY_SOURCE_MIME_ALIASES: [&str; 5] = [
+        "text/x-python",
+        "text/x-r-source",
+        "text/x-julia",
+        "text/vnd.graphviz",
+        "text/x-plantuml",
+    ];
+
+    /// Aliases route to the canonical extractor except legacy source aliases without
+    /// `tree-sitter`, which retain their feature requirement (#2208). ~keep
     ///
     /// `validate_mime_type` accepts an alias verbatim — it does not normalize it to the
     /// canonical form — and `DocumentExtractorRegistry::get` resolves by exact string with
@@ -3380,22 +4574,32 @@ mod tests {
     /// is advertised as supported by `list_supported_formats()` and then rejected as
     /// `UnsupportedFormat` at extraction time (#229, and #289 for the same shape).
     ///
-    /// Formats whose canonical MIME has no registered extractor are skipped, so this stays
-    /// valid under any feature set: it only ever asserts that an alias is no worse off than
-    /// the canonical name beside it.
+    /// Formats without a canonical extractor are skipped; legacy source aliases are
+    /// checked for deliberate unavailability instead of same-extractor routing. ~keep
     #[test]
     fn every_declared_alias_resolves_to_the_same_extractor_as_its_canonical_mime() {
         crate::extractors::ensure_initialized().expect("failed to initialize default extractors");
         let registry = crate::plugins::registry::get_document_extractor_registry();
         let registry = registry.read();
-
+        #[cfg(not(feature = "tree-sitter"))]
+        let mut checked_legacy_aliases = 0;
         let mut unclaimed = Vec::new();
         for format in FORMATS {
             let Ok(canonical) = registry.get(format.mime_type) else {
                 continue;
             };
             for alias in format.aliases {
-                match registry.get(alias) {
+                #[cfg(not(feature = "tree-sitter"))]
+                if format.mime_type == SOURCE_CODE_MIME_TYPE && LEGACY_SOURCE_MIME_ALIASES.contains(alias) {
+                    assert_eq!(validate_mime_type(alias).unwrap(), *alias);
+                    assert!(
+                        registry.get(alias).is_err(),
+                        "legacy alias {alias} must require tree-sitter"
+                    );
+                    checked_legacy_aliases += 1;
+                    continue;
+                }
+                match validate_mime_type(alias).and_then(|mime| registry.get(&mime)) {
                     Ok(aliased) if aliased.name() == canonical.name() => {}
                     Ok(aliased) => unclaimed.push(format!(
                         "{alias} (alias of {}) resolves to {}, not {}",
@@ -3411,10 +4615,77 @@ mod tests {
             }
         }
 
+        #[cfg(not(feature = "tree-sitter"))]
+        assert_eq!(checked_legacy_aliases, LEGACY_SOURCE_MIME_ALIASES.len());
         assert!(
             unclaimed.is_empty(),
             "declared alias MIME types are advertised as supported but unroutable:\n  {}",
             unclaimed.join("\n  ")
         );
     }
+
+    // #1625: a caller with no MIME type who sends legacy-encoded (non-UTF-8) text, such as a
+    // Windows-1252 CSV export, must not be refused when xberg's extractors can read it.
+    #[test]
+    fn should_detect_windows1252_text_as_plain_text() {
+        // "name;city\r\nJosé;München\r\n" encoded as Windows-1252 (0xE9 = 'é', 0xFC = 'ü').
+        let windows_1252 = b"name;city\r\nJos\xe9;M\xfcnchen\r\n";
+
+        assert_eq!(detect_mime_type_from_bytes(windows_1252).unwrap(), PLAIN_TEXT_MIME_TYPE);
+    }
+
+    #[test]
+    fn should_still_detect_utf8_text_as_plain_text() {
+        let utf8 = "name;city\r\nJosé;München\r\n".as_bytes();
+
+        assert_eq!(detect_mime_type_from_bytes(utf8).unwrap(), PLAIN_TEXT_MIME_TYPE);
+    }
+
+    #[test]
+    fn should_reject_non_utf8_binary_content_not_recognized_as_a_known_format() {
+        // Bytes chosen to defeat both signals a too-eager fallback might rely on: an
+        // encoding that maps every byte (so decoding alone "succeeds" without error)
+        // and a low but nonzero share of ASCII, so the input still is not text.
+        let binary: Vec<u8> = (0u8..=255).cycle().take(600).collect();
+        assert!(std::str::from_utf8(&binary).is_err(), "fixture must not be valid UTF-8");
+
+        let result = detect_mime_type_from_bytes(&binary);
+        assert!(
+            matches!(result, Err(XbergError::UnsupportedFormat(_))),
+            "expected UnsupportedFormat, got {result:?}"
+        );
+    }
+
+    // The fixture above carries NUL bytes, so it is rejected by the NUL guard before the byte
+    // ratio is ever computed -- it cannot show that the ratio itself discriminates. This one
+    // omits NUL so that the ratio is the only thing left to reject it. ~keep
+    #[test]
+    fn should_reject_nul_free_binary_content_on_the_printable_byte_ratio_alone() {
+        let binary: Vec<u8> = (1u8..=255).cycle().take(600).collect();
+        assert!(
+            !binary.contains(&0),
+            "fixture must exercise the ratio, not the NUL guard"
+        );
+        assert!(!looks_like_legacy_encoded_text(&binary));
+
+        let result = detect_mime_type_from_bytes(&binary);
+        assert!(
+            matches!(result, Err(XbergError::UnsupportedFormat(_))),
+            "expected UnsupportedFormat, got {result:?}"
+        );
+    }
+
+    // #1625: curly quotes are the commonest sign that a file is Windows-1252 rather than
+    // ISO-8859-1, and they live in `0x80..=0x9F`. A short sentence holding one pair of them
+    // must still read as text. ~keep
+    #[test]
+    fn should_detect_windows1252_curly_quotes_as_plain_text() {
+        let windows_1252 = b"He said \x93hello\x94 to Jos\xe9 and left.\r\n";
+
+        assert_eq!(detect_mime_type_from_bytes(windows_1252).unwrap(), PLAIN_TEXT_MIME_TYPE);
+    }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "mime/declared_type_tests.rs"]
+mod declared_type_tests;

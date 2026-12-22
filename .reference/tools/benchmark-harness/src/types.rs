@@ -74,6 +74,9 @@ pub enum XbergPipeline {
     Baseline,
     /// Layout: layout detection and structure preservation
     Layout,
+    /// Layout pipeline with the experimental PP-DocLayoutV3 detector instead of RT-DETR
+    #[serde(rename = "layout-v3")]
+    LayoutV3,
     /// PaddleOCR: OCR with PaddleOCR backend
     #[serde(rename = "paddle-ocr")]
     PaddleOcr,
@@ -118,6 +121,7 @@ impl XbergPipeline {
         match self {
             XbergPipeline::Baseline => "baseline",
             XbergPipeline::Layout => "layout",
+            XbergPipeline::LayoutV3 => "layout-v3",
             XbergPipeline::PaddleOcr => "paddle-ocr",
             XbergPipeline::BaselinePaddle => "baseline-paddle",
             XbergPipeline::LayoutPaddle => "layout-paddle",
@@ -147,6 +151,7 @@ impl FromStr for XbergPipeline {
         match s.to_lowercase().as_str() {
             "baseline" => Ok(XbergPipeline::Baseline),
             "layout" => Ok(XbergPipeline::Layout),
+            "layout-v3" | "layout_v3" => Ok(XbergPipeline::LayoutV3),
             "paddle-ocr" | "paddle_ocr" | "paddleocr" => Ok(XbergPipeline::PaddleOcr),
             "baseline-paddle" | "baseline_paddle" => Ok(XbergPipeline::BaselinePaddle),
             "layout-paddle" | "layout_paddle" => Ok(XbergPipeline::LayoutPaddle),
@@ -166,7 +171,7 @@ impl FromStr for XbergPipeline {
                 Ok(XbergPipeline::CandlePaddleocrVl15)
             }
             _ => Err(format!(
-                "unknown Xberg pipeline: {}. Valid: baseline, layout, paddle-ocr, baseline-paddle, layout-paddle, sceptre-ort, sceptre-ort-layout, sceptre-ort-autorotate, sceptre-tract, candle-trocr, candle-paddleocr-vl, candle-glm-ocr, candle-deepseek-ocr, candle-paddleocr-vl-15",
+                "unknown Xberg pipeline: {}. Valid: baseline, layout, layout-v3, paddle-ocr, baseline-paddle, layout-paddle, sceptre-ort, sceptre-ort-layout, sceptre-ort-autorotate, sceptre-tract, candle-trocr, candle-paddleocr-vl, candle-glm-ocr, candle-deepseek-ocr, candle-paddleocr-vl-15",
                 s
             )),
         }
@@ -243,6 +248,8 @@ pub enum OcrStatus {
 /// - **EmptyContent**: framework ran but produced no content
 /// - **ZeroOverlap**: framework produced non-empty output that shares zero tokens with a
 ///   non-empty ground truth
+/// - **LayoutFailed**: a layout-bearing variant extracted the document without the requested
+///   layout analysis
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -264,6 +271,10 @@ pub enum ErrorKind {
     /// empty). Distinct from [`ErrorKind::EmptyContent`], which means the framework produced
     /// no content at all. Both are framework-fault failures and both are timing-eligible.
     ZeroOverlap,
+    /// A layout-bearing variant produced text, but its layout pass failed or was skipped, so the
+    /// row would otherwise be scored as the requested detector's output. A framework-fault
+    /// failure like [`ErrorKind::EmptyContent`].
+    LayoutFailed,
     /// No error occurred
     #[default]
     None,
@@ -357,6 +368,12 @@ pub struct BenchmarkResult {
     /// field or were constructed outside a measurement path.
     #[serde(default)]
     pub system_load: Option<crate::system_load::SystemLoad>,
+
+    /// Content family of the fixture this result came from (`metadata.family`): fixtures that
+    /// render the same source content share one. `None` when the fixture declares none, in which
+    /// case the document is its own family. Absent from results that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_family: Option<String>,
 }
 
 impl BenchmarkResult {
@@ -393,6 +410,16 @@ pub(crate) fn is_timing_eligible(result: &BenchmarkResult) -> bool {
     result.success || result.error_kind == ErrorKind::ZeroOverlap
 }
 
+/// Whether a result carries a quality score that quality comparisons must count.
+///
+/// A [`ErrorKind::ZeroOverlap`] result stays a failure for success-rate accounting, but its
+/// output was scored against the ground truth (TF1 = 0): it is the worst quality result, not a
+/// missing one. Dropping it from a mean or a per-document pairing hides exactly the regressions
+/// where one configuration scores 1.0 and another returns the wrong text.
+pub(crate) fn has_quality_result(result: &BenchmarkResult) -> bool {
+    result.success || result.error_kind == ErrorKind::ZeroOverlap
+}
+
 /// Deduplicated performance samples for a group of results: one row per single-file success, or
 /// one anchor row per native batch (see [`BenchmarkResult::is_performance_sample`]). Timing
 /// eligibility (see [`is_timing_eligible`]) gates inclusion, not raw `success` — a zero-overlap
@@ -418,6 +445,34 @@ pub(crate) fn successful_performance_samples<'a>(
     samples
 }
 
+/// Expand row-level iteration payloads back into invocation-level measurement rows.
+/// Quality and coverage remain row-scoped; callers use these clones only for performance
+/// distributions so repeated measurements are not collapsed to their stored mean. ~keep
+pub(crate) fn expand_performance_iterations(results: &[&BenchmarkResult]) -> Vec<BenchmarkResult> {
+    let mut expanded = Vec::new();
+    for result in results {
+        if result.iterations.is_empty() {
+            expanded.push((*result).clone());
+            continue;
+        }
+        for iteration in &result.iterations {
+            let mut sample = (*result).clone();
+            sample.success = iteration.success.unwrap_or(sample.success);
+            sample.error_kind = iteration.error_kind.unwrap_or(sample.error_kind);
+            sample.duration = iteration.duration;
+            sample.extraction_duration = iteration.extraction_duration;
+            sample.subprocess_overhead = iteration.subprocess_overhead;
+            sample.metrics = iteration.metrics.clone();
+            sample.framework_capabilities.batch_sample_id = iteration.batch_sample_id.clone();
+            sample.framework_capabilities.batch_performance_sample = iteration.batch_performance_sample;
+            sample.iterations.clear();
+            sample.statistics = None;
+            expanded.push(sample);
+        }
+    }
+    expanded
+}
+
 /// Performance metrics collected during extraction
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceMetrics {
@@ -425,8 +480,22 @@ pub struct PerformanceMetrics {
     #[serde(default)]
     pub baseline_memory_bytes: u64,
 
-    /// Absolute peak RSS in bytes.
+    /// Absolute peak RSS in bytes, measured as `memory_method` says.
+    ///
+    /// With [`MemoryMethod::RusageMaxRss`] this is the peak RSS of the largest single process
+    /// in the child's tree (the child folds in every descendant it reaped), not the sum of the
+    /// tree's concurrent RSS.
     pub peak_memory_bytes: u64,
+
+    /// How `peak_memory_bytes` was measured. Results written before this field existed
+    /// deserialize as [`MemoryMethod::Sampled`].
+    #[serde(default)]
+    pub memory_method: MemoryMethod,
+
+    /// Peak RSS the framework reported about itself, kept for diagnostics only; it never
+    /// replaces `peak_memory_bytes`.
+    #[serde(default)]
+    pub self_reported_peak_memory_bytes: Option<u64>,
 
     /// Peak RSS above the captured baseline.
     #[serde(default)]
@@ -458,6 +527,31 @@ pub struct PerformanceMetrics {
 
     /// 99th percentile memory usage in bytes
     pub p99_memory_bytes: u64,
+}
+
+/// How a result's `peak_memory_bytes` was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMethod {
+    /// `ru_maxrss` from `wait4(2)` on the harness's direct child, normalised to bytes.
+    RusageMaxRss,
+    /// Maximum of the polling sampler's process-tree RSS samples; misses processes that
+    /// live shorter than one sampling interval.
+    #[default]
+    Sampled,
+    /// The framework's own report of its peak RSS.
+    SelfReported,
+}
+
+impl MemoryMethod {
+    /// The snake_case name this method serializes to.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RusageMaxRss => "rusage_max_rss",
+            Self::Sampled => "sampled",
+            Self::SelfReported => "self_reported",
+        }
+    }
 }
 
 /// Quality metrics comparing extraction output to ground truth
@@ -499,6 +593,51 @@ pub struct QualityMetrics {
     /// side was empty or too few unambiguous anchor tokens were found to report a number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading_order_score: Option<f64>,
+
+    /// Text token F1 (0.0-1.0) after removing the extraction's spans that match a ground-truth
+    /// ignorable block (headers, footers, page numbers, captions, ...), so they are neither
+    /// rewarded nor penalised. REPORT-ONLY. `None` when the fixture has no `.ignorable.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f1_score_text_excluding_ignorable: Option<f64>,
+
+    /// Table TEDS (0.0-1.0) as OmniDocBench computes it: the mean over the ground-truth tables of
+    /// each one's TEDS against the predicted table it is matched to, an unmatched ground-truth table
+    /// scoring 0 and unmatched predicted tables dropped. REPORT-ONLY. `None` for plaintext output,
+    /// or when the fixture has no table sidecar or no table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_teds: Option<f64>,
+
+    /// Structure-only table TEDS (TEDS-S, cell content ignored) on the same table pairs as
+    /// `table_teds`. REPORT-ONLY. `None` whenever `table_teds` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_teds_structure: Option<f64>,
+
+    /// Ground-truth tables `table_teds` averages over, so aggregates can weight per table as
+    /// OmniDocBench does. `None` whenever `table_teds` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_count: Option<usize>,
+
+    /// Display-formula normalized edit distance (0.0 best, 1.0 worst): OmniDocBench's per-page
+    /// formula `Edit_dist` with its Hungarian matching candidate only, and without CDM. REPORT-ONLY.
+    /// `None` for plaintext output, or when the fixture has no ground-truth formula.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_edit_distance_hungarian: Option<f64>,
+
+    /// Ground-truth formulas `formula_edit_distance_hungarian` covers. `None` whenever it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_count: Option<usize>,
+
+    /// Character error rate against the ground truth text (0.0 best; above 1.0 when the output runs
+    /// long), after NFC and whitespace collapsing. REPORT-ONLY. `None` when the ground truth is empty
+    /// or either side exceeds the per-page cap (see `quality::char_error_rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cer: Option<f64>,
+
+    /// Word error rate against the ground truth text: word-token edit distance over the reference
+    /// word count, after NFC and whitespace collapsing. REPORT-ONLY. `None` under the same conditions
+    /// as `cer`, with the cap counted in words (see `quality::word_error_rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wer: Option<f64>,
 }
 
 /// Framework capability metadata
@@ -507,6 +646,14 @@ pub struct QualityMetrics {
 /// enabling proper analysis and comparison of results based on framework features.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FrameworkCapabilities {
+    /// Process lifecycle represented by the performance measurement. ~keep
+    #[serde(default = "unknown_timing_regime")]
+    pub timing_regime: TimingRegime,
+
+    /// Process boundary covered by resource metrics. ~keep
+    #[serde(default = "unknown_resource_measurement_scope")]
+    pub resource_measurement_scope: ResourceMeasurementScope,
+
     /// Extensions this framework supports (e.g., ["pdf", "docx"])
     #[serde(default)]
     pub supported_extensions: Vec<String>,
@@ -551,14 +698,53 @@ pub struct FrameworkCapabilities {
     pub installation_size: Option<DiskSizeInfo>,
 }
 
+/// Process lifecycle represented by a benchmark result. ~keep
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingRegime {
+    /// A fresh process is launched for each measured invocation.
+    ColdProcess,
+    /// Warmup and measurement execute in the same retained process.
+    WarmInProcess,
+    /// Aggregate-only marker for a malformed bucket that pooled unlike lifecycles.
+    Mixed,
+    /// Lifecycle metadata was absent or could not be established.
+    #[default]
+    Unknown,
+}
+
+pub(crate) const fn unknown_timing_regime() -> TimingRegime {
+    TimingRegime::Unknown
+}
+
+/// Process boundary covered by memory and CPU measurements. ~keep
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceMeasurementScope {
+    /// Metrics target the isolated framework process tree.
+    IsolatedProcess,
+    /// Extraction runs inside the long-lived harness; absolute RSS/CPU are unavailable.
+    HarnessProcessLatencyOnly,
+    /// Resource measurement boundary was absent or could not be established. ~keep
+    #[default]
+    Unknown,
+}
+
+pub(crate) const fn unknown_resource_measurement_scope() -> ResourceMeasurementScope {
+    ResourceMeasurementScope::Unknown
+}
+
 /// Concrete framework API used for a batch benchmark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchEntryPoint {
     XbergCliExtractBatch,
+    XbergRustEngineExtractBatch,
     DoclingJobkit,
+    DoclingServerBatch,
     LiteparseBatchParse,
     MineruDoParse,
+    MineruParser,
 }
 
 /// Scope represented by the measured batch makespan.
@@ -639,8 +825,16 @@ pub struct PdfMetadata {
 /// Result from a single benchmark iteration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IterationResult {
-    /// Iteration number (0-indexed)
+    /// Iteration number (1-indexed). ~keep
     pub iteration: usize,
+
+    /// Whether this invocation succeeded; absent only in legacy artifacts. ~keep
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+
+    /// Invocation-level failure class; absent only in legacy artifacts. ~keep
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ErrorKind>,
 
     /// Total wall-clock duration for this iteration
     pub duration: Duration,
@@ -648,8 +842,20 @@ pub struct IterationResult {
     /// Pure extraction time (if available from subprocess)
     pub extraction_duration: Option<Duration>,
 
+    /// Process overhead for this invocation, when the adapter exposes it. ~keep
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subprocess_overhead: Option<Duration>,
+
     /// Performance metrics for this iteration
     pub metrics: PerformanceMetrics,
+
+    /// Native-batch invocation identity retained before row-level aggregation. ~keep
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_sample_id: Option<String>,
+
+    /// Whether this file row owns the invocation's process-level sample. ~keep
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_performance_sample: Option<bool>,
 }
 
 /// Statistical analysis of durations across multiple iterations
@@ -681,202 +887,4 @@ pub struct DurationStatistics {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_paddle_pipeline_parses_supported_spellings() {
-        for value in ["paddle-ocr", "paddle_ocr", "paddleocr"] {
-            assert_eq!(value.parse::<XbergPipeline>(), Ok(XbergPipeline::PaddleOcr));
-        }
-    }
-
-    #[test]
-    fn sceptre_pipeline_identities_are_explicit_and_alias_defaults_to_ort() {
-        assert_eq!("sceptre".parse(), Ok(XbergPipeline::SceptreOrt));
-        for pipeline in [
-            XbergPipeline::SceptreOrt,
-            XbergPipeline::SceptreOrtLayout,
-            XbergPipeline::SceptreOrtAutoRotate,
-            XbergPipeline::SceptreTract,
-        ] {
-            assert_eq!(pipeline.as_str().parse(), Ok(pipeline));
-            assert!(pipeline.as_str().contains("ort") || pipeline.as_str().contains("tract"));
-        }
-    }
-
-    #[test]
-    fn pdf_backend_parses_case_and_separator_insensitively() {
-        for value in ["native", "Native", "NATIVE"] {
-            assert_eq!(value.parse::<XbergPdfBackend>(), Ok(XbergPdfBackend::Native));
-        }
-        for value in ["pdfium", "Pdfium", "PDFIUM"] {
-            assert_eq!(value.parse::<XbergPdfBackend>(), Ok(XbergPdfBackend::Pdfium));
-        }
-    }
-
-    #[test]
-    fn pdf_backend_rejects_unknown_value_and_lists_valid_ones() {
-        let error = "pdf_oxide".parse::<XbergPdfBackend>().unwrap_err();
-        assert_eq!(error, "unknown Xberg PDF backend 'pdf-oxide'. Valid: native, pdfium");
-    }
-
-    #[test]
-    fn stage_timings_round_trips_with_ort_field_present() {
-        let timings = StageTimings {
-            process_init_ms: 12.5,
-            first_parse_ms: 1150.25,
-            ort_session_and_inference_ms: Some(1150.25),
-        };
-
-        let json = serde_json::to_string(&timings).expect("serialize StageTimings");
-        let parsed: StageTimings = serde_json::from_str(&json).expect("deserialize StageTimings");
-
-        assert_eq!(parsed.process_init_ms, 12.5);
-        assert_eq!(parsed.first_parse_ms, 1150.25);
-        assert_eq!(parsed.ort_session_and_inference_ms, Some(1150.25));
-    }
-
-    #[test]
-    fn stage_timings_omits_ort_field_when_absent() {
-        let timings = StageTimings {
-            process_init_ms: 8.0,
-            first_parse_ms: 235.0,
-            ort_session_and_inference_ms: None,
-        };
-
-        let json = serde_json::to_string(&timings).expect("serialize StageTimings");
-
-        assert!(
-            !json.contains("ort_session_and_inference_ms"),
-            "expected ort_session_and_inference_ms to be skipped when None, got: {json}"
-        );
-    }
-
-    #[test]
-    fn stage_timings_parses_from_cli_json_shape() {
-        // Mirrors the exact JSON shape emitted by `xberg-cli`'s `output::StageTimings` when
-        // XBERG_EMIT_STAGE_TIMING is set and layout/OCR is active. ~keep
-        let raw = r#"{
-            "process_init_ms": 4.2,
-            "first_parse_ms": 1171.0,
-            "ort_session_and_inference_ms": 1171.0
-        }"#;
-
-        let parsed: StageTimings = serde_json::from_str(raw).expect("parse CLI stage_timings JSON");
-
-        assert_eq!(parsed.process_init_ms, 4.2);
-        assert_eq!(parsed.first_parse_ms, 1171.0);
-        assert_eq!(parsed.ort_session_and_inference_ms, Some(1171.0));
-    }
-
-    fn minimal_result(success: bool, error_kind: ErrorKind, duration_ms: u64, throughput_bps: f64) -> BenchmarkResult {
-        BenchmarkResult {
-            framework: "fw".to_string(),
-            output_format: OutputFormat::Markdown,
-            file_path: PathBuf::from("test.pdf"),
-            file_size: 1024,
-            success,
-            error_message: if success { None } else { Some("failed".to_string()) },
-            error_kind,
-            duration: Duration::from_millis(duration_ms),
-            extraction_duration: None,
-            subprocess_overhead: None,
-            metrics: PerformanceMetrics {
-                baseline_memory_bytes: 0,
-                peak_memory_bytes: 1_000_000,
-                peak_memory_delta_bytes: 1_000_000,
-                avg_cpu_percent: 50.0,
-                cpu_seconds: 1.0,
-                throughput_bytes_per_sec: throughput_bps,
-                p50_memory_bytes: 1_000_000,
-                p95_memory_bytes: 1_000_000,
-                p99_memory_bytes: 1_000_000,
-            },
-            quality: None,
-            iterations: vec![],
-            statistics: None,
-            cold_start_duration: None,
-            file_extension: "pdf".to_string(),
-            framework_capabilities: FrameworkCapabilities::default(),
-            pdf_metadata: None,
-            ocr_status: OcrStatus::NotUsed,
-            extracted_text: None,
-            system_load: None,
-        }
-    }
-
-    #[test]
-    fn error_kind_zero_overlap_round_trips_through_json() {
-        let json = serde_json::to_string(&ErrorKind::ZeroOverlap).expect("serialize ErrorKind::ZeroOverlap");
-        assert_eq!(json, "\"zero_overlap\"");
-
-        let parsed: ErrorKind = serde_json::from_str(&json).expect("deserialize ErrorKind::ZeroOverlap");
-        assert_eq!(parsed, ErrorKind::ZeroOverlap);
-    }
-
-    /// The Defect A fix: a zero-overlap result is not a quality success, but it is still
-    /// timing-eligible, so it must survive into the performance-sample set alongside genuine
-    /// successes. A genuinely-empty result (`ErrorKind::EmptyContent`) is not timing-eligible and
-    /// stays excluded, proving the two `success == false` cases are treated differently on
-    /// purpose rather than both being swept up by a broad `!success` check.
-    #[test]
-    fn successful_performance_samples_includes_zero_overlap_but_not_empty_content() {
-        let success = minimal_result(true, ErrorKind::None, 100, 1_000_000.0);
-        let zero_overlap = minimal_result(false, ErrorKind::ZeroOverlap, 200, 2_000_000.0);
-        let empty_content = minimal_result(false, ErrorKind::EmptyContent, 300, 3_000_000.0);
-
-        let results = [success, zero_overlap, empty_content];
-        let samples = successful_performance_samples(results.iter());
-
-        assert_eq!(
-            samples.len(),
-            2,
-            "expected the success and the zero-overlap result, got {samples:?}"
-        );
-        assert!(samples.iter().any(|r| r.error_kind == ErrorKind::None));
-        assert!(samples.iter().any(|r| r.error_kind == ErrorKind::ZeroOverlap));
-        assert!(!samples.iter().any(|r| r.error_kind == ErrorKind::EmptyContent));
-    }
-
-    #[test]
-    fn is_timing_eligible_matches_success_or_zero_overlap() {
-        assert!(is_timing_eligible(&minimal_result(true, ErrorKind::None, 100, 1.0)));
-        assert!(is_timing_eligible(&minimal_result(
-            false,
-            ErrorKind::ZeroOverlap,
-            100,
-            1.0
-        )));
-        assert!(!is_timing_eligible(&minimal_result(
-            false,
-            ErrorKind::EmptyContent,
-            100,
-            1.0
-        )));
-        assert!(!is_timing_eligible(&minimal_result(
-            false,
-            ErrorKind::FrameworkError,
-            100,
-            1.0
-        )));
-        assert!(!is_timing_eligible(&minimal_result(
-            false,
-            ErrorKind::HarnessError,
-            100,
-            1.0
-        )));
-        assert!(!is_timing_eligible(&minimal_result(
-            false,
-            ErrorKind::Timeout,
-            100,
-            1.0
-        )));
-        assert!(!is_timing_eligible(&minimal_result(
-            false,
-            ErrorKind::ConfigSetupError,
-            100,
-            1.0
-        )));
-    }
-}
+mod tests;

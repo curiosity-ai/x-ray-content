@@ -6,12 +6,26 @@ use crate::pdf::hierarchy::SegmentData;
 #[derive(Debug, Clone)]
 pub(crate) struct PdfLine {
     pub segments: Vec<SegmentData>,
-    pub baseline_y: f32,
+    pub native_scripts: Vec<crate::pdf::native::hierarchy::script_evidence::ScriptOwner>,
+    /// The source baseline, including a measured zero. Text without a position has no baseline.
+    /// Layout hint matching treats segments on a line without a baseline as placeholders.
+    pub baseline_y: Option<f32>,
     #[allow(dead_code)]
     pub dominant_font_size: f32,
     #[allow(dead_code)]
     pub is_bold: bool,
     pub is_monospace: bool,
+}
+
+impl PdfLine {
+    /// Keep the origin fallback for heuristics that historically gave unpositioned lines a coordinate.
+    pub(crate) fn baseline_or_zero(&self) -> f32 {
+        self.baseline_y.unwrap_or(0.0)
+    }
+
+    pub(crate) fn valid_native_scripts(&self) -> Vec<&crate::pdf::native::hierarchy::script_evidence::ScriptOwner> {
+        crate::pdf::native::hierarchy::script_evidence::ScriptOwner::surviving(&self.native_scripts, &self.segments)
+    }
 }
 
 /// A paragraph composed of lines, with optional heading classification.
@@ -36,6 +50,7 @@ pub(crate) struct PdfParagraph {
     /// path is carried through document-level classification and consumed only
     /// during final assembly, where it becomes invisible `Group` containers.
     pub layout_region_path: Option<LayoutRegionPath>,
+    pub ocr_source_spans: Vec<crate::types::internal::OcrSourceSpan>,
     /// Index of the parent element this caption is associated with (tables/pictures).
     pub caption_for: Option<usize>,
     /// Block-level bounding box from structure tree extraction.

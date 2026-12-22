@@ -9,9 +9,16 @@ use axum::{
 };
 use serde::de::DeserializeOwned;
 
+use crate::core::config::remote_errors::public_error_message;
 use crate::error::{ApiStatusCategory, XbergError};
 
 use super::types::ErrorResponse;
+
+/// HTTP 499 "client closed request", the nginx convention for a caller that cancelled mid-request.
+const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
+    Ok(status) => status,
+    Err(_) => panic!("499 is a valid HTTP status code"),
+};
 
 /// Custom JSON extractor that returns JSON error responses instead of plain text.
 ///
@@ -101,18 +108,42 @@ pub struct ApiError {
 
 impl ApiError {
     /// Create a new API error.
+    ///
+    /// The client gets the error kind and its public message: a fixed one for filesystem-backed
+    /// errors, otherwise the text with server paths replaced by `<path>`. The full message is
+    /// logged for server errors and for client errors whose message changed.
     pub(crate) fn new(status: StatusCode, error: XbergError) -> Self {
         let error_type = error.api_error_type();
+        let full_message = error.to_string();
+        let message = public_error_message(&error, &full_message);
+        if status.is_server_error() {
+            tracing::error!(status = status.as_u16(), error_type, error = %full_message, "API request failed");
+        } else if message != full_message {
+            tracing::warn!(status = status.as_u16(), error_type, error = %full_message, "API request rejected");
+        }
 
+        Self::with_message(status, error_type, message)
+    }
+
+    fn with_message(status: StatusCode, error_type: &str, message: String) -> Self {
         Self {
             status,
             body: ErrorResponse {
                 error_type: error_type.to_string(),
-                message: error.to_string(),
+                message,
                 traceback: None,
                 status_code: status.as_u16(),
             },
         }
+    }
+
+    /// Create a validation error (400) for a caller config rejected at the trust boundary.
+    ///
+    /// Not path-redacted: these messages name config fields, some as JSON pointers such as
+    /// `/browser/proxy`, and never carry a server value.
+    pub(crate) fn caller_config(message: String) -> Self {
+        let error = XbergError::validation(message);
+        Self::with_message(StatusCode::BAD_REQUEST, error.api_error_type(), error.to_string())
     }
 
     /// Create a validation error (400).
@@ -133,15 +164,30 @@ impl ApiError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, error)
     }
 
+    /// Create a client closed request error (499, non-standard).
+    ///
+    /// The caller cancelled the request before the server finished it.
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) fn client_closed_request(error: XbergError) -> Self {
+        Self::new(CLIENT_CLOSED_REQUEST, error)
+    }
+
+    /// Create a not implemented error (501) for a missing optional dependency.
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) fn not_implemented(error: XbergError) -> Self {
+        Self::new(StatusCode::NOT_IMPLEMENTED, error)
+    }
+
+    /// Create a gateway timeout error (504) for an extraction that exceeded its time limit.
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) fn gateway_timeout(error: XbergError) -> Self {
+        Self::new(StatusCode::GATEWAY_TIMEOUT, error)
+    }
+
     /// Create a bad gateway error (502).
     ///
     /// Use when an upstream service (e.g., model download from HuggingFace) fails.
-    #[cfg(any(
-        paddle_ocr,
-        feature = "layout-detection",
-        feature = "embeddings",
-        feature = "ner-onnx"
-    ))]
+    #[cfg(paddle_ocr)]
     #[cfg_attr(alef, alef(skip))]
     pub(crate) fn bad_gateway(error: XbergError) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, error)
@@ -159,6 +205,9 @@ impl From<XbergError> for ApiError {
         match error.api_status_category() {
             ApiStatusCategory::Validation => Self::validation(error),
             ApiStatusCategory::Unprocessable => Self::unprocessable(error),
+            ApiStatusCategory::ClientClosedRequest => Self::client_closed_request(error),
+            ApiStatusCategory::NotImplemented => Self::not_implemented(error),
+            ApiStatusCategory::GatewayTimeout => Self::gateway_timeout(error),
             ApiStatusCategory::Internal => Self::internal(error),
         }
     }
@@ -232,17 +281,191 @@ mod tests {
     #[test]
     fn should_use_internal_server_error_for_every_other_variant() {
         let io = ApiError::from(XbergError::Io(std::io::Error::other("disk failure")));
-        let cancelled = ApiError::from(XbergError::Cancelled);
         let other = ApiError::from(XbergError::Other("unexpected".to_string()));
 
         assert_eq!(io.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(io.body.error_type, "IOError");
 
-        assert_eq!(cancelled.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(cancelled.body.error_type, "CancelledError");
-
         assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(other.body.error_type, "Error");
+    }
+
+    fn security_error() -> XbergError {
+        XbergError::security("zip bomb")
+    }
+
+    #[test]
+    fn timeout_maps_to_504() {
+        let error = ApiError::from(XbergError::Timeout {
+            elapsed_ms: 31_000,
+            limit_ms: 30_000,
+        });
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.body.error_type, "TimeoutError");
+    }
+
+    #[test]
+    fn security_maps_to_422() {
+        let error = ApiError::from(security_error());
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.body.error_type, "SecurityError");
+    }
+
+    #[test]
+    fn cancelled_maps_to_499() {
+        let error = ApiError::from(XbergError::Cancelled);
+        assert_eq!(error.status.as_u16(), 499);
+        assert_eq!(error.body.error_type, "CancelledError");
+    }
+
+    #[test]
+    fn missing_dependency_maps_to_501() {
+        let error = ApiError::from(XbergError::MissingDependency("tesseract".to_string()));
+        assert_eq!(error.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(error.body.error_type, "MissingDependencyError");
+    }
+
+    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+    #[test]
+    fn all_page_ocr_failure_stays_500() {
+        let error = ApiError::from(XbergError::all_page_ocr_failure(
+            "all pages failed".to_string(),
+            "all pages failed".to_string(),
+            XbergError::ocr("backend down"),
+        ));
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.body.error_type, "PluginError");
+    }
+
+    #[test]
+    fn error_body_status_code_matches_the_response_status() {
+        let errors = [
+            XbergError::validation("t"),
+            XbergError::parsing("t"),
+            XbergError::Timeout {
+                elapsed_ms: 2,
+                limit_ms: 1,
+            },
+            security_error(),
+            XbergError::Cancelled,
+            XbergError::MissingDependency("t".to_string()),
+            XbergError::Other("t".to_string()),
+        ];
+        for error in errors {
+            let label = error.api_error_type();
+            let error = ApiError::from(error);
+            assert_eq!(error.body.status_code, error.status.as_u16(), "{label}");
+        }
+    }
+
+    #[test]
+    fn should_redact_server_paths_but_keep_error_kind_and_message() {
+        let cases = [
+            (
+                XbergError::parsing("Failed to open /srv/xberg/models/layout.onnx: permission denied"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ParsingError",
+                "Parsing error: Failed to open <path>: permission denied",
+                "/srv/xberg/models",
+            ),
+            (
+                XbergError::Io(std::io::Error::other(
+                    "cannot read '/home/operator/.cache/xberg/ocr.bin'",
+                )),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "IOError",
+                "IO error: a file could not be read or written",
+                "/home/operator",
+            ),
+            (
+                XbergError::ocr("tessdata missing at C:\\xberg\\tessdata."),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OCRError",
+                "OCR error: tessdata missing at <path>.",
+                "xberg\\tessdata",
+            ),
+            (
+                XbergError::Other("cache_dir=/var/cache/xberg is full".to_string()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Error",
+                "cache_dir=<path> is full",
+                "/var/cache",
+            ),
+            (
+                XbergError::validation("Cannot read file:///etc/passwd or ~/secrets.txt (\\\\fileserver\\share)"),
+                StatusCode::BAD_REQUEST,
+                "ValidationError",
+                "Validation error: Cannot read <path> or <path> (<path>)",
+                "passwd",
+            ),
+        ];
+
+        for (error, status, error_type, message, leaked) in cases {
+            let api_error = ApiError::from(error);
+            assert_eq!(api_error.status, status, "{message}");
+            assert_eq!(api_error.body.error_type, error_type, "{message}");
+            assert_eq!(api_error.body.message, message);
+            assert!(!api_error.body.message.contains(leaked), "{leaked} leaked");
+        }
+    }
+
+    #[test]
+    fn should_give_filesystem_errors_a_fixed_public_message() {
+        let cases = [
+            (
+                XbergError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "File does not exist: \"/srv/my docs/a.pdf\"",
+                )),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "IOError",
+                "IO error: file not found",
+            ),
+            (
+                XbergError::cache("cannot write 'C:\\Program Files\\x\\a.pdf'"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CacheError",
+                "Cache error: the cache could not be read or written",
+            ),
+        ];
+
+        for (error, status, error_type, message) in cases {
+            let api_error = ApiError::from(error);
+            assert_eq!(api_error.status, status);
+            assert_eq!(api_error.body.error_type, error_type);
+            assert_eq!(api_error.body.message, message);
+            for fragment in ["srv", "my docs", "a.pdf", "Program", "Files"] {
+                assert!(!api_error.body.message.contains(fragment), "{fragment} survived");
+            }
+        }
+    }
+
+    #[test]
+    fn should_keep_urls_mime_types_and_whitespace_when_redacting() {
+        for message in [
+            "Validation error: Local path and file:// URI extraction are disabled for the HTTP API.",
+            "Failed to fetch https://example.com/docs/report.pdf: HTTP 404",
+            "Unsupported format: application/x-unsupported-format",
+            "no paths here",
+        ] {
+            assert_eq!(crate::core::config::remote_errors::redact_paths(message), message);
+        }
+        assert_eq!(
+            crate::core::config::remote_errors::redact_paths("a  /srv/x\tb\n"),
+            "a  <path>\tb\n"
+        );
+    }
+
+    #[test]
+    fn should_keep_json_pointers_in_caller_config_rejections() {
+        let message = "Caller extraction config contains forbidden url.crawl setting: \
+                       invalid_config: untrusted caller may not set /browser/proxy";
+
+        let api_error = ApiError::caller_config(message.to_string());
+
+        assert_eq!(api_error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(api_error.body.error_type, "ValidationError");
+        assert_eq!(api_error.body.message, format!("Validation error: {message}"));
     }
 
     #[test]

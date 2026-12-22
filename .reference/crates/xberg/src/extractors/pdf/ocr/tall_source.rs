@@ -1,0 +1,1634 @@
+//! Disjoint source-image OCR strips for strictly certified, unrotated scans.
+
+use super::hidden_layer::{decode_probe_stream, page_frame_and_contents, stream_filters};
+use super::pipeline::ocr_config_with_page_rotation_hint;
+use super::tall_geometry::{StripLimits, plan_strips};
+use crate::cancellation::CancellationToken;
+use crate::core::config::{ExtractionConfig, OcrConfig};
+use crate::plugins::OcrBackend;
+use crate::types::{ExtractedDocument, ProcessingWarning};
+use image::ImageEncoder;
+use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::Arc;
+use xberg_native_pdf::PdfDocument;
+use xberg_native_pdf::content::Operator;
+use xberg_native_pdf::content::parser::visit_complete_content_stream;
+use xberg_native_pdf::geometry::Rect;
+use xberg_native_pdf::object::Object;
+
+pub(super) mod augmentation;
+mod policy;
+// The pipeline budget-retry test reads the config-only verdict; that module is excluded
+// under `paddle_ocr`, which is when this re-export has no user. ~keep
+#[cfg(all(test, not(paddle_ocr)))]
+pub(super) use policy::unsupported_reason;
+pub(super) use policy::{Unrecovered, note_flat_structure, note_unrecovered, supports_for, unsupported_reason_for};
+#[cfg(test)]
+#[path = "tall_source/geometry_tests.rs"]
+mod geometry_tests;
+mod gray_jpeg;
+mod indexed;
+#[cfg(test)]
+#[path = "tall_source/neutral_rgb_tests.rs"]
+mod neutral_rgb_tests;
+mod ordered;
+mod read_geometry;
+mod region_probe;
+mod region_reconciliation;
+#[cfg(test)]
+pub(super) mod region_replay;
+mod row_reread;
+mod samples;
+mod standalone;
+pub(crate) use standalone::try_replace_standalone;
+#[cfg(test)]
+#[path = "tall_source/strip_certificate_tests.rs"]
+mod strip_certificate_tests;
+#[cfg(test)]
+mod strip_fixture;
+pub(super) use gray_jpeg::recover_after_gray_jpeg_render_failure;
+use samples::{
+    GrayPacking, decode_source_gray, flate_packing, retained_gray_bytes, source_density_allowed, source_frame,
+};
+
+const MAX_TILE_SIDE: u32 = 4096;
+const MIN_STANDARD_SOURCE_DPI: f64 = 150.0;
+const MAX_SOURCE_PIXELS: usize = 24_000_000;
+const MAX_STRIPS: usize = 16;
+const MIN_BLANK_ROWS: u32 = 20;
+const MIN_LIGHT_SAMPLE: u8 = 210;
+const MAX_LINE_ROWS: u32 = 80;
+const MAX_COLUMN_GAP: usize = 48;
+const MAX_CERTIFIED_SOURCE_LINES: usize = 256;
+const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+// Reserve input encoding, decoded pixels and preprocessing work for one tile.
+const TILE_BYTES_PER_PIXEL: usize = 24;
+const FIXED_WORK_BYTES: usize = 1024 * 1024;
+static STRIP_OCR: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+struct Source {
+    width: u32,
+    height: u32,
+    dpi: f64,
+    samples: Vec<u8>,
+    retained_bytes: usize,
+    certify_rows: bool,
+    reread_split_row: bool,
+}
+
+struct StripPlan {
+    source: Source,
+    rows: Vec<Range<u32>>,
+    ink_rows: Vec<Range<u32>>,
+}
+
+#[derive(Clone, Copy)]
+struct Attempt<'a> {
+    document: &'a PdfDocument,
+    page: usize,
+    raster: Option<(u32, u32, usize)>,
+    read_width: Option<u32>,
+    byte_limit: usize,
+    max_strips: usize,
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl<'a> Attempt<'a> {
+    fn new(
+        document: &'a PdfDocument,
+        page: usize,
+        raster: Option<(u32, u32, usize)>,
+        config: &'a ExtractionConfig,
+        ocr: &OcrConfig,
+    ) -> Self {
+        let defaults = crate::extractors::security::SecurityLimits::default();
+        let limits = config.security_limits.as_ref().unwrap_or(&defaults);
+        let ocr_limits = ocr.security_limits.as_ref();
+        let byte_limit = ocr_limits.map_or(limits.max_content_size, |ocr| {
+            limits.max_content_size.min(ocr.max_content_size)
+        });
+        let max_strips = ocr_limits
+            .map_or(limits.max_iterations, |ocr| {
+                limits.max_iterations.min(ocr.max_iterations)
+            })
+            .min(MAX_STRIPS);
+        Self {
+            document,
+            page,
+            raster,
+            read_width: raster.map(|raster| raster.0),
+            byte_limit,
+            max_strips,
+            cancel: config.cancel_token.as_ref(),
+        }
+    }
+}
+
+pub(super) async fn try_replace(
+    original: &mut ExtractedDocument,
+    backend: &Arc<dyn OcrBackend>,
+    config: &ExtractionConfig,
+    ocr: &OcrConfig,
+    (document, page): (&PdfDocument, usize),
+    (_, png, width, height): &super::rendering::EncodedPage,
+) -> crate::Result<bool> {
+    let source = (document, page);
+    let raster = (*width, *height);
+    // A table or formula detected in a render too small to read reliably is not evidence the page
+    // has one: the grid it classified came from an illegible raster, and the source strips carry
+    // the page's real text. A legible read keeps the veto, so its tables survive. ~keep
+    let read_is_illegible = original
+        .metadata
+        .image_preprocessing
+        .as_ref()
+        .is_some_and(super::rendering::read_is_from_an_illegible_render);
+    if (!original.tables.is_empty() || !original.formulas.is_empty()) && !read_is_illegible {
+        note_unrecovered(original, ocr, source, raster, Unrecovered::TablesOrFormulas);
+        return Ok(false);
+    }
+    let (Some(quality), Some(read_width)) = (
+        RecognitionQuality::from_result(original),
+        read_geometry::select_read_width(original, raster),
+    ) else {
+        note_unrecovered(original, ocr, source, raster, Unrecovered::InsufficientReadEvidence);
+        return Ok(false);
+    };
+    let mut attempt = Attempt::new(
+        document,
+        page,
+        Some((*width, *height, png.retained_bytes())),
+        config,
+        ocr,
+    );
+    attempt.read_width = Some(read_width);
+    let thresholds = ocr.quality_thresholds.clone().unwrap_or_default();
+    let mut source_refusal = None;
+    let recovered = recover(attempt, backend, ocr, &mut source_refusal).await?;
+    let why = match recovered {
+        Some((recovered, strips))
+            if should_replace_with_source_evidence(
+                &original.content,
+                quality,
+                &recovered,
+                &thresholds,
+                dictionary_ratio_is_diagnostic(ocr),
+            ) =>
+        {
+            read_geometry::record_original_frame(original, raster, page);
+            if read_is_illegible {
+                // The table or formula this read classified came from the illegible raster; it would
+                // be rendered beside the recovered strips as text the page does not say. ~keep
+                original.tables.clear();
+                original.formulas.clear();
+            }
+            apply_recovery(original, recovered, page, strips);
+            note_flat_structure(original, config, page);
+            return Ok(true);
+        }
+        Some(_) => Unrecovered::Rejected,
+        None if indexed::is_indexed_rgb_scan(&attempt) => Unrecovered::IndexedRgb,
+        None => source_refusal.unwrap_or(Unrecovered::Uncertified),
+    };
+    note_unrecovered(original, ocr, source, raster, why);
+    Ok(false)
+}
+
+pub(in crate::extractors::pdf) fn with_document_region_ocr_budget(
+    config: &ExtractionConfig,
+) -> Cow<'_, ExtractionConfig> {
+    let Some(ocr) = config.ocr.as_ref() else {
+        return Cow::Borrowed(config);
+    };
+    let enabled = |options: Option<&serde_json::Value>| {
+        options
+            .and_then(|options| options.get("source_region_recovery"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    };
+    let stage_enabled = ocr.pipeline.as_ref().is_some_and(|pipeline| {
+        pipeline
+            .stages
+            .iter()
+            .any(|stage| enabled(stage.backend_options.as_ref()))
+    });
+    if !enabled(ocr.backend_options.as_ref()) && !stage_enabled {
+        return Cow::Borrowed(config);
+    }
+    let requested = ocr
+        .backend_options
+        .as_ref()
+        .and_then(|options| options.get("source_region_max_calls"))
+        .map_or(MAX_STRIPS, |value| {
+            value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .unwrap_or(0)
+        });
+    let limit = requested
+        .min(MAX_STRIPS)
+        .min(
+            config
+                .security_limits
+                .as_ref()
+                .map_or(MAX_STRIPS, |limits| limits.max_iterations),
+        )
+        .min(
+            ocr.security_limits
+                .as_ref()
+                .map_or(MAX_STRIPS, |limits| limits.max_iterations),
+        );
+    let mut scoped = config.clone();
+    scoped.pdf_region_ocr_calls = Some(Arc::new(std::sync::atomic::AtomicUsize::new(limit)));
+    Cow::Owned(scoped)
+}
+
+pub(super) async fn probe_anchored_occurrences(
+    selected: &mut ExtractedDocument,
+    backend: &Arc<dyn OcrBackend>,
+    config: &ExtractionConfig,
+    ocr: &OcrConfig,
+    (pdf, page): (&PdfDocument, usize),
+    (_, png, width, height): &super::rendering::EncodedPage,
+) -> crate::Result<()> {
+    if ocr
+        .backend_options
+        .as_ref()
+        .and_then(|options| options.get("source_region_recovery"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Ok(());
+    }
+    let Some(budget) = config.pdf_region_ocr_calls.as_deref() else {
+        return Ok(());
+    };
+    let Some(read) = selected.retained_hocr_read.as_ref() else {
+        return Ok(());
+    };
+    use crate::core::config::OutputFormat;
+    let heading_only = match config.output_format {
+        OutputFormat::Plain => false,
+        OutputFormat::Markdown | OutputFormat::Html | OutputFormat::Djot | OutputFormat::DocTags => true,
+        _ => return Ok(()),
+    };
+    if selected.raw_ocr_source_frame.is_some()
+        || !crate::plugins::registry::get_ocr_backend_registry()
+            .read()
+            .is_builtin_tesseract(backend)
+        || !ocr
+            .tesseract_config
+            .as_ref()
+            .and_then(|tess| tess.preprocessing.as_ref())
+            .is_some_and(|p| !p.deskew)
+        || super::document::resolved_ocr_correction_degrees(&selected.metadata).is_some_and(|angle| angle != 0)
+        || !read_geometry::scale_only(
+            (*width, *height),
+            read.dimensions,
+            selected.metadata.image_preprocessing.as_ref(),
+        )
+    {
+        tracing::trace!("anchored OCR discovery declined selected raster geometry");
+        return Ok(());
+    }
+    let attempt = Attempt::new(pdf, page, Some((*width, *height, png.retained_bytes())), config, ocr);
+    let (source, collapsed_only) = if let Some(source) = indexed::IndexedSource::load(&attempt) {
+        (source, false)
+    } else {
+        if !selected.tables.is_empty() || !selected.formulas.is_empty() || read.dimensions.0 >= *width {
+            return Ok(());
+        }
+        // The checked scale-only hOCR frame determines lost detail. The render still owns its allocation. ~keep
+        let Some(source) = indexed::IndexedSource::load_with_selected_width(&attempt, Some(read.dimensions.0)) else {
+            return Ok(());
+        };
+        (source, true)
+    };
+    let edits = if collapsed_only {
+        region_probe::scan_collapsed_line(&attempt, &source, (backend, ocr), read, budget)
+            .await?
+            .map(|edit| vec![edit])
+    } else {
+        region_probe::scan_selected_inventory(&attempt, &source, backend, ocr, selected, (read, budget), heading_only)
+            .await?
+    };
+    if heading_only {
+        tracing::trace!(
+            edits = edits.as_ref().map_or(0, Vec::len),
+            public_structure = selected.document.is_some(),
+            private_structure = selected.ocr_internal_document.is_some(),
+            "structured OCR selected heading receipt"
+        );
+    }
+    if !collapsed_only
+        && !heading_only
+        && edits.is_none()
+        && let Some(insertion) =
+            region_probe::scan_owned_gap(&attempt, &source, backend, ocr, selected, read, budget).await?
+        && let Some(doc) = selected.ocr_internal_document.as_mut()
+    {
+        let id = insertion.anchors[1][0];
+        let mut matches = doc
+            .elements
+            .iter_mut()
+            .flat_map(|element| &mut element.ocr_source_spans)
+            .filter(|span| span.occurrence == id);
+        if let Some(owner) = matches.next()
+            && matches.next().is_none()
+        {
+            owner.insertion = Some(insertion);
+        }
+    }
+    if !heading_only
+        && let Some([first, last]) = edits.as_deref()
+        && selected.tables.is_empty()
+        && selected.formulas.is_empty()
+        && let Some(order) = region_probe::page_panel_order(&source, read, [first.0, last.0])
+        && let Some(doc) = selected.ocr_internal_document.as_mut()
+    {
+        let mut matches = doc
+            .elements
+            .iter_mut()
+            .flat_map(|element| &mut element.ocr_source_spans)
+            .filter(|span| span.occurrence == order.panel[2]);
+        if let Some(owner) = matches.next()
+            && matches.next().is_none()
+        {
+            owner.panel_order = Some(order);
+        }
+    }
+    if let Some(edits) = edits
+        && let Some(doc) = selected.ocr_internal_document.as_mut()
+        && edits.iter().all(|(id, _, _)| {
+            doc.elements
+                .iter()
+                .flat_map(|element| &element.ocr_source_spans)
+                .filter(|span| span.occurrence == *id)
+                .count()
+                == 1
+        })
+    {
+        let edit_count = edits.len();
+        for (id, expected, replacement) in edits {
+            if let Some(owner) = doc
+                .elements
+                .iter_mut()
+                .flat_map(|element| &mut element.ocr_source_spans)
+                .find(|span| span.occurrence == id)
+            {
+                owner.replacement = Some((expected, replacement, edit_count));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn should_replace(original_text: &str, quality: RecognitionQuality, recovered: &TextAccumulator) -> bool {
+    should_replace_with_source_evidence(original_text, quality, recovered, &Default::default(), true)
+}
+
+/// Whether the dictionary-invalid ratio can judge this read at all.
+///
+/// The ratio looks words up in the DAWG of the loaded language. That separates a clean read
+/// from garbage only when every requested language is English: a correct German read scores as
+/// mostly invalid against a German word list that carries the same English tag nouns, while the
+/// garbled downscaled read scores better because its short tokens are skipped. Comparing the two
+/// ratios then rejects the better read. ~keep
+fn dictionary_ratio_is_diagnostic(ocr: &OcrConfig) -> bool {
+    ocr.effective_tesseract_language()
+        .iter()
+        .all(|language| language == "eng")
+}
+
+fn should_replace_with_source_evidence(
+    original_text: &str,
+    quality: RecognitionQuality,
+    recovered: &TextAccumulator,
+    thresholds: &crate::core::config::OcrQualityThresholds,
+    dictionary_diagnostic: bool,
+) -> bool {
+    recovered.psm == Some(quality.psm)
+        && recovered.words > quality.words
+        && recovered.text.split_whitespace().count() > original_text.split_whitespace().count()
+        && recovered.confidence_sum > quality.mean_confidence * f64::from(recovered.words)
+        && (!dictionary_diagnostic
+            || recovered.worst_dictionary_invalid <= quality.dictionary_invalid
+            || recovered_bilevel_lines_are_clean(original_text, &quality, recovered, thresholds))
+        && u64::from(recovered.low_confidence_words) * u64::from(quality.words)
+            <= u64::from(quality.low_confidence_words) * u64::from(recovered.words)
+}
+
+fn recovered_bilevel_lines_are_clean(
+    original_text: &str,
+    quality: &RecognitionQuality,
+    recovered: &TextAccumulator,
+    thresholds: &crate::core::config::OcrQualityThresholds,
+) -> bool {
+    const MIN_STRIP_MEAN_CONFIDENCE: f64 = 85.0;
+    const MAX_STRIP_DICTIONARY_INVALID: f64 = 0.05;
+    recovered.complete_source_rows
+        && quality.mean_confidence < thresholds.min_ocr_mean_confidence
+        && super::scoring::is_ocr_recognition_noise(original_text, thresholds)
+        && !super::scoring::is_ocr_recognition_noise(&recovered.text, thresholds)
+        && recovered.lowest_strip_confidence >= MIN_STRIP_MEAN_CONFIDENCE.max(thresholds.min_ocr_mean_confidence)
+        && recovered.worst_dictionary_invalid <= MAX_STRIP_DICTIONARY_INVALID
+        && recovered.worst_dictionary_invalid <= thresholds.max_ocr_output_dict_invalid_word_ratio
+}
+
+fn apply_recovery(original: &mut ExtractedDocument, recovered: TextAccumulator, page: usize, strips: usize) {
+    use crate::ocr_metadata_keys::{OCR_PROCESSED_IMAGE_HEIGHT_METADATA_KEY, OCR_PROCESSED_IMAGE_WIDTH_METADATA_KEY};
+
+    original.content = recovered.text;
+    original.ocr_elements = None;
+    let mut document = super::document::flat_ocr_page_document(&original.content);
+    super::document::copy_source_strip_frames(&original.metadata, &mut document.metadata);
+    original.ocr_internal_document = Some(document);
+    original.metadata.image_preprocessing = None;
+    let additional = &mut original.metadata.additional;
+    // Neither the old raster frame nor the old word percentiles describe the recovered text. ~keep
+    for key in [
+        OCR_PROCESSED_IMAGE_WIDTH_METADATA_KEY,
+        OCR_PROCESSED_IMAGE_HEIGHT_METADATA_KEY,
+        "median_word_conf",
+        "p10_word_conf",
+        "word_iterator_skipped_count",
+        "dictionary_filtered_line_count",
+        "dictionary_kept_numeral_line_count",
+        "non_text_block_word_count",
+    ] {
+        additional.remove(key);
+    }
+    let words = f64::from(recovered.words);
+    additional.extend([
+        (Cow::Borrowed("word_count"), recovered.words.into()),
+        (
+            Cow::Borrowed("mean_text_conf"),
+            (recovered.confidence_sum / words).into(),
+        ),
+        (
+            Cow::Borrowed("low_conf_word_count"),
+            recovered.low_confidence_words.into(),
+        ),
+        (
+            Cow::Borrowed(DICTIONARY_INVALID),
+            (recovered.dictionary_invalid_sum / words).into(),
+        ),
+    ]);
+    original.processing_warnings.push(ProcessingWarning {
+        source: Cow::Borrowed("ocr"),
+        message: Cow::Owned(format!("Page {} OCR used {strips} source-image strips.", page + 1)),
+    });
+}
+
+async fn recover(
+    attempt: Attempt<'_>,
+    backend: &Arc<dyn OcrBackend>,
+    config: &OcrConfig,
+    source_refusal: &mut Option<Unrecovered>,
+) -> crate::Result<Option<(TextAccumulator, usize)>> {
+    let cancelled = || attempt.cancel.is_some_and(CancellationToken::is_cancelled);
+    if cancelled() {
+        return Err(crate::XbergError::Cancelled);
+    }
+    let (_, page_height) = super::rendering::page_dimensions_pt(attempt.document, attempt.page);
+    if page_height <= MAX_TILE_SIDE as f32 * 72.0 / MIN_STANDARD_SOURCE_DPI as f32 {
+        return Ok(None);
+    }
+    // Admit one source allocation process-wide. Waiting owns only the normal raster. ~keep
+    let _permit = tokio::select! {
+        permit = STRIP_OCR.acquire() => permit.expect("strip semaphore never closes"),
+        () = wait_for_cancel(attempt.cancel) => return Err(crate::XbergError::Cancelled),
+    };
+    if cancelled() {
+        return Err(crate::XbergError::Cancelled);
+    }
+    let Some(StripPlan { source, rows, ink_rows }) = prepare(&attempt, cancelled, source_refusal) else {
+        return if cancelled() {
+            Err(crate::XbergError::Cancelled)
+        } else {
+            Ok(None)
+        };
+    };
+    let mut config = ocr_config_with_page_rotation_hint(config, 0, Some(source.dpi), true, false, false).into_owned();
+    config.element_config = (!ink_rows.is_empty()).then_some(crate::types::OcrElementConfig {
+        include_elements: true,
+        min_level: crate::types::OcrElementLevel::Line,
+        ..Default::default()
+    });
+    if let Some(tesseract) = config.tesseract_config.as_mut() {
+        let mut preprocessing = crate::types::ImagePreprocessingConfig {
+            target_dpi: source.dpi.round() as i32,
+            ..Default::default()
+        };
+        if source.reread_split_row {
+            preprocessing.deskew = false;
+            preprocessing.binarization_method = "none".to_owned();
+        }
+        tesseract.preprocessing = Some(preprocessing);
+    }
+    if let Some(options) = config.backend_options.as_mut() {
+        options["use_cache"] = serde_json::Value::Bool(false);
+    }
+    // A source without a line certificate has no ink rows to lose: the strip plan's blank-band
+    // cuts define its coverage, and the read is accepted on its own evidence below. ~keep
+    let mut output = TextAccumulator {
+        complete_source_rows: true,
+        lowest_strip_confidence: 100.0,
+        ..Default::default()
+    };
+    let strip_count = rows.len();
+    let mut may_reread = source.reread_split_row && strip_count + row_reread::EXTRA_CALLS <= attempt.max_strips;
+    for rows in rows {
+        if cancelled() {
+            return Err(crate::XbergError::Cancelled);
+        }
+        let Some(png) = source.encode_rows(rows.clone()) else {
+            return Ok(None);
+        };
+        let result = backend.process_image_owned(bytes::Bytes::from(png), &config).await;
+        if cancelled() {
+            return Err(crate::XbergError::Cancelled);
+        }
+        let Ok(result) = result else {
+            return Ok(None);
+        };
+        let certified = certified_strip_lines(&result, source.width, &rows, &ink_rows);
+        if source.dpi < MIN_STANDARD_SOURCE_DPI && !certified {
+            if !std::mem::take(&mut may_reread) {
+                return Ok(None);
+            }
+            let Some(replacement) =
+                row_reread::reread(&source, &rows, &ink_rows, &result, (backend, &config), cancelled).await?
+            else {
+                return Ok(None);
+            };
+            if !replacement.into_iter().all(|part| output.add(part)) {
+                return Ok(None);
+            }
+            continue;
+        }
+        if !ink_rows.is_empty() {
+            output.complete_source_rows &= certified;
+        }
+        if !output.add(result) {
+            return Ok(None);
+        }
+    }
+    Ok(Some((output, strip_count)))
+}
+
+fn certified_strip_lines(result: &ExtractedDocument, width: u32, strip: &Range<u32>, ink: &[Range<u32>]) -> bool {
+    use crate::ocr_metadata_keys::{OCR_PROCESSED_IMAGE_HEIGHT_METADATA_KEY, OCR_PROCESSED_IMAGE_WIDTH_METADATA_KEY};
+    use crate::types::{OcrBoundingGeometry, OcrElementLevel};
+
+    let metadata = &result.metadata.additional;
+    let height = strip.end - strip.start;
+    if metadata
+        .get(OCR_PROCESSED_IMAGE_WIDTH_METADATA_KEY)
+        .and_then(serde_json::Value::as_u64)
+        != Some(u64::from(width))
+        || metadata
+            .get(OCR_PROCESSED_IMAGE_HEIGHT_METADATA_KEY)
+            .and_then(serde_json::Value::as_u64)
+            != Some(u64::from(height))
+    {
+        return false;
+    }
+    let Some(elements) = &result.ocr_elements else {
+        return false;
+    };
+    let mut returned = result.content.lines().filter(|line| !line.trim().is_empty());
+    let mut expected = ink
+        .iter()
+        .filter(|band| strip.start <= band.start && band.end <= strip.end)
+        .peekable();
+    if expected.peek().is_none() {
+        return false;
+    }
+    for line in elements.iter().filter(|element| element.level == OcrElementLevel::Line) {
+        let (Some(band), Some(text)) = (expected.next(), returned.next()) else {
+            return false;
+        };
+        let OcrBoundingGeometry::Rectangle {
+            left,
+            top,
+            width: line_width,
+            height: line_height,
+        } = line.geometry
+        else {
+            return false;
+        };
+        let (Some(right), Some(bottom)) = (left.checked_add(line_width), top.checked_add(line_height)) else {
+            return false;
+        };
+        if line_width == 0
+            || line_height == 0
+            || right > width
+            || bottom > height
+            || !line.text.split_whitespace().eq(text.split_whitespace())
+        {
+            return false;
+        }
+        let overlaps = |other: &Range<u32>| top + strip.start < other.end && bottom + strip.start > other.start;
+        if !overlaps(band) || ink.iter().any(|other| other != band && overlaps(other)) {
+            return false;
+        }
+    }
+    expected.next().is_none() && returned.next().is_none()
+}
+
+async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
+    let Some(cancel) = cancel else {
+        return std::future::pending().await;
+    };
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn prepare(
+    attempt: &Attempt<'_>,
+    cancelled: impl Fn() -> bool,
+    source_refusal: &mut Option<Unrecovered>,
+) -> Option<StripPlan> {
+    if attempt.max_strips < 2 {
+        return None;
+    }
+    let normal_bytes = if let Some((width, height, encoded)) = attempt.raster {
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+            .checked_add(encoded)?
+    } else {
+        0
+    };
+    let available = attempt
+        .byte_limit
+        .checked_sub(normal_bytes)?
+        .checked_sub(FIXED_WORK_BYTES)?;
+    let source = certify(
+        attempt.document,
+        attempt.page,
+        attempt.read_width,
+        available,
+        source_refusal,
+    )?;
+    let max_tile_pixels = available.checked_sub(source.retained_bytes)? / TILE_BYTES_PER_PIXEL;
+    let mut bands = source.blank_bands(&cancelled, if source.certify_rows { 1 } else { MIN_BLANK_ROWS })?;
+    let ink_rows = if source.certify_rows
+        && bands.len() <= MAX_CERTIFIED_SOURCE_LINES + 1
+        && bands.first().is_some_and(|band| band.start == 0)
+        && bands.last().is_some_and(|band| band.end == source.height)
+    {
+        bands.windows(2).map(|pair| pair[0].end..pair[1].start).collect()
+    } else {
+        Vec::new()
+    };
+    if (attempt.raster.is_none() || source.dpi < MIN_STANDARD_SOURCE_DPI) && ink_rows.is_empty() {
+        return None;
+    }
+    bands.retain(|band| band.end - band.start >= MIN_BLANK_ROWS);
+    let mut plan = plan_strips(
+        source.width,
+        source.height,
+        StripLimits {
+            max_dimension: MAX_TILE_SIDE,
+            max_lookback: 1024,
+            max_tiles: attempt.max_strips,
+            max_tile_pixels: max_tile_pixels as u64,
+            max_total_pixels: MAX_SOURCE_PIXELS as u64,
+        },
+        &bands,
+        cancelled,
+    )
+    .ok()?;
+    // A tile boundary can leave a final strip containing only certified blank rows. ~keep
+    plan.rows.retain(|rows| {
+        !bands
+            .iter()
+            .any(|band| band.start <= rows.start && rows.end <= band.end)
+    });
+    (plan.rows.len() >= 2).then_some(StripPlan {
+        source,
+        rows: plan.rows,
+        ink_rows,
+    })
+}
+
+fn certify(
+    doc: &PdfDocument,
+    page: usize,
+    rendered_width: Option<u32>,
+    byte_limit: usize,
+    source_refusal: &mut Option<Unrecovered>,
+) -> Option<Source> {
+    let (frame, content) = page_frame_and_contents(doc, page)?;
+    let Object::Stream { dict, data } = content else {
+        return None;
+    };
+    if dict.contains_key("DecodeParms") {
+        return None;
+    }
+    let filters = stream_filters(dict.get("Filter"))?;
+    let paint = decode_probe_stream(&data, filters, 4096, byte_limit)?;
+    let name = image_name(&paint, frame)?;
+    let resources = doc.get_page_resources(page).ok()?;
+    let resources = resources.as_dict()?;
+    if resources.contains_key("ColorSpace") {
+        return None;
+    }
+    let xobjects = doc.resolve_object(resources.get("XObject")?).ok()?;
+    let Object::Stream { dict, data } = doc.resolve_object(xobjects.as_dict()?.get(&name)?).ok()? else {
+        return None;
+    };
+    if dict.get("Subtype")?.as_name()? != "Image"
+        || [
+            "Mask",
+            "SMask",
+            "SMaskInData",
+            "Decode",
+            "ImageMask",
+            "Alternates",
+            "OC",
+        ]
+        .iter()
+        .any(|key| dict.contains_key(*key))
+    {
+        return None;
+    }
+    let (width, height, dpi) = source_frame(&dict, frame, rendered_width)?;
+    // Keep this gray/JPEG image certificate's scalar-only grammar unchanged;
+    // shared content probes and Indexed image certification admit singleton Flate arrays. ~keep
+    let packing = match (rendered_width, dict.get("Filter")?.as_name()?) {
+        (None, "DCTDecode")
+            if dict.get("ColorSpace")?.as_name()? == "DeviceGray"
+                && dict.get("BitsPerComponent")?.as_integer()? == 8
+                && !dict.contains_key("DecodeParms") =>
+        {
+            None
+        }
+        (Some(_), "FlateDecode") => Some(flate_packing_or_refusal(
+            &dict,
+            (width, height, dpi),
+            (data.len(), byte_limit),
+            source_refusal,
+        )?),
+        _ => return None,
+    };
+    source_density_or_refusal(packing, (width, height, dpi), (data.len(), byte_limit), source_refusal)?;
+    let (samples, retained_bytes) = if let Some(packing) = packing {
+        decode_source_gray(&data, width as usize, height as usize, packing, byte_limit)?
+    } else {
+        let samples = crate::extraction::image::decode_sequential_gray_jpeg(&data, (width, height), byte_limit)?;
+        let retained_bytes = samples.capacity().checked_add(data.len())?;
+        (samples, retained_bytes)
+    };
+    Some(Source {
+        width,
+        height,
+        dpi,
+        samples,
+        retained_bytes,
+        certify_rows: dpi < MIN_STANDARD_SOURCE_DPI || packing.is_none_or(GrayPacking::requires_line_certificate),
+        reread_split_row: dpi < MIN_STANDARD_SOURCE_DPI && packing == Some(GrayPacking::NeutralRgb),
+    })
+}
+
+fn source_density_or_refusal(
+    packing: Option<GrayPacking>,
+    (width, height, dpi): (u32, u32, f64),
+    (compressed_len, byte_limit): (usize, usize),
+    source_refusal: &mut Option<Unrecovered>,
+) -> Option<()> {
+    if source_density_allowed(dpi, packing) {
+        return Some(());
+    }
+    let (width, height) = (width as usize, height as usize);
+    if packing == Some(GrayPacking::Bilevel)
+        && dpi < MIN_STANDARD_SOURCE_DPI
+        && packed_gray_peak_bytes(compressed_len, width, height, width.div_ceil(8))
+            .is_some_and(|peak| peak <= byte_limit)
+    {
+        *source_refusal = Some(Unrecovered::BilevelBelowDensity(dpi));
+    }
+    None
+}
+
+fn flate_packing_or_refusal(
+    dict: &std::collections::HashMap<String, Object>,
+    frame: (u32, u32, f64),
+    (compressed_len, byte_limit): (usize, usize),
+    source_refusal: &mut Option<Unrecovered>,
+) -> Option<GrayPacking> {
+    let Some(packing) = flate_packing(dict, frame.0) else {
+        *source_refusal = flate_refusal(dict, frame, compressed_len, byte_limit);
+        return None;
+    };
+    Some(packing)
+}
+
+fn flate_refusal(
+    dict: &std::collections::HashMap<String, Object>,
+    (width, height, dpi): (u32, u32, f64),
+    compressed_len: usize,
+    byte_limit: usize,
+) -> Option<Unrecovered> {
+    let (width, height) = (width as usize, height as usize);
+    let peak_bytes = packed_gray_peak_bytes(compressed_len, width, height, width.div_ceil(2))?;
+    (dict.get("ColorSpace").and_then(Object::as_name) == Some("DeviceGray")
+        && dict.get("BitsPerComponent").and_then(Object::as_integer) == Some(4)
+        && !dict.contains_key("DecodeParms")
+        && source_density_allowed(dpi, Some(GrayPacking::Byte))
+        && peak_bytes <= byte_limit)
+        .then_some(Unrecovered::FourBitGrayFlate)
+}
+
+fn packed_gray_peak_bytes(compressed: usize, width: usize, height: usize, stride: usize) -> Option<usize> {
+    let packed = stride.checked_mul(height)?;
+    retained_gray_bytes(compressed, width.checked_mul(height)?)?.checked_add(packed)
+}
+
+pub(super) fn image_name(paint: &[u8], frame: Rect) -> Option<String> {
+    let mut index = 0;
+    let mut image = None;
+    let complete = visit_complete_content_stream(paint, 4, |operator| {
+        match (index, operator) {
+            (0, Operator::SaveState) | (3, Operator::RestoreState) => {}
+            (1, Operator::Cm { a, b, c, d, e, f })
+                if (a, b, c, d, e, f) == (frame.width, 0.0, 0.0, frame.height, frame.x, frame.y) => {}
+            (2, Operator::Do { name }) => image = Some(name),
+            _ => return false,
+        }
+        index += 1;
+        true
+    })
+    .ok()?;
+    if complete && index == 4 { image } else { None }
+}
+
+impl Source {
+    fn encode_rows(&self, rows: Range<u32>) -> Option<Vec<u8>> {
+        let width = self.width as usize;
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &self.samples[rows.start as usize * width..rows.end as usize * width],
+                self.width,
+                rows.end - rows.start,
+                image::ExtendedColorType::L8,
+            )
+            .ok()?;
+        Some(bytes)
+    }
+
+    fn blank_bands(&self, cancelled: impl Fn() -> bool, min_rows: u32) -> Option<Vec<Range<u32>>> {
+        let mut bands = Vec::new();
+        let mut start = None;
+        let mut line = LineFootprint::new(self.width as usize, self.dpi);
+        for (y, row) in self.samples.chunks_exact(self.width as usize).enumerate() {
+            if cancelled() {
+                return None;
+            }
+            let y = y as u32;
+            if row[0] >= MIN_LIGHT_SAMPLE && row.iter().all(|&sample| sample == row[0]) {
+                line.finish()?;
+                start.get_or_insert(y);
+            } else {
+                line.add(row)?;
+                if let Some(first) = start.take()
+                    && y - first >= min_rows
+                {
+                    bands.push(first..y);
+                }
+            }
+        }
+        line.finish()?;
+        if let Some(first) = start
+            && self.height - first >= min_rows
+        {
+            bands.push(first..self.height);
+        }
+        Some(bands)
+    }
+}
+
+// A consistent narrow line start and no wide internal gaps exclude common
+// multi-column or non-text strips before top-to-bottom concatenation. ~keep
+struct LineFootprint {
+    columns: Vec<bool>,
+    first_ink: Option<usize>,
+    rows: u32,
+    max_rows: u32,
+    max_gap: usize,
+}
+
+impl LineFootprint {
+    fn new(width: usize, dpi: f64) -> Self {
+        // Retain the existing low-density certificate bounds instead of tightening them. ~keep
+        let scale = (dpi / MIN_STANDARD_SOURCE_DPI).max(1.0);
+        Self {
+            max_rows: (f64::from(MAX_LINE_ROWS) * scale).floor() as u32,
+            max_gap: (MAX_COLUMN_GAP as f64 * scale).ceil() as usize,
+            columns: vec![false; width],
+            first_ink: None,
+            rows: 0,
+        }
+    }
+
+    fn add(&mut self, row: &[u8]) -> Option<()> {
+        self.rows += 1;
+        if self.rows > self.max_rows {
+            return None;
+        }
+        for (column, &sample) in self.columns.iter_mut().zip(row) {
+            *column |= sample < MIN_LIGHT_SAMPLE;
+        }
+        Some(())
+    }
+
+    fn finish(&mut self) -> Option<()> {
+        if self.rows == 0 {
+            return Some(());
+        }
+        let left = self.columns.iter().position(|&ink| ink)?;
+        let right = self.columns.iter().rposition(|&ink| ink)?;
+        let first = *self.first_ink.get_or_insert(left);
+        if left.abs_diff(first) >= self.max_gap
+            || self.columns[left..=right]
+                .split(|&ink| ink)
+                .any(|gap| gap.len() >= self.max_gap)
+        {
+            return None;
+        }
+        self.columns.fill(false);
+        self.rows = 0;
+        Some(())
+    }
+}
+
+const DICTIONARY_INVALID: &str = crate::ocr_metadata_keys::OCR_TESSERACT_DICT_INVALID_WORD_RATIO_METADATA_KEY;
+
+struct RecognitionQuality {
+    psm: i32,
+    words: u32,
+    mean_confidence: f64,
+    low_confidence_words: u32,
+    dictionary_invalid: f64,
+}
+
+impl RecognitionQuality {
+    fn from_result(result: &ExtractedDocument) -> Option<Self> {
+        let metadata = &result.metadata.additional;
+        let words = super::word_count_of(metadata)?;
+        // A standalone picture keeps an `Image` format record and reports the OCR PSM in
+        // its additional metadata; a PDF page carries it in `FormatMetadata::Ocr`. ~keep
+        let additional_psm = || {
+            metadata.get("psm").and_then(|value| {
+                value
+                    .as_str()
+                    .and_then(|text| text.parse().ok())
+                    .or_else(|| value.as_i64().and_then(|number| i32::try_from(number).ok()))
+            })
+        };
+        let psm = match result.metadata.format.as_ref() {
+            Some(crate::types::FormatMetadata::Ocr(format)) => format.psm,
+            // A standalone picture records its format after the OCR read and keeps the
+            // PSM in additional metadata. ~keep
+            Some(crate::types::FormatMetadata::Image(_)) | None => additional_psm()?,
+            _ => return None,
+        };
+        // A page read may return no words at all. The strips still need its PSM, and an
+        // empty baseline cannot be beaten on confidence, dictionary or low-confidence
+        // ratios, so only a clean strip read can replace it. ~keep
+        if words == 0 {
+            return Some(Self {
+                psm,
+                words: 0,
+                mean_confidence: 0.0,
+                low_confidence_words: 0,
+                dictionary_invalid: 1.0,
+            });
+        }
+        Some(Self {
+            psm,
+            words,
+            mean_confidence: super::mean_text_conf_of(metadata).filter(|mean| (0.0..=100.0).contains(mean))?,
+            low_confidence_words: metadata
+                .get("low_conf_word_count")?
+                .as_u64()
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|&count| count <= words)?,
+            dictionary_invalid: metadata
+                .get(DICTIONARY_INVALID)?
+                .as_f64()
+                .filter(|ratio| (0.0..=1.0).contains(ratio))?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct TextAccumulator {
+    psm: Option<i32>,
+    text: String,
+    words: u32,
+    low_confidence_words: u32,
+    confidence_sum: f64,
+    dictionary_invalid_sum: f64,
+    worst_dictionary_invalid: f64,
+    lowest_strip_confidence: f64,
+    complete_source_rows: bool,
+}
+
+impl TextAccumulator {
+    fn add(&mut self, result: ExtractedDocument) -> bool {
+        let text = result.content.trim();
+        if text.is_empty()
+            || !result.tables.is_empty()
+            || !result.formulas.is_empty()
+            || !result.processing_warnings.is_empty()
+            || result.metadata.error.is_some()
+            || result
+                .metadata
+                .image_preprocessing
+                .as_ref()
+                .is_some_and(|metadata| metadata.resize_error.is_some())
+            || [
+                "word_iterator_skipped_count",
+                "dictionary_filtered_line_count",
+                "non_text_block_word_count",
+            ]
+            .iter()
+            .any(|key| {
+                result
+                    .metadata
+                    .additional
+                    .get(*key)
+                    .is_some_and(|count| count.as_u64() != Some(0))
+            })
+            || self.text.len().saturating_add(text.len()).saturating_add(1) > MAX_OUTPUT_BYTES
+        {
+            return false;
+        }
+        let Some(quality) = RecognitionQuality::from_result(&result) else {
+            return false;
+        };
+        let Some(total_words) = self.words.checked_add(quality.words) else {
+            return false;
+        };
+        if self.psm.is_some_and(|psm| psm != quality.psm) {
+            return false;
+        }
+        self.psm = Some(quality.psm);
+        // A strip boundary is a blank band, so the blocks on either side stay separate paragraphs. ~keep
+        if !self.text.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        self.text.push_str(text);
+        self.words = total_words;
+        self.low_confidence_words += quality.low_confidence_words;
+        self.confidence_sum += quality.mean_confidence * f64::from(quality.words);
+        // Use the worst strip for acceptance. The reported ratio weights by retained word count,
+        // because the backend does not expose the dictionary-specific denominator. ~keep
+        self.worst_dictionary_invalid = self.worst_dictionary_invalid.max(quality.dictionary_invalid);
+        self.lowest_strip_confidence = self.lowest_strip_confidence.min(quality.mean_confidence);
+        self.dictionary_invalid_sum += quality.dictionary_invalid * f64::from(quality.words);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::hidden_layer::decode_exact_flate;
+    use super::*;
+    use std::io::Write;
+
+    const TALL_FIXTURE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/repros/tall-scan-strips/strict-tall.pdf"
+    ));
+
+    fn recognized(content: &str, mean: f64, invalid: f64, words: u32) -> ExtractedDocument {
+        let mut result = ExtractedDocument {
+            content: content.into(),
+            ..Default::default()
+        };
+        result.metadata.format = Some(crate::types::FormatMetadata::Ocr(crate::types::OcrMetadata {
+            language: "eng".into(),
+            psm: 11,
+            output_format: "markdown".into(),
+            table_count: 0,
+            table_rows: None,
+            table_cols: None,
+        }));
+        result.metadata.additional.extend([
+            (Cow::Borrowed("mean_text_conf"), mean.into()),
+            (Cow::Borrowed("word_count"), words.into()),
+            (Cow::Borrowed("low_conf_word_count"), 0.into()),
+            (
+                Cow::Borrowed(crate::ocr_metadata_keys::OCR_TESSERACT_DICT_INVALID_WORD_RATIO_METADATA_KEY),
+                invalid.into(),
+            ),
+        ]);
+        result
+    }
+
+    #[test]
+    fn more_low_confidence_or_dictionary_invalid_words_do_not_replace_original() {
+        let original = recognized("The clean original", 96.0, 0.0, 3);
+        let low_confidence = recognized("The clean original has more words", 72.0, 0.0, 6);
+        let invalid_words = recognized("The clean original xzzz yyzz", 98.0, 0.4, 5);
+        for candidate in [low_confidence, invalid_words] {
+            let mut recovered = TextAccumulator::default();
+            assert!(recovered.add(candidate));
+            assert!(!should_replace(
+                &original.content,
+                RecognitionQuality::from_result(&original).unwrap(),
+                &recovered
+            ));
+        }
+    }
+
+    #[test]
+    fn strip_reports_incomplete_word_iteration_and_is_rejected() {
+        let mut result = recognized("The clean original has more words", 98.0, 0.0, 6);
+        result
+            .metadata
+            .additional
+            .insert(Cow::Borrowed("word_iterator_skipped_count"), 1.into());
+        let mut recovered = TextAccumulator::default();
+        assert!(!recovered.add(result));
+        assert!(recovered.text.is_empty());
+    }
+
+    #[test]
+    fn accepted_recovery_updates_text_metrics_and_keeps_page_diagnostics() {
+        let mut original = recognized("The clean original", 90.0, 0.1, 3);
+        original.mime_type = Cow::Borrowed("application/pdf");
+        original.metadata.extraction_duration_ms = Some(21);
+        original.metadata.additional.insert(Cow::Borrowed("psm"), "11".into());
+        original
+            .metadata
+            .additional
+            .insert(Cow::Borrowed("median_word_conf"), 88.into());
+        for key in ["dictionary_filtered_line_count", "dictionary_kept_numeral_line_count"] {
+            original.metadata.additional.insert(Cow::Borrowed(key), 1.into());
+        }
+        original.processing_warnings.push(ProcessingWarning {
+            source: Cow::Borrowed("ocr"),
+            message: Cow::Borrowed("original diagnostic"),
+        });
+        let mut recovered = TextAccumulator::default();
+        assert!(recovered.add(recognized("The clean original", 94.0, 0.0, 3)));
+        assert!(recovered.add(recognized("has more words", 96.0, 0.0, 3)));
+        assert!(should_replace(
+            &original.content,
+            RecognitionQuality::from_result(&original).unwrap(),
+            &recovered
+        ));
+        apply_recovery(&mut original, recovered, 1, 2);
+
+        assert_eq!(original.content, "The clean original\n\nhas more words");
+        assert_eq!(original.mime_type, "application/pdf");
+        assert_eq!(original.metadata.extraction_duration_ms, Some(21));
+        assert_eq!(original.metadata.additional["psm"], "11");
+        assert!(matches!(
+            original.metadata.format,
+            Some(crate::types::FormatMetadata::Ocr(format)) if format.psm == 11
+        ));
+        assert_eq!(original.metadata.additional["word_count"], 6);
+        assert_eq!(original.metadata.additional["mean_text_conf"], 95.0);
+        assert_eq!(original.metadata.additional["low_conf_word_count"], 0);
+        assert!(!original.metadata.additional.contains_key("median_word_conf"));
+        assert!(
+            !original
+                .metadata
+                .additional
+                .contains_key("dictionary_filtered_line_count")
+        );
+        assert!(
+            !original
+                .metadata
+                .additional
+                .contains_key("dictionary_kept_numeral_line_count")
+        );
+        assert_eq!(original.processing_warnings[0].message, "original diagnostic");
+        assert_eq!(
+            original.processing_warnings[1].message,
+            "Page 2 OCR used 2 source-image strips."
+        );
+    }
+
+    #[test]
+    fn gray_source_requires_exact_stream_end_and_size() {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&[0, 1, 254, 255]).unwrap();
+        let mut compressed = encoder.finish().unwrap();
+        assert_eq!(decode_exact_flate(&compressed, 4), Some(vec![0, 1, 254, 255]));
+        assert_eq!(decode_exact_flate(&compressed, 3), None);
+        assert_eq!(decode_exact_flate(&compressed, 5), None);
+        assert_eq!(decode_exact_flate(&compressed[..compressed.len() - 1], 4), None);
+        compressed.push(0);
+        assert_eq!(decode_exact_flate(&compressed, 4), None);
+    }
+
+    #[test]
+    fn bilevel_source_ignores_padding_and_budgets_packed_and_expanded_rows() {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&[0b1010_0101, 0b0111_1111, 0b0101_1010, 0b1000_0000])
+            .unwrap();
+        let compressed = encoder.finish().unwrap();
+        let retained = compressed.len() + 18 + 1;
+        let peak = retained + 4;
+        let expected = vec![255, 0, 255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 255, 255, 0, 255, 0, 255];
+        assert_eq!(
+            decode_source_gray(&compressed, 9, 2, GrayPacking::Bilevel, peak),
+            Some((expected, retained))
+        );
+        assert_eq!(
+            decode_source_gray(&compressed, 9, 2, GrayPacking::Bilevel, peak - 1),
+            None
+        );
+        assert_eq!(decode_source_gray(&compressed, 9, 1, GrayPacking::Bilevel, peak), None);
+    }
+
+    #[test]
+    fn neutral_rgb_source_requires_equal_channels_and_simultaneous_buffers() {
+        let compress = |samples: &[u8]| {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(samples).unwrap();
+            encoder.finish().unwrap()
+        };
+        let neutral = compress(&[10, 10, 10, 205, 205, 205]);
+        let coloured = compress(&[10, 10, 10, 205, 206, 205]);
+        let retained = neutral.len() + 2 + 1;
+        let peak = retained + 6;
+        assert_eq!(
+            decode_source_gray(&neutral, 2, 1, GrayPacking::NeutralRgb, peak),
+            Some((vec![10, 205], retained))
+        );
+        assert_eq!(
+            decode_source_gray(&neutral, 2, 1, GrayPacking::NeutralRgb, peak - 1),
+            None
+        );
+        assert_eq!(
+            decode_source_gray(&coloured, 2, 1, GrayPacking::NeutralRgb, usize::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn source_line_proof_rejects_a_split_or_omission_of_an_ink_row() {
+        use crate::ocr_metadata_keys::{
+            OCR_PROCESSED_IMAGE_HEIGHT_METADATA_KEY, OCR_PROCESSED_IMAGE_WIDTH_METADATA_KEY,
+        };
+        use crate::types::{OcrBoundingGeometry, OcrElement, OcrElementLevel};
+        let line = |text: &str, top| OcrElement {
+            text: text.to_owned(),
+            level: OcrElementLevel::Line,
+            geometry: OcrBoundingGeometry::Rectangle {
+                left: 20,
+                top,
+                width: 100,
+                height: 5,
+            },
+            ..Default::default()
+        };
+        let mut result = ExtractedDocument {
+            content: "one\ntwo".to_owned(),
+            ocr_elements: Some(vec![line("one", 11), line("two", 30)]),
+            ..Default::default()
+        };
+        result
+            .metadata
+            .additional
+            .insert(Cow::Borrowed(OCR_PROCESSED_IMAGE_WIDTH_METADATA_KEY), 200.into());
+        result
+            .metadata
+            .additional
+            .insert(Cow::Borrowed(OCR_PROCESSED_IMAGE_HEIGHT_METADATA_KEY), 60.into());
+        let ink = [110..117, 130..137];
+        assert!(certified_strip_lines(&result, 200, &(100..160), &ink));
+        result.ocr_elements.as_mut().unwrap()[1] = line("two", 12);
+        assert!(!certified_strip_lines(&result, 200, &(100..160), &ink));
+        result.ocr_elements.as_mut().unwrap().pop();
+        result.content = "one".to_owned();
+        assert!(!certified_strip_lines(&result, 200, &(100..160), &ink));
+    }
+
+    fn source_with_filter_spellings(singleton_content: bool, singleton_image: bool) -> PdfDocument {
+        let mut pdf = lopdf::Document::load_mem(TALL_FIXTURE).unwrap();
+        let mut images = 0;
+        let mut contents = 0;
+        for stream in pdf
+            .objects
+            .values_mut()
+            .filter_map(|object| object.as_stream_mut().ok())
+        {
+            if stream.dict.get(b"Subtype").and_then(lopdf::Object::as_name).ok() == Some(b"Image") {
+                assert_eq!(stream.dict.get(b"Filter").unwrap().as_name().unwrap(), b"FlateDecode");
+                if singleton_image {
+                    stream
+                        .dict
+                        .set("Filter", vec![lopdf::Object::Name(b"FlateDecode".to_vec())]);
+                }
+                images += 1;
+            } else {
+                if singleton_content {
+                    let paint = stream.decompressed_content().unwrap();
+                    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                    encoder.write_all(&paint).unwrap();
+                    stream.set_content(encoder.finish().unwrap());
+                    stream
+                        .dict
+                        .set("Filter", vec![lopdf::Object::Name(b"FlateDecode".to_vec())]);
+                    assert_eq!(stream.decompressed_content().unwrap(), paint);
+                }
+                contents += 1;
+            }
+        }
+        assert_eq!((images, contents), (1, 1));
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        PdfDocument::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn non_indexed_image_certificate_keeps_scalar_filters_while_content_probes_accept_singletons() {
+        for (content, image, admitted) in [(false, false, true), (true, false, true), (true, true, false)] {
+            let document = source_with_filter_spellings(content, image);
+            assert_eq!(
+                certify(&document, 0, Some(1100), 100 * 1024 * 1024, &mut None).is_some(),
+                admitted
+            );
+        }
+    }
+
+    fn four_bit_gray_source(extra_paint: bool) -> PdfDocument {
+        let mut pdf = lopdf::Document::load_mem(TALL_FIXTURE).expect("ordinary grayscale text fixture");
+        let image = pdf.get_object_mut((5, 0)).unwrap().as_stream_mut().unwrap();
+        let width = image.dict.get(b"Width").unwrap().as_i64().unwrap() as usize;
+        let height = image.dict.get(b"Height").unwrap().as_i64().unwrap() as usize;
+        assert_eq!((width, height), (1275, 9000));
+        let samples = image.get_plain_content_with_limit(width * height).unwrap();
+        assert_eq!(samples.len(), width * height);
+        let mut packed = Vec::with_capacity(width.div_ceil(2) * height);
+        for row in samples.chunks_exact(width) {
+            packed.extend(
+                row.chunks(2)
+                    .map(|pair| (pair[0] & 0xf0) | (pair.get(1).copied().unwrap_or(255) >> 4)),
+            );
+        }
+        assert_eq!(packed.len(), width.div_ceil(2) * height);
+        image.set_plain_content(packed);
+        image.dict.set("BitsPerComponent", 4i64);
+        image.compress().expect("compress the valid four-bit scan");
+        assert_eq!(image.dict.get(b"Filter").unwrap().as_name().unwrap(), b"FlateDecode");
+
+        if extra_paint {
+            let content = pdf.get_object_mut((4, 0)).unwrap().as_stream_mut().unwrap();
+            let mut paint = content.decompressed_content().unwrap();
+            paint.extend_from_slice(b"\n0 0 2 2 re f\n");
+            content.set_plain_content(paint);
+        }
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        PdfDocument::from_bytes(bytes).expect("read valid synthetic PDF")
+    }
+
+    #[test]
+    fn existing_bilevel_scans_reach_the_source_density_gate() {
+        let low = include_bytes!("../../../../../../fixtures/repros/tall-scan-strips/bilevel-120.pdf");
+        let standard = include_bytes!("../../../../../../fixtures/repros/tall-scan-strips/bilevel-tall.pdf");
+        const BUDGET: usize = 32 * 1024 * 1024;
+        const READ_WIDTH: Option<u32> = Some(435);
+        for (bytes, expected_dpi, allowed) in [(low.as_slice(), 120.0, false), (standard.as_slice(), 150.0, true)] {
+            let document = PdfDocument::from_bytes(bytes.to_vec()).expect("open tagged bilevel scan");
+            let (frame, Object::Stream { dict, data }) =
+                page_frame_and_contents(&document, 0).expect("single page content")
+            else {
+                panic!("expected the page's content stream");
+            };
+            assert!(!dict.contains_key("DecodeParms"));
+            let filters = stream_filters(dict.get("Filter")).expect("page stream filter");
+            let paint = decode_probe_stream(&data, filters, 4096, BUDGET).expect("certified page paint");
+            let name = image_name(&paint, frame).expect("full-page scan paint");
+            let resources = document.get_page_resources(0).unwrap();
+            let xobjects = document
+                .resolve_object(&resources.as_dict().unwrap()["XObject"])
+                .unwrap();
+            let image = document.resolve_object(&xobjects.as_dict().unwrap()[&name]).unwrap();
+            let Object::Stream { dict, data } = image else {
+                panic!("expected the painted image stream");
+            };
+            assert_eq!(dict.get("Filter").and_then(Object::as_name), Some("FlateDecode"));
+            let (width, height, dpi) = source_frame(&dict, frame, READ_WIDTH).expect("eligible source frame");
+            assert!((dpi - expected_dpi).abs() < 0.01);
+            assert!(flate_packing(&dict, width) == Some(GrayPacking::Bilevel));
+            let expanded = width as usize * height as usize;
+            let packed = (width as usize).div_ceil(8) * height as usize;
+            let peak = retained_gray_bytes(data.len(), expanded).unwrap() + packed;
+            assert!(peak < BUDGET);
+            assert_eq!(source_density_allowed(dpi, Some(GrayPacking::Bilevel)), allowed);
+            let mut refusal = None;
+            let accepted = certify(&document, 0, READ_WIDTH, BUDGET, &mut refusal).is_some();
+            assert_eq!(accepted, allowed);
+            if allowed {
+                assert!(refusal.is_none());
+            } else {
+                assert!(matches!(refusal, Some(Unrecovered::BilevelBelowDensity(dpi)) if dpi == expected_dpi));
+                for (budget, specific) in [(peak - 1, false), (peak, true)] {
+                    let mut refusal = None;
+                    assert!(certify(&document, 0, READ_WIDTH, budget, &mut refusal).is_none());
+                    assert_eq!(matches!(refusal, Some(Unrecovered::BilevelBelowDensity(_))), specific);
+                    if !specific {
+                        assert!(refusal.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bilevel_above_maximum_density_is_not_reported_as_below_minimum() {
+        let mut refusal = None;
+        let accepted = source_density_or_refusal(
+            Some(GrayPacking::Bilevel),
+            (1275, 12000, 300.01),
+            (1, 32 * 1024 * 1024),
+            &mut refusal,
+        );
+        assert!(accepted.is_none());
+        assert!(refusal.is_none());
+    }
+
+    const SMALL_GRAY_SCAN: (u32, u32) = (257, 4100);
+
+    fn four_bit_gray_refusal_requires_the_full_memory_budget() {
+        let (width, height) = SMALL_GRAY_SCAN;
+        let packed = width.div_ceil(2) as usize * height as usize;
+        let compressed = strip_fixture::flate(&vec![0xff; packed]);
+        let document = strip_fixture::scan_flate_pdf_at(
+            SMALL_GRAY_SCAN,
+            "/ColorSpace /DeviceGray /BitsPerComponent 4",
+            &compressed,
+            144.0,
+        );
+        let peak = compressed.len() + width as usize * height as usize + 1 + packed;
+        for (budget, specific) in [(peak - 1, false), (peak, true)] {
+            let mut refusal = None;
+            assert!(certify(&document, 0, Some(128), budget, &mut refusal).is_none());
+            assert_eq!(matches!(refusal, Some(Unrecovered::FourBitGrayFlate)), specific);
+            if !specific {
+                assert!(refusal.is_none());
+            }
+        }
+    }
+
+    async fn supported_blank_gray_flate_keeps_generic_warning(
+        backend: &Arc<dyn OcrBackend>,
+        config: &ExtractionConfig,
+        ocr: &OcrConfig,
+    ) {
+        let (width, height) = SMALL_GRAY_SCAN;
+        let compressed = strip_fixture::flate(&vec![255; width as usize * height as usize]);
+        let document = strip_fixture::scan_flate_pdf_at(SMALL_GRAY_SCAN, strip_fixture::GRAY, &compressed, 144.0);
+        let mut refusal = None;
+        assert!(certify(&document, 0, Some(128), 2 * 1024 * 1024, &mut refusal).is_some());
+        assert!(refusal.is_none());
+        let raster = (
+            0,
+            crate::extractors::pdf::ocr::rendering::PageSource::Png(Arc::new(Vec::new())),
+            128,
+            2050,
+        );
+        let mut original = recognized("The clean original", 1.0, 0.0, 3);
+        assert!(
+            !try_replace(&mut original, backend, config, ocr, (&document, 0), &raster)
+                .await
+                .unwrap()
+        );
+        assert_eq!(original.content, "The clean original");
+        assert_eq!(original.processing_warnings.len(), 1);
+        assert_eq!(
+            original.processing_warnings[0].message,
+            "Page 1 was read from a render downscaled to 72 DPI and its source-image strips were not used: \
+             the page is not one scan image in a supported encoding and density within the memory limit, \
+             or a strip did not read as its source lines. The text may be incomplete."
+        );
+    }
+
+    #[tokio::test]
+    async fn tall_scan_reports_four_bit_gray_only_after_source_certification() {
+        crate::plugins::ensure_ocr_backends_initialized();
+        let backend = crate::plugins::registry::get_ocr_backend_registry()
+            .read()
+            .get("tesseract")
+            .unwrap();
+        let config = ExtractionConfig::default();
+        let ocr = OcrConfig::default();
+        four_bit_gray_refusal_requires_the_full_memory_budget();
+        supported_blank_gray_flate_keeps_generic_warning(&backend, &config, &ocr).await;
+        let raster = (
+            0,
+            crate::extractors::pdf::ocr::rendering::PageSource::Png(Arc::new(Vec::new())),
+            850,
+            6000,
+        );
+        let reason = "the painted scan uses 4-bit DeviceGray with Flate, which source-image strips do not support";
+
+        for (extra_paint, confidence, specific_warning, total_warnings) in
+            [(false, 1.0, 1, 1), (true, 1.0, 0, 1), (false, 99.0, 0, 0)]
+        {
+            let document = four_bit_gray_source(extra_paint);
+            let mut original = recognized("The clean original", confidence, 0.0, 3);
+            assert!(
+                !try_replace(&mut original, &backend, &config, &ocr, (&document, 0), &raster)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(original.content, "The clean original");
+            assert_eq!(original.processing_warnings.len(), total_warnings);
+            assert_eq!(
+                original
+                    .processing_warnings
+                    .iter()
+                    .filter(|warning| warning.message.contains(reason))
+                    .count(),
+                specific_warning
+            );
+            if specific_warning == 1 {
+                assert_eq!(
+                    original.processing_warnings[0].message,
+                    format!(
+                        "Page 1 was read from a render downscaled to 100 DPI and its source-image strips were not used: {reason}. The text may be incomplete."
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_and_normal_raster_are_charged_before_strip_buffers() {
+        let document = PdfDocument::from_bytes(TALL_FIXTURE.to_vec()).expect("real source image fixture");
+        let mut attempt = Attempt {
+            document: &document,
+            page: 0,
+            raster: Some((1100, 7765, 128_000)),
+            read_width: Some(1100),
+            byte_limit: 100 * 1024 * 1024,
+            max_strips: MAX_STRIPS,
+            cancel: None,
+        };
+        let StripPlan {
+            source, rows: strips, ..
+        } = prepare(&attempt, || false, &mut None).expect("admitted bounded strips");
+        assert_eq!(source.height, 9000);
+        assert_eq!(strips.first().unwrap().start, 0);
+        assert_eq!(strips.last().unwrap().end, 8812);
+        let bands = source.blank_bands(|| false, MIN_BLANK_ROWS).unwrap();
+        assert!(bands.iter().any(|band| band.start <= 8812 && band.end == source.height));
+        let peak = 1100 * 7765 * 4
+            + 128_000
+            + FIXED_WORK_BYTES
+            + source.retained_bytes
+            + strips.iter().map(|rows| rows.len()).max().unwrap() * source.width as usize * TILE_BYTES_PER_PIXEL;
+        assert!(peak <= attempt.byte_limit);
+        attempt.byte_limit = 32 * 1024 * 1024;
+        assert!(prepare(&attempt, || false, &mut None).is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_source_slot_honors_cancellation() {
+        let _held = STRIP_OCR.acquire().await.unwrap();
+        let doc = PdfDocument::from_bytes(TALL_FIXTURE.to_vec()).expect("real source image fixture");
+        let token = CancellationToken::new();
+        crate::plugins::ensure_ocr_backends_initialized();
+        let backend = crate::plugins::registry::get_ocr_backend_registry()
+            .read()
+            .get("tesseract")
+            .unwrap();
+        let attempt = Attempt {
+            document: &doc,
+            page: 0,
+            raster: Some((1100, 7765, 128_000)),
+            read_width: Some(1100),
+            byte_limit: 100 * 1024 * 1024,
+            max_strips: MAX_STRIPS,
+            cancel: Some(&token),
+        };
+        let config = OcrConfig::default();
+        let cancel = async {
+            tokio::task::yield_now().await;
+            token.cancel();
+        };
+        let mut source_refusal = None;
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(recover(attempt, &backend, &config, &mut source_refusal), cancel)
+        })
+        .await
+        .expect("waiting caller observes cancellation");
+        assert!(matches!(result, Err(crate::XbergError::Cancelled)));
+    }
+}

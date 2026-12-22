@@ -9,11 +9,12 @@
 use crate::extractors::security::SecurityBudget;
 use crate::types::ProcessingWarning;
 use ahash::AHashSet;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io::Cursor;
 use zip::ZipArchive;
 
-use super::metadata::{EpubPackageDocument, ManifestItem};
+use super::metadata::{EpubPackageDocument, EpubSpineItem, ManifestItem};
 use super::parsing::read_file_from_zip;
 
 const EPUB_NAMESPACE: &str = "http://www.idpf.org/2007/ops";
@@ -31,154 +32,191 @@ pub(super) struct EpubSpineDocument {
     pub(super) xhtml: String,
 }
 
+struct ResolvedSpineDocument {
+    file_path: String,
+    idref: String,
+    navigation_candidate: bool,
+}
+
+struct SpineReadContext<'a> {
+    limits: &'a crate::extractors::security::SecurityLimits,
+    depth_limit: usize,
+    html_cap: &'a mut crate::extraction::html::HtmlElementCap,
+    warnings: &'a mut Vec<ProcessingWarning>,
+}
+
+fn push_epub_warning(warnings: &mut Vec<ProcessingWarning>, message: String) {
+    warnings.push(ProcessingWarning {
+        source: std::borrow::Cow::Borrowed("epub"),
+        message: std::borrow::Cow::Owned(message),
+    });
+}
+
+fn resolve_spine_document(
+    package: &EpubPackageDocument,
+    spine_item: &EpubSpineItem,
+    warnings: &mut Vec<ProcessingWarning>,
+) -> Option<ResolvedSpineDocument> {
+    let Some(source_item) = package.manifest.get(&spine_item.idref) else {
+        push_epub_warning(
+            warnings,
+            format!("Spine item '{}' references a missing manifest entry", spine_item.idref),
+        );
+        return None;
+    };
+    let render_item = match resolve_renderable_manifest_item(package, &spine_item.idref) {
+        Ok(render_item) => render_item,
+        Err(error) => {
+            push_epub_warning(
+                warnings,
+                format!(
+                    "Skipping spine item '{}' (href '{}'): {}",
+                    spine_item.idref, source_item.raw_href, error
+                ),
+            );
+            return None;
+        }
+    };
+    let file_path = match render_item.resolved_path() {
+        Ok(path) => path.to_owned(),
+        Err(message) => {
+            push_epub_warning(
+                warnings,
+                format!(
+                    "Skipping spine item '{}' (href '{}'): unsafe manifest href: {}",
+                    spine_item.idref, render_item.raw_href, message
+                ),
+            );
+            return None;
+        }
+    };
+    let navigation_candidate = source_item.is_nav()
+        || render_item.is_nav()
+        || source_item
+            .path
+            .as_deref()
+            .is_some_and(|path| package.is_guide_toc_candidate_path(path))
+        || render_item
+            .path
+            .as_deref()
+            .is_some_and(|path| package.is_guide_toc_candidate_path(path));
+    Some(ResolvedSpineDocument {
+        file_path,
+        idref: spine_item.idref.clone(),
+        navigation_candidate,
+    })
+}
+
+fn read_spine_document(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    resolved: ResolvedSpineDocument,
+    context: &mut SpineReadContext<'_>,
+) -> crate::Result<Option<EpubSpineDocument>> {
+    let raw_xhtml = match read_file_from_zip(archive, &resolved.file_path) {
+        Ok(raw_xhtml) => raw_xhtml,
+        Err(error) => {
+            push_epub_warning(
+                context.warnings,
+                format!(
+                    "Failed to read body spine item '{}' (idref '{}') from EPUB archive: {}",
+                    resolved.file_path, resolved.idref, error
+                ),
+            );
+            return Ok(None);
+        }
+    };
+    let normalized_xhtml = normalize_xhtml(&raw_xhtml);
+    // Charged before any parse of the member (depth scan, head and navigation stripping), and for
+    // members dropped later as navigation or empty, since each of those builds a tree too.
+    context.html_cap.charge(&normalized_xhtml)?;
+    if nesting_depth_exceeds(&normalized_xhtml, context.depth_limit) {
+        push_epub_warning(
+            context.warnings,
+            format!(
+                "Spine item '{}' is nested deeper than {} elements; only its plain text was kept",
+                resolved.file_path, context.depth_limit
+            ),
+        );
+        let body = normalized_xhtml
+            .find("<body")
+            .or_else(|| normalized_xhtml.find("<BODY"))
+            .map_or(normalized_xhtml.as_str(), |start| &normalized_xhtml[start..]);
+        let text = strip_html_tags(body);
+        return Ok((!text.is_empty()).then(|| EpubSpineDocument {
+            file_path: resolved.file_path,
+            xhtml: format!("<html><body><p>{}</p></body></html>", html_escape::encode_text(&text)),
+        }));
+    }
+    let render_xhtml = strip_embedded_media_elements(&strip_specialized_navigation_sections(&strip_document_head(
+        &normalized_xhtml,
+    )));
+    if resolved.navigation_candidate && looks_like_navigation_document(&render_xhtml) {
+        return Ok(None);
+    }
+    let mut gate_budget = SecurityBudget::from_limits(context.limits);
+    let chapter = extract_text_from_xhtml_reporting(&render_xhtml, &mut gate_budget);
+    if let Some(error) = chapter.parse_error {
+        push_epub_warning(
+            context.warnings,
+            format!(
+                "Spine item '{}' is not well-formed XML ({}); its text was recovered by stripping tags",
+                resolved.file_path, error
+            ),
+        );
+    }
+    if chapter.text.is_empty() && !has_image_markup(&render_xhtml) {
+        return Ok(None);
+    }
+    Ok(Some(EpubSpineDocument {
+        file_path: resolved.file_path,
+        xhtml: render_xhtml,
+    }))
+}
+
 /// Read all body documents from the EPUB archive and downgrade per-item I/O
 /// failures into processing warnings.
 pub(super) fn read_body_documents(
-    archive: &mut ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
     package: &EpubPackageDocument,
     encrypted_members: &std::collections::BTreeSet<String>,
     limits: &crate::extractors::security::SecurityLimits,
 ) -> crate::Result<(Vec<EpubSpineDocument>, Vec<ProcessingWarning>)> {
     let depth_limit = SecurityBudget::from_limits(limits).depth_limit();
+    // One cap for the whole spine: the archive's compression lets a small EPUB carry far more
+    // markup than its size suggests.
+    let mut html_cap = crate::extraction::html::HtmlElementCap::new(limits);
     let mut documents = Vec::new();
     let mut warnings = Vec::new();
     let mut encrypted_count = 0usize;
 
     for spine_item in &package.spine_items {
-        let Some(source_item) = package.manifest.get(&spine_item.idref) else {
-            warnings.push(ProcessingWarning {
-                source: std::borrow::Cow::Borrowed("epub"),
-                message: std::borrow::Cow::Owned(format!(
-                    "Spine item '{}' references a missing manifest entry",
-                    spine_item.idref
-                )),
-            });
+        let Some(resolved) = resolve_spine_document(package, spine_item, &mut warnings) else {
             continue;
         };
-
-        let render_item = match resolve_renderable_manifest_item(package, &spine_item.idref) {
-            Ok(render_item) => render_item,
-            Err(err) => {
-                warnings.push(ProcessingWarning {
-                    source: std::borrow::Cow::Borrowed("epub"),
-                    message: std::borrow::Cow::Owned(format!(
-                        "Skipping spine item '{}' (href '{}'): {}",
-                        spine_item.idref, source_item.raw_href, err
-                    )),
-                });
-                continue;
-            }
-        };
-
-        let file_path = match render_item.resolved_path() {
-            Ok(path) => path.to_owned(),
-            Err(message) => {
-                warnings.push(ProcessingWarning {
-                    source: std::borrow::Cow::Borrowed("epub"),
-                    message: std::borrow::Cow::Owned(format!(
-                        "Skipping spine item '{}' (href '{}'): unsafe manifest href: {}",
-                        spine_item.idref, render_item.raw_href, message
-                    )),
-                });
-                continue;
-            }
-        };
-        // The package names its navigation documents: `properties="nav"` in
-        // EPUB 3, `<guide><reference type="toc">` in EPUB 2. Only those items
-        // are checked against the content heuristic, because a navigation
-        // document often also carries body prose that must be kept.
-        let navigation_candidate = source_item.is_nav()
-            || render_item.is_nav()
-            || source_item
-                .path
-                .as_deref()
-                .is_some_and(|path| package.is_guide_toc_candidate_path(path))
-            || render_item
-                .path
-                .as_deref()
-                .is_some_and(|path| package.is_guide_toc_candidate_path(path));
-
-        if encrypted_members.contains(&file_path) {
+        if encrypted_members.contains(&resolved.file_path) {
             encrypted_count += 1;
             continue;
         }
-
-        match read_file_from_zip(archive, &file_path) {
-            Ok(raw_xhtml) => {
-                let normalized_xhtml = normalize_xhtml(&raw_xhtml);
-                // `roxmltree` parses recursively, so a chapter past the depth
-                // limit keeps only its plain text and no pass parses its markup.
-                if nesting_depth_exceeds(&normalized_xhtml, depth_limit) {
-                    warnings.push(ProcessingWarning {
-                        source: std::borrow::Cow::Borrowed("epub"),
-                        message: std::borrow::Cow::Owned(format!(
-                            "Spine item '{}' is nested deeper than {} elements; only its plain text was kept",
-                            file_path, depth_limit
-                        )),
-                    });
-                    // The head is not parsed on this path, so drop it by bytes.
-                    let body = normalized_xhtml
-                        .find("<body")
-                        .or_else(|| normalized_xhtml.find("<BODY"))
-                        .map_or(normalized_xhtml.as_str(), |start| &normalized_xhtml[start..]);
-                    let text = strip_html_tags(body);
-                    if !text.is_empty() {
-                        documents.push(EpubSpineDocument {
-                            file_path,
-                            xhtml: format!("<html><body><p>{}</p></body></html>", html_escape::encode_text(&text)),
-                        });
-                    }
-                    continue;
-                }
-                let render_xhtml = strip_embedded_media_elements(&strip_specialized_navigation_sections(
-                    &strip_document_head(&normalized_xhtml),
-                ));
-
-                if navigation_candidate && looks_like_navigation_document(&render_xhtml) {
-                    continue;
-                }
-
-                let mut gate_budget = SecurityBudget::from_limits(limits);
-                let chapter = extract_text_from_xhtml_reporting(&render_xhtml, &mut gate_budget);
-                if let Some(error) = chapter.parse_error {
-                    warnings.push(ProcessingWarning {
-                        source: std::borrow::Cow::Borrowed("epub"),
-                        message: std::borrow::Cow::Owned(format!(
-                            "Spine item '{}' is not well-formed XML ({}); its text was recovered by stripping tags",
-                            file_path, error
-                        )),
-                    });
-                }
-                if chapter.text.is_empty() && !has_image_markup(&render_xhtml) {
-                    continue;
-                }
-
-                documents.push(EpubSpineDocument {
-                    file_path,
-                    xhtml: render_xhtml,
-                });
-            }
-            Err(err) => {
-                warnings.push(ProcessingWarning {
-                    source: std::borrow::Cow::Borrowed("epub"),
-                    message: std::borrow::Cow::Owned(format!(
-                        "Failed to read body spine item '{}' (idref '{}') from EPUB archive: {}",
-                        file_path, spine_item.idref, err
-                    )),
-                });
-            }
+        let mut context = SpineReadContext {
+            limits,
+            depth_limit,
+            html_cap: &mut html_cap,
+            warnings: &mut warnings,
+        };
+        if let Some(document) = read_spine_document(archive, resolved, &mut context)? {
+            documents.push(document);
         }
     }
 
     if encrypted_count > 0 {
-        warnings.push(ProcessingWarning {
-            source: std::borrow::Cow::Borrowed("epub"),
-            message: std::borrow::Cow::Owned(format!(
+        push_epub_warning(
+            &mut warnings,
+            format!(
                 "The EPUB is encrypted (DRM): {} of {} spine items are listed in META-INF/encryption.xml and were skipped",
                 encrypted_count,
                 package.spine_items.len()
-            )),
-        });
+            ),
+        );
     }
 
     Ok((documents, warnings))
@@ -277,12 +315,25 @@ pub(super) fn strip_embedded_media_elements(xhtml: &str) -> String {
     })
 }
 
+/// Whether `haystack` contains the lowercase ASCII `needle`, ignoring ASCII case, without
+/// allocating a lowercase copy. Matches the `eq_ignore_ascii_case` tag-name test that follows.
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 /// Resolve deprecated EPUB 3 `epub:switch` elements to the branch Xberg renders.
 /// Cases outside the downstream renderer's explicit namespace capabilities
 /// select `epub:default`. ~keep
-pub(super) fn resolve_epub_switch_elements(xhtml: &str, supported_namespaces: &[&str]) -> String {
+pub(super) fn resolve_epub_switch_elements<'a>(xhtml: &'a str, supported_namespaces: &[&str]) -> Cow<'a, str> {
+    // A chapter with no `switch` element resolves to itself: no parse and no copy.
+    if !contains_ascii_case_insensitive(xhtml, "switch") {
+        return Cow::Borrowed(xhtml);
+    }
     let Ok(document) = roxmltree::Document::parse(xhtml) else {
-        return xhtml.to_string();
+        return Cow::Borrowed(xhtml);
     };
     let mut removed_ranges = Vec::new();
     for switch in document.descendants().filter(|node| is_epub_element(*node, "switch")) {
@@ -324,11 +375,9 @@ pub(super) fn resolve_epub_switch_elements(xhtml: &str, supported_namespaces: &[
     for range in outer_ranges.into_iter().rev() {
         resolved.replace_range(range, "");
     }
-    resolved
+    Cow::Owned(resolved)
 }
 
-/// True when the document carries an image element. A cover page, a plate, or
-/// a fixed-layout page has no text but still contributes images and alt text.
 pub(super) fn has_image_markup(xhtml: &str) -> bool {
     match roxmltree::Document::parse(xhtml) {
         Ok(doc) => doc.descendants().any(|node| {
@@ -507,11 +556,8 @@ pub(super) fn extract_text_from_xhtml(xhtml: &str) -> String {
     extract_text_from_xhtml_with_budget(xhtml, &mut budget).text
 }
 
-/// Text of a chapter plus what went wrong while reading it.
 pub(super) struct ChapterText {
     pub(super) text: String,
-    /// The XML parse error when the chapter is not well-formed and the text
-    /// came from the tag stripper.
     pub(super) parse_error: Option<String>,
 }
 
@@ -566,11 +612,6 @@ fn extract_text_from_xhtml_with_budget(xhtml: &str, budget: &mut SecurityBudget)
     }
 }
 
-/// Normalize XHTML so downstream HTML/XHTML processing sees chapter markup
-/// without EPUB packaging prelude.
-///
-/// This strips XML declarations and doctypes, which are valid in EPUB chapter
-/// files but should not surface in extracted Markdown or interfere with safe parsing.
 pub(super) fn normalize_xhtml(xml: &str) -> String {
     expand_named_entities(&strip_serialized_mathml_comments(&strip_xml_prelude(xml))).into_owned()
 }
@@ -583,7 +624,7 @@ pub(super) fn normalize_xhtml(xml: &str) -> String {
 /// whole chapter unparseable. Each known reference becomes its character before
 /// parsing. The five XML references stay as written, and unknown references are
 /// left in place so the parser reports them.
-pub(super) fn expand_named_entities(xhtml: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn expand_named_entities(xhtml: &str) -> std::borrow::Cow<'_, str> {
     if !xhtml.contains('&') {
         return std::borrow::Cow::Borrowed(xhtml);
     }
@@ -610,7 +651,7 @@ pub(super) fn expand_named_entities(xhtml: &str) -> std::borrow::Cow<'_, str> {
             });
         match replacement {
             Some((decoded, consumed)) => {
-                output.push_str(&decoded);
+                output.push_str(&decoded.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
                 rest = &candidate[consumed..];
             }
             None => {
@@ -970,352 +1011,4 @@ pub(super) fn strip_html_tags(html: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_strip_html_tags_simple() {
-        let html = "<html><body><p>Hello World</p></body></html>";
-        let text = strip_html_tags(html);
-        assert!(text.contains("Hello World"));
-    }
-
-    #[test]
-    fn test_strip_html_tags_with_scripts() {
-        let html = "<body><p>Text</p><script>alert('bad');</script><p>More</p></body>";
-        let text = strip_html_tags(html);
-        assert!(!text.contains("bad"));
-        assert!(text.contains("Text"));
-        assert!(text.contains("More"));
-    }
-
-    #[test]
-    fn test_strip_html_tags_with_styles() {
-        let html = "<body><p>Text</p><style>.class { color: red; }</style><p>More</p></body>";
-        let text = strip_html_tags(html);
-        assert!(!text.to_lowercase().contains("color"));
-        assert!(text.contains("Text"));
-        assert!(text.contains("More"));
-    }
-
-    #[test]
-    fn test_strip_html_tags_normalizes_whitespace() {
-        let html = "<p>Hello   \n\t   World</p>";
-        let text = strip_html_tags(html);
-        assert!(text.contains("Hello") && text.contains("World"));
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_basic() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <head><title>Test</title></head>
-  <body>
-    <h1>Chapter One</h1>
-    <p>This is paragraph text.</p>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert!(result.contains("Chapter One"), "got: {result}");
-        assert!(result.contains("This is paragraph text."), "got: {result}");
-        assert!(!result.contains("Test"), "head title should be excluded, got: {result}");
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_converts_math_to_latex() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <body>
-    <p>Before</p>
-    <math xmlns="http://www.w3.org/1998/Math/MathML">
-      <mfrac><mn>1</mn><mn>2</mn></mfrac>
-    </math>
-    <p>After</p>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert!(result.contains("$$\\frac{1}{2}$$"), "got: {result}");
-        assert!(result.contains("Before"), "got: {result}");
-        assert!(result.contains("After"), "got: {result}");
-        assert!(
-            !result.contains("mfrac"),
-            "raw MathML tag names must not leak, got: {result}"
-        );
-        assert!(
-            !result.contains("mn"),
-            "raw MathML tag names must not leak, got: {result}"
-        );
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_budgeted_converts_math_to_latex() {
-        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml">
-  <body>
-    <math xmlns="http://www.w3.org/1998/Math/MathML"><msup><mi>x</mi><mn>2</mn></msup></math>
-  </body>
-</html>"#;
-        let mut budget = SecurityBudget::from_limits(&crate::extractors::security::SecurityLimits::default());
-        let result = extract_text_from_xhtml_budgeted(xhtml, &mut budget);
-        assert_eq!(result, "$$x^{2}$$");
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_skips_script_style() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <body>
-    <p>Visible text</p>
-    <script>var x = 1;</script>
-    <style>.c { color: red; }</style>
-    <p>More visible</p>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert!(result.contains("Visible text"), "got: {result}");
-        assert!(result.contains("More visible"), "got: {result}");
-        assert!(!result.contains("var x"), "got: {result}");
-        assert!(!result.contains("color"), "got: {result}");
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_preserves_underscores_and_numbers() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <body>
-    <p>The value_count is 1,000 items worth 3.14 each.</p>
-    <p>See http://example.com/path_to/resource for details.</p>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert!(result.contains("value_count"), "underscore preserved, got: {result}");
-        assert!(result.contains("1,000"), "number preserved, got: {result}");
-        assert!(result.contains("3.14"), "decimal preserved, got: {result}");
-        assert!(
-            result.contains("http://example.com/path_to/resource"),
-            "URL preserved, got: {result}"
-        );
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_block_elements_add_newlines() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <body>
-    <h1>Heading</h1>
-    <p>Paragraph one.</p>
-    <p>Paragraph two.</p>
-    <ul>
-      <li>Item A</li>
-      <li>Item B</li>
-    </ul>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert!(result.contains("Heading"), "got: {result}");
-        assert!(result.contains("Paragraph one."), "got: {result}");
-        assert!(result.contains("Paragraph two."), "got: {result}");
-        assert!(result.contains("Item A"), "got: {result}");
-        assert!(result.contains("Item B"), "got: {result}");
-        assert!(result.contains('\n'), "should have newlines, got: {result}");
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_inline_formatting_preserved() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <body>
-    <p>This has <strong>bold</strong> and <em>italic</em> text.</p>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert!(result.contains("bold"), "got: {result}");
-        assert!(result.contains("italic"), "got: {result}");
-        assert!(!result.contains("**"), "no markdown bold, got: {result}");
-        assert!(!result.contains('_'), "no markdown italic, got: {result}");
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_fallback_for_invalid_xml() {
-        let bad_xhtml = "<p>Hello <b>World</b> unclosed <p>second";
-        let result = extract_text_from_xhtml(bad_xhtml);
-        assert!(result.contains("Hello"), "got: {result}");
-        assert!(result.contains("World"), "got: {result}");
-    }
-
-    #[test]
-    fn should_remove_serialized_mathml_comment_and_keep_readable_fallback() {
-        let xhtml = r#"<html><body>
-<!-- MathML: <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi><mo>=</mo><mn>2</mn></math> -->
-<p>x = 2</p><!-- editorial note -->
-</body></html>"#;
-
-        let normalized = normalize_xhtml(xhtml);
-
-        assert!(!normalized.contains("MathML:"), "got: {normalized}");
-        assert!(!normalized.contains("<math"), "got: {normalized}");
-        assert!(normalized.contains("x = 2"), "got: {normalized}");
-        assert!(normalized.contains("<!-- editorial note -->"), "got: {normalized}");
-    }
-
-    #[test]
-    fn should_remove_embedded_media_without_losing_surrounding_prose() {
-        let xhtml = r#"<html><body>
-<p>Before</p>
-<video><source src="movie.mp4"/><div>Video fallback</div></video>
-<audio src="sound.mp3"><p>Audio fallback</p></audio>
-<p>After</p>
-</body></html>"#;
-
-        let stripped = strip_embedded_media_elements(xhtml);
-
-        assert!(stripped.contains("Before"), "got: {stripped}");
-        assert!(stripped.contains("After"), "got: {stripped}");
-        assert!(!stripped.contains("movie.mp4"), "got: {stripped}");
-        assert!(!stripped.contains("sound.mp3"), "got: {stripped}");
-        assert!(!stripped.contains("fallback"), "got: {stripped}");
-    }
-
-    #[test]
-    fn should_resolve_epub_switch_to_supported_case_or_default() {
-        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml">
-<body>
-<epub:switch xmlns:epub="http://www.idpf.org/2007/ops">
-  <epub:case required-namespace="urn:unsupported"><p>UNKNOWN_CASE</p></epub:case>
-  <epub:default><p>DEFAULT</p></epub:default>
-</epub:switch>
-<epub:switch xmlns:epub="http://www.idpf.org/2007/ops">
-  <epub:case required-namespace="http://www.w3.org/1998/Math/MathML">
-    <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>
-  </epub:case>
-  <epub:default><p>MATH_FALLBACK</p></epub:default>
-</epub:switch>
-<epub:switch xmlns:epub="http://www.idpf.org/2007/ops">
-  <epub:case required-namespace="http://www.w3.org/1999/xhtml">
-    <p>XHTML_CASE</p>
-    <epub:switch>
-      <epub:case required-namespace="urn:nested-unsupported"><p>NESTED_WRONG</p></epub:case>
-      <epub:default><p>NESTED_DEFAULT</p></epub:default>
-    </epub:switch>
-  </epub:case>
-  <epub:default><p>XHTML_FALLBACK</p></epub:default>
-</epub:switch>
-<switch><p>ORDINARY</p></switch>
-</body></html>"#;
-
-        let markup = resolve_epub_switch_elements(xhtml, &[XHTML_NAMESPACE, MATHML_NAMESPACE]);
-        let plain = resolve_epub_switch_elements(xhtml, &[XHTML_NAMESPACE]);
-
-        for resolved in [&markup, &plain] {
-            assert!(resolved.contains("DEFAULT"), "got: {resolved}");
-            assert!(resolved.contains("XHTML_CASE"), "got: {resolved}");
-            assert!(resolved.contains("NESTED_DEFAULT"), "got: {resolved}");
-            assert!(resolved.contains("<switch><p>ORDINARY</p></switch>"), "got: {resolved}");
-            assert!(!resolved.contains("UNKNOWN_CASE"), "got: {resolved}");
-            assert!(!resolved.contains("NESTED_WRONG"), "got: {resolved}");
-            assert!(!resolved.contains("XHTML_FALLBACK"), "got: {resolved}");
-            assert!(roxmltree::Document::parse(resolved).is_ok(), "got: {resolved}");
-        }
-        assert!(markup.contains("<mi>x</mi>"), "got: {markup}");
-        assert!(!markup.contains("MATH_FALLBACK"), "got: {markup}");
-        assert!(!plain.contains("<mi>x</mi>"), "got: {plain}");
-        assert!(plain.contains("MATH_FALLBACK"), "got: {plain}");
-    }
-
-    #[test]
-    fn test_normalise_inline_whitespace() {
-        assert_eq!(normalise_inline_whitespace("hello   world"), "hello world");
-        assert_eq!(normalise_inline_whitespace("  leading"), " leading");
-        assert_eq!(normalise_inline_whitespace("trailing  "), "trailing ");
-        assert_eq!(normalise_inline_whitespace("a\n\t b"), "a b");
-    }
-
-    #[test]
-    fn test_collapse_blank_lines() {
-        let input = "a\n\n\n\nb";
-        let result = collapse_blank_lines(input);
-        assert_eq!(result, "a\n\nb");
-
-        let input2 = "a\n\nb";
-        assert_eq!(collapse_blank_lines(input2), "a\n\nb");
-    }
-
-    #[test]
-    fn test_expand_named_entities_replaces_html_references_and_keeps_xml_ones() {
-        let xhtml = "<p>A&nbsp;B &mdash; C &amp; D &lt;E&gt; &#169; &unknown; &</p>";
-        let expanded = expand_named_entities(xhtml);
-        assert_eq!(
-            expanded,
-            "<p>A\u{a0}B \u{2014} C &amp; D &lt;E&gt; &#169; &unknown; &</p>"
-        );
-    }
-
-    #[test]
-    fn test_extract_text_from_xhtml_with_html_entities_keeps_structure() {
-        let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
-<html xmlns="http://www.w3.org/1999/xhtml">
-  <head><link rel="stylesheet" href="s.css"/><title></title></head>
-  <body>
-    <p style="text-indent:0">First&nbsp;para</p>
-    <p>Second &eacute;</p>
-  </body>
-</html>"#;
-        let result = extract_text_from_xhtml(xhtml);
-        assert_eq!(result, "First\u{a0}para\nSecond \u{e9}", "got: {result}");
-    }
-
-    #[test]
-    fn test_strip_xml_prelude_removes_a_byte_order_mark() {
-        let xhtml = "\u{FEFF}<?xml version=\"1.0\"?><!DOCTYPE html><html><body><p>Bom body</p></body></html>";
-        let result = extract_text_from_xhtml(xhtml);
-        assert_eq!(result, "Bom body", "got: {result}");
-    }
-
-    #[test]
-    fn test_strip_html_tags_only_skips_real_script_and_style_elements() {
-        let html = r#"<body><link rel="stylesheet" href="s.css"/><p style="x">Keep &amp; <span class="subscript">this</span></p> <noscript>also</noscript> <style>p{}</style> <p>end</p>"#;
-        let text = strip_html_tags(html);
-        assert_eq!(text, "Keep & this also end", "got: {text}");
-    }
-
-    #[test]
-    fn test_deeply_nested_xhtml_does_not_overflow_the_stack() {
-        let depth = 50_000;
-        let mut xhtml = String::from("<html><body><p>lead</p>");
-        for _ in 0..depth {
-            xhtml.push_str("<span>");
-        }
-        xhtml.push_str("deep");
-        for _ in 0..depth {
-            xhtml.push_str("</span>");
-        }
-        xhtml.push_str("<p>tail</p></body></html>");
-
-        let text = extract_text_from_xhtml(&xhtml);
-        assert!(text.contains("lead"), "got: {text}");
-        assert!(text.contains("tail"), "got: {text}");
-
-        let mut budget = SecurityBudget::from_limits(&crate::extractors::security::SecurityLimits::default());
-        let text = extract_text_from_xhtml_budgeted(&xhtml, &mut budget);
-        assert!(text.contains("lead"), "got: {text}");
-        assert!(text.contains("tail"), "got: {text}");
-    }
-
-    #[test]
-    fn test_deeply_nested_svg_does_not_overflow_the_stack() {
-        let depth = 50_000;
-        let mut xhtml = String::from("<html><body><svg>");
-        for _ in 0..depth {
-            xhtml.push_str("<g>");
-        }
-        xhtml.push_str("<text>deep</text>");
-        for _ in 0..depth {
-            xhtml.push_str("</g>");
-        }
-        xhtml.push_str("</svg><p>tail</p></body></html>");
-
-        let text = extract_text_from_xhtml(&xhtml);
-        assert!(text.contains("tail"), "got: {text}");
-    }
-}
+mod tests;

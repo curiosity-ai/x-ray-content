@@ -29,6 +29,11 @@ No SDK, no code — just your terminal.
 curl -fsSL https://raw.githubusercontent.com/xberg-io/xberg/main/scripts/install.sh | bash
 ```
 
+The installer needs HTTPS access to GitHub release downloads and `api.github.com`, plus `awk` and
+either `sha256sum` or `shasum`. It checks the archive against GitHub's release digest before extraction.
+Set `GITHUB_TOKEN` in the environment if you need authenticated GitHub API requests.
+When `XBERG_VERSION` is unset, the script chooses the latest stable release listed by GitHub.
+
 </TabItem>
 <TabItem label="Homebrew">
 
@@ -51,6 +56,8 @@ scoop install xberg
 ```bash
 cargo install xberg-cli
 ```
+
+Includes all built-in extractors — including pure-Rust HEIC, HEIF, and AVIF decoding (via `heifer`, no system libraries required).
 
 </TabItem>
 <TabItem label="Docker (CLI image)">
@@ -94,8 +101,8 @@ The `XbergIo.Xberg` NuGet package ships its native library as a per-RID runtime 
 2. **Point the dynamic loader at your app directory.** The bundled `libxberg_ffi.so` loads `libonnxruntime.so.1` beside it, but the container's loader may not resolve it via the library's `RUNPATH`, surfacing as `DllNotFoundException` on the first extraction. Set `LD_LIBRARY_PATH` to your app directory — `ENV LD_LIBRARY_PATH=/app` in a Dockerfile, or `.WithEnvironment("LD_LIBRARY_PATH", "/app")` in .NET Aspire (`/app` is the working directory in the standard .NET container images).
 :::
 
-:::caution[Intel Macs (x86_64) — prebuilt binaries are limited]
-Apple Silicon (arm64) macOS is fully supported across every package. On **Intel Macs (x86_64)**, prebuilt binaries ship only for the **CLI** (install script, Homebrew, and the release tarball) and the **Python** wheel. The TypeScript/Node, Go, Java, Kotlin, C#, Dart, C/C++, Ruby, PHP, and Elixir packages ship macOS prebuilts for **Apple Silicon only** — on an Intel Mac they fall back to building the native library from source (a Rust toolchain is required). Intel-macOS is a legacy target: GitHub retires its last x86_64 macOS CI runner in 2027 and the bundled ONNX Runtime has no Intel-macOS build, so Intel support is best-effort and will be removed. Prefer Apple Silicon where you can.
+:::note[Intel Macs are not supported]
+macOS builds target Apple Silicon (arm64) only. No Intel (x86_64) macOS package, wheel, CLI archive or library is published, because ONNX Runtime 1.24 and later ship no x86_64 macOS build.
 :::
 
 ## Choose your language
@@ -151,7 +158,7 @@ Apple Silicon (arm64) macOS is fully supported across every package. On **Intel 
   ***
 
   ```bash
-  go get github.com/xberg-io/xberg/packages/go@latest
+  go get github.com/xberg-io/xberg/packages/go/v2@latest
   ```
 
   [API Reference](/reference/api-go/)
@@ -162,7 +169,7 @@ Apple Silicon (arm64) macOS is fully supported across every package. On **Intel 
   ***
 
   ```groovy
-  implementation 'io.xberg:xberg:1.1.3'
+  implementation 'io.xberg:xberg:1.2.5'
   ```
 
   [API Reference](/reference/api-java/)
@@ -173,7 +180,7 @@ Apple Silicon (arm64) macOS is fully supported across every package. On **Intel 
   ***
 
   ```kotlin
-  implementation("io.xberg:xberg-android:1.1.3")
+  implementation("io.xberg:xberg-android:1.2.5")
   ```
 
   [API Reference](/reference/api-kotlin-android/)
@@ -195,7 +202,7 @@ Apple Silicon (arm64) macOS is fully supported across every package. On **Intel 
   ***
 
   ```swift
-  .package(url: "https://github.com/xberg-io/xberg.git", from: "1.1.3")
+  .package(url: "https://github.com/xberg-io/xberg.git", from: "1.2.5")
   ```
 
   [API Reference](/reference/api-swift/)
@@ -219,6 +226,11 @@ Apple Silicon (arm64) macOS is fully supported across every package. On **Intel 
   ```bash
   composer require xberg-io/xberg
   ```
+
+  The Apple Silicon (macOS 15 and later) PHP extension is one self-contained
+  file: PIE installs only the extension binary. HEIC, HEIF and AVIF are decoded
+  inside it by the pure-Rust heifer crate, so no Homebrew library is needed.
+  Xberg 1.3.10 and earlier macOS PHP archives still require `brew install libheif`.
 
   [API Reference](/reference/api-php/)
   [Quick Start](/getting-started/quickstart/)
@@ -261,7 +273,7 @@ Apple Silicon (arm64) macOS is fully supported across every package. On **Intel 
   ***
 
   ```bash
-  zig fetch --save https://github.com/xberg-io/xberg/archive/refs/tags/v1.1.3.tar.gz
+  zig fetch --save https://github.com/xberg-io/xberg/archive/refs/tags/v1.2.5.tar.gz
   ```
 
   [API Reference](/reference/api-zig/)
@@ -325,6 +337,42 @@ Run one extraction after you install a package. Each example reads `document.pdf
 
 ---
 
+## Python archive and PyPI retention
+
+PyPI remains the primary source for Python packages. If an older version is no longer
+on PyPI, or a new release is available through the storage fallback, install from the
+permanent GitHub index:
+
+```bash
+python -m pip install "xberg==1.2.1" \
+  --extra-index-url https://xberg-io.github.io/python-wheels/simple/
+
+uv pip install "xberg==1.2.1" \
+  --index https://xberg-io.github.io/python-wheels/simple/
+```
+
+For a uv project, select the archive explicitly for Xberg:
+
+```toml
+[[tool.uv.index]]
+name = "xberg-wheels"
+url = "https://xberg-io.github.io/python-wheels/simple/"
+explicit = true
+
+[tool.uv.sources]
+xberg = { index = "xberg-wheels" }
+```
+
+We keep every release in the current minor on PyPI. For each older minor, we keep its
+latest stable patch, or its latest prerelease if that minor has no stable release.
+For the current **1.3** minor, that means all **1.3.x** releases plus **1.0.14**,
+**1.1.5**, and **1.2.9** remain on PyPI.
+
+Before removing a release from PyPI, we archive every wheel and source distribution
+as a public GitHub Release asset and verify its SHA-256 and byte size against PyPI.
+Archived files and their package-index entries remain available permanently. See the
+[archive and retention policy](https://github.com/xberg-io/python-wheels#pypi-retention-policy).
+
 ## System requirements
 
 Only relevant if building from source or enabling OCR:
@@ -335,9 +383,10 @@ Only relevant if building from source or enabling OCR:
 | Rust toolchain (`rustup`) | Building any native binding from source                                                |
 | C/C++ compiler            | Building native bindings (Xcode command-line tools / `build-essential` / MSVC)         |
 | Tesseract OCR             | Optional — `brew install tesseract` / `apt install tesseract-ocr`                      |
-| libheif (HEIC / HEIF / AVIF) | Optional — `brew install libheif` / `apt install libheif-dev` / `dnf install libheif-devel` |
 
-PDF extraction uses xberg-native-pdf and has no external PDF runtime dependency.
+PDF extraction uses xberg-native-pdf and has no external PDF runtime dependency. The
+optional `pdfium` backend is the one exception — see [Pdfium PDF
+backend](#pdfium-pdf-backend).
 
 The Wasm package (`@xberg-io/xberg-wasm`) has **zero** system dependencies.
 
@@ -345,13 +394,9 @@ The Wasm package (`@xberg-io/xberg-wasm`) has **zero** system dependencies.
 
 Pixel decoding for Apple HEIC photos, HEIF still images, AVIF, HEIC sequences
 (`.heics`), HEIF sequences (`.heifs`), `.hif`, and AVCS requires the **`heic`
-Cargo feature** plus the system
-`libheif` library (with `libde265` for HEVC and `libaom` for AV1):
-
-- **macOS**: `brew install libheif`
-- **Debian / Ubuntu**: `apt install libheif-dev`
-- **Fedora**: `dnf install libheif-devel`
-- **Windows (vcpkg)**: `vcpkg install libheif[hevc,aom]:x64-windows`
+Cargo feature**. Images are decoded, and HEIF output encoded, by the pure-Rust
+[heifer](https://crates.io/crates/heifer) crate, so there is no system library
+to install on any platform.
 
 Enable the feature when building from source:
 
@@ -359,11 +404,55 @@ Enable the feature when building from source:
 xberg = { version = "1", features = ["heic", "ocr"] }
 ```
 
-`heic` is included in the `full` aggregate feature. HEIC pixel decoding is
-**not available** on `wasm-target` or `android-target` (libheif is a C library
-with no working WASM/Android build story). EXIF metadata extraction from HEIC
+`heic` is included in `full` and in every target aggregate (`windows-target`,
+`wasm-target`, `android-target`). EXIF metadata extraction from HEIC
 / HEIF / AVIF works on **every** target via the pure-Rust `nom-exif`
 integration.
+
+### Pdfium PDF backend
+
+The default PDF engine is `native` — pure Rust, no system library. Xberg can also
+extract with Google's PDFium. The Python, Node, PHP, Ruby and Elixir packages for
+**Linux (x86_64, aarch64) and macOS (Apple Silicon)** ship the engine compiled in,
+but they do **not** bundle `libpdfium` — you supply it.
+
+1. Download the library for your platform from
+   [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries/releases).
+   Prefer release **7678**: that is the release Xberg's checked-in bindings were
+   generated against. `FPDF_*` symbols are resolved by `dlopen` at run time rather
+   than at link time, so a library whose exported symbols disagree with the bindings
+   can abort the process instead of returning a clean error.
+
+   From a source checkout, `mise run pdfium:provision` downloads that release and
+   verifies it against the committed SHA-256 digests.
+
+2. Point `PDFIUM_DYNAMIC_LIB_PATH` at the **directory** holding
+   `libpdfium.so` / `libpdfium.dylib` / `pdfium.dll`:
+
+   ```sh
+   export PDFIUM_DYNAMIC_LIB_PATH=/usr/local/lib
+   ```
+
+   Without it, Xberg falls back to the system library search path.
+
+3. Select the backend per request:
+
+   ```python
+   from xberg.options import ExtractionConfig, PdfConfig, PdfBackend
+
+   config = ExtractionConfig(pdf_options=PdfConfig(backend=PdfBackend.PDFIUM))
+   ```
+
+The pdfium engine is deliberately narrower in scope than `native`: page count,
+per-page text and Info-dictionary metadata. Use it as a retry path for PDFs the
+native engine reads poorly, not as a default.
+
+**Not available on:** Windows packages (they build from a reduced
+feature set), WebAssembly (no shared-library loading), Android and iOS. Selecting
+`pdfium` there returns a validation error naming the missing `pdf-pdfium` feature.
+
+The Docker images (`cli`, `core`, `full`) stage a libpdfium and set
+`PDFIUM_DYNAMIC_LIB_PATH` already, so they need no setup.
 
 ### GPU Acceleration
 
@@ -376,6 +465,8 @@ For GPU acceleration, install a GPU-enabled ONNX Runtime and set `ORT_DYLIB_PATH
 | Linux (CUDA)    | Download from [ONNX Runtime releases](https://github.com/microsoft/onnxruntime/releases) | `export ORT_DYLIB_PATH=/path/to/libonnxruntime.so` |
 | Python (any OS) | `pip install onnxruntime-gpu`                                                            | Point at the pip package's `capi/` directory       |
 | macOS (CoreML)  | Works with bundled ORT — no extra setup needed                                           | —                                                  |
+
+A system ONNX Runtime loaded through `ort-dynamic` or `ORT_DYLIB_PATH` must be version 1.24 or newer from 2.0 on; older releases are not supported. The stable v1.5.5 artifacts are built against ONNX Runtime API 18, so a 1.18 or newer runtime is the minimum there. This applies to a runtime you supply yourself; it does not change the bundled CPU runtime.
 
 See [AccelerationConfig](/reference/configuration/#accelerationconfig) and [ORT_DYLIB_PATH](/reference/environment-variables/#ort_dylib_path) for details.
 
@@ -488,7 +579,7 @@ The Wasm binding does not support:
 - **LLM/VLM features** (liter-llm is not part of the `wasm-target` feature set)
 - **Hardware acceleration config** (single-threaded WASM, no GPU access)
 - **Native server features** (`api`, `mcp`, CLI binary)
-- **Tree-sitter code intelligence** (the 371-language grammar pack exceeds the 50 MB CDN per-file cap)
+- **Tree-sitter code intelligence** (the 426-language grammar pack exceeds the 50 MB CDN per-file cap)
 - **Browser filesystem paths** (use `kind = "bytes"` for browser file uploads; path APIs require Node/Deno/Bun filesystem access)
 - **Email codepage config** (EmailConfig not available)
 
@@ -504,7 +595,7 @@ Layout detection (RT-DETR) and document-orientation detection **do** run in Wasm
 <dependency>
     <groupId>io.xberg</groupId>
     <artifactId>xberg</artifactId>
-    <version>1.1.3</version>
+    <version>1.2.5</version>
 </dependency>
 ```
 
@@ -512,7 +603,7 @@ Layout detection (RT-DETR) and document-orientation detection **do** run in Wasm
 <TabItem label="Gradle">
 
 ```groovy
-implementation 'io.xberg:xberg:1.1.3'
+implementation 'io.xberg:xberg:1.2.5'
 ```
 
 </TabItem>
@@ -545,7 +636,7 @@ The Windows NIF links against ONNX Runtime dynamically. `onnxruntime.dll` must b
 ### Go
 
 ```bash
-go get github.com/xberg-io/xberg/packages/go@latest
+go get github.com/xberg-io/xberg/packages/go/v2@latest
 ```
 
 :::caution[Not a Go module]
@@ -617,11 +708,11 @@ Kotlin Android uses the Android AAR (`io.xberg:xberg-android`). It embeds JNI li
 
 ### Swift
 
-Swift Package Manager from `swift-tools-version: 6.0` upward. `Package.swift` declares macOS 13+ and iOS 16+; SwiftPM has no platform declaration for Linux, so no minimum is stated there. The package pulls a prebuilt static library through a `binaryTarget` (`RustBridgeBinary`), so consuming it needs no local cargo build.
+Swift Package Manager from `swift-tools-version: 6.2` upward. `Package.swift` declares macOS 15+ and iOS 16+ (macOS 15 is the oldest release Apple still supports, and the bundled ONNX Runtime requires macOS 13.4); SwiftPM has no platform declaration for Linux, so no minimum is stated there. The package pulls a prebuilt static library through a `binaryTarget` (`RustBridgeBinary`), so consuming it needs no local cargo build.
 
 ### Zig
 
-Requires Zig 0.16.0 or higher (declared via `minimum_zig_version` in `build.zig.zon`). The Zig binding consumes the C FFI surface from `xberg-ffi` via `linkSystemLibrary`; the build expects the consumer to provide a search path to the prebuilt `libxberg_ffi` and the C header `xberg.h`. The `zig fetch` command above pins the source archive in `build.zig.zon`; wire it into `build.zig` via `b.dependency("xberg", ...)`.
+Requires Zig 0.17.0 or higher (declared via `minimum_zig_version` in `build.zig.zon`). The Zig binding consumes the C FFI surface from `xberg-ffi` via `linkSystemLibrary`; the build expects the consumer to provide a search path to the prebuilt `libxberg_ffi` and the C header `xberg.h`. The `zig fetch` command above pins the source archive in `build.zig.zon`; wire it into `build.zig` via `b.dependency("xberg", ...)`.
 
 ---
 
@@ -630,9 +721,9 @@ Requires Zig 0.16.0 or higher (declared via `minimum_zig_version` in `build.zig.
 For working on the Xberg repository itself:
 
 ```bash
-task setup      # installs all language toolchains
-task lint        # linters across all languages
-task dev:test    # full test suite
+mise run setup      # installs all language toolchains
+mise run lint       # linters across all languages
+mise run test       # Rust core test suite
 ```
 
 See [Contributing](/contributing/) for conventions and expectations.

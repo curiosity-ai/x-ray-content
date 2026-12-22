@@ -402,6 +402,7 @@ mod byte_entry_tests {
 #[cfg(all(test, inference_ort))]
 mod tests {
     use super::*;
+    use crate::core::config::acceleration::ExecutionProviderType;
     use crate::inference::ort_backend::OrtBackend;
 
     /// The two PP-LCNet CNN classifiers migrated onto the seam in Phase 1. Both are
@@ -544,7 +545,11 @@ mod tests {
                 .unwrap()
         };
 
-        let ort = OrtBackend::new().load(&path, None).unwrap();
+        let cpu = AccelerationConfig {
+            provider: ExecutionProviderType::Cpu,
+            ..Default::default()
+        };
+        let ort = OrtBackend::new().load(&path, Some(&cpu)).unwrap();
         let tract = TractBackend::new().load(&path, None).unwrap();
         let ort_out = run(ort.as_ref());
         let tract_out = run(tract.as_ref());
@@ -607,7 +612,7 @@ mod tests {
         path: &std::path::Path,
         make_inputs: impl Fn(&[String]) -> Vec<(String, InferenceTensor)>,
     ) -> (f64, Vec<f64>) {
-        let load_start = std::time::Instant::now();
+        let load_start = web_time::Instant::now();
         let session = backend.load(path, None).unwrap();
         let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -618,7 +623,7 @@ mod tests {
         let mut samples = Vec::with_capacity(LATENCY_RUNS);
         for _ in 0..LATENCY_RUNS {
             let inputs = make_inputs(&names);
-            let start = std::time::Instant::now();
+            let start = web_time::Instant::now();
             session.run(inputs).unwrap();
             samples.push(start.elapsed().as_secs_f64() * 1000.0);
         }

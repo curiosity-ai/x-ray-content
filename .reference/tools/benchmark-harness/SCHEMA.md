@@ -1,4 +1,4 @@
-# Aggregation Schema v2.9.0
+# Aggregation Schema v2.14.0
 
 This document describes the structure of `aggregated.json` produced by `benchmark-harness consolidate`.
 
@@ -6,7 +6,7 @@ This document describes the structure of `aggregated.json` produced by `benchmar
 
 ```json
 {
-  "schema_version": "2.9.0",
+  "schema_version": "2.14.0",
   "by_framework_mode": {
     "<aggregate_key>": {
       /* FrameworkModeAggregation */
@@ -34,6 +34,15 @@ This document describes the structure of `aggregated.json` produced by `benchmar
   },
   "format_support": {
     /* FormatSupportMatrix — v2.9.0+, see "FormatSupportMatrix" */
+  },
+  "layout_impact": [
+    /* LayoutImpact[] — v2.12.0+, see "LayoutImpact" */
+  ],
+  "head_to_head": [
+    /* HeadToHead[] — v2.12.0+, see "HeadToHead" */
+  ],
+  "omnidocbench_official": {
+    /* Optional, v2.14.0+; see "OmniDocBench official evaluator" */
   }
 }
 ```
@@ -69,6 +78,7 @@ Each entry contains:
   "framework": "string", // Framework name without mode suffix
   "output_format": "markdown|plaintext", // Output format used
   "mode": "single|batch|...", // Execution mode
+  "timing_regime": "cold_process|warm_in_process|mixed|unknown", // Process lifecycle measured (v2.10.0+); mixed is aggregate-only, unknown is unranked
   "cold_start": {
     /* DurationPercentiles */
   }, // Optional, if cold start data available
@@ -94,13 +104,14 @@ suppression and dispersion contract (v2.10.0+):
 ```json
 {
   "successful_sample_count": 42,
-  "performance_sample_count": 40, // process-level samples used for duration/throughput/memory/cpu_seconds (v2.7.0+); a native batch contributes one regardless of document cardinality
+  "performance_sample_count": 40, // invocation-level process samples used for duration/throughput/memory/cpu_seconds; repeated invocations mean this may exceed total_sample_count (v2.11.0+)
   "total_sample_count": 50,
   "framework_errors": 0,
   "harness_errors": 5,
   "timeouts": 3,
   "empty_content": 0,       // framework produced no content at all
   "zero_overlap": 0,        // framework produced non-empty output with zero token overlap vs a non-empty ground truth
+  "layout_failures": 0,     // a layout-bearing variant extracted without its requested layout pass
   "error_details": {
     "error message": 2
   },
@@ -110,7 +121,13 @@ suppression and dispersion contract (v2.10.0+):
   "extraction_duration": { "p50": 80.0, "p95": 120.0, "p99": 160.0, "sample_count": 40, "std_dev": 12.0 }, // Optional
   "quality": {
     /* QualityPercentiles */
-  }, // Optional, if quality data available
+  }, // Optional, if quality data available; successful results only
+  "quality_including_failures": {
+    /* QualityPercentiles */
+  }, // Optional (v2.13.0+); successes plus zero_overlap failures at their scored TF1 of 0
+  "quality_means": {
+    /* QualityMeans */
+  }, // Optional (v2.13.0+); per-document and family-clustered means over the same results
   "success_rate_percent": 84.0,
   "pages_per_sec": { "p50": 12.5, "p95": 8.0, "p99": 5.0, "sample_count": 40, "std_dev": 1.1 }, // Optional (v2.7.0+, PDF only)
   "cpu_seconds": { "p50": 1.2, "p95": 2.1, "p99": 3.4, "sample_count": 38, "std_dev": 0.6 }, // v2.7.0+
@@ -118,7 +135,8 @@ suppression and dispersion contract (v2.10.0+):
   "system_load": {
     /* SystemLoadPercentiles */
   }, // Optional (v2.7.0+)
-  "throughput_excluded_sample_count": 0 // v2.8.0+
+  "throughput_excluded_sample_count": 0, // v2.8.0+
+  "memory_methods": { "rusage_max_rss": 24 } // samples per memory method behind `memory` (v2.12.0+)
 }
 ```
 
@@ -163,9 +181,73 @@ Includes p50, p95, p99 for all F1 metrics. Layout percentiles are `null` for pla
   "f1_layout_p99": 0.65, // null for plaintext output format
   "quality_score_p50": 0.85,
   "quality_score_p95": 0.8,
-  "quality_score_p99": 0.7
+  "quality_score_p99": 0.7,
+  "reading_order_p50": 0.81, // null when no result carries a reading-order score (v2.12.0+)
+  "reading_order_sample_count": 38, // results with a reading-order score (v2.12.0+)
+  "f1_text_excluding_ignorable_p50": 0.9, // null when no fixture has an .ignorable.json sidecar (v2.14.0+)
+  "f1_text_excluding_ignorable_sample_count": 12, // (v2.14.0+)
+  "table_teds_p50": 0.74, // null when no result was scored against ground-truth tables (v2.14.0+)
+  "table_teds_structure_p50": 0.86, // TEDS-S on the same table pairs (v2.14.0+)
+  "table_teds_sample_count": 9, // (v2.14.0+)
+  "table_teds_per_table_mean": 0.71, // TEDS over every ground-truth table, as OmniDocBench reports it (v2.14.0+)
+  "table_teds_structure_per_table_mean": 0.83, // (v2.14.0+)
+  "table_count": 14, // ground-truth tables behind the per-table means (v2.14.0+)
+  "formula_edit_distance_hungarian_page_mean": 0.31, // null without ground-truth formulas (v2.14.0+)
+  "formula_edit_distance_hungarian_sample_count": 6 // (v2.14.0+)
 }
 ```
+
+`reading_order_p50` is the median of `quality.reading_order_score` over the successful results that
+have one; results without it (too few anchor tokens, see `quality::reading_order_score`) are not
+counted as 0. It is report-only and is not part of `quality_score`.
+
+The v2.14.0 values follow the same rule: each covers only the results that carry the metric, and
+none is part of `quality_score`. `f1_text_excluding_ignorable` is TF1 after removing the output's
+spans that match a ground-truth ignorable block (`<id>.ignorable.json`: headers, footers, page
+numbers, captions, ...), compared after OmniDocBench's `normalized_text`, as its matcher sets them
+aside. `table_teds` and `table_teds_structure` are OmniDocBench's TEDS and TEDS-S: the output's
+tables are found and normalized as its evaluator does, matched to the ground-truth tables of
+`<id>.html` (else `<id>.structural.json`) by minimum normalized edit distance, extra predicted tables
+are dropped and an unmatched ground-truth table scores 0; the fixture value is the mean over its
+ground-truth tables, and `table_teds_per_table_mean` weights by table as OmniDocBench's reported
+TEDS does. `formula_edit_distance_hungarian` is OmniDocBench's per-page display-formula `Edit_dist`
+using its Hungarian matching candidate only (upstream keeps the cheapest of several candidates) and
+no CDM, which needs a LaTeX rendering stack; lower is better. Plaintext output and fixtures without
+the ground-truth items have none of the table or formula values.
+
+`quality` covers successful results only; the quality rankings read it and apply success coverage
+separately, so a failure is penalised once. `quality_including_failures` (v2.13.0+) is the same
+block over successful results plus `zero_overlap` failures, each counted at the quality it was
+scored with (TF1 = 0). A zero-overlap row returned the wrong text, which is a quality result, not a
+missing one: without it a document that scores 1.0 under one configuration and 0.0 under another
+drops out of the second configuration's distribution instead of pulling it down. Read
+`quality_including_failures` when comparing quality without a coverage adjustment. Failures
+without a scored output (`empty_content`, `framework_errors`, timeouts) are in neither block.
+
+## QualityMeans (v2.13.0+)
+
+Per-document and family-clustered means over the results behind `quality_including_failures`
+(successes plus zero-overlap failures):
+
+```json
+{
+  "document_count": 24,
+  "family_count": 12,
+  "f1_text_mean": 0.81,
+  "f1_text_family_mean": 0.74,
+  "quality_score_mean": 0.79,
+  "quality_score_family_mean": 0.72,
+  "f1_layout_mean": 0.55, // null when no result carries SF1
+  "f1_layout_family_mean": 0.49
+}
+```
+
+The corpus holds families of fixtures with the same content (`fixture_family`, declared as
+`metadata.family` in the fixture): one image in eleven encodings, a page in four rotations and as
+a PDF, a text as native PDF, rendered image and scan. A per-document mean counts that content once
+per copy. The family mean first averages each family's results, then averages the families, so each
+distinct content counts once and the result is a cluster mean over independent units. A result
+without a declared family is its own family, so both means agree on a corpus without families.
 
 ## SystemLoadPercentiles (v2.7.0+)
 
@@ -194,18 +276,21 @@ The batch dedup that collapses a native batch to one `performance_sample_count` 
   "framework": "xberg-markdown-baseline",
   "output_format": "markdown",
   "execution_mode": "single",
+  "timing_regime": "cold_process",
   "ocr": false,
   "fixture_id": "sample_doc_1",
   "file_type": "pdf",
   "duration_ms": 125.4,
   "peak_memory_mb": 180.5,
+  "memory_method": "rusage_max_rss", // how peak RSS was measured (v2.12.0+)
+  "self_reported_peak_memory_bytes": null, // framework's own report, diagnostic only (v2.12.0+)
   "f1_text": 0.92,
   "f1_layout": 0.78, // null for plaintext mode
   "f1_numeric": 0.85,
   "quality_score": 0.85,
   "correct": true,
   "success": true,
-  "error_kind": null, // "FrameworkError", "HarnessError", "Timeout", "EmptyContent", "ZeroOverlap", etc. if !success
+  "error_kind": null, // "FrameworkError", "HarnessError", "Timeout", "EmptyContent", "ZeroOverlap", "LayoutFailed", etc. if !success
   "file_size": 45210, // v2.8.0+
   "throughput_bytes_per_sec": 361280.5, // v2.8.0+
   "avg_cpu_percent": 42.1, // v2.8.0+
@@ -217,7 +302,7 @@ The batch dedup that collapses a native batch to one `performance_sample_count` 
   "p99_memory_bytes": 189000000, // v2.8.0+
   "extraction_duration_ms": 98.0, // Optional, v2.8.0+
   "subprocess_overhead_ms": 27.4, // Optional, v2.8.0+
-  "cold_start_duration_ms": 210.0, // Optional, v2.8.0+
+  "cold_start_duration_ms": 210.0, // Optional, v2.8.0+; warm-server batch rows report it, xberg warm batch lanes omit it
   "error_message": null, // Optional free-text error, v2.8.0+
   "quality": {
     /* QualityMetrics, including missing_tokens/extra_tokens — Optional, v2.8.0+ */
@@ -231,8 +316,25 @@ The batch dedup that collapses a native batch to one `performance_sample_count` 
   "system_load": {
     /* SystemLoad — Optional, v2.8.0+ */
   },
+  "fixture_family": "ocr_image", // Optional, v2.13.0+; the fixture's metadata.family, omitted when it declares none
+  "f1_text_excluding_ignorable": 0.94, // Optional, v2.14.0+; omitted without an .ignorable.json sidecar
+  "table_teds": 0.81, // Optional, v2.14.0+; omitted for plaintext or without ground-truth tables
+  "table_teds_structure": 0.9, // Optional, v2.14.0+; TEDS-S, present whenever table_teds is
+  "formula_edit_distance_hungarian": 0.2, // Optional, v2.14.0+; omitted for plaintext or without ground-truth formulas
+  "cer": 0.05, // Optional, report-only; character error rate, omitted when the ground truth is empty or past the per-page cap
+  "wer": 0.1, // Optional, report-only; word error rate, same omission rule as cer
   "iterations": [
-    /* IterationResult[] — v2.8.0+, empty unless multiple iterations were run */
+    {
+      "iteration": 1,
+      "success": true,
+      "error_kind": "none",
+      "duration": {"secs": 0, "nanos": 125000000},
+      "extraction_duration": {"secs": 0, "nanos": 98000000},
+      "subprocess_overhead": {"secs": 0, "nanos": 27000000},
+      "metrics": { /* PerformanceMetrics for this invocation */ },
+      "batch_sample_id": "...", // Optional; shared by sibling rows from one native batch
+      "batch_performance_sample": true // Optional; exactly one sibling owns process metrics
+    }
   ],
   "statistics": {
     /* DurationStatistics — Optional, v2.8.0+ */
@@ -241,6 +343,9 @@ The batch dedup that collapses a native batch to one `performance_sample_count` 
 ```
 
 `ocr` is `true` or `false` only when actual OCR usage is known. It is `null` when the framework did not report OCR usage.
+`iterations` contains every measured invocation, including a one-iteration run. Aggregate
+performance percentiles expand these raw samples instead of treating the row-level mean as one
+observation.
 
 The `duration_ms`/`peak_memory_mb`/`f1_*`/`quality_score`/`correct` fields are the original
 v2.3.0 convenience projection and remain unchanged. The v2.8.0 fields above make each row
@@ -269,8 +374,9 @@ Each `FailureCounts` object:
   "framework_errors": 0,     // framework hit a hard error on a supported document
   "empty_content": 0,        // framework produced no content at all for a supported document
   "zero_overlap": 0,         // framework produced non-empty output with zero token overlap vs a non-empty ground truth
+  "layout_failures": 0,      // a layout-bearing variant produced text without its requested layout pass
   "timeouts": 0,             // framework exceeded the timeout on a supported document
-  "framework_fault_total": 0, // sum of the four above; these penalize quality + success rate
+  "framework_fault_total": 0, // sum of the five above; these penalize quality + success rate
   "harness_errors": 0,       // our harness failed (process crash, bad JSON): never penalizes
   "config_setup_errors": 0,  // our config/setup failed (missing deps): never penalizes
   "infra_total": 0           // sum of the two infrastructure kinds above
@@ -290,6 +396,12 @@ a non-empty ground truth (set by the runner's post-scoring reclassification — 
 reclassification" below). Both are excluded from quality percentiles and both still contribute
 their duration/throughput/memory/cpu_seconds/pages_per_sec measurements to `PerformancePercentiles`
 — see "Timing eligibility" below.
+
+`layout_failures` counts rows of a layout-bearing variant (for example `layout`, `layout-paddle`)
+whose layout pass failed or was skipped, so the text came from the plain path rather than the
+requested detector. Scoring such a row as the variant's output would credit the detector with
+work it did not do, so it is a framework-fault failure (`error_kind = "LayoutFailed"`), counted and
+scored like `empty_content`. Older aggregates without the field read it as `0`.
 
 ### Zero-overlap reclassification
 
@@ -338,6 +450,286 @@ maps each logical framework to observed file types absent from its declared capa
 never listed because it is the full-corpus subject under test. Both fields default empty when older
 v2.9.0 aggregates are deserialized.
 
+## LayoutImpact (v2.12.0+)
+
+Top-level `layout_impact` answers "what does the layout pass buy". One entry per
+(layout framework, baseline framework, `output_format`, `mode`, `file_type`) where both
+frameworks have rows, for the file types layout can affect only: `pdf` and the raster images
+(`jpg`, `jpeg`, `png`, `gif`, `bmp`, `tiff`, `tif`, `webp`, `jp2`, `jpx`, `jpm`, `mj2`). Other
+formats get no entry. Frameworks pair by name: the variant's `layout` segment is replaced by
+`baseline` (`xberg-markdown-layout` with `xberg-markdown-baseline`,
+`xberg-markdown-layout-paddle` with `xberg-markdown-baseline-paddle`), or dropped when no such
+framework exists (`xberg-markdown-sceptre-ort-layout` with `xberg-markdown-sceptre-ort`); a
+trailing model-version segment (`-layout-v3`) is discarded as a last resort.
+
+```json
+{
+  "layout_framework": "xberg-markdown-layout",
+  "baseline_framework": "xberg-markdown-baseline",
+  "output_format": "markdown",
+  "mode": "single",
+  "file_type": "pdf",
+  "ocr": false, // shared by every successful row on both sides, else null
+  "baseline_ocr_fixture_count": 0, // paired fixtures the baseline variant OCRed
+  "layout_ocr_fixture_count": 0, // paired fixtures the layout variant OCRed
+  "paired_fixture_count": 41, // fixtures where both variants have a quality result (success or zero overlap)
+  "sf1": { "baseline_p50": 0.5, "layout_p50": 0.7, "delta_p50": 0.18, "sample_count": 41 }, // null for plaintext
+  "tf1": { /* PairedDelta */ },
+  "reading_order": { /* PairedDelta */ }, // null when no paired fixture carries a score
+  "quality_score": { /* PairedDelta */ },
+  "duration_ms": { "baseline_p50": 410.0, "layout_p50": 655.0, "delta_p50": 240.0, "sample_count": 41 }, // medians null when sample_count is 0 (batch)
+  "peak_memory_mb": { /* PairedDelta */ },
+  "improved_fixture_ids": ["doc_a"],
+  "regressed_fixture_ids": ["doc_b"],
+  "unchanged_fixture_ids": ["doc_c"],
+  "unscored_fixture_ids": [], // paired, but neither SF1 nor quality_score on both sides
+  "ambiguous_fixture_ids": [], // stems naming more than one document; not paired
+  "per_fixture": {
+    "sf1": [{ "fixture_id": "doc_a", "baseline": 0.5, "layout": 0.8, "delta": 0.3 }],
+    "tf1": [], "reading_order": [], "duration_ms": [], "peak_memory_mb": []
+  }
+}
+```
+
+- **`PairedDelta`**: `baseline_p50` and `layout_p50` are the medians of each side's per-fixture
+  values; `delta_p50` is the **median of the per-fixture deltas** (`layout - baseline`), not
+  `layout_p50 - baseline_p50`. `sample_count` is the number of fixtures with a value on both sides;
+  the three medians are `null` exactly when it is `0` (e.g. `duration_ms` in batch mode), so an
+  unmeasured metric never reads as "no difference". `validate-artifacts` enforces this.
+- **Pairing** happens by fixture inside one (`output_format`, `mode`, `file_type`) bucket and only
+  for fixtures where both variants have a quality result: a success, or (v2.13.0+) a `ZeroOverlap`
+  failure, which pairs at the TF1 of 0 it was scored with so a fixture that falls from 1.0 to 0.0
+  is `regressed` instead of dropping out. A bucket whose layout rows all failed otherwise still gets
+  an entry, with `paired_fixture_count: 0`.
+- **Ambiguous fixture ids**: `fixture_id` is the file stem and the corpus repeats stems, so one id
+  can name several documents. Rows carry no path; an id seen (per `file_type`) with two different
+  non-zero `file_size` values is excluded from pairing on every side and listed in
+  `ambiguous_fixture_ids`. Repeated rows with one size are treated as re-runs of one document
+  (first success wins, then the first zero-overlap row). Same-sized collisions cannot be detected.
+- **OCR** is a property of each row, not part of the bucket: failed rows never report it
+  (`ocr: null`), and an auto-OCR variant decides per document. `ocr` is the value every successful
+  row on both sides reports, and `null` when they disagree, any did not report it, or none
+  succeeded; `baseline_ocr_fixture_count` / `layout_ocr_fixture_count` count the paired fixtures
+  on which each side reported OCR use.
+- **Classification**: a fixture is `improved` when its delta is at least `0.005`, `regressed` at most
+  `-0.005`, otherwise `unchanged`. The metric is chosen per fixture: SF1 when both sides carry it,
+  else `quality_score` (always for plaintext). A paired fixture with neither on both sides (no
+  ground truth) is `unscored`. The four lists partition the paired fixtures, so their lengths sum
+  to `paired_fixture_count`; `validate-artifacts` enforces this.
+- **Timing**: `duration_ms` and `peak_memory_mb` use only single-file, cold-process rows
+  (`peak_memory_mb` also requires an isolated-process measurement). A native batch has one
+  process-level measurement shared by all documents, so batch buckets report `sample_count: 0` there
+  while quality deltas are unaffected.
+
+## HeadToHead (v2.12.0+)
+
+Top-level `head_to_head` compares every xberg framework with every non-xberg framework on the
+documents both have a quality result for (success or, v2.13.0+, zero overlap; see LayoutImpact),
+one entry per (xberg framework, competitor framework,
+`output_format`, `mode`, `file_type`) in which the two share at least one fixture id. OCR use does
+not split entries (see LayoutImpact): a scan xberg auto-OCRed and the competitor read without OCR
+is one shared fixture.
+
+```json
+{
+  "xberg_framework": "xberg-markdown-layout",
+  "competitor_framework": "liteparse",
+  "output_format": "markdown",
+  "mode": "single",
+  "file_type": "pdf",
+  "ocr": false, // shared by every successful row on both sides, else null
+  "xberg_ocr_fixture_count": 0, // shared fixtures xberg OCRed
+  "competitor_ocr_fixture_count": 0, // shared fixtures the competitor OCRed
+  "shared_fixture_count": 3, // both have a quality result
+  "xberg_only_fixture_ids": ["doc_d"], // only xberg has a quality result; first 50, sorted
+  "xberg_only_fixture_count": 1, // total, so a capped list shows as count > length
+  "competitor_only_fixture_ids": [], // only the competitor has a quality result; first 50, sorted
+  "competitor_only_fixture_count": 0,
+  "ambiguous_fixture_ids": [], // stems naming more than one document (see LayoutImpact); not compared
+  "ambiguous_fixture_count": 0,
+  "duration_ms": { /* PairedDelta */ },
+  "extraction_duration_ms": { /* PairedDelta */ },
+  "peak_memory_mb": { /* PairedDelta */ },
+  "tf1": { /* PairedDelta */ },
+  "sf1": { /* PairedDelta */ }, // null for plaintext
+  "reading_order": { /* PairedDelta */ }, // null when no shared fixture carries a score
+  "quality_score": { /* PairedDelta */ }
+}
+```
+
+Each only-list and `ambiguous_fixture_ids` holds at most 50 ids (the first in sorted order) so the file stays bounded across a
+large corpus; its `*_count` field is the total, and `validate-artifacts` checks the list holds
+exactly `min(count, 50)` ids.
+
+`PairedDelta` reads with `baseline` = competitor and `layout` = xberg, so a positive `delta_p50` on
+a quality metric means xberg scored higher. All medians cover only the shared fixtures, so a
+competitor that ran 3 of 4 documents is compared on those 3 rather than credited or penalised for
+the fourth.
+
+## OmniDocBench official evaluator (v2.14.0+)
+
+`omnidocbench_official` is present only when `consolidate --omnidocbench-official <file>` folded in
+the report `omnidocbench_official/runner.py evaluate` wrote. It holds OmniDocBench's own evaluator
+results, at the pinned evaluator revision, for the outputs a harness run saved with
+`run --save-extractions`, keyed per framework:
+
+```json
+{
+  "schema_version": 1,
+  "evaluator_revision": "baf13e5a009cb3bc7400ab7891b6a05d7fd330b7",
+  "selection": "omnidocbench-v1",
+  "cohorts": ["omnidocbench-native-v1", "omnidocbench-ocr-v1"],
+  "frameworks": {
+    "xberg-markdown-baseline-batch": {
+      "omnidocbench_official_text_edit": 0.12, // Edit_dist ALL_page_avg; lower is better
+      "omnidocbench_official_text_edit_whole": 0.1,
+      "omnidocbench_official_formula_edit": 0.3, // CDM is not run
+      "omnidocbench_official_formula_edit_whole": 0.28,
+      "omnidocbench_official_table_teds": 0.71,
+      "omnidocbench_official_table_teds_structure": 0.8,
+      "omnidocbench_official_table_edit": 0.25,
+      "omnidocbench_official_reading_order_edit": 0.15,
+      "pages": 150,
+      "empty_predictions": 2,
+      "failed_extractions": 1, // scored with an empty prediction
+      "per_page": {
+        "<fixture id>": {
+          "text_edit": 0.1, "formula_edit": null, "table_edit": null, "reading_order_edit": 0.2,
+          "table_teds": [], "table_teds_structure": []
+        }
+      }
+    }
+  }
+}
+```
+
+A metric the evaluator reported as `NaN` (no sample) is `null`, never 0. These values are not
+derived from `per_fixture_results` and `validate-artifacts` does not recompute them.
+
+## Warm-server timing (v2.14.0+)
+
+A persistent-server adapter (currently Docling's `server` and `server-batch` wrapper modes) keeps
+one child alive for the whole lane. The harness spawns it once, waits for the wrapper's `READY`
+line, and runs the first request as a discarded warmup.
+
+- Measured `duration_ms` covers only the request round trip (write the request line, read the JSON
+  response line). It never includes process spawn, interpreter imports, readiness, or model
+  loading.
+- `cold_start_duration_ms` records spawn through readiness plus that first discarded request. It is
+  attached once to the lane's rows and never enters iteration durations or their statistics.
+- Memory and CPU are measured per request from the retained child's process tree with the same
+  sampler the cold subprocess path uses; `resource_measurement_scope` stays
+  `isolated_process`. Peak RSS is the absolute child RSS because no `wait4` is available until the
+  child exits.
+- A server that misses `READY` within the startup deadline, exceeds a request timeout, or dies is
+  killed and its request is reported as a failure row (`Timeout` or harness error with the child's
+  stderr tail), never silently reused.
+- The documented `entry_point` for the retained Docling batch manager is `docling_server_batch`
+  with `timing_scope: warm_steady_state`. The cold `docling_jobkit` path and the wrapper's `batch`
+  mode remain available as the separate end-to-end cold batch column.
+
+`timing_regime` is `warm_in_process` for these rows, the same regime the retained Xberg Engine
+rows use. The comparison builder partitions by timing regime: warm rows are ranked in
+`comparison.warm` against other warm rows, cold rows in `comparison.cold` against other cold rows,
+and the published `comparison.headline` is cold-first (cold whenever the run contains a cold lane,
+since xberg's release cells run cold; a warm-only run headlines its warm table).
+`cold_start_duration_ms` keeps the initialization cost visible in both regimes rather than
+dropping it.
+
+## Migration from v2.13.0 to v2.14.0
+
+Additive only; 2.13.0 aggregates still deserialize (every new field defaults); `validate-artifacts`
+accepts only the current version.
+
+- **`QualityMetrics.f1_score_text_excluding_ignorable`**, **`PerFixtureRow.f1_text_excluding_ignorable`**
+  and **`QualityPercentiles.f1_text_excluding_ignorable_p50` / `_sample_count`**: TF1 with
+  ground-truth ignorable spans removed from the output, for fixtures with an `.ignorable.json`.
+- **`QualityMetrics.table_teds` / `table_teds_structure`**, the matching `PerFixtureRow` columns
+  and **`QualityPercentiles.table_teds_p50` / `table_teds_structure_p50` / `table_teds_sample_count`**:
+  OmniDocBench's table TEDS and TEDS-S for fixtures with an `.html` or `.structural.json` table
+  sidecar; `QualityMetrics.table_count` and **`QualityPercentiles.table_teds_per_table_mean` /
+  `table_teds_structure_per_table_mean` / `table_count`** give the per-table means.
+- **`QualityMetrics.formula_edit_distance_hungarian` / `formula_count`**, the matching
+  `PerFixtureRow` column and **`QualityPercentiles.formula_edit_distance_hungarian_page_mean` /
+  `_sample_count`**: display-formula edit distance for fixtures with ground-truth formulas.
+- None of them enters `quality_score` or a ranking; a fixture without the sidecar reports no value,
+  never 0.
+- **`omnidocbench_official`**: OmniDocBench's official evaluator results per framework, when
+  `consolidate --omnidocbench-official` supplies them.
+- **`ComparisonData.headline_timing_regime` / `headline` / `warm` / `cold` / `excluded_timing_regimes`**:
+  rankings are now partitioned by `timing_regime`. `headline` is the published table and is
+  cold-first (see [ComparisonData](#comparisondata)); `warm` and `cold` keep each regime available separately. The flat ranking fields
+  (`throughput_ranking`, …) remain and mirror `cold` for older consumers, so a warm-only run has
+  empty flat rankings but a populated `warm`/`headline` table. Mixed/Unknown lifecycles are listed
+  in `excluded_timing_regimes` instead of silently disappearing.
+- **`BatchEntryPoint.docling_server_batch`**: Docling batch rows now come from one retained
+  `server-batch` child (`timing_scope: warm_steady_state`, `timing_regime: warm_in_process`), and
+  carry the spawn-through-warmup `cold_start_duration_ms` that the previous cold lane folded into
+  every measured invocation. The cold `docling_jobkit` path remains available as the separate
+  end-to-end cold column. See "Warm-server timing (v2.14.0+)".
+
+## Migration from v2.12.0 to v2.13.0
+
+2.12.0 aggregates still deserialize (every new field defaults); `validate-artifacts` accepts only
+the current version.
+
+- **`PerformancePercentiles.quality_including_failures`**: quality percentiles that also count
+  `zero_overlap` failures at their scored TF1 of 0. `quality` and every ranking are unchanged.
+- **`layout_impact` / `head_to_head` pairing**: zero-overlap rows now pair (and leave the
+  `*_only` lists) instead of being dropped, so `paired_fixture_count`, `shared_fixture_count` and
+  the quality and timing deltas can move between 2.12.0 and 2.13.0 on the same results.
+- **`PerformancePercentiles.quality_means`** and **`PerFixtureRow.fixture_family`**: per-document
+  and family-clustered quality means (see QualityMeans). Results carry `fixture_family` from the
+  fixture's `metadata.family`; `validate-artifacts` rejects a row whose family differs from its
+  fixture's.
+- **CJK tokenization** (scoring, not schema): spaces and tabs between two CJK characters are
+  removed from ground truth and output before TF1 tokenization, so TF1, `quality_score` and SF1 of
+  documents with CJK text can change for every framework. Do not compare CJK scores across this
+  boundary.
+
+## Migration from v2.11.0 to v2.12.0
+
+Additive only; 2.11.0 aggregates still deserialize (every new field defaults).
+
+- **`QualityPercentiles.reading_order_p50` / `reading_order_sample_count`**: report-only reading
+  order median and its sample count.
+- **`ComparisonData.pdf_reading_order_ranking_markdown` / `_plaintext`**: coverage-adjusted, same
+  convention as the other `pdf_*` quality rankings: an OCR bucket attempted and failed entirely
+  contributes 0 at its accountable weight. Frameworks with no reading-order sample in any bucket
+  are omitted rather than scored 0.
+- **`layout_impact`** and **`head_to_head`**: see above.
+- **Peak memory method**: `peak_memory_bytes` is now `ru_maxrss` from `wait4(2)` on the harness's
+  direct child (normalised to bytes) for every subprocess framework, on unix. It includes every
+  descendant the child reaped and is the peak of the largest single process in the tree, not a
+  sum. xberg's self-reported peak no longer replaces the measurement; it is kept in
+  `self_reported_peak_memory_bytes`. Rows carry `memory_method` (`rusage_max_rss`, `sampled`,
+  `self_reported`), and `PerformancePercentiles.memory_methods` counts them per bucket. Memory
+  figures before 2.12.0 compared an exact xberg self-report with a polled sampler that missed
+  short-lived competitor processes; do not compare memory across that boundary.
+
+## Migration from v2.10.0 to v2.11.0
+
+Additive raw-artifact fields plus a corrected aggregation interpretation; no field was removed or
+renamed.
+
+- Performance distributions expand every retained `iterations` entry instead of treating a
+  document row's mean as one observation. Therefore `performance_sample_count` and each metric's
+  `sample_count` are invocation-scoped and may exceed document-scoped `total_sample_count` when
+  multiple measured iterations were requested. Quality, coverage, and success counts remain
+  document-scoped.
+- Each iteration now carries optional `success`, `error_kind`, `subprocess_overhead`,
+  `batch_sample_id`, and `batch_performance_sample` fields. Their absence preserves legacy row-level
+  behavior when older artifacts are read.
+- Warm steady-state batch rows separate cold start from the measured steady state. An
+  in-process Xberg Engine lane omits `cold_start_duration` because the only available probe is
+  single-file and therefore not a truthful batch cold-start measurement; a persistent-server lane
+  (Docling `server-batch`) reports its own spawn-through-warmup cold start, which is a real
+  end-to-end batch initialization. Complete warmup batches are discarded, and any failed warmup
+  aborts the run rather than allowing a possibly contaminated retained process into measurement.
+- Xberg multi-result batch inputs fail closed. Neither the CLI envelope nor the typed Engine result
+  exposes sufficient per-child accounting to collapse timing and metadata into one honest
+  performance row.
+
 ## Migration from v2.9.0 to v2.10.0
 
 Additive only — no key-format change, no field removed or renamed. Fixes four statistical-integrity
@@ -377,6 +769,19 @@ disappearance).
   physically impossible value, since ascending sort put `0.0` first) and recorded in
   `unranked_frameworks` instead. The pre-existing smallest-positive-value `reference_cpu_seconds`
   logic for `relative` is unchanged for the frameworks that remain.
+- **`FrameworkModeAggregation.timing_regime` and `PerFixtureRow.timing_regime`**: identify whether
+  a measurement launches a fresh process (`cold_process`) or follows a discarded warmup in the
+  same retained process (`warm_in_process`). Warm in-process diagnostics remain in detailed output
+  but are excluded from competitive rankings and shared-corpus comparisons so unlike lifecycle
+  costs are never ranked together. Release validation expects each framework's declared regime
+  (`declared_timing_regime`): Docling, which runs on a persistent warm server, must report
+  `warm_in_process`; xberg and every other competitor must report `cold_process`.
+- **`FrameworkCapabilities.resource_measurement_scope`**: `isolated_process` means RSS/CPU target
+  the framework process tree. `harness_process_latency_only` means an in-process adapter cannot
+  isolate those resources; raw RSS/CPU fields are zero placeholders and aggregate memory/CPU
+  percentiles have `sample_count: 0`. `unknown` is the fail-closed default when the field is
+  absent. Duration and throughput remain measured. Cold release artifacts require
+  `isolated_process` in provenance, raw results, and aggregate fixture rows.
 
 ## Migration from v2.7.0 to v2.8.0
 
@@ -479,61 +884,96 @@ predate it.
 
 ## ComparisonData
 
-Contains all cross-framework rankings split by output format for quality metrics:
+Contains all cross-framework rankings. Rankings are partitioned by timing regime first: `warm`
+contains retained-engine / persistent-server rows and `cold` contains fresh-process rows. The
+`headline` table is the published comparison and is cold-first — it equals `cold` whenever the run
+has a cold lane, otherwise `warm`. xberg's release cells run cold, so a warm-server competitor such
+as Docling appears in `warm` but not in the headline. The flat ranking fields below mirror `cold` for older consumers.
 
 ```json
 {
+  "headline_timing_regime": "warm_in_process|cold_process",
+  "headline": {
+    /* RegimeComparison — the published table: warm when present, otherwise cold */
+  },
+  "warm": {
+    /* RegimeComparison | absent — warm steady-state rows only */
+  },
+  "cold": {
+    /* RegimeComparison | absent — cold end-to-end rows only */
+  },
+  "excluded_timing_regimes": [
+    /* UnrankedFramework[] — Mixed/Unknown rows that cannot be assigned to either table */
+  ],
   "throughput_ranking": [
-    /* RankedFramework[] — segmented by (output_format, mode), see below */
+    /* RankedFramework[] — legacy mirror of `cold`, segmented by (output_format, mode) */
   ],
   "memory_ranking": [
-    /* RankedFramework[] — segmented by (output_format, mode), see below */
+    /* RankedFramework[] — legacy mirror of `cold`, segmented by (output_format, mode) */
   ],
   "quality_ranking_markdown": [
-    /* RankedFramework[] — markdown-only (combined quality with SF1 term) */
+    /* RankedFramework[] — legacy mirror of `cold`, markdown-only */
   ],
   "quality_ranking_plaintext": [
-    /* RankedFramework[] — plaintext-only (combined quality, no SF1 term) */
+    /* RankedFramework[] — legacy mirror of `cold`, plaintext-only */
   ],
   "pdf_quality_ranking_markdown": [
-    /* RankedFramework[] — markdown-only, never plaintext */
+    /* RankedFramework[] — legacy mirror of `cold`, markdown-only */
   ],
   "pdf_quality_ranking_plaintext": [
-    /* RankedFramework[] — plaintext-only */
+    /* RankedFramework[] — legacy mirror of `cold`, plaintext-only */
   ],
   "pdf_tf1_ranking_markdown": [
-    /* RankedFramework[] — markdown-only */
+    /* RankedFramework[] — legacy mirror of `cold`, markdown-only */
   ],
   "pdf_tf1_ranking_plaintext": [
-    /* RankedFramework[] — plaintext-only */
+    /* RankedFramework[] — legacy mirror of `cold`, plaintext-only */
   ],
   "pdf_sf1_ranking_markdown": [
-    /* RankedFramework[] — markdown-only, never plaintext */
+    /* RankedFramework[] — legacy mirror of `cold`, markdown-only */
+  ],
+  "pdf_reading_order_ranking_markdown": [
+    /* RankedFramework[] — legacy mirror of `cold`, markdown-only (v2.12.0+) */
+  ],
+  "pdf_reading_order_ranking_plaintext": [
+    /* RankedFramework[] — legacy mirror of `cold`, plaintext-only (v2.12.0+) */
   ],
   "pages_per_sec_ranking": [
-    /* RankedFramework[] — descending, higher pages/sec first (v2.7.0+); segmented by
-       (output_format, mode), see below */
+    /* RankedFramework[] — legacy mirror of `cold` (v2.7.0+) */
   ],
   "cpu_seconds_ranking": [
-    /* RankedFramework[] — ascending, lower CPU-seconds first (v2.7.0+); segmented by
-       (output_format, mode), see below */
+    /* RankedFramework[] — legacy mirror of `cold` (v2.7.0+) */
   ],
   "deltas_vs_baseline": {
     "<aggregate_key>": {
       /* DeltaMetrics, computed against this entry's own (output_format, mode) segment's
          highest-throughput row — not a single cross-segment baseline. The segment baseline row
-         itself gets no entry (see RankedFramework below for why segments exist). */
+         itself gets no entry (see RankedFramework below for why segments exist). Legacy mirror
+         of `cold`. */
     }
   },
   "pareto_frontier": [
-    /* ParetoPoint[] — non-dominated (pages/sec, SF1, peak-RSS) points, markdown only (v2.7.0+) */
+    /* ParetoPoint[] — legacy mirror of `cold` (v2.7.0+) */
   ],
   "unranked_frameworks": [
-    /* UnrankedFramework[] — attempted frameworks excluded from a ranking above, with why
-       (v2.10.0+, see below) */
+    /* UnrankedFramework[] — legacy mirror of `cold`'s exclusions (v2.10.0+) */
   ]
 }
 ```
+
+### RegimeComparison
+
+A `RegimeComparison` carries the same ranking field set as the flat `ComparisonData` fields:
+`throughput_ranking`, `memory_ranking`, `quality_ranking_*`, the PDF rankings,
+`pages_per_sec_ranking`, `cpu_seconds_ranking`, `deltas_vs_baseline`, `pareto_frontier` and
+`unranked_frameworks`. Every ranking inside is built only from rows whose `timing_regime` equals
+`timing_regime`, so a warm row and a cold row never share a `rank` or `relative` value.
+
+A framework appears only in the regime table(s) it actually measured. A warm-only framework is
+absent from `cold` (and from the legacy flat fields); a cold-only framework is absent from `warm`.
+Mixed/Unknown rows are listed in `excluded_timing_regimes` with a reason rather than being pooled
+into either table.
+
 
 ### UnrankedFramework (v2.10.0+)
 
@@ -625,10 +1065,11 @@ which the harness normalises to aggregate key `xberg-markdown-baseline:batch`.
 ### Run provenance sidecar
 
 The `run` command writes `provenance.json` beside the backward-compatible `results.json` array.
-Schema version 2 records the Xberg repository commit/dirty bit, the ordered fixture descriptors
+Schema version 3 records the Xberg repository commit/dirty bit, the ordered fixture descriptors
 and document BLAKE3 digests, cohort manifest identity, adapter versions and executable digests,
 explicit model revision identities, timing configuration, fixed batch partitions, requested
-workers, framework-specific worker semantics, and the configured Xberg thread budget.
+workers, framework-specific worker semantics, the configured Xberg thread budget, and explicit
+timing-regime and resource-measurement-scope metadata.
 Local absolute paths are never serialized.
 
 Since v2.8.0, the `consolidate` command reads every `provenance.json` sidecar it finds alongside
@@ -645,6 +1086,60 @@ value, it records the legacy `--max-concurrent` fallback passed to `xberg batch
 cap. `effective_workers` remains `null` because Xberg resolves effective document concurrency
 from the workload. Non-Xberg rows and automatic-budget single-file rows omit
 `configured_thread_budget`.
+
+`frameworks[].xberg_env` is an optional object mapping each environment variable the harness
+injected into that framework's xberg processes to its value, so they run as xberg's shipped
+launchers start them (ADR 0022): `{"MallocMaxMagazines": "1"}` on macOS when the harness
+environment does not already define the variable. It is omitted when nothing was injected:
+non-Xberg rows, Linux and Windows, a user-set value, and in-process rows, which start no process.
+Older sidecars without the field still load, and it does not change the schema version.
+
+`tessdata` is an optional top-level object recording the Tesseract language packs the run's Xberg
+Tesseract rows resolve (every `xberg-*` framework except the PaddleOCR and Sceptre ones), captured
+before execution from the harness environment, which the Xberg processes inherit:
+
+```json
+"tessdata": {
+  "requested_model": "best",
+  "requests": [
+    {
+      "languages": "deu+eng",
+      "directory": "<cache>/tessdata/best",
+      "packs": [
+        { "language": "deu", "bytes": 8628461, "sha256": "…" },
+        { "language": "eng", "bytes": 15400601, "sha256": "…" }
+      ]
+    }
+  ]
+}
+```
+
+- `requested_model` is the `--tessdata-model` value. `frameworks[].tessdata_model` still records
+  it per framework and only when it is not `fast`.
+- `requests` has one entry per distinct OCR language request among the fixtures those rows run
+  (`metadata.ocr_language`, or `eng` when a fixture pins none), sorted by `languages`.
+- `directory` names the first directory in Xberg's search order that holds every pack of the
+  request, without a local path: `TESSDATA_PREFIX`, `<cache>/tessdata`, `<cache>/tessdata/fast`,
+  `<cache>/tessdata/best`, or a system or image directory such as `/usr/share/tessdata`. It is
+  `null`, with empty `packs`, when no searched directory holds them all; Xberg then downloads the
+  pinned packs of the requested set on first use.
+- `packs` gives each `<language>.traineddata` file's byte size and SHA-256, the identity Xberg
+  pins its packs by. Each file is read once per run. The harness does not classify a pack as
+  `fast` or `best`: two runs used the same models when their `packs` are equal, and a digest can
+  be checked against the pins in `crates/xberg/src/ocr/tessdata_download/pins.rs`.
+
+The field is omitted when the run has no Xberg Tesseract row with a fixture to run. Older sidecars
+without it still load, and it does not change the schema version.
+
+#### Run provenance migration from schema 2 to schema 3
+
+- Added required measurement-contract identity through `FrameworkProvenance.timing_regime` and
+  `FrameworkProvenance.resource_measurement_scope`.
+- Missing fields still deserialize as `unknown` for diagnostics, but schema-2 sidecars are rejected
+  by release validation rather than being interpreted as cold, isolated-process measurements.
+- Release artifacts require schema 3 with `isolated_process` and the framework's declared timing
+  regime: `warm_in_process` for Docling's warm server, `cold_process` for xberg and every other
+  competitor. Other warm in-process diagnostics remain unranked and are not release-contract inputs.
 
 #### Run provenance migration from schema 1 to schema 2
 

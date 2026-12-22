@@ -1,17 +1,23 @@
 [build-system]
 build-backend = "hatchling.build"
-requires = ["hatchling"]
+requires = ["hatchling>=1.32.4,<2"]
 
 [project]
 name = "llama-index-node-parser-xberg"
-version = "1.1.3"
+version = "2.0.0"
 description = "Structure-aware LlamaIndex node parser that turns xberg native chunks and elements into nodes"
 readme = "README.md"
 keywords = ["ai", "chunking", "document-structure", "xberg", "llamaindex", "llm", "node-parser", "rag"]
 license = "MIT"
-maintainers = [{ name = "xberg", email = "contact@xberg.io" }]
-authors = [{ name = "xberg", email = "contact@xberg.io" }]
-requires-python = ">=3.10"
+maintainers = [
+  { name = "Na'aman Hirschfeld", email = "naaman@xberg.io" },
+  { name = "Tobias Perlstein", email = "tobias@xberg.io" },
+]
+authors = [
+  { name = "Na'aman Hirschfeld", email = "naaman@xberg.io" },
+  { name = "Tobias Perlstein", email = "tobias@xberg.io" },
+]
+requires-python = ">=3.11"
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -19,7 +25,6 @@ classifiers = [
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -29,23 +34,21 @@ classifiers = [
   "Topic :: Text Processing :: Indexing",
   "Typing :: Typed",
 ]
-dependencies = ["llama-index-core>=0.14.23,<0.15"]
+dependencies = ["llama-index-core>=0.14.25,<0.15"]
 urls.Homepage = "https://github.com/xberg-io/xberg/tree/main/integrations/python/llama-index/node_parsers/llama-index-node-parser-xberg"
 urls.Issues = "https://github.com/xberg-io/xberg/issues"
 urls.Repository = "https://github.com/xberg-io/xberg/tree/main/integrations/python/llama-index/node_parsers/llama-index-node-parser-xberg"
 
 [dependency-groups]
-dev = ["pytest>=9", "pytest-asyncio>=0.24", "pytest-cov>=6"]
+dev = ["pyrefly>=1.4", "pytest>=9.1.1", "pytest-asyncio>=1.4.0", "pytest-cov>=7.1.0"]
 
 [tool.hatch]
 build.targets.sdist.include = ["llama_index/"]
 build.targets.wheel.include = ["llama_index/"]
 
-[tool.mypy]
-disallow_untyped_defs = true
-exclude = ["_static", "build", "examples", "notebooks", "venv"]
-ignore_missing_imports = true
-python_version = "3.10"
+[tool.pyrefly]
+python-version = "3.11"
+preset = "strict"
 
 [tool.pytest]
 ini_options.testpaths = ["tests"]

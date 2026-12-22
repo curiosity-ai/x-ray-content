@@ -7,7 +7,7 @@
 
 # txtai-xberg
 
-Feed [Xberg](https://github.com/xberg-io/xberg) document extraction into [txtai](https://github.com/neuml/txtai). `XbergPipeline` is a plain callable that extracts text and metadata from 107 formats — running OCR where needed — and flattens the result into documents ready for `txtai.Embeddings.index`. When you enable Xberg's native chunking, each chunk becomes one embedding-sized segment instead of a single blob.
+Feed [Xberg](https://github.com/xberg-io/xberg) document extraction into [txtai](https://github.com/neuml/txtai). `XbergPipeline` is a plain callable that extracts text and metadata from 116 formats — running OCR where needed — and flattens the result into documents ready for `txtai.Embeddings.index`. When you enable Xberg's native chunking, each chunk becomes one embedding-sized segment instead of a single blob.
 
 ## Install
 
@@ -15,11 +15,11 @@ Feed [Xberg](https://github.com/xberg-io/xberg) document extraction into [txtai]
 pip install txtai-xberg
 ```
 
-Requires Python 3.10+. Install the `txtai` extra (`pip install "txtai-xberg[txtai]"`) if txtai isn't already in your environment.
+Requires Python 3.11+. Install the `txtai` extra (`pip install "txtai-xberg[txtai]"`) if txtai isn't already in your environment.
 
 ## Extract
 
-Call the pipeline with a path or a list of paths. A string returns one document; a list returns documents in input order. Batches run through Xberg's `extract_batch` in a single native call.
+Call the pipeline with a path or a list of paths. A string returns one document; a list returns documents in input order. Lists run through Xberg's `extract_batch` in groups of 32 inputs, and each group is converted before the next is extracted, so memory stays bounded for large lists.
 
 ```python
 from txtai_xberg import XbergPipeline
@@ -79,6 +79,6 @@ Already inside an event loop? Use the async methods — `await pipeline.acall(pa
 
 ## Errors
 
-Per-input failures in a batch surface as an `ExtractionFailedError`, whose `errors` attribute holds Xberg's `ExtractionErrorItem` objects (each with an `index`, `source`, `code`, and `message`).
+Per-input failures in a batch surface as an `ExtractionFailedError`, whose `errors` attribute holds Xberg's `ExtractionErrorItem` objects (each with an `index`, `source`, `code`, and `message`). `index` is the position in the full input list, not within a group of 32. Extraction stops at the first group that reports errors, so `errors` holds that group's failures only.
 
 For the full API, see the [Xberg documentation](https://docs.xberg.io).

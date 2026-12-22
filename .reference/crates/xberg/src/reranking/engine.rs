@@ -1,13 +1,8 @@
 //! Cross-encoder ONNX inference engine.
 //!
 //! Core inference pipeline for ONNX-based cross-encoder reranking.
-//! Key design: `rerank()` takes `&self` instead of `&mut self`, enabling
-//! concurrent inference from multiple threads without mutex contention.
-//!
-//! This is safe because `ort::Session::run()` takes `&mut self` purely as
-//! an API constraint — its internal `run_inner()` takes `&self`, and the
-//! ONNX Runtime C API (`OrtApi::Run`) is documented as thread-safe for
-//! concurrent calls on the same session.
+//! `rerank()` takes `&self` so one engine can be shared via `Arc`; the session
+//! sits behind a mutex (one per pooled session) because `ort::Session::run()` takes `&mut self`.
 //!
 //! Mirrors `crates/xberg/src/embeddings/engine.rs` with three changes:
 //! - Tokenizer encodes `(query, document)` pairs via `EncodeInput::Dual`.
@@ -26,9 +21,13 @@
 //! constants [`QWEN3_QUERY_PREFIX`] / [`QWEN3_DOCUMENT_SUFFIX`] for the
 //! prompt wrapping applied at encode time.
 //!
+//! [`cross_encoder_scores`] and its tests are ported from fastembed-rs `logits_to_scores`
+//! (v7.7.1; Apache-2.0, Copyright 2026 Anush008 and contributors), and modified by Xberg: renamed,
+//! returning [`RerankError`], and called for the cross-encoder head only. The Apache-2.0 text ships
+//! in `LICENSE-THIRD-PARTY`; see also the repository ATTRIBUTIONS.md.
+//!
 
 use ndarray::{ArrayView, ArrayView3, Dim, Dimension, IxDynImpl, s};
-use ort::session::Session;
 use ort::value::Value;
 use thiserror::Error;
 use tokenizers::{EncodeInput, InputSequence, Tokenizer};
@@ -75,8 +74,9 @@ const QWEN3_DOCUMENT_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\
 
 /// Cross-encoder reranking model with thread-safe inference.
 ///
-/// The `rerank()` method takes `&self` instead of `&mut self`, allowing it to
-/// be shared across threads via `Arc<RerankerEngine>` without mutex contention.
+/// The `rerank()` method takes `&self`, allowing it to be shared across threads
+/// via `Arc<RerankerEngine>`; concurrent calls run on separate sessions up to the configured
+/// sessions per model (default 1, so they serialize on the one session lock).
 ///
 /// Supports two scoring heads, selected by `head`:
 /// - [`RerankerHead::CrossEncoder`] (default) — the original single-logit path.
@@ -86,7 +86,7 @@ const QWEN3_DOCUMENT_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\
 #[cfg_attr(alef, alef(skip))]
 pub struct RerankerEngine {
     tokenizer: Tokenizer,
-    session: Session,
+    sessions: crate::onnx::SessionPool,
     need_token_type_ids: bool,
     head: RerankerHead,
     /// Token id for "yes" (relevant). Only set/used for [`RerankerHead::Qwen3Generative`].
@@ -103,17 +103,35 @@ impl RerankerEngine {
     /// e.g. via `Tokenizer::token_to_id`) and are only consulted when
     /// `head == RerankerHead::Qwen3Generative`; pass `None` for the classic
     /// cross-encoder path.
+    #[cfg(test)]
     pub(crate) fn new(
         tokenizer: Tokenizer,
-        session: Session,
+        session: ort::session::Session,
         head: RerankerHead,
         true_token_id: Option<u32>,
         false_token_id: Option<u32>,
     ) -> Self {
-        let need_token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
+        Self::pooled(
+            tokenizer,
+            crate::onnx::SessionPool::new(vec![session]),
+            head,
+            true_token_id,
+            false_token_id,
+        )
+    }
+
+    /// Create an engine served by several sessions of one model.
+    pub(crate) fn pooled(
+        tokenizer: Tokenizer,
+        sessions: crate::onnx::SessionPool,
+        head: RerankerHead,
+        true_token_id: Option<u32>,
+        false_token_id: Option<u32>,
+    ) -> Self {
+        let need_token_type_ids = sessions.has_input("token_type_ids");
         Self {
             tokenizer,
-            session,
+            sessions,
             need_token_type_ids,
             head,
             true_token_id,
@@ -128,19 +146,14 @@ impl RerankerEngine {
     ///
     /// This method is **thread-safe** — multiple threads can call `rerank()`
     /// concurrently on the same `RerankerEngine` instance.
-    ///
-    /// # Safety note
-    ///
-    /// Uses an internal unsafe cast because `ort::Session::run()` takes
-    /// `&mut self` despite performing no mutation (its `run_inner()` takes
-    /// `&self`). The ONNX Runtime C API is documented as thread-safe for
-    /// concurrent `Run()` calls on the same session.
     pub(crate) fn rerank(&self, query: &str, documents: &[&str], batch_size: usize) -> Result<Vec<f32>, RerankError> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
 
         let batch_size = if batch_size == 0 { 32 } else { batch_size };
+        let max_length = self.tokenizer.get_truncation().map(|t| t.max_length);
+        let batch_size = effective_batch_size(self.head, batch_size, max_length);
 
         let mut all_scores = Vec::with_capacity(documents.len());
 
@@ -152,8 +165,9 @@ impl RerankerEngine {
         Ok(all_scores)
     }
 
-    /// Score a single batch of `(query, document)` pairs.
-    fn rerank_batch(&self, query: &str, documents: &[&str]) -> Result<Vec<f32>, RerankError> {
+    /// Tokenize one batch, wrapping each document in the Qwen3 chat template when
+    /// the generative head is selected and encoding `(query, document)` pairs otherwise.
+    fn encode_documents(&self, query: &str, documents: &[&str]) -> Result<Vec<tokenizers::Encoding>, RerankError> {
         let owned_prompts: Vec<String>;
         let encodings = if self.head == RerankerHead::Qwen3Generative {
             owned_prompts = documents
@@ -181,6 +195,46 @@ impl RerankerEngine {
                 .encode_batch(pairs, true)
                 .map_err(|e| RerankError::Tokenizer(e.to_string()))?
         };
+
+        Ok(encodings)
+    }
+
+    /// Turn the raw ONNX output tensor into one relevance score per document.
+    fn decode_scores(
+        &self,
+        tensor: &ArrayView<f32, Dim<IxDynImpl>>,
+        last_token_indices: &[usize],
+    ) -> Result<Vec<f32>, RerankError> {
+        let scores = match self.head {
+            RerankerHead::CrossEncoder => cross_encoder_scores(tensor, last_token_indices.len())?,
+            RerankerHead::Qwen3Generative => {
+                let true_id = self
+                    .true_token_id
+                    .ok_or_else(|| RerankError::Shape("Qwen3 head requires a resolved true_token_id".to_string()))?;
+                let false_id = self
+                    .false_token_id
+                    .ok_or_else(|| RerankError::Shape("Qwen3 head requires a resolved false_token_id".to_string()))?;
+
+                if tensor.dim().ndim() != 3 {
+                    return Err(RerankError::Shape(format!(
+                        "Qwen3 generative head expects a 3D [batch, seq, vocab] output tensor, got {}D",
+                        tensor.dim().ndim()
+                    )));
+                }
+                let logits: ArrayView3<f32> = tensor
+                    .view()
+                    .into_dimensionality::<ndarray::Ix3>()
+                    .map_err(|e| RerankError::Shape(format!("Failed to reshape Qwen3 output to 3D: {e}")))?;
+                qwen3_scores(&logits, true_id, false_id, last_token_indices)?
+            }
+        };
+
+        Ok(scores)
+    }
+
+    /// Score a single batch of `(query, document)` pairs.
+    fn rerank_batch(&self, query: &str, documents: &[&str]) -> Result<Vec<f32>, RerankError> {
+        let encodings = self.encode_documents(query, documents)?;
 
         let encoding_length = encodings
             .first()
@@ -230,46 +284,67 @@ impl RerankerEngine {
             session_inputs.push(("token_type_ids".into(), Value::from_array(type_ids_tensor)?.into()));
         }
 
-        #[allow(unsafe_code)]
-        let outputs = unsafe {
-            let session_ptr = &self.session as *const Session as *mut Session;
-            (*session_ptr).run(session_inputs)
+        let output_value = {
+            let mut session = self.sessions.acquire();
+            let mut outputs = session.run(session_inputs).map_err(RerankError::Ort)?;
+            let names: Vec<&str> = outputs.keys().collect();
+            let selected = crate::onnx::select_output_name(&names, RERANK_OUTPUT_PRECEDENCE).map(str::to_owned);
+            selected.and_then(|name| outputs.remove(name))
         }
-        .map_err(RerankError::Ort)?;
-
-        let (_, output_value) = outputs.iter().next().ok_or(RerankError::NoOutput)?;
+        .ok_or(RerankError::NoOutput)?;
         let tensor: ArrayView<f32, Dim<IxDynImpl>> = output_value.try_extract_array().map_err(RerankError::Ort)?;
 
-        let scores = match self.head {
-            RerankerHead::CrossEncoder => match tensor.dim().ndim() {
-                1 => tensor.slice(s![..]).iter().copied().collect(),
-                2 => tensor.slice(s![.., 0]).iter().copied().collect(),
-                n => return Err(RerankError::Shape(format!("Expected 1D or 2D output tensor, got {n}D"))),
-            },
-            RerankerHead::Qwen3Generative => {
-                let true_id = self
-                    .true_token_id
-                    .ok_or_else(|| RerankError::Shape("Qwen3 head requires a resolved true_token_id".to_string()))?;
-                let false_id = self
-                    .false_token_id
-                    .ok_or_else(|| RerankError::Shape("Qwen3 head requires a resolved false_token_id".to_string()))?;
-
-                if tensor.dim().ndim() != 3 {
-                    return Err(RerankError::Shape(format!(
-                        "Qwen3 generative head expects a 3D [batch, seq, vocab] output tensor, got {}D",
-                        tensor.dim().ndim()
-                    )));
-                }
-                let logits: ArrayView3<f32> = tensor
-                    .view()
-                    .into_dimensionality::<ndarray::Ix3>()
-                    .map_err(|e| RerankError::Shape(format!("Failed to reshape Qwen3 output to 3D: {e}")))?;
-                qwen3_scores(&logits, true_id, false_id, &last_token_indices)?
-            }
-        };
-
-        Ok(scores)
+        self.decode_scores(&tensor, &last_token_indices)
     }
+}
+
+/// Vocabulary width of the Qwen3 ONNX graph, which emits logits at every position.
+const QWEN3_VOCAB_SIZE: usize = 151_669;
+
+/// Upper bound on the `[batch, seq, vocab]` f32 logits tensor of one Qwen3 batch (1 GiB).
+const QWEN3_LOGIT_BUDGET_BYTES: usize = 1 << 30;
+
+/// Sequence length assumed when the tokenizer carries no truncation limit.
+const QWEN3_DEFAULT_MAX_LENGTH: usize = 512;
+
+/// Rows per ONNX run: the requested size, lowered for the Qwen3 head so its logits tensor stays
+/// within [`QWEN3_LOGIT_BUDGET_BYTES`]. The published graph computes vocabulary logits at every
+/// position, so memory scales with `batch * seq * vocab`. Always at least one row.
+fn effective_batch_size(head: RerankerHead, requested: usize, max_length: Option<usize>) -> usize {
+    if head != RerankerHead::Qwen3Generative {
+        return requested;
+    }
+    let row_bytes = max_length.unwrap_or(QWEN3_DEFAULT_MAX_LENGTH).max(1) * QWEN3_VOCAB_SIZE * size_of::<f32>();
+    requested.min((QWEN3_LOGIT_BUDGET_BYTES / row_bytes).max(1))
+}
+
+/// Output names a reranker may expose its scores under, best first. A model with a single output
+/// uses it regardless of name; otherwise the first output is the fallback.
+const RERANK_OUTPUT_PRECEDENCE: &[&str] = &["logits"];
+
+/// One cross-encoder logit per document: `[batch]` logits, or the first column of `[batch, n]`.
+///
+/// # Errors
+///
+/// [`RerankError::Shape`] for any other shape, including `[batch, 0]`, and when the output does
+/// not hold exactly one row per document.
+fn cross_encoder_scores(tensor: &ArrayView<f32, Dim<IxDynImpl>>, documents: usize) -> Result<Vec<f32>, RerankError> {
+    let scores: Vec<f32> = match tensor.shape() {
+        [_] => tensor.iter().copied().collect(),
+        [_, width] if *width > 0 => tensor.slice(s![.., 0]).iter().copied().collect(),
+        shape => {
+            return Err(RerankError::Shape(format!(
+                "Expected logits of shape [batch] or [batch, n], got {shape:?}"
+            )));
+        }
+    };
+    if scores.len() != documents {
+        return Err(RerankError::Shape(format!(
+            "Expected one score per document, got logits of shape {:?} for {documents} documents",
+            tensor.shape()
+        )));
+    }
+    Ok(scores)
 }
 
 /// Compute Qwen3 generative-reranker relevance scores from raw output logits.
@@ -290,7 +365,8 @@ impl RerankerEngine {
 /// # Errors
 ///
 /// Returns [`RerankError::Shape`] if `logits` has zero sequence length (no
-/// token to read).
+/// token to read) or does not hold one row per document (one entry of
+/// `last_token_indices`).
 fn qwen3_scores(
     logits: &ArrayView3<f32>,
     true_id: u32,
@@ -303,6 +379,13 @@ fn qwen3_scores(
             "Qwen3 generative head received a zero-length sequence".to_string(),
         ));
     }
+    if batch != last_token_indices.len() {
+        return Err(RerankError::Shape(format!(
+            "Expected one score per document, got Qwen3 logits of shape {:?} for {} documents",
+            logits.shape(),
+            last_token_indices.len()
+        )));
+    }
 
     let true_id = true_id as usize;
     let false_id = false_id as usize;
@@ -313,12 +396,8 @@ fn qwen3_scores(
     }
 
     let mut scores = Vec::with_capacity(batch);
-    for b in 0..batch {
-        let idx = last_token_indices
-            .get(b)
-            .copied()
-            .unwrap_or(seq_len - 1)
-            .min(seq_len - 1);
+    for (b, &last_token_index) in last_token_indices.iter().enumerate() {
+        let idx = last_token_index.min(seq_len - 1);
         let false_logit = logits[[b, idx, false_id]];
         let true_logit = logits[[b, idx, true_id]];
         let max_logit = false_logit.max(true_logit);
@@ -331,15 +410,35 @@ fn qwen3_scores(
     Ok(scores)
 }
 
-#[allow(unsafe_code)]
-unsafe impl Send for RerankerEngine {}
-#[allow(unsafe_code)]
-unsafe impl Sync for RerankerEngine {}
-
 #[cfg(test)]
 mod tests {
     use super::super::sigmoid_f32 as sigmoid;
     use super::*;
+
+    #[test]
+    fn qwen3_batch_cap_bounds_logit_memory_at_default_max_length() {
+        let cap = effective_batch_size(RerankerHead::Qwen3Generative, 32, Some(512));
+        assert_eq!(cap, 3);
+        assert!(cap * 512 * QWEN3_VOCAB_SIZE * 4 <= QWEN3_LOGIT_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn qwen3_batch_cap_never_exceeds_the_request_and_never_reaches_zero() {
+        assert_eq!(effective_batch_size(RerankerHead::Qwen3Generative, 2, Some(512)), 2);
+        assert_eq!(effective_batch_size(RerankerHead::Qwen3Generative, 32, Some(8192)), 1);
+        assert_eq!(effective_batch_size(RerankerHead::Qwen3Generative, 32, None), 3);
+    }
+
+    #[test]
+    fn cross_encoder_batch_size_is_not_capped() {
+        assert_eq!(effective_batch_size(RerankerHead::CrossEncoder, 32, Some(512)), 32);
+    }
+
+    #[test]
+    fn reranker_engine_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RerankerEngine>();
+    }
 
     #[test]
     fn sigmoid_zero_gives_half() {
@@ -454,6 +553,86 @@ mod tests {
         let view = logits.view();
         let err = qwen3_scores(&view, 3, 2, &[0]).expect_err("zero-length sequence must error");
         assert!(matches!(err, RerankError::Shape(_)));
+    }
+
+    #[test]
+    fn qwen3_scores_rejects_logits_without_a_row_per_document() {
+        let logits = make_logits(vec![vec![vec![0.0, 0.0, 1.0, 2.0]]]);
+        let view = logits.view();
+        let err = qwen3_scores(&view, 3, 2, &[0, 0]).expect_err("one logits row for two documents must error");
+        assert!(matches!(err, RerankError::Shape(_)));
+    }
+
+    #[test]
+    fn rerank_rejects_logits_without_one_score_per_document() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        let model = constant_outputs_model(&[("logits", &[3], &[0.5, -1.0, 2.0])]);
+        let Some(session) = session("rerank_rejects_logits_without_one_score_per_document", &model) else {
+            return;
+        };
+        let engine = RerankerEngine::new(word_tokenizer(), session, RerankerHead::CrossEncoder, None, None);
+
+        let scores = engine.rerank("hello", &["hello", "world", "hello"], 8).unwrap();
+        assert_eq!(scores, [0.5, -1.0, 2.0]);
+        let err = engine
+            .rerank("hello", &["hello", "world"], 8)
+            .expect_err("three logits for two documents must error");
+        assert!(matches!(err, RerankError::Shape(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rerank_reads_the_logits_output_when_it_is_not_first() {
+        use crate::onnx::test_models::{constant_outputs_model, session, word_tokenizer};
+
+        let model = constant_outputs_model(&[
+            ("hidden_states", &[2, 1], &[9.0, 9.0]),
+            ("logits", &[2, 1], &[0.5, -1.0]),
+        ]);
+        let Some(session) = session("rerank_reads_the_logits_output_when_it_is_not_first", &model) else {
+            return;
+        };
+        let engine = RerankerEngine::new(word_tokenizer(), session, RerankerHead::CrossEncoder, None, None);
+
+        assert_eq!(engine.rerank("hello", &["hello", "world"], 8).unwrap(), [0.5, -1.0]);
+    }
+
+    #[test]
+    fn rerank_output_precedence_reads_logits_before_the_first_output() {
+        let names = ["hidden_states", "logits"];
+        assert_eq!(
+            crate::onnx::select_output_name(&names, RERANK_OUTPUT_PRECEDENCE),
+            Some("logits")
+        );
+    }
+
+    #[test]
+    fn cross_encoder_scores_take_batch_and_the_first_column_of_batch_by_n() {
+        let flat = ndarray::arr1(&[0.5_f32, -1.0]).into_dyn();
+        assert_eq!(cross_encoder_scores(&flat.view(), 2).unwrap(), [0.5, -1.0]);
+        let column = ndarray::arr2(&[[0.5_f32], [-1.0]]).into_dyn();
+        assert_eq!(cross_encoder_scores(&column.view(), 2).unwrap(), [0.5, -1.0]);
+        let wide = ndarray::arr2(&[[0.5_f32, 9.0], [-1.0, 9.0]]).into_dyn();
+        assert_eq!(cross_encoder_scores(&wide.view(), 2).unwrap(), [0.5, -1.0]);
+    }
+
+    #[test]
+    fn cross_encoder_scores_reject_other_shapes_and_counts() {
+        let empty_width = ndarray::Array2::<f32>::zeros((2, 0)).into_dyn();
+        assert!(matches!(
+            cross_encoder_scores(&empty_width.view(), 2),
+            Err(RerankError::Shape(_))
+        ));
+        let rank3 = ndarray::Array3::<f32>::zeros((2, 1, 1)).into_dyn();
+        assert!(matches!(
+            cross_encoder_scores(&rank3.view(), 2),
+            Err(RerankError::Shape(_))
+        ));
+        let short = ndarray::arr1(&[0.5_f32]).into_dyn();
+        assert!(matches!(
+            cross_encoder_scores(&short.view(), 2),
+            Err(RerankError::Shape(_))
+        ));
     }
 
     #[test]

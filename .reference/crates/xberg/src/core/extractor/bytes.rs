@@ -12,8 +12,6 @@ use crate::core::config::ExtractionConfig;
 use crate::core::mime::{LEGACY_POWERPOINT_MIME_TYPE, LEGACY_WORD_MIME_TYPE};
 use crate::types::ExtractedDocument;
 
-use super::file::extract_bytes_with_extractor;
-
 /// Extract content from a byte array.
 ///
 /// This is the main entry point for in-memory extraction. It performs the following steps:
@@ -54,6 +52,13 @@ use super::file::extract_bytes_with_extractor;
 /// # Ok(())
 /// # }
 /// ```
+#[cfg_attr(
+    not(any(feature = "office", feature = "archives", feature = "email", feature = "ocr", test)),
+    allow(
+        dead_code,
+        reason = "only embedded-document and archive extractors call the borrowed-slice entry"
+    )
+)]
 #[cfg_attr(feature = "otel", tracing::instrument(
     skip(config, content),
     fields(
@@ -70,7 +75,45 @@ pub(crate) async fn extract_bytes(
     mime_type: &str,
     config: &ExtractionConfig,
 ) -> Result<ExtractedDocument> {
-    use crate::core::mime;
+    extract_bytes_with_layout_pages(content, mime_type, config, None).await
+}
+
+/// [`extract_bytes`] for a caller that already holds the payload as shared [`bytes::Bytes`].
+///
+/// The handle reaches the extractor's [`extract_shared`](crate::plugins::InternalDocumentExtractor::extract_shared)
+/// entry point, so one that moves its input onto a blocking task or into a native engine
+/// shares the buffer instead of copying it.
+pub(crate) async fn extract_shared_bytes_with_layout_pages(
+    content: &bytes::Bytes,
+    mime_type: &str,
+    config: &ExtractionConfig,
+    pages: Option<&crate::core::layout_pages::LayoutPageSelection>,
+) -> Result<ExtractedDocument> {
+    extract_bytes_impl(content, Some(content), mime_type, config, pages).await
+}
+
+#[cfg_attr(
+    not(any(feature = "office", feature = "archives", feature = "email", feature = "ocr", test)),
+    allow(dead_code, reason = "only called through extract_bytes")
+)]
+pub(crate) async fn extract_bytes_with_layout_pages(
+    content: &[u8],
+    mime_type: &str,
+    config: &ExtractionConfig,
+    pages: Option<&crate::core::layout_pages::LayoutPageSelection>,
+) -> Result<ExtractedDocument> {
+    extract_bytes_impl(content, None, mime_type, config, pages).await
+}
+
+async fn extract_bytes_impl(
+    content: &[u8],
+    shared: Option<&bytes::Bytes>,
+    mime_type: &str,
+    config: &ExtractionConfig,
+    pages: Option<&crate::core::layout_pages::LayoutPageSelection>,
+) -> Result<ExtractedDocument> {
+    let config_with_tessdata_model = config.resolved_for_extraction();
+    let config: &ExtractionConfig = config_with_tessdata_model.as_deref().unwrap_or(config);
 
     // `token.cancel()` below needs a token to signal, but `config.cancel_token` is
     // `None` on every binding-driven and CLI-driven call (see
@@ -81,86 +124,14 @@ pub(crate) async fn extract_bytes(
     // wasm32 / without `tokio-runtime` there is no timeout to enforce, so no token
     // is ever needed.
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
-    let owned_config_with_cancel_token;
+    let owned_config_with_cancel_token = super::time_limit::for_entry_point(config);
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
-    let config: &ExtractionConfig = if config.extraction_timeout_secs.is_some() && config.cancel_token.is_none() {
-        let mut owned = config.clone();
-        owned.ensure_cancel_token();
-        owned_config_with_cancel_token = owned;
-        &owned_config_with_cancel_token
-    } else {
-        config
-    };
+    let config: &ExtractionConfig = owned_config_with_cancel_token.as_deref().unwrap_or(config);
 
-    let extraction_future = Box::pin(async {
-        if config.force_ocr && config.effective_disable_ocr() {
-            return Err(crate::XbergError::Validation {
-                message: "force_ocr and disable_ocr cannot both be true".to_string(),
-                source: None,
-            });
-        }
-
-        if matches!(
-            config.ocr_strategy,
-            crate::core::config::OcrStrategy::ScannedPages { .. }
-        ) && config.effective_disable_ocr()
-        {
-            return Err(crate::XbergError::Validation {
-                message: "ocr_strategy selects scanned pages for OCR, but disable_ocr is true".to_string(),
-                source: None,
-            });
-        }
-
-        let validated_mime = if mime_type == "application/octet-stream" {
-            #[cfg(feature = "tree-sitter")]
-            {
-                if config.tree_sitter.is_some() {
-                    if let Ok(text) = std::str::from_utf8(content) {
-                        let trimmed = text.trim_start();
-                        if tree_sitter_language_pack::detect_language_from_content(trimmed).is_some() {
-                            mime::SOURCE_CODE_MIME_TYPE.to_string()
-                        } else {
-                            mime::detect_mime_type_from_bytes(content)?
-                        }
-                    } else {
-                        mime::detect_mime_type_from_bytes(content)?
-                    }
-                } else {
-                    mime::detect_mime_type_from_bytes(content)?
-                }
-            }
-            #[cfg(not(feature = "tree-sitter"))]
-            {
-                let _ = config;
-                mime::detect_mime_type_from_bytes(content)?
-            }
-        } else {
-            mime::validate_mime_type(mime_type)?
-        };
-
-        #[cfg(not(feature = "office"))]
-        match validated_mime.as_str() {
-            LEGACY_WORD_MIME_TYPE => {
-                return Err(XbergError::UnsupportedFormat(
-                    "Legacy Word extraction requires the `office` feature".to_string(),
-                ));
-            }
-            LEGACY_POWERPOINT_MIME_TYPE => {
-                return Err(XbergError::UnsupportedFormat(
-                    "Legacy PowerPoint extraction requires the `office` feature".to_string(),
-                ));
-            }
-            _ => {}
-        }
-
-        #[cfg(feature = "office")]
-        {
-            let _ = LEGACY_WORD_MIME_TYPE;
-            let _ = LEGACY_POWERPOINT_MIME_TYPE;
-        }
-
-        Box::pin(extract_bytes_with_extractor(content, &validated_mime, config)).await
-    });
+    let work = super::document_slot::scoped(config, extract_bytes_ungated(content, shared, mime_type, config, pages));
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    let work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<ExtractedDocument>> + Send + '_>> =
+        Box::pin(work);
 
     // without a JS/WASI shim), which aborts the whole module with an uncatchable
     // `unreachable` trap. `tokio-runtime` can be enabled transitively on that target
@@ -168,21 +139,26 @@ pub(crate) async fn extract_bytes(
     // not enough — explicitly exclude wasm32 here, matching `run_timed_extraction` in
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     let result = if let Some(secs) = config.extraction_timeout_secs {
-        let start = std::time::Instant::now();
-        match tokio::time::timeout(std::time::Duration::from_secs(secs), extraction_future).await {
-            Ok(inner) => inner,
-            Err(_elapsed) => {
-                if let Some(ref token) = config.cancel_token {
-                    token.cancel();
+        let started = web_time::Instant::now();
+        let mut work = work;
+        match tokio::time::timeout(std::time::Duration::from_secs(secs), &mut work).await {
+            Ok(inner) => {
+                if let Some(token) = config.cancel_token.as_ref().filter(|token| token.time_limit_reached()) {
+                    super::time_limit::finish_grace(Ok(inner), token, secs, started)
+                } else {
+                    inner
                 }
-                Err(crate::XbergError::Timeout {
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    limit_ms: secs * 1000,
-                })
             }
+            Err(_elapsed) => match super::time_limit::begin_grace(config.cancel_token.as_ref(), secs, started) {
+                Ok(token) => {
+                    let outcome = tokio::time::timeout(super::time_limit::PARTIAL_RESULT_GRACE, &mut work).await;
+                    super::time_limit::finish_grace(outcome, token, secs, started)
+                }
+                Err(timeout) => Err(timeout),
+            },
         }
     } else {
-        extraction_future.await
+        work.await
     };
 
     #[cfg(any(not(feature = "tokio-runtime"), target_arch = "wasm32"))]
@@ -197,7 +173,7 @@ pub(crate) async fn extract_bytes(
                 "extraction_timeout_secs is ignored on this target (no usable tokio timer); running without a timeout"
             );
         }
-        extraction_future.await
+        work.await
     };
 
     #[cfg(feature = "otel")]
@@ -207,3 +183,131 @@ pub(crate) async fn extract_bytes(
 
     result
 }
+
+async fn extract_bytes_ungated(
+    content: &[u8],
+    shared: Option<&bytes::Bytes>,
+    mime_type: &str,
+    config: &ExtractionConfig,
+    pages: Option<&crate::core::layout_pages::LayoutPageSelection>,
+) -> Result<ExtractedDocument> {
+    let extraction_future = Box::pin(run_byte_extraction(content, shared, mime_type, config, pages));
+    // Type-erase before adding the OCR scope to bound the Send proof for native batches. ~keep
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    let extraction_future: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ExtractedDocument>> + Send + '_>,
+    > = extraction_future;
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    let extraction_future = Box::pin(super::cacheability::with_ocr_request(
+        config.cancel_token.as_ref(),
+        config.use_cache,
+        extraction_future,
+    ));
+
+    extraction_future.await
+}
+
+/// Resolve the MIME type extraction should run under.
+///
+/// A caller-supplied `application/octet-stream` carries no information, so the
+/// bytes are sniffed instead; anything else is validated as given.
+fn resolve_validated_mime(content: &[u8], mime_type: &str, config: &ExtractionConfig) -> Result<String> {
+    use crate::core::mime;
+
+    let validated_mime = if mime::is_generic_mime_type(mime_type) {
+        #[cfg(feature = "tree-sitter")]
+        {
+            if config.tree_sitter.is_some() {
+                if let Ok(text) = std::str::from_utf8(content) {
+                    let trimmed = text.trim_start();
+                    if tree_sitter_language_pack::detect_language_from_content(trimmed).is_some() {
+                        mime::SOURCE_CODE_MIME_TYPE.to_string()
+                    } else {
+                        mime::detect_mime_type_from_bytes(content)?
+                    }
+                } else {
+                    mime::detect_mime_type_from_bytes(content)?
+                }
+            } else {
+                mime::detect_mime_type_from_bytes(content)?
+            }
+        }
+        #[cfg(not(feature = "tree-sitter"))]
+        {
+            let _ = config;
+            mime::detect_mime_type_from_bytes(content)?
+        }
+    } else {
+        mime::validate_mime_type(mime_type)?
+    };
+
+    Ok(validated_mime)
+}
+
+/// Validate the configuration, resolve the MIME type, and run the extractor chain.
+///
+/// Split out of [`extract_bytes`] so the timeout and cancellation wrapper there stays
+/// readable; the returned future is still only polled at the original await point.
+async fn run_byte_extraction(
+    content: &[u8],
+    shared: Option<&bytes::Bytes>,
+    mime_type: &str,
+    config: &ExtractionConfig,
+    pages: Option<&crate::core::layout_pages::LayoutPageSelection>,
+) -> Result<ExtractedDocument> {
+    if config.requests_forced_ocr() && config.effective_disable_ocr() {
+        return Err(crate::XbergError::Validation {
+            message: "ocr_mode forces OCR, but OCR is disabled".to_string(),
+            source: None,
+        });
+    }
+
+    if config.requests_scanned_pages() && config.effective_disable_ocr() {
+        return Err(crate::XbergError::Validation {
+            message: "ocr_mode selects scanned pages for OCR, but OCR is disabled".to_string(),
+            source: None,
+        });
+    }
+
+    let validated_mime = resolve_validated_mime(content, mime_type, config)?;
+    let scoped_config = config.without_pdf_limit_for_other_formats(&validated_mime);
+    let config = scoped_config.as_deref().unwrap_or(config);
+
+    #[cfg(not(feature = "office"))]
+    match validated_mime.as_str() {
+        LEGACY_WORD_MIME_TYPE => {
+            return Err(XbergError::UnsupportedFormat(
+                "Legacy Word extraction requires the `office` feature".to_string(),
+            ));
+        }
+        LEGACY_POWERPOINT_MIME_TYPE => {
+            return Err(XbergError::UnsupportedFormat(
+                "Legacy PowerPoint extraction requires the `office` feature".to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    #[cfg(feature = "office")]
+    {
+        let _ = LEGACY_WORD_MIME_TYPE;
+        let _ = LEGACY_POWERPOINT_MIME_TYPE;
+    }
+
+    if pages.is_some() && validated_mime != "application/pdf" {
+        return Err(crate::XbergError::validation(
+            "explicit layout-page selection accepts PDF input only".to_string(),
+        ));
+    }
+    Box::pin(super::file::extract_bytes_with_extractor_and_layout_pages(
+        content,
+        shared,
+        &validated_mime,
+        config,
+        pages,
+    ))
+    .await
+}
+
+#[cfg(test)]
+mod declared_type_tests;

@@ -24,6 +24,12 @@ const SEGMENT_GAP_SPACE_RATIO: f32 = 0.15;
 /// above the observed defect and 2x below the suite's word-boundary bound at every font size.
 const TOUCHING_SPAN_GAP_EM_RATIO: f32 = 0.025;
 
+/// Maximum overlap, as a fraction of the larger font size, that still counts as touching at a
+/// punctuation boundary. Italic and italic-monospace glyphs overhang the following run; the
+/// reported `E(CA)T` overlaps 0.055 em, while a reordered fragment backtracks by more than a
+/// whole em (`segments_need_space`'s severe-backtrack guard).
+const TOUCHING_PUNCTUATION_OVERLAP_EM_RATIO: f32 = 0.1;
+
 /// Maximum baseline difference, in points, for the "touching spans" guard in
 /// [`segments_are_touching`]. Tighter than `segments_need_space`'s `eff_height`-scaled
 /// same-line check (which must tolerate wrapped-line reflow noise), because this guard only
@@ -38,20 +44,19 @@ const TOUCHING_SPAN_FONT_SIZE_TOLERANCE_RATIO: f32 = 0.01;
 /// than two lines split by a real line break.
 ///
 /// ~keep Deliberately a second constant rather than an import of pipeline.rs's private
-/// `INLINE_STYLE_BASELINE_TOLERANCE` (same value, 0.5pt): that const also drives four
-/// unrelated inline-style-grouping call sites in pipeline.rs, and coupling this module to it
-/// would let an unrelated change there silently retune dehyphenation. xberg-io/xberg#1581 was
-/// caused by a THIRD, looser notion of "line break" living at the dehyphenation call sites in
-/// assembly.rs (no geometry check at all); this gives assembly.rs the same test pipeline.rs's
-/// `spans_visual_line_break` already applies, instead of a fourth definition.
+/// `INLINE_STYLE_BASELINE_TOLERANCE` (same value, 0.5pt): that const also drives unrelated
+/// inline-style-grouping call sites in pipeline.rs, and coupling this module to it would let an
+/// unrelated change there silently retune dehyphenation. xberg-io/xberg#1581 was caused by a
+/// looser notion of "line break" at the dehyphenation call sites in assembly.rs (no geometry
+/// check at all); every dehyphenation site now gates on [`crosses_visual_line_break`].
 const LINE_BREAK_BASELINE_TOLERANCE: f32 = 0.5;
 
 /// True when `trailing` and `leading` sit on genuinely different visual lines rather than
 /// being two runs split mid-line by a style-run or font-resource boundary.
 ///
-/// Used to gate hyphen-joining in `assembly.rs`: a suspended hyphen inside one line
-/// (`onderhouds- en`) must never be welded, while a hyphen that really trails a wrapped line
-/// must still be.
+/// Gates hyphen-joining in `assembly.rs` and paragraph dehyphenation in `pipeline.rs`: a
+/// suspended hyphen inside one line (`onderhouds- en`) must never be welded, while a hyphen
+/// that really trails a wrapped line must still be.
 pub(crate) fn crosses_visual_line_break(trailing: &SegmentData, leading: &SegmentData) -> bool {
     if !trailing.has_same_rotation(leading) {
         return false;
@@ -81,7 +86,105 @@ pub(crate) fn segments_are_touching(
     if !prev_last_char.is_alphanumeric() || !next_first_char.is_alphanumeric() {
         return false;
     }
+    same_line_gap_in_em(prev_seg, next_seg).is_some_and(|gap| gap.abs() < TOUCHING_SPAN_GAP_EM_RATIO)
+}
 
+/// Touching geometry across a boundary with punctuation on one side: `CA` set in a monospace
+/// font between `E(` and `)T`, or before `-satellite`. A style change alone must not open a
+/// space the page does not draw. An italic run's glyphs overhang the next run (`A` into `)`
+/// by 0.055 em in the reported page), so overlap up to
+/// [`TOUCHING_PUNCTUATION_OVERLAP_EM_RATIO`] still touches. Kept out of
+/// [`segments_are_touching`] because table word merging calls that guard before column
+/// assignment, where joining `59` + `.804` merges real columns (GH#2122).
+fn punctuation_boundary_touches(
+    prev_seg: &SegmentData,
+    prev_word: &str,
+    next_seg: &SegmentData,
+    next_word: &str,
+) -> bool {
+    let (Some(prev_last_char), Some(next_first_char)) = (prev_word.chars().last(), next_word.chars().next()) else {
+        return false;
+    };
+    let is_punctuation = |character: char| !character.is_alphanumeric() && !character.is_whitespace();
+    // ~keep An emphasis delimiter between punctuation and a letter is not flanking under
+    // CommonMark (`x*(a)*`, `**Note.**Text`) and renders as literal asterisks, so a bold or
+    // italic change keeps its space in exactly those shapes.
+    let closes_after_prev = (prev_seg.is_bold && !next_seg.is_bold) || (prev_seg.is_italic && !next_seg.is_italic);
+    let opens_before_next = (next_seg.is_bold && !prev_seg.is_bold) || (next_seg.is_italic && !prev_seg.is_italic);
+    let breaks_flanking = (closes_after_prev && is_punctuation(prev_last_char) && next_first_char.is_alphanumeric())
+        || (opens_before_next && prev_last_char.is_alphanumeric() && is_punctuation(next_first_char));
+    if breaks_flanking {
+        return false;
+    }
+    (is_punctuation(prev_last_char) || is_punctuation(next_first_char))
+        && same_line_gap_in_em(prev_seg, next_seg)
+            .is_some_and(|gap| gap > -TOUCHING_PUNCTUATION_OVERLAP_EM_RATIO && gap < TOUCHING_SPAN_GAP_EM_RATIO)
+}
+
+/// Highest a trailing marker's baseline may sit above the word it follows, in ems of that word's
+/// font: a superscript footnote marker such as `(c)` is raised about a quarter em.
+const TRAILING_MARKER_MAX_RAISE_EM_RATIO: f32 = 0.5;
+
+/// A trailing comma, semicolon, colon, bracket or footnote marker printed against the word
+/// before it, as in `38` + `(c)` (a smaller raised marker) or `SE` + `,`. Table word merging
+/// runs before column assignment, so the marker must carry no digit: a digit-bearing run such
+/// as `(1,234)` or `.804` can be the next column touching the last one (GH#2122), while a cell
+/// never starts with a bare `,` or a letter marker in parentheses. ~keep
+pub(crate) fn trailing_marker_touches(
+    prev_seg: &SegmentData,
+    prev_word: &str,
+    next_seg: &SegmentData,
+    next_word: &str,
+) -> bool {
+    let (Some(prev_last_char), Some(next_first_char)) = (prev_word.chars().last(), next_word.chars().next()) else {
+        return false;
+    };
+    if !prev_last_char.is_alphanumeric()
+        || !matches!(next_first_char, ',' | ';' | ':' | ')' | ']' | '(')
+        || next_word.chars().any(|character| character.is_ascii_digit())
+        || prev_seg.text.chars().last().is_some_and(char::is_whitespace)
+        || next_seg.text.chars().next().is_some_and(char::is_whitespace)
+        || !prev_seg.has_same_rotation(next_seg)
+    {
+        return false;
+    }
+    let font_size = prev_seg.font_size.max(1.0);
+    if next_seg.font_size > font_size * (1.0 + TOUCHING_SPAN_FONT_SIZE_TOLERANCE_RATIO) {
+        return false;
+    }
+    let raise = next_seg.upright_baseline() - prev_seg.upright_baseline();
+    if !(-TOUCHING_SPAN_BASELINE_TOLERANCE..=font_size * TRAILING_MARKER_MAX_RAISE_EM_RATIO).contains(&raise) {
+        return false;
+    }
+    let (_, prev_end) = prev_seg.upright_advance_extent();
+    let (next_start, _) = next_seg.upright_advance_extent();
+    let gap = (next_start - prev_end) / font_size;
+    gap > -TOUCHING_PUNCTUATION_OVERLAP_EM_RATIO && gap < TOUCHING_SPAN_GAP_EM_RATIO
+}
+
+/// The mirror of [`trailing_marker_touches`]: a lone opening bracket printed against the
+/// word after it, as in `(` + `Ω` where the symbol comes from another font. The bracket ends
+/// its word, so it is never a cell of its own column, and the two runs must share a baseline
+/// and touch like any split word. ~keep
+pub(crate) fn leading_opener_touches(
+    prev_seg: &SegmentData,
+    prev_word: &str,
+    next_seg: &SegmentData,
+    next_word: &str,
+) -> bool {
+    if prev_word.is_empty()
+        || !prev_word.chars().all(|character| matches!(character, '(' | '['))
+        || !next_word.chars().next().is_some_and(char::is_alphanumeric)
+    {
+        return false;
+    }
+    same_line_gap_in_em(prev_seg, next_seg)
+        .is_some_and(|gap| gap > -TOUCHING_PUNCTUATION_OVERLAP_EM_RATIO && gap < TOUCHING_SPAN_GAP_EM_RATIO)
+}
+
+/// Signed advance-axis gap between two runs, in ems of the larger font, when they share a
+/// rotation, baseline and font size and no explicit space separates them.
+fn same_line_gap_in_em(prev_seg: &SegmentData, next_seg: &SegmentData) -> Option<f32> {
     // ~keep An explicitly drawn space at the boundary outranks any geometry. The producer
     // emitted a space glyph, and its advance is already inside `prev_seg`'s extent, so the
     // measured gap to the next segment collapses to ~0 and reads as "touching" — exactly the
@@ -93,30 +196,38 @@ pub(crate) fn segments_are_touching(
     if prev_seg.text.chars().last().is_some_and(char::is_whitespace)
         || next_seg.text.chars().next().is_some_and(char::is_whitespace)
     {
-        return false;
+        return None;
     }
 
     if !prev_seg.has_same_rotation(next_seg) {
-        return false;
+        return None;
     }
 
     let baseline_gap = (prev_seg.upright_baseline() - next_seg.upright_baseline()).abs();
     if baseline_gap > TOUCHING_SPAN_BASELINE_TOLERANCE {
-        return false;
+        return None;
     }
 
     let max_font_size = prev_seg.font_size.max(next_seg.font_size).max(1.0);
     if (prev_seg.font_size - next_seg.font_size).abs() > max_font_size * TOUCHING_SPAN_FONT_SIZE_TOLERANCE_RATIO {
-        return false;
+        return None;
     }
 
     let (_, prev_end) = prev_seg.upright_advance_extent();
     let (next_start, _) = next_seg.upright_advance_extent();
-    (next_start - prev_end).abs() < max_font_size * TOUCHING_SPAN_GAP_EM_RATIO
+    Some((next_start - prev_end) / max_font_size)
+}
+
+/// Whether two runs on one visual line sit within the word-space gap threshold, so no
+/// space would be inserted between them by geometry alone. Callers that bypass normal word
+/// spacing, such as a same-line hyphen join, use this to keep a literal hyphen only for runs
+/// that actually abut; a visible horizontal gap stays with the spacing and merge rules.
+pub(super) fn same_line_segments_are_adjacent(prev_seg: &SegmentData, next_seg: &SegmentData) -> bool {
+    same_line_gap_in_em(prev_seg, next_seg).is_some_and(|gap| gap.abs() <= SEGMENT_GAP_SPACE_RATIO)
 }
 
 /// Returns true if the character is a CJK ideograph, Hiragana, Katakana, or Hangul.
-pub(super) fn is_cjk_char(c: char) -> bool {
+pub(crate) fn is_cjk_char(c: char) -> bool {
     let cp = c as u32;
     matches!(cp,
         0x4E00..=0x9FFF
@@ -136,12 +247,39 @@ pub(super) fn is_cjk_char(c: char) -> bool {
     )
 }
 
+/// Returns true for a Hangul syllable (U+AC00..=U+D7AF).
+fn is_hangul_syllable(c: char) -> bool {
+    matches!(c as u32, 0xAC00..=0xD7AF)
+}
+
+/// Han ideographs and kana: scripts written without spaces between words.
+/// Hangul is excluded because Korean separates words with spaces.
+fn is_unspaced_script_char(c: char) -> bool {
+    is_cjk_char(c) && !is_hangul_syllable(c)
+}
+
 /// Returns true if a space should be inserted between two adjacent text chunks.
-/// CJK text should not have spaces between them.
+/// Han and kana text should not have spaces between them; Hangul keeps the
+/// spaces the page draws.
 pub(super) fn needs_space_between(prev: &str, next: &str) -> bool {
-    let prev_ends_cjk = prev.chars().last().is_some_and(is_cjk_char);
-    let next_starts_cjk = next.chars().next().is_some_and(is_cjk_char);
-    !(prev_ends_cjk && next_starts_cjk)
+    let prev_ends_unspaced = prev.chars().last().is_some_and(is_unspaced_script_char);
+    let next_starts_unspaced = next.chars().next().is_some_and(is_unspaced_script_char);
+    !(prev_ends_unspaced && next_starts_unspaced)
+}
+
+/// A raised number at the start of a paragraph can label a note definition.
+pub(super) fn raised_numeric_prefix_has_word_gap(marker: &SegmentData, body: &SegmentData) -> bool {
+    const MAX_MARKER_DIGITS: usize = 3;
+    let number = marker.text.trim();
+    let (_, marker_end) = marker.upright_advance_extent();
+    let (body_start, _) = body.upright_advance_extent();
+    marker.font_size < body.font_size
+        && marker.upright_baseline() > body.upright_baseline()
+        && (1..=MAX_MARKER_DIGITS).contains(&number.len())
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && body.text.trim_start().starts_with(char::is_alphabetic)
+        && body.text.split_whitespace().nth(1).is_some()
+        && body_start - marker_end > body.font_size * SEGMENT_GAP_SPACE_RATIO
 }
 
 /// Returns true if a space should be inserted between the last word of `prev_seg`
@@ -152,18 +290,47 @@ pub(super) fn needs_space_between(prev: &str, next: &str) -> bool {
 /// boundaries (e.g. "elit" -> "eli" + "t"). Those spans are visually adjacent (or
 /// overlapping) on the same baseline, unlike spans separated by an actual space
 /// character. When the two segments sit on different lines (a wrapped-line reflow),
-/// geometry is not meaningful and a space is always inserted, matching prior behavior.
+/// geometry is not meaningful and the break reads as a space. Only two characters of a script
+/// written without word spaces join across a break ([`needs_space_between`]). Korean is written
+/// with word spaces, and a break with no space drawn at it may fall between two words or inside
+/// one, which the page does not tell apart, so a break between two Hangul syllables reads as a
+/// space as well.
 pub(super) fn segments_need_space(
     prev_seg: &SegmentData,
     prev_word: &str,
     next_seg: &SegmentData,
     next_word: &str,
 ) -> bool {
+    segments_need_space_with(prev_seg, prev_word, next_seg, next_word, None)
+}
+
+/// The spacing between two pieces known to sit on the same visual line (two segments of one
+/// [`PdfLine`]), including raised note numbers and superscripts. A raised piece changes the
+/// baseline but not the line, so its geometry is still meaningful and it never reads as a line
+/// wrap.
+pub(super) fn same_line_segments_need_space(
+    prev_seg: &SegmentData,
+    prev_word: &str,
+    next_seg: &SegmentData,
+    next_word: &str,
+) -> bool {
+    segments_need_space_with(prev_seg, prev_word, next_seg, next_word, Some(true))
+}
+
+fn segments_need_space_with(
+    prev_seg: &SegmentData,
+    prev_word: &str,
+    next_seg: &SegmentData,
+    next_word: &str,
+    same_line_override: Option<bool>,
+) -> bool {
     if !needs_space_between(prev_word, next_word) {
         return false;
     }
 
-    if segments_are_touching(prev_seg, prev_word, next_seg, next_word) {
+    if segments_are_touching(prev_seg, prev_word, next_seg, next_word)
+        || punctuation_boundary_touches(prev_seg, prev_word, next_seg, next_word)
+    {
         return false;
     }
 
@@ -184,8 +351,10 @@ pub(super) fn segments_need_space(
         return true;
     }
 
-    let eff_height = next_seg.height.max(prev_seg.height).max(next_seg.font_size * 0.5);
-    let same_line = (prev_seg.upright_baseline() - next_seg.upright_baseline()).abs() < eff_height * 0.5;
+    let same_line = same_line_override.unwrap_or_else(|| {
+        let eff_height = next_seg.height.max(prev_seg.height).max(next_seg.font_size * 0.5);
+        (prev_seg.upright_baseline() - next_seg.upright_baseline()).abs() < eff_height * 0.5
+    });
     if !same_line {
         return true;
     }
@@ -234,6 +403,38 @@ mod tests {
         assert!(needs_space_between("\u{4E00}", "hello"));
     }
 
+    /// Each pair has a Han or Hangul character at the end the rule reads, so moving the end of the
+    /// Hangul range, reading the wrong end of a word, or spacing the Han extension planes changes
+    /// one answer. U+D7AF is unassigned but a valid scalar that the range still includes.
+    #[test]
+    fn test_needs_space_between_pins_every_hangul_clause() {
+        let cases: [(&str, &str, bool); 12] = [
+            ("\u{4E00}", "\u{AC00}", true),
+            ("\u{4E00}", "\u{D7A3}", true),
+            ("\u{4E00}", "\u{D7AF}", true),
+            ("\u{4E00}\u{AC00}", "\u{4E01}", true),
+            ("\u{AC00}\u{4E00}", "\u{4E01}", false),
+            ("\u{4E00}", "\u{4E01}\u{AC00}", false),
+            ("\u{4E00}", "\u{AC00}\u{4E01}", true),
+            ("\u{20000}", "\u{4E00}", false),
+            ("\u{4E00}", "\u{20000}", false),
+            ("\u{20000}", "\u{2A700}", false),
+            ("\u{3042}", "\u{AC00}", true),
+            ("\u{30A2}", "\u{4E00}", false),
+        ];
+        for (prev, next, spaced) in cases {
+            assert_eq!(needs_space_between(prev, next), spaced, "{prev:?} then {next:?}");
+        }
+        let reversed: [(&str, &str, bool); 3] = [
+            ("\u{AC00}", "\u{4E00}", true),
+            ("\u{D7A3}", "\u{4E00}", true),
+            ("\u{D7AF}", "\u{4E00}", true),
+        ];
+        for (prev, next, spaced) in reversed {
+            assert_eq!(needs_space_between(prev, next), spaced, "{prev:?} then {next:?}");
+        }
+    }
+
     fn segment(text: &str, x: f32, width: f32, font_size: f32, baseline_y: f32) -> SegmentData {
         SegmentData {
             text: text.to_string(),
@@ -248,6 +449,10 @@ mod tests {
             baseline_y,
             rotation_degrees: 0.0,
             assigned_role: None,
+            ocr_heading_spans: None,
+            heading_text: None,
+            ink_extent: None,
+            inferred_space_offsets: Vec::new(),
         }
     }
 
@@ -256,6 +461,20 @@ mod tests {
         let prev = segment("eli", 100.0, 15.0, 10.0, 700.0);
         let next = segment("t", 115.0, 5.0, 10.0, 700.0);
         assert!(!segments_need_space(&prev, "eli", &next, "t"));
+    }
+
+    #[test]
+    fn same_line_segments_are_adjacent_only_inside_the_word_gap_threshold() {
+        let prev = segment("Alt-", 100.0, 30.0, 10.0, 700.0);
+        let abutting = segment("return", 130.0, 30.0, 10.0, 700.0);
+        let within_threshold = segment("return", 131.4, 30.0, 10.0, 700.0);
+        let gapped = segment("return", 131.6, 30.0, 10.0, 700.0);
+        let spaced = segment(" return", 130.0, 36.0, 10.0, 700.0);
+
+        assert!(same_line_segments_are_adjacent(&prev, &abutting));
+        assert!(same_line_segments_are_adjacent(&prev, &within_threshold));
+        assert!(!same_line_segments_are_adjacent(&prev, &gapped));
+        assert!(!same_line_segments_are_adjacent(&prev, &spaced));
     }
 
     #[test]
@@ -348,6 +567,84 @@ mod tests {
         assert!(!segments_need_space(&prev, "\u{4E00}", &next, "\u{4E01}"));
     }
 
+    /// A line break with no space drawn at it reads as a space next to Hangul, as next to Latin:
+    /// between two words (`시원했다` / `아이들은`), inside one (`집고양` / `이와`), which the page
+    /// does not tell apart, across a style change, and between Hangul and Latin or Hanja.
+    #[test]
+    fn should_read_a_line_break_next_to_hangul_as_a_space() {
+        let below = |text: &str, x: f32| segment(text, x, 48.0, 12.0, 683.0);
+        for (prev_word, next_word) in [
+            ("시원했다", "아이들은"),
+            ("집고양", "이와"),
+            ("시원했다", "Seoul"),
+            ("Seoul", "아이들은"),
+            ("大韓民國", "헌법"),
+            ("헌법", "大韓民國"),
+        ] {
+            let line_end = segment(prev_word, 400.0, 48.0, 12.0, 700.0);
+            assert!(
+                segments_need_space(&line_end, prev_word, &below(next_word, 72.0), next_word),
+                "{prev_word} / {next_word}"
+            );
+            // A continuation indented past the start of the line above, where the geometry
+            // alone would join the two.
+            let short_line = segment(prev_word, 72.0, 48.0, 12.0, 700.0);
+            assert!(
+                segments_need_space(&short_line, prev_word, &below(next_word, 96.0), next_word),
+                "{prev_word} / {next_word}, indented"
+            );
+        }
+
+        let mut bold = segment("시원했다", 400.0, 48.0, 12.0, 700.0);
+        bold.is_bold = true;
+        assert!(segments_need_space(
+            &bold,
+            "시원했다",
+            &below("아이들은", 72.0),
+            "아이들은"
+        ));
+    }
+
+    /// Chinese and Japanese are written without word spaces, so their text joins across a line
+    /// break with no space drawn at it.
+    #[test]
+    fn should_join_chinese_and_japanese_across_a_line_break() {
+        for (prev_word, next_word) in [
+            ("散步", "天气"),
+            ("公園", "を散歩"),
+            ("遊び", "大人"),
+            ("天気が", "よくて"),
+        ] {
+            let line_end = segment(prev_word, 400.0, 48.0, 12.0, 700.0);
+            let line_start = segment(next_word, 72.0, 48.0, 12.0, 683.0);
+            assert!(
+                !segments_need_space(&line_end, prev_word, &line_start, next_word),
+                "{prev_word} / {next_word}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_needs_space_between_keeps_hangul_word_spaces() {
+        assert!(needs_space_between("\u{C624}\u{B298}", "\u{C544}\u{CE68}"));
+        assert!(needs_space_between("\u{C624}", "\u{4E00}"));
+        assert!(needs_space_between("\u{4E00}", "\u{C624}"));
+        assert!(needs_space_between("\u{AC00}", "\u{D7A3}"));
+        assert!(!needs_space_between("\u{3042}", "\u{4E00}"));
+    }
+
+    #[test]
+    fn test_segments_need_space_hangul_words_keep_drawn_space() {
+        let prev = segment("\u{C624}\u{B298} ", 100.0, 24.0, 12.0, 700.0);
+        let next = segment("\u{C544}\u{CE68}", 124.0, 24.0, 12.0, 700.0);
+        assert!(segments_need_space(
+            &prev,
+            "\u{C624}\u{B298}",
+            &next,
+            "\u{C544}\u{CE68}"
+        ));
+    }
+
     #[test]
     fn test_segments_need_space_uses_rotated_advance_axis() {
         let mut prev = segment("Engine", 100.0, 20.0, 10.0, 100.0);
@@ -375,6 +672,71 @@ mod tests {
         next.is_bold = true;
 
         assert!(!segments_need_space(&prev, "pri", &next, "js"));
+    }
+
+    /// `E(CA)T` and `CA-satellite` with `CA` in CMTT10 between CMR10 runs: the monospace switch
+    /// sits on a punctuation boundary that touches, so no space may open there.
+    #[test]
+    fn should_join_touching_punctuation_across_a_monospace_switch() {
+        let mut code = segment(" CA", 489.3, 13.3, 9.96264, 700.0);
+        code.is_monospace = true;
+        let compound = segment("-satellite", 502.7, 39.0, 9.96264, 700.0);
+        assert!(!segments_need_space(&code, "CA", &compound, "-satellite"));
+
+        // Measured on the page: `(` overhangs `C` by 0.11 pt and `A` overhangs `)` by 0.55 pt.
+        let open = segment("E(", 333.72, 10.19, 9.96264, 238.32);
+        let mut inner = segment("CA", 343.8, 10.51, 9.96264, 238.32);
+        inner.is_monospace = true;
+        let close = segment(")T", 353.76, 9.19, 9.96264, 238.32);
+        assert!(!segments_need_space(&open, "E(", &inner, "CA"));
+        assert!(!segments_need_space(&inner, "CA", &close, ")T"));
+    }
+
+    #[test]
+    fn should_keep_the_space_where_joining_would_leave_emphasis_non_flanking() {
+        let roman = segment("x", 100.0, 5.0, 10.0, 700.0);
+        let mut italic_open = segment("(a)", 105.0, 12.0, 10.0, 700.0);
+        italic_open.is_italic = true;
+        assert!(segments_need_space(&roman, "x", &italic_open, "(a)"));
+
+        let mut bold_note = segment("Note.", 100.0, 25.0, 10.0, 700.0);
+        bold_note.is_bold = true;
+        let body = segment("Text", 125.0, 20.0, 10.0, 700.0);
+        assert!(segments_need_space(&bold_note, "Note.", &body, "Text"));
+
+        let mut italic_word = segment("word", 100.0, 20.0, 10.0, 700.0);
+        italic_word.is_italic = true;
+        let comma = segment(",", 120.0, 3.0, 10.0, 700.0);
+        assert!(
+            !segments_need_space(&italic_word, "word", &comma, ","),
+            "`*word*,` is flanking and joins"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_style_change_space_at_a_punctuation_boundary_that_does_not_touch() {
+        let mut code = segment("CA", 100.0, 10.0, 10.0, 700.0);
+        code.is_monospace = true;
+        let gapped = segment("-satellite", 110.5, 39.0, 10.0, 700.0);
+        let spaced = segment(" -satellite", 110.0, 41.0, 10.0, 700.0);
+        let raised = segment("-satellite", 110.0, 39.0, 10.0, 703.0);
+        let smaller = segment("-satellite", 110.0, 39.0, 7.0, 700.0);
+        let overlapping = segment("-satellite", 108.5, 39.0, 10.0, 700.0);
+
+        assert!(segments_need_space(&code, "CA", &overlapping, "-satellite"));
+        assert!(segments_need_space(&code, "CA", &gapped, "-satellite"));
+        assert!(segments_need_space(&code, "CA", &spaced, "-satellite"));
+        assert!(segments_need_space(&code, "CA", &raised, "-satellite"));
+        assert!(segments_need_space(&code, "CA", &smaller, "-satellite"));
+        assert!(
+            !segments_are_touching(
+                &segment("59", 100.0, 10.0, 10.0, 700.0),
+                "59",
+                &segment(".804", 110.0, 20.0, 10.0, 700.0),
+                ".804"
+            ),
+            "table word merging keeps requiring a word character on both sides (GH#2122)"
+        );
     }
 
     #[test]

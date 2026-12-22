@@ -2,8 +2,11 @@ name: Download Pdfium Runtime
 description: Download Pdfium binaries for the current platform and expose the location via XBERG_PDFIUM_PREBUILT
 inputs:
   pdfium-version:
-    description: Pdfium version to download
-    required: true
+    # Empty reads scripts/pdfium-version, the single pin (it matches the bindgen set compiled into
+    # xberg-pdfium-render). Callers should omit this input.
+    description: Pdfium version to download. Defaults to scripts/pdfium-version.
+    required: false
+    default: ""
   platform-id:
     description: Override platform id (linux|mac|win). Defaults to runner platform.
     required: false

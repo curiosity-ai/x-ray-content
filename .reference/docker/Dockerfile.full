@@ -1,6 +1,10 @@
 # =============================================================================
 # =============================================================================
-FROM rust:1.95-trixie AS builder
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
+
+ARG CARGO_BUILD_JOBS=1
+
+ARG CMAKE_BUILD_PARALLEL_LEVEL=1
 
 WORKDIR /build
 
@@ -12,11 +16,13 @@ RUN apt-get update && \
         libssl-dev \
         libleptonica-dev \
         libtesseract-dev \
-        libde265-dev \
-        libaom-dev \
-        libx265-dev \
-        libdav1d-dev \
+        tesseract-ocr-eng \
+        python3 \
+        libpng-dev libjpeg-dev libtiff-dev zlib1g-dev \
+        libgif-dev libwebp-dev libopenjp2-7-dev \
+        libarchive-dev libcurl4-openssl-dev \
         clang \
+        nasm \
         curl \
         file \
         ca-certificates \
@@ -24,59 +30,56 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-RUN cd /tmp && \
-    curl -fsSL -o libheif.tar.gz https://github.com/strukturag/libheif/releases/download/v1.23.0/libheif-1.23.0.tar.gz && \
-    tar -xzf libheif.tar.gz && \
-    cd libheif-1.23.0 && \
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib -DWITH_EXAMPLES=OFF -DWITH_GDK_PIXBUF=OFF -DBUILD_TESTING=OFF && \
-    cmake --build build -j"$(nproc)" && \
-    cmake --install build && \
-    ldconfig && \
-    cd / && rm -rf /tmp/libheif*
+COPY scripts/ci/install-system-deps/build-ocr-linux.sh scripts/ci/install-system-deps/verify-ocr-linux.py scripts/ci/install-system-deps/verify-ocr-fixture.sh /opt/xberg-ocr/
+RUN OCR_BUILD_JOBS="${CMAKE_BUILD_PARALLEL_LEVEL:-1}" bash /opt/xberg-ocr/build-ocr-linux.sh
 
-ARG PDFIUM_VERSION=7881
-ARG ONNXRUNTIME_VERSION=1.24.2
+# Must equal the binding set compiled into xberg-pdfium-render
+# (`src/lib.rs` includes `bindgen/pdfium_7678.rs`, the only one in the tree). The engine
+# dlopen()s this library at run time, so a mismatch is not a build error: a missing symbol
+# surfaces as MissingDependency via the 446-symbol probe, but a symbol whose signature or
+# struct layout changed is undetected (build.rs sets layout_tests(false)). ~keep
+ARG PDFIUM_VERSION=7678
+ARG ONNXRUNTIME_VERSION=1.32.0
 ARG TARGETARCH
 ENV PDFIUM_VERSION=${PDFIUM_VERSION}
 ENV ONNXRUNTIME_VERSION=${ONNXRUNTIME_VERSION}
 
-# Download and extract pdfium to a location that survives into the runtime stage.
-# TARGETARCH is automatically set by Docker: amd64, arm64, etc. The GitHub release
-# is tried first, then the chromium-browser-snapshots mirror -- pdfium-binaries
-# releases have gone missing/rate-limited before, and this is a published-image
-# build, not a best-effort dev one. Both legs get retries; only the combination
-# failing should fail the build.
+# The manifests bind each version override to a trusted digest for the target architecture. ~keep
+COPY scripts/ci/actions/setup-onnx-runtime/verify-archive.sh scripts/pdfium-runtime-checksums.sha256 /opt/xberg-integrity/
+COPY scripts/ci/actions/setup-onnx-runtime/stage-runtime.sh /opt/xberg-integrity/stage-runtime.sh
+COPY scripts/ci/actions/setup-onnx-runtime/checksums.sha256 /opt/xberg-integrity/onnxruntime-checksums.sha256
+
 RUN mkdir -p /build/pdfium && \
+    case "$PDFIUM_VERSION" in ''|*[!0-9]*) echo "Invalid PDFium Chromium revision: $PDFIUM_VERSION" >&2; exit 1 ;; esac && \
     if [ "$TARGETARCH" = "arm64" ]; then \
         PDFIUM_ARCH="arm64"; \
     else \
         PDFIUM_ARCH="x64"; \
     fi && \
-    (curl -fL --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
-        "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-linux-${PDFIUM_ARCH}.tgz" \
-        -o /build/pdfium.tgz \
-        || curl -fL --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
-        "https://storage.googleapis.com/chromium-browser-snapshots/Linux_${PDFIUM_ARCH}/pdfium-${PDFIUM_VERSION}.tgz" \
-        -o /build/pdfium.tgz) && \
-    tar -xzf /build/pdfium.tgz -C /build/pdfium && \
-    rm /build/pdfium.tgz
+    PDFIUM_ASSET="pdfium-linux-${PDFIUM_ARCH}.tgz" && \
+    PDFIUM_ARCHIVE="/build/${PDFIUM_VERSION}-${PDFIUM_ASSET}" && \
+    bash /opt/xberg-integrity/verify-archive.sh "$PDFIUM_ARCHIVE" /opt/xberg-integrity/pdfium-runtime-checksums.sha256 --known && \
+    curl -fL --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
+        "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/${PDFIUM_ASSET}" \
+        -o "$PDFIUM_ARCHIVE" && \
+    bash /opt/xberg-integrity/verify-archive.sh "$PDFIUM_ARCHIVE" /opt/xberg-integrity/pdfium-runtime-checksums.sha256 && \
+    tar -xzf "$PDFIUM_ARCHIVE" -C /build/pdfium && \
+    rm "$PDFIUM_ARCHIVE"
 
-RUN mkdir -p /build/onnxruntime && \
+RUN case "$ONNXRUNTIME_VERSION" in ''|*[!A-Za-z0-9._-]*) echo "Invalid ONNX Runtime version: $ONNXRUNTIME_VERSION" >&2; exit 1 ;; esac && \
     if [ "$TARGETARCH" = "arm64" ]; then \
-        ORT_ARCH="aarch64"; \
+        ORT_RID="linux-arm64"; \
     else \
-        ORT_ARCH="x64"; \
+        ORT_RID="linux-x64"; \
     fi && \
-    curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ONNXRUNTIME_VERSION}.tgz" \
-        -o /build/onnxruntime.tgz && \
-    tar -xzf /build/onnxruntime.tgz -C /build/onnxruntime --strip-components=1 && \
-    rm /build/onnxruntime.tgz
+    RUNNER_TEMP=/tmp bash /opt/xberg-integrity/stage-runtime.sh "$ONNXRUNTIME_VERSION" "$ORT_RID" /build/onnxruntime /opt/xberg-integrity/onnxruntime-checksums.sha256
 
 COPY Cargo.toml Cargo.lock ./
+COPY vendored/sysinfo/ vendored/sysinfo/
+COPY vendored/model2vec-rs/ vendored/model2vec-rs/
 COPY crates/xberg/ crates/xberg/
 COPY crates/xberg-gliner/ crates/xberg-gliner/
 COPY crates/xberg-cli/ crates/xberg-cli/
-COPY crates/xberg-libheif/ crates/xberg-libheif/
 COPY crates/xberg-libwpd/ crates/xberg-libwpd/
 COPY crates/xberg-tesseract/ crates/xberg-tesseract/
 COPY crates/xberg-paddle-ocr/ crates/xberg-paddle-ocr/
@@ -86,26 +89,71 @@ COPY crates/xberg-native-pdf/ crates/xberg-native-pdf/
 
 RUN sed -i '/xberg-py/d; /xberg_rb/d; /xberg-node/d; /xberg-ffi/d; /xberg-jni/d; /xberg-php/d; /xberg-rag/d; /xberg_rustler/d; /xberg_nif/d; /packages\/dart\/rust/d; /packages\/swift\/rust/d; /"crates\/xberg-wasm"/d; /^\[profile\.release\.package\.xberg-wasm\]$/,$d; /benchmark-harness/d; /e2e-generator/d; /e2e\/rust/d' Cargo.toml
 
+# `.dockerignore` excludes `**/.git/`, so build.rs cannot derive XBERG_BUILD_ID from git here and
+# falls back to `""` -- which makes every image at the same crate version share one cache key
+# space (#1845). Declared here rather than at the top of the stage because a changed ARG
+# invalidates every layer below it, and the layers above are apt + the source-built OCR stack + the
+# pdfium/ORT downloads. Unset is a hard failure: an empty value falls straight back through
+# build.rs's `!id.is_empty()` check and silently restores the collision. ~keep
+ARG XBERG_BUILD_ID
+# The publish workflow passes thin for arm64, where fat LTO exhausts the runner's memory.
+ARG CARGO_PROFILE_RELEASE_LTO=fat
+
+# `ort-dynamic`: xberg does not link ONNX Runtime; it loads the digest-verified
+# /usr/local/lib/libonnxruntime.so staged below (`<prefix>/lib` for /usr/local/bin/xberg) on first
+# model use. ~keep
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
-    cargo build --release --package xberg-cli --features all && \
+    : "${XBERG_BUILD_ID:?must be passed: --build-arg XBERG_BUILD_ID=<commit sha>; see crates/xberg/build.rs}" && \
+    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:?}" && \
+    cargo build --release --package xberg-cli --features all,ort-dynamic && \
     cp target/release/xberg /build/xberg && \
     strip /build/xberg
 
-FROM debian:trixie-slim
+# tessdata_best for the `best` target, at the revision and digests pinned in
+# crates/xberg/src/ocr/tessdata_download/pins.rs (scripts/ci/tessdata/generate_best_manifest.py).
+# The zero mtimes keep the copied layer identical across builds. Modes are set here, not with
+# COPY --chmod, which would also apply 0444 to the directories COPY creates and make them
+# untraversable for the nonroot user. ~keep
+FROM debian:trixie-20261027-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 AS tessdata-best
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY scripts/ci/tessdata/tessdata_best.revision scripts/ci/tessdata/tessdata_best.sha256 scripts/ci/tessdata/tessdata_best.all.sha256 scripts/ci/tessdata/fetch_best.sh /opt/tessdata-best/
+WORKDIR /tessdata-best
+# Extra tessdata_best languages beyond the default set, comma or space separated (for example
+# `frk`). Each must be pinned in pins.rs; the default adds none. ~keep
+ARG XBERG_TESSDATA_LANGS=""
+RUN sh /opt/tessdata-best/fetch_best.sh /opt/tessdata-best "$XBERG_TESSDATA_LANGS"
+
+FROM debian:trixie-20261027-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/xberg-io/xberg"
 LABEL org.opencontainers.image.description="Xberg document intelligence - full variant"
-LABEL org.opencontainers.image.licenses="MIT"
+# The image bundles PDFium (BSD-2/3-Clause) and statically linked libwpd/librevenge
+# (MPL-2.0); the core/full images also carry the statically built Tesseract (Apache-2.0).
+# HEIC/HEIF/AVIF are decoded by heifer, pure Rust, so no image ships LGPL or GPL codecs. ~keep
+LABEL org.opencontainers.image.licenses="MIT AND BSD-2-Clause AND BSD-3-Clause AND MPL-2.0 AND Apache-2.0"
 
 WORKDIR /app
+
+# Everything down to the tessdata assertion is the Dockerfile.core runtime stage, instruction for
+# instruction: one BuildKit builder then produces the same layers for both images, so a registry
+# and a node store them once. Full-only layers go below it
+# (scripts/ci/test_docker_workflow_contracts.py fails on drift). ~keep
+ARG TARGETARCH
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         tini \
+        python3 libpng16-16t64 libjpeg62-turbo libtiff6 zlib1g \
+        libgif7 libwebp7 libwebpmux3 libopenjp2-7 \
+        libarchive13t64 libcurl4t64 libgomp1 libjemalloc2 \
         tesseract-ocr \
         tesseract-ocr-eng \
         tesseract-ocr-osd \
@@ -120,26 +168,36 @@ RUN apt-get update && \
         tesseract-ocr-ara \
         tesseract-ocr-rus \
         tesseract-ocr-hin \
-        fontconfig \
-        libssl3 \
-        libde265-0 \
-        libaom3 \
-        libx265-215 \
-        libdav1d7 \
         && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* && \
+    ln -s "/usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2" /usr/local/lib/libjemalloc.so && \
+    test -e /usr/local/lib/libjemalloc.so
 
-COPY --from=builder /usr/local/lib/libheif* /usr/local/lib/
-COPY --from=builder /usr/local/lib/pkgconfig/libheif.pc /usr/local/lib/pkgconfig/libheif.pc
-RUN ldconfig
+COPY --from=builder /usr/local/lib/libtesseract.so* /usr/local/lib/
+COPY --from=builder /usr/local/lib/libleptonica.so* /usr/local/lib/
+COPY --from=builder /usr/local/bin/tesseract /usr/local/bin/tesseract
+COPY --from=builder /usr/local/share/licenses/xberg-system-ocr /usr/local/share/licenses/xberg-system-ocr
+COPY scripts/ci/install-system-deps/verify-ocr-linux.py scripts/ci/install-system-deps/verify-ocr-fixture.sh /opt/xberg-ocr/
+COPY scripts/ci/verify_no_gpl_codecs.py /opt/xberg-release/verify_no_gpl_codecs.py
+# ldconfig keeps the first directory that holds a soname. aarch64-linux-gnu.conf sorts before
+# libc.conf (/usr/local/lib), so without a 00- entry the distro Leptonica from the tesseract-ocr
+# package wins on arm64 and Tesseract loads it instead of the built one.
+RUN echo /usr/local/lib >/etc/ld.so.conf.d/00-xberg-ocr.conf && ldconfig && \
+    python3 /opt/xberg-release/verify_no_gpl_codecs.py --min-artifacts 1 /usr/local/lib && \
+    python3 /opt/xberg-ocr/verify-ocr-linux.py /usr/local && \
+    tesseract --version >/tmp/ocr-version 2>&1 && grep -q '^tesseract 5\.5\.5$' /tmp/ocr-version && \
+    tesseract --list-langs >/tmp/ocr-languages && grep -qx eng /tmp/ocr-languages && \
+    tessdata="$(find /usr/share/tesseract-ocr -type f -name eng.traineddata -print -quit)" && \
+    test -n "$tessdata" && \
+    bash /opt/xberg-ocr/verify-ocr-fixture.sh /usr/local/bin/tesseract "$(dirname "$tessdata")"
 
 COPY --from=builder /build/onnxruntime/lib/libonnxruntime.so* /usr/local/lib/
 COPY --from=builder /build/pdfium/lib/libpdfium.so /usr/local/lib/
 RUN ldconfig
 
 COPY --from=builder /build/xberg /usr/local/bin/xberg
-RUN chmod +x /usr/local/bin/xberg
+COPY LICENSE THIRD_PARTY_LICENSES.md /usr/local/share/licenses/xberg/
 
 RUN groupadd -r xberg && \
     useradd -r -g xberg -d /app -s /sbin/nologin xberg && \
@@ -152,29 +210,70 @@ RUN mkdir -p /etc/xberg /app/.config/xberg && \
 RUN mkdir -p /app/.xberg/huggingface && \
     chown -R xberg:xberg /app/.xberg/huggingface
 
-RUN XBERG_CACHE_DIR=/app/.xberg \
-    /usr/local/bin/xberg cache warm --cache-dir /app/.xberg --format json && \
+RUN mkdir -p /app/.xberg/paddle-ocr && \
+    chown -R xberg:xberg /app/.xberg/paddle-ocr
+
+# Debian installs the language data world-readable, so the nonroot user needs no mode change.
+# Assert it rather than changing modes recursively: that copies every traineddata file into a new
+# layer and ships the whole language set twice. ~keep
+RUN set -eu; \
+    unreadable="$(find /usr/share/tesseract-ocr \( \( -type f ! -perm -0444 \) -o \( -type d ! -perm -0555 \) \) -print -quit)"; \
+    if [ -n "$unreadable" ]; then echo "tessdata is not world-readable: $unreadable" >&2; exit 1; fi; \
+    test -n "$(find /usr/share/tesseract-ocr/*/tessdata -maxdepth 1 -name eng.traineddata -print -quit)"
+
+# Full-only layers, on top of the layers shared with the core image. ~keep
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fontconfig libssl3t64 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+# A single Hugging Face 500 failed the 1.3.10 image build and, through the chart gate, skipped
+# the Helm chart (#2175); retry the warm so a transient hub error cannot sink a release. ~keep
+# The Hugging Face models and warmed Tesseract language data go into a root-owned read-only
+# store that XBERG_MODEL_PATH names, not into /app/.xberg: replicas share one page-cache copy and
+# a volume over /app/.xberg does not hide them. No `--cache-dir`: it would put HF models in a
+# cache the runtime never reads. The layout copies warm stages under /app/.xberg duplicate the
+# store, so they are removed; the Tesseract packs are moved into the store under tessdata/fast.
+# The store is not sealed: inode numbers recorded at build time do not survive the image being
+# unpacked. ~keep
+RUN for attempt in 1 2 3 4 5; do \
+        XBERG_CACHE_DIR=/app/.xberg HF_HUB_CACHE=/usr/share/xberg/models \
+            /usr/local/bin/xberg cache warm --format json && break; \
+        [ "$attempt" -lt 5 ] || exit 1; \
+        echo "cache warm attempt $attempt failed; retrying" >&2; \
+        sleep $((attempt * 20)); \
+    done && \
+    mkdir -p /usr/share/xberg/models/tessdata && \
+    mv /app/.xberg/tessdata/fast /usr/share/xberg/models/tessdata/fast && \
+    rm -rf /app/.xberg/tessdata /app/.xberg/layout && \
+    chmod 0755 /usr/share/xberg/models/tessdata /usr/share/xberg/models/tessdata/fast && \
+    find /usr/share/xberg/models/tessdata/fast -type f -exec chmod 0644 {} + && \
+    test ! -e /app/.xberg/tessdata && \
+    test -n "$(find /usr/share/xberg/models/tessdata/fast -maxdepth 1 -name eng.traineddata -print -quit)" && \
+    test -z "$(find /usr/share/xberg/models \( \( -type f ! -perm -0444 \) -o \( -type d ! -perm -0555 \) \) -print -quit)" && \
+    test -n "$(find /usr/share/xberg/models -path '*/snapshots/*' -name '*.onnx' -print -quit)" && \
     chown -R xberg:xberg /app/.xberg && \
-    echo "All models ready (PaddleOCR + layout detection)"
+    echo "All models ready (PaddleOCR + layout detection + Tesseract tessdata)"
 
-RUN set -eux; \
-    echo "Setting up tessdata permissions..."; \
-    for dir in /usr/share/tesseract-ocr/*/tessdata /usr/share/tesseract-ocr/tessdata /usr/share/tessdata; do \
-        if [ -d "$dir" ]; then \
-            chmod -R a+rx "$dir" 2>/dev/null || true; \
-            if [ -f "$dir/eng.traineddata" ]; then \
-                echo "✓ Found tessdata with eng.traineddata at: $dir"; \
-            fi; \
-        fi; \
-    done; \
-    echo "✓ Tessdata permissions configured"
+# Inspection only -- `docker inspect` on a shipped image shows which build id went into it. It has
+# no runtime effect: `cache_version_tag` reads the value through `env!`, i.e. baked in at
+# compile time, so setting this on a running container changes nothing. Mirrors the ARG/ENV
+# pattern already used for PDFIUM_VERSION above. ~keep
+ARG XBERG_BUILD_ID
 
-# xberg-cli subscriber defaults in logging.rs, so they won't emit DEBUG
+# xberg-cli subscriber defaults in logging.rs, so they won't emit DEBUG.
+# jemalloc replaces glibc malloc: glibc arenas ratchet RSS to the peak concurrent load, and capping
+# them with MALLOC_ARENA_MAX=2 cost 2-3x throughput under concurrent requests. Background purging
+# returns freed pages. Clear LD_PRELOAD to return to glibc malloc. ~keep
 ENV XBERG_CACHE_DIR=/app/.xberg \
     HF_HOME=/app/.xberg/huggingface \
+    XBERG_MODEL_PATH=/usr/share/xberg/models \
     RUST_LOG=info \
+    LD_PRELOAD=/usr/local/lib/libjemalloc.so \
+    MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:4 \
     LD_LIBRARY_PATH=/usr/local/lib:/usr/lib:/lib \
-    PDFIUM_DYNAMIC_LIB_PATH=/usr/local/lib
+    PDFIUM_DYNAMIC_LIB_PATH=/usr/local/lib \
+    XBERG_BUILD_ID=${XBERG_BUILD_ID}
 
 USER xberg
 
@@ -185,3 +284,63 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 
 ENTRYPOINT ["/usr/bin/tini", "--", "xberg"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]
+
+# The same image with tessdata_best for the image's languages in a read-only directory xberg
+# searches for best requests only. TESSDATA_PREFIX stays unset: it would take precedence over the
+# model set and serve these files to fast requests too. ~keep
+# The tessdata_fast Fraktur model for the `fast` target, at the revision and digest pinned in
+# crates/xberg/src/ocr/tessdata_download/pins.rs (a unit test keeps them equal). ~keep
+FROM debian:trixie-20261027-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 AS tessdata-fast-fraktur
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG TESSDATA_FAST_REVISION=87416418657359cb625c412a48b6e1d6d41c29bd
+ARG DEU_LATF_FAST_SHA256=7cd1b541e9d3884b9546a7d292c4f349cdb45ff646b4b43166dfc5099a8ad1a1
+COPY scripts/ci/tessdata/fetch_fast_fraktur.sh /opt/tessdata-fast/
+WORKDIR /tessdata-fast
+RUN sh /opt/tessdata-fast/fetch_fast_fraktur.sh "$TESSDATA_FAST_REVISION" "$DEU_LATF_FAST_SHA256"
+
+FROM runtime AS best
+
+LABEL org.opencontainers.image.description="Xberg document intelligence - full-best variant"
+
+COPY --link --from=tessdata-best /tessdata-best/models/ /usr/share/xberg/tessdata/best/
+COPY --link --from=tessdata-best /tessdata-best/license/ /usr/local/share/licenses/tessdata_best/
+
+ENV XBERG_OCR_TESSDATA_MODEL=best
+
+RUN bash /opt/xberg-ocr/verify-ocr-fixture.sh /usr/local/bin/tesseract /usr/share/xberg/tessdata/best
+
+# The default target: the image without tessdata_best. ~keep
+FROM runtime AS fast
+
+# Extra Debian tessdata packages beyond the default set, comma or space separated Tesseract language
+# codes (for example `deu_frak,frk`); `_` becomes `-` in the package name (tesseract-ocr-deu-frak).
+# An unknown code has no package and fails the build. Empty adds nothing. ~keep
+ARG XBERG_TESSDATA_FAST_LANGS=""
+USER root
+# Fraktur comes from the pinned tessdata_fast file, not Debian's tesseract-ocr-frk: that package
+# installs a different frk.traineddata, while xberg resolves frk to deu_latf. frk is a link to the
+# same bytes. ~keep
+COPY --from=tessdata-fast-fraktur /tessdata-fast/deu_latf.traineddata /tmp/deu_latf.traineddata
+RUN set -eu; \
+    tessdata="$(dirname "$(find /usr/share/tesseract-ocr -type f -name eng.traineddata -print -quit)")"; \
+    test -d "$tessdata"; \
+    install -m 0444 -o root -g root /tmp/deu_latf.traineddata "$tessdata/deu_latf.traineddata"; \
+    ln -s deu_latf.traineddata "$tessdata/frk.traineddata"; \
+    rm /tmp/deu_latf.traineddata
+RUN set -eu; \
+    packages=""; \
+    for lang in $(printf '%s' "$XBERG_TESSDATA_FAST_LANGS" | tr ',' ' '); do \
+        case "$lang" in *[!A-Za-z0-9_]*|"") echo "invalid tessdata language: $lang" >&2; exit 1;; esac; \
+        packages="$packages tesseract-ocr-$(printf '%s' "$lang" | tr '_' '-')"; \
+    done; \
+    if [ -n "$packages" ]; then \
+        apt-get update && \
+        apt-get install -y --no-install-recommends $packages && \
+        apt-get clean && \
+        rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*; \
+    fi
+USER xberg

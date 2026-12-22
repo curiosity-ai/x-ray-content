@@ -1,16 +1,12 @@
 module github.com/xberg-io/xberg/packages/go/e2e
 
-go 1.26
+go 1.27
 
 require (
-	github.com/xberg-io/xberg/packages/go v1.1.0
-	github.com/stretchr/testify v1.11.1
+	github.com/stretchr/testify v1.12.1
+	github.com/xberg-io/xberg/packages/go/v2 v2.0.0
 )
 
-require (
-	github.com/davecgh/go-spew v1.1.1 // indirect
-	github.com/pmezard/go-difflib v1.0.0 // indirect
-	gopkg.in/yaml.v3 v3.0.1 // indirect
-)
+require go.yaml.in/yaml/v3 v3.0.5 // indirect
 
-replace github.com/xberg-io/xberg/packages/go => ../../packages/go
+replace github.com/xberg-io/xberg/packages/go/v2 => ../../packages/go

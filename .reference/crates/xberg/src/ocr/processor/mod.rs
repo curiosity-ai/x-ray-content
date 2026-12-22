@@ -7,10 +7,39 @@
 
 mod api_pool;
 mod config;
+mod dictionary;
 mod execution;
+mod model_context;
+#[cfg(all(test, feature = "pdf", any(unix, windows)))]
+pub(crate) use model_context::model_context_for_tests;
+pub(crate) mod script_retry;
+#[cfg(test)]
+mod secondary_dictionary_benchmark_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(
+    unsafe_code,
+    reason = "Isolated native tests measure real Leptonica pixel allocations"
+)]
+#[path = "execution/reduced_jpeg_memory_tests/pixel_memory.rs"]
+pub(crate) mod test_pixel_memory;
+#[cfg(all(test, feature = "pdf", not(target_arch = "wasm32")))]
+#[path = "../../extractors/pdf/ocr/english_recovery_tests/fixture.rs"]
+pub(crate) mod test_recovery_fixture;
+#[cfg(all(test, feature = "pdf", not(target_arch = "wasm32")))]
+#[path = "../../extractors/pdf/ocr/english_recovery_tests/model.rs"]
+pub(crate) mod test_recovery_model;
 pub(crate) mod validation;
 
-pub(crate) use api_pool::MAX_TESSERACT_APIS;
+pub(crate) use api_pool::tesseract_api_capacity;
+#[cfg(all(feature = "pdf", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+pub(crate) use execution::render_inline_ocr_table_content;
+pub(crate) use execution::{OcrSource, RgbPixels};
+#[cfg(all(feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+pub(crate) use execution::{light_page_foreground_mode, lower_mode_mask_has_text_structure};
+#[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
+pub(crate) use execution::{ocr_dpi_config, ocr_preprocessing_decision};
+#[cfg(all(test, feature = "pdf", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+pub(crate) use execution::{render_inline_ocr_table_content_with_occurrences, serialize_hocr_occurrences};
 
 use crate::ocr::cache::OcrCache;
 use crate::ocr::error::OcrError;
@@ -19,13 +48,41 @@ use crate::ocr::types::BatchItemResult;
 use crate::ocr::types::TesseractConfig;
 use crate::types::OcrExtractionResult;
 #[cfg(feature = "otel")]
-use std::time::Instant;
+use web_time::Instant;
+
+tokio::task_local! {
+    pub(super) static CAPTURE_REGION_HOCR: bool;
+}
 
 /// Tesseract-backed OCR processor with persistent result caching.
 #[cfg_attr(alef, alef(skip))]
 pub struct OcrProcessor {
     cache: OcrCache,
     api_pool: std::sync::Arc<api_pool::TesseractApiPool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageOcrPolicy {
+    Default,
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    ProvisionedModelsOnly,
+    BoundedInferredUpscale,
+    StandaloneDotLeaderRows,
+    StandaloneAutoTableRows,
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    StandaloneSparseRows,
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    ImplicitStandaloneSparseRows,
+}
+
+impl ImageOcrPolicy {
+    fn requires_provisioned_models(self) -> bool {
+        match self {
+            #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+            Self::ProvisionedModelsOnly => true,
+            _ => false,
+        }
+    }
 }
 
 impl OcrProcessor {
@@ -37,10 +94,39 @@ impl OcrProcessor {
         })
     }
 
+    /// Recognition sessions the handle pool behind this processor allows.
+    #[cfg(test)]
+    pub(crate) fn api_pool_capacity(&self) -> usize {
+        self.api_pool.capacity()
+    }
+
+    #[cfg(test)]
     pub(crate) fn process_image(
         &self,
         image_bytes: &[u8],
         config: &TesseractConfig,
+    ) -> Result<OcrExtractionResult, OcrError> {
+        self.process_image_with_policy(image_bytes, config, None, ImageOcrPolicy::Default)
+    }
+
+    #[cfg(any(test, all(feature = "pdf", not(target_arch = "wasm32"))))]
+    pub(crate) fn process_image_with_policy(
+        &self,
+        image_bytes: &[u8],
+        config: &TesseractConfig,
+        output_format: Option<crate::core::config::OutputFormat>,
+        policy: ImageOcrPolicy,
+    ) -> Result<OcrExtractionResult, OcrError> {
+        self.process_image_with_retry(image_bytes, config, output_format, policy, None)
+    }
+
+    pub(crate) fn process_source_with_retry(
+        &self,
+        source: OcrSource<'_>,
+        config: &TesseractConfig,
+        output_format: Option<crate::core::config::OutputFormat>,
+        policy: ImageOcrPolicy,
+        retry_threshold: Option<f64>,
     ) -> Result<OcrExtractionResult, OcrError> {
         #[cfg(feature = "otel")]
         let span = crate::telemetry::spans::ocr_span("tesseract", &config.language);
@@ -49,7 +135,15 @@ impl OcrProcessor {
         #[cfg(feature = "otel")]
         let start = Instant::now();
 
-        let result = execution::process_image_with_cache(image_bytes, config, &self.cache, &self.api_pool, None);
+        let result = execution::process_source_with_retry(
+            source,
+            config,
+            &self.cache,
+            &self.api_pool,
+            output_format,
+            policy,
+            retry_threshold,
+        );
 
         #[cfg(feature = "otel")]
         {
@@ -66,39 +160,22 @@ impl OcrProcessor {
         result
     }
 
-    /// Process an image with OCR and respect the output format from ExtractionConfig.
-    ///
-    /// This variant allows specifying an output format (Plain, Markdown, Djot) which
-    /// affects how the OCR result's mime_type is set when markdown output is requested.
-    pub(crate) fn process_image_with_format(
+    #[cfg(any(test, all(feature = "pdf", not(target_arch = "wasm32"))))]
+    pub(crate) fn process_image_with_retry(
         &self,
         image_bytes: &[u8],
         config: &TesseractConfig,
-        output_format: crate::core::config::OutputFormat,
+        output_format: Option<crate::core::config::OutputFormat>,
+        policy: ImageOcrPolicy,
+        retry_threshold: Option<f64>,
     ) -> Result<OcrExtractionResult, OcrError> {
-        #[cfg(feature = "otel")]
-        let span = crate::telemetry::spans::ocr_span("tesseract", &config.language);
-        #[cfg(feature = "otel")]
-        let _guard = span.enter();
-        #[cfg(feature = "otel")]
-        let start = Instant::now();
-
-        let result =
-            execution::process_image_with_cache(image_bytes, config, &self.cache, &self.api_pool, Some(output_format));
-
-        #[cfg(feature = "otel")]
-        {
-            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-            crate::telemetry::metrics::get_metrics().ocr_duration_ms.record(
-                duration_ms,
-                &[
-                    opentelemetry::KeyValue::new(crate::telemetry::conventions::OCR_BACKEND, "tesseract"),
-                    opentelemetry::KeyValue::new(crate::telemetry::conventions::OCR_LANGUAGE, config.language.clone()),
-                ],
-            );
-        }
-
-        result
+        self.process_source_with_retry(
+            OcrSource::Encoded(image_bytes),
+            config,
+            output_format,
+            policy,
+            retry_threshold,
+        )
     }
 
     pub(crate) fn clear_cache(&self) -> Result<(), OcrError> {
@@ -114,21 +191,17 @@ impl OcrProcessor {
         &self,
         file_path: &str,
         config: &TesseractConfig,
+        output_format: Option<crate::core::config::OutputFormat>,
+        retry_threshold: Option<f64>,
     ) -> Result<OcrExtractionResult, OcrError> {
-        execution::process_image_file_with_cache(file_path, config, &self.cache, &self.api_pool, None)
-    }
-
-    /// Process a file with OCR and respect the output format from ExtractionConfig.
-    ///
-    /// This variant allows specifying an output format (Plain, Markdown, Djot) which
-    /// affects how the OCR result's mime_type is set when markdown output is requested.
-    pub(crate) fn process_image_file_with_format(
-        &self,
-        file_path: &str,
-        config: &TesseractConfig,
-        output_format: crate::core::config::OutputFormat,
-    ) -> Result<OcrExtractionResult, OcrError> {
-        execution::process_image_file_with_cache(file_path, config, &self.cache, &self.api_pool, Some(output_format))
+        execution::process_image_file_with_cache(
+            file_path,
+            config,
+            &self.cache,
+            &self.api_pool,
+            output_format,
+            retry_threshold,
+        )
     }
 
     /// Process multiple image files in parallel using Rayon.
@@ -189,7 +262,7 @@ mod tests {
         let processor = OcrProcessor::new(Some(temp_dir.path().to_path_buf())).unwrap();
         let config = create_test_config();
 
-        let result = processor.process_image_file("/nonexistent/file.png", &config);
+        let result = processor.process_image_file("/nonexistent/file.png", &config, None, None);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Failed to read file"));
     }
@@ -265,6 +338,8 @@ mod tests {
                 tables: vec![],
                 ocr_elements: None,
                 internal_document: None,
+                raw_ocr_source_frame: None,
+                retained_hocr_read: None,
             }),
             error: None,
         };

@@ -1,289 +1,123 @@
 //! Render an `InternalDocument` to Djot markup.
 
+use std::borrow::Cow;
+
 use crate::types::annotations::PdfAnnotation;
 use crate::types::document_structure::AnnotationKind;
-use crate::types::internal::{ElementKind, InternalDocument};
+use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
 
 use super::common::{
-    FootnoteCollector, NestingKind, RenderState, annotation_display_text, annotation_type_label,
-    ensure_trailing_newline, finalize_output, get_admonition_kind, get_admonition_title, get_language,
+    FootnoteCollector, NestingKind, RenderState, annotated_math, annotation_display_text, annotation_type_label,
+    decimal_ordinal, ensure_trailing_newline, finalize_output, get_admonition_kind, get_admonition_title, get_language,
     handle_container_end, is_body_element, is_container_end, normalize_inline_text, parse_metadata_entries,
-    push_with_bq, render_annotated_text_with_plain, render_table_djot,
+    push_with_bq, render_nested_annotated_text, render_table_djot, safe_image_url, safe_link_url,
 };
 
 /// Render an `InternalDocument` to Djot markup.
 pub(crate) fn render_djot(doc: &InternalDocument) -> String {
+    render_djot_inner(doc, None).0
+}
+
+/// Render Djot once and split it into per-page byte ranges for page-tagged documents.
+pub(crate) fn render_djot_paged(
+    doc: &InternalDocument,
+    page_of_element: &[Option<u32>],
+) -> (String, Option<super::paged::PageSegments>) {
+    render_djot_inner(doc, Some(page_of_element))
+}
+
+fn render_djot_inner(
+    doc: &InternalDocument,
+    page_of_element: Option<&[Option<u32>]>,
+) -> (String, Option<super::paged::PageSegments>) {
     let footnotes = FootnoteCollector::new(doc);
     let mut state = RenderState::default();
     let mut out = String::with_capacity(doc.elements.len() * 80);
+    // Where the text of the last block written ends, while that block can take an inline
+    // footnote marker. A `FootnoteRef` follows the block that cites it.
+    let mut inline_block_end: Option<usize> = None;
+    // A list item is written as one line ending in a single newline. A block written right
+    // after it would continue the item's paragraph lazily, so it gets a blank line first.
+    let mut after_list_item = false;
+    let mut spans: Option<Vec<(usize, Option<u32>)>> = page_of_element.map(|_| Vec::new());
 
     for (i, elem) in doc.elements.iter().enumerate() {
-        if !is_body_element(elem) {
-            continue;
-        }
-
-        if is_container_end(elem) {
-            handle_container_end(&elem.kind, &mut state);
-            continue;
-        }
-
-        state.pop_to_depth(elem.depth);
-
-        let bq_depth = state.blockquote_depth();
-
-        match elem.kind {
-            ElementKind::Title => {
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let block = format!("# {}\n\n", text);
-                push_with_bq(&mut out, &block, bq_depth);
+        let is_footnote_ref = elem.kind == ElementKind::FootnoteRef;
+        let page = page_of_element.and_then(|map| map.get(i).copied().flatten());
+        (|| {
+            if !is_body_element(elem) {
+                return;
             }
-            ElementKind::Heading { level } => {
-                let hashes = "#".repeat(level as usize);
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let block = format!("{} {}\n\n", hashes, text);
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::Paragraph => {
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let block = format!("{}\n\n", text);
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::ListItem { ordered } => {
-                let list_depth = state.list_depth();
-                let indent = "  ".repeat(list_depth.saturating_sub(1));
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let source_label = elem.list_item_source_label().filter(|label| !label.is_empty());
-                let mut block = String::with_capacity(indent.len() + text.len() + 8);
-                block.push_str(&indent);
-                // A literal source marker (e.g. "B.", "(a)") cannot be expressed by Djot's
-                // auto-incrementing decimal marker syntax either, so it falls back to a
-                // bullet with the label written out as visible text, same trade-off as the
-                // markdown renderer (comrak_bridge) makes. `next_list_number` is still
-                // called (and its result discarded) so a sibling item without a label keeps
-                // counting from the position it would have held either way.
-                if ordered {
-                    let n = state.next_list_number();
-                    match source_label {
-                        Some(label) => {
-                            block.push_str("- ");
-                            block.push_str(label);
-                            block.push(' ');
-                        }
-                        None => {
-                            block.push_str(&n.to_string());
-                            block.push_str(". ");
-                        }
-                    }
-                } else if let Some(label) = source_label {
-                    block.push_str("- ");
-                    block.push_str(label);
-                    block.push(' ');
-                } else {
-                    block.push_str("- ");
-                };
-                block.push_str(&text);
-                block.push('\n');
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::Code => {
-                let lang = get_language(elem).unwrap_or("");
-                let mut block = format!("```{}\n{}", lang, elem.text);
-                if !elem.text.ends_with('\n') {
-                    block.push('\n');
+
+            if is_container_end(elem) {
+                handle_container_end(&elem.kind, &mut state);
+                if after_list_item && elem.kind == ElementKind::ListEnd && state.list_depth() == 0 {
+                    push_with_bq(&mut out, "\n", state.blockquote_depth());
+                    after_list_item = false;
                 }
-                block.push_str("```\n\n");
-                push_with_bq(&mut out, &block, bq_depth);
+                return;
             }
-            ElementKind::Formula => {
-                let mut block = format!("$$\n{}", elem.text);
-                if !elem.text.ends_with('\n') {
-                    block.push('\n');
-                }
-                block.push_str("$$\n\n");
-                push_with_bq(&mut out, &block, bq_depth);
+
+            state.pop_to_depth(elem.depth);
+
+            let bq_depth = state.blockquote_depth();
+
+            if after_list_item && starts_a_block(elem.kind) {
+                push_with_bq(&mut out, "\n", bq_depth);
+                after_list_item = false;
             }
-            ElementKind::Table { table_index } => {
-                if let Some(table) = doc.tables.get(table_index as usize) {
-                    if doc.table_anchors
-                        && let Some(table_id) = table.table_id.as_deref()
-                    {
-                        let anchor = format!("[TABLE:{table_id}]\n\n");
-                        push_with_bq(&mut out, &anchor, bq_depth);
-                    }
-                    let table_str = if !table.cells.is_empty() {
-                        render_table_djot(&table.cells)
-                    } else {
-                        table.markdown.clone()
-                    };
-                    if !table_str.trim().is_empty() {
-                        let block = format!("{}\n", table_str);
-                        push_with_bq(&mut out, &block, bq_depth);
+
+            match elem.kind {
+                ElementKind::ListItem { ordered } => push_list_item(&mut out, elem, ordered, &mut state, bq_depth),
+                ElementKind::Table { table_index } => push_table(&mut out, doc, elem, table_index, bq_depth),
+                ElementKind::Image { image_index } => {
+                    if !push_image(&mut out, doc, elem, image_index, bq_depth) {
+                        return;
                     }
                 }
-            }
-            ElementKind::Image { image_index } => {
-                let image = doc.images.get(image_index as usize);
-                let desc = image
-                    .and_then(|img| img.description.as_deref())
-                    .unwrap_or(elem.text.as_str());
-
-                if image.is_none() && desc.is_empty() {
-                    continue;
+                ElementKind::FootnoteRef => {
+                    if let Some(n) = footnotes.ref_number(i as u32) {
+                        push_footnote_marker(&mut out, &mut inline_block_end, n, bq_depth);
+                    }
                 }
+                ElementKind::ListStart { ordered } => {
+                    state.push_container(NestingKind::List { ordered, item_count: 0 }, elem.depth);
+                }
+                ElementKind::QuoteStart => state.push_container(NestingKind::BlockQuote, elem.depth),
+                ElementKind::GroupStart => state.push_container(NestingKind::Group, elem.depth),
+                _ => push_block(&mut out, elem, bq_depth, doc.source_format == "xml"),
+            }
 
-                let url = image
-                    .and_then(|img| {
-                        if !img.data.is_empty() {
-                            Some(format!("image_{}.{}", image_index, img.format))
-                        } else {
-                            img.source_path.clone()
-                        }
-                    })
-                    .unwrap_or_default();
-                let block = format!("![{}]({})\n\n", desc, url);
-                push_with_bq(&mut out, &block, bq_depth);
+            if matches!(elem.kind, ElementKind::ListItem { .. }) {
+                after_list_item = true;
+            }
 
-                if elem.should_render_image_ocr()
-                    && let Some(ocr_result) = image.and_then(|img| img.ocr_result.as_ref())
-                    && !ocr_result.content.is_empty()
+            inline_block_end = inline_block_end_after(elem, &out, bq_depth, inline_block_end);
+        })();
+        if let Some(spans) = spans.as_mut() {
+            let end = out.len();
+            if is_footnote_ref && !spans.is_empty() {
+                if let Some(last) = spans.last_mut()
+                    && end > last.0
                 {
-                    let block = format!("{}\n\n", ocr_result.content);
-                    push_with_bq(&mut out, &block, bq_depth);
+                    last.0 = end;
                 }
+            } else if end > spans.last().map_or(0, |span| span.0) {
+                spans.push((end, page));
             }
-            ElementKind::FootnoteRef => {
-                if let Some(n) = footnotes.ref_number(i as u32) {
-                    out.push_str("[^");
-                    out.push_str(&n.to_string());
-                    out.push(']');
-                }
-            }
-            ElementKind::FootnoteDefinition => {}
-            ElementKind::CommentRef => {}
-            ElementKind::CommentDefinition => {}
-            ElementKind::Citation => {}
-            ElementKind::PageBreak => {}
-            ElementKind::Slide { number: _ } => {
-                if elem.text.is_empty() {
-                    push_with_bq(&mut out, "\n---\n\n", bq_depth);
-                } else {
-                    let text = render_djot_annotated(&elem.text, &elem.annotations);
-                    let mut block = String::with_capacity(12 + text.len());
-                    block.push_str("\n---\n\n## ");
-                    block.push_str(&text);
-                    block.push_str("\n\n");
-                    push_with_bq(&mut out, &block, bq_depth);
-                }
-            }
-            ElementKind::DefinitionTerm => {
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let block = format!("{}\n", text);
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::DefinitionDescription => {
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let block = format!(": {}\n\n", text);
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::Admonition => {
-                let kind = get_admonition_kind(elem);
-                let title = get_admonition_title(elem);
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-
-                let mut block = String::with_capacity(kind.len() + text.len() + 32);
-                block.push_str("::: ");
-                block.push_str(kind);
-                block.push('\n');
-                if let Some(t) = title {
-                    block.push_str("**");
-                    block.push_str(t);
-                    block.push_str("**\n\n");
-                }
-                if !text.is_empty() {
-                    block.push_str(&text);
-                    block.push('\n');
-                }
-                block.push_str(":::\n\n");
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::RawBlock => {
-                let mut block = elem.text.clone();
-                ensure_trailing_newline(&mut block);
-                block.push('\n');
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::MetadataBlock => {
-                let entries = parse_metadata_entries(&elem.text);
-                let mut block = String::new();
-                for (key, value) in &entries {
-                    block.push('*');
-                    block.push_str(key);
-                    block.push_str("*: ");
-                    block.push_str(value);
-                    block.push('\n');
-                }
-                if entries.is_empty() && !elem.text.is_empty() {
-                    block.push_str(&elem.text);
-                    ensure_trailing_newline(&mut block);
-                }
-                block.push('\n');
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::OcrText { .. } => {
-                let text = render_djot_annotated(&elem.text, &elem.annotations);
-                let block = format!("{}\n\n", text);
-                push_with_bq(&mut out, &block, bq_depth);
-            }
-            ElementKind::ListStart { ordered } => {
-                state.push_container(NestingKind::List { ordered, item_count: 0 }, elem.depth);
-            }
-            ElementKind::ListEnd => {}
-            ElementKind::QuoteStart => {
-                state.push_container(NestingKind::BlockQuote, elem.depth);
-            }
-            ElementKind::QuoteEnd => {}
-            ElementKind::GroupStart => {
-                state.push_container(NestingKind::Group, elem.depth);
-            }
-            ElementKind::GroupEnd => {}
         }
     }
 
-    let defs = footnotes.definitions();
-    if !defs.is_empty() {
-        out.push('\n');
-        for entry in defs {
-            out.push_str("[^");
-            out.push_str(&entry.number.to_string());
-            out.push_str("]: ");
-            out.push_str(&entry.text);
-            out.push_str("\n\n");
-        }
-    }
-
-    for elem in &doc.elements {
-        if elem.kind == ElementKind::Citation {
-            let key = elem.anchor.as_deref().unwrap_or("?");
-            out.push_str("[^");
-            out.push_str(key);
-            out.push_str("]: ");
-            out.push_str(&elem.text);
-            out.push_str("\n\n");
-        }
-    }
-
-    // Comment definitions (#300) aren't tracked by `FootnoteCollector`, so surface
-    // them the same way `Citation` is above — keyed by anchor rather than assigned
-    // a sequential number — instead of silently dropping the comment body.
-    for elem in &doc.elements {
-        if elem.kind == ElementKind::CommentDefinition {
-            let key = elem.anchor.as_deref().unwrap_or("?");
-            out.push_str("[^");
-            out.push_str(key);
-            out.push_str("]: ");
-            out.push_str(&elem.text);
-            out.push_str("\n\n");
-        }
+    {
+        let mut record = |index: Option<usize>, end: usize| {
+            if let Some(spans) = spans.as_mut() {
+                let page = index.and_then(|i| page_of_element.and_then(|map| map.get(i).copied().flatten()));
+                if end > spans.last().map_or(0, |span| span.0) {
+                    spans.push((end, page));
+                }
+            }
+        };
+        push_definitions(&mut out, doc, &footnotes, &mut record);
     }
 
     if let Some(annotations) = doc.annotations.as_deref() {
@@ -296,7 +130,348 @@ pub(crate) fn render_djot(doc: &InternalDocument) -> String {
         }
     }
 
-    finalize_output(out)
+    if let Some(spans) = spans {
+        let trimmed_len = out.trim_end().len();
+        let content = if trimmed_len == 0 {
+            String::new()
+        } else {
+            let mut content = out[..trimmed_len].to_string();
+            content.push('\n');
+            content
+        };
+        let segments = super::paged::segments_from_ends(&spans, trimmed_len);
+        (content, segments)
+    } else {
+        (finalize_output(out), None)
+    }
+}
+
+/// Write an element whose markup depends on nothing but the element itself. Ends of containers,
+/// definitions written after the body and page breaks write nothing.
+fn push_block(out: &mut String, elem: &InternalElement, bq_depth: usize, xml: bool) {
+    let block = match elem.kind {
+        ElementKind::Title => format!("# {}\n\n", render_djot_heading_text(&elem.text, &elem.annotations)),
+        ElementKind::Heading { level } => {
+            let hashes = "#".repeat(level as usize);
+            let mut text = render_djot_heading_text(&elem.text, &elem.annotations);
+            if let Some(label) = elem.list_item_source_label().filter(|label| !label.is_empty()) {
+                text = format!("{} {text}", escape_djot_label(label));
+            }
+            if xml {
+                for value in crate::rendering::common::readable_xml_attribute_values(elem.attributes.as_ref()) {
+                    if !text.is_empty() && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
+                    text.push_str(&escape_djot_label(&value));
+                }
+            }
+            format!("{} {}\n\n", hashes, text)
+        }
+        ElementKind::Paragraph => return push_paragraph(out, elem, bq_depth),
+        ElementKind::Code => fenced_block(&format!("```{}", get_language(elem).unwrap_or("")), &elem.text, "```"),
+        ElementKind::Formula => fenced_block("$$", &elem.text, "$$"),
+        ElementKind::Slide { number: _ } => slide_block(elem),
+        ElementKind::DefinitionTerm => format!("{}\n", render_djot_annotated(&elem.text, &elem.annotations)),
+        ElementKind::DefinitionDescription => {
+            format!(": {}\n\n", render_djot_annotated(&elem.text, &elem.annotations))
+        }
+        ElementKind::Admonition => admonition_block(elem),
+        ElementKind::RawBlock => {
+            let mut block = elem.text.clone();
+            ensure_trailing_newline(&mut block);
+            block.push('\n');
+            block
+        }
+        ElementKind::MetadataBlock => metadata_block(&elem.text),
+        ElementKind::OcrText { .. } => format!("{}\n\n", render_djot_annotated(&elem.text, &elem.annotations)),
+        // Written by the caller, after the body, or not at all.
+        ElementKind::ListItem { .. }
+        | ElementKind::Table { .. }
+        | ElementKind::Image { .. }
+        | ElementKind::FootnoteRef
+        | ElementKind::FootnoteDefinition
+        | ElementKind::CommentRef
+        | ElementKind::CommentDefinition
+        | ElementKind::Citation
+        | ElementKind::PageBreak
+        | ElementKind::ListStart { .. }
+        | ElementKind::ListEnd
+        | ElementKind::QuoteStart
+        | ElementKind::QuoteEnd
+        | ElementKind::GroupStart
+        | ElementKind::GroupEnd => return,
+    };
+    push_with_bq(out, &block, bq_depth);
+}
+
+fn push_paragraph(out: &mut String, elem: &InternalElement, bq_depth: usize) {
+    if let Some(lines) =
+        crate::rendering::common::marked_row_lines(&elem.text, &elem.annotations, elem.attributes.as_ref())
+    {
+        for line in lines {
+            let block = format!("{}\n\n", escape_block_prefix(&render_djot_inline(line, &[]), true));
+            push_with_bq(out, &block, bq_depth);
+        }
+    } else {
+        let text = render_djot_annotated(&elem.text, &elem.annotations);
+        push_with_bq(out, &format!("{text}\n\n"), bq_depth);
+    }
+}
+
+/// `text` between an opening and a closing fence line.
+fn fenced_block(opening: &str, text: &str, closing: &str) -> String {
+    let mut block = format!("{opening}\n{text}");
+    if !text.ends_with('\n') {
+        block.push('\n');
+    }
+    block.push_str(closing);
+    block.push_str("\n\n");
+    block
+}
+
+/// A thematic break, followed by the slide's title as a heading when it has one.
+fn slide_block(elem: &InternalElement) -> String {
+    if elem.text.is_empty() {
+        return "\n---\n\n".to_string();
+    }
+    let text = render_djot_heading_text(&elem.text, &elem.annotations);
+    format!("\n---\n\n## {text}\n\n")
+}
+
+fn admonition_block(elem: &InternalElement) -> String {
+    let kind = get_admonition_kind(elem);
+    let title = get_admonition_title(elem);
+    let text = render_djot_annotated(&elem.text, &elem.annotations);
+
+    let mut block = String::with_capacity(kind.len() + text.len() + 32);
+    block.push_str("::: ");
+    block.push_str(kind);
+    block.push('\n');
+    if let Some(t) = title {
+        block.push_str("**");
+        block.push_str(t);
+        block.push_str("**\n\n");
+    }
+    if !text.is_empty() {
+        block.push_str(&text);
+        block.push('\n');
+    }
+    block.push_str(":::\n\n");
+    block
+}
+
+fn metadata_block(text: &str) -> String {
+    let entries = parse_metadata_entries(text);
+    let mut block = String::new();
+    for (key, value) in &entries {
+        block.push('*');
+        block.push_str(key);
+        block.push_str("*: ");
+        block.push_str(value);
+        block.push('\n');
+    }
+    if entries.is_empty() && !text.is_empty() {
+        block.push_str(&escape_text_lines(text));
+        ensure_trailing_newline(&mut block);
+    }
+    block.push('\n');
+    block
+}
+
+fn push_list_item(out: &mut String, elem: &InternalElement, ordered: bool, state: &mut RenderState, bq_depth: usize) {
+    let list_depth = state.list_depth();
+    let indent = "  ".repeat(list_depth.saturating_sub(1));
+    let text = render_djot_annotated(&elem.text, &elem.annotations);
+    let source_label = elem.list_item_source_label().filter(|label| !label.is_empty());
+    let mut block = String::with_capacity(indent.len() + text.len() + 8);
+    block.push_str(&indent);
+    if ordered {
+        block.push_str(&djot_ordered_marker(state.next_list_number(), source_label));
+    } else if let Some(label) = source_label {
+        block.push_str("- ");
+        block.push_str(label);
+        block.push(' ');
+    } else {
+        block.push_str("- ");
+    };
+    block.push_str(&text);
+    block.push('\n');
+    push_with_bq(out, &block, bq_depth);
+}
+
+fn push_table(out: &mut String, doc: &InternalDocument, elem: &InternalElement, table_index: u32, bq_depth: usize) {
+    let Some(table) = doc.tables.get(table_index as usize) else {
+        return;
+    };
+    if doc.table_anchors
+        && let Some(table_id) = table.table_id.as_deref()
+    {
+        push_with_bq(out, &format!("[TABLE:{table_id}]\n\n"), bq_depth);
+    }
+    let table_str = if !table.cells.is_empty() {
+        render_cells_djot(&table.cells, elem.attributes.as_ref())
+    } else {
+        crate::table_to_markdown(table)
+    };
+    if !table_str.trim().is_empty() {
+        push_with_bq(out, &format!("{}\n", table_str), bq_depth);
+    }
+}
+
+/// Write an image and its OCR text. Returns `false` when there is neither an image nor a
+/// description, so nothing was written.
+fn push_image(
+    out: &mut String,
+    doc: &InternalDocument,
+    elem: &InternalElement,
+    image_index: u32,
+    bq_depth: usize,
+) -> bool {
+    let image = doc.images.get(image_index as usize);
+    let desc = image
+        .and_then(|img| img.description.as_deref())
+        .unwrap_or(elem.text.as_str());
+
+    if image.is_none() && desc.is_empty() {
+        return false;
+    }
+
+    let url = image
+        .and_then(|img| {
+            if !img.data.is_empty() {
+                Some(format!("image_{}.{}", image_index, img.format))
+            } else {
+                img.source_path.as_deref().and_then(safe_image_url).map(str::to_owned)
+            }
+        })
+        .unwrap_or_default();
+    push_with_bq(out, &format!("![{}]({})\n\n", desc, url), bq_depth);
+
+    if elem.should_render_image_ocr()
+        && let Some(ocr_result) = image.and_then(|img| img.ocr_result.as_ref())
+        && !ocr_result.content.is_empty()
+    {
+        let markup = match ocr_result.metadata.output_format.as_deref() {
+            Some(format) => matches!(format, "markdown" | "djot"),
+            None => matches!(
+                ocr_result.mime_type.as_ref(),
+                "text/markdown" | "text/djot" | "text/x-djot"
+            ),
+        };
+        let content = if markup {
+            Cow::Borrowed(ocr_result.content.as_str())
+        } else {
+            Cow::Owned(escape_text_lines(&ocr_result.content))
+        };
+        push_with_bq(out, &format!("{content}\n\n"), bq_depth);
+    }
+    true
+}
+
+fn push_footnote_marker(out: &mut String, inline_block_end: &mut Option<usize>, number: u32, bq_depth: usize) {
+    let marker = format!("[^{number}]");
+    // Appended to the end of `out`, the marker started the next block instead.
+    match *inline_block_end {
+        Some(end) => {
+            out.insert_str(end, &marker);
+            *inline_block_end = Some(end + marker.len());
+        }
+        None => {
+            push_with_bq(out, &format!("{marker}\n\n"), bq_depth);
+            *inline_block_end = Some(block_text_end(out, bq_depth));
+        }
+    }
+}
+
+/// Write the footnote, citation and comment definitions after the body.
+fn push_definitions(
+    out: &mut String,
+    doc: &InternalDocument,
+    footnotes: &FootnoteCollector,
+    record: &mut dyn FnMut(Option<usize>, usize),
+) {
+    let defs = footnotes.definitions();
+    if !defs.is_empty() {
+        out.push('\n');
+        for entry in defs {
+            let text = render_djot_annotated(&entry.text, &entry.annotations);
+            push_definition(out, &entry.number.to_string(), &text);
+            record(entry.element_index, out.len());
+        }
+    }
+
+    for (index, elem) in doc.elements.iter().enumerate() {
+        if elem.kind == ElementKind::Citation {
+            let key = elem.anchor.as_deref().unwrap_or("?");
+            push_definition(out, key, &escape_text_lines(&elem.text));
+            record(Some(index), out.len());
+        }
+    }
+
+    // Comment definitions (#300) aren't tracked by `FootnoteCollector`, so surface
+    // them the same way `Citation` is above — keyed by anchor rather than assigned
+    // a sequential number — instead of silently dropping the comment body.
+    for (index, elem) in doc.elements.iter().enumerate() {
+        if elem.kind == ElementKind::CommentDefinition {
+            let key = elem.anchor.as_deref().unwrap_or("?");
+            push_definition(out, key, &render_djot_annotated(&elem.text, &elem.annotations));
+            record(Some(index), out.len());
+        }
+    }
+}
+
+fn push_definition(out: &mut String, key: &str, text: &str) {
+    out.push_str("[^");
+    out.push_str(key);
+    out.push_str("]: ");
+    out.push_str(text);
+    out.push_str("\n\n");
+}
+
+/// Where a footnote marker following `elem` goes, given where one would have gone before it.
+fn inline_block_end_after(
+    elem: &InternalElement,
+    out: &str,
+    bq_depth: usize,
+    previous: Option<usize>,
+) -> Option<usize> {
+    match elem.kind {
+        ElementKind::Title
+        | ElementKind::Heading { .. }
+        | ElementKind::Paragraph
+        | ElementKind::ListItem { .. }
+        | ElementKind::DefinitionTerm
+        | ElementKind::DefinitionDescription
+        | ElementKind::OcrText { .. }
+            if !elem.text.is_empty() =>
+        {
+            Some(block_text_end(out, bq_depth))
+        }
+        // Nothing of these is written in the flow, so the last block stays the last one.
+        ElementKind::FootnoteRef
+        | ElementKind::FootnoteDefinition
+        | ElementKind::CommentRef
+        | ElementKind::CommentDefinition
+        | ElementKind::Citation
+        | ElementKind::PageBreak => previous,
+        _ => None,
+    }
+}
+
+/// Whether `kind` writes a block of its own, as opposed to a list item, a container start or
+/// nothing in the flow.
+fn starts_a_block(kind: ElementKind) -> bool {
+    !matches!(
+        kind,
+        ElementKind::ListItem { .. }
+            | ElementKind::ListStart { .. }
+            | ElementKind::FootnoteRef
+            | ElementKind::FootnoteDefinition
+            | ElementKind::CommentRef
+            | ElementKind::CommentDefinition
+            | ElementKind::Citation
+            | ElementKind::PageBreak
+    )
 }
 
 /// Render the document-level PDF annotations (issue #63) as a Djot section:
@@ -332,726 +507,501 @@ fn render_annotations_djot(annotations: &[PdfAnnotation]) -> String {
     out
 }
 
+/// Escape the first block opener. Marked rows also protect leading inline punctuation because
+/// the row text comes from a source that supplied no Djot markup.
+fn escape_block_prefix(text: &str, literal_row: bool) -> Cow<'_, str> {
+    let row_start = literal_row.then(|| literal_row_prefix(text)).flatten();
+    let range = if literal_row {
+        0..text.len()
+    } else {
+        match block_opener(text) {
+            BlockOpener::Plain => return text.into(),
+            BlockOpener::Rewritten(escaped) => return escaped.into(),
+            BlockOpener::Escape(range) => range,
+        }
+    };
+
+    let mut escaped = String::with_capacity(text.len() + range.len());
+    escaped.push_str(&text[..range.start]);
+    let mut already_escaped = false;
+    let mut previous = None;
+    // Literal dots so far in the run the reader is looking at.
+    let mut dot_run = 0usize;
+    let mut chars = text[range.clone()].char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let escape = if literal_row {
+            row_start.as_ref().is_some_and(|run| run.contains(&at))
+                || needs_literal_escape(c, previous, chars.peek().map(|&(_, next)| next), dot_run)
+        } else {
+            c.is_ascii_punctuation() && c != '\\' && !already_escaped
+        };
+        if escape {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+        previous = Some(c);
+        already_escaped = c == '\\' && !already_escaped;
+        dot_run = if escape || c != '.' { 0 } else { dot_run + 1 };
+    }
+    escaped.push_str(&text[range.end..]);
+    escaped.into()
+}
+
+/// Whether `c` of a literal row would be read as markup where it stands.
+fn needs_literal_escape(c: char, previous: Option<char>, next: Option<char>, dot_run: usize) -> bool {
+    let before_text = next.is_some_and(|next| !next.is_whitespace());
+    matches!(c, '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '^' | '~' | '<' | '"' | '\'')
+        // Jotdown and djot.js turn three literal dots into an ellipsis event
+        // (`…`) and keep one or two literal, so only every third dot of a run
+        // needs its escape; the escape token itself restarts the run. ~keep
+        || (c == '.' && dot_run == 2)
+        || (c == '-' && (previous == Some('-') || next == Some('-')))
+        || (c == ':' && before_text)
+        // djot.js opens these forms even after an escaped brace. ~keep
+        || (matches!(c, '+' | '=' | '-') && previous == Some('{'))
+}
+
+/// How the first line of a block of prose would be read.
+enum BlockOpener {
+    /// As a paragraph: nothing to escape.
+    Plain,
+    /// As another block; the whole text, escaped.
+    Rewritten(String),
+    /// As another block; the bytes whose punctuation has to be escaped.
+    Escape(std::ops::Range<usize>),
+}
+
+fn block_opener(text: &str) -> BlockOpener {
+    let first_line = text.split_once('\n').map_or(text, |(line, _)| line);
+    let line = first_line.trim_start();
+    let indent = first_line.len() - line.len();
+    let prefix_end = line.find(char::is_whitespace).unwrap_or(line.len());
+    let prefix = &line[..prefix_end];
+    if !prefix.starts_with(|c: char| c.is_ascii_punctuation()) && !prefix.ends_with(['.', ')']) {
+        return BlockOpener::Plain;
+    }
+
+    let mut events = jotdown::Parser::new(first_line).into_offset_iter();
+    let block = events.nth(1);
+    let paragraph = matches!(
+        block,
+        Some((jotdown::Event::Start(jotdown::Container::Paragraph, _), _))
+    );
+    let attributes_end = if line.starts_with('{') {
+        leading_attributes_end(first_line, indent, block.as_ref(), events)
+    } else {
+        indent
+    };
+    if attributes_end > indent {
+        BlockOpener::Escape(indent..attributes_end)
+    } else if !paragraph
+        && line.starts_with('[')
+        && let Some(end) = line.find("]:")
+    {
+        // Escaping the opening bracket can activate underscores inside the label. ~keep
+        let mut escaped = text.to_string();
+        escaped.insert(indent + end + 1, '\\');
+        if line.starts_with("[^") {
+            escaped.insert(indent + 1, '\\');
+        }
+        BlockOpener::Rewritten(escaped)
+    } else if paragraph && prefix != "^" {
+        BlockOpener::Plain
+    } else {
+        let end = match line.chars().next() {
+            Some('|') => 1,
+            Some(first @ ('`' | '~' | ':')) => line.len() - line.trim_start_matches(first).len(),
+            _ if matches!(block, Some((jotdown::Event::ThematicBreak(_), _))) => line.len(),
+            _ => prefix_end,
+        };
+        BlockOpener::Escape(indent..indent + end)
+    }
+}
+
+fn leading_attributes_end<'a>(
+    line: &'a str,
+    indent: usize,
+    block: Option<&(jotdown::Event<'_>, std::ops::Range<usize>)>,
+    events: impl Iterator<Item = (jotdown::Event<'a>, std::ops::Range<usize>)>,
+) -> usize {
+    use jotdown::{Container, Event};
+
+    if let Some((Event::Attributes(_), range)) = block {
+        return range.end;
+    }
+
+    let mut end = indent;
+    for (event, range) in events {
+        match event {
+            Event::Attributes(_) | Event::End(Container::Span)
+                if line
+                    .get(end..range.start)
+                    .is_some_and(|gap| gap.chars().all(char::is_whitespace)) =>
+            {
+                end = range.end;
+            }
+            Event::Str(space) if space.chars().all(char::is_whitespace) => {}
+            // Jotdown attaches attributes after Unicode whitespace to a span containing that space.
+            Event::Start(Container::Span, _) => {}
+            _ => break,
+        }
+    }
+    end
+}
+
+fn literal_row_prefix(line: &str) -> Option<std::ops::Range<usize>> {
+    let first = line.chars().next()?;
+    let at = if first.is_ascii_punctuation() {
+        let hashtag = first == '#'
+            && line
+                .trim_start_matches('#')
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace());
+        (!hashtag).then_some(0)?
+    } else {
+        let end = line.find(['.', ')'])?;
+        let followed_by_space = line[end + 1..].chars().next().is_none_or(char::is_whitespace);
+        (is_list_label(&line[..end]) && followed_by_space).then_some(end)?
+    };
+    let first = line[at..].chars().next()?;
+    Some(at..line.len() - line[at..].trim_start_matches(first).len())
+}
+
+fn escape_text_lines(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        escaped.push_str(&escape_block_prefix(line, false));
+    }
+    escaped
+}
+
+/// The marker a Djot ordered list item paints. A decimal source label ("1.", "5.") is
+/// exactly the auto-incrementing decimal marker Djot opens an ordered list with, so it
+/// is written as the marker, the same parse the markdown bridge applies
+/// (`common::decimal_ordinal`); any other literal source marker (e.g. "B.", "(a)")
+/// cannot be expressed by that marker syntax and falls back to a bullet with the label
+/// written out as visible text. `n` is the positional counter the renderer advances
+/// (`next_list_number` is still called for every ordered item, labeled or not), so a
+/// sibling item without a label keeps counting from the position it would have held.
+fn djot_ordered_marker(n: u32, source_label: Option<&str>) -> String {
+    if let Some(ordinal) = source_label.and_then(decimal_ordinal) {
+        return format!("{ordinal}. ");
+    }
+    match source_label {
+        Some(label) => format!("- {label} "),
+        None => format!("{n}. "),
+    }
+}
+
+/// A decimal number, a single letter or a roman numeral run: the labels Djot opens a list with.
+fn is_list_label(label: &str) -> bool {
+    let all = |accepts: &dyn Fn(char) -> bool| !label.is_empty() && label.chars().all(accepts);
+    all(&|c| c.is_ascii_digit())
+        || (label.chars().count() == 1 && all(&|c| c.is_ascii_alphabetic()))
+        || all(&|c| "ivxlcdm".contains(c))
+        || all(&|c| "IVXLCDM".contains(c))
+}
+
+/// Byte offset just past the text of the last block in `out`: before the newlines that close
+/// it and, inside a blockquote, before the quoted blank line (`> `) that follows it.
+fn block_text_end(out: &str, bq_depth: usize) -> usize {
+    let mut end = out.trim_end_matches('\n').len();
+    if bq_depth == 0 {
+        return end;
+    }
+    let prefix = "> ".repeat(bq_depth);
+    loop {
+        let line_start = out[..end].rfind('\n').map_or(0, |i| i + 1);
+        if out[line_start..end] != prefix {
+            return end;
+        }
+        end = out[..line_start].trim_end_matches('\n').len();
+    }
+}
+
 /// Render text with djot inline annotations, normalizing inline text.
 ///
 /// Plain text segments and annotated spans are normalized (whitespace collapsed,
 /// newlines replaced, control characters stripped) to match the markdown renderer.
 /// Code spans are left un-normalized to preserve literal content.
+/// A table's cells as Djot, with the scripts the element's private cell annotations record.
+fn render_cells_djot(cells: &[Vec<String>], attributes: Option<&ahash::AHashMap<String, String>>) -> String {
+    let scripts = super::table_scripts::read_annotations(attributes, cells);
+    if scripts.is_empty() {
+        render_table_djot(cells)
+    } else {
+        render_table_djot(&cells_with_djot_scripts(cells, &scripts))
+    }
+}
+
+/// The cells with each script annotation written as Djot's `^x^` or `~x~` around its text, an
+/// underline as `[x]{.underline}` and a strikethrough as `{-x-}`. A cell with scripts escapes its
+/// own `^`, `~`, `\\`, the `-` of `-}` and the `{` of `{-` so they cannot pair with the markers,
+/// outside its code spans, where a script is not written either; a backslash that already escapes
+/// ASCII punctuation stays as it is unless a marker falls between the two. A cell without scripts
+/// keeps its text as it is. At one offset a closing marker comes before an opening one; a wider span
+/// opens first and closes last, and of two spans with equal bounds the one recorded last (the
+/// outer, as the inner closes first) opens first and closes last. ~keep
+fn cells_with_djot_scripts(
+    cells: &[Vec<String>],
+    scripts: &ahash::AHashMap<(usize, usize), Vec<crate::types::document_structure::TextAnnotation>>,
+) -> Vec<Vec<String>> {
+    let mut marked = cells.to_vec();
+    for (&(row, col), annotations) in scripts {
+        let Some(cell) = marked.get_mut(row).and_then(|cells| cells.get_mut(col)) else {
+            continue;
+        };
+        let code = code_span_ranges(cell);
+        let mut markers: Vec<(usize, bool, u32, usize, &str)> = Vec::with_capacity(annotations.len() * 2);
+        for (index, annotation) in annotations.iter().enumerate() {
+            let (open, close) = match annotation.kind {
+                AnnotationKind::Superscript => ("^", "^"),
+                AnnotationKind::Subscript => ("~", "~"),
+                AnnotationKind::Underline => ("[", "]{.underline}"),
+                AnnotationKind::Strikethrough => ("{-", "-}"),
+                _ => continue,
+            };
+            let (start, end) = (annotation.start as usize, annotation.end as usize);
+            if code.iter().any(|range| range.start < end && start < range.end) {
+                continue;
+            }
+            markers.push((end, false, u32::MAX - annotation.start, index, close));
+            markers.push((start, true, u32::MAX - annotation.end, usize::MAX - index, open));
+        }
+        if markers.is_empty() {
+            continue;
+        }
+        markers.sort_unstable();
+        *cell = write_djot_cell(cell, &markers, &code);
+    }
+    marked
+}
+
+/// One cell's text with `markers` inserted at their offsets and its own Djot markers escaped.
+fn write_djot_cell(cell: &str, markers: &[(usize, bool, u32, usize, &str)], code: &[std::ops::Range<usize>]) -> String {
+    let in_code = |offset: usize| code.iter().any(|range| range.start <= offset && offset < range.end);
+    let mut text = String::with_capacity(cell.len() + markers.len() * 2);
+    let mut pending = markers.iter().peekable();
+    let mut chars = cell.char_indices().peekable();
+    let mut escaped = false;
+    while let Some((offset, ch)) = chars.next() {
+        while let Some(&(.., marker)) = pending.next_if(|marker| marker.0 == offset) {
+            text.push_str(marker);
+        }
+        if std::mem::take(&mut escaped) || in_code(offset) {
+            text.push(ch);
+            continue;
+        }
+        // A marker between the backslash and its character would end up escaped instead. ~keep
+        if ch == '\\'
+            && chars.peek().is_some_and(|&(next_offset, next)| {
+                next.is_ascii_punctuation() && pending.peek().is_none_or(|marker| marker.0 != next_offset)
+            })
+        {
+            escaped = true;
+        } else if matches!(ch, '^' | '~' | '\\')
+            // A literal `-}` or `{-` would close or open a strikethrough. ~keep
+            || (ch == '-' && chars.peek().is_some_and(|&(_, next)| next == '}'))
+            || (ch == '{' && chars.peek().is_some_and(|&(_, next)| next == '-'))
+        {
+            text.push('\\');
+        }
+        text.push(ch);
+    }
+    for &(.., marker) in pending {
+        text.push_str(marker);
+    }
+    text
+}
+
+/// The byte ranges of the backtick code spans in `text`, delimiters included. An unclosed run of
+/// backticks opens a code span to the end, as Djot reads it; a backslash-escaped backtick opens none.
+fn code_span_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let run = |from: usize| bytes[from..].iter().take_while(|byte| **byte == b'`').count();
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) {
+            index += 2;
+            continue;
+        }
+        if bytes[index] != b'`' {
+            index += 1;
+            continue;
+        }
+        let width = run(index);
+        let mut close = index + width;
+        let mut matched = None;
+        while close < bytes.len() {
+            if bytes[close] == b'`' {
+                let other = run(close);
+                if other == width {
+                    matched = Some(close + other);
+                    break;
+                }
+                close += other;
+            } else {
+                close += 1;
+            }
+        }
+        let end = matched.unwrap_or(bytes.len());
+        ranges.push(index..end);
+        index = end;
+    }
+    ranges
+}
+
 fn render_djot_annotated(text: &str, annotations: &[crate::types::document_structure::TextAnnotation]) -> String {
-    render_annotated_text_with_plain(
+    let inline = render_djot_inline(text, annotations);
+    match escape_block_prefix(&inline, false) {
+        Cow::Borrowed(_) => inline,
+        Cow::Owned(escaped) => escaped,
+    }
+}
+
+/// A source label as literal text: a `*%1*` numbering format is not emphasis.
+fn escape_djot_label(label: &str) -> String {
+    let mut escaped = String::with_capacity(label.len());
+    let mut dot_run = 0usize;
+    for ch in label.chars() {
+        // A line break would end the heading line.
+        let ch = if matches!(ch, '\r' | '\n') { ' ' } else { ch };
+        // Three literal dots read as an ellipsis, so every third dot of a run is escaped.
+        let dot = ch == '.';
+        dot_run = if dot { dot_run + 1 } else { 0 };
+        if matches!(ch, '\\' | '`' | '*' | '_' | '~' | '^' | '[' | ']' | '{' | '}' | '<') || (dot && dot_run == 3) {
+            escaped.push('\\');
+            dot_run = 0;
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Render the text of a title, heading or slide title. These sit after their `#` marks, so the
+/// block-start escape does not apply, but a leading `{` still opens an attribute. A leading
+/// `{-` or `{=` that the renderer wrote for a strikethrough or highlight is markup and stays. ~keep
+fn render_djot_heading_text(text: &str, annotations: &[crate::types::document_structure::TextAnnotation]) -> String {
+    let inline = render_djot_inline(text, annotations);
+    if !inline.trim_start().starts_with('{') || opens_with_mark(text, annotations) {
+        return inline;
+    }
+    let escaped = escape_block_prefix(&inline, false).into_owned();
+    // The block escape covers attribute runs. A brace that starts a mark still needs its own.
+    match escaped.find(|c: char| !c.is_whitespace()) {
+        Some(at) if escaped[at..].starts_with('{') => format!("{}\\{}", &escaped[..at], &escaped[at..]),
+        _ => escaped,
+    }
+}
+
+/// Whether the first non-blank output of the rendered line is a strikethrough or highlight mark.
+/// Text outside a mark loses its control characters and code opens with a backtick, so the probe's leading NUL
+/// can only be the one it writes before each mark. ~keep
+fn opens_with_mark(text: &str, annotations: &[crate::types::document_structure::TextAnnotation]) -> bool {
+    const MARK: char = '\0';
+    let probe = render_djot_inline_with(text, annotations, &|span, kind| {
+        let rendered = render_djot_span(span, kind);
+        if matches!(kind, AnnotationKind::Strikethrough | AnnotationKind::Highlight) {
+            format!("{MARK}{rendered}")
+        } else {
+            rendered
+        }
+    });
+    probe.trim_start().starts_with(MARK)
+}
+
+fn render_djot_inline(text: &str, annotations: &[crate::types::document_structure::TextAnnotation]) -> String {
+    render_djot_inline_with(text, annotations, &render_djot_span)
+}
+
+fn render_djot_inline_with(
+    text: &str,
+    annotations: &[crate::types::document_structure::TextAnnotation],
+    span_markup: &dyn Fn(&str, &AnnotationKind) -> String,
+) -> String {
+    render_nested_annotated_text(
         text,
         annotations,
-        |span, kind| {
-            let normalized = normalize_inline_text(span);
-            match kind {
-                AnnotationKind::Bold => format!("*{}*", normalized),
-                AnnotationKind::Italic => format!("_{}_", normalized),
-                AnnotationKind::Code => format!("`{}`", span),
-                AnnotationKind::Strikethrough => format!("{{-{}-}}", normalized),
-                AnnotationKind::Underline => format!("[{}]{{.underline}}", normalized),
-                AnnotationKind::Subscript => format!("~{}~", normalized),
-                AnnotationKind::Superscript => format!("^{}^", normalized),
-                AnnotationKind::Highlight => format!("{{={}=}}", normalized),
-                AnnotationKind::Link { url, title } => {
-                    if let Some(t) = title {
-                        format!("[{}]({} \"{}\")", normalized, url, t)
-                    } else {
-                        format!("[{}]({})", normalized, url)
-                    }
-                }
-                AnnotationKind::Color { .. } | AnnotationKind::FontSize { .. } | AnnotationKind::Custom { .. } => {
-                    normalized.into_owned()
-                }
+        &|span, kind| {
+            if let Some((literal, display)) = annotated_math(span, kind) {
+                Some(render_djot_math(literal, display))
+            } else if matches!(kind, AnnotationKind::Code) {
+                Some(span_markup(span, kind))
+            } else {
+                None
             }
         },
-        // `render_annotated_text_with_plain` wants an owned `String` for the plain
-        // rendering, so the borrow `normalize_inline_text` can now return has to be
-        // materialised here rather than at every call site inside the closure above.
-        |text| normalize_inline_text(text).into_owned(),
+        &|span, kind| span_markup(span, kind),
+        &|span| normalize_inline_text(span).into_owned(),
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::document_structure::{AnnotationKind, ContentLayer, TextAnnotation};
-    use crate::types::internal_builder::InternalDocumentBuilder;
-
-    #[test]
-    fn test_render_djot_title() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_title("My Document", None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert_eq!(out, "# My Document\n");
-    }
-
-    #[test]
-    fn test_render_djot_heading_levels() {
-        for level in 1u8..=6 {
-            let mut b = InternalDocumentBuilder::new("test");
-            b.push_heading(level, "Heading", None, None);
-            let doc = b.build();
-            let out = render_djot(&doc);
-            let hashes = "#".repeat(level as usize);
-            assert!(
-                out.starts_with(&format!("{} Heading", hashes)),
-                "level {}: got {}",
-                level,
-                out
-            );
+fn render_djot_span(span: &str, kind: &AnnotationKind) -> String {
+    match kind {
+        AnnotationKind::Bold => format!("*{span}*"),
+        AnnotationKind::Italic => format!("_{span}_"),
+        AnnotationKind::Code => format!("`{span}`"),
+        AnnotationKind::Strikethrough => format!("{{-{span}-}}"),
+        AnnotationKind::Underline => format!("[{span}]{{.underline}}"),
+        AnnotationKind::Subscript => format!("~{span}~"),
+        AnnotationKind::Superscript => format!("^{span}^"),
+        AnnotationKind::Highlight => format!("{{={span}=}}"),
+        AnnotationKind::Link { url, .. } if safe_link_url(url).is_none() => span.to_string(),
+        AnnotationKind::Link { url, title } => {
+            if let Some(title) = title {
+                format!("[{span}]({url} \"{title}\")")
+            } else {
+                format!("[{span}]({url})")
+            }
         }
-    }
-
-    #[test]
-    fn test_render_djot_paragraph() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("Hello world.", vec![], None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert_eq!(out, "Hello world.\n");
-    }
-
-    #[test]
-    fn test_render_djot_unordered_list() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_list(false);
-        b.push_list_item("Alpha", false, vec![], None, None);
-        b.push_list_item("Beta", false, vec![], None, None);
-        b.end_list();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("- Alpha\n"), "got: {}", out);
-        assert!(out.contains("- Beta\n"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_ordered_list() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_list(true);
-        b.push_list_item("First", true, vec![], None, None);
-        b.push_list_item("Second", true, vec![], None, None);
-        b.end_list();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("1. First\n"), "got: {}", out);
-        assert!(out.contains("2. Second\n"), "got: {}", out);
-    }
-
-    /// #### FAILS against unfixed code
-    /// `InternalElement::set_list_item_source_label` does not exist on unfixed
-    /// code, so this does not compile without the fix. Once compiled, it proves
-    /// two things: a captured literal source label (here "B.") is written out
-    /// verbatim instead of the synthesized "1.", and a *sibling* item with no
-    /// label of its own still gets the ordinal it would have held either way
-    /// (2, not 1) -- `next_list_number` is called for every ordered item,
-    /// labeled or not, precisely so this doesn't happen.
-    #[cfg(feature = "pdf")]
-    #[test]
-    fn test_render_djot_ordered_list_with_a_literal_source_label() {
-        use crate::types::internal::{ElementKind, InternalElement};
-
-        let mut doc = InternalDocument::new("pdf");
-        doc.push_element(InternalElement::text(ElementKind::ListStart { ordered: true }, "", 0));
-        let mut labeled = InternalElement::text(ElementKind::ListItem { ordered: true }, "General Provisions.", 1);
-        labeled.set_list_item_source_label("B.");
-        doc.push_element(labeled);
-        doc.push_element(InternalElement::text(
-            ElementKind::ListItem { ordered: true },
-            "Second item",
-            1,
-        ));
-        doc.push_element(InternalElement::text(ElementKind::ListEnd, "", 0));
-
-        let out = render_djot(&doc);
-        assert!(out.contains("- B. General Provisions.\n"), "got: {out}");
-        assert!(out.contains("2. Second item\n"), "got: {out}");
-    }
-
-    #[test]
-    fn test_render_djot_nested_list() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_list(false);
-        b.push_list_item("Outer", false, vec![], None, None);
-        b.push_list(false);
-        b.push_list_item("Inner", false, vec![], None, None);
-        b.end_list();
-        b.end_list();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("- Outer\n"), "got: {}", out);
-        assert!(out.contains("  - Inner\n"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_code_block_with_language() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_code("print('hi')", Some("python"), None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("```python\n"), "got: {}", out);
-        assert!(out.contains("print('hi')"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_formula() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_formula("x^2 + y^2 = z^2", None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("$$\n"), "got: {}", out);
-        assert!(out.contains("x^2 + y^2 = z^2"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_table() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let cells = vec![
-            vec!["Col1".to_string(), "Col2".to_string()],
-            vec!["A".to_string(), "B".to_string()],
-        ];
-        b.push_table_from_cells(&cells, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("| Col1 | Col2 |"), "got: {}", out);
-        assert!(out.contains("| A | B |"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_image() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let image = crate::types::ExtractedImage {
-            data: bytes::Bytes::new(),
-            format: std::borrow::Cow::Borrowed("png"),
-            image_index: 0,
-            page_number: None,
-            width: None,
-            height: None,
-            colorspace: None,
-            bits_per_component: None,
-            is_mask: false,
-            description: Some("A diagram".to_string()),
-            ocr_result: None,
-            bounding_box: None,
-            source_path: None,
-            image_kind: None,
-            kind_confidence: None,
-            cluster_id: None,
-            caption: None,
-            qr_codes: None,
-            data_base64: None,
-        };
-        b.push_image(Some("A diagram"), image, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("![A diagram]()"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_page_break() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_page_break();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(!out.contains("---"), "PageBreak should not render as ---, got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_slide() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_slide(1, Some("Slide Title"), None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("---"), "got: {}", out);
-        assert!(out.contains("## Slide Title"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_definition_term_and_description() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_definition_term("Term", None);
-        b.push_definition_description("The definition", None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("Term\n"), "got: {}", out);
-        assert!(out.contains(": The definition"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_admonition_with_title() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_admonition("warning", Some("Careful!"), None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("::: warning"), "got: {}", out);
-        assert!(out.contains("**Careful!**"), "got: {}", out);
-        assert!(out.contains(":::"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_admonition_without_title() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_admonition("note", None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("::: note"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_raw_block() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_raw_block("tex", "\\LaTeX{}", None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("\\LaTeX{}"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_metadata_block() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let entries = vec![("Author".to_string(), "Bob".to_string())];
-        b.push_metadata_block(&entries, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("*Author*: Bob"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_empty_document() {
-        let b = InternalDocumentBuilder::new("test");
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert_eq!(out, "");
-    }
-
-    #[test]
-    fn test_render_djot_bold_annotation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 5,
-            kind: AnnotationKind::Bold,
-        }];
-        b.push_paragraph("Hello world", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("*Hello* world"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_italic_annotation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 5,
-            kind: AnnotationKind::Italic,
-        }];
-        b.push_paragraph("Hello world", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("_Hello_ world"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_code_annotation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 4,
-            kind: AnnotationKind::Code,
-        }];
-        b.push_paragraph("code rest", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("`code`"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_link_annotation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 4,
-            kind: AnnotationKind::Link {
-                url: "https://example.com".to_string(),
-                title: None,
-            },
-        }];
-        b.push_paragraph("link text", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("[link](https://example.com)"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_strikethrough_annotation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 3,
-            kind: AnnotationKind::Strikethrough,
-        }];
-        b.push_paragraph("old new", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("{-old-}"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_underline_annotation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 4,
-            kind: AnnotationKind::Underline,
-        }];
-        b.push_paragraph("text rest", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("[text]{.underline}"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_multiple_non_overlapping_annotations() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![
-            TextAnnotation {
-                start: 0,
-                end: 5,
-                kind: AnnotationKind::Bold,
-            },
-            TextAnnotation {
-                start: 6,
-                end: 11,
-                kind: AnnotationKind::Italic,
-            },
-        ];
-        b.push_paragraph("Hello world", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("*Hello*"), "got: {}", out);
-        assert!(out.contains("_world_"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_overlapping_annotations_inner_skipped() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![
-            TextAnnotation {
-                start: 0,
-                end: 11,
-                kind: AnnotationKind::Bold,
-            },
-            TextAnnotation {
-                start: 6,
-                end: 11,
-                kind: AnnotationKind::Italic,
-            },
-        ];
-        b.push_paragraph("Hello world", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("*Hello world*"), "got: {}", out);
-        assert!(!out.contains("_world_"), "overlapping should be skipped, got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_blockquote() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_quote_start();
-        b.push_paragraph("Quoted.", vec![], None, None);
-        b.push_quote_end();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("> Quoted."), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_nested_blockquote() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_quote_start();
-        b.push_quote_start();
-        b.push_paragraph("Deep.", vec![], None, None);
-        b.push_quote_end();
-        b.push_quote_end();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("> > Deep."), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_list_inside_blockquote() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_quote_start();
-        b.push_list(false);
-        b.push_list_item("Item in quote", false, vec![], None, None);
-        b.end_list();
-        b.push_quote_end();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("> - Item in quote"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_footnote() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("See note", vec![], None, None);
-        b.push_footnote_ref("1", "fn1", None);
-        let def = b.push_footnote_definition("A note.", "fn1", None);
-        b.set_layer(def, ContentLayer::Footnote);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("[^1]"), "got: {}", out);
-        assert!(out.contains("[^1]: A note."), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_multiple_footnotes() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_footnote_ref("a", "fn1", None);
-        b.push_footnote_ref("b", "fn2", None);
-        let d1 = b.push_footnote_definition("Note 1.", "fn1", None);
-        let d2 = b.push_footnote_definition("Note 2.", "fn2", None);
-        b.set_layer(d1, ContentLayer::Footnote);
-        b.set_layer(d2, ContentLayer::Footnote);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("[^1]"), "got: {}", out);
-        assert!(out.contains("[^2]"), "got: {}", out);
-        assert!(out.contains("[^1]: Note 1."), "got: {}", out);
-        assert!(out.contains("[^2]: Note 2."), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_citation() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_citation("Doe 2023", "doe2023", None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("[^doe2023]: Doe 2023"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_normalizes_multiple_spaces() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("Hello   world  foo", vec![], None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("Hello world foo"),
-            "multiple spaces should collapse, got: {}",
-            out
-        );
-    }
-
-    #[test]
-    fn test_render_djot_normalizes_newlines_to_spaces() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("Hello\nworld\nfoo", vec![], None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("Hello world foo"),
-            "newlines should become spaces, got: {}",
-            out
-        );
-    }
-
-    #[test]
-    fn test_render_djot_strips_control_characters() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("Hello\x02world", vec![], None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("Helloworld"),
-            "control chars should be stripped, got: {}",
-            out
-        );
-        assert!(!out.contains('\x02'), "STX should be removed, got: {}", out);
-    }
-
-    #[test]
-    fn test_render_djot_normalizes_heading_text() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_heading(2, "Hello   world", None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("## Hello world"),
-            "heading text should be normalized, got: {}",
-            out
-        );
-    }
-
-    #[test]
-    fn test_render_djot_normalizes_list_item_text() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_list(false);
-        b.push_list_item("Hello   world", false, vec![], None, None);
-        b.end_list();
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("- Hello world"),
-            "list item text should be normalized, got: {}",
-            out
-        );
-    }
-
-    #[test]
-    fn test_render_djot_normalizes_annotated_text() {
-        let mut b = InternalDocumentBuilder::new("test");
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 13,
-            kind: AnnotationKind::Bold,
-        }];
-        b.push_paragraph("Hello   world rest", ann, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("*Hello world*"),
-            "annotated text should be normalized, got: {}",
-            out
-        );
-    }
-
-    #[test]
-    fn test_render_djot_code_block_no_language() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_code("x = 1", None, None, None);
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            out.contains("```\n"),
-            "no-lang code block should have bare fence, got: {}",
-            out
-        );
-    }
-
-    #[test]
-    fn test_djot_markdown_heading_parity() {
-        use crate::rendering::render_markdown;
-
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_heading(1, "Title", None, None);
-        b.push_heading(2, "Section", None, None);
-        b.push_heading(3, "Subsection", None, None);
-        let doc = b.build();
-
-        let djot_out = render_djot(&doc);
-        let md_out = render_markdown(&doc);
-
-        assert!(djot_out.contains("# Title"), "djot heading 1, got: {}", djot_out);
-        assert!(md_out.contains("# Title"), "md heading 1, got: {}", md_out);
-        assert!(djot_out.contains("## Section"), "djot heading 2, got: {}", djot_out);
-        assert!(md_out.contains("## Section"), "md heading 2, got: {}", md_out);
-        assert!(djot_out.contains("### Subsection"), "djot heading 3, got: {}", djot_out);
-        assert!(md_out.contains("### Subsection"), "md heading 3, got: {}", md_out);
-    }
-
-    #[test]
-    fn test_djot_markdown_table_content_parity() {
-        use crate::rendering::render_markdown;
-
-        let mut b = InternalDocumentBuilder::new("test");
-        let cells = vec![
-            vec!["Name".to_string(), "Value".to_string()],
-            vec!["Alpha".to_string(), "100".to_string()],
-            vec!["Beta".to_string(), "200".to_string()],
-        ];
-        b.push_table_from_cells(&cells, None, None);
-        let doc = b.build();
-
-        let djot_out = render_djot(&doc);
-        let md_out = render_markdown(&doc);
-
-        for cell in &["Name", "Value", "Alpha", "100", "Beta", "200"] {
-            assert!(
-                djot_out.contains(cell),
-                "djot missing cell '{}', got: {}",
-                cell,
-                djot_out
-            );
-            assert!(md_out.contains(cell), "md missing cell '{}', got: {}", cell, md_out);
+        AnnotationKind::Color { .. } | AnnotationKind::FontSize { .. } | AnnotationKind::Custom { .. } => {
+            span.to_string()
         }
-    }
-
-    #[test]
-    fn test_djot_markdown_block_count_parity() {
-        use crate::rendering::render_markdown;
-
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_heading(1, "Title", None, None);
-        b.push_paragraph("First paragraph.", vec![], None, None);
-        b.push_paragraph("Second paragraph.", vec![], None, None);
-        b.push_list(false);
-        b.push_list_item("Item A", false, vec![], None, None);
-        b.push_list_item("Item B", false, vec![], None, None);
-        b.end_list();
-        b.push_code("x = 1", Some("python"), None, None);
-        let doc = b.build();
-
-        let djot_out = render_djot(&doc);
-        let md_out = render_markdown(&doc);
-
-        let djot_blocks: Vec<&str> = djot_out.lines().filter(|l| !l.trim().is_empty()).collect();
-        let md_blocks: Vec<&str> = md_out.lines().filter(|l| !l.trim().is_empty()).collect();
-
-        assert!(
-            djot_blocks.len() >= md_blocks.len() - 1,
-            "djot block count ({}) should be close to markdown ({})\ndjot:\n{}\nmd:\n{}",
-            djot_blocks.len(),
-            md_blocks.len(),
-            djot_out,
-            md_out,
-        );
-
-        for text in &[
-            "Title",
-            "First paragraph",
-            "Second paragraph",
-            "Item A",
-            "Item B",
-            "x = 1",
-        ] {
-            assert!(djot_out.contains(text), "djot missing '{}', got: {}", text, djot_out);
-            assert!(md_out.contains(text), "md missing '{}', got: {}", text, md_out);
-        }
-    }
-
-    /// Regression #914: render_djot must not emit image markup for orphaned
-    /// `ElementKind::Image` elements — i.e. when `doc.images` is empty.
-    #[test]
-    fn test_image_out_of_bounds_index_dropped() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("Only text.", vec![], None, None);
-        b.push_element(crate::types::internal::InternalElement::text(
-            ElementKind::Image { image_index: 99 },
-            "",
-            0,
-        ));
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(
-            !out.contains("image_99"),
-            "out-of-bounds image must be dropped; got: {}",
-            out
-        );
-        assert!(out.contains("Only text."), "paragraph must still render; got: {}", out);
-    }
-
-    #[test]
-    fn test_image_out_of_bounds_index_with_desc_renders() {
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_element(crate::types::internal::InternalElement::text(
-            ElementKind::Image { image_index: 99 },
-            "Missing image",
-            0,
-        ));
-        let doc = b.build();
-        let out = render_djot(&doc);
-        assert!(out.contains("![Missing image]()"), "got: {}", out);
     }
 }
+
+fn render_djot_math(literal: &str, display: bool) -> String {
+    let width = literal
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let fence = "`".repeat(width);
+    let before = if literal.starts_with('`') { " " } else { "" };
+    let after = if literal.ends_with('`') { " " } else { "" };
+    let dollar = if display { "$$" } else { "$" };
+    format!("{dollar}{fence}{before}{literal}{after}{fence}")
+}
+
+/// The same private body supplies the canonical plain text when we discard Djot rendering.
+pub(crate) fn has_djot_plain_body(doc: &InternalDocument) -> bool {
+    use crate::types::internal::MARKDOWN_PLAIN_TEXT_ATTRIBUTE;
+    doc.annotations.as_ref().is_none_or(Vec::is_empty)
+        && doc.elements.len() <= crate::extractors::security::SecurityLimits::default().max_iterations
+        && doc.elements.iter().all(|element| {
+            !is_body_element(element)
+                || (matches!(
+                    element.kind,
+                    ElementKind::Title
+                        | ElementKind::Heading { .. }
+                        | ElementKind::Paragraph
+                        | ElementKind::ListStart { .. }
+                        | ElementKind::ListItem { .. }
+                        | ElementKind::ListEnd
+                        | ElementKind::QuoteStart
+                        | ElementKind::QuoteEnd
+                        | ElementKind::GroupStart
+                        | ElementKind::GroupEnd
+                        | ElementKind::PageBreak
+                ) && element
+                    .attributes
+                    .as_ref()
+                    .is_none_or(|attributes| !attributes.contains_key(MARKDOWN_PLAIN_TEXT_ATTRIBUTE)))
+        })
+}
+
+#[cfg(test)]
+mod tests;

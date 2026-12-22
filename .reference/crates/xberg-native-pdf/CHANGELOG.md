@@ -12,6 +12,28 @@ and in the upstream project itself.
 
 ## [Unreleased]
 
+### Added
+
+- **(pdf): `PdfDocument::extract_spans_shared` and `PdfDocument::get_page_content_shared` return a page's spans and decoded content stream as shared `Arc`s.**
+  They hand out the cached allocation; `extract_spans` and `get_page_content_data` still return copies.
+
+- **(pdf): White text over unpainted page area can be kept, and its drop is counted.**
+  `PdfDocument::set_keep_white_text(true)` keeps white text that sits on no painted content in spans and characters;
+  `PdfDocument::dropped_white_text_spans()` returns `(page index, span count)` for each page that dropped some.
+- **(pdf): `Color::is_white()` tells whether every channel of a colour reaches the white-paint threshold.**
+  The text reader and the painted-region check use the same threshold.
+
+### Removed
+
+- **(pdf): `PdfDocument::apply_intelligent_text_processing` and `converters::TextPostProcessor` are removed.**
+  Extraction never called them. The typographic-space normalisation that span post-processing uses stays internal.
+
+### Changed
+
+- **(pdf): Native font metrics retain their 16-bit glyph-count API with the updated font parser.**
+  `TrueTypeFont::num_glyphs()` caps larger upstream counts at 65,535; width-table work stays bounded to that range.
+  Font ascenders and descenders use normalized above/below-baseline signs.
+
 ## [1.0.1] - 2026-08-20
 
 Vendoring-preparation release. Everything here is in service of moving this crate into the

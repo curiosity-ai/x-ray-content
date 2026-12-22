@@ -3,14 +3,14 @@ title: "Kubernetes Deployment"
 description: "Deploy the Xberg extraction server on Kubernetes with the official Helm chart."
 ---
 
-Deploy the Xberg REST API server (`xberg serve`) on Kubernetes with the official Helm chart. The chart is a single-service deployment — one stateless workload plus an optional cache, ingress, and autoscaler. For a distributed, governed platform with team support, see [Xberg Enterprise](https://xberg.io).
+Deploy the Xberg REST API server (`xberg serve`) on Kubernetes with the official Helm chart. The chart is a single-service deployment — one stateless workload plus an optional cache, ingress, and autoscaler. For a distributed, governed platform with team support, see [Xberg Enterprise](https://pro.xberg.io/start/pro-helm/).
 
 ## Install
 
 The chart is published as an OCI artifact to GitHub Container Registry:
 
 ```bash title="Terminal"
-helm install xberg oci://ghcr.io/xberg-io/charts/xberg --version 1.0.14
+helm install xberg oci://ghcr.io/xberg-io/charts/xberg --version 1.2.5
 ```
 
 This runs the full image (`ghcr.io/xberg-io/xberg`) in API-server mode on port 8000, exposed through a ClusterIP `Service` on port 80.
@@ -23,7 +23,7 @@ Every published chart is signed with [cosign](https://docs.sigstore.dev/) using 
 
 ```bash title="Terminal"
 cosign verify \
-  ghcr.io/xberg-io/charts/xberg:1.0.14 \
+  ghcr.io/xberg-io/charts/xberg:1.2.5 \
   --certificate-identity-regexp '^https://github.com/xberg-io/xberg/.github/workflows/publish-helm.yaml@.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -74,22 +74,39 @@ autoscaling:
 
 ```bash title="Terminal"
 helm install xberg oci://ghcr.io/xberg-io/charts/xberg \
-  --version 1.0.14 \
+  --version 1.2.5 \
   -f values.yaml
 ```
 
+## Tesseract models
+
+The chart runs OCR with `tessdata_fast` by default. Set `ocr.tesseractModelSet: best` for `tessdata_best`, which is more accurate but several times slower and needs more memory per OCR request:
+
+```yaml title="values.yaml"
+ocr:
+  tesseractModelSet: best
+  # image: run the -best image tag, which ships the models ("" -> <appVersion>-best,
+  # latest -> latest-best, core -> core-best). download: keep the tag and download each
+  # model into the cache volume on first use.
+  tesseractModelSource: image
+```
+
+`xberg.tessdataPrefix` (empty by default) sets `TESSDATA_PREFIX`, which is used as given for every model set; the chart refuses to render it together with `best`.
+
 ## Cache and replicas
 
-Embedding and OCR models range from ~90 MB to 1.2 GB and are re-downloaded on every pod restart without a cache. The chart enables a `ReadWriteOnce` PVC (`cache.enabled: true`) mounted at `/app/.xberg` (with `HF_HOME` under it) to persist them.
+Embedding and OCR models range from ~90 MB to 1.2 GB and, apart from those the image ships, are re-downloaded on every pod restart without a cache. The chart enables a `ReadWriteOnce` PVC (`cache.enabled: true`) mounted at `/app/.xberg` (with `HF_HOME` under it) to persist them.
+
+The full image keeps its pre-downloaded PaddleOCR and default layout models, and its Tesseract language data (`tessdata_fast`), in the read-only store `/usr/share/xberg/models` (`XBERG_MODEL_PATH`), which the cache volume does not hide, so the pods on a node read one copy and no init container copies models into the cache volume. `/app/.xberg` only holds the writable cache.
 
 :::caution
-A `ReadWriteOnce` volume can only attach to one node, so the chart defaults to `replicaCount: 1` with a `Recreate` strategy. To run multiple replicas, either switch the cache to `ReadWriteMany` storage or set `cache.enabled: false` (each pod then re-downloads models into an ephemeral volume).
+A `ReadWriteOnce` volume can only attach to one node, so the chart defaults to `replicaCount: 1` with a `Recreate` strategy. To run multiple replicas, either switch the cache to `ReadWriteMany` storage or set `cache.enabled: false` (each pod then downloads the models the image does not ship into an ephemeral volume).
 :::
 
 ## Upgrade and uninstall
 
 ```bash title="Terminal"
-helm upgrade xberg oci://ghcr.io/xberg-io/charts/xberg --version 1.0.14 -f values.yaml
+helm upgrade xberg oci://ghcr.io/xberg-io/charts/xberg --version 1.2.5 -f values.yaml
 helm uninstall xberg
 ```
 

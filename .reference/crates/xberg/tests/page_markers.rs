@@ -135,6 +135,7 @@ fn test_markers_and_extract_pages_together() {
             insert_page_markers: true,
             extract_pages: true,
             marker_format: "--- PAGE {page_num} ---".to_string(),
+            keep_native_content: false,
         }),
         ..Default::default()
     };
@@ -443,7 +444,7 @@ fn test_page_markers_not_escaped_in_ocr_markdown_output() {
             language: vec!["eng".to_string()],
             ..Default::default()
         }),
-        force_ocr: true,
+        ocr_mode: xberg::OcrMode::Force,
         pages: Some(PageConfig {
             insert_page_markers: true,
             ..Default::default()

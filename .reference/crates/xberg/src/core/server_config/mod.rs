@@ -9,7 +9,7 @@
 //! - **Multi-format support**: Load configuration from TOML, YAML, or JSON files
 //! - **Environment overrides**: All settings can be overridden via environment variables
 //! - **Sensible defaults**: All fields have reasonable defaults matching current behavior
-//! - **Flexible CORS**: Support for all origins (default) or specific origin lists
+//! - **Deny-by-default CORS**: no cross-origin access unless origins are listed (`*` allows all)
 //!
 //! # Example
 //!
@@ -53,6 +53,14 @@ const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 104_857_600;
 /// Default maximum multipart field size: 100 MB
 const DEFAULT_MAX_MULTIPART_FIELD_BYTES: usize = 104_857_600;
 
+/// Default fallback timeout, in seconds, for `POST /extract-async` jobs: 600 (10 minutes).
+///
+/// Matches `ExtractionConfig::default_extraction_timeout()` so a request that omits
+/// `extraction_timeout_secs` and one that sends it as an explicit `null` time out after the
+/// same duration, rather than the previous mismatch (600s via the serde default vs. a
+/// hardcoded 300s fallback here).
+const DEFAULT_JOB_TIMEOUT_SECS: u64 = 600;
+
 /// API server configuration.
 ///
 /// This struct holds all configuration options for the Xberg API server,
@@ -62,9 +70,10 @@ const DEFAULT_MAX_MULTIPART_FIELD_BYTES: usize = 104_857_600;
 ///
 /// - `host`: "127.0.0.1" (localhost only)
 /// - `port`: 8000
-/// - `cors_origins`: empty vector (allows all origins)
+/// - `cors_origins`: empty vector (denies cross-origin requests)
 /// - `max_request_body_bytes`: 104_857_600 (100 MB)
 /// - `max_multipart_field_bytes`: 104_857_600 (100 MB)
+/// - `job_timeout_secs`: 600 (10 minutes)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -76,11 +85,10 @@ pub struct ServerConfig {
     #[serde(default = "default_port")]
     pub port: u16,
 
-    /// CORS allowed origins. Empty vector means allow all origins.
+    /// CORS allowed origins. Empty vector means no cross-origin access.
     ///
-    /// If this is an empty vector, the server will accept requests from any origin.
-    /// If populated with specific origins (e.g., `"https://example.com"`), only
-    /// those origins will be allowed.
+    /// Populate with specific origins (e.g., `"https://example.com"`) to allow only
+    /// those origins. The entry `"*"` allows every origin.
     #[serde(default)]
     pub cors_origins: Vec<String>,
 
@@ -91,6 +99,16 @@ pub struct ServerConfig {
     /// Maximum size of multipart fields in bytes (default: 100 MB)
     #[serde(default = "default_max_multipart_field_bytes")]
     pub max_multipart_field_bytes: usize,
+
+    /// Fallback timeout, in seconds, for `POST /extract-async` jobs whose request does not
+    /// pin down `extraction_timeout_secs` (default: 600, 10 minutes).
+    ///
+    /// A per-request `extraction_timeout_secs: Some(n)` always overrides this value. An
+    /// explicit `extraction_timeout_secs: null` deliberately does NOT mean "run unbounded" —
+    /// it still falls back to this server-configured cap, because an unbounded job on a
+    /// shared server is a denial-of-service risk.
+    #[serde(default = "default_job_timeout_secs")]
+    pub job_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -101,6 +119,7 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             max_request_body_bytes: default_max_request_body_bytes(),
             max_multipart_field_bytes: default_max_multipart_field_bytes(),
+            job_timeout_secs: default_job_timeout_secs(),
         }
     }
 }
@@ -119,6 +138,10 @@ fn default_max_request_body_bytes() -> usize {
 
 fn default_max_multipart_field_bytes() -> usize {
     DEFAULT_MAX_MULTIPART_FIELD_BYTES
+}
+
+fn default_job_timeout_secs() -> u64 {
+    DEFAULT_JOB_TIMEOUT_SECS
 }
 
 impl ServerConfig {
@@ -158,8 +181,8 @@ impl ServerConfig {
 
     /// Check if CORS allows all origins.
     ///
-    /// Returns `true` if the `cors_origins` vector is empty, meaning all origins
-    /// are allowed. Returns `false` if specific origins are configured.
+    /// Returns `true` only when `cors_origins` contains the wildcard `"*"`. An empty
+    /// list denies cross-origin requests.
     ///
     /// # Example
     ///
@@ -167,19 +190,19 @@ impl ServerConfig {
     /// use xberg::core::ServerConfig;
     ///
     /// let mut config = ServerConfig::default();
-    /// assert!(config.cors_allows_all());
-    ///
-    /// config.cors_origins.push("https://example.com".to_string());
     /// assert!(!config.cors_allows_all());
+    ///
+    /// config.cors_origins.push("*".to_string());
+    /// assert!(config.cors_allows_all());
     /// ```
     pub fn cors_allows_all(&self) -> bool {
-        self.cors_origins.is_empty()
+        self.cors_origins.iter().any(|origin| origin.trim() == "*")
     }
 
     /// Check if a given origin is allowed by CORS configuration.
     ///
     /// Returns `true` if:
-    /// - CORS allows all origins (empty origins list), or
+    /// - CORS allows all origins (the list contains `"*"`), or
     /// - The given origin is in the allowed origins list
     ///
     /// # Arguments
@@ -192,14 +215,14 @@ impl ServerConfig {
     /// use xberg::core::ServerConfig;
     ///
     /// let mut config = ServerConfig::default();
-    /// assert!(config.is_origin_allowed("https://example.com"));
+    /// assert!(!config.is_origin_allowed("https://example.com"));
     ///
     /// config.cors_origins.push("https://allowed.com".to_string());
     /// assert!(config.is_origin_allowed("https://allowed.com"));
     /// assert!(!config.is_origin_allowed("https://denied.com"));
     /// ```
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
-        self.cors_origins.is_empty() || self.cors_origins.contains(&origin.to_string())
+        self.cors_allows_all() || self.cors_origins.iter().any(|allowed| allowed == origin)
     }
 
     /// Get maximum request body size in megabytes (rounded up).
@@ -239,10 +262,11 @@ impl ServerConfig {
     /// - `XBERG_CORS_ORIGINS` - Comma-separated list of allowed origins
     /// - `XBERG_MAX_REQUEST_BODY_BYTES` - Max request body size in bytes
     /// - `XBERG_MAX_MULTIPART_FIELD_BYTES` - Max multipart field size in bytes
+    /// - `XBERG_JOB_TIMEOUT_SECS` - Async job fallback timeout in seconds
     ///
     /// The resulting configuration is validated with [`Self::validate`] before it is returned,
-    /// so an override that supplies a malformed host, port, CORS origin or upload limit is
-    /// rejected here rather than when the server binds.
+    /// so an override that supplies a malformed host, port, CORS origin, upload limit or job
+    /// timeout is rejected here rather than when the server binds.
     ///
     /// # Errors
     ///
@@ -250,6 +274,7 @@ impl ServerConfig {
     /// - `XBERG_PORT` cannot be parsed as u16
     /// - `XBERG_MAX_REQUEST_BODY_BYTES` cannot be parsed as usize
     /// - `XBERG_MAX_MULTIPART_FIELD_BYTES` cannot be parsed as usize
+    /// - `XBERG_JOB_TIMEOUT_SECS` cannot be parsed as u64
     /// - the overridden configuration fails [`Self::validate`]
     ///
     /// # Example
@@ -279,7 +304,28 @@ impl ServerConfig {
             &mut self.cors_origins,
             &mut self.max_request_body_bytes,
             &mut self.max_multipart_field_bytes,
+            &mut self.job_timeout_secs,
         )?;
+
+        self.validate()?;
+
+        Ok(())
+    }
+
+    /// Apply only the environment overrides that an entrypoint with an explicit bind address
+    /// and size limits still honours: `XBERG_CORS_ORIGINS` and `XBERG_JOB_TIMEOUT_SECS`.
+    ///
+    /// [`Self::apply_env_overrides`] also parses `XBERG_HOST`, `XBERG_PORT` and the two upload
+    /// limit variables. An entrypoint that takes those as arguments must not fail on a malformed
+    /// value it then discards, so it calls this instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns `XbergError::Validation` if `XBERG_JOB_TIMEOUT_SECS` cannot be parsed as u64, or
+    /// if the resulting configuration fails [`Self::validate`].
+    pub(crate) fn apply_cors_and_job_timeout_env_overrides(&mut self) -> Result<()> {
+        env::apply_cors_origins_env(&mut self.cors_origins);
+        env::apply_job_timeout_secs_env(&mut self.job_timeout_secs)?;
 
         self.validate()?;
 

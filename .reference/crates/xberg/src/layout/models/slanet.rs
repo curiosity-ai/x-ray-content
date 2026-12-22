@@ -16,6 +16,7 @@
 //! Index 1-48: HTML structure tokens from table_structure_dict_ch.txt
 //! Index 49: "eos" (end of sequence)
 
+use crate::fork_safety::PidSession;
 use image::RgbImage;
 use ndarray::Array4;
 use ort::{inputs, session::Session, value::Tensor};
@@ -137,11 +138,27 @@ pub struct SlanetResult {
 /// Wraps an ORT session for SLANeXT ONNX model and provides preprocessing,
 /// inference, and post-processing in a single `recognize` call.
 pub struct SlanetModel {
-    session: Session,
+    session: SlanetSession,
     input_name: String,
 }
 
+enum SlanetSession {
+    Ort(PidSession),
+    #[cfg(test)]
+    Stub,
+}
+
 impl SlanetModel {
+    /// A model that loads but recognizes no cells, so pipeline tests can exercise a loaded
+    /// SLANeXT model without a model file.
+    #[cfg(test)]
+    pub(crate) fn stub() -> Self {
+        Self {
+            session: SlanetSession::Stub,
+            input_name: "x".to_string(),
+        }
+    }
+
     /// Load a SLANeXT ONNX model from a file path.
     pub(crate) fn from_file(
         path: &str,
@@ -163,20 +180,21 @@ impl SlanetModel {
             }
         };
         let input_name = session.inputs()[0].name().to_string();
-        Ok(Self { session, input_name })
+        Ok(Self {
+            session: SlanetSession::Ort(session),
+            input_name,
+        })
     }
 
     /// Build a CPU-only ORT session (no CoreML/CUDA).
-    fn build_cpu_session(path: &str, thread_budget: usize) -> Result<Session, LayoutError> {
+    fn build_cpu_session(path: &str, thread_budget: usize) -> Result<PidSession, LayoutError> {
         use ort::session::builder::GraphOptimizationLevel;
-        let mut builder = Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::All)
-            .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?
-            .with_intra_threads(thread_budget)
-            .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?
-            .with_inter_threads(1)
-            .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?;
-        Ok(builder.commit_from_file(path)?)
+        let builder =
+            Session::builder(crate::ort_discovery::ort_environment().map_err(LayoutError::from_ort_session)?)?
+                .with_optimization_level(GraphOptimizationLevel::All)
+                .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?;
+        let mut builder = crate::ort_discovery::with_session_threads(builder, thread_budget)?;
+        Ok(PidSession::new(builder.commit_from_file(path)?))
     }
 
     /// Recognize table structure from a cropped table image.
@@ -193,7 +211,7 @@ impl SlanetModel {
             "SLANeXT: starting recognition"
         );
 
-        let preprocess_start = std::time::Instant::now();
+        let preprocess_start = web_time::Instant::now();
         let input_tensor = preprocess_slanet(table_img);
         let preprocess_ms = preprocess_start.elapsed().as_secs_f64() * 1000.0;
         let tensor = Tensor::from_array(input_tensor)?;
@@ -203,10 +221,22 @@ impl SlanetModel {
             "SLANeXT: preprocessing complete"
         );
 
-        let inference_start = std::time::Instant::now();
-        let outputs = self.session.run(inputs![
-            self.input_name.as_str() => tensor
-        ])?;
+        let inference_start = web_time::Instant::now();
+        let outputs = match &mut self.session {
+            SlanetSession::Ort(session) => session.run(inputs![
+                self.input_name.as_str() => tensor
+            ])?,
+            #[cfg(test)]
+            SlanetSession::Stub => {
+                return Ok(SlanetResult {
+                    cells: Vec::new(),
+                    num_rows: 0,
+                    num_cols: 0,
+                    confidence: 0.0,
+                    structure_tokens: Vec::new(),
+                });
+            }
+        };
         let inference_ms = inference_start.elapsed().as_secs_f64() * 1000.0;
 
         tracing::trace!(
@@ -434,7 +464,7 @@ fn preprocess_slanet(img: &RgbImage) -> Array4<f32> {
     let new_w = (orig_w as f32 * scale).round().max(1.0) as u32;
     let new_h = (orig_h as f32 * scale).round().max(1.0) as u32;
 
-    let resized = image::imageops::resize(img, new_w, new_h, image::imageops::FilterType::Triangle);
+    let resized = crate::image::resize::resize_rgb_triangle(img, new_w, new_h);
 
     let w = INPUT_SIZE as usize;
     let h = INPUT_SIZE as usize;

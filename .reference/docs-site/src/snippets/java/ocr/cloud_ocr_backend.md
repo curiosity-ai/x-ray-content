@@ -62,6 +62,19 @@ public class CloudOcrExample implements IOcrBackend {
         return List.of("en");
     }
 
+    // The cloud service offers the same languages whatever the extraction config asks for, so
+    // both config-aware methods delegate to the config-independent ones above. A backend whose
+    // language support depends on the config would read it here instead.
+    @Override
+    public List<String> supported_languages_for(OcrConfig config) throws Exception {
+        return supported_languages();
+    }
+
+    @Override
+    public boolean supports_language_for(OcrConfig config, String language) throws Exception {
+        return supports_language(language);
+    }
+
     @Override
     public boolean supports_table_detection() throws Exception {
         return false;
@@ -81,12 +94,12 @@ public class CloudOcrExample implements IOcrBackend {
     // raster, so declare the least-capable option for both descriptors.
     @Override
     public ConfidenceSemantics confidence_semantics() throws Exception {
-        return ConfidenceSemantics.Uncalibrated;
+        return ConfidenceSemantics.UNCALIBRATED;
     }
 
     @Override
     public PageOrientationHandling page_orientation_handling() throws Exception {
-        return PageOrientationHandling.RequiresUpright;
+        return PageOrientationHandling.REQUIRES_UPRIGHT;
     }
 
     @Override
@@ -106,7 +119,7 @@ public class CloudOcrExample implements IOcrBackend {
             // Note: Requires ExtractionConfig with OCR enabled
             var resultOutput = Xberg.extract(
                 io.xberg.ExtractInput.builder()
-                    .withKind(io.xberg.ExtractInputKind.Uri)
+                    .withKind(io.xberg.ExtractInputKind.URI)
                     .withUri("scanned.pdf")
                     .build(),
                 io.xberg.ExtractionConfig.builder().build()

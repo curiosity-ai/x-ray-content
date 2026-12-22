@@ -6,6 +6,27 @@
 //! items unchanged. ~keep
 
 use super::*;
+use smallvec::SmallVec;
+
+/// The share of a word space that a `Tm` gap must reach, past the run's own placement gap, to part
+/// two words. Measured on synthetic seams: a word a producer sets in pieces leaves a seam of up to
+/// 0.79 of Helvetica's space (0.22 em), and the words of a line placed one by one leave 0.98 to 1.03
+/// of it. 0.85 sits between them and clears the rounding of a placed coordinate. ~keep
+const TM_WORD_GAP_OF_SPACE: f32 = 0.85;
+
+/// The least gap, in word spaces, that ends a run, whatever its placement gap. Measured on synthetic
+/// glyph-placed words: words tracked at -0.05 em leave 0.82 of Helvetica's space and part, while a word
+/// gap near zero or below, as tighter tracking leaves, keeps letters drawn over each other in their run. ~keep
+const TM_LEAST_WORD_GAP_OF_SPACE: f32 = 0.8;
+
+/// The least word space of any face, in 1000ths of em: Helvetica's advance of the space glyph. A seam
+/// inside a word scales with the em and not with the space a face declares, which an embedded face
+/// can declare far narrower. ~keep
+const TM_WORD_SPACE_FLOOR: f32 = 278.0;
+
+/// A run of one letter is not ended by a gap under this many word spaces. A word placed glyph by
+/// glyph shows its first letter alone, and a lone letter has no placement gap to take off yet. ~keep
+const TM_LONE_LETTER_GAP_OF_SPACE: f32 = 1.5;
 
 impl<'doc> TextExtractor<'doc> {
     /// Advance text position for a string (used in TJ array processing).
@@ -49,20 +70,29 @@ impl<'doc> TextExtractor<'doc> {
                 }
                 w_sum
             } else if wmode == 0 {
-                // Type0/CID font, horizontal: use TextCharIter so that the byte-width
+                // Type0/CID font, horizontal: use `shown_codes` so that the byte-width
                 // (1 or 2) is determined by the font's encoding / ToUnicode CMap
                 // codespace, not hardcoded to 2. Per ISO 32000-1:2008 §9.7.6.2. ~keep
                 let mut w_sum = 0.0f32;
-                for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
+                for (code, nbytes) in shown_codes(text, Some(font)) {
+                    // GH #1631: `code` is a raw content-stream character
+                    // code, not a CID — it must go through `code_to_cid`
+                    // before it keys /W/DW/W2, or a non-Identity
+                    // predefined/embedded CMap gets the wrong width. The
+                    // Tw-eligibility check below stays on the untranslated
+                    // `code`: ISO 32000-1 §9.3.3 gates on the single-byte
+                    // *character code* 32, not on whatever CID it resolves
+                    // to. ~keep
+                    let cid = font.code_to_cid(code);
                     let mut w = font.get_glyph_width(cid) * fs_factor * hs_factor;
                     w += cs_hs;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies ONLY to the
                     // single-byte character code 32, never to the byte value 32
-                    // inside a multi-byte code. `TextCharIter` yields the raw
+                    // inside a multi-byte code. `shown_codes` yields the raw
                     // code plus its byte width, so gate on a single-byte 32 — a
                     // 2-byte CID #32 (0x0020) in an Identity-H/CJK font must not
                     // take Tw (it would over-advance and mis-position the run). ~keep
-                    if nbytes == 1 && cid == 32 {
+                    if nbytes == 1 && code == 32 {
                         w += ws_hs;
                     }
                     w_sum += w;
@@ -78,11 +108,14 @@ impl<'doc> TextExtractor<'doc> {
                 // glyph-stretching axis — it does not scale w1y, Tc, or
                 // Tw in vertical mode. ~keep
                 let mut w_sum = 0.0f32;
-                for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
+                for (code, nbytes) in shown_codes(text, Some(font)) {
+                    // GH #1631: translate the raw code to a CID before the
+                    // /W2 lookup; the Tw check stays on the raw code. ~keep
+                    let cid = font.code_to_cid(code);
                     let w1y = font.get_vertical_metrics(cid).w1y;
                     let mut w = w1y * fs_factor;
                     w += char_space;
-                    if nbytes == 1 && cid == 32 {
+                    if nbytes == 1 && code == 32 {
                         w += word_space;
                     }
                     w_sum += w;
@@ -164,6 +197,7 @@ impl<'doc> TextExtractor<'doc> {
                             }
                             w_sum += w;
                         }
+                        let decoded = without_symbol_marker(decoded);
                         let char_count = decoded.chars().count();
                         if char_count > 0 {
                             let per_char = w_sum / char_count as f32;
@@ -172,6 +206,8 @@ impl<'doc> TextExtractor<'doc> {
                                 buffer.char_widths.push(per_char);
                             }
                         }
+                        buffer.ligature_tail = false;
+                        buffer.ink_unknown();
                         // Fall through to the matrix update at the
                         // bottom of the function via `w_sum`. Vertical
                         // mode flips the axis inside the helper. ~keep
@@ -183,6 +219,8 @@ impl<'doc> TextExtractor<'doc> {
                 let char_table = font.get_byte_to_char_table();
                 let width_table = Self::simple_widths(self.cached_extraction_widths.as_deref(), font, true);
                 let mut w_sum = 0.0f32;
+                buffer.note_cmsy_slot(text);
+                let run_start = buffer.unicode.len();
                 for &byte in text {
                     let len_before = buffer.unicode.len();
                     let c = char_table[byte as usize];
@@ -190,32 +228,21 @@ impl<'doc> TextExtractor<'doc> {
                         buffer.unicode.push(c);
                     } else {
                         // Rare: multi-char mapping or unmapped byte ~keep
-                        if let Some(s) = font.char_to_unicode(byte as u32) {
-                            if s != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                                for ch in s.chars() {
-                                    if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                        buffer.unicode.push(ch);
-                                    }
-                                }
-                            }
-                        } else {
-                            let fb = fallback_char_to_unicode(byte as u32);
-                            if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                                for ch in fb.chars() {
-                                    if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                        buffer.unicode.push(ch);
-                                    }
-                                }
-                            }
-                        }
+                        push_unmapped_simple_glyph(&mut buffer.unicode, font, byte as u32, buffer.unmapped_type3);
                     }
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
+                    let glyph_w = width_table[byte as usize] * fs_factor * hs_factor;
+                    if buffer.unicode[len_before..].chars().any(|c| !c.is_whitespace()) {
+                        let pen = buffer.accumulated_width + w_sum;
+                        buffer.note_ink(pen, glyph_w);
+                    }
+                    let mut w = glyph_w;
                     w += cs_hs;
                     if byte == 0x20 {
                         w += ws_hs;
                     }
                     w_sum += w;
-                    let chars_added = buffer.unicode.len() - len_before;
+                    let chars_added = buffer.unicode[len_before..].chars().count();
+                    buffer.ligature_tail = chars_added > 1;
                     if chars_added == 1 {
                         buffer.char_widths.push(w);
                     } else if chars_added > 1 {
@@ -225,23 +252,36 @@ impl<'doc> TextExtractor<'doc> {
                         }
                     }
                 }
+                buffer.record_decode(run_start, || text.len() == 1);
                 w_sum
             } else if wmode == 0 {
                 // Type0/CID font, horizontal: unified iterator handles 1- or
                 // 2-byte codes per ToUnicode codespace. ~keep
                 buffer.append(text)?;
                 let mut w_sum = 0.0f32;
-                for (char_code, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(char_code) * fs_factor * hs_factor;
+                for (code, nbytes) in shown_codes(text, Some(font)) {
+                    // GH #1631: translate to a CID before the width lookup;
+                    // Tw stays keyed on the raw code (§9.3.3). ~keep
+                    let cid = font.code_to_cid(code);
+                    let glyph_w = font.get_glyph_width(cid) * fs_factor * hs_factor;
+                    let mut w = glyph_w;
                     w += cs_hs;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies only to the
                     // single-byte character code 32 — a 2-byte CID 32 inside
                     // an Identity-H/CJK font must not take Tw. ~keep
-                    if nbytes == 1 && char_code == 32 {
+                    if nbytes == 1 && code == 32 {
                         w += ws_hs;
                     }
+                    let (ink, letter_count) =
+                        font.with_char_to_unicode(code, |letters| (shows_ink(letters), count_letters(letters)));
+                    if ink {
+                        let pen = buffer.accumulated_width + w_sum;
+                        buffer.note_ink(pen, glyph_w);
+                    }
                     w_sum += w;
-                    buffer.char_widths.push(w);
+                    // One width for each output letter, as in the string-array path. ~keep
+                    buffer.ligature_tail = letter_count > 1;
+                    buffer.push_letter_widths(letter_count, w);
                 }
                 w_sum
             } else {
@@ -252,23 +292,30 @@ impl<'doc> TextExtractor<'doc> {
                 // with no Th (Tz only stretches glyphs along the horizontal
                 // axis per §9.3.4). ~keep
                 buffer.append(text)?;
+                if !text.is_empty() {
+                    buffer.ink_unknown();
+                }
                 let mut w_sum = 0.0f32;
-                for (char_code, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let w1y = font.get_vertical_metrics(char_code).w1y;
+                for (code, nbytes) in shown_codes(text, Some(font)) {
+                    let cid = font.code_to_cid(code);
+                    let w1y = font.get_vertical_metrics(cid).w1y;
                     let mut w = w1y * fs_factor;
                     w += char_space;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies only to the
                     // single-byte character code 32. ~keep
-                    if nbytes == 1 && char_code == 32 {
+                    if nbytes == 1 && code == 32 {
                         w += word_space;
                     }
                     w_sum += w;
-                    buffer.char_widths.push(w);
+                    buffer.push_letter_widths(letter_count_of(font, code), w);
                 }
                 w_sum
             }
         } else {
             buffer.append(text)?;
+            if !text.is_empty() {
+                buffer.ink_unknown();
+            }
             let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
             let space_w = default_w + ws_hs;
             let mut w_sum = 0.0f32;
@@ -280,7 +327,7 @@ impl<'doc> TextExtractor<'doc> {
             w_sum
         };
 
-        buffer.accumulated_width += total_width;
+        buffer.add_width(total_width);
 
         // Update text matrix position per ISO 32000-1:2008 §9.4.4. The
         // axis-swap (H vs V) is encapsulated in advance_text_matrix. ~keep
@@ -357,6 +404,7 @@ impl<'doc> TextExtractor<'doc> {
                                     }
                                     w_sum += w;
                                 }
+                                let decoded = without_symbol_marker(decoded);
                                 let char_count = decoded.chars().count();
                                 if char_count > 0 {
                                     let per_char = w_sum / char_count as f32;
@@ -385,7 +433,8 @@ impl<'doc> TextExtractor<'doc> {
                     None
                 };
                 if let Some(w) = utf8_width {
-                    buffer.accumulated_width += w;
+                    buffer.ink_unknown();
+                    buffer.add_width(w);
                     self.state_stack.current_mut().advance_text_matrix(w);
                     return Ok(());
                 }
@@ -394,36 +443,40 @@ impl<'doc> TextExtractor<'doc> {
                 let width_table =
                     Self::simple_widths(self.cached_extraction_widths.as_deref(), font, repair_zero_widths);
                 let mut w_sum = 0.0f32;
+                buffer.note_cmsy_slot(text);
+                let run_start = buffer.unicode.len();
                 for &byte in text {
                     let len_before = buffer.unicode.len();
                     let c = char_table[byte as usize];
-                    if c != '\0' {
-                        buffer.unicode.push(c);
-                    } else if let Some(s) = font.char_to_unicode(byte as u32) {
-                        if s != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                            for ch in s.chars() {
-                                if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                    buffer.unicode.push(ch);
-                                }
-                            }
+                    if c == ' ' {
+                        let mut space_w = width_table[byte as usize] * fs_factor * hs_factor + cs_hs;
+                        if byte == 0x20 {
+                            space_w += ws_hs;
                         }
-                    } else {
-                        let fb = fallback_char_to_unicode(byte as u32);
-                        if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                            for ch in fb.chars() {
-                                if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                    buffer.unicode.push(ch);
-                                }
-                            }
+                        if buffer.absorb_roomless_space(space_w) {
+                            w_sum += space_w;
+                            continue;
                         }
                     }
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
+                    buffer.pullback = 0.0;
+                    if c != '\0' {
+                        buffer.unicode.push(c);
+                    } else {
+                        push_unmapped_simple_glyph(&mut buffer.unicode, font, byte as u32, buffer.unmapped_type3);
+                    }
+                    let glyph_w = width_table[byte as usize] * fs_factor * hs_factor;
+                    if buffer.unicode[len_before..].chars().any(|c| !c.is_whitespace()) {
+                        let pen = buffer.accumulated_width + w_sum;
+                        buffer.note_ink(pen, glyph_w);
+                    }
+                    let mut w = glyph_w;
                     w += cs_hs;
                     if byte == 0x20 {
                         w += ws_hs;
                     }
                     w_sum += w;
-                    let chars_added = buffer.unicode.len() - len_before;
+                    let chars_added = buffer.unicode[len_before..].chars().count();
+                    buffer.ligature_tail = chars_added > 1;
                     if chars_added == 1 {
                         buffer.char_widths.push(w);
                     } else if chars_added > 1 {
@@ -433,24 +486,49 @@ impl<'doc> TextExtractor<'doc> {
                         }
                     }
                 }
+                buffer.record_decode(run_start, || text.len() == 1);
                 w_sum
             } else if wmode == 0 {
-                buffer.append(text)?;
-                // Width calculation: use TextCharIter so byte-width respects the
+                // Width calculation: use `shown_codes` so byte-width respects the
                 // CMap codespace (1 or 2 bytes per character). Fixes CJK fonts
                 // whose encoding name doesn't match the well-known Identity-H/EUC/…
                 // keyword patterns but whose ToUnicode CMap declares a 2-byte
                 // codespace range (§9.7.5). ~keep
                 let mut w_sum = 0.0f32;
-                for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(cid) * fs_factor * hs_factor;
+                // `kept_from` is where the text not yet appended starts; `offset` is the current code. ~keep
+                let mut kept_from = 0usize;
+                let mut offset = 0usize;
+                for (code, nbytes) in shown_codes(text, Some(font)) {
+                    // GH #1631: translate to a CID before the width lookup;
+                    // Tw stays keyed on the raw code (§9.3.3). ~keep
+                    let cid = font.code_to_cid(code);
+                    let glyph_w = font.get_glyph_width(cid) * fs_factor * hs_factor;
+                    let mut w = glyph_w;
                     w += cs_hs;
-                    if nbytes == 1 && cid == 32 {
+                    if nbytes == 1 && code == 32 {
                         w += ws_hs;
                     }
+                    let (is_space, ink, letter_count) = font.with_char_to_unicode(code, |letters| {
+                        (letters == Some(" "), shows_ink(letters), count_letters(letters))
+                    });
+                    if is_space && buffer.absorb_roomless_space(w) {
+                        buffer.append(&text[kept_from..offset])?;
+                        kept_from = offset + nbytes;
+                        offset = kept_from;
+                        w_sum += w;
+                        continue;
+                    }
+                    if ink {
+                        let pen = buffer.accumulated_width + w_sum;
+                        buffer.note_ink(pen, glyph_w);
+                    }
+                    buffer.pullback = 0.0;
+                    buffer.ligature_tail = letter_count > 1;
+                    offset += nbytes;
                     w_sum += w;
-                    buffer.char_widths.push(w);
+                    buffer.push_letter_widths(letter_count, w);
                 }
+                buffer.append(&text[kept_from..])?;
                 w_sum
             } else {
                 // Type0/CID font, vertical mode: per-glyph displacement is
@@ -459,21 +537,28 @@ impl<'doc> TextExtractor<'doc> {
                 // does NOT apply Th — Tz only scales glyphs horizontally
                 // (§9.3.4). ~keep
                 buffer.append(text)?;
+                if !text.is_empty() {
+                    buffer.ink_unknown();
+                }
                 let mut w_sum = 0.0f32;
-                for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
+                for (code, nbytes) in shown_codes(text, Some(font)) {
+                    let cid = font.code_to_cid(code);
                     let w1y = font.get_vertical_metrics(cid).w1y;
                     let mut w = w1y * fs_factor;
                     w += char_space;
-                    if nbytes == 1 && cid == 32 {
+                    if nbytes == 1 && code == 32 {
                         w += word_space;
                     }
                     w_sum += w;
-                    buffer.char_widths.push(w);
+                    buffer.push_letter_widths(letter_count_of(font, code), w);
                 }
                 w_sum
             }
         } else {
             buffer.append(text)?;
+            if !text.is_empty() {
+                buffer.ink_unknown();
+            }
             let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
             let space_w = default_w + ws_hs;
             let mut w_sum = 0.0f32;
@@ -485,22 +570,22 @@ impl<'doc> TextExtractor<'doc> {
             w_sum
         };
 
-        buffer.accumulated_width += total_width;
+        buffer.add_width(total_width);
 
         self.state_stack.current_mut().advance_text_matrix(total_width);
 
         Ok(())
     }
 
-    /// Insert a space character as a separate span.
-    pub(super) fn insert_space_as_span(&mut self) -> Result<()> {
+    /// Insert a space character as a separate span. `closes_ltr_run` says the run the space follows
+    /// ends in a left-to-right character.
+    pub(super) fn insert_space_as_span(&mut self, closes_ltr_run: bool) -> Result<()> {
         let mcid_scope = self.current_mcid_scope();
         let state = self.state_stack.current();
         let font_size = state.font_size;
         let text_matrix = state.text_matrix;
         let ctm = state.ctm;
-        let combined = ctm.multiply(&text_matrix);
-        let effective_font_size = font_size * (combined.d * combined.d + combined.b * combined.b).sqrt();
+        let effective_font_size = font_size * Matrix::text_scales(&text_matrix, &ctm).1;
         let word_space = state.word_space;
         let horizontal_scaling = state.horizontal_scaling;
         let wmode = state.text_wmode;
@@ -537,12 +622,20 @@ impl<'doc> TextExtractor<'doc> {
         );
 
         let font_name_space = state.font_name.clone().unwrap_or_else(|| "Unknown".to_string());
-        let is_italic_space = state
-            .font_name
-            .as_ref()
-            .and_then(|name| self.fonts.get(name))
-            .map(|font| font.is_italic())
-            .unwrap_or(false);
+        let space_font = state.font_name.as_ref().and_then(|name| self.fonts.get(name));
+        let is_italic_space = space_font.is_some_and(|font| font.is_italic());
+        // After a left-to-right run the space carries the weight of its font, as a glyph run's buffer
+        // does: span merging joins only same-weight spans, so a regular space between two bold words
+        // stays a span of its own, which segment projection drops as blank, and a word gap narrower
+        // than the geometric threshold (a bold heading set with 0.13 em `TJ` gaps) loses its space.
+        // A right-to-left run is drawn in visual order and put in logical order span by span, so a
+        // bold space there stays regular: joined to its run, it would let the merge pass weld the
+        // next word drawn onto it, two words in visual order (`التحقق خطوات`). ~keep
+        let space_weight = if closes_ltr_run && space_font.is_some_and(|font| font.is_bold()) {
+            FontWeight::Bold
+        } else {
+            FontWeight::Normal
+        };
         // Bbox geometry follows the writing axis: a horizontal gap is
         // wide and font-tall; a vertical gap is glyph-em-wide and tall
         // along the writing direction. Downstream layout heuristics
@@ -563,9 +656,9 @@ impl<'doc> TextExtractor<'doc> {
                 width: space_width,
                 height: space_height,
             },
-            font_name: font_name_space,
+            font_name: font_name_space.into(),
             font_size: effective_font_size,
-            font_weight: FontWeight::Normal,
+            font_weight: space_weight,
             color: Color::new(state.fill_color_rgb.0, state.fill_color_rgb.1, state.fill_color_rgb.2),
             mcid: self.current_mcid,
             mcid_scope: Some(mcid_scope),
@@ -595,16 +688,19 @@ impl<'doc> TextExtractor<'doc> {
                 0.0
             },
             rtl_draw_logical: false,
+            ligature_glyph: false,
+            inferred_space_offsets: vec![0],
+            sheared: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
+            ink_extent: None,
         };
         self.span_sequence_counter += 1;
 
         tracing::trace!(target: LOG_TARGET, "PUSH space span with offset_semantic={}", span.offset_semantic);
 
-        if !self.is_content_suppressed() {
-            self.spans.push(span);
-        }
+        let invisible = super::paints_invisible_text(state);
+        self.push_span(span, state.render_mode, invisible);
 
         // Do NOT advance the text matrix here. The caller drives the
         // matrix forward by the *actual* TJ offset via
@@ -627,20 +723,20 @@ impl<'doc> TextExtractor<'doc> {
     /// not apply in vertical mode. The matrix-side axis-swap lives in
     /// `advance_text_matrix`.
     pub(super) fn advance_position_for_offset(&mut self, offset: f32) -> Result<()> {
-        let state = self.state_stack.current();
-        let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let wmode = state.text_wmode;
-
-        let tx = if wmode == 0 {
-            -offset / 1000.0 * font_size * horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * font_size
-        };
-
+        let tx = self.tj_offset_advance(offset);
         self.state_stack.current_mut().advance_text_matrix(tx);
 
         Ok(())
+    }
+
+    /// The shift along the active writing axis, in text space, of a TJ offset value. ~keep
+    pub(super) fn tj_offset_advance(&self, offset: f32) -> f32 {
+        let state = self.state_stack.current();
+        if state.text_wmode == 0 {
+            -offset / 1000.0 * state.font_size * state.horizontal_scaling / 100.0
+        } else {
+            -offset / 1000.0 * state.font_size
+        }
     }
 
     /// Fold a sub-threshold TJ offset into the active buffer's advance record
@@ -664,7 +760,8 @@ impl<'doc> TextExtractor<'doc> {
             -offset / 1000.0 * state.font_size
         };
         *last += adv;
-        buffer.accumulated_width += adv;
+        buffer.add_width(adv);
+        buffer.pullback = (buffer.pullback - adv).max(0.0);
     }
 
     /// Whether `(e, f)` continues `start`'s run along that run's writing axis.
@@ -703,6 +800,174 @@ impl<'doc> TextExtractor<'doc> {
         perp.abs() <= tolerance && along >= 0.0
     }
 
+    /// The run's displacement along its writing axis when `(e, f)` continues the run that started at
+    /// `start`, or `None` when it ends the run. On top of [`Self::advances_along_writing_axis`], a
+    /// jump past the run's end (`accumulated`, in the units of `e` and `f`) by more than a column gap
+    /// ends it: `max(3 x font size, 30 pt)` is the threshold the line grouping already uses to
+    /// separate columns, so a producer that positions every cell with an absolute `Tm` does not glue
+    /// columns into one span. Vertical writing mode keeps the raw same-line, forward test. ~keep
+    pub(super) fn run_continuation_along(
+        start: Matrix,
+        wmode: u8,
+        e: f32,
+        f: f32,
+        font_size: f32,
+        accumulated: f32,
+    ) -> Option<f32> {
+        if wmode != 0 {
+            let on_line = (f - start.f).abs() <= ((font_size * start.d).abs() * 0.5).max(0.5);
+            return (on_line && e >= start.e).then_some(e - start.e);
+        }
+        if !Self::advances_along_writing_axis(start, wmode, e, f, font_size) {
+            return None;
+        }
+        let axis = (start.a * start.a + start.b * start.b).sqrt();
+        let (ux, uy) = if axis > 0.0 {
+            (start.a / axis, start.b / axis)
+        } else {
+            (1.0, 0.0)
+        };
+        let along = ux * (e - start.e) + uy * (f - start.f);
+        let limit = (font_size * axis * 3.0).abs().max(30.0);
+        (along - accumulated <= limit).then_some(along)
+    }
+
+    /// How far the pen at `(e, f)` lies from `start`'s origin along the run, in text space.
+    ///
+    /// `e` and `f` are user-space coordinates, while a run's `accumulated_width` is in text space and
+    /// the flush scales it by the run's matrix. A text matrix that scales the glyphs (`a = 0.75`) needs
+    /// the user-space move divided by that scale, or the run comes out narrower than the glyphs it
+    /// holds. For `a = 1` this is `e - start.e`. A turned matrix takes the move along its writing axis
+    /// `(a, b)` (ISO 32000-1 §9.4.4), in the same unit. WMode 1 and a matrix with no writing axis keep
+    /// the raw difference, as before. ~keep
+    pub(super) fn text_space_advance(start: Matrix, wmode: u8, e: f32, f: f32) -> f32 {
+        let dx = e - start.e;
+        if wmode != 0 {
+            return dx;
+        }
+        if start.b == 0.0 && start.a > 0.0 {
+            return dx / start.a;
+        }
+        let axis = start.a * start.a + start.b * start.b;
+        if axis == 0.0 {
+            return dx;
+        }
+        (dx * start.a + (f - start.f) * start.b) / axis
+    }
+
+    /// Whether a `Tm` that changes the horizontal scale of an upright run from `start.a` to `a` puts its
+    /// origin `e` at the run's pen (GH#2664): within `[severe_overlap_pt, 0]` of it in user space, with
+    /// the rounding error of the coordinate allowed above zero, and forward of the run's start, as
+    /// the continuation under an unchanged matrix requires. The caller has checked that `b`, `c`,
+    /// `d` and the line are unchanged. ~keep
+    pub(super) fn stretched_tm_starts_at_the_pen(buffer: &TjBuffer, a: f32, e: f32, severe_overlap_pt: f32) -> bool {
+        let start = buffer.start_matrix;
+        if buffer.is_empty() || buffer.wmode != 0 || start.b != 0.0 || start.a <= 0.0 || a <= 0.0 || a == start.a {
+            return false;
+        }
+        if e < start.e {
+            return false;
+        }
+        let gap = (Self::text_space_advance(start, 0, e, start.f) - buffer.accumulated_width) * buffer.user_h_scale;
+        gap >= severe_overlap_pt && gap <= edge_rounding_error(e)
+    }
+
+    /// Whether a `Tm` that continues an OCR-layer run (render mode 3) shows the next string at least
+    /// `OCR_LAYER_MIN_WORD_GAP_EM` past the run's last glyph. Such a layer shows each recognised word
+    /// as its own string at the word's box, so the run ends there and the span merge decides the word
+    /// break, as for strings a `Td` apart; a word split into abutting strings stays one run. ~keep
+    pub(super) fn tm_parts_ocr_layer_words(buffer: &TjBuffer, e: f32) -> bool {
+        let start = buffer.start_matrix;
+        if buffer.render_mode != 3 || buffer.wmode != 0 || start.b != 0.0 || start.a <= 0.0 {
+            return false;
+        }
+        let end = buffer.ends_at_continuing_tm().unwrap_or(buffer.accumulated_width);
+        let gap = (Self::text_space_advance(start, 0, e, start.f) - end) * buffer.user_h_scale;
+        gap >= super::span_merging::OCR_LAYER_MIN_WORD_GAP_EM * buffer.effective_font_size
+    }
+
+    /// Whether a `Tm` that continues a proportional run puts the next string a word space past the
+    /// run's last glyph, in the unit of the run's width. The word space is the face's space, never
+    /// under `TM_WORD_SPACE_FLOOR`. The run ends when the gap reaches `TM_LEAST_WORD_GAP_OF_SPACE` of
+    /// it and, less the run's placement gap, `TM_WORD_GAP_OF_SPACE` of it; the span merge then decides
+    /// the word break. The placement gap is the mean gap of the run's `Tm` jumps when at least half of
+    /// its letter boundaries are jumps, else 0. A run of one letter ends only at
+    /// `TM_LONE_LETTER_GAP_OF_SPACE` word spaces. Fixed-pitch, vertical, rotated and mirrored
+    /// (`a <= 0`) runs, runs that end in white space or hold a letter of a script written without word
+    /// spaces, and runs with no cached font keep the old path. ~keep
+    pub(super) fn tm_parts_words(buffer: &TjBuffer, e: f32, font_size: f32) -> bool {
+        use crate::text::complex_script_detector::has_spaceless_script;
+        let start = buffer.start_matrix;
+        if buffer.wmode != 0
+            || buffer.is_monospace
+            || start.b != 0.0
+            || start.a <= 0.0
+            || buffer.unicode.ends_with(char::is_whitespace)
+            || has_spaceless_script(&buffer.unicode)
+        {
+            return false;
+        }
+        let Some(font) = buffer.cached_font.as_ref() else {
+            return false;
+        };
+        let gap = Self::text_space_advance(start, 0, e, start.f) - buffer.accumulated_width;
+        // A Type3 face gives its widths in glyph space, which its font matrix maps to text space. ~keep
+        let declared = if font.subtype == "Type3" {
+            font.get_glyph_width(0x20) * font.font_matrix_a / 0.001
+        } else {
+            font.get_space_glyph_width()
+        };
+        let declared = declared.max(TM_WORD_SPACE_FLOOR);
+        let space = declared / 1000.0 * font_size * buffer.horizontal_scaling / 100.0;
+        let letters = buffer.char_widths.len();
+        if letters < 2 && gap < TM_LONE_LETTER_GAP_OF_SPACE * space {
+            return false;
+        }
+        let jumps = buffer.tm_jumps as usize;
+        let placement = if jumps > 0 && 2 * jumps + 1 >= letters {
+            buffer.tm_gap_sum / jumps as f32
+        } else {
+            0.0
+        };
+        gap >= TM_LEAST_WORD_GAP_OF_SPACE * space && gap - placement >= TM_WORD_GAP_OF_SPACE * space
+    }
+
+    /// Restate the run in the unit of the new horizontal scale `a`, so that the glyphs it holds keep
+    /// their user-space width and the glyphs to come are measured in the new unit: the widths scale by
+    /// the old `a` over the new one, the user-space scale by the inverse, and the pen reads from `e`
+    /// under the new matrix, and the width a continuing `Tm` recorded scales with the glyphs. The
+    /// pull-back is not scaled: only a `TJ` array raises it, in its own buffer, so the run a `Tm`
+    /// restates holds none. ~keep
+    pub(super) fn restate_run_under_stretched_tm(buffer: &mut TjBuffer, a: f32, e: f32) {
+        let ratio = buffer.start_matrix.a / a;
+        for width in &mut buffer.char_widths {
+            *width *= ratio;
+        }
+        buffer.user_h_scale /= ratio;
+        buffer.start_matrix.a = a;
+        let pen = Self::text_space_advance(buffer.start_matrix, 0, e, buffer.start_matrix.f);
+        buffer.restate_width_under_stretched_tm(ratio, pen);
+        // A new matrix sets the pen again: the pull-back after a ligature no longer refers to the
+        // glyph that ends the run. ~keep
+        buffer.ligature_tail = false;
+    }
+
+    /// A `Td` or `TD` with no line move right after a `TJ` array that marked a word boundary keeps the
+    /// array's pen for the next `TJ` (see `PenSeam`). ~keep
+    pub(super) fn carry_pen_seam(&mut self, seam: Option<PenSeam>, ty: f32) {
+        if ty == 0.0 && seam == Some(PenSeam::TjArrayEnd) {
+            self.pen_seam = Some(PenSeam::ContinuesPen);
+        }
+    }
+
+    /// Whether the current font gives the width of its glyphs, from a `/Widths` array or from the
+    /// Adobe metrics of a standard font, so that the extractor's pen is the producer's pen. ~keep
+    pub(super) fn current_font_gives_widths(&self) -> bool {
+        self.cached_current_font
+            .as_deref()
+            .is_some_and(|font| font.has_explicit_widths() || font.has_standard_font_metrics())
+    }
+
     /// Flush accumulated Tj span buffer into a single TextSpan.
     ///
     /// This is similar to flush_tj_buffer but works with the tj_span_buffer field
@@ -711,7 +976,13 @@ impl<'doc> TextExtractor<'doc> {
         if let Some(mut buffer) = self.tj_span_buffer.take()
             && !buffer.is_empty()
         {
-            let total_width = buffer.accumulated_width * buffer.user_h_scale;
+            // A run that a continuing `Tm` moved past its last glyph, with no glyph or width change
+            // after it, ends at that glyph, not at the `Tm`'s pen. A `Tm` set back into the run and a
+            // word-gap lead in the next `TJ` keep the pen width (`ends_at_continuing_tm`). ~keep
+            let width = buffer.ends_at_continuing_tm().unwrap_or(buffer.accumulated_width);
+            let total_width = width * buffer.user_h_scale;
+            // A word drawn a second time on itself (faux bold) goes before the span is built. ~keep
+            buffer.drop_redrawn_draws();
 
             // Use pre-computed values from buffer creation (avoids
             // matrix multiply + sqrt + HashMap lookup per flush) ~keep
@@ -720,15 +991,22 @@ impl<'doc> TextExtractor<'doc> {
             let is_italic_buf = buffer.is_italic;
 
             // Move owned strings out of buffer (avoids clone) ~keep
+            let resource = self
+                .cmsy_witnesses
+                .is_some()
+                .then(|| buffer.font_name.clone())
+                .flatten();
             let font_name_buf = buffer.font_name.take().unwrap_or_else(|| "Unknown".to_string());
 
             // RTL visual-order detection for the Tj-span
             // path, via the shared `apply_rtl_verdict` decision point
-            // (also used by `flush_tj_buffer` and `cluster_to_span`) —
+            // (also used by `flush_tj_buffer`) —
             // geometric detector when `char_widths` give us per-char x,
             // falling back to the coarse `accumulated_width > 0`
             // heuristic only when ambiguous. ~keep
+            let ligature_glyph = buffer.is_lone_ligature();
             let mut text = std::mem::take(&mut buffer.unicode);
+            let mut inferred_space_offsets = std::mem::take(&mut buffer.inferred_space_offsets);
             if text.len() > 1 {
                 let has_rtl = text.chars().any(|c| crate::text::rtl_detector::is_rtl_text(c as u32));
                 if has_rtl {
@@ -748,16 +1026,24 @@ impl<'doc> TextExtractor<'doc> {
                     } else {
                         crate::text::bidi::RunOrder::Ambiguous
                     };
+                    let stream_text = text.clone();
                     text = crate::text::bidi::apply_rtl_verdict(
                         &text,
                         verdict,
                         buffer.accumulated_width > 0.0,
                         matches!(buffer.render_mode, 3 | 7),
                     );
+                    // The widths are in stream order; once the text is reversed
+                    // they no longer describe its characters, and an empty
+                    // list is the shape every consumer already tolerates. ~keep
+                    if text != stream_text {
+                        buffer.char_widths.clear();
+                        inferred_space_offsets.clear();
+                    }
                 }
             }
 
-            let span = TextSpan {
+            let mut span = TextSpan {
                 provenance: None,
                 text,
                 bbox: Rect {
@@ -766,7 +1052,7 @@ impl<'doc> TextExtractor<'doc> {
                     width: total_width,
                     height: effective_font_size,
                 },
-                font_name: font_name_buf,
+                font_name: font_name_buf.into(),
                 font_size: effective_font_size,
                 font_weight,
                 color: Color::new(
@@ -800,9 +1086,15 @@ impl<'doc> TextExtractor<'doc> {
                 wmode: buffer.wmode,
                 text_rise: buffer.text_rise,
                 rtl_draw_logical: false,
+                ligature_glyph,
+                inferred_space_offsets,
+                sheared: buffer.sheared,
                 mirrored: buffer.mirrored,
                 page_rotation_applied: 0,
+                ink_extent: None,
             };
+            span.set_ink_x_range(buffer.user_ink_range());
+            self.capture_cmsy_witness(&span, &buffer, resource.as_deref());
             self.span_sequence_counter += 1;
 
             tracing::trace!(target: LOG_TARGET,
@@ -815,9 +1107,7 @@ impl<'doc> TextExtractor<'doc> {
                 span.offset_semantic
             );
 
-            if !self.is_content_suppressed() {
-                self.spans.push(span);
-            }
+            self.push_span(span, buffer.render_mode, buffer.invisible);
         }
         Ok(())
     }
@@ -834,6 +1124,11 @@ impl<'doc> TextExtractor<'doc> {
             text
         };
 
+        let drop_regions = if super::paints_invisible_text(self.state_stack.current()) {
+            self.char_drop_regions()
+        } else {
+            None
+        };
         let state = self.state_stack.current();
         let font_size = state.font_size;
         let horizontal_scaling = state.horizontal_scaling;
@@ -844,36 +1139,40 @@ impl<'doc> TextExtractor<'doc> {
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();
+        let unmapped_type3 = self.cached_current_font.as_ref().is_some_and(|font| {
+            font.subtype == "Type3"
+                && self.font_provenance_cache.resolve(font) == crate::fonts::MappingProvenance::Fallback
+        });
 
         let simple_widths = font
             .filter(|font| font.subtype != "Type0")
             .map(|font| Self::simple_widths(self.cached_extraction_widths.as_deref(), font, repair_zero_widths));
 
-        for (char_code, nbytes) in TextCharIter::new(text, font) {
+        for (char_code, nbytes) in shown_codes(text, font) {
             // Get current text matrix (may be updated by previous characters in this string) ~keep
             let state = self.state_stack.current();
             let text_matrix = state.text_matrix;
 
-            let unicode_string = if let Some(font) = font {
-                font.char_to_unicode(char_code as u32)
-                    .unwrap_or_else(|| fallback_char_to_unicode(char_code as u32))
-            } else if char_code < 256 && (char_code as u8).is_ascii() {
-                (char_code as u8 as char).to_string()
-            } else {
-                "?".to_string()
-            };
+            let glyph = GlyphText::decode(font, char_code, unmapped_type3);
 
             let text_pos = text_matrix.transform_point(0.0, 0.0);
             let pos = ctm.transform_point(text_pos.x, text_pos.y);
 
-            let combined_char = ctm.multiply(&text_matrix);
-            let effective_font_size =
-                font_size * (combined_char.d * combined_char.d + combined_char.b * combined_char.b).sqrt();
+            let across_scale = Matrix::text_scales(&text_matrix, &ctm).1;
+            let effective_font_size = font_size * across_scale;
+            // A character advances along the baseline: the length of the image of the x unit vector
+            // under `Tm × CTM` (ISO 32000-1 §9.4.4). A horizontal shear leaves it at `|a|`. ~keep
+            let advance_scale = text_matrix.multiply(&ctm).advance_scale();
 
             let glyph_width_font_units = if let Some(widths) = simple_widths.as_ref() {
                 widths[char_code as usize]
             } else if let Some(font) = font {
-                font.get_glyph_width(char_code)
+                // GH #1631: `simple_widths` is `None` here only because this
+                // font is Type0 (the `None`-font case is handled by the
+                // `else` arm below), so `char_code` is a raw content-stream
+                // code that must be translated to a CID before the /W
+                // lookup. ~keep
+                font.get_glyph_width(font.code_to_cid_if_type0(char_code))
             } else {
                 500.0
             };
@@ -900,14 +1199,15 @@ impl<'doc> TextExtractor<'doc> {
             let mut tx = if wmode == 0 {
                 glyph_width_user_space + char_space * hs_factor + if ws_applies { word_space * hs_factor } else { 0.0 }
             } else {
+                // GH #1631: translate to a CID before the /W2 lookup. ~keep
                 let w1y = font
-                    .map(|f| f.get_vertical_metrics(char_code).w1y)
+                    .map(|f| f.get_vertical_metrics(f.code_to_cid_if_type0(char_code)).w1y)
                     .unwrap_or(crate::fonts::VerticalMetrics::SPEC_DEFAULT.w1y);
                 w1y * fs_factor + char_space + if ws_applies { word_space } else { 0.0 }
             };
 
-            let glyph_width_device_space = glyph_width_user_space * combined_char.a.abs();
-            let tx_device_space = tx * combined_char.a.abs();
+            let glyph_width_device_space = glyph_width_user_space * advance_scale;
+            let tx_device_space = tx * advance_scale;
             let height_device_space = effective_font_size;
             // Quiet unused-mut warning when wmode != 0 and tx is read-only after this point. ~keep
             let _ = &mut tx;
@@ -931,14 +1231,7 @@ impl<'doc> TextExtractor<'doc> {
             let final_matrix = ctm.multiply(&text_matrix);
             let rotation_degrees = final_matrix.b.atan2(final_matrix.a).to_degrees();
 
-            // Guard against malformed fonts ~keep
-            let unicode_string = if unicode_string.chars().count() > 8 {
-                unicode_string.chars().next().unwrap_or('?').to_string()
-            } else {
-                unicode_string
-            };
-
-            let char_count = unicode_string.chars().count();
+            let char_count = glyph.chars.len();
             let char_width_device = if char_count > 0 {
                 glyph_width_device_space / char_count as f32
             } else {
@@ -959,24 +1252,37 @@ impl<'doc> TextExtractor<'doc> {
                 tx_device_space
             };
 
-            for (char_index, unicode_char) in unicode_string.chars().enumerate() {
+            let mut dropped_roomless = false;
+            for (char_index, unicode_char) in glyph.chars.iter().copied().enumerate() {
                 let should_skip = unicode_char == '\0'
                     || (unicode_char.is_control()
                         && unicode_char != '\t'
                         && unicode_char != '\n'
                         && unicode_char != '\r');
 
-                if !should_skip {
-                    let x_offset_device = char_index as f32 * char_width_device;
-                    let x_offset_user = char_index as f32 * char_width_user;
+                let x_offset_device = char_index as f32 * char_width_device;
+                let char_origin_x = pos.x + x_offset_device;
+                let char_origin_y = pos.y;
+                // A space that starts inside the glyph before it takes no room, so the gap test decides. The
+                // baseline tolerance of a tenth of the font size is chosen, as the overlap share is. ~keep
+                let roomless_space = unicode_char == ' '
+                    && self.after_ligature
+                    && rotation_degrees.abs() < 1.0
+                    && self.chars.last().is_some_and(|prev| {
+                        prev.rotation_degrees.abs() < 1.0
+                            && (prev.origin_y - char_origin_y).abs() < effective_font_size * 0.1
+                            && prev.origin_x + prev.advance_width - char_origin_x
+                                >= char_width_device * ROOMLESS_SPACE_OVERLAP
+                    });
 
-                    let char_origin_x = pos.x + x_offset_device;
-                    let char_origin_y = pos.y;
+                dropped_roomless |= roomless_space;
+                if !should_skip && !roomless_space {
+                    let x_offset_user = char_index as f32 * char_width_user;
 
                     let text_char = TextChar {
                         char: unicode_char,
                         bbox: Rect::new(char_origin_x, char_origin_y, char_width_device, height_device_space),
-                        font_name: font.map(|f| f.base_font.clone()).unwrap_or_default(),
+                        font_name: self.glyph_font_name.clone(),
                         font_size: effective_font_size,
                         font_weight,
                         color,
@@ -1000,10 +1306,19 @@ impl<'doc> TextExtractor<'doc> {
                         ]),
                     };
 
-                    if !self.is_content_suppressed() {
-                        self.chars.push(text_char);
+                    let unpainted_white = drop_regions
+                        .as_ref()
+                        .is_some_and(|painted| !painted.iter().any(|region| region.intersects(&text_char.bbox)));
+                    if let Some(hold) = self.emit_hold()
+                        && !unpainted_white
+                    {
+                        super::marked_content::push_held(&mut self.chars, &mut self.char_holds, text_char, hold);
                     }
                 }
+            }
+
+            if !dropped_roomless {
+                self.after_ligature = char_count > 1;
             }
 
             // Update text matrix per ISO 32000-1:2008 §9.4.4. The axis swap
@@ -1013,5 +1328,108 @@ impl<'doc> TextExtractor<'doc> {
         }
 
         Ok(())
+    }
+}
+
+/// The most chars one glyph contributes to the extracted text.
+const MAX_GLYPH_CHARS: usize = 8;
+
+/// The decoded text of one glyph, held inline so the glyph path allocates nothing per glyph.
+struct GlyphText {
+    chars: SmallVec<[char; MAX_GLYPH_CHARS]>,
+}
+
+impl GlyphText {
+    /// A longer decode comes from a malformed font and keeps only its first char. ~keep
+    fn from_str(text: &str) -> Self {
+        let mut chars = SmallVec::new();
+        for ch in text.chars() {
+            if chars.len() == MAX_GLYPH_CHARS {
+                chars.clear();
+                chars.push(text.chars().next().unwrap_or('?'));
+                break;
+            }
+            chars.push(ch);
+        }
+        Self { chars }
+    }
+
+    fn decode(font: Option<&FontInfo>, char_code: u32, unmapped_type3: bool) -> Self {
+        match font {
+            Some(font) => font.with_char_to_unicode(char_code, |mapped| match mapped {
+                Some(text) => Self::from_str(text),
+                None => with_fallback_extraction_char_to_unicode(unmapped_type3, char_code, Self::from_str),
+            }),
+            None if char_code < 256 && (char_code as u8).is_ascii() => {
+                Self::from_str(char::from(char_code as u8).encode_utf8(&mut [0u8; 4]))
+            }
+            None => Self::from_str("?"),
+        }
+    }
+}
+
+/// Whether a glyph whose code the font maps to `letters` puts ink on the page: it maps to a letter
+/// that is not whitespace, or to nothing, which the decoder shows as a replacement character. ~keep
+fn shows_ink(letters: Option<&str>) -> bool {
+    letters.is_none_or(|letters| letters.chars().any(|c| !c.is_whitespace()))
+}
+
+fn count_letters(letters: Option<&str>) -> usize {
+    letters.map_or(1, |s| s.chars().count().max(1))
+}
+
+/// How many letters a Type0 code yields, at least one. ~keep
+fn letter_count_of(font: &FontInfo, code: u32) -> usize {
+    font.with_char_to_unicode(code, count_letters)
+}
+
+/// The codes a shown string holds, segmented as `decode_text_to_unicode` segments them, so the
+/// widths pushed per code stay aligned with the decoded letters. A UTF-8 CMap's 1-4 byte codes
+/// are not `TextCharIter`'s fixed grouping. ~keep
+pub(super) fn shown_codes<'a>(text: &'a [u8], font: Option<&FontInfo>) -> ShownCodes<'a> {
+    match font {
+        Some(font) if crate::fonts::unicode_decode::font_has_utf8_cmap(font) => {
+            ShownCodes::Utf8(crate::fonts::unicode_decode::char_codes_with_len(text, font).into_iter())
+        }
+        _ => ShownCodes::Fixed(TextCharIter::new(text, font)),
+    }
+}
+
+pub(super) enum ShownCodes<'a> {
+    Fixed(TextCharIter<'a>),
+    Utf8(std::vec::IntoIter<(u32, usize)>),
+}
+
+impl Iterator for ShownCodes<'_> {
+    type Item = (u32, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Fixed(codes) => codes.next(),
+            Self::Utf8(codes) => codes.next(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type0_code_that_maps_to_the_empty_string_counts_one_letter() {
+        let font = super::super::tests::utf8_cmap_advance::type0_font_with_space_empty_and_letter();
+        assert_eq!(letter_count_of(&font, 0x0002), 1);
+        assert_eq!(letter_count_of(&font, 0x0003), 1);
+        assert_eq!(count_letters(Some("")), 1);
+        assert_eq!(count_letters(Some("ffi")), 3);
+        assert_eq!(count_letters(None), 1);
+    }
+
+    #[test]
+    fn only_a_non_whitespace_or_unmapped_glyph_shows_ink() {
+        assert!(!shows_ink(Some(" ")));
+        assert!(!shows_ink(Some("")));
+        assert!(shows_ink(Some("A")));
+        assert!(shows_ink(None));
     }
 }

@@ -1,13 +1,19 @@
-//! Paragraph properties (`PAPX`) for legacy `.doc`, limited to list membership.
+//! Paragraph properties (`PAPX`) for legacy `.doc`, limited to list and table
+//! membership.
 //!
 //! [MS-DOC] stores paragraph formatting in `PAPX` grpprls held in 512-byte
 //! `PapxFkp` pages, indexed by byte offset (`FC`) through the FIB's
-//! `PlcfBtePapx`. This module reads only what #1550 needs: whether a paragraph
-//! is bound to an automatic list (`sprmPIlfo`) and at what depth
-//! (`sprmPIlvl`). Resolving the *number* Word paints requires `PlfLst` /
-//! `PlfLfo` and a counter walk, which is deliberately out of scope.
+//! `PlcfBtePapx`. This module reads whether a paragraph is bound to an
+//! automatic list (`sprmPIlfo`) and at what depth (`sprmPIlvl`), whether it
+//! sits in a table (`sprmPFInTable`) or ends a table row (`sprmPFTtp`), and
+//! -- since #2857 -- the number Word paints for a bound paragraph: the list
+//! identity (`ilfo` -> `LFO` -> `lsid`) and a counter walk over [MS-DOC]
+//! "Determining Level Number of a Paragraph", which is what keeps a list's
+//! sequence running across the headings between its paragraphs.
 
 use ahash::AHashMap;
+
+use super::list_numbers::{DocListMembership, ListFormats, NumberingState};
 
 /// `FibRgFcLcb97` pair holding `fcPlcfBtePapx`/`lcbPlcfBtePapx`.
 const FIB_FC_LCB_IDX_PLCF_BTE_PAPX: usize = 13;
@@ -29,31 +35,6 @@ const STI_HEADING_MAX: u16 = 9;
 /// cannot spin. ~keep
 const MAX_STYLE_BASE_DEPTH: usize = 8;
 
-/// `FibRgFcLcb97` pair holding `fcPlfLst` -- the list definition table.
-const FIB_FC_LCB_IDX_PLF_LST: usize = 73;
-
-/// `FibRgFcLcb97` pair holding `fcPlfLfo` -- the list format overrides that
-/// `ilfo` indexes into.
-const FIB_FC_LCB_IDX_PLF_LFO: usize = 74;
-
-/// `LSTF` record size in the `PlfLst` array.
-const LSTF_LEN: usize = 28;
-
-/// `LFO` record size in the `PlfLfo` array.
-const LFO_LEN: usize = 16;
-
-/// `LVLF` header size, before the two grpprls and the `Xst` that follow it.
-const LVLF_LEN: usize = 28;
-
-/// A list level with `nfc` 23 paints a bullet glyph rather than a number;
-/// 255 paints nothing. Everything else is an ordered numbering scheme
-/// ([MS-DOC] 2.9.131 `MSONFC`). ~keep
-const NFC_BULLET: u8 = 23;
-const NFC_NONE: u8 = 255;
-
-/// Number of `LVL` records a non-simple list carries, one per outline level.
-const LVL_COUNT_MULTILEVEL: usize = 9;
-
 /// `sprmPIlfo` -- the 1-based list index binding a paragraph to a list. Zero
 /// means the paragraph is not in a list. `spra` = 2, so a 2-byte operand.
 const SPRM_P_ILFO: u16 = 0x460B;
@@ -61,6 +42,37 @@ const SPRM_P_ILFO: u16 = 0x460B;
 /// `sprmPIlvl` -- the zero-based nesting depth within that list. `spra` = 1,
 /// so a 1-byte operand.
 const SPRM_P_ILVL: u16 = 0x260A;
+
+/// `sprmPFInTable` -- the paragraph is in a table cell. `spra` = 1.
+const SPRM_P_F_IN_TABLE: u16 = 0x2416;
+
+/// `sprmPFTtp` -- the paragraph is the table terminating paragraph that ends
+/// a row: it holds only the row's end mark. `spra` = 1.
+const SPRM_P_F_TTP: u16 = 0x2417;
+
+/// `sprmPItap` -- the paragraph's table depth (1 = outermost table). `spra` = 3,
+/// so a 4-byte operand.
+const SPRM_P_ITAP: u16 = 0x6649;
+
+/// `sprmPFInnerTableCell` -- the paragraph ends a cell of a table nested at
+/// depth two or more. `spra` = 1.
+const SPRM_P_F_INNER_TABLE_CELL: u16 = 0x244B;
+
+/// `sprmPFInnerTtp` -- the paragraph ends a row of a table nested at depth two
+/// or more. `spra` = 1.
+const SPRM_P_F_INNER_TTP: u16 = 0x244C;
+
+/// The deepest nesting Word writes ([MS-DOC] `sprmPItap` is at most 15).
+pub(crate) const MAX_TABLE_DEPTH: u8 = 15;
+
+/// `sprmTDefTable` and `sprmTDefTable10` -- a row's cell layout, the sprms
+/// whose length takes two bytes. A row's terminating paragraph carries the
+/// row's table sprms, so its PAPX has one.
+const SPRM_T_DEF_TABLE: u16 = 0xD608;
+const SPRM_T_DEF_TABLE_10: u16 = 0xD606;
+
+/// `sprmPChgTabs` -- tab stops changed; a length of 255 starts its long form.
+const SPRM_P_CHG_TABS: u16 = 0xC615;
 
 /// Every `PapxFkp` is exactly one 512-byte page, and its entry count lives in
 /// the final byte. ~keep
@@ -73,8 +85,9 @@ const BX_PAP_LEN: usize = 13;
 /// A paragraph's binding to an automatic list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListBinding {
-    /// 1-based index into the list-format overrides. Never zero: a zero
-    /// `ilfo` means "not in a list" and yields `None` rather than a binding.
+    /// 1-based index into the list-format overrides. Only a real binding
+    /// yields one: zero, 2047 (`ilfoNil`) and the negative values mean "not
+    /// in a list" and give `None` rather than a binding.
     pub ilfo: u16,
     /// Zero-based nesting depth. Absent `sprmPIlvl` means level 0.
     pub ilvl: u8,
@@ -95,24 +108,34 @@ fn sprm_operand_len(sprm: u16) -> Option<usize> {
     }
 }
 
-/// Scan a `grpprl` for the two sprms that describe list membership.
-fn list_binding_from_grpprl(grpprl: &[u8]) -> Option<ListBinding> {
-    let mut ilfo: Option<u16> = None;
-    let mut ilvl: u8 = 0;
+// Shared with CHPX so operands containing opcode-like bytes remain opaque. ~keep
+pub(super) fn sprm_operand_length(sprm: u16, operand: &[u8]) -> Option<usize> {
+    match sprm {
+        SPRM_T_DEF_TABLE | SPRM_T_DEF_TABLE_10 => {
+            let bytes = operand.get(..2)?;
+            Some(usize::from(u16::from_le_bytes([bytes[0], bytes[1]])) + 1)
+        }
+        SPRM_P_CHG_TABS if operand.first() == Some(&255) => {
+            let deleted = usize::from(*operand.get(1)?);
+            let added = usize::from(*operand.get(2 + 4 * deleted)?);
+            Some(3 + 4 * deleted + 3 * added)
+        }
+        _ if sprm >> 13 == 6 => Some(usize::from(*operand.first()?) + 1),
+        _ => sprm_operand_len(sprm),
+    }
+}
+
+/// Call `visit` with each sprm in a `grpprl` and its operand, stopping at the
+/// first one whose length cannot be read.
+fn for_each_sprm(grpprl: &[u8], mut visit: impl FnMut(u16, &[u8])) {
     let mut pos = 0usize;
 
     while pos + 2 <= grpprl.len() {
         let sprm = u16::from_le_bytes([grpprl[pos], grpprl[pos + 1]]);
         pos += 2;
 
-        let len = match sprm_operand_len(sprm) {
-            Some(len) => len,
-            // spra 6: variable, first operand byte is the length.
-            None if sprm >> 13 == 6 => match grpprl.get(pos) {
-                Some(&cb) => usize::from(cb) + 1,
-                None => break,
-            },
-            None => break,
+        let Some(len) = sprm_operand_length(sprm, &grpprl[pos..]) else {
+            break;
         };
 
         let operand = match grpprl.get(pos..pos + len) {
@@ -121,19 +144,75 @@ fn list_binding_from_grpprl(grpprl: &[u8]) -> Option<ListBinding> {
         };
         pos += len;
 
-        match sprm {
-            SPRM_P_ILFO if operand.len() >= 2 => {
-                ilfo = Some(u16::from_le_bytes([operand[0], operand[1]]));
-            }
-            SPRM_P_ILVL if !operand.is_empty() => ilvl = operand[0],
-            _ => {}
-        }
+        visit(sprm, operand);
     }
+}
 
-    match ilfo {
-        Some(ilfo) if ilfo != 0 => Some(ListBinding { ilfo, ilvl }),
-        _ => None,
-    }
+/// Scan a `grpprl` for the two sprms that describe list membership.
+pub(super) fn list_binding_from_grpprl(grpprl: &[u8]) -> Option<ListBinding> {
+    let mut ilfo: Option<u16> = None;
+    let mut ilvl: u8 = 0;
+
+    for_each_sprm(grpprl, |sprm, operand| match sprm {
+        SPRM_P_ILFO if operand.len() >= 2 => {
+            let raw = u16::from_le_bytes([operand[0], operand[1]]);
+            // `ilfo` is a signed 2-byte value ([MS-DOC] 2.9.219): 0 means the
+            // paragraph is not in a list, and 2047 (`ilfoNil`) and the
+            // negative values are how Word records a paragraph removed from
+            // one. Neither binds a list.
+            ilfo = (raw != 0 && raw != 0x07FF && raw < 0x8000).then_some(raw);
+        }
+        SPRM_P_ILVL if !operand.is_empty() => ilvl = operand[0],
+        _ => {}
+    });
+
+    ilfo.map(|ilfo| ListBinding { ilfo, ilvl })
+}
+
+/// A paragraph's place in a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TableParagraph {
+    /// The paragraph is the row's terminating paragraph (`sprmPFTtp`, or
+    /// `sprmPFInnerTtp` in a nested table).
+    pub row_end: bool,
+    /// The paragraph ends a cell of a nested table (`sprmPFInnerTableCell`).
+    /// Only set below depth one, where the cell mark is a paragraph mark.
+    pub inner_cell_end: bool,
+    /// Table depth (`sprmPItap`); 1 for an outermost table.
+    pub depth: u8,
+}
+
+/// Scan a `grpprl` for table membership; `None` when the paragraph is not in a
+/// table.
+fn table_paragraph_from_grpprl(grpprl: &[u8]) -> Option<TableParagraph> {
+    let mut in_table = false;
+    let mut row_end = false;
+    let mut inner_row_end = false;
+    let mut inner_cell_end = false;
+    let mut itap = 0u32;
+
+    for_each_sprm(grpprl, |sprm, operand| match sprm {
+        SPRM_P_F_IN_TABLE => in_table = operand.first().is_some_and(|&v| v != 0),
+        SPRM_P_F_TTP => row_end = operand.first().is_some_and(|&v| v != 0),
+        SPRM_P_F_INNER_TTP => inner_row_end = operand.first().is_some_and(|&v| v != 0),
+        SPRM_P_F_INNER_TABLE_CELL => inner_cell_end = operand.first().is_some_and(|&v| v != 0),
+        SPRM_P_ITAP => {
+            if let Some(bytes) = operand.get(..4) {
+                itap = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+        }
+        _ => {}
+    });
+
+    let row_end = row_end || inner_row_end;
+    // A row's terminating paragraph is in the table whether or not it also ~keep
+    // says so. ~keep
+    let depth = u8::try_from(itap).unwrap_or(u8::MAX);
+    (in_table || row_end || inner_cell_end || depth > 0).then_some(TableParagraph {
+        row_end,
+        inner_cell_end,
+        depth: depth.max(1),
+    })
 }
 
 /// Extract one `BxPap` entry's `GrpPrlAndIstd`: the paragraph's style index
@@ -160,135 +239,13 @@ fn style_and_grpprl_at(page: &[u8], b_offset: u8) -> Option<(u16, &[u8])> {
     Some((istd, run.get(2..)?))
 }
 
-/// Whether a list level paints numbers or bullets, resolved through
-/// `ilfo` -> `LFO` -> `lsid` -> `LSTF` -> `LVL[ilvl]` -> `nfc`.
-///
-/// `ElementKind::ListItem` requires an `ordered` flag, so this is not optional
-/// detail: emitting every list-bound paragraph as ordered would mislabel every
-/// bulleted list. Resolving `nfc` is a lookup, distinct from the counter walk
-/// that would be needed to paint the number itself -- which stays out of
-/// scope. ~keep
-#[derive(Default)]
-pub(super) struct ListFormats {
-    /// `(ilfo, ilvl)` -> ordered.
-    ordered_by_level: AHashMap<(u16, u8), bool>,
-}
-
-impl ListFormats {
-    pub(super) fn build(table_stream: &[u8], word_doc: &[u8], rg_fc_lcb_offset: usize) -> Self {
-        let mut formats = Self::default();
-
-        let Some((lst_fc, lst_lcb)) = read_fc_lcb(word_doc, rg_fc_lcb_offset, FIB_FC_LCB_IDX_PLF_LST) else {
-            return formats;
-        };
-        let Some((lfo_fc, lfo_lcb)) = read_fc_lcb(word_doc, rg_fc_lcb_offset, FIB_FC_LCB_IDX_PLF_LFO) else {
-            return formats;
-        };
-        // `lcbPlfLst` covers only the `cLst` count and the `LSTF` array; the
-        // variable-length `LVL` blocks follow immediately *after* it in the
-        // table stream. Slicing to `lcb` cuts every `LVL` off, which yields an
-        // empty format map that `is_ordered`'s default then silently papers
-        // over -- a bulleted list would report as ordered. ~keep
-        let (Some(plf_lst), Some(plf_lfo)) = (table_stream.get(lst_fc..), table_stream.get(lfo_fc..lfo_fc + lfo_lcb))
-        else {
-            return formats;
-        };
-
-        let nfc_by_lsid = parse_plf_lst(plf_lst, lst_lcb);
-
-        // PlfLfo: cLfo as u32, then that many 16-byte LFO records whose first
-        // field is the lsid of the list they override. `ilfo` is 1-based.
-        if plf_lfo.len() < 4 {
-            return formats;
-        }
-        let c_lfo = u32::from_le_bytes([plf_lfo[0], plf_lfo[1], plf_lfo[2], plf_lfo[3]]) as usize;
-        for i in 0..c_lfo {
-            let at = 4 + i * LFO_LEN;
-            let Some(record) = plf_lfo.get(at..at + LFO_LEN) else {
-                break;
-            };
-            let lsid = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
-            let Some(levels) = nfc_by_lsid.get(&lsid) else {
-                continue;
-            };
-            let ilfo = u16::try_from(i + 1).unwrap_or(u16::MAX);
-            for (ilvl, nfc) in levels.iter().enumerate() {
-                let ilvl = u8::try_from(ilvl).unwrap_or(u8::MAX);
-                formats
-                    .ordered_by_level
-                    .insert((ilfo, ilvl), *nfc != NFC_BULLET && *nfc != NFC_NONE);
-            }
-        }
-
-        formats
-    }
-
-    /// Whether the level paints an ordered number. Unknown levels default to
-    /// ordered, matching the automatic numbering this issue is about; a
-    /// bulleted list whose tables could not be read is the rarer case.
-    pub(super) fn is_ordered(&self, ilfo: u16, ilvl: u8) -> bool {
-        self.ordered_by_level.get(&(ilfo, ilvl)).copied().unwrap_or(true)
-    }
-}
-
 /// Read one `FibRgFcLcb97` pair, rejecting an absent or empty structure.
-fn read_fc_lcb(word_doc: &[u8], rg_fc_lcb_offset: usize, index: usize) -> Option<(usize, usize)> {
+pub(super) fn read_fc_lcb(word_doc: &[u8], rg_fc_lcb_offset: usize, index: usize) -> Option<(usize, usize)> {
     let at = rg_fc_lcb_offset + index * 8;
     let bytes = word_doc.get(at..at + 8)?;
     let fc = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     let lcb = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     (lcb > 0).then_some((fc, lcb))
-}
-
-/// Map each list's `lsid` to its per-level `nfc` values.
-///
-/// `PlfLst` is `cLst` as a 16-bit count, then that many fixed-size `LSTF`
-/// records, then the variable-length `LVL` blocks for each list in the same
-/// order -- one for a simple list, nine otherwise. The `LVL`s must be walked
-/// in sequence because each one's length depends on its own header.
-fn parse_plf_lst(plf_lst: &[u8], lcb: usize) -> AHashMap<u32, Vec<u8>> {
-    let mut nfc_by_lsid = AHashMap::new();
-    if plf_lst.len() < 2 {
-        return nfc_by_lsid;
-    }
-    let c_lst = usize::from(u16::from_le_bytes([plf_lst[0], plf_lst[1]]));
-    // The declared lcb must actually hold the LSTF array it claims to.
-    if 2 + c_lst * LSTF_LEN > lcb {
-        return nfc_by_lsid;
-    }
-
-    let mut lists: Vec<(u32, usize)> = Vec::with_capacity(c_lst);
-    for i in 0..c_lst {
-        let at = 2 + i * LSTF_LEN;
-        let Some(lstf) = plf_lst.get(at..at + LSTF_LEN) else {
-            return nfc_by_lsid;
-        };
-        let lsid = u32::from_le_bytes([lstf[0], lstf[1], lstf[2], lstf[3]]);
-        let f_simple_list = lstf[26] & 0x01 != 0;
-        lists.push((lsid, if f_simple_list { 1 } else { LVL_COUNT_MULTILEVEL }));
-    }
-
-    let mut pos = 2 + c_lst * LSTF_LEN;
-    for (lsid, level_count) in lists {
-        let mut nfcs = Vec::with_capacity(level_count);
-        for _ in 0..level_count {
-            let Some(lvlf) = plf_lst.get(pos..pos + LVLF_LEN) else {
-                return nfc_by_lsid;
-            };
-            nfcs.push(lvlf[4]);
-            let cb_grpprl_chpx = usize::from(lvlf[24]);
-            let cb_grpprl_papx = usize::from(lvlf[25]);
-            pos += LVLF_LEN + cb_grpprl_papx + cb_grpprl_chpx;
-            // Xst: a 16-bit character count followed by that many UTF-16 units.
-            let Some(cch) = plf_lst.get(pos..pos + 2) else {
-                return nfc_by_lsid;
-            };
-            pos += 2 + usize::from(u16::from_le_bytes([cch[0], cch[1]])) * 2;
-        }
-        nfc_by_lsid.insert(lsid, nfcs);
-    }
-
-    nfc_by_lsid
 }
 
 /// The document's style sheet, reduced to the one question this module asks:
@@ -385,6 +342,12 @@ pub(super) struct ParagraphListIndex {
     /// Paragraph style index (`istd`), for every paragraph that carries a
     /// `PAPX` -- not only list-bound ones.
     style_by_end_fc: AHashMap<u32, u16>,
+    style_runs: Vec<(u32, u32, u16)>,
+    /// FKP runs whose paragraphs sit in a table, as `(first FC, FC one past
+    /// the run, membership)`, sorted by their end. Looked up by range rather
+    /// than by the run's end: one run covers every consecutive paragraph that
+    /// shares a `PAPX`, and the cells of a row usually do. ~keep
+    table_runs: Vec<(u32, u32, TableParagraph)>,
 }
 
 impl ParagraphListIndex {
@@ -420,6 +383,8 @@ impl ParagraphListIndex {
             let pn = (u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) & 0x003F_FFFF) as usize;
             index.absorb_fkp_page(word_doc, pn);
         }
+        index.table_runs.sort_unstable_by_key(|&(_, end, _)| end);
+        index.style_runs.sort_unstable_by_key(|&(_, end, _)| end);
 
         index
     }
@@ -439,10 +404,13 @@ impl ParagraphListIndex {
         }
 
         for i in 0..crun {
+            let start_fc_at = i * 4;
             let end_fc_at = (i + 1) * 4;
-            let Some(raw) = page.get(end_fc_at..end_fc_at + 4) else {
+            let (Some(start), Some(raw)) = (page.get(start_fc_at..end_fc_at), page.get(end_fc_at..end_fc_at + 4))
+            else {
                 break;
             };
+            let start_fc = u32::from_le_bytes([start[0], start[1], start[2], start[3]]);
             let end_fc = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
 
             let b_offset = page[rgbx_at + i * BX_PAP_LEN];
@@ -452,10 +420,34 @@ impl ParagraphListIndex {
             // The FKP's rgfc entry i+1 is the FC one past the paragraph's last
             // character, i.e. just past its paragraph mark.
             self.style_by_end_fc.insert(end_fc, istd);
+            if start_fc < end_fc {
+                self.style_runs.push((start_fc, end_fc, istd));
+            }
             if let Some(binding) = list_binding_from_grpprl(grpprl) {
                 self.by_end_fc.insert(end_fc, binding);
             }
+            if let Some(table) = table_paragraph_from_grpprl(grpprl)
+                && start_fc < end_fc
+            {
+                self.table_runs.push((start_fc, end_fc, table));
+            }
         }
+    }
+
+    /// Table membership of the paragraph whose mark ends at `end_fc`: the run
+    /// that holds the mark's last byte.
+    fn table_for_paragraph_end(&self, end_fc: u32) -> Option<TableParagraph> {
+        let at = self.table_runs.partition_point(|&(_, end, _)| end < end_fc);
+        let &(start, _, table) = self.table_runs.get(at)?;
+        (start < end_fc).then_some(table)
+    }
+
+    pub(super) fn style_for_character_end(&self, end_fc: u32) -> u16 {
+        let at = self.style_runs.partition_point(|&(_, end, _)| end < end_fc);
+        self.style_runs
+            .get(at)
+            .filter(|&&(start, _, _)| start < end_fc)
+            .map_or(0, |&(_, _, style)| style)
     }
 
     /// Look up the binding for a paragraph whose mark ends at `end_fc`.
@@ -497,11 +489,30 @@ impl ListTables {
         self.styles.heading_level(self.index.style_for_paragraph_end(end_fc)?)
     }
 
-    /// Membership for the paragraph whose mark ends at `end_fc`.
-    pub(super) fn membership_for_paragraph_end(&self, end_fc: u32) -> Option<(u8, bool)> {
+    /// Table membership for the paragraph whose mark ends at `end_fc`.
+    pub(super) fn table_for_paragraph_end(&self, end_fc: u32) -> Option<TableParagraph> {
+        self.index.table_for_paragraph_end(end_fc)
+    }
+
+    /// Whether the paragraph whose mark ends at `end_fc` carries a list
+    /// binding, whether or not the list tables resolve it -- the question the
+    /// picture-location heuristics ask (#1550), where the numbering asks the
+    /// resolved one.
+    pub(super) fn is_list_bound_paragraph_end(&self, end_fc: u32) -> bool {
+        self.index.binding_for_paragraph_end(end_fc).is_some()
+    }
+
+    /// Membership and the number Word paints for the paragraph whose mark
+    /// ends at `end_fc`, advancing `state`'s counters; see
+    /// [`ListFormats::membership_for`](super::list_numbers::ListFormats).
+    pub(super) fn membership_for_paragraph_end(
+        &self,
+        end_fc: u32,
+        state: &mut NumberingState,
+    ) -> Option<DocListMembership> {
         self.index
             .binding_for_paragraph_end(end_fc)
-            .map(|binding| (binding.ilvl, self.formats.is_ordered(binding.ilfo, binding.ilvl)))
+            .and_then(|binding| self.formats.membership_for(binding, state))
     }
 }
 
@@ -516,6 +527,136 @@ mod tests {
         assert_eq!(sprm_operand_len(0x6000), Some(4), "spra 3 is a 4-byte operand");
         assert_eq!(sprm_operand_len(0xE000), Some(3), "spra 7 is a 3-byte operand");
         assert_eq!(sprm_operand_len(0xC000), None, "spra 6 is variable-length");
+    }
+
+    #[test]
+    fn table_membership_is_read_from_in_table_and_ttp() {
+        assert_eq!(table_paragraph_from_grpprl(&[0x03, 0x24, 0x01]), None, "sprmPJc alone");
+        assert_eq!(
+            table_paragraph_from_grpprl(&[0x16, 0x24, 0x01]),
+            Some(TableParagraph {
+                row_end: false,
+                inner_cell_end: false,
+                depth: 1
+            })
+        );
+        assert_eq!(
+            table_paragraph_from_grpprl(&[0x16, 0x24, 0x01, 0x17, 0x24, 0x01]),
+            Some(TableParagraph {
+                row_end: true,
+                inner_cell_end: false,
+                depth: 1
+            })
+        );
+        assert_eq!(table_paragraph_from_grpprl(&[0x16, 0x24, 0x00]), None, "fInTable off");
+    }
+
+    #[test]
+    fn nested_table_depth_and_inner_marks_are_read() {
+        // sprmPItap = 2, sprmPFInnerTableCell on, no fInTable: still a table paragraph.
+        assert_eq!(
+            table_paragraph_from_grpprl(&[0x49, 0x66, 2, 0, 0, 0, 0x4B, 0x24, 1]),
+            Some(TableParagraph {
+                row_end: false,
+                inner_cell_end: true,
+                depth: 2
+            })
+        );
+        // sprmPFInnerTtp ends a nested row.
+        assert_eq!(
+            table_paragraph_from_grpprl(&[0x49, 0x66, 3, 0, 0, 0, 0x4C, 0x24, 1]),
+            Some(TableParagraph {
+                row_end: true,
+                inner_cell_end: false,
+                depth: 3
+            })
+        );
+        assert_eq!(table_paragraph_from_grpprl(&[0x49, 0x66, 0, 0, 0, 0]), None, "itap 0");
+    }
+
+    #[test]
+    fn table_membership_is_read_after_a_table_definition() {
+        // sprmTDefTable first, as long as a row of 12 cells makes it: its ~keep
+        // 2-byte length (the operand's size minus one) must be read as such ~keep
+        // for the flags after it to be found. ~keep
+        let mut grpprl = vec![0x08, 0xD6, 0x01, 0x01];
+        grpprl.extend_from_slice(&[0; 256]);
+        grpprl.extend_from_slice(&[0x16, 0x24, 0x01, 0x17, 0x24, 0x01]);
+        assert_eq!(
+            table_paragraph_from_grpprl(&grpprl),
+            Some(TableParagraph {
+                row_end: true,
+                inner_cell_end: false,
+                depth: 1
+            })
+        );
+
+        // sprmPChgTabs in its long form: one tab deleted, two added. ~keep
+        let mut grpprl = vec![0x15, 0xC6, 255, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+        grpprl.extend_from_slice(&[0x16, 0x24, 0x01]);
+        assert_eq!(
+            table_paragraph_from_grpprl(&grpprl),
+            Some(TableParagraph {
+                row_end: false,
+                inner_cell_end: false,
+                depth: 1
+            })
+        );
+    }
+
+    #[test]
+    fn table_runs_are_looked_up_by_the_range_that_holds_the_mark() {
+        let index = ParagraphListIndex {
+            table_runs: vec![
+                (
+                    100,
+                    120,
+                    TableParagraph {
+                        row_end: false,
+                        inner_cell_end: false,
+                        depth: 1,
+                    },
+                ),
+                (
+                    120,
+                    122,
+                    TableParagraph {
+                        row_end: true,
+                        inner_cell_end: false,
+                        depth: 1,
+                    },
+                ),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            index.table_for_paragraph_end(106),
+            Some(TableParagraph {
+                row_end: false,
+                inner_cell_end: false,
+                depth: 1
+            }),
+            "inside a run"
+        );
+        assert_eq!(
+            index.table_for_paragraph_end(120),
+            Some(TableParagraph {
+                row_end: false,
+                inner_cell_end: false,
+                depth: 1
+            }),
+            "a run's last byte"
+        );
+        assert_eq!(
+            index.table_for_paragraph_end(122),
+            Some(TableParagraph {
+                row_end: true,
+                inner_cell_end: false,
+                depth: 1
+            })
+        );
+        assert_eq!(index.table_for_paragraph_end(100), None, "before the first run");
+        assert_eq!(index.table_for_paragraph_end(130), None, "after the last run");
     }
 
     #[test]
@@ -534,6 +675,21 @@ mod tests {
             None,
             "ilfo == 0 is Word's encoding for 'no list', not a binding to list 0"
         );
+    }
+
+    #[test]
+    fn special_ilfo_values_mean_not_in_a_list() {
+        // 2047 is `ilfoNil`; 65535 (-1) and 63489 (-2047) are negative as the
+        // signed 2-byte value [MS-DOC] 2.9.219 gives the operand.
+        for raw in [2047u16, 65535, 63489] {
+            let mut grpprl = vec![0x0B, 0x46];
+            grpprl.extend_from_slice(&raw.to_le_bytes());
+            assert_eq!(
+                list_binding_from_grpprl(&grpprl),
+                None,
+                "ilfo {raw} records a paragraph removed from a list"
+            );
+        }
     }
 
     #[test]

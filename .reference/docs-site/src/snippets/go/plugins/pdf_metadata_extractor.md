@@ -5,7 +5,7 @@ import (
 	"log"
 	"sync/atomic"
 
-	"github.com/xberg-io/xberg/packages/go"
+	"github.com/xberg-io/xberg/packages/go/v2"
 )
 
 type pdfMetadataObserver struct {
@@ -30,7 +30,7 @@ func (processor *pdfMetadataObserver) EstimatedDurationMs(_ xberg.ExtractedDocum
 	return 1
 }
 func (processor *pdfMetadataObserver) Process(
-	result xberg.ExtractedDocument,
+	result *xberg.ExtractedDocument,
 	_ xberg.ExtractionConfig,
 ) error {
 	if result.Metadata != nil && result.Metadata.Title != nil {

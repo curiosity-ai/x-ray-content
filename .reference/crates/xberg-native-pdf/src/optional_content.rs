@@ -23,9 +23,10 @@
 //!  - ISO 32000-1:2008 §8.11.2.2 — Optional Content Membership Dictionaries
 //!  - ISO 32000-1:2008 §7.9.2 — Text string encoding (UTF-16BE/LE/PDFDocEncoding)
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, ResolvedObject};
 use crate::object::Object;
 
 /// Compute the document's default-off OCG names per ISO 32000-1 §8.11.4.
@@ -45,7 +46,7 @@ use crate::object::Object;
 /// `default_off | excluded_layers` to get the effective "off" set for filtering.
 pub fn compute_default_off_ocgs(doc: &PdfDocument) -> HashSet<String> {
     let mut off = HashSet::new();
-    let catalog = match doc.catalog() {
+    let catalog = match doc.catalog_shared() {
         Ok(c) => c,
         Err(_) => return off,
     };
@@ -88,12 +89,8 @@ pub fn compute_default_off_ocgs(doc: &PdfDocument) -> HashSet<String> {
     off
 }
 
-fn resolve_indirect(obj: Option<&Object>, doc: &PdfDocument) -> Option<Object> {
-    let obj = obj?;
-    match obj.as_reference() {
-        Some(r) => doc.load_object(r).ok(),
-        None => Some(obj.clone()),
-    }
+fn resolve_indirect<'a>(obj: Option<&'a Object>, doc: &PdfDocument) -> Option<ResolvedObject<'a>> {
+    doc.resolve_borrowed(obj?).ok()
 }
 
 fn collect_ocg_name_set(arr_obj: Option<&Object>, doc: &PdfDocument) -> HashSet<String> {
@@ -107,12 +104,8 @@ fn collect_ocg_name_set(arr_obj: Option<&Object>, doc: &PdfDocument) -> HashSet<
         None => return names,
     };
     for item in arr {
-        let resolved = match item.as_reference() {
-            Some(r) => match doc.load_object(r) {
-                Ok(o) => o,
-                Err(_) => continue,
-            },
-            None => item.clone(),
+        let Ok(resolved) = doc.resolve_borrowed(item) else {
+            continue;
         };
         if let Some(d) = resolved.as_dict() {
             if let Some(Object::Name(n)) = d.get("Name") {
@@ -153,37 +146,9 @@ impl OcmdPolicy {
 
 /// Decode a PDF text string per ISO 32000-1 §7.9.2.
 ///
-/// Handles:
-///  - UTF-16BE with `FE FF` BOM
-///  - UTF-16LE with `FF FE` BOM
-///  - UTF-8 (lenient — non-spec PDFs sometimes embed raw UTF-8)
-///  - PDFDocEncoding fallback (the spec default for non-BOM strings)
-pub fn decode_pdf_text_string(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let utf16_pairs: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-            .collect();
-        String::from_utf16(&utf16_pairs).unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
-    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let utf16_pairs: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect();
-        String::from_utf16(&utf16_pairs).unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
-    } else {
-        String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| {
-            bytes
-                .iter()
-                .filter_map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b))
-                .collect()
-        })
-    }
-}
+/// Kept here as a re-export for callers of this module; the canonical
+/// implementation lives in [`crate::object::decode_pdf_text_string`].
+pub use crate::object::decode_pdf_text_string;
 
 /// Check if a `Name` value (which can be either a `/Name` token or a PDF string)
 /// matches any entry in `excluded`.
@@ -213,33 +178,47 @@ pub fn resolve_bdc_properties(
     resources: Option<&Object>,
     doc: Option<&PdfDocument>,
 ) -> Option<HashMap<String, Object>> {
+    resolve_bdc_properties_cow(properties, resources, doc).map(Cow::into_owned)
+}
+
+/// [`resolve_bdc_properties`] borrowing an inline dictionary instead of copying it, which is the
+/// common `BDC` operand. A name reference resolves through the document and stays owned. ~keep
+pub(crate) fn resolve_bdc_properties_cow<'a>(
+    properties: &'a Object,
+    resources: Option<&Object>,
+    doc: Option<&PdfDocument>,
+) -> Option<Cow<'a, HashMap<String, Object>>> {
     if let Some(dict) = properties.as_dict() {
-        return Some(dict.clone());
+        return Some(Cow::Borrowed(dict));
     }
 
     let prop_name = properties.as_name()?;
     let resources = resources?;
     let doc = doc?;
+    let shared_resources;
     let res_dict = if let Some(res_ref) = resources.as_reference() {
-        doc.load_object(res_ref).ok()?
+        shared_resources = doc.load_object_shared(res_ref).ok()?;
+        shared_resources.as_dict()?
     } else {
-        resources.clone()
+        resources.as_dict()?
     };
-    let res_dict = res_dict.as_dict()?;
     let properties_dict_obj = res_dict.get("Properties")?;
+    let shared_properties;
     let properties_dict = if let Some(r) = properties_dict_obj.as_reference() {
-        doc.load_object(r).ok()?
+        shared_properties = doc.load_object_shared(r).ok()?;
+        shared_properties.as_dict()?
     } else {
-        properties_dict_obj.clone()
+        properties_dict_obj.as_dict()?
     };
-    let properties_dict = properties_dict.as_dict()?;
     let prop_obj = properties_dict.get(prop_name)?;
+    let shared_property;
     let resolved = if let Some(r) = prop_obj.as_reference() {
-        doc.load_object(r).ok()?
+        shared_property = doc.load_object_shared(r).ok()?;
+        shared_property.as_dict()?
     } else {
-        prop_obj.clone()
+        prop_obj.as_dict()?
     };
-    resolved.as_dict().cloned()
+    Some(Cow::Owned(resolved.clone()))
 }
 
 /// Collect the `/Name` strings of every OCG referenced by an OCMD `/OCGs` entry.
@@ -256,13 +235,8 @@ fn collect_ocmd_ocg_names(ocgs_obj: &Object, doc: &PdfDocument) -> Vec<Object> {
 
     let mut names = Vec::with_capacity(refs.len());
     for obj in refs {
-        let resolved = if let Some(r) = obj.as_reference() {
-            match doc.load_object(r) {
-                Ok(o) => o,
-                Err(_) => continue,
-            }
-        } else {
-            obj.clone()
+        let Ok(resolved) = doc.resolve_borrowed(obj) else {
+            continue;
         };
         if let Some(d) = resolved.as_dict()
             && let Some(name_obj) = d.get("Name")
@@ -329,10 +303,7 @@ fn evaluate_visibility_expression(expr: &Object, doc: &PdfDocument, excluded: &H
             return true; // permissive: don't suppress on malformed/circular input ~keep
         }
 
-        let resolved = match expr.as_reference() {
-            Some(r) => doc.load_object(r).unwrap_or_else(|_| expr.clone()),
-            None => expr.clone(),
-        };
+        let resolved = doc.resolve_borrowed(expr).unwrap_or(ResolvedObject::Direct(expr));
 
         if let Some(d) = resolved.as_dict() {
             if let Some(name) = d.get("Name") {
@@ -400,13 +371,8 @@ pub fn annotation_is_excluded(oc_obj: &Object, doc: &PdfDocument, excluded: &Has
     if excluded.is_empty() {
         return false;
     }
-    let resolved = if let Some(r) = oc_obj.as_reference() {
-        match doc.load_object(r) {
-            Ok(o) => o,
-            Err(_) => return false,
-        }
-    } else {
-        oc_obj.clone()
+    let Ok(resolved) = doc.resolve_borrowed(oc_obj) else {
+        return false;
     };
     let dict = match resolved.as_dict() {
         Some(d) => d,
@@ -496,6 +462,82 @@ mod tests {
         excluded.insert("Layer".to_string());
         let bytes: Vec<u8> = b"\xFF\xFEL\x00a\x00y\x00e\x00r\x00".to_vec();
         assert!(ocg_name_is_excluded(&Object::String(bytes), &excluded));
+    }
+
+    /// Catalog and empty page tree as objects 1 and 2, then `bodies` as objects 3, 4, ...
+    fn document_with_objects(bodies: &[&str]) -> PdfDocument {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![pdf.len()];
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        for (index, body) in bodies.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 3).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        let size = offsets.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for offset in &offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+        PdfDocument::from_bytes(pdf).expect("open synthetic document")
+    }
+
+    #[test]
+    fn named_bdc_properties_resolve_through_indirect_levels_without_copying_them() {
+        let document = document_with_objects(&[
+            "<< /Properties 4 0 R /Font << /F1 << /Type /Font >> >> >>",
+            "<< /MC0 5 0 R /MC1 << /Type /OCG /Name /Inline >> >>",
+            "<< /Type /OCG /Name /Watermark >>",
+        ]);
+        let resources = Object::Reference(crate::object::ObjectRef::new(3, 0));
+        let resolve =
+            |name: &str| resolve_bdc_properties(&Object::Name(name.into()), Some(&resources), Some(&document));
+
+        let indirect = resolve("MC0").expect("indirect property dictionary");
+        assert_eq!(indirect.get("Name").and_then(Object::as_name), Some("Watermark"));
+        let direct = resolve("MC1").expect("direct property dictionary");
+        assert_eq!(direct.get("Name").and_then(Object::as_name), Some("Inline"));
+        assert_eq!(resolve("Missing"), None);
+
+        let copies_before = document.cached_object_clone_count();
+        assert_eq!(resolve("MC0"), Some(indirect));
+        assert_eq!(resolve("MC1"), Some(direct));
+        assert_eq!(
+            document.cached_object_clone_count(),
+            copies_before,
+            "warm lookups must borrow the cached Resources and Properties dictionaries"
+        );
+    }
+
+    #[test]
+    fn inline_and_direct_bdc_properties_resolve_without_a_document_lookup() {
+        let inline = Object::Dictionary(HashMap::from([("MCID".to_string(), Object::Integer(7))]));
+        assert_eq!(
+            resolve_bdc_properties(&inline, None, None).and_then(|dict| dict.get("MCID").and_then(Object::as_integer)),
+            Some(7)
+        );
+
+        let document = document_with_objects(&[]);
+        let resources = Object::Dictionary(HashMap::from([(
+            "Properties".to_string(),
+            Object::Dictionary(HashMap::from([
+                ("MC0".to_string(), inline.clone()),
+                ("NotADict".to_string(), Object::Integer(1)),
+            ])),
+        )]));
+        let resolve =
+            |name: &str| resolve_bdc_properties(&Object::Name(name.into()), Some(&resources), Some(&document));
+        assert_eq!(resolve("MC0").as_ref(), inline.as_dict());
+        assert_eq!(resolve("NotADict"), None);
+        assert_eq!(
+            resolve_bdc_properties(&Object::Name("MC0".into()), Some(&resources), None),
+            None
+        );
     }
 
     #[test]

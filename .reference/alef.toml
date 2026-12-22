@@ -6,7 +6,10 @@
 # for. 0.83.0 additionally fixes the php/napi/pyo3 mirror defaults, the elixir bytes
 # hop and the typescript/wasm mock-url builder that this repo's e2e legs were red on.
 # ~keep
-alef_version = "0.85.7"
+alef_version = "0.135.24"
+# Alef 0.115.5 emits a redundant PathBuf conversion closure in the Dart bridge. ~keep
+# This supported allow-list applies only to generated Rust bindings. ~keep
+extra_clippy_allows = ["redundant_closure"]
 languages = [
   "python",
   "node",
@@ -25,10 +28,20 @@ languages = [
   "zig",
 ]
 
-
 [workspace.tools]
 python_package_manager = "uv"
 node_package_manager = "pnpm"
+
+# Extra licenses declared in a generated Maven POM's <licenses> block, after the
+# project's MIT entry: the native libraries the Java and Kotlin packages bundle.
+# The notice bundle (THIRD_PARTY_LICENSES.md) carries every license text. ~keep
+[workspace.package_metadata]
+additional_licenses = [
+  { name = "MPL-2.0", url = "https://www.mozilla.org/MPL/2.0/", comments = "libwpd and librevenge, statically linked for WordPerfect" },
+  { name = "Apache-2.0", url = "https://www.apache.org/licenses/LICENSE-2.0", comments = "Tesseract OCR, bundled on the OCR channels" },
+  { name = "BSD-3-Clause", url = "https://opensource.org/license/bsd-3-clause", comments = "PDFium, bundled for PDF rendering" },
+  { name = "MIT", url = "https://opensource.org/license/mit", comments = "ONNX Runtime, bundled for OCR and ML" },
+]
 
 [workspace.ownership]
 user_owned = [
@@ -38,22 +51,19 @@ user_owned = [
   "e2e/java/pom.xml",
   "e2e/kotlin_android/build.gradle.kts",
   "e2e/node/package.json",
+  "e2e/php/composer.json",
   "e2e/swift_e2e/Package.swift",
   "e2e/wasm/package.json",
   "e2e/zig/build.zig",
+  "packages/dart/pubspec.yaml",
+  "packages/elixir/lib/xberg/extract_input.ex",
+  # Preserve two-component Java record patterns. Per-input PDF limits use the JSON entry point.
+  "packages/java/io/xberg/ExtractInputWithOptions.java",
   "packages/kotlin-android/gradle/wrapper/gradle-wrapper.properties",
+  # Keep Kotlin constructor and copy references unambiguous. PDF limits use the JSON entry point.
+  "packages/kotlin-android/src/main/kotlin/io/xberg/ExtractInputWithOptions.kt",
   "packages/kotlin-android/src/test/kotlin/io/xberg/XbergScaffoldTest.kt",
-  "test_apps/csharp/Xberg.E2eTests.csproj",
-  "test_apps/dart/pubspec.yaml",
-  "test_apps/go/go.mod",
-  "test_apps/homebrew/README.md",
-  "test_apps/java/pom.xml",
-  "test_apps/kotlin_android/build.gradle.kts",
-  "test_apps/kotlin_android/gradle/wrapper/gradle-wrapper.properties",
-  "test_apps/node/package.json",
-  "test_apps/swift_e2e/Package.swift",
-  "test_apps/wasm/package.json",
-  "test_apps/zig/build.zig",
+  "packages/zig/test/xberg_test.zig",
 ]
 
 [workspace.dto]
@@ -67,6 +77,8 @@ go = "struct"
 java = "record"
 csharp = "record"
 
+[workspace.targets]
+mac_intel = false
 
 [workspace.generate]
 bindings = true
@@ -92,7 +104,7 @@ reference_link_style = "extensionless"
 
 # Include the command modules that define `#[command(flatten)]` structs (e.g.
 [workspace.docs.cli]
-sources = ["crates/xberg-cli/src/main.rs", "crates/xberg-cli/src/commands/overrides.rs"]
+sources = ["crates/xberg-cli/src/main.rs", "crates/xberg-cli/src/commands/overrides/mod.rs"]
 
 [workspace.docs.mcp]
 sources = ["crates/xberg/src/mcp/server.rs"]
@@ -139,6 +151,18 @@ description = "Available embedding model presets when the embeddings feature is 
 [workspace.docs.skills]
 template_dir = "templates/docs/skills"
 outputs = [".codex/skills", ".agents/skills", ".github/skills", ".claude/skills"]
+
+[workspace.docs.skills.templates.api]
+template = "api/SKILL.md.jinja"
+output = "api/SKILL.md"
+
+[workspace.docs.skills.templates.cli]
+template = "cli/SKILL.md.jinja"
+output = "cli/SKILL.md"
+
+[workspace.docs.skills.templates.mcp]
+template = "mcp/SKILL.md.jinja"
+output = "xberg-mcp-reference/SKILL.md"
 
 [workspace.docs.snippets]
 dirs = ["docs-site/src/snippets-generated"]
@@ -195,10 +219,10 @@ rust_features = ["api", "keywords-yake", "embedding-presets", "pdf"]
 # hand-authored plugin snippets failed on `unresolved import async_trait`
 # rather than on anything wrong with their own code. Kept at the workspace
 # version (Cargo.toml:51). ~keep
-rust_dependencies = { tokio = { version = "1.53.1", features = [
+rust_dependencies = { tokio = { version = "1.54.0", features = [
   "macros",
   "rt-multi-thread",
-] }, serde_json = { version = "1.0.151" }, async-trait = { version = "0.1.92" }, tracing = { version = "0.1" }, reqwest = { version = "0.13.4", default_features = false, features = [
+] }, serde_json = { version = "1.0.157" }, async-trait = { version = "0.1.92" }, tracing = { version = "0.1" }, reqwest = { version = "0.13.5", default_features = false, features = [
   "json",
   "multipart",
 ] } }
@@ -252,7 +276,7 @@ manifest = "packages/elixir/mix.exs"
 cwd = "packages/java"
 manifest = "packages/java/pom.xml"
 before = [
-  "if [ -x /usr/libexec/java_home ]; then JAVA_HOME=$(/usr/libexec/java_home -v 25); else JAVA_HOME=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/ *java.home = //p'); fi; export JAVA_HOME; if [ ! -d target/classes ]; then mvn -q -Dcheckstyle.skip -DskipTests compile; fi && mvn -q -DskipTests dependency:copy-dependencies",
+  "JAVA_HOME=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/ *java.home = //p'); test -x \"$JAVA_HOME/bin/java\" || exit 1; export JAVA_HOME; if [ ! -d target/classes ]; then mvn -q -Dcheckstyle.skip -DskipTests compile; fi && mvn -q -DskipTests dependency:copy-dependencies",
 ]
 
 [workspace.docs.snippets.sessions.csharp]
@@ -338,7 +362,6 @@ include_paths = ["crates/xberg-ffi/include"]
 cwd = "crates/xberg-ffi/include"
 manifest = "crates/xberg-ffi/include/xberg.h"
 
-
 [workspace.sync]
 extra_paths = [
   "packages/python/xberg/__init__.py",
@@ -352,8 +375,112 @@ extra_paths = [
   "Cargo.toml",
 ]
 
+# Alef 0.135.5 returns -1 for a zero handle here without setting the last error.
+# Keep the presence check consistent with the other invalid-handle paths. ~keep
+[[workspace.sync.text_replacements]]
+path = "crates/xberg-ffi/src/lib.rs"
+search = '''(fn xberg_extract_input_with_options_has_pdf_page_limit\(handle: AlefHandle\) -> i32 \{\n    catch_ffi_panic\(-1, \|\| \{\n        if handle == 0 \{\n)(?:            set_handle_error\(&HandleError::InvalidZero\);\n)?(            return -1;)'''
+replace = '''${1}            set_handle_error(&HandleError::InvalidZero);
+${2}'''
+
+# Correct the page-limit entries whose public types differ from Alef's inferred types. ~keep
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-c.md"
+search = '''(?m)^\| `pdf_page_limit` \| .*\n(?:\nSet `pdf_page_limit` in the options JSON.*\n)?'''
+replace = '''| `pdf_page_limit` | `int64_t` getter | Absent | Read this optional value with `xberg_extract_input_with_options_pdf_page_limit`. |
+
+Set `pdf_page_limit` in the options JSON passed to `xberg_extract_input_with_options_from_json` or `xberg_extract_batch_with_input_options_json`. Call `xberg_extract_input_with_options_has_pdf_page_limit` before reading it. The presence check returns `1` for present, `0` for absent, and `-1` for an invalid handle. Use `xberg_last_error_code` for details.
+'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-dart.md"
+search = '''(?ms)(^#### extractWithInputOptions\(\)\n.*?\*\*Signature:\*\*\n\n)```dart\n.*?\n```\n\n\*\*Example:\*\*\n\n```dart\n.*?\n```'''
+replace = '''${1}```dart
+static Future<ExtractionResult> extractWithInputOptions(
+  ExtractInputWithOptions input, {
+  ExtractionConfig? config,
+})
+```
+
+**Example:**
+
+```dart
+// Call once at application startup before using XbergBridge.
+await RustLib.init();
+
+final input = ExtractInput(kind: ExtractInputKind.uri, uri: 'report.pdf');
+final result = await XbergBridge.extractWithInputOptions(
+  ExtractInputWithOptions(input: input, pdfPageLimit: 2),
+);
+```'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-dart.md"
+search = '''(?ms)(^#### extractWithInputOptions\(\)\n.*?^\| `config` \| `ExtractionConfig\??` \| )(?:Yes|No)'''
+replace = '''${1}No'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-go.md"
+search = '''(?ms)(?:^#### ExtractInputWithOptions\n.*?^---\n\n)?^#### ExtractedDocument$'''
+replace = '''#### ExtractInputWithOptions
+
+Input type accepted by `ExtractBatchWithInputOptions`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Input` | `*ExtractInput` | The bytes or URI input, including per-input overrides. |
+| `UseLayoutForMarkdown` | `*bool` | Optional override for PDF layout extraction. |
+
+For a page limit, use `ExtractBatchWithPageLimits` with `ExtractInputWithPageLimit`, which embeds the two-field type and adds `PdfPageLimit *int64`.
+
+---
+
+#### ExtractedDocument'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-java.md"
+search = '''(?m)^(?:\| `pdfPageLimit` \| `@Nullable Long` \| .*\n|\n?Set `pdf_page_limit` in each input's JSON.*\n)'''
+replace = '''
+
+Set `pdf_page_limit` in each input's JSON and call `Xberg.extractBatchWithInputOptionsJson`. See [the batch example](/reference/examples/batch/).
+'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-kotlin-android.md"
+search = '''(?m)^(?:\| `pdfPageLimit` \| `Long\?` \| .*\n|\n?Set `pdf_page_limit` in each input's JSON.*\n)'''
+replace = '''
+
+Set `pdf_page_limit` in each input's JSON and call `Xberg.extractBatchWithInputOptionsJson`. See [the batch example](/reference/examples/batch/).
+'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-rust.md"
+search = '''(?m)^(?:let mut input = ExtractInputWithOptions::new\(ExtractInput::from_uri\("document\.pdf"\)\);\ninput\.pdf_page_limit = Some\(2\);\n)?let result = extract_with_input_options\((?:ExtractInputWithOptions::default\(\)|input), &ExtractionConfig::default\(\)\)\.await\?;$'''
+replace = '''let mut input = ExtractInputWithOptions::new(ExtractInput::from_uri("document.pdf"));
+input.pdf_page_limit = Some(2);
+let result = extract_with_input_options(input, &ExtractionConfig::default()).await?;'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-typescript.md"
+search = '''(?m)^(\| `pdfPageLimit` \| )`number(?: \\\| null)?` \| (?:`null`|Omitted)( \| .*)$'''
+replace = '''${1}`number` | Omitted${2}'''
+
+[[workspace.sync.text_replacements]]
+path = "docs-site/src/content/docs/reference/api-wasm.md"
+search = '''(?m)^Uses the same fields and semantics as (?:`ExtractInputWithOptions`|\[`ExtractInputWithOptions`\]\([^()\n]+#extractinputwithoptions\))\. This is$'''
+replace = '''Uses the same fields and semantics as [`ExtractInputWithOptions`](/reference/types/#extractinputwithoptions). This is'''
+
 [workspace.poly]
 exclude = [
+  # ai-rulez verifies generated bytes; formatting these manifests would invalidate provenance. ~keep
+  "/plugin/plugin.json",
+  "/plugin/mcp.json",
+  "/plugin/.pi/**",
+  "/plugin/.github/**",
+  "/.github/plugin/**",
+  "/.cursor-plugin/marketplace.json",
+  "/.ai-rulez/.generated-manifest.json",
+  "/plugin/.ai-rulez/.generated-manifest.json",
   "docs-site/src/snippets/**",
   "**/_generated/**",
   "**/coverage/**",
@@ -363,7 +490,23 @@ exclude = [
   "**/vendored/**",
   "**/stopwords/**",
   "**/testdata/**",
+  # Vendored PDFium SDK headers must remain byte-identical to the packaged upstream
+  # release; clang-format rewrites them and obscures provenance without adding coverage. ~keep
+  "crates/xberg-pdfium-render/include/pdfium_*/**",
+  # Lint coverage on the ~354 generated e2e files is deliberately zero, not accidentally
+  # zero: they are per-language Alef output and cannot be made to satisfy hand-written-code
+  # lint rules (docstring/annotation/complexity checks fire on generator structure, not
+  # human choices). The real gate is execution + freshness, both already wired: the CI E2E
+  # workflow's `e2e-tests` matrix runs all 14 languages, and the `e2e-freshness` job
+  # (`mise run e2e:verify`) regenerates and diffs the tree so a stale commit fails CI. `poly
+  # lint e2e/**` reporting "0 files linted, exit 0" is therefore not a silent gap -- do not
+  # remove this exclude to "fix" that read without first replacing execution+freshness with
+  # something at least as strong. ~keep
   "e2e/**",
+  # Alef formats this generated build file with the required Zig 0.17 formatter. Poly 0.28.2
+  # still applies the pre-0.17 continuation indentation and would undo Zig's canonical output;
+  # compilation and Alef freshness remain the authoritative checks. ~keep
+  "packages/zig/build.zig",
   "**/*.diff",
   "**/*.patch",
   "**/frb_generated.rs",
@@ -401,6 +544,20 @@ exclude = [
   # poly silently re-breaks the pin: it collapsed the `fixtures` array onto one
   # line in 888023d75d, and 8a60458a7dd was an earlier re-pin for the same cause. ~keep
   "tools/benchmark-harness/cohorts/**",
+  # Extractor output compared byte-for-byte by tests/pdf_regression_pages.rs, with OCR off
+  # (regression_pages) and with OCR on (regression_pages_ocr); a rumdl reformat changes
+  # many of them and fails that test, and their heading levels are whatever the extractor
+  # emits. ~keep
+  "crates/xberg/tests/fixtures/pdf/regression_pages/**",
+  "crates/xberg/tests/fixtures/pdf/regression_pages_ocr/**",
+  "/skills/**",
+  # adrlint owns ADR Markdown with its own rumdl config and content-hash lock; poly would
+  # double-report and its lock-unaware formatter would break locks. ~keep
+  "/adrs/**",
+  # The third-party notice bundle is generated from the dependency graph and pinned sources by
+  # scripts/ci/generate-notices.py; a lint or format rewrite of an embedded license text would
+  # change the bytes its digest is checked against. `mise run notices:check` is its gate. ~keep
+  "/THIRD_PARTY_LICENSES.md",
 ]
 
 # Appended only to poly's `file_safety` builtin hook. swift-bridge emits its
@@ -409,7 +566,22 @@ exclude = [
 # since 4b6453ab18, and only fails the hook on a regen that actually changes it,
 # which is why it was missed when the sibling Xberg.swift was excluded. This is
 # generator output, not a size regression to fix. ~keep
-file-safety-exclude = ["packages/swift/Sources/RustBridge/xberg-swift.swift"]
+file-safety-exclude = [
+  # Main's licensed two-page font fixture is 688 KiB; retain its exact regression bytes. ~keep
+  "crates/xberg/tests/fixtures/pdf/wrong-script-tounicode-2830/arabic-and-bengali.pdf",
+  "packages/swift/Sources/RustBridge/xberg-swift.swift",
+  # Alef emits the complete Zig API as one generated source file; adding a public type pushed it
+  # past the generic 500 KiB guard, and splitting it requires a generator change. ~keep
+  "packages/zig/src/xberg.zig",
+  # alef generates one API reference page per language from the whole public surface, so
+  # these grow with the API and have no split option. api-rust.md crossed the 500 KiB limit
+  # on the 1.1.4 regen and api-c.md is 12 KiB behind it. Generator output, not a size
+  # regression. ~keep
+  "docs-site/src/content/docs/reference/api-*.md",
+  # The generated third-party notice bundle carries one copy of every distinct license text the
+  # shipped graphs resolve; its size tracks the dependency count, not a hand-written regression. ~keep
+  "THIRD_PARTY_LICENSES.md",
+]
 
 # Opt-in comment-removal sweep. Preserve doc comments (rustdoc is required on
 # public items), TODO/FIXME (actionable), and SAFETY/license markers. Generated
@@ -424,136 +596,189 @@ use-default-ignores = true
 preserve-patterns = ["SAFETY", "SPDX", "Copyright", "License", "licensed under", "namespace"]
 
 [workspace.poly.typos.extend-words]
-# word-split example "eigenv"+"alue" in a kerning comment ~keep
-alue = "alue"
-# PDF text-extraction test fixture ~keep
-beng = "beng"
+# "Tower"/"lower" substring in pdf/structure/lines.rs #1291 tests + CHANGELOG. ~keep
+# `msofbtBSE` / MSOFBT_BSE 0xF007 -- the Office Drawing "BLIP Store Entry" record the PPT
+# `trak` (tracking). ~keep
+# benchmark fixture id ft_ACN_2009_page_102_t0 in bench_matrix.rs. ~keep
+# Corpus fixture identifier preserves this source filename spelling. ~keep
+# Dutch-language hanging-indent heading fixture (GH#1634) ~keep
 # Dutch-language table-detection test fixture ~keep
-conversie = "conversie"
+# Dutch-language two-column heading fixture (GH#1738) ~keep
+# Dutch-language wrapped-heading fixture (GH#1740) ~keep
+# extractor walks to resolve a shape's `pib` to picture bytes. A spec identifier, not BASE. ~keep
+# flate2 crate + PDF FlateDecode filter (THE ORIGINAL BUG: flate -> flat)
+# German-language OCR plausibility test fixture (GH#1709) ~keep
+# Hex digits in a chunking golden-fixture hash, a French-language fixture phrase, and a test trie pattern. ~keep
+# libwpd upstream enum WPD_PASSWORD_MISSMATCH_ERROR (inc/libwpd/WPDocument.h) — upstream's own spelling, cannot rename. ~keep
+# OpenType table names, not truncated English: `loca` (index-to-location),
 # PDF text-extraction test fixture ~keep
-liev = "liev"
-# These exact tokens are audited corpus/language terms, tokenizer or hyphenation fragments,
+# PDF text-extraction test fixture ~keep
 # standardized glyph/PDF names, and deliberately malformed regression inputs. They must remain
+# These exact tokens are audited corpus/language terms, tokenizer or hyphenation fragments,
+# Toronto Maple Leafs is the official team name used by the XLSX fixture. ~keep
 # verbatim for the tests and formats they represent; this is not a blanket typo suppression. ~keep
+# word-split example "eigenv"+"alue" in a kerning comment ~keep
+acn = "acn"
 addresss = "addresss"
+afe = "afe"
+ake = "ake"
+algoritmos = "algoritmos"
 alikes = "alikes"
+alph = "alph"
 als = "als"
+alue = "alue"
+arange = "arange"
 ative = "ative"
+Availabilty = "Availabilty"
+beng = "beng"
+bre = "bre"
+bse = "bse"
+caf = "caf"
+cannotation = "cannotation"
 certi = "certi"
+charater = "charater"
+chlidren = "chlidren"
 cient = "cient"
+cliper = "cliper"
 compre = "compre"
 controler = "controler"
+conversie = "conversie"
+cursos = "cursos"
+CUSTONER = "CUSTONER"
+daa = "daa"
+# Deliberate test-fixture strings, OCR-corpus text, foreign-language words and upstream names. ~keep
+actaul = "actaul"
+slq = "slq"
+informe = "informe"
+anual = "anual"
+automatico = "automatico"
+recomend = "recomend"
+inspeccion = "inspeccion"
+oficial = "oficial"
+numer = "numer"
+certicate = "certicate"
+Ane = "Ane"
+Sade = "Sade"
+sur = "sur"
+Sur = "Sur"
+struc = "struc"
+ofr = "ofr"
+trals = "trals"
+ure = "ure"
+defned = "defned"
+fxed = "fxed"
+classifed = "classifed"
+qualifed = "qualifed"
+Titel = "Titel"
+theis = "theis"
+ful = "ful"
+allo = "allo"
+secur = "secur"
+delocate = "delocate"
 diffcult = "diffcult"
+docling = "docling"
 dokument = "dokument"
 ect = "ect"
 ede = "ede"
+edn = "edn"
+ein = "ein"
+ende = "ende"
 equivalen = "equivalen"
 evn = "evn"
+excepcional = "excepcional"
+execpt = "execpt"
+extention = "extention"
+faiure = "faiure"
 fied = "fied"
+fith = "fith"
+flate = "flate"
+formated = "formated"
 fpt = "fpt"
 fre = "fre"
 garanties = "garanties"
+headerr = "headerr"
 hel = "hel"
+helo = "helo"
+hocr = "hocr"
+hom = "hom"
 implemen = "implemen"
 indien = "indien"
 ine = "ine"
-# Toronto Maple Leafs is the official team name used by the XLSX fixture. ~keep
-Leafs = "Leafs"
-markdwon = "markdwon"
-multipl = "multipl"
-normale = "normale"
-paeth = "paeth"
-parms = "parms"
-proce = "proce"
-proces = "proces"
-rturned = "rturned"
-stap = "stap"
-teh = "teh"
-thic = "thic"
-versoin = "versoin"
-wel = "wel"
-# flate2 crate + PDF FlateDecode filter (THE ORIGINAL BUG: flate -> flat)
-# Corpus fixture identifier preserves this source filename spelling. ~keep
-Availabilty = "Availabilty"
-# OpenType table names, not truncated English: `loca` (index-to-location),
-# `trak` (tracking). ~keep
-loca = "loca"
-trak = "trak"
-flate = "flate"
-delocate = "delocate"
-thw = "thw"
-arange = "arange"
-mmaped = "mmaped"
-layrnorm = "layrnorm"
-seperator = "seperator"
-ser = "ser"
-ake = "ake"
-algoritmos = "algoritmos"
-kreuzberg = "kreuzberg"
-tesseract = "tesseract"
-onnx = "onnx"
-surrealdb = "surrealdb"
-tbe = "tbe"
-docling = "docling"
-markitdown = "markitdown"
-pymupdf = "pymupdf"
-openwebui = "openwebui"
-webui = "webui"
-rumdl = "rumdl"
-opf = "opf"
-# "Tower"/"lower" substring in pdf/structure/lines.rs #1291 tests + CHANGELOG. ~keep
-ower = "ower"
-hocr = "hocr"
-odf = "odf"
-multline = "multline"
-headerr = "headerr"
-pard = "pard"
-edn = "edn"
-siz = "siz"
 inh = "inh"
-bre = "bre"
-yor = "yor"
-extention = "extention"
-portait = "portait"
-fith = "fith"
-threed = "threed"
-chlidren = "chlidren"
-formated = "formated"
-specifing = "specifing"
-similarily = "similarily"
-execpt = "execpt"
-faiure = "faiure"
-substract = "substract"
-charater = "charater"
-cliper = "cliper"
-splitted = "splitted"
-unparseable = "unparseable"
-relatie = "relatie"
-traineddata = "traineddata"
-tha = "tha"
-ist = "ist"
+innovaties = "innovaties"
 internacional = "internacional"
-utiliza = "utiliza"
-caf = "caf"
-hom = "hom"
-ths = "ths"
+ist = "ist"
+kreuzberg = "kreuzberg"
+lage = "lage"
+layrnorm = "layrnorm"
+Leafs = "Leafs"
+legt = "legt"
+liev = "liev"
+loca = "loca"
+markdwon = "markdwon"
+markitdown = "markitdown"
 ment = "ment"
 mis = "mis"
-helo = "helo"
-ove = "ove"
-tre = "tre"
-thr = "thr"
-programa = "programa"
-cursos = "cursos"
-excepcional = "excepcional"
-ein = "ein"
-legt = "legt"
-# libwpd upstream enum WPD_PASSWORD_MISSMATCH_ERROR (inc/libwpd/WPDocument.h) — upstream's own spelling, cannot rename. ~keep
 missmatch = "missmatch"
-# benchmark fixture id ft_ACN_2009_page_102_t0 in bench_matrix.rs. ~keep
-acn = "acn"
+mmaped = "mmaped"
+multipl = "multipl"
+multline = "multline"
+musculaire = "musculaire"
+normale = "normale"
+odf = "odf"
+onnx = "onnx"
+openwebui = "openwebui"
+opf = "opf"
+ove = "ove"
+ower = "ower"
+paeth = "paeth"
+pard = "pard"
+parms = "parms"
+portait = "portait"
+proce = "proce"
+proces = "proces"
+programa = "programa"
+pymupdf = "pymupdf"
+relatie = "relatie"
+rturned = "rturned"
+rumdl = "rumdl"
+seperator = "seperator"
+ser = "ser"
+sie = "sie"
+similarily = "similarily"
+sist = "sist"
+siz = "siz"
+specifing = "specifing"
+splitted = "splitted"
+stap = "stap"
+substract = "substract"
+successivo = "successivo"
+surrealdb = "surrealdb"
+tages = "tages"
+tbe = "tbe"
+teh = "teh"
+temperatuur = "temperatuur"
+tesseract = "tesseract"
+tha = "tha"
+thic = "thic"
+thr = "thr"
+threed = "threed"
+ths = "ths"
+thw = "thw"
+traineddata = "traineddata"
+trak = "trak"
+tre = "tre"
+unparseable = "unparseable"
+utiliza = "utiliza"
+versoin = "versoin"
+webui = "webui"
+wel = "wel"
+wil = "wil"
+yor = "yor"
 
 [workspace.poly.typos.extend-identifiers]
+# Generated Java marshalling locals are `c` + parameter name. ~keep
+cannotation = "cannotation"
 PyMuPDF = "PyMuPDF"
 MarkItDown = "MarkItDown"
 SurrealDB = "SurrealDB"
@@ -562,71 +787,47 @@ WebUI = "WebUI"
 traineddata = "traineddata"
 
 [workspace.poly.per-file-ignores]
-# Alef-generated config files. Both grow with the size of the surface alef manages and
-# with the quality-debt baseline below; a line count on generated config is not a
-# maintainability signal. ~keep
+"packages/python/xberg/__init__.py" = ["F811"]
+# Preserve enum str()/format() output; StrEnum changes it to the wire value. ~keep
+"packages/python/xberg/options.py" = ["UP042"]
+# Alef config and its generated derivatives. All three grow with the size of the surface alef
+# manages and with the quality-debt baseline below -- alef.toml is where that baseline is
+# written, so paying it down makes this file shorter, never longer. A line count on declarative
+# config is not a maintainability signal. ~keep
+"alef.toml" = ["file-too-long"]
 "poly.toml" = ["file-too-long"]
 ".alef-toml-merge-provenance.toml" = ["file-too-long"]
+# Current and archived Keep a Changelog sections retain the complete release history.
+# Archive splits bound file size without discarding entries; line count tracks preserved history.
+# scripts/ci/check-changelog-sync.py enforces byte-identical current and archived docs pairs. ~keep
+"CHANGELOG.md" = ["file-too-long"]
+"docs-site/src/content/docs/changelog.md" = ["file-too-long"]
+"CHANGELOG-1.0-1.2.md" = ["file-too-long"]
+"docs-site/src/content/docs/changelog-1.0-1.2.md" = ["file-too-long"]
+# Recorded benchmark measurements, one JSON object per corpus document or guardrail contract
+# (note their "generated_at"/"timestamp"/"git_sha" headers). Length tracks corpus size and these
+# files hold no functions, so the size metrics have nothing to measure. ~keep
+"tools/benchmark-harness/baselines/initial_baseline.json" = ["file-too-long"]
+"tools/benchmark-harness/guardrails.json" = ["file-too-long"]
 # --- quality-debt baseline (generated) ---
-# 865 size/complexity findings across 422 files that predate these
-# metrics. Listed per file rather than switching the rules off, so the metrics still
-# fire on every file NOT listed here -- new code stays covered, and each path below is
-# one discrete unit of work.
+# 408 size/complexity rule attachments across 140 files that predate these metrics, listed per file
+# rather than switching the rules off, so the metrics still fire on every file NOT listed
+# here -- new code stays covered, and each path below is one discrete unit of work.
+#
+# These counts describe THIS BLOCK only; one attachment can suppress many findings.
+# Prefer a fresh TOML parse and uncached lint run over historical issue counts. ~keep
 # TODO(xberg-io/xberg#1567): pay this down file by file and delete each entry as it goes green.
 # Do not add new paths here without a very good reason. ~keep
-".github/workflows/benchmarks.yaml" = ["file-too-long"]
-".github/workflows/profiling.yaml" = ["file-too-long"]
-".github/workflows/publish.yaml" = ["file-too-long"]
-"CHANGELOG.md" = ["file-too-long"]
-"alef.toml" = ["file-too-long"]
-"crates/xberg-candle-ocr/src/models/deepseek_ocr/engine.rs" = ["function-too-long"]
 "crates/xberg-candle-ocr/src/models/deepseek_ocr/model.rs" = [
   "file-too-long",
   "function-too-long",
   "too-many-parameters",
 ]
-"crates/xberg-candle-ocr/src/models/glm_ocr/mod.rs" = ["function-too-long"]
-"crates/xberg-candle-ocr/src/models/glm_ocr/mtp.rs" = ["too-many-parameters"]
-"crates/xberg-candle-ocr/src/models/paddleocr_vl/engine.rs" = ["function-too-long"]
 "crates/xberg-candle-ocr/src/models/paddleocr_vl/model.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg-candle-ocr/src/models/trocr.rs" = ["function-too-long"]
-"crates/xberg-cli/src/commands/cache.rs" = ["cyclomatic-complexity", "function-too-long", "too-many-parameters"]
-"crates/xberg-cli/src/commands/doctor.rs" = ["function-too-long"]
-"crates/xberg-cli/src/commands/embed.rs" = ["function-too-long", "too-many-parameters"]
-"crates/xberg-cli/src/commands/extract.rs" = ["file-too-long"]
-"crates/xberg-cli/src/commands/overrides.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "type-too-long",
-]
-"crates/xberg-cli/src/commands/server.rs" = ["too-many-parameters"]
-"crates/xberg-cli/src/commands/tree_sitter.rs" = ["function-too-long"]
+"crates/xberg-cli/src/commands/overrides/mod.rs" = ["type-too-long"]
 "crates/xberg-cli/src/main.rs" = ["file-too-long", "function-too-long", "type-too-long"]
-"crates/xberg-cli/tests/commands_test.rs" = ["file-too-long"]
-"crates/xberg-gliner/src/candle/decode.rs" = ["nesting-too-deep", "too-many-parameters"]
-"crates/xberg-gliner/src/candle/pipeline.rs" = ["function-too-long", "too-many-parameters"]
-"crates/xberg-gliner/src/decode.rs" = ["too-many-parameters"]
-"crates/xberg-gliner/src/v2/decode.rs" = ["too-many-parameters"]
-"crates/xberg-libwpd/build.rs" = ["function-too-long"]
-"crates/xberg-libwpd/src/shim.cpp" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/annotation_types.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/annotations.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/content/operators.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "type-too-long",
-]
+"crates/xberg-native-pdf/src/content/operators.rs" = ["file-too-long", "type-too-long"]
 "crates/xberg-native-pdf/src/content/parser.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/converters/text_post_processor.rs" = [
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg-native-pdf/src/crypto/policy.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/decoders/ccitt.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/decoders/flate.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg-native-pdf/src/document/annotations.rs" = [
   "cyclomatic-complexity",
   "function-too-long",
@@ -653,8 +854,12 @@ traineddata = "traineddata"
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/document/open.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg-native-pdf/src/document/pages.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
+"crates/xberg-native-pdf/src/document/pages.rs" = [
+  "cyclomatic-complexity",
+  "file-too-long",
+  "function-too-long",
+  "nesting-too-deep",
+]
 "crates/xberg-native-pdf/src/document/paths.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg-native-pdf/src/document/reading_order.rs" = [
   "cyclomatic-complexity",
@@ -662,7 +867,6 @@ traineddata = "traineddata"
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/document/redaction.rs" = ["cyclomatic-complexity", "function-too-long"]
 "crates/xberg-native-pdf/src/document/span_postprocess.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -670,41 +874,30 @@ traineddata = "traineddata"
 ]
 "crates/xberg-native-pdf/src/document/spans_text.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
 "crates/xberg-native-pdf/src/document/tables.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/document/tests.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg-native-pdf/src/document/text_assembly.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/elements/path.rs" = ["file-too-long", "too-many-parameters"]
-"crates/xberg-native-pdf/src/encryption/algorithms.rs" = ["file-too-long", "too-many-parameters"]
-"crates/xberg-native-pdf/src/encryption/mod.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/extractors/auto.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/extractors/ccitt_bilevel.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/extractors/forms.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/extractors/gap_statistics.rs" = ["file-too-long", "function-too-long"]
+"crates/xberg-native-pdf/src/elements/path.rs" = ["too-many-parameters"]
+"crates/xberg-native-pdf/src/encryption/algorithms.rs" = ["too-many-parameters"]
 "crates/xberg-native-pdf/src/extractors/images.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
-  "nesting-too-deep",
   "too-many-parameters",
 ]
-"crates/xberg-native-pdf/src/extractors/paths.rs" = ["file-too-long"]
 "crates/xberg-native-pdf/src/extractors/text/advance.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/extractors/text/clustering.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/extractors/text/config_tests.rs" = ["file-too-long"]
 "crates/xberg-native-pdf/src/extractors/text/mod.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
-  "nesting-too-deep",
   "too-many-parameters",
 ]
 "crates/xberg-native-pdf/src/extractors/text/operators.rs" = [
@@ -713,75 +906,29 @@ traineddata = "traineddata"
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/extractors/text/run.rs" = ["function-too-long"]
 "crates/xberg-native-pdf/src/extractors/text/span_merging.rs" = [
   "cyclomatic-complexity",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/extractors/text/span_ordering.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/extractors/text/tests.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/extractors/text/tj_arrays.rs" = ["function-too-long", "nesting-too-deep"]
 "crates/xberg-native-pdf/src/extractors/text/xobjects.rs" = [
   "cyclomatic-complexity",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/extractors/xmp.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/fonts/adobe_glyph_list.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/fonts/cff_encoding.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/fonts/character_mapper.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/fonts/cid_mappings/adobe_cns1.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/fonts/cid_mappings/adobe_gb1.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/fonts/cid_mappings/adobe_japan1.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/fonts/cid_mappings/adobe_korea1.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/fonts/cmap.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg-native-pdf/src/fonts/cmap_injector.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/fonts/encoding.rs" = ["function-too-long"]
 "crates/xberg-native-pdf/src/fonts/font_dict.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg-native-pdf/src/fonts/predefined_cidfont.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/fonts/radical_forms.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/fonts/truetype_cmap.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/fonts/truetype_parser.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/fonts/unicode_decode.rs" = [
-  "cyclomatic-complexity",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg-native-pdf/src/functions/mod.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg-native-pdf/src/layout/font_stats.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/layout/region_classifier.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/layout/text_block.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/lexer.rs" = ["nesting-too-deep"]
-"crates/xberg-native-pdf/src/object.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/outline.rs" = ["nesting-too-deep"]
-"crates/xberg-native-pdf/src/parser.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/pipeline/config.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/pipeline/reading_order/detectors.rs" = ["nesting-too-deep"]
-"crates/xberg-native-pdf/src/pipeline/reading_order/geometric.rs" = ["function-too-long"]
+"crates/xberg-native-pdf/src/functions/mod.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
+"crates/xberg-native-pdf/src/parser.rs" = ["function-too-long", "nesting-too-deep"]
 "crates/xberg-native-pdf/src/pipeline/reading_order/xycut.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
 ]
-"crates/xberg-native-pdf/src/redaction/serialize.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/redaction/text_engine.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/src/rendering/ext_gstate.rs" = ["function-too-long"]
 "crates/xberg-native-pdf/src/rendering/mesh_shading.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
 "crates/xberg-native-pdf/src/rendering/page_renderer.rs" = [
   "cyclomatic-complexity",
@@ -795,7 +942,6 @@ traineddata = "traineddata"
   "file-too-long",
   "function-too-long",
 ]
-"crates/xberg-native-pdf/src/rendering/resolution/pipeline.rs" = ["function-too-long"]
 "crates/xberg-native-pdf/src/rendering/separation_renderer.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -823,37 +969,12 @@ traineddata = "traineddata"
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
+  "too-many-parameters",
 ]
 "crates/xberg-native-pdf/src/structure/table_extractor.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
 "crates/xberg-native-pdf/src/structure/traversal.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/structured.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/text/bidi.rs" = ["cyclomatic-complexity", "file-too-long"]
-"crates/xberg-native-pdf/src/text/document_classifier.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/text/kangxi.rs" = ["function-too-long"]
-"crates/xberg-native-pdf/src/text/rtl_detector.rs" = ["cyclomatic-complexity"]
-"crates/xberg-native-pdf/src/text/word_boundary.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/src/xfa/parser.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg-native-pdf/src/xref.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg-native-pdf/src/xref_reconstruction.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-native-pdf/tests/extraction_api_regression.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_46_round2_qa_pass.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_46_round3_qa_pass.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_46_round4_qa_pass.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_ocg_ink_filtering.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_render_ocg_filtering.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_render_output_intent.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_render_resolution_pipeline_qa_wave2.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_render_resolution_pipeline_qa_wave3.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_render_resolution_pipeline_qa_wave4.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_separation_rendering.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_struct_actualtext_probes.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_transparency_flattening_audit.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_transparency_flattening_qa_round2.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_vertical_writing_mode_qa_probes.rs" = ["file-too-long"]
-"crates/xberg-native-pdf/tests/test_word_boundary_detection.rs" = ["file-too-long"]
-"crates/xberg-paddle-ocr/src/crnn_net.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-paddle-ocr/src/db_net.rs" = ["function-too-long", "too-many-parameters"]
-"crates/xberg-paddle-ocr/src/ocr_lite.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
+"crates/xberg-paddle-ocr/src/ocr_lite.rs" = ["too-many-parameters"]
 "crates/xberg-pdfium-render/src/bindgen/pdfium_7678.rs" = ["file-too-long"]
 "crates/xberg-pdfium-render/src/bindings.rs" = ["file-too-long", "too-many-parameters", "type-too-long"]
 "crates/xberg-pdfium-render/src/bindings/dynamic_bindings.rs" = [
@@ -864,51 +985,21 @@ traineddata = "traineddata"
 ]
 "crates/xberg-pdfium-render/src/bindings/static_bindings.rs" = ["file-too-long", "too-many-parameters"]
 "crates/xberg-pdfium-render/src/font_provider.rs" = ["too-many-parameters"]
-"crates/xberg-pdfium-render/src/pdf/destination.rs" = ["function-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page.rs" = ["file-too-long", "too-many-parameters"]
-"crates/xberg-pdfium-render/src/pdf/document/page/annotation.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/annotation/private.rs" = ["type-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/index_cache.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-pdfium-render/src/pdf/document/page/object.rs" = ["file-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/object/group.rs" = ["function-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/object/image.rs" = ["file-too-long"]
+"crates/xberg-pdfium-render/src/pdf/document/page.rs" = ["too-many-parameters"]
 "crates/xberg-pdfium-render/src/pdf/document/page/object/path.rs" = ["too-many-parameters"]
-"crates/xberg-pdfium-render/src/pdf/document/page/object/private.rs" = ["type-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/objects/common.rs" = ["too-many-parameters", "type-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/paragraph.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-pdfium-render/src/pdf/document/page/render_config.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/struct_element.rs" = ["function-too-long"]
-"crates/xberg-pdfium-render/src/pdf/document/page/text.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg-pdfium-render/src/pdf/font.rs" = ["file-too-long"]
+"crates/xberg-pdfium-render/src/pdf/document/page/objects/common.rs" = ["too-many-parameters"]
 "crates/xberg-pdfium-render/src/pdf/quad_points.rs" = ["too-many-parameters"]
 "crates/xberg-tesseract/build.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long", "nesting-too-deep"]
 "crates/xberg-tesseract/src/api.rs" = ["file-too-long"]
-"crates/xberg-tesseract/src/leptonica.rs" = ["file-too-long"]
-"crates/xberg-tesseract/src/result_iterator.rs" = ["function-too-long"]
 "crates/xberg/src/api/handlers.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/api/openapi.rs" = ["function-too-long"]
-"crates/xberg/src/api/openweb.rs" = ["function-too-long"]
-"crates/xberg/src/api/router.rs" = ["function-too-long"]
-"crates/xberg/src/cache/cleanup.rs" = ["function-too-long"]
-"crates/xberg/src/candle_ocr/glm_ocr_backend.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/chunking/core.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/chunking/semantic/mod.rs" = ["function-too-long"]
-"crates/xberg/src/chunking/text_splitter/splitter.rs" = ["function-too-long"]
-"crates/xberg/src/chunking/yaml_section.rs" = ["function-too-long"]
-"crates/xberg/src/core/config/concurrency.rs" = ["nesting-too-deep"]
 "crates/xberg/src/core/config/extraction/core.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "type-too-long",
 ]
-"crates/xberg/src/core/config/extraction/env.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/core/config/llm.rs" = ["file-too-long"]
-"crates/xberg/src/core/config/ocr.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/core/config/processing.rs" = ["file-too-long"]
-"crates/xberg/src/core/extractor/bytes.rs" = ["function-too-long"]
+"crates/xberg/src/core/config/ocr.rs" = ["file-too-long"]
 "crates/xberg/src/core/extractor/file.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/core/image_encode.rs" = ["file-too-long"]
 "crates/xberg/src/core/mime.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long", "nesting-too-deep"]
 "crates/xberg/src/core/pipeline/features.rs" = [
   "cyclomatic-complexity",
@@ -919,88 +1010,22 @@ traineddata = "traineddata"
 "crates/xberg/src/core/pipeline/mod.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
 "crates/xberg/src/core/pipeline/tests.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/core/split.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/doctor/ocr.rs" = ["function-too-long"]
 "crates/xberg/src/embeddings/mod.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
 "crates/xberg/src/engine/extract_impl.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
-"crates/xberg/src/engine/extract_impl/tests.rs" = ["file-too-long"]
-"crates/xberg/src/engine/structured/finalize.rs" = ["too-many-parameters"]
-"crates/xberg/src/engine/structured/prompts.rs" = ["nesting-too-deep", "too-many-parameters"]
-"crates/xberg/src/extraction/archive/mod.rs" = ["file-too-long"]
-"crates/xberg/src/extraction/derive.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/diagram/mod.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/doc/mod.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/doctags.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/docx/drawing.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extraction/docx/math.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
+"crates/xberg/src/engine/structured/prompts.rs" = ["too-many-parameters"]
 "crates/xberg/src/extraction/docx/parser.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extraction/docx/styles.rs" = ["cyclomatic-complexity", "file-too-long"]
-"crates/xberg/src/extraction/docx/table.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/email.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-  "too-many-parameters",
-]
-"crates/xberg/src/extraction/excel.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "too-many-parameters",
-]
-"crates/xberg/src/extraction/exif.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/formula_xml.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extraction/html/structure.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg/src/extraction/hwp/parser.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extraction/image.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/image_decode.rs" = ["file-too-long"]
-"crates/xberg/src/extraction/image_kind.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-  "too-many-parameters",
-]
-"crates/xberg/src/extraction/image_ocr.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/math_symbols.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/mathml.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/ooxml_embedded.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extraction/ppt/mod.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg/src/extraction/pptx/metadata.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extraction/pptx/mod.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extraction/pst.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extraction/structured.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/transform/content.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/transform/elements.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/extraction/transform/mod.rs" = ["function-too-long"]
-"crates/xberg/src/extraction/xml.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/archive.rs" = ["function-too-long", "too-many-parameters"]
-"crates/xberg/src/extractors/asciidoc.rs" = ["file-too-long"]
-"crates/xberg/src/extractors/bibtex.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/citation.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/extractors/csv.rs" = ["file-too-long", "function-too-long"]
+"crates/xberg/src/extraction/ppt/mod.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
+"crates/xberg/src/extractors/archive.rs" = ["function-too-long"]
 "crates/xberg/src/extractors/djot_format/extractor.rs" = [
   "cyclomatic-complexity",
-  "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extractors/djot_format/rendering.rs" = ["cyclomatic-complexity", "function-too-long"]
 "crates/xberg/src/extractors/docbook.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -1014,20 +1039,15 @@ traineddata = "traineddata"
   "nesting-too-deep",
   "too-many-parameters",
 ]
-"crates/xberg/src/extractors/email.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/extractors/epub/content.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extractors/epub/metadata.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg/src/extractors/epub/mod.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/excel.rs" = ["file-too-long", "nesting-too-deep"]
+"crates/xberg/src/extractors/excel.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
 "crates/xberg/src/extractors/fictionbook.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extractors/frontmatter_utils.rs" = ["cyclomatic-complexity", "function-too-long"]
 "crates/xberg/src/extractors/html.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/hwp.rs" = ["function-too-long", "nesting-too-deep"]
 "crates/xberg/src/extractors/hwpx.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -1035,16 +1055,9 @@ traineddata = "traineddata"
   "nesting-too-deep",
 ]
 "crates/xberg/src/extractors/image.rs" = ["file-too-long", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/iwork/keynote.rs" = ["function-too-long"]
-"crates/xberg/src/extractors/iwork/mod.rs" = ["nesting-too-deep"]
 "crates/xberg/src/extractors/iwork/numbers.rs" = ["file-too-long"]
 "crates/xberg/src/extractors/jats/elements.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/jats/mod.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
+"crates/xberg/src/extractors/jats/mod.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg/src/extractors/jats/parser.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg/src/extractors/jupyter.rs" = [
   "file-too-long",
@@ -1052,7 +1065,6 @@ traineddata = "traineddata"
   "nesting-too-deep",
   "too-many-parameters",
 ]
-"crates/xberg/src/extractors/latex/commands.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
 "crates/xberg/src/extractors/latex/mod.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -1065,9 +1077,6 @@ traineddata = "traineddata"
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extractors/mdx.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/extractors/mod.rs" = ["function-too-long"]
-"crates/xberg/src/extractors/myst.rs" = ["file-too-long", "too-many-parameters"]
 "crates/xberg/src/extractors/odp.rs" = [
   "cyclomatic-complexity",
   "function-too-long",
@@ -1087,12 +1096,7 @@ traineddata = "traineddata"
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extractors/pdf/extraction.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "too-many-parameters",
-]
+"crates/xberg/src/extractors/pdf/extraction.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
 "crates/xberg/src/extractors/pdf/layout_runner.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
 "crates/xberg/src/extractors/pdf/mod.rs" = [
   "cyclomatic-complexity",
@@ -1109,73 +1113,25 @@ traineddata = "traineddata"
   "nesting-too-deep",
   "too-many-parameters",
 ]
-"crates/xberg/src/extractors/pdf/ocr/scoring.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "too-many-parameters",
-]
+"crates/xberg/src/extractors/pdf/ocr/scoring.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
 "crates/xberg/src/extractors/pdf/ocr/tests.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extractors/pdf/pdfium_engine.rs" = ["function-too-long"]
 "crates/xberg/src/extractors/pdf/reading_order.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
-"crates/xberg/src/extractors/pdf/region_vlm.rs" = ["function-too-long"]
-"crates/xberg/src/extractors/ppt.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/pptx.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-  "too-many-parameters",
-]
+"crates/xberg/src/extractors/pptx.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/extractors/rst.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extractors/rtf/formatting.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/extractors/rtf/images.rs" = ["function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/rtf/metadata.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/extractors/rtf/mod.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/extractors/rtf/parser/formatting_extract.rs" = [
-  "cyclomatic-complexity",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg/src/extractors/rtf/parser/text_extract.rs" = [
-  "cyclomatic-complexity",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"crates/xberg/src/extractors/security.rs" = ["file-too-long"]
-"crates/xberg/src/extractors/structured.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/extractors/typst.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/extractors/wordperfect.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/extractors/xml.rs" = ["function-too-long"]
-"crates/xberg/src/heuristics/analyzer.rs" = ["function-too-long"]
-"crates/xberg/src/keywords/yake/mod.rs" = ["nesting-too-deep"]
-"crates/xberg/src/keywords/yake/preprocessor.rs" = ["cyclomatic-complexity"]
-"crates/xberg/src/language_detection/mod.rs" = ["file-too-long"]
-"crates/xberg/src/late_interaction/engine.rs" = ["function-too-long"]
-"crates/xberg/src/late_interaction/mod.rs" = ["too-many-parameters"]
-"crates/xberg/src/layout/engine.rs" = ["function-too-long"]
-"crates/xberg/src/layout/models/pp_doclayout_v3.rs" = ["function-too-long"]
-"crates/xberg/src/layout/models/rtdetr.rs" = ["function-too-long"]
 "crates/xberg/src/layout/models/slanet.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/layout/models/tatr.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/layout/models/yolo.rs" = ["function-too-long", "too-many-parameters"]
-"crates/xberg/src/llm/client.rs" = ["file-too-long"]
-"crates/xberg/src/mcp/errors.rs" = ["function-too-long"]
-"crates/xberg/src/mcp/prompts.rs" = ["function-too-long"]
-"crates/xberg/src/mcp/resources.rs" = ["function-too-long"]
 "crates/xberg/src/mcp/server.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
 "crates/xberg/src/model_download.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/ocr/conversion.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/ocr/hocr_parser.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -1183,7 +1139,6 @@ traineddata = "traineddata"
   "nesting-too-deep",
   "too-many-parameters",
 ]
-"crates/xberg/src/ocr/processor/config.rs" = ["function-too-long"]
 "crates/xberg/src/ocr/processor/execution.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
@@ -1191,17 +1146,10 @@ traineddata = "traineddata"
   "too-many-parameters",
 ]
 "crates/xberg/src/ocr/tesseract_backend.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/ocr/tesseract_wasm_backend.rs" = ["function-too-long"]
 "crates/xberg/src/onnx/mod.rs" = ["function-too-long", "too-many-parameters"]
-"crates/xberg/src/ort_discovery.rs" = ["function-too-long"]
 "crates/xberg/src/paddle_ocr/backend.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/paddle_ocr/model_manager.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/paddle_ocr/tract_parity.rs" = ["function-too-long"]
-"crates/xberg/src/pdf/embedded_files.rs" = ["function-too-long"]
-"crates/xberg/src/pdf/hierarchy/clustering.rs" = ["function-too-long"]
-"crates/xberg/src/pdf/native/annotations.rs" = ["function-too-long"]
 "crates/xberg/src/pdf/native/hierarchy.rs" = ["cyclomatic-complexity", "file-too-long"]
-"crates/xberg/src/pdf/native/images.rs" = ["function-too-long"]
 "crates/xberg/src/pdf/native/table.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/pdf/native/text.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/pdf/render.rs" = ["file-too-long"]
@@ -1225,14 +1173,14 @@ traineddata = "traineddata"
   "nesting-too-deep",
 ]
 "crates/xberg/src/pdf/structure/layout_classify.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/pdf/structure/paragraphs.rs" = ["cyclomatic-complexity"]
+"crates/xberg/src/pdf/structure/paragraphs.rs" = ["cyclomatic-complexity", "function-too-long"]
 "crates/xberg/src/pdf/structure/pipeline.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/pdf/structure/regions/layout_validation.rs" = ["too-many-parameters"]
+"crates/xberg/src/pdf/structure/pipeline/tests.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/pdf/structure/regions/table_recognition.rs" = [
   "file-too-long",
   "function-too-long",
@@ -1245,121 +1193,18 @@ traineddata = "traineddata"
 ]
 "crates/xberg/src/pdf/structure/text_repair.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
 "crates/xberg/src/pdf/table_reconstruct.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/plugins/ocr.rs" = ["file-too-long"]
-"crates/xberg/src/plugins/processor/builtin/captioning.rs" = ["function-too-long"]
-"crates/xberg/src/plugins/registry/extractor.rs" = ["file-too-long", "nesting-too-deep"]
-"crates/xberg/src/plugins/registry/ocr.rs" = ["function-too-long"]
-"crates/xberg/src/rendering/common.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/rendering/comrak_bridge.rs" = [
   "cyclomatic-complexity",
   "file-too-long",
   "function-too-long",
   "nesting-too-deep",
 ]
-"crates/xberg/src/rendering/djot.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/rendering/doctags.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/rendering/html_styled.rs" = ["function-too-long"]
-"crates/xberg/src/rendering/json.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/rendering/markdown.rs" = ["function-too-long"]
-"crates/xberg/src/rendering/plain.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep"]
-"crates/xberg/src/reranking/engine.rs" = ["function-too-long"]
 "crates/xberg/src/reranking/mod.rs" = ["file-too-long", "function-too-long", "too-many-parameters"]
-"crates/xberg/src/sceptre_ocr/mod.rs" = ["file-too-long"]
-"crates/xberg/src/sparse_embeddings/mod.rs" = ["too-many-parameters"]
 "crates/xberg/src/table_core.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/text/classification/chunk_classifier.rs" = ["function-too-long"]
-"crates/xberg/src/text/markdown_footnotes/parser.rs" = ["nesting-too-deep"]
-"crates/xberg/src/text/ner/llm.rs" = ["function-too-long"]
 "crates/xberg/src/text/redaction/engine.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/text/summarization/textrank.rs" = ["function-too-long"]
-"crates/xberg/src/text/token_reduction/core/analysis.rs" = ["function-too-long"]
-"crates/xberg/src/text/token_reduction/core/word_filtering.rs" = ["cyclomatic-complexity", "function-too-long"]
-"crates/xberg/src/transcription/decode.rs" = ["function-too-long"]
-"crates/xberg/src/transcription/engine.rs" = ["function-too-long"]
-"crates/xberg/src/types/document_structure.rs" = ["file-too-long", "function-too-long"]
 "crates/xberg/src/types/extraction.rs" = ["file-too-long", "type-too-long"]
-"crates/xberg/src/types/internal.rs" = ["file-too-long", "function-too-long"]
-"crates/xberg/src/types/internal_builder.rs" = ["file-too-long", "too-many-parameters"]
+"crates/xberg/src/types/internal_builder.rs" = ["too-many-parameters"]
 "crates/xberg/src/types/metadata.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"crates/xberg/src/utils/quality/mod.rs" = ["nesting-too-deep"]
-"crates/xberg/src/utils/string_utils.rs" = ["function-too-long"]
-"crates/xberg/tests/cross_format_parity.rs" = ["file-too-long"]
-"crates/xberg/tests/pdf_image_extraction_tests.rs" = ["file-too-long"]
-"crates/xberg/tests/pdf_markdown_regression.rs" = ["file-too-long"]
-"crates/xberg/tests/pipeline_integration.rs" = ["file-too-long"]
-"crates/xberg/tests/plugin_ocr_backend_test.rs" = ["file-too-long"]
-"crates/xberg/tests/typst_behavioral_tests.rs" = ["file-too-long"]
-"docs-site/src/content/docs/changelog.md" = ["file-too-long"]
-"docs-site/src/content/docs/cli/usage.mdx" = ["file-too-long"]
-"docs-site/src/content/docs/guides/ocr.mdx" = ["file-too-long"]
-"integrations/java/spring-ai/src/main/java/io/xberg/springai/XbergDocumentReader.java" = ["type-too-long"]
-"integrations/java/spring-ai/src/test/java/io/xberg/springai/XbergDocumentReaderTest.java" = [
-  "file-too-long",
-  "type-too-long",
-]
-"integrations/node/n8n-nodes-xberg/nodes/Xberg/Xberg.node.ts" = ["type-too-long"]
-"integrations/python/langchain/src/langchain_xberg/loader.py" = ["type-too-long"]
-"scripts/ci/ruby/vendor-xberg-core.py" = ["function-too-long"]
-"tools/benchmark-harness/baselines/initial_baseline.json" = ["file-too-long"]
-"tools/benchmark-harness/guardrails.json" = ["file-too-long"]
-"tools/benchmark-harness/scripts/TikaExtract.java" = ["type-too-long"]
-"tools/benchmark-harness/scripts/docling_extract.py" = ["function-too-long"]
-"tools/benchmark-harness/scripts/generate_markdown_gt.py" = ["function-too-long"]
-"tools/benchmark-harness/scripts/generate_vendored_baselines.py" = ["nesting-too-deep"]
-"tools/benchmark-harness/scripts/gt_eval.py" = ["function-too-long"]
-"tools/benchmark-harness/scripts/import_omnidocbench.py" = ["function-too-long", "nesting-too-deep"]
-"tools/benchmark-harness/src/adapters/native.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/adapters/subprocess.rs" = ["cyclomatic-complexity", "file-too-long", "function-too-long"]
-"tools/benchmark-harness/src/adapters/xberg.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/aggregate.rs" = ["file-too-long", "function-too-long"]
-"tools/benchmark-harness/src/comparison.rs" = ["file-too-long", "function-too-long"]
-"tools/benchmark-harness/src/consolidate.rs" = ["nesting-too-deep"]
-"tools/benchmark-harness/src/embed_benchmark.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/fixture.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"tools/benchmark-harness/src/gap_report.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/main.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-  "type-too-long",
-]
-"tools/benchmark-harness/src/markdown_quality.rs" = ["cyclomatic-complexity", "function-too-long"]
-"tools/benchmark-harness/src/model_benchmark.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/monitoring.rs" = ["file-too-long", "function-too-long"]
-"tools/benchmark-harness/src/noise_detection.rs" = ["file-too-long", "nesting-too-deep"]
-"tools/benchmark-harness/src/output.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/pipeline_benchmark.rs" = ["file-too-long", "function-too-long"]
-"tools/benchmark-harness/src/profile_report.rs" = ["file-too-long", "function-too-long"]
-"tools/benchmark-harness/src/provenance.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/quality.rs" = ["file-too-long"]
-"tools/benchmark-harness/src/runner.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-  "too-many-parameters",
-]
-"tools/benchmark-harness/src/sizes.rs" = ["cyclomatic-complexity", "file-too-long", "nesting-too-deep"]
-"tools/benchmark-harness/src/split_benchmark.rs" = ["function-too-long"]
-"tools/benchmark-harness/src/structural_sidecar.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "nesting-too-deep",
-]
-"tools/benchmark-harness/src/validate_artifacts.rs" = [
-  "cyclomatic-complexity",
-  "file-too-long",
-  "function-too-long",
-  "too-many-parameters",
-]
-"tools/benchmark-harness/tests/validate_artifacts.rs" = ["file-too-long"]
 # --- end quality-debt baseline ---
 # Quality metrics do not apply to test code. A test function's length is its assertion
 # count and a table-driven test's arity mirrors its cases; splitting either to satisfy a
@@ -1372,11 +1217,8 @@ traineddata = "traineddata"
 "**/*_test.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/*_tests.rs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/test_*.py" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
-"**/*_test.py" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/conftest.py" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/*.test.ts" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
-"**/*.test.js" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
-"**/*.test.mjs" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/*.spec.ts" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/*.spec.js" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
 "**/*_test.go" = ["cyclomatic-complexity", "function-too-long", "nesting-too-deep", "too-many-parameters"]
@@ -1509,7 +1351,16 @@ traineddata = "traineddata"
   "too-many-parameters",
   "type-too-long",
 ]
-"crates/xberg-ffi/include/xberg.h" = ["comment", "doc-comment", "file-too-long"]
+"crates/xberg-ffi/include/xberg.h" = [
+  "comment",
+  "doc-comment",
+  "file-too-long",
+  "function-too-long",
+  "too-many-parameters",
+  "cyclomatic-complexity",
+  "nesting-too-deep",
+  "type-too-long",
+]
 "crates/xberg-py/src/lib.rs" = [
   "comment",
   "doc-comment",
@@ -1540,7 +1391,6 @@ traineddata = "traineddata"
 # see the exec bit, so EXE001 always false-fires on shebang'd scripts. ~keep
 "scripts/ci/docker/test_docker.py" = ["EXE001", "file-too-long"]
 "crates/xberg-node/index.js" = ["no-unused-vars"]
-"crates/xberg-node/format-metadata-wrapper.js" = ["no-unused-vars"]
 "docker/**" = ["DL3006", "DL3059"]
 "e2e/**/*.py" = ["A001", "N801"]
 "scripts/**/*.py" = [
@@ -1567,26 +1417,6 @@ traineddata = "traineddata"
   "S607",
   "SIM105",
   "SIM115",
-  "T201",
-]
-"tools/benchmark-harness/python_baselines/*.py" = [
-  "ANN001",
-  "ANN201",
-  "ANN202",
-  "ARG001",
-  "BLE001",
-  "C901",
-  "D103",
-  "G004",
-  "INP001",
-  "PERF401",
-  "PLC0415",
-  "PLR0911",
-  "PLR0912",
-  "PLR0915",
-  "PLW2901",
-  "PTH123",
-  "S607",
   "T201",
 ]
 "tools/benchmark-harness/scripts/*.py" = [
@@ -1629,7 +1459,6 @@ traineddata = "traineddata"
 ]
 "tools/perf/*.py" = ["D103", "T201"]
 "cli-proxy/pypi/**/*.py" = ["ANN001", "ANN202", "S310", "T201"]
-"packages/python/build.py" = ["INP001"]
 "tools/generate_test_fixtures/**/*.py" = [
   "D301",
   "ERA001",
@@ -1641,7 +1470,6 @@ traineddata = "traineddata"
   "T201",
   "TC003",
 ]
-"tools/benchmark-harness/scripts/*.php" = ["no-unescaped-output"]
 # alef-generated Python entrypoint; RET504 fires on the passthrough return alef
 # emits. Do not hand-fix generated code — suppress instead. Uses a distinct
 # glob from the builtin "**/api.py" default (same builtin key can't be
@@ -1662,24 +1490,25 @@ traineddata = "traineddata"
 # class. Library code is deliberately NOT covered by these globs. ~keep
 "scripts/**" = ["no-console"]
 "crates/xberg-wasm/scripts/**" = ["no-console"]
-# The llamaindex reader/node-parser document a `raiseOnError: false` mode whose contract is to
-# warn and skip rather than throw, mirroring `logger.warning` in the Python packages. Node ships
-# no logging facility and the package takes no logger dependency, so `console.warn` (stderr) is
-# the implementation of that documented behaviour, not stray debug output. ~keep
-"integrations/node/llamaindex-xberg/src/nodeParser.ts" = ["no-console"]
-"integrations/node/llamaindex-xberg/src/reader.ts" = ["no-console"]
-"integrations/node/llamaindex-xberg/src/readerMapping.ts" = ["no-console"]
 
 [[crates]]
 name = "xberg"
 core_import = "xberg"
 error_type = "XbergError"
-error_constructor = "xberg::XbergError::Other({msg})"
+# Preserve the Python exception through OCR aggregation while keeping the error category of other
+# callbacks and Rust-only conversion failures. Bridges outside Python pass no Python source. ~keep
+error_constructor = """\
+match ({trait}, {python_source}, {msg}) {
+    ("OcrBackend", Some(source), message) => xberg::XbergError::Ocr { message, source: Some(source) },
+    (_, _, message) => xberg::XbergError::Other(message),
+}"""
 version_from = "Cargo.toml"
 workspace_root = "."
+crate_attributes = ["allow(deprecated)"]
+# ~keep Load the canonical Result alias before Alef recursively reads public APIs (xberg-io/alef#813).
 sources = [
-  "crates/xberg/src/lib.rs",
   "crates/xberg/src/error.rs",
+  "crates/xberg/src/lib.rs",
   "crates/xberg/src/types/extraction.rs",
   "crates/xberg/src/types/metadata.rs",
   "crates/xberg/src/types/page.rs",
@@ -1703,6 +1532,7 @@ sources = [
   "crates/xberg/src/core/config/html_output.rs",
   "crates/xberg/src/core/config/layout.rs",
   "crates/xberg/src/core/config/acceleration.rs",
+  "crates/xberg/src/ort_options.rs",
   "crates/xberg/src/core/config/llm.rs",
   "crates/xberg/src/core/config/content_filter.rs",
   "crates/xberg/src/core/config/tree_sitter.rs",
@@ -1750,6 +1580,22 @@ sources = [
 features = [
   "full",
   "pdf",
+  # GH#1863 reverses the decision recorded on `[crates.ffi].extra_features` below, for the
+  # bindings that inherit THIS array (python, node, ruby, php, elixir) only. That note keeps
+  # `pdf-pdfium` declare-only because the engine dlopen()s libpdfium at run time, so
+  # compiling it in hands a consumer a backend that fails with MissingDependency unless they
+  # install the library; leaving it out instead fails with "rebuild with --features
+  # pdf-pdfium", which is the better message of the two. The trade is real and is being taken
+  # the other way now because these five bindings ship prebuilt artifacts nobody can rebuild:
+  # `PdfBackend::Pdfium` is documented in every one of their generated API references, so the
+  # good error message was being paid for with an API surface that advertises a value no
+  # published wheel, addon or gem can honour. The install guide now names
+  # PDFIUM_DYNAMIC_LIB_PATH, which is what made the MissingDependency path actionable enough
+  # to accept. The feature compiles xberg-pdfium-render in and links nothing
+  # (crates/xberg-pdfium-render/build.rs is a no-op without PDFIUM_STATIC_LIB_PATH /
+  # PDFIUM_DYNAMIC_LIB_PATH); reported cost is +182 KB on an abi3 wheel. It does NOT reach
+  # the Windows artifacts, which build from the `windows-target` aggregate, nor wasm/android/ios, which cannot dlopen at all. ~keep
+  "pdf-pdfium",
   "ocr",
   "paddle-ocr",
   "paddle-ocr-types",
@@ -1787,6 +1633,7 @@ features = [
   "transcription-types",
   "classification",
   "captioning",
+  "formula-recognition",
   "ner-onnx",
   "ner-llm",
   "diff",
@@ -1799,10 +1646,40 @@ features = [
   "url-ingestion",
 ]
 
+# Keep these published native-wrapper Cargo feature names even when their only Rust
+# cfg-gated symbols are intentionally excluded from generated binding surfaces. ~keep
+wrapper_default_features = [
+  "captioning",
+  "chunking",
+  "embeddings",
+  "formula-recognition",
+  "liter-llm",
+  "mcp",
+  "mcp-http",
+  "ner-onnx",
+  "paddle-ocr-types",
+  "redaction-rehydrate",
+  "sparse-embeddings",
+  "tokio-runtime",
+  "transcription",
+]
+
 [[crates.source_crates]]
 name = "crawlberg"
 from_registry = true
-sources = ["src/types/config.rs", "src/types/discovery.rs", "src/types/results.rs", "src/net/ssrf.rs"]
+sources = [
+  "src/types/config.rs",
+  # Follow config submodules explicitly so typed fields do not degrade to strings.
+  # Read SSRF DTOs directly: its facade also includes SsrfError, whose CrawlError
+  # exception parent is outside this configuration-only source surface. ~keep
+  "src/types/config/primitives.rs",
+  "src/types/config/sections.rs",
+  "src/types/config/credentials.rs",
+  "src/types/discovery.rs",
+  "src/types/results.rs",
+  "src/net/ssrf/policy.rs",
+  "src/net/ssrf/matcher.rs",
+]
 roots = ["crawlberg::CrawlConfig", "crawlberg::MapResult"]
 
 [[crates.source_crates]]
@@ -1821,8 +1698,10 @@ html-to-markdown-rs = { workspace = true, default-features = false }
 
 [crates.python]
 module_name = "_xberg"
+extra_init_imports = { ".progress" = ["ProgressEvent", "ProgressCallback", "extract", "extract_batch"] }
 exclude_types = ["PooledString"]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -1847,6 +1726,12 @@ exclude_functions = [
 ]
 reexported_types = ["ExtractionResult", "ExtractedDocument", "ExtractionDiff"]
 
+[crates.python.dependency_versions]
+"cargo:pyo3" = "0.30"
+"cargo:pyo3-async-runtimes" = "0.30"
+"pypi:maturin" = "maturin>=1.15.0,<2.0"
+"pypi:pyrefly" = ">=1.4.0"
+
 [crates.python.stubs]
 output = "packages/python/xberg/"
 
@@ -1854,7 +1739,7 @@ output = "packages/python/xberg/"
 # replaces the core crate's `default = ["tokio-runtime", "simd-utf8"]` rather than
 # adding to it. Each `*-target` feature reaches `tokio-runtime` transitively, but
 # none reaches `simd-utf8`, so it must be listed explicitly or SIMD UTF-8
-# validation is silently compiled out of every Windows, macOS-Intel and Android
+# validation is silently compiled out of every Windows and Android
 # binding build.
 #
 # This applies to `target_dep_overrides` ONLY, because those govern the dep on the
@@ -1864,11 +1749,6 @@ output = "packages/python/xberg/"
 [[crates.python.target_dep_overrides]]
 cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
-default_features = false
-
-[[crates.python.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
 default_features = false
 
 [crates.node]
@@ -1883,6 +1763,7 @@ package_name = "@xberg-io/xberg"
 exclude_platforms = ["darwin-x64", "win32-arm64-msvc"]
 exclude_types = ["StreamReader", "PooledString"]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -1902,26 +1783,15 @@ exclude_functions = [
   "embed_multi_vector_async",
 ]
 
-[crates.node.extra_dependencies]
-# Required by alef-emitted #[serde_with::serde_as] attribute on HashMap<_, Vec<u8>>
-serde_with = "3"
-
 [[crates.node.target_dep_overrides]]
 cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
 default_features = false
 
-[[crates.node.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
-default_features = false
-
 [crates.ruby]
 gem_name = "xberg"
-# Keep HEIC out of generated wrapper defaults and the core dependency so the
-# MinGW target override cannot be widened back to the unsupported full set.
-excluded_default_features = ["heic"]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -1955,11 +1825,6 @@ cfg = 'target_os = "windows"'
 features = ["windows-gnu-target", "simd-utf8"]
 default_features = false
 
-[[crates.ruby.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
-default_features = false
-
 [crates.php]
 extension_name = "xberg"
 exclude_types = [
@@ -1975,6 +1840,7 @@ exclude_types = [
   "OcrBoundingGeometry",
 ]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -1995,18 +1861,22 @@ exclude_functions = [
   "embed_multi_vector_async",
 ]
 
+# Tokio's `full` feature enables `parking_lot`, whose global wait queue survives `fork()` naming
+# the parent's threads and can hang a forked child on Linux (GH#3849). Declare the runtime
+# features the generated PHP bridge uses instead; a per-crate entry replaces alef's default line.
+[crates.php.extra_dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
 [[crates.php.target_dep_overrides]]
 cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
 default_features = false
 
-[[crates.php.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
-default_features = false
-
 [crates.elixir]
 app_name = "xberg"
+# Applying new options drops every resident OCR/embedding engine under a pool lock, so the
+# NIF is CPU-bound rather than a quick scheduler call. ~keep
+cpu_bound_functions = ["set_ort_session_options"]
 # Intel macOS (x86_64-apple-darwin) dropped: GitHub retires the last x86_64-macOS
 # runner in 2027 and pyke ships no static ORT for it. rustler_precompiled would
 # hard-fail its checksum step hunting for an artifact CI no longer builds. ~keep
@@ -2014,15 +1884,18 @@ app_name = "xberg"
 # {:win32, _} and then rejects any triple absent from this list, so declaring the gnu triple
 # made every Windows Hex install fail with "precompiled NIF is not available for this target"
 # -- while CI built, checksummed and uploaded the msvc artifact nobody could reach. This list
-# must stay equal to the elixir-natives matrix and the generate-elixir-checksums `targets`
-# input in .github/workflows/publish.yaml. ~keep
+# must stay equal to the combined Elixir NIF build matrices and the generate-elixir-checksums
+# `targets` input in .github/workflows/publish.yaml. ~keep
 nif_targets = [
   "aarch64-apple-darwin",
   "aarch64-unknown-linux-gnu",
+  "aarch64-unknown-linux-musl",
   "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
   "x86_64-pc-windows-msvc",
 ]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -2047,14 +1920,14 @@ exclude_functions = [
 ]
 exclude_types = ["Recyclable"]
 
+[crates.elixir.dependency_versions]
+"cargo:alloc-no-stdlib" = "^3.0.0"
+"cargo:alloc-stdlib" = "^0.3.0"
+"cargo:brotli-decompressor" = "^6.2.0"
+
 [[crates.elixir.target_dep_overrides]]
 cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
-default_features = false
-
-[[crates.elixir.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
 default_features = false
 
 [crates.wasm]
@@ -2139,15 +2012,25 @@ features = [
 # per-file cap when wasm-pack's default wasm-opt is off. Run wasm-opt -Oz to
 # claw the binary back under the cap. ~keep
 wasm_opt = ["-Oz"]
-# Hand-written modules (src/bridge/, src/engine.rs): the injectable OCR bridge
-# and the stateful XbergEngine handle. alef declares them in the generated
-# lib.rs but does not manage their contents. ~keep
-custom_rust_modules = ["bridge", "engine"]
+# The OCR bridge, engine handle and BigInt-checked input options are implemented
+# in hand-written modules and re-exported by the generated lib.rs. ~keep
+custom_rust_modules = ["bridge", "engine", "input_options"]
 # Keep Sceptre out of the default browser artifact; consumers opt into the
 # byte-fed engine when their deployment can host the models. ~keep
 extra_features = ["sceptre-wasm"]
-exclude_types = ["OcrFallbackDecision", "OcrProcessor", "OcrCacheStats", "TessdataManager", "PageLayoutResult"]
+exclude_types = [
+  "ExtractInputWithOptions",
+  "OcrFallbackDecision",
+  "OcrProcessor",
+  "OcrCacheStats",
+  "TessdataManager",
+  "PageLayoutResult",
+]
 exclude_functions = [
+  "extract_with_input_options",
+  # Request-scoped extraction uses Tokio task-local state; browser callers can
+  # apply owned findings with `redact_external` instead. ~keep
+  "extract_with_external_redaction",
   "embed_texts",
   "embed_text",
   "detect_layout",
@@ -2185,7 +2068,6 @@ exclude_functions = [
   "cells_to_markdown",
   "calculate_quality_score",
   "reconstruct_table",
-  "table_to_markdown",
   "build_cell_grid",
   "post_process_table",
   "is_well_formed_table",
@@ -2254,16 +2136,20 @@ wasm-bindgen-test = "0.3"
 # declarations in `include/xberg.h`, because no `mod` statement ever compiled
 # them. Re-add a name here only alongside a module that builds. ~keep
 ffi = []
+python = ["progress"]
+
+[crates.custom_registrations.python]
+functions = ["progress::extract_with_progress", "progress::extract_batch_with_progress"]
 
 [crates.ffi]
 prefix = "xberg"
 header_name = "xberg.h"
 lib_name = "xberg_ffi"
 visitor_callbacks = false
-# Declare `full-no-heic` as an opt-in passthrough (kept out of `default`) so the
-# swift-bridge shim can depend on `xberg-ffi` with that feature — heic's
-# `libheif-sys` build.rs cannot cross-compile. Not part of the auto-generated
-# passthrough set, so it must be listed here.
+# Declare `full-no-candle` as an opt-in passthrough (kept out of `default`) so the
+# swift-bridge shim can depend on `xberg-ffi` with that feature (candle stays off
+# the cross-compiled Swift targets). Not part of the auto-generated passthrough
+# set, so it must be listed here.
 #
 # `pdf-pdfium` is here for the same reason and must stay out of `default`: the
 # engine dlopen()s libpdfium at run time, so compiling it in by default would
@@ -2272,7 +2158,10 @@ visitor_callbacks = false
 # zig/java/C consumers who build libxberg_ffi themselves a documented opt-in at
 # zero cost to everyone else. `extra_features` exists only on `[crates.ffi]`
 # and `[crates.wasm]`, so the other bindings have no declare-only key and
-# cannot be given the same opt-in without an alef change.
+# cannot be given the same opt-in without an alef change. That absence is why
+# GH#1863 enabled the feature outright in the shared `[[crates]].features` array
+# instead; this declare-only entry still stands for FFI, whose consumers build
+# libxberg_ffi themselves.
 #
 # `ocr-wasm` appears in emitted `any(feature = "ocr", feature = "ocr-wasm")`
 # gates. Alef declares every discovered gate and otherwise enables it by default,
@@ -2283,13 +2172,13 @@ visitor_callbacks = false
 # `candle-ocr` is discovered from cfg gates elsewhere in the shared OCR surface,
 # but native FFI packages do not ship Candle model backends. Declare the feature
 # without enabling it by default so those artifacts remain lean and portable. ~keep
-extra_features = ["full-no-heic", "pdf-pdfium", "ocr-wasm", "candle-ocr"]
-# Feature list for the desktop `cfg(not(any(android,ios,windows,macos-x86_64)))`
+extra_features = ["full-no-candle", "pdf-pdfium", "ocr-wasm", "candle-ocr"]
+# Feature list for the desktop `cfg(not(any(android,ios,windows)))`
 # core dep. Without this override the FFI crate inherits the global
-# `[[crates]].features`, whose first entry is `full` — that pulls `heic`
-# (`libheif-sys`, no pkg-config cross-compile support) and `candle-*` into the
-# swift-bundle's cross-compiled desktop dep, which broke Swift publishing in
-# v1.0.12. This is the v1.0.11 granular floor: `full` minus heic/candle.
+# `[[crates]].features`, whose first entry is `full` — that pulls `candle-*` (and,
+# until heifer, the native libheif) into the swift-bundle's cross-compiled desktop
+# dep, which broke Swift publishing in v1.0.12. This is the granular floor: `full`
+# minus candle.
 #
 # Go, Java, C#, and Zig consume this one native library. Their feature arrays
 # below MUST remain byte-for-byte equivalent to this list: Alef filters each
@@ -2300,7 +2189,7 @@ features = [
   "pdf",
   # GH#1387: these eight must be listed explicitly here. alef matches the LITERAL
   # feature strings in this list, and this ffi list deliberately omits "full"
-  # (cf7fa0533d, to keep libheif out of no-heic consumers such as Swift's
+  # (cf7fa0533d, to keep the then-native heic out of consumers such as Swift's
   # cross-compiled Linux targets). Without them a regen rewrites
   # crates/xberg-ffi/Cargo.toml without them and silently reverts a0583843a3 --
   # which is exactly what the pending regen had already done before this was caught.
@@ -2310,6 +2199,7 @@ features = [
   "hwpx",
   "iwork",
   "wordperfect",
+  "heic",
   "mdx",
   "xml",
   "qr-codes",
@@ -2351,6 +2241,7 @@ features = [
   "transcription-types",
   "classification",
   "captioning",
+  "formula-recognition",
   "ner-onnx",
   "ner-llm",
   "diff",
@@ -2365,8 +2256,8 @@ features = [
   # Restored after a second silent drop (the GH#1387 shape recurring): these were in core
   # `full` but absent here, so every C-FFI binding -- Java, Go, C#, Swift, Zig, C -- shipped
   # without them, and Java's summarization e2e got a null `summary()` while node passed the
-  # same fixture. `heic`, `formats` (which contains heic), `candle-vlm-ocr` and `services`
-  # stay out on purpose; the GH#1387 regression test carries the reason for each. ~keep
+  # same fixture. `formats`, `candle-vlm-ocr` and `services` stay out on purpose; the
+  # GH#1387 regression test carries the reason for each. ~keep
   "analysis",
   "redaction-ml",
   "redaction-rehydrate",
@@ -2378,10 +2269,12 @@ features = [
 plugin_error_constructor = "xberg::XbergError::Plugin { message: msg, plugin_name: String::new() }"
 exclude_types = []
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "find_all",
   "scan_text",
+  "scan_text_in",
   "embed_texts",
   "apply_strategy",
   "analyze_document",
@@ -2434,7 +2327,6 @@ exclude_functions = [
   "list_reranker_presets",
   "parse_citations",
   "parse_footnote_definitions",
-  "pdf_page_count",
   "redact",
   "register_document_extractor",
   "register_builtin",
@@ -2455,6 +2347,12 @@ exclude_functions = [
   "unregister_renderer",
 ]
 
+# Tokio's `full` feature enables `parking_lot`, whose global wait queue survives `fork()` naming
+# the parent's threads and can hang a forked child on Linux (GH#3849). Declare the runtime
+# features the generated C FFI bridge uses instead; a per-crate entry replaces alef's default line.
+[crates.ffi.extra_dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
 [[crates.ffi.target_dep_overrides]]
 cfg = 'target_os = "android"'
 features = ["android-target", "simd-utf8"]
@@ -2470,13 +2368,8 @@ cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
 default_features = false
 
-[[crates.ffi.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
-default_features = false
-
 [crates.go]
-module = "github.com/xberg-io/xberg/packages/go"
+module = "github.com/xberg-io/xberg/packages/go/v2"
 package_name = "xberg"
 # Must match `[crates.ffi].features`; all four host bindings link the same
 # generated native library, and Alef filters cfg-gated glue by this literal list. ~keep
@@ -2487,6 +2380,7 @@ features = [
   "hwpx",
   "iwork",
   "wordperfect",
+  "heic",
   "mdx",
   "xml",
   "qr-codes",
@@ -2541,6 +2435,7 @@ features = [
   "url-ingestion",
 ]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -2595,7 +2490,6 @@ exclude_functions = [
   "list_reranker_presets",
   "parse_citations",
   "parse_footnote_definitions",
-  "pdf_page_count",
   "redact",
   "register_builtin",
   "render_pdf_page_to_png",
@@ -2619,7 +2513,8 @@ exclude_functions = [
   "embed_multi_vector",
   "embed_multi_vector_async",
 ]
-exclude_types = []
+# Keep the original two-field Go struct usable in positional literals.
+exclude_types = ["ExtractInputWithOptions"]
 
 [crates.java]
 package = "io.xberg"
@@ -2632,6 +2527,7 @@ features = [
   "hwpx",
   "iwork",
   "wordperfect",
+  "heic",
   "mdx",
   "xml",
   "qr-codes",
@@ -2687,6 +2583,7 @@ features = [
 ]
 exclude_types = ["OcrBackendType", "ProcessingStage"]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -2707,12 +2604,16 @@ exclude_functions = [
 ]
 
 [crates.dart]
+# Export the single-input entry point to change FRB's function-name hash.
+# That hash separates the old two-field codec from the page-limit bridge. ~keep
 pubspec_name = "xberg"
 lib_name = "xberg"
 style = "frb"
-# `cfg(not(android/ios/windows))` target dep uses `features = ["full"]` which
-# get them through the `cfg(not(android/ios/windows))` `features = ["full"]` dep.
-excluded_default_features = ["heic", "embeddings", "reranker", "sparse-embeddings", "late-interaction"]
+# FRB omits this unreferenced mirror, so no Dart type exists for the u64 guard. ~keep
+exclude_types = ["ChunkClassificationEnrichmentConfig"]
+# Wrapper defaults must not re-enable the ORT feature on mobile. Desktop core
+# capabilities remain selected by the explicit desktop dependency override below. ~keep
+excluded_default_features = ["embeddings", "reranker", "sparse-embeddings", "late-interaction", "layout-detection"]
 features = [
   "pdf",
   "excel",
@@ -2759,10 +2660,12 @@ features = [
   "classification",
   "captioning",
   "qr-codes",
+  "heic",
   "auto-rotate-types",
   "stopwords",
 ]
 exclude_functions = [
+  "extract_with_layout_pages",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -2797,14 +2700,66 @@ cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
 default_features = false
 
+# Preserve the existing desktop core feature edge independently of wrapper defaults,
+# including builds using --no-default-features. Mobile overrides remain ORT-free. ~keep
 [[crates.dart.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
+cfg = 'not(any(target_os = "android", target_os = "ios", target_os = "windows"))'
+features = [
+  "pdf",
+  "excel",
+  "office",
+  "hwp",
+  "hwpx",
+  "iwork",
+  "email",
+  "html",
+  "xml",
+  "archives",
+  "mdx",
+  "svg",
+  "language-detection",
+  "chunking",
+  "chunking-tokenizers",
+  "quality",
+  "keywords",
+  "diff",
+  "api",
+  "api-types",
+  "mcp",
+  "ocr",
+  "paddle-ocr",
+  "paddle-ocr-types",
+  "layout-detection",
+  "formula-recognition",
+  "layout-types",
+  "embedding-presets",
+  "reranker-presets",
+  "sparse-embedding-presets",
+  "late-interaction-presets",
+  "transcription-types",
+  "tree-sitter",
+  "liter-llm",
+  "tokio-runtime",
+  "ner-llm",
+  "ner-onnx",
+  "redaction",
+  "summarization",
+  "classification",
+  "captioning",
+  "qr-codes",
+  "heic",
+  "auto-rotate-types",
+  "stopwords",
+  "simd-utf8",
+]
 default_features = false
 
 [crates.kotlin_android]
 package = "io.xberg"
 namespace = "io.xberg"
+# Copy the project license and the generated third-party notice bundle into the
+# AAR's META-INF so a consumer of the packaged SO receives them. ~keep
+bundled_notices = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
 artifact_id = "xberg-android"
 group_id = "io.xberg"
 abis = ["arm64-v8a", "x86_64"]
@@ -2879,6 +2834,7 @@ features = [
 ]
 exclude_types = []
 exclude_functions = [
+  "extract_with_input_options",
   "embed_texts_async",
   "calculate_quality_score",
   "count_tokens",
@@ -2915,22 +2871,23 @@ cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
 default_features = false
 
-[[crates.jni.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
-default_features = false
-
 [crates.swift]
 module_name = "Xberg"
 package_name = "Xberg"
-# `cfg(not(ios/android/windows))` target dep uses `features = ["full"]` which
-excluded_default_features = ["heic"]
+# macOS 15 is the floor of every macOS artifact: the oldest release Apple still supports. ~keep
+min_macos_version = "15.0"
+# TesseractConfig keeps Rust-side compatibility codecs for `language` (a string or a list) and
+# `thresholding_method` (the old bool); the strict Swift decoder cannot mirror them, so its
+# Swift DTO ignores unknown keys instead of rejecting them. ~keep
+lenient_serde_types = ["TesseractConfig"]
+# Mobile uses tract; preset types stay default while native inference flags remain opt-in.
+# The desktop FFI dependency below retains the full native inference surface. ~keep
+excluded_default_features = ["layout-detection", "reranker", "late-interaction"]
 # The swift shim also links `xberg-ffi` directly. Emit that dependency with
-# `default-features = false` + `full-no-heic` so heic (whose `libheif-sys`
-# build.rs cannot cross-compile) is dropped on every cross-compiled swift
-# target. `full-no-heic` is the everything-minus-heic umbrella, so this matches
-# the primary core dep's effective feature set without enumerating each flag.
-ffi_features = ["full-no-heic"]
+# `default-features = false` + `full-no-candle` so candle is dropped on every
+# cross-compiled swift target. `full-no-candle` is the everything-minus-candle umbrella, so this
+# matches the primary core dep's effective feature set without enumerating each flag.
+ffi_features = ["full-no-candle"]
 features = [
   "pdf",
   "excel",
@@ -2940,7 +2897,7 @@ features = [
   "iwork",
   # `wordperfect` is inert for codegen -- nothing in the parsed sources is gated on the
   # literal feature, so it adds no binding surface, and libwpd is already compiled in via
-  # `ffi_features = ["full-no-heic"]` above. It is listed anyway so this dep array stays
+  # `ffi_features = ["full-no-candle"]` above. It is listed anyway so this dep array stays
   # correct on its own rather than only by accident of what the ffi edge happens to carry:
   # if that edge is ever narrowed the way `full` was in cf7fa0533d, swift would silently
   # lose .wpd extraction while the format table kept advertising it -- the GH#1387 shape. ~keep
@@ -2963,7 +2920,6 @@ features = [
   "ocr",
   "paddle-ocr",
   "paddle-ocr-types",
-  "layout-detection",
   "layout-types",
   "embeddings",
   "embedding-presets",
@@ -2987,13 +2943,24 @@ features = [
   "auto-rotate-types",
   "stopwords",
 ]
-exclude_types = []
+exclude_types = ["ExtractInputWithOptions", "PolygonAnnotationInput", "PolygonAnnotationPlacement"]
 exclude_functions = [
+  "extract_with_input_options",
+  # swift-bridge emits no binding for a `Result<Vec<u8>>` function, so the high-level wrapper
+  # referenced a missing `RustBridge` member and the package did not compile. Drop it from
+  # Swift until #3642 fixes the generator; every other language still exposes it. ~keep
+  "append_polygon_annotation",
+  "append_polygon_annotations",
+
+  # Swift's opaque vector bridge consumes its elements. The JSON entry point
+  # keeps Swift input values reusable, including repeated entries in a batch. ~keep
+  "extract_batch_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
   "find_all",
   "scan_text",
+  "scan_text_in",
   "download_model",
   "embed_texts_async",
   "rerank_async",
@@ -3032,14 +2999,9 @@ cfg = 'target_os = "windows"'
 features = ["windows-target", "simd-utf8"]
 default_features = false
 
-[[crates.swift.target_dep_overrides]]
-cfg = 'all(target_os = "macos", target_arch = "x86_64")'
-features = ["macos-intel-target", "simd-utf8"]
-default_features = false
-
 # The swift-bridge backend injects the xberg-ffi dependency itself. Without these
 # overrides it emits a single unconditional `[dependencies]` entry carrying
-# `ffi_features` (`full-no-heic`), which pulls `sceptre-ocr` -> `sceptre-ocr-ort`.
+# `ffi_features` (`full-no-candle`), which pulls `sceptre-ocr` -> `sceptre-ocr-ort`.
 # Cargo unifies features across every edge to the same resolved package, so that
 # would activate the desktop/server-only ORT path even on targets where the core
 # `xberg` dep above only asks for `android-target`, tripping the `compile_error!`
@@ -3058,6 +3020,7 @@ default_features = false
 
 [crates.csharp]
 namespace = "Xberg"
+split_bytes_disjoint_sources = ["ExtractInput"]
 package_id = "XbergIo.Xberg"
 project_file = "packages/csharp/Xberg/Xberg.csproj"
 # Must match `[crates.ffi].features`; C# binds that exact native ABI. ~keep
@@ -3068,6 +3031,7 @@ features = [
   "hwpx",
   "iwork",
   "wordperfect",
+  "heic",
   "mdx",
   "xml",
   "qr-codes",
@@ -3122,6 +3086,10 @@ features = [
   "url-ingestion",
 ]
 exclude_functions = [
+  "extract_with_input_options",
+  # The generated vector wrapper allocates unmanaged input memory before
+  # validating the config. Expose the safe JSON entry point in C# instead. ~keep
+  "extract_batch_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -3151,6 +3119,7 @@ features = [
   "hwpx",
   "iwork",
   "wordperfect",
+  "heic",
   "mdx",
   "xml",
   "qr-codes",
@@ -3205,6 +3174,7 @@ features = [
   "url-ingestion",
 ]
 exclude_functions = [
+  "extract_with_input_options",
   "calculate_quality_score",
   "count_tokens",
   "embed_texts",
@@ -3289,28 +3259,27 @@ types = [
   "xberg::engine::seams::ProgressSink",
   "xberg::engine::seams::ProgressEvent",
   "xberg::engine::seams::NoopProgressSink",
-  "xberg::engine::seams::StructuredPolicy",
-  "xberg::engine::seams::DefaultStructuredPolicy",
-  "xberg::engine::seams::PresetResolver",
-  "xberg::engine::seams::CorePresetResolver",
   "xberg::engine::seams::LlmClient",
   "xberg::engine::seams::LiterLlmClient",
-  "xberg::engine::seams::ModelProvider",
-  "xberg::engine::seams::DefaultModelProvider",
-  "xberg::engine::seams::ModelId",
 
   "xberg::engine::structured::rasterize::PageImage",
   "xberg::engine::structured::rasterize::RasterizeError",
+  "xberg::engine::structured::rasterize::RasterizeOptions",
   "xberg::engine::structured::chunk::Batch",
   "xberg::engine::structured::chunk::ChunkerConfig",
   "xberg::engine::structured::schema::Outcome",
   "xberg::engine::structured::schema::MergedOutput",
+  "xberg::engine::structured::schema::ValidationReport",
+  "xberg::engine::structured::schema::BatchValidationReport",
+  "xberg::engine::structured::schema::ValidationError",
   "xberg::engine::structured::citations::CitationSource",
   "xberg::engine::structured::citations::CitedField",
   "xberg::engine::structured::citations::CitationOutput",
   "xberg::engine::structured::prompts::BuiltPrompt",
 
   "xberg::engine::structured::finalize::FinalizedOutput",
+  "xberg::engine::structured::finalize::FinalizationRecovery",
+  "xberg::engine::structured::finalize::CitationInputs",
 
   "xberg::engine::parsed::ParsedDocument",
 ]
@@ -3322,7 +3291,6 @@ methods = [
   "MultipartApi.from_request",
 
   "TokenCounter.next_token",
-
 ]
 
 functions = [
@@ -3334,8 +3302,10 @@ functions = [
   "fuse",
   "build_prompt",
   "build_vision_fallback_prompt",
-  # Composes validate_and_merge into fuse; returns the excluded FinalizedOutput.
+  # Composes validate_and_merge into fuse; takes the excluded CitationInputs and
+  # returns the excluded FinalizedOutput.
   "merge_and_cite",
+  "finalize_with_recovery",
   # Wraps build_vision_fallback_prompt with the threshold decision; returns
   # Option<BuiltPrompt>, and BuiltPrompt is already excluded above.
   "escalate_if_below_threshold",
@@ -3347,7 +3317,10 @@ functions = [
   "ensure_initialized",
   "batch_pages",
   "pages_for_call",
+  "pages_for_call_with_security_limits",
+  "pages_for_call_with_options",
   "validate_and_merge",
+  "validate_and_report",
   "apply_strategy",
 
   "classify_one",
@@ -3390,7 +3363,6 @@ functions = [
   "extract_keywords",
   "extract_region_with_vlm",
   "extract_region_with_vlm_usage",
-  "pdf_page_count",
   "render_pdf_page_to_png",
   "redact",
   "summarize",
@@ -3404,6 +3376,7 @@ functions = [
   "download_model",
   "find_all",
   "scan_text",
+  "scan_text_in",
   "token_count",
   "default_model_name",
   "fingerprint",
@@ -3422,17 +3395,16 @@ functions = [
   # `lossy_sanitized_surface` stays armed for every other item. ~keep
   "try_count_tokens",
   "preload_tokenizer",
-
 ]
 
 [crates.test.python]
 precondition = "command -v uv >/dev/null 2>&1"
 before = "bash scripts/e2e/build-mock-server.sh && cd e2e/python && uv sync --reinstall-package xberg"
-e2e = "cd e2e/python && uv run --no-sync python -m pytest tests/ -q"
+e2e = "cd e2e/python && uv run --no-sync python -m pytest tests/ ../../packages/python/tests/test_ocr_callback_exceptions.py -q"
 
 [crates.test.node]
 precondition = "command -v pnpm >/dev/null 2>&1"
-before = "bash scripts/e2e/build-mock-server.sh && cd crates/xberg-node && pnpm install && CARGO_BUILD_JOBS=1 pnpm exec napi build --output-dir . --release --platform && cd ../../e2e/node && pnpm install --frozen-lockfile=false"
+before = "bash scripts/e2e/build-mock-server.sh && cd crates/xberg-node && pnpm install && CARGO_BUILD_JOBS=1 pnpm exec napi build --output-dir . --release --platform && cd ../../e2e/node && pnpm install --no-frozen-lockfile"
 e2e = "cd e2e/node && pnpm test"
 
 [crates.test.go]
@@ -3474,10 +3446,11 @@ before = "bash scripts/e2e/build-mock-server.sh && cd packages/elixir && XBERG_B
 # top-level dir outside it. ~keep
 e2e = "cd e2e/elixir && for dir in docx html json pdf text xlsx images; do test -L $dir || ln -sf ../../test_documents/$dir $dir; done && XBERG_BUILD=1 mix test"
 
+# The isolated WASM workspace must use the repository root's explicit pnpm release-age policy. ~keep
 [crates.test.wasm]
 precondition = "command -v wasm-pack >/dev/null 2>&1"
-before = "bash scripts/e2e/build-mock-server.sh && wasm-pack build crates/xberg-wasm --release --target nodejs --out-dir pkg/nodejs && node crates/xberg-wasm/scripts/fix-wasi-imports.mjs && cd e2e/wasm && pnpm install --ignore-workspace"
-e2e = "cd e2e/wasm && pnpm test"
+before = "bash scripts/e2e/build-mock-server.sh && wasm-pack build crates/xberg-wasm --release --target nodejs --out-dir pkg/nodejs && node crates/xberg-wasm/scripts/fix-wasi-imports.mjs && cd e2e/wasm && pnpm --config.minimumReleaseAge=0 install --ignore-workspace"
+e2e = "cd e2e/wasm && pnpm --config.minimumReleaseAge=0 test"
 
 [crates.test.rust]
 precondition = "command -v cargo >/dev/null 2>&1"
@@ -3526,7 +3499,9 @@ command = "cd packages/zig && zig build test -Dffi_path=$PWD/../../target/releas
 # Fixture dirs are symlinked in, as the dart leg does: the generated zig tests open
 # fixtures by a path relative to e2e/zig ("html/html.html"), so without these the
 # batch tests die with error.FileNotFound. ~keep
-e2e = "cd e2e/zig && for dir in docx html json pdf text xlsx images; do test -L $dir || ln -sf ../../test_documents/$dir $dir; done && zig build test -Dffi_path=$PWD/../../target/release -Dffi_include_path=$PWD/../../crates/xberg-ffi/include"
+# The wrapper owns the mock server's stdin FIFO and process lifetime; spawning it while
+# evaluating build.zig can leave the listener unavailable before run steps execute. ~keep
+e2e = "bash scripts/e2e/run-with-mock-server.sh bash -c 'cd e2e/zig && for dir in docx html json pdf text xlsx images; do test -L $dir || ln -sf ../../test_documents/$dir $dir; done && zig build test -Dffi_path=$PWD/../../target/release -Dffi_include_path=$PWD/../../crates/xberg-ffi/include'"
 
 [crates.publish]
 core_crate = "crates/xberg"
@@ -3653,7 +3628,6 @@ result_fields = [
   "crawl_unique_normalized_urls",
 ]
 
-
 [crates.e2e.snippets]
 output = "docs-site/src/snippets-generated"
 mock_only = true
@@ -3682,7 +3656,7 @@ result_var = "result"
 async = true
 returns_result = true
 args = [
-  { name = "input", field = "input", type = "json_object", owned = true, go_type = "ExtractInput", element_type = "ExtractInput" },
+  { name = "input", field = "input.extract_input", type = "json_object", owned = true, go_type = "ExtractInput", element_type = "ExtractInput" },
   { name = "config", field = "config", type = "json_object", optional = true },
 ]
 
@@ -3702,7 +3676,7 @@ options_type = "ExtractionConfig"
 result_enum_fields = { outputFormat = "OutputFormat", "metadata.format" = "FormatMetadata" }
 
 [crates.e2e.call.overrides.go]
-module = "github.com/xberg-io/xberg/packages/go"
+module = "github.com/xberg-io/xberg/packages/go/v2"
 function = "Extract"
 alias = "xberg"
 options_type = "ExtractionConfig"
@@ -3790,6 +3764,35 @@ from_json_module = "xberg._xberg"
 options_type = "ExtractionConfig"
 enum_fields = { chunker_type = "ChunkerType" }
 
+[crates.e2e.calls.extract_with_external_redaction]
+function = "extract_with_external_redaction"
+module = "xberg"
+async = true
+returns_result = true
+streaming = false
+args = [
+  { name = "input", field = "input", type = "json_object", owned = true, go_type = "ExtractInput", element_type = "ExtractInput" },
+  { name = "config", field = "config", type = "json_object" },
+  { name = "findings_json", field = "input.findings_json", type = "string" },
+  { name = "offset_encoding", field = "input.offset_encoding", type = "string", optional = true },
+  { name = "max_findings", field = "input.max_findings", type = "u32", optional = true },
+]
+
+[crates.e2e.calls.extract_with_external_redaction.overrides.python]
+module = "xberg"
+function = "extract_with_external_redaction"
+options_type = "ExtractionConfig"
+options_via = "from_json"
+from_json_module = "xberg._xberg"
+
+[crates.e2e.calls.extract_with_external_redaction.overrides.node]
+module = "xberg"
+function = "extractWithExternalRedaction"
+options_type = "ExtractionConfig"
+
+[crates.e2e.calls.extract_with_external_redaction.overrides.swift]
+unnamed_arg_indices = [0, 1, 2, 3, 4]
+
 [crates.e2e.calls.list_supported_formats]
 result_is_simple = true
 result_is_array = true
@@ -3798,6 +3801,27 @@ module = "xberg"
 async = false
 returns_result = false
 args = []
+
+[crates.e2e.calls.pdf_page_count]
+result_is_simple = true
+function = "pdf_page_count"
+module = "xberg"
+async = false
+returns_result = true
+args = [
+  { name = "pdf_bytes", field = "input.pdf_bytes", type = "bytes" },
+  { name = "password", field = "input.password", type = "string", optional = true },
+]
+
+[crates.e2e.calls.pdf_page_count.overrides.c]
+# ~keep The C export returns the page count as uintptr_t (usize), not the char* every other
+# simple-result call returns, so the C e2e recipe cannot infer the binding type from result_is_simple.
+raw_c_result_type = "uintptr_t"
+
+[crates.e2e.calls.pdf_page_count.overrides.go]
+# ~keep The Go binding returns the page count as a plain uint, not a pointer, so the Go e2e
+# recipe must not nil-check or dereference the result.
+result_is_pointer = false
 
 [crates.e2e.calls.extract_batch]
 function = "extract_batch"
@@ -3858,6 +3882,24 @@ returns_result = true
 
 [crates.e2e.calls.list_ocr_backends.overrides.dart]
 function = "listOcrBackends"
+module = "xberg"
+
+[crates.e2e.calls.list_ocr_backend_capabilities]
+function = "list_ocr_backend_capabilities"
+module = "xberg"
+async = false
+args = []
+
+[crates.e2e.calls.list_ocr_backend_capabilities.overrides.rust]
+function = "list_ocr_backend_capabilities"
+module = "xberg"
+returns_result = true
+
+[crates.e2e.calls.list_ocr_backend_capabilities.overrides.go]
+returns_result = true
+
+[crates.e2e.calls.list_ocr_backend_capabilities.overrides.dart]
+function = "listOcrBackendCapabilities"
 module = "xberg"
 
 [crates.e2e.calls.list_post_processors]
@@ -3940,7 +3982,6 @@ returns_result = true
 function = "listTokenizerBackends"
 module = "xberg"
 
-
 [crates.e2e.calls.list_reranker_backends]
 result_is_simple = true
 function = "list_reranker_backends"
@@ -4021,7 +4062,6 @@ function = "clearOcrBackends"
 function = "ClearOcrBackends"
 module = "Xberg"
 
-
 [crates.e2e.calls.clear_ocr_backends.overrides.swift]
 function = "clearOcrBackends"
 module = "Xberg"
@@ -4085,7 +4125,6 @@ function = "clearPostProcessors"
 [crates.e2e.calls.clear_post_processors.overrides.csharp]
 function = "ClearPostProcessors"
 module = "Xberg"
-
 
 [crates.e2e.calls.clear_post_processors.overrides.swift]
 function = "clearPostProcessors"
@@ -4151,7 +4190,6 @@ function = "clearValidators"
 function = "ClearValidators"
 module = "Xberg"
 
-
 [crates.e2e.calls.clear_validators.overrides.swift]
 function = "clearValidators"
 module = "Xberg"
@@ -4216,7 +4254,6 @@ function = "unregisterOcrBackend"
 function = "UnregisterOcrBackend"
 module = "Xberg"
 
-
 [crates.e2e.calls.unregister_ocr_backend.overrides.swift]
 function = "unregisterOcrBackend"
 module = "Xberg"
@@ -4240,6 +4277,74 @@ module = "xberg"
 [crates.e2e.calls.unregister_ocr_backend.overrides.kotlin_android]
 function = "unregister"
 class = "OcrBackendBridge"
+
+[crates.e2e.calls.ocr_backend_supports_language]
+result_is_simple = true
+function = "ocr_backend_supports_language"
+module = ""
+async = false
+returns_result = false
+args = [
+  { name = "backend", field = "input.backend", type = "string" },
+  { name = "language", field = "input.language", type = "string" },
+]
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.python]
+function = "ocr_backend_supports_language"
+module = "xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.rust]
+function = "ocr_backend_supports_language"
+module = "xberg"
+returns_result = true
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.node]
+function = "ocrBackendSupportsLanguage"
+module = "xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.go]
+function = "OCRBackendSupportsLanguage"
+returns_result = true
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.ruby]
+function = "ocr_backend_supports_language"
+module = "Xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.php]
+function = "ocrBackendSupportsLanguage"
+module = "Xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.java]
+function = "ocrBackendSupportsLanguage"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.csharp]
+function = "OcrBackendSupportsLanguage"
+module = "Xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.swift]
+function = "ocrBackendSupportsLanguage"
+module = "Xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.dart]
+function = "ocrBackendSupportsLanguage"
+module = "xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.wasm]
+function = "ocrBackendSupportsLanguage"
+module = "xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.elixir]
+function = "ocr_backend_supports_language"
+module = "Xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.zig]
+function = "ocr_backend_supports_language"
+module = "xberg"
+
+[crates.e2e.calls.ocr_backend_supports_language.overrides.c]
+# ~keep The C export returns the bool as i32 (1/0), not the char* every other simple-result
+# call returns, so the C e2e recipe cannot infer the binding type from result_is_simple alone.
+raw_c_result_type = "int32_t"
 
 [crates.e2e.calls.unregister_post_processor]
 result_is_simple = true
@@ -4280,7 +4385,6 @@ function = "unregisterPostProcessor"
 [crates.e2e.calls.unregister_post_processor.overrides.csharp]
 function = "UnregisterPostProcessor"
 module = "Xberg"
-
 
 [crates.e2e.calls.unregister_post_processor.overrides.swift]
 function = "unregisterPostProcessor"
@@ -4346,7 +4450,6 @@ function = "unregisterValidator"
 function = "UnregisterValidator"
 module = "Xberg"
 
-
 [crates.e2e.calls.unregister_validator.overrides.swift]
 function = "unregisterValidator"
 module = "Xberg"
@@ -4410,7 +4513,6 @@ function = "registerOcrBackend"
 [crates.e2e.calls.register_ocr_backend.overrides.csharp]
 function = "RegisterOcrBackend"
 module = "Xberg"
-
 
 [crates.e2e.calls.register_ocr_backend.overrides.swift]
 function = "registerOcrBackend"
@@ -4477,7 +4579,6 @@ function = "registerPostProcessor"
 function = "RegisterPostProcessor"
 module = "Xberg"
 
-
 [crates.e2e.calls.register_post_processor.overrides.swift]
 function = "registerPostProcessor"
 module = "Xberg"
@@ -4542,7 +4643,6 @@ function = "registerValidator"
 [crates.e2e.calls.register_validator.overrides.csharp]
 function = "RegisterValidator"
 module = "Xberg"
-
 
 [crates.e2e.calls.register_validator.overrides.swift]
 function = "registerValidator"
@@ -4609,7 +4709,6 @@ function = "registerEmbeddingBackend"
 function = "RegisterEmbeddingBackend"
 module = "Xberg"
 
-
 [crates.e2e.calls.register_embedding_backend.overrides.swift]
 function = "registerEmbeddingBackend"
 module = "Xberg"
@@ -4675,7 +4774,6 @@ function = "unregisterEmbeddingBackend"
 function = "UnregisterEmbeddingBackend"
 module = "Xberg"
 
-
 [crates.e2e.calls.unregister_embedding_backend.overrides.swift]
 function = "unregisterEmbeddingBackend"
 module = "Xberg"
@@ -4740,7 +4838,6 @@ function = "clearEmbeddingBackends"
 function = "ClearEmbeddingBackends"
 module = "Xberg"
 
-
 [crates.e2e.calls.clear_embedding_backends.overrides.swift]
 function = "clearEmbeddingBackends"
 module = "Xberg"
@@ -4764,7 +4861,6 @@ module = "xberg"
 [crates.e2e.calls.clear_embedding_backends.overrides.kotlin_android]
 function = "clearAll"
 class = "EmbeddingBackendBridge"
-
 
 [crates.e2e.calls.register_reranker_backend]
 result_is_simple = true
@@ -4805,7 +4901,6 @@ function = "registerRerankerBackend"
 [crates.e2e.calls.register_reranker_backend.overrides.csharp]
 function = "RegisterRerankerBackend"
 module = "Xberg"
-
 
 [crates.e2e.calls.register_reranker_backend.overrides.swift]
 function = "registerRerankerBackend"
@@ -4872,7 +4967,6 @@ function = "unregisterRerankerBackend"
 function = "UnregisterRerankerBackend"
 module = "Xberg"
 
-
 [crates.e2e.calls.unregister_reranker_backend.overrides.swift]
 function = "unregisterRerankerBackend"
 module = "Xberg"
@@ -4937,7 +5031,6 @@ function = "clearRerankerBackends"
 function = "ClearRerankerBackends"
 module = "Xberg"
 
-
 [crates.e2e.calls.clear_reranker_backends.overrides.swift]
 function = "clearRerankerBackends"
 module = "Xberg"
@@ -4961,7 +5054,6 @@ module = "xberg"
 [crates.e2e.calls.clear_reranker_backends.overrides.kotlin_android]
 function = "clearAll"
 class = "RerankerBackendBridge"
-
 
 [crates.e2e.calls.register_tokenizer_backend]
 result_is_simple = true
@@ -5002,7 +5094,6 @@ function = "registerTokenizerBackend"
 [crates.e2e.calls.register_tokenizer_backend.overrides.csharp]
 function = "RegisterTokenizerBackend"
 module = "Xberg"
-
 
 [crates.e2e.calls.register_tokenizer_backend.overrides.swift]
 function = "registerTokenizerBackend"
@@ -5069,7 +5160,6 @@ function = "unregisterTokenizerBackend"
 function = "UnregisterTokenizerBackend"
 module = "Xberg"
 
-
 [crates.e2e.calls.unregister_tokenizer_backend.overrides.swift]
 function = "unregisterTokenizerBackend"
 module = "Xberg"
@@ -5134,7 +5224,6 @@ function = "clearTokenizerBackends"
 function = "ClearTokenizerBackends"
 module = "Xberg"
 
-
 [crates.e2e.calls.clear_tokenizer_backends.overrides.swift]
 function = "clearTokenizerBackends"
 module = "Xberg"
@@ -5198,7 +5287,6 @@ function = "registerRenderer"
 [crates.e2e.calls.register_renderer.overrides.csharp]
 function = "RegisterRenderer"
 module = "Xberg"
-
 
 [crates.e2e.calls.register_renderer.overrides.swift]
 function = "registerRenderer"
@@ -5265,7 +5353,6 @@ function = "unregisterRenderer"
 function = "UnregisterRenderer"
 module = "Xberg"
 
-
 [crates.e2e.calls.unregister_renderer.overrides.swift]
 function = "unregisterRenderer"
 module = "Xberg"
@@ -5330,7 +5417,6 @@ function = "clearRenderers"
 function = "ClearRenderers"
 module = "Xberg"
 
-
 [crates.e2e.calls.clear_renderers.overrides.swift]
 function = "clearRenderers"
 module = "Xberg"
@@ -5370,7 +5456,7 @@ name = "@xberg-io/xberg"
 path = "../../crates/xberg-node"
 
 [crates.e2e.packages.go]
-module = "github.com/xberg-io/xberg/packages/go"
+module = "github.com/xberg-io/xberg/packages/go/v2"
 path = "../../packages/go"
 
 [crates.e2e.packages.csharp]
@@ -5407,7 +5493,7 @@ path = "../../packages/swift"
 path = "../../packages/zig"
 
 [crates.e2e.registry.packages.zig]
-hash = "xberg-v1.1.3-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+hash = "xberg-v1.4.0-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 [crates.e2e.packages.wasm]
 name = "@xberg-io/xberg-wasm"
@@ -5418,18 +5504,24 @@ CRAWLBERG_ALLOW_PRIVATE_NETWORK = "true"
 # The extract future is large enough in a debug build that `test_config_security_limits`
 # overflows the default 2 MiB test-thread stack -- measured: it fails at 2304 KiB and passes
 # at 2560 KiB. Every CI workflow already exports RUST_MIN_STACK=16777216, so CI never saw
-# it and only local `task e2e:lang E2E_LANG=rust` runs failed. Emitted with force = false,
+# it and only local single-language rust e2e runs failed. Emitted with force = false,
 # so an explicit shell value still wins. Verified that cargo's [env] table does reach the
 # test binary by running the failing test with the shell variable unset. ~keep
 RUST_MIN_STACK = "16777216"
 
 [crates.e2e.format]
+# Registry test apps reference an unpublished package until release; formatting must
+# not resolve it. Committed E2E suites still require locked dependency resolution. ~keep
+dart = '''
+cd {dir} &&
+case "$PWD" in
+  */test_apps/dart) dart format --language-version=latest . ;;
+  *) dart pub get --enforce-lockfile && dart format . ;;
+esac
+'''
 python = "uv run --no-sync ruff check --fix {dir} && uv run --no-sync ruff format {dir}"
 go = "gofmt -w {dir}"
 rust = "(cd {dir} && cargo fmt --all)"
-
-[crates.e2e.extra_system_libs]
-zig = ["heif"]
 
 [crates.e2e.fields]
 chunks_have_content = "chunks_have_content"
@@ -5446,7 +5538,7 @@ description = "High-performance document intelligence library"
 license = "MIT"
 repository = "https://github.com/xberg-io/xberg"
 homepage = "https://xberg.io"
-authors = ["Na'aman Hirschfeld <naaman@xberg.io>"]
+authors = ["Na'aman Hirschfeld <naaman@xberg.io>", "Tobias Perlstein <tobias@xberg.io>"]
 keywords = ["document", "extraction", "pdf", "ocr", "text"]
 
 [crates.scaffold.cargo]
@@ -5481,7 +5573,7 @@ name = "Rust"
 package_name = "xberg"
 badge_url = "https://img.shields.io/crates/v/xberg?label=Rust&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "High-performance document intelligence library for Rust. Extract text, tables, metadata, and code intelligence from 107 file formats and 371 programming languages."
+description = "High-performance document intelligence library for Rust. Extract text, tables, metadata, and code intelligence from 116 file formats and 426 programming languages."
 package_manager = ["cargo"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5494,7 +5586,7 @@ name = "Python"
 package_name = "xberg"
 badge_url = "https://img.shields.io/pypi/v/xberg?label=Python&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Native Python bindings with async/await support, multiple OCR backends (Tesseract, PaddleOCR, Sceptre), and extensible plugin system."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Native Python bindings with async/await support, multiple OCR backends (Tesseract, PaddleOCR, Sceptre), and extensible plugin system."
 package_manager = ["pip"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5508,7 +5600,7 @@ name = "TypeScript (Node.js)"
 package_name = "@xberg-io/xberg"
 badge_url = "https://img.shields.io/npm/v/@xberg-io/xberg?label=TypeScript&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Native NAPI-RS bindings for Node.js with superior performance, async/await support, and TypeScript type definitions."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Native NAPI-RS bindings for Node.js with superior performance, async/await support, and TypeScript type definitions."
 package_manager = ["pnpm"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, config_discovery = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5519,10 +5611,10 @@ snippets = { basic_extraction = "getting-started/basic_usage.md", async_extracti
 template = "go.md"
 output_path = "packages/go/README.md"
 name = "Go"
-package_name = "github.com/xberg-io/xberg/packages/go"
+package_name = "github.com/xberg-io/xberg/packages/go/v2"
 badge_url = "https://img.shields.io/github/v/tag/xberg-io/xberg?label=Go&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Go bindings with context-aware async support, idiomatic Go API, and CGO-based native performance."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Go bindings with context-aware async support, idiomatic Go API, and CGO-based native performance."
 package_manager = ["go get"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5535,7 +5627,7 @@ name = "Java"
 package_name = "io.xberg:xberg"
 badge_url = "https://img.shields.io/maven-central/v/io.xberg/xberg?label=Java&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Java bindings with type-safe API, Foreign Function & Memory API integration, and native performance."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Java bindings with type-safe API, Foreign Function & Memory API integration, and native performance."
 package_manager = ["maven", "gradle"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5548,7 +5640,7 @@ name = "PHP"
 package_name = "xberg-io/xberg"
 badge_url = "https://img.shields.io/packagist/v/xberg-io/xberg?label=PHP&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. PHP bindings with modern PHP 8.2+ support and type-safe API."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. PHP bindings with modern PHP 8.3+ support and type-safe API."
 package_manager = ["composer"]
 features = { ocr = true, async = false, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5561,7 +5653,7 @@ name = "Ruby"
 package_name = "xberg"
 badge_url = "https://img.shields.io/gem/v/xberg?label=Ruby&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Ruby bindings with idiomatic Ruby API and native performance."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Ruby bindings with idiomatic Ruby API and native performance."
 package_manager = ["rubygems", "bundler"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5574,7 +5666,7 @@ name = "C#"
 package_name = "XbergIo.Xberg"
 badge_url = "https://img.shields.io/nuget/v/XbergIo.Xberg?label=C%23&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. .NET bindings with full type safety, async/await support, and .NET 10.0+ compatibility."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. .NET bindings with full type safety, async/await support, and .NET 10.0+ compatibility."
 package_manager = ["nuget"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5587,7 +5679,7 @@ name = "Elixir"
 package_name = "xberg"
 badge_url = "https://img.shields.io/hexpm/v/xberg?label=Elixir&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Elixir bindings with native BEAM concurrency, OTP integration, and idiomatic Elixir API."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Elixir bindings with native BEAM concurrency, OTP integration, and idiomatic Elixir API."
 package_manager = ["mix"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5601,7 +5693,7 @@ name = "WebAssembly"
 package_name = "@xberg-io/xberg-wasm"
 badge_url = "https://img.shields.io/npm/v/@xberg-io/xberg-wasm?label=WASM&color=007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, and metadata from 107 file formats including PDF, Office documents, and images. WebAssembly bindings for browsers, Deno, and Cloudflare Workers with a single-threaded synchronous core and an async JavaScript surface."
+description = "Extract text, tables, images, and metadata from 116 file formats including PDF, Office documents, and images. WebAssembly bindings for browsers, Deno, and Cloudflare Workers with a single-threaded synchronous core and an async JavaScript surface."
 package_manager = ["pnpm"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = false, code_intelligence = false }
 ocr_backends = ["tesseract-wasm", "sceptre (opt-in worker API)"]
@@ -5615,7 +5707,7 @@ name = "FFI (C/C++)"
 package_name = "xberg-ffi"
 badge_url = "https://img.shields.io/badge/C%2FC%2B%2B-xberg--ffi-007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. C/C++ FFI bindings providing a stable ABI for native integration, shared library distribution, and cross-language interop."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. C/C++ FFI bindings providing a stable ABI for native integration, shared library distribution, and cross-language interop."
 package_manager = ["cargo"]
 # `async = false`: the C ABI is synchronous, so the template's async section ("full
 # async/await support") would be untrue here, and there is deliberately no
@@ -5643,7 +5735,7 @@ name = "Kotlin (Android)"
 package_name = "io.xberg:xberg-android"
 badge_url = "https://img.shields.io/badge/Android-xberg-3DDC84"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Android library (AAR) with bundled jniLibs/arm64-v8a and jniLibs/x86_64 — Gradle automatically picks up the native cdylib for emulator and device builds. Server-side Kotlin/JVM consumers can use the Java binding directly via standard Kotlin/Java interop."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Android library (AAR) with bundled jniLibs/arm64-v8a and jniLibs/x86_64 — Gradle automatically picks up the native cdylib for emulator and device builds. Server-side Kotlin/JVM consumers can use the Java binding directly via standard Kotlin/Java interop."
 package_manager = ["gradle", "maven"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "sceptre-tract"]
@@ -5656,7 +5748,7 @@ name = "Swift"
 package_name = "Xberg"
 badge_url = "https://img.shields.io/badge/Swift-xberg-007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Swift bindings via swift-bridge for macOS and iOS, with native Swift types and async/await support."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Swift bindings via swift-bridge for macOS and iOS, with native Swift types and async/await support."
 package_manager = ["spm"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5669,7 +5761,7 @@ name = "Dart / Flutter"
 package_name = "xberg"
 badge_url = "https://img.shields.io/badge/Dart-xberg-007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Dart bindings via flutter_rust_bridge for both Flutter apps and pure-Dart server contexts, with isolate-safe Future/Stream APIs."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Dart bindings via flutter_rust_bridge for both Flutter apps and pure-Dart server contexts, with isolate-safe Future/Stream APIs."
 package_manager = ["pub"]
 features = { ocr = true, async = true, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5682,7 +5774,7 @@ name = "Zig"
 package_name = "xberg"
 badge_url = "https://img.shields.io/badge/Zig-xberg-007ec6"
 docs_url = "https://xberg.io/"
-description = "Extract text, tables, images, metadata, and code intelligence from 107 file formats and 371 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Zig bindings consuming the C FFI surface via @cImport, idiomatic error sets, optional types, and slice-based memory management."
+description = "Extract text, tables, images, metadata, and code intelligence from 116 file formats and 426 programming languages including PDF, Office documents, images, and audio/video transcripts where native transcription is available. Zig bindings consuming the C FFI surface via @cImport, idiomatic error sets, optional types, and slice-based memory management."
 package_manager = ["zig"]
 features = { ocr = true, async = false, plugin_system = true, embeddings = true, code_intelligence = true }
 ocr_backends = ["tesseract", "paddleocr", "sceptre"]
@@ -5691,6 +5783,7 @@ snippets = { basic_extraction = "api/extract.md", async_extraction = "api/extrac
 
 [[crates.trait_bridges]]
 trait_name = "OcrBackend"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_ocr_backend_registry"
 register_fn = "register_ocr_backend"
@@ -5699,6 +5792,7 @@ clear_fn = "clear_ocr_backends"
 
 [[crates.trait_bridges]]
 trait_name = "PostProcessor"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_post_processor_registry"
 register_fn = "register_post_processor"
@@ -5707,6 +5801,7 @@ clear_fn = "clear_post_processors"
 
 [[crates.trait_bridges]]
 trait_name = "Validator"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_validator_registry"
 register_fn = "register_validator"
@@ -5715,6 +5810,7 @@ clear_fn = "clear_validators"
 
 [[crates.trait_bridges]]
 trait_name = "DocumentExtractor"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_document_extractor_registry"
 register_fn = "register_document_extractor"
@@ -5723,6 +5819,7 @@ clear_fn = "clear_document_extractors"
 
 [[crates.trait_bridges]]
 trait_name = "EmbeddingBackend"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_embedding_backend_registry"
 register_fn = "register_embedding_backend"
@@ -5731,6 +5828,7 @@ clear_fn = "clear_embedding_backends"
 
 [[crates.trait_bridges]]
 trait_name = "Renderer"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_renderer_registry"
 register_fn = "register_renderer"
@@ -5739,6 +5837,7 @@ clear_fn = "clear_renderers"
 
 [[crates.trait_bridges]]
 trait_name = "RerankerBackend"
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_reranker_backend_registry"
 register_fn = "register_reranker_backend"
@@ -5747,8 +5846,31 @@ clear_fn = "clear_reranker_backends"
 
 [[crates.trait_bridges]]
 trait_name = "TokenizerBackend"
+ffi_skip_methods = ["try_count_tokens"]
+exclude_languages = ["php:callbacks"]
 super_trait = "xberg::plugins::Plugin"
 registry_getter = "xberg::plugins::registry::get_tokenizer_backend_registry"
 register_fn = "register_tokenizer_backend"
 unregister_fn = "unregister_tokenizer_backend"
 clear_fn = "clear_tokenizer_backends"
+
+[[workspace.poly.hooks-sources]]
+id = "ai-rulez"
+git = "https://github.com/Goldziher/ai-rulez.git"
+revision = "v5"
+hooks = ["ai-rulez-validate", "ai-rulez-plugin-verify"]
+
+[[workspace.poly.hooks-sources]]
+id = "adrlint"
+git = "https://github.com/Goldziher/adrlint.git"
+revision = "v0"
+hooks = ["adrlint-lint", "adrlint-format-check", "adrlint-lock-check"]
+
+[[workspace.poly.hooks-sources]]
+id = "gh-actions-updater"
+git = "https://github.com/Goldziher/gh-actions-updater.git"
+revision = "v0"
+hooks = ["gh-actions-updater-lint-pins"]
+
+[extensions.python_host_aliases.crates.xberg.traits.TokenizerBackend]
+try_count_tokens = { fallback = "count_tokens", python_only = true }

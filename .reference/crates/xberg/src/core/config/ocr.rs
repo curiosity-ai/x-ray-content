@@ -11,6 +11,8 @@ use crate::core::config_validation::validate_ocr_backend;
 use crate::error::XbergError;
 use crate::types::OcrElementConfig;
 
+mod wire;
+
 /// Deserialize a language field that accepts either a string or a list of strings.
 ///
 /// This helper enables backward compatibility: old configs with `language: "eng"`
@@ -83,7 +85,7 @@ where
 ///
 /// Fields default to conservative extraction behavior. Suspected OCR recognition noise is
 /// reported but retained unless destructive filtering is explicitly enabled.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OcrQualityThresholds {
     /// Minimum total non-whitespace characters to consider text substantive.
@@ -133,8 +135,9 @@ pub struct OcrQualityThresholds {
     /// Measured over the 16 pages of a recorded municipal ordinance (13 prose pages, 3 scanned
     /// survey drawings): prose ran 0.04-0.28, the drawings 0.42-0.47. The default sits in that
     /// gap with margin on both sides. By default, crossing the threshold emits a processing
-    /// warning but retains the recognized text. Set [`Self::discard_suspected_ocr_noise`] to
-    /// `true` to restore destructive filtering.
+    /// warning and retains the recognized text, except for the symbol-noise lines that
+    /// [`Self::prune_symbol_noise_lines`] removes. Set [`Self::discard_suspected_ocr_noise`] to
+    /// `true` to restore destructive filtering of the whole page.
     #[serde(default = "default_max_ocr_output_fragmented_word_ratio")]
     pub max_ocr_output_fragmented_word_ratio: f64,
 
@@ -186,9 +189,55 @@ pub struct OcrQualityThresholds {
     /// Discard non-empty OCR text when any configured recognition-noise signal fires.
     ///
     /// Defaults to `false`: suspected noise is retained and surfaced through
-    /// `processing_warnings`. Set to `true` to preserve the legacy destructive behavior.
+    /// `processing_warnings`, minus the symbol-noise lines [`Self::prune_symbol_noise_lines`]
+    /// removes. Set to `true` to preserve the legacy destructive behavior.
     #[serde(default)]
     pub discard_suspected_ocr_noise: bool,
+
+    /// Remove symbol-noise lines from a page flagged as suspected recognition noise but retained.
+    ///
+    /// Applies to any such page, not only photographs, when it has at least 8 non-blank lines
+    /// and at least half of them are symbol noise. A lone capitalized 3-letter token (`Tee`) is
+    /// pruned from such a page but does not count toward that half. A line is kept when it reads
+    /// as text and is pruned only when it is made of symbols and fragments:
+    ///
+    /// - a line with a digit is kept, unless every token that holds a digit pairs it with a
+    ///   stray quotation mark or a trailing section mark (`"9`, `5§`) and no other token is
+    ///   plausible text; a closed quote (`"9"`, `‘9’`), `§12` and `"5 items` stay;
+    /// - a line with a character of a script written without spaces (CJK ideographs, Kana,
+    ///   Hangul, Thai, Lao, Khmer, Myanmar) or a token with a letter outside the Latin script
+    ///   (Arabic, Cyrillic, Greek, ...) is kept;
+    /// - an equation or assignment is kept, spaced or not: an `=`, `+`, `<`, `>` or
+    ///   comparison/multiplication sign with operands (a word of 3 or more letters, one letter
+    ///   other than `i`, `l`, `j`, `o`, or a call such as `f(x)`) on its sides (`x = y`, `X= Y`,
+    ///   `x=y`, `a=`, `f(x) = x`); `oe = ie` and `i - l` are pruned;
+    /// - a single token is kept when it has 4 or more letters, is a contraction, is a run of
+    ///   consecutive letters (`ABC`, `pqr`), is a capitalized word of 2 or 3 letters ending in a
+    ///   full stop, `!` or `?` (`No.`, `Yes.`), or is a capitalized 3-letter word with a letter
+    ///   outside ASCII (`Été`); `mal`, `Ne`, `Tee`, `CAS` and `a` are pruned;
+    /// - a line of several tokens is kept when at least two tokens and at least half of the
+    ///   line are word-like (`Annual report q z`). Latin words need 3 letters and may contain
+    ///   an apostrophe, hyphen or dot. Contractions, non-Latin word shapes, and short function
+    ///   words also qualify (`Go to q z`). A line needs a word-shaped token or a function word
+    ///   with at least two letters. `were ee` and tokens split by stray symbols fail this rule;
+    /// - a line of several tokens is also kept when at least two thirds of its tokens are plausible
+    ///   text and it holds a word of 3 or more letters or two function words (`Go to Al`,
+    ///   `b) to go`, `Mr X Is In`, `de la gare`, `Mairie du I`). A token is plausible text when it
+    ///   is a word of 3 or more letters, an English or common Romance/German function word, a
+    ///   capitalized initial or abbreviation of 1 or 2 letters, a list label such as `b)`, or a
+    ///   contraction; `ee so`, `we SY` and `a a` are pruned. Two lowercase 3-letter tokens
+    ///   together count as plausible, so `mal cad` is kept while a lone `mal` is pruned.
+    ///
+    /// A page that is mostly photograph noise keeps the capitalized fragments and digit-bearing
+    /// lines that read as text, so pruning shrinks the noise rather than clearing it.
+    ///
+    /// Pages with tables and pages discarded by [`Self::discard_suspected_ocr_noise`] are not
+    /// pruned. Stage scoring in a multi-stage OCR pipeline and the single-page first-pass
+    /// quality gate read the text before pruning. Each pruned page adds a processing warning
+    /// naming the page and the number of lines removed. Set to `false` to keep every
+    /// recognized line.
+    #[serde(default = "default_prune_symbol_noise_lines")]
+    pub prune_symbol_noise_lines: bool,
 
     /// Minimum average word length. Below this with enough words indicates garbled extraction.
     #[serde(default = "default_min_avg_word_length")]
@@ -249,6 +298,23 @@ pub struct OcrQualityThresholds {
     /// is `true`.
     #[serde(default = "default_min_provenance_fallback_ratio")]
     pub min_provenance_fallback_ratio: f64,
+
+    /// Whether to route a page to OCR when its decoded text does not read as any real,
+    /// detectable language (issue #1696). Unlike `enable_provenance_ocr_routing`, this
+    /// catches a `/ToUnicode` CMap that resolves every glyph to *a* character, but
+    /// consistently the WRONG one (e.g. a ROT-shifted mapping) -- text that is structurally
+    /// indistinguishable from real prose to every character-shape check, including the
+    /// provenance signal, because the mapping tier really is file-backed. Defaults to `true`.
+    #[serde(default = "default_enable_plausibility_ocr_routing")]
+    pub enable_plausibility_ocr_routing: bool,
+
+    /// Minimum fraction of a page's language-detection chunks that whatlang classifies as
+    /// reliable (`Info::is_reliable()`) before the page is trusted as legible (issue #1696).
+    /// Below this AND below the mean-confidence guard together, the page's text layer is
+    /// treated as implausible and routed to OCR. Only used when
+    /// `enable_plausibility_ocr_routing` is `true`.
+    #[serde(default = "default_min_reliable_language_chunk_ratio")]
+    pub min_reliable_language_chunk_ratio: f64,
 }
 
 const DISABLED_DICTIONARY_INVALID_WORD_RATIO: f64 = 1.01;
@@ -268,6 +334,10 @@ impl OcrQualityThresholds {
             ("pipeline_min_quality", self.pipeline_min_quality),
             ("min_undecodable_ratio", self.min_undecodable_ratio),
             ("min_provenance_fallback_ratio", self.min_provenance_fallback_ratio),
+            (
+                "min_reliable_language_chunk_ratio",
+                self.min_reliable_language_chunk_ratio,
+            ),
         ];
         for (field, value) in unit_ratios {
             validate_quality_value(path, field, value, 0.0, 1.0)?;
@@ -330,6 +400,7 @@ impl Default for OcrQualityThresholds {
             min_words_for_ocr_output_check: default_min_words_for_ocr_output_check(),
             max_ocr_output_dict_invalid_word_ratio: default_max_ocr_output_dict_invalid_word_ratio(),
             discard_suspected_ocr_noise: false,
+            prune_symbol_noise_lines: default_prune_symbol_noise_lines(),
             min_avg_word_length: 2.0,
             min_words_for_avg_length_check: 50,
             min_consecutive_repeat_ratio: 0.08,
@@ -341,6 +412,8 @@ impl Default for OcrQualityThresholds {
             min_undecodable_ratio: default_min_undecodable_ratio(),
             enable_provenance_ocr_routing: default_enable_provenance_ocr_routing(),
             min_provenance_fallback_ratio: default_min_provenance_fallback_ratio(),
+            enable_plausibility_ocr_routing: default_enable_plausibility_ocr_routing(),
+            min_reliable_language_chunk_ratio: default_min_reliable_language_chunk_ratio(),
         }
     }
 }
@@ -415,6 +488,10 @@ fn default_min_undecodable_ratio() -> f64 {
 /// Provenance-based fabricated-text OCR routing is on by default: it is a
 /// direct fact from xberg_native_pdf 0.3.75+, not a heuristic, so false positives are
 /// rare (issue #1254).
+fn default_prune_symbol_noise_lines() -> bool {
+    true
+}
+
 fn default_enable_provenance_ocr_routing() -> bool {
     true
 }
@@ -423,10 +500,24 @@ fn default_enable_provenance_ocr_routing() -> bool {
 fn default_min_provenance_fallback_ratio() -> f64 {
     0.5
 }
+/// Language/dictionary-plausibility OCR routing is on by default: false positives are rare
+/// because the check abstains (`NotEvaluated`) on any page without enough prose to judge, and
+/// requires both a low reliable-chunk ratio AND a low mean confidence to flag one (issue
+/// #1696).
+fn default_enable_plausibility_ocr_routing() -> bool {
+    true
+}
+/// Calibrated in `tools/benchmark-harness/scripts/plausibility_calibrate.py` against the
+/// `wrong_mapping` corpus (100% recall target) and the `native-clean`/table/formula cohorts
+/// (false-positive ceilings); see that script's own doc comment for the measured numbers
+/// (issue #1696).
+fn default_min_reliable_language_chunk_ratio() -> f64 {
+    0.10
+}
 
 /// A single backend stage in the OCR pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "wire::OcrPipelineStageWire")]
 pub struct OcrPipelineStage {
     /// Backend name: "tesseract", "paddleocr", "paddle-ocr", "sceptre", "vlm", or a custom registered name.
     /// Sceptre uses ONNX Runtime on desktop/server and tract on Android/iOS; browser WebAssembly has a separate
@@ -454,11 +545,17 @@ pub struct OcrPipelineStage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tesseract_config: Option<crate::types::TesseractConfig>,
 
-    /// PaddleOCR-specific config for this stage.
+    /// Typed PaddleOCR config for this stage.
+    ///
+    /// The 1.x key `paddle_ocr_config` is still read from JSON, TOML and YAML input and sets this
+    /// field; when both keys are present, `paddle_ocr_settings` wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paddle_ocr_config: Option<serde_json::Value>,
+    pub paddle_ocr_settings: Option<crate::paddle_ocr::PaddleOcrConfig>,
 
     /// VLM config override for this pipeline stage.
+    ///
+    /// When `None` and the stage backend is `vlm`, the stage inherits the parent
+    /// [`OcrConfig::vlm_config`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlm_config: Option<super::llm::LlmConfig>,
 
@@ -485,7 +582,8 @@ pub struct OcrPipelineStage {
 /// rendered the page itself and can divide the raster's pixel width by the MediaBox width (see
 /// `crate::pdf::render::rendered_page_dpi`). Deliberately absent for callers that genuinely do
 /// not know the resolution of the bytes they hold — the standalone image extractor, plugin
-/// callers passing arbitrary user images — so those keep defaulting to 72 DPI.
+/// callers passing arbitrary user images — so those have the resample sized from the text in the
+/// raster (`image::preprocessing::unknown_raster_dpi`), and 72 DPI where no text can be measured.
 ///
 /// This is per *page*, not per document: the OCR route clones the config for each page (the
 /// same mechanism `page_rotation_degrees` uses), so a document mixing page sizes, or one page
@@ -499,6 +597,96 @@ pub struct OcrPipelineStage {
 /// that compile neither leave this unreferenced rather than unused-by-mistake.
 #[allow(dead_code)]
 pub(crate) const SOURCE_DPI_BACKEND_OPTION: &str = "source_dpi";
+
+/// [`OcrConfig::backend_options`] key carrying a page's PDF `/Rotate` value, in degrees.
+///
+/// Stamped per page by the PDF OCR route alongside [`SOURCE_DPI_BACKEND_OPTION`] (see
+/// `crate::extractors::pdf::ocr::pipeline::ocr_config_with_page_rotation_hint`). Declared here
+/// for the same reason: so the producer and any consumer cannot drift apart on the key's spelling.
+#[allow(dead_code)]
+pub(crate) const PAGE_ROTATION_DEGREES_BACKEND_OPTION: &str = "page_rotation_degrees";
+
+/// [`OcrConfig::backend_options`] key carrying whether the PDF OCR route's scan-detection density
+/// check classified this page as a whole-page raster scan.
+///
+/// Stamped per page alongside [`SOURCE_DPI_BACKEND_OPTION`] (see
+/// `crate::extractors::pdf::ocr::pipeline::ocr_config_with_page_rotation_hint`), which is the only
+/// caller that can know it: it already runs `crate::pdf::scan_detect::full_page_raster_density`
+/// per page to decide the default Tesseract PSM. `config_to_tesseract` reads this to make a known
+/// scan page take Tesseract's default OCR preprocessing (resample, binarisation, deskew)
+/// unconditionally, however dark the raster is -- the pixel-brightness heuristic
+/// (`should_apply_default_preprocessing`) is tuned for a caller with no other signal and misses a
+/// scanned page with shaded rows or a grey background (GH#1894). A bare image handed to the
+/// standalone image extractor carries no such signal and keeps the pixel test.
+///
+/// Declared here rather than as a literal at each end so the producer and the consumer
+/// (`ocr::tesseract_backend::TesseractBackend::config_to_tesseract`) cannot drift apart.
+#[allow(dead_code)]
+pub(crate) const KNOWN_FULL_PAGE_SCAN_BACKEND_OPTION: &str = "known_full_page_scan";
+
+/// `config` carrying `dpi` as its `source_dpi`, unless the caller already set one or no
+/// resolution is proven, in which case `config` is returned as is.
+///
+/// Both routes that read a picture the PDF places on a page use it: the page-render route for a
+/// page-covering scan, and the embedded-picture route for every placed picture.
+#[cfg(any(
+    all(feature = "ocr", feature = "tokio-runtime"),
+    all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+))]
+pub(crate) fn with_source_dpi(config: &OcrConfig, dpi: Option<f64>) -> std::borrow::Cow<'_, OcrConfig> {
+    use std::borrow::Cow;
+    let explicit = config
+        .backend_options
+        .as_ref()
+        .and_then(|options| options.get(SOURCE_DPI_BACKEND_OPTION))
+        .is_some();
+    let Some(dpi) = dpi.filter(|_| !explicit) else {
+        return Cow::Borrowed(config);
+    };
+    let mut config = config.clone();
+    let mut options = match config.backend_options.take() {
+        None => serde_json::Map::new(),
+        Some(serde_json::Value::Object(options)) => options,
+        // Options in a shape this cannot extend are the caller's to keep.
+        Some(other) => {
+            config.backend_options = Some(other);
+            return Cow::Owned(config);
+        }
+    };
+    options.insert(SOURCE_DPI_BACKEND_OPTION.to_owned(), serde_json::json!(dpi));
+    config.backend_options = Some(serde_json::Value::Object(options));
+    Cow::Owned(config)
+}
+
+/// The PDF OCR route's note that a scan page reads in the implicit page segmentation mode, so the
+/// Tesseract processor may read a poor page a second time in automatic page segmentation. ~keep
+#[allow(dead_code)]
+pub(crate) const AUTOMATIC_SEGMENTATION_RETRY_BACKEND_OPTION: &str = "automatic_segmentation_retry";
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline")
+))]
+pub(crate) fn is_strong_rtl_tesseract_language(language: &str) -> bool {
+    language.split('+').any(|language| {
+        matches!(
+            language.trim().to_ascii_lowercase().as_str(),
+            "ara"
+                | "aze_ara"
+                | "ckb"
+                | "div"
+                | "fas"
+                | "heb"
+                | "kir_ara"
+                | "pus"
+                | "snd"
+                | "uig"
+                | "urd"
+                | "uzb_ara"
+                | "yid"
+        )
+    })
+}
 
 fn default_priority() -> u32 {
     100
@@ -648,33 +836,40 @@ impl<'de> Deserialize<'de> for VlmFallbackPolicy {
     }
 }
 
-/// Default confidence a page must reach before [`OcrStrategy::ScannedPages`] OCRs it.
+/// Default confidence a page must reach before [`OcrMode::ScannedPages`] OCRs it.
 ///
 /// A slide with a full-bleed background image scores `0.50`, so a threshold of
 /// `0.50` or lower also sends such slides to OCR.
 pub const DEFAULT_SCANNED_MIN_CONFIDENCE: f64 = 0.70;
 
-/// Which pages of a PDF get OCR'd when neither `force_ocr` nor `force_ocr_pages` applies.
+/// Which pages of a document get OCR'd, and whether OCR runs at all.
+///
+/// One value replaces the four 1.x switches (`force_ocr`, `force_ocr_pages`,
+/// `disable_ocr`, `ocr_strategy`), so `ocr_mode` itself cannot hold a contradiction.
+/// The 1.x keys are still read from config files and other input that the Rust core parses, and
+/// folded through [`OcrMode::from_switches`]; config types of other languages do not read them. Output
+/// carries `ocr_mode`, plus an internal `ocr_switches` only when 1.x input set a switch the mode
+/// cannot express (one a stronger switch shadows, or one that contradicts another layer).
 ///
 /// # Examples
 ///
 /// ```
-/// use xberg::{ExtractionConfig, OcrStrategy};
+/// use xberg::{ExtractionConfig, OcrMode};
 ///
 /// // OCR pages that look like scans; keep native text everywhere else.
 /// let config = ExtractionConfig {
-///     ocr_strategy: OcrStrategy::ScannedPages { min_confidence: 0.7 },
+///     ocr_mode: OcrMode::ScannedPages { min_confidence: 0.7 },
 ///     ..Default::default()
 /// };
-/// assert!(matches!(config.ocr_strategy, OcrStrategy::ScannedPages { .. }));
+/// assert_eq!(config.ocr_mode.scanned_min_confidence(), Some(0.7));
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
-pub enum OcrStrategy {
+pub enum OcrMode {
     /// OCR only when the native text layer fails a quality check (default).
     ///
     /// A scanner's invisible OCR sidecar passes that check, so scanned pages
-    /// carrying one are extracted natively. Use [`OcrStrategy::ScannedPages`]
+    /// carrying one are extracted natively. Use [`OcrMode::ScannedPages`]
     /// to OCR them instead.
     #[default]
     Auto,
@@ -694,6 +889,187 @@ pub enum OcrStrategy {
         /// for how to pick one.
         min_confidence: f64,
     },
+
+    /// OCR exactly these pages regardless of text-layer quality; other pages keep native text.
+    ///
+    /// Page numbers are 1-indexed, must be at least 1 and are deduplicated. Only applies to
+    /// PDF documents.
+    ForcePages {
+        /// The 1-indexed pages to OCR.
+        pages: Vec<u32>,
+    },
+
+    /// OCR every page even when the document has a searchable text layer.
+    Force,
+
+    /// Skip OCR for every document type. Images return metadata only and PDFs use native
+    /// text extraction without an OCR fallback.
+    Disabled,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum OcrModeWire {
+    Auto {},
+    ScannedPages { min_confidence: f64 },
+    ForcePages { pages: Vec<u32> },
+    Force {},
+    Disabled {},
+}
+
+impl<'de> Deserialize<'de> for OcrMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match OcrModeWire::deserialize(deserializer)? {
+            OcrModeWire::Auto {} => Self::Auto,
+            OcrModeWire::ScannedPages { min_confidence } => Self::ScannedPages { min_confidence },
+            OcrModeWire::ForcePages { pages } => Self::ForcePages {
+                pages: dedupe_pages(pages),
+            },
+            OcrModeWire::Force {} => Self::Force,
+            OcrModeWire::Disabled {} => Self::Disabled,
+        })
+    }
+}
+
+fn dedupe_pages(pages: Vec<u32>) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::with_capacity(pages.len());
+    pages.into_iter().filter(|page| seen.insert(*page)).collect()
+}
+
+impl OcrMode {
+    /// Fold the four 1.x OCR switches into one mode.
+    ///
+    /// Precedence matches the 1.x runtime: `disable_ocr` over `force_ocr` over `force_ocr_pages`
+    /// over `strategy`. An empty `force_ocr_pages` list selects no pages: PDFs keep their native
+    /// text while images are still OCR'd.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XbergError::Validation`] when `disable_ocr` is combined with `force_ocr` or with
+    /// a scanned-pages strategy, or when `force_ocr_pages` lists page `0`.
+    #[allow(deprecated)]
+    pub fn from_switches(
+        force_ocr: bool,
+        force_ocr_pages: Option<Vec<u32>>,
+        disable_ocr: bool,
+        strategy: OcrStrategy,
+    ) -> Result<Self, XbergError> {
+        if disable_ocr && force_ocr {
+            return Err(XbergError::validation("force_ocr and disable_ocr cannot both be true"));
+        }
+        if disable_ocr && matches!(strategy, OcrStrategy::ScannedPages { .. }) {
+            return Err(XbergError::validation(
+                "ocr_strategy selects scanned pages for OCR, but disable_ocr is true",
+            ));
+        }
+        if disable_ocr {
+            return Ok(Self::Disabled);
+        }
+        if force_ocr {
+            return Ok(Self::Force);
+        }
+        if let Some(pages) = force_ocr_pages {
+            if pages.contains(&0) {
+                return Err(XbergError::validation(
+                    "force_ocr_pages is 1-indexed: page 0 is not a valid page",
+                ));
+            }
+            return Ok(Self::ForcePages {
+                pages: dedupe_pages(pages),
+            });
+        }
+        Ok(match strategy {
+            OcrStrategy::Auto => Self::Auto,
+            OcrStrategy::ScannedPages { min_confidence } => Self::ScannedPages { min_confidence },
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), XbergError> {
+        match self {
+            Self::ScannedPages { min_confidence } => {
+                validate_quality_value("ocr_mode", "min_confidence", *min_confidence, 0.0, 1.0)
+            }
+            Self::ForcePages { pages } if pages.contains(&0) => Err(XbergError::validation(
+                "ocr_mode force_pages is 1-indexed: page 0 is not a valid page",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether every page is OCR'd ([`OcrMode::Force`]).
+    #[must_use]
+    pub fn forces_all(&self) -> bool {
+        matches!(self, Self::Force)
+    }
+
+    /// The pages [`OcrMode::ForcePages`] selects, or `None` for every other mode and for an
+    /// empty page list. An empty list is valid: it selects no page, so PDFs keep their native
+    /// text while images are still OCR'd.
+    #[must_use]
+    pub fn forced_pages(&self) -> Option<&[u32]> {
+        match self {
+            Self::ForcePages { pages } if !pages.is_empty() => Some(pages),
+            _ => None,
+        }
+    }
+
+    /// Whether OCR is switched off ([`OcrMode::Disabled`]).
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// The configured scan-confidence threshold of [`OcrMode::ScannedPages`], unclamped.
+    #[must_use]
+    pub fn scanned_min_confidence(&self) -> Option<f64> {
+        match self {
+            Self::ScannedPages { min_confidence } => Some(*min_confidence),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode selects pages by scan detection ([`OcrMode::ScannedPages`]).
+    #[must_use]
+    pub fn selects_scanned_pages(&self) -> bool {
+        matches!(self, Self::ScannedPages { .. })
+    }
+
+    /// Confidence a page must reach to count as a scan.
+    ///
+    /// Modes other than [`OcrMode::ScannedPages`] use the default: they do not select pages by
+    /// scan confidence, but `scanned_pages` metadata still needs a threshold. Finite direct
+    /// values are defensively clamped to `[0.0, 1.0]`; non-finite values use the default.
+    #[must_use]
+    pub fn effective_min_confidence(&self) -> f64 {
+        match self {
+            Self::ScannedPages { min_confidence } if min_confidence.is_finite() => min_confidence.clamp(0.0, 1.0),
+            _ => DEFAULT_SCANNED_MIN_CONFIDENCE,
+        }
+    }
+}
+
+/// The 1.x page-selection strategy, kept so [`OcrMode::from_switches`] can fold 1.x configuration.
+///
+/// Superseded by [`OcrMode`]; removed in v3.
+#[deprecated(
+    since = "2.0.0",
+    note = "use `OcrMode`; `OcrStrategy` remains only for `OcrMode::from_switches`"
+)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum OcrStrategy {
+    /// OCR only when the native text layer fails a quality check (default).
+    #[default]
+    Auto,
+
+    /// Additionally OCR every page that looks like a scan.
+    ScannedPages {
+        /// Minimum scan confidence, in `[0.0, 1.0]`.
+        min_confidence: f64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -703,6 +1079,7 @@ enum OcrStrategyWire {
     ScannedPages { min_confidence: f64 },
 }
 
+#[allow(deprecated)]
 impl<'de> Deserialize<'de> for OcrStrategy {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -715,36 +1092,171 @@ impl<'de> Deserialize<'de> for OcrStrategy {
     }
 }
 
-impl OcrStrategy {
-    pub(crate) fn validate(&self) -> Result<(), XbergError> {
-        if let Self::ScannedPages { min_confidence } = self {
-            validate_quality_value("ocr_strategy", "min_confidence", *min_confidence, 0.0, 1.0)?;
-        }
-        Ok(())
+/// Caller-supplied Tesseract `traineddata` per language: a shared, immutable map that remembers
+/// its content digest.
+///
+/// Cloning shares the map and the memoised digest. It dereferences to the underlying
+/// `HashMap<String, bytes::Bytes>`; build one with `TessdataBytes::from(map)` or `map.into()`.
+#[derive(Clone, Default)]
+#[cfg_attr(alef, alef(skip))]
+pub struct TessdataBytes(std::sync::Arc<TessdataBytesInner>);
+
+#[derive(Default)]
+struct TessdataBytesInner {
+    models: std::collections::HashMap<String, bytes::Bytes>,
+    digest: std::sync::OnceLock<[u8; 32]>,
+    #[cfg(test)]
+    digests_computed: std::sync::atomic::AtomicUsize,
+}
+
+impl TessdataBytes {
+    /// Content digest over the keys, lengths and bytes of every model, computed on first use and
+    /// then reused by every clone of this value.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        *self.0.digest.get_or_init(|| {
+            #[cfg(test)]
+            self.0
+                .digests_computed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut hasher = blake3::Hasher::new();
+            let mut keys: Vec<&String> = self.0.models.keys().collect();
+            keys.sort();
+            for key in keys {
+                hasher.update(key.as_bytes());
+                hasher.update(&(self.0.models[key].len() as u64).to_le_bytes());
+                hasher.update(&self.0.models[key]);
+            }
+            *hasher.finalize().as_bytes()
+        })
     }
 
-    /// Confidence a page must reach to count as a scan.
-    ///
-    /// [`OcrStrategy::Auto`] uses the default: it does not select pages by scan
-    /// confidence, but `scanned_pages` metadata still needs a threshold. Finite direct
-    /// values are defensively clamped to `[0.0, 1.0]`; non-finite values use the default.
+    /// How many times this map's digest has been computed (tests only).
+    #[cfg(test)]
+    pub(crate) fn digests_computed(&self) -> usize {
+        self.0.digests_computed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::ops::Deref for TessdataBytes {
+    type Target = std::collections::HashMap<String, bytes::Bytes>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.models
+    }
+}
+
+impl From<std::collections::HashMap<String, bytes::Bytes>> for TessdataBytes {
+    fn from(models: std::collections::HashMap<String, bytes::Bytes>) -> Self {
+        Self(std::sync::Arc::new(TessdataBytesInner {
+            models,
+            ..Default::default()
+        }))
+    }
+}
+
+#[cfg_attr(alef, alef(skip))]
+impl<const N: usize> From<[(String, bytes::Bytes); N]> for TessdataBytes {
+    fn from(models: [(String, bytes::Bytes); N]) -> Self {
+        std::collections::HashMap::from(models).into()
+    }
+}
+
+impl std::fmt::Debug for TessdataBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut lengths: Vec<(&String, usize)> = self.0.models.iter().map(|(k, v)| (k, v.len())).collect();
+        lengths.sort();
+        f.debug_struct("TessdataBytes")
+            .field("model_lengths", &lengths)
+            .finish()
+    }
+}
+
+impl PartialEq for TessdataBytes {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.models == other.0.models
+    }
+}
+
+/// Which upstream Tesseract model set (`tessdata_fast` or `tessdata_best`) xberg resolves and
+/// downloads language data from.
+///
+/// The set only selects among the directories xberg manages: an explicit
+/// [`OcrConfig::tessdata_path`] or the `TESSDATA_PREFIX` environment variable is used as given,
+/// whatever this says. Each set has its own cache directory (`<cache>/tessdata/fast`,
+/// `<cache>/tessdata/best`), so a request for one set never reads the other's files. System
+/// tessdata directories (apt, Homebrew) ship `tessdata_fast` and are searched only for
+/// [`TessdataModel::Fast`]; [`TessdataModel::Best`] also reads the read-only
+/// `/usr/share/xberg/tessdata/best` an image can provide.
+///
+/// Values are lowercase in every form (config files, JSON, environment, CLI).
+///
+/// WebAssembly does not bundle or download `tessdata_best`: it refuses `Best` unless the caller
+/// supplies the model bytes in `tessdata_bytes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TessdataModel {
+    /// `tessdata_fast`: integer LSTM models, the smallest and fastest set.
+    // ~keep Changing the default also changes DEFAULT_TESSDATA_MODEL, needs a binding regeneration,
+    // and WebAssembly and mobile then need an explicit fast default (see the assert below).
+    #[default]
+    Fast,
+    /// `tessdata_best`: float LSTM models, about three times larger and slower than `fast`.
+    Best,
+}
+
+/// The model set used when a config does not name one: [`TessdataModel::default`].
+pub const DEFAULT_TESSDATA_MODEL: TessdataModel = TessdataModel::Fast;
+
+// ~keep WebAssembly bundles tessdata_fast English, and a bundled tessdata_best model would push the
+// published module over the npm/jsDelivr size caps, so a wasm build must never default to best.
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(matches!(DEFAULT_TESSDATA_MODEL, TessdataModel::Fast));
+
+impl TessdataModel {
+    /// The wire name: `"fast"` or `"best"`.
     #[must_use]
-    pub fn effective_min_confidence(&self) -> f64 {
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => DEFAULT_SCANNED_MIN_CONFIDENCE,
-            Self::ScannedPages { min_confidence } if min_confidence.is_finite() => min_confidence.clamp(0.0, 1.0),
-            Self::ScannedPages { .. } => DEFAULT_SCANNED_MIN_CONFIDENCE,
+            Self::Fast => "fast",
+            Self::Best => "best",
+        }
+    }
+
+    /// The upstream `tesseract-ocr` repository this set is downloaded from.
+    #[must_use]
+    pub fn repository(self) -> &'static str {
+        match self {
+            Self::Fast => "tessdata_fast",
+            Self::Best => "tessdata_best",
+        }
+    }
+}
+
+impl std::fmt::Display for TessdataModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TessdataModel {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "fast" => Ok(Self::Fast),
+            "best" => Ok(Self::Best),
+            other => Err(format!("Invalid tessdata model '{other}'. Must be 'fast' or 'best'")),
         }
     }
 }
 
 /// OCR configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "wire::OcrConfigWire")]
 pub struct OcrConfig {
     /// Whether OCR is enabled.
     ///
-    /// Setting `enabled: false` is a shorthand for `disable_ocr: true` on the parent
+    /// Setting `enabled: false` is a shorthand for [`OcrMode::Disabled`] on the parent
     /// [`ExtractionConfig`](crate::core::config::ExtractionConfig). Images return
     /// metadata only; PDFs use native text extraction without OCR fallback.
     ///
@@ -766,6 +1278,9 @@ pub struct OcrConfig {
     /// deserializing from a config file, JSON body, or the REST/MCP API, a
     /// single string is also accepted, either as one code ("eng") or
     /// "+"-joined ("eng+deu").
+    ///
+    /// The four candle-based backends also use this list to decide which scripts are
+    /// plausible in their output, dropping a line written in an unconfigured script.
     #[serde(default = "default_eng", deserialize_with = "deserialize_languages")]
     pub language: Vec<String>,
 
@@ -777,22 +1292,28 @@ pub struct OcrConfig {
     #[serde(default)]
     pub output_format: Option<OutputFormat>,
 
-    /// PaddleOCR-specific configuration (optional, JSON passthrough).
+    /// Typed PaddleOCR-specific configuration (optional).
     ///
-    /// Deserialized into a `PaddleOcrConfig`, so any of its fields can be
-    /// overridden here — most notably `model_version` (`"pp-ocrv6"` default / `"pp-ocrv5"`) and
-    /// `model_tier`. In TOML:
+    /// Any `PaddleOcrConfig` field can be set here; unset fields keep their defaults. In a config
+    /// file, a JSON config, or a REST or MCP request body, an unknown key is a configuration error.
+    /// A typed object built in a binding has only the fields it declares, so it ignores any other
+    /// property, as every other typed config does. The most common overrides are `model_version`
+    /// (`"pp-ocrv6"` default / `"pp-ocrv5"`) and `model_tier`. In TOML:
     ///
     /// ```toml
-    /// [ocr.paddle_ocr_config]
+    /// [ocr.paddle_ocr_settings]
     /// model_version = "pp-ocrv5"
     /// model_tier = "server"
     /// ```
     ///
+    /// The 1.x key `paddle_ocr_config` is still read from JSON, TOML and YAML input and sets this
+    /// field, with camelCase keys accepted and unknown keys ignored; when both keys are present,
+    /// `paddle_ocr_settings` wins.
+    ///
     /// The `XBERG_OCR_MODEL_VERSION` / `XBERG_OCR_MODEL_TIER` environment variables set the same two
     /// keys for env-configured servers (issue #1279).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paddle_ocr_config: Option<serde_json::Value>,
+    pub paddle_ocr_settings: Option<crate::paddle_ocr::PaddleOcrConfig>,
 
     /// Arbitrary per-call options passed through to the backend unchanged.
     ///
@@ -832,20 +1353,24 @@ pub struct OcrConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<OcrPipelineConfig>,
 
-    /// Enable automatic page rotation based on orientation detection.
+    /// Page rotation policy based on orientation detection.
     ///
-    /// When enabled, page orientation (0/90/180/270 degrees) is detected with an
-    /// ONNX PP-LCNet document-orientation classifier — NOT Tesseract's own
-    /// `DetectOrientationScript()`/OSD, which this crate does not call. If the
-    /// page is rotated with high confidence, the image is corrected before
-    /// recognition. Applies to every OCR backend; the tesseract-only
-    /// `TesseractConfig::preprocessing` field of the same name is OR'd in on
-    /// top of this one and affects tesseract alone.
+    /// - `Some(true)`: always detect the page orientation (0/90/180/270 degrees) with an
+    ///   ONNX PP-LCNet document-orientation classifier -- NOT Tesseract's own
+    ///   `DetectOrientationScript()`/OSD, which this crate does not call -- and correct a
+    ///   confidently rotated page before recognition. Applies to every OCR backend; the
+    ///   tesseract-only `TesseractConfig::preprocessing` field of the same name is OR'd in on
+    ///   top of this one and affects tesseract alone.
+    /// - `Some(false)`: never rotate and never run the orientation retry.
+    /// - `None` (omitted): the default. Pages are read as-is, and a low-confidence whole-page
+    ///   read of a plain Tesseract block is retried with the orientation recovery that
+    ///   extraction without an `ocr` block uses (cached OSD when present, the ONNX classifier
+    ///   otherwise).
     ///
     /// Independent of a page's PDF `/Rotate` entry, which is handled separately
     /// on every OCR route regardless of this setting.
-    #[serde(default)]
-    pub auto_rotate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rotate: Option<bool>,
 
     /// Ergonomic VLM fallback policy.
     ///
@@ -861,6 +1386,26 @@ pub struct OcrConfig {
     /// When [`OcrConfig::pipeline`] is explicitly set, this field is ignored.
     #[serde(default)]
     pub vlm_fallback: VlmFallbackPolicy,
+
+    /// Maximum distinct source pages admitted to automatic VLM escalation in one PDF.
+    ///
+    /// An explicit [`OcrConfig::pipeline`] determines which stage is primary. The highest
+    /// priority is first, with ties resolved by declaration order. A VLM stage after an earlier
+    /// requested stage is escalation even if that earlier stage is unavailable. Enabled PDF
+    /// layout-region reads follow the same primary-stage decision.
+    ///
+    /// Without an explicit pipeline, [`VlmFallbackPolicy::OnLowQuality`] after a local backend
+    /// is escalation. [`VlmFallbackPolicy::Always`] or a directly selected `vlm` backend makes
+    /// VLM primary. The allowance applies only to escalation.
+    ///
+    /// Page OCR, whole-document OCR, retries and region reads share the allowance. A page takes
+    /// its slot when it is admitted, before the provider call, and keeps it if that call fails.
+    /// Later reads of an admitted page reuse its slot. Has no effect on wasm32, which has no VLM
+    /// route. A multi-page read proceeds only when every page fits.
+    /// On refusal, extraction retains usable local OCR or native text when available and records
+    /// an `ocr_pipeline` warning. `Some(0)` disables escalation and `None` leaves it unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlm_escalation_max_pages: Option<usize>,
 
     /// VLM (Vision Language Model) OCR configuration.
     ///
@@ -888,9 +1433,11 @@ pub struct OcrConfig {
     ///
     /// Not user-configurable via config files — injected at runtime from
     /// `ExtractionConfig::security_limits` before each `process_image` call, the same
-    /// pattern [`Self::acceleration`] uses. `ExtractionConfig::security_limits` is the
-    /// single source of truth: this field only ever holds a copy the caller placed here
-    /// immediately before dispatch, so the two cannot drift. A backend consulting a
+    /// pattern [`Self::acceleration`] uses. `ExtractionConfig::security_limits` remains the
+    /// source of truth and overwrites this field whenever it carries a value; a value set
+    /// here directly is honoured only when `ExtractionConfig` carries none, so the two
+    /// cannot drift while a directly-set limit is no longer silently discarded (GH#1651).
+    /// A backend consulting a
     /// `backend_options` override for this call may still let that override win, but in
     /// the absence of one this field is what backends should fall back to instead of
     /// `SecurityLimits::default()`. `None` means "use `SecurityLimits::default()`", never
@@ -906,10 +1453,16 @@ pub struct OcrConfig {
     /// Tesseract backend prefers these bytes over its compile-time-bundled
     /// English data.
     ///
+    /// The map is behind an `Arc` and the values are `bytes::Bytes`, so cloning a
+    /// config (which happens several times per request) neither copies the model
+    /// data nor the map. [`TessdataBytes`] also remembers the map's content digest,
+    /// so the extraction cache key hashes the models once per map, not per request.
+    ///
     /// Skipped by serde to keep config files small — supply via the typed API
     /// at runtime.
     #[serde(skip)]
-    pub tessdata_bytes: Option<std::collections::HashMap<String, Vec<u8>>>,
+    #[cfg_attr(alef, alef(skip))]
+    pub tessdata_bytes: Option<TessdataBytes>,
 
     /// Runtime override for tessdata directory path.
     ///
@@ -919,6 +1472,72 @@ pub struct OcrConfig {
     /// the standard resolution chain: TESSDATA_PREFIX env, cache dir, system paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tessdata_path: Option<PathBuf>,
+
+    /// Tesseract model set for this OCR section: `"fast"` or `"best"`. `None` (the default)
+    /// inherits `ExtractionConfig::tessdata_model`, else `fast`.
+    ///
+    /// Applies only to the directories xberg manages. An explicit `tessdata_path` or
+    /// `TESSDATA_PREFIX` that holds every requested language is used as given, whichever set it
+    /// contains (a `best` request logs a warning then). Otherwise `fast` searches the older flat
+    /// `<cache>/tessdata`, `<cache>/tessdata/fast` and the system tessdata directories, and
+    /// downloads into `<cache>/tessdata/fast` (or into the flat cache when it already holds some
+    /// of the requested languages); `best` searches `<cache>/tessdata/best` and, on Unix,
+    /// `/usr/share/xberg/tessdata/best`, and downloads into `<cache>/tessdata/best`, because
+    /// system packages ship `tessdata_fast`. Every download is pinned and SHA-256 verified. With
+    /// `best`, OSD and the script retries (Han, Khmer, vertical Japanese) use only models in the
+    /// `best` directories. REST and MCP callers cannot change it. WebAssembly refuses `best`
+    /// unless the model bytes come in `tessdata_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tessdata_model: Option<TessdataModel>,
+
+    /// Repair OCR tokens that are clearly numeric but mis-punctuated: a dropped thousands
+    /// separator, a decimal point misread for a grouping comma, or one number split into two
+    /// tokens at a rendering gap (GH#1789).
+    ///
+    /// Defaults to `false`. Unlike the always-on list-marker repair
+    /// (`crate::extractors::pdf::ocr::scoring::repair_ocr_list_markers`), this repair has no
+    /// table-column context available at the point OCR text comes back as a flat string, so it
+    /// cannot tell `"1.234,56"` (European) from `"1,234.56"` (US) apart on its own -- it always
+    /// assumes the US/UK convention (comma groups, period decimals).
+    ///
+    /// The rules read only the punctuation and digit counts, never whether a token is an amount,
+    /// so each of these is rewritten too (GH#1836). Enable it only for documents whose numbers are
+    /// amounts, and which use that convention:
+    ///
+    /// - A bare 4-9 digit integer becomes grouped, whatever it denotes: `"Year 2019"` ->
+    ///   `"Year 2,019"`, and likewise a ZIP code, a page number or a part number. Only a literal
+    ///   `"FY "` prefix is exempt.
+    /// - A US-convention decimal with exactly three fraction digits and at most three integer
+    ///   digits becomes an amount: `"0.125"` -> `"0,125"`. Four fraction digits (`"0.7906"`) or a
+    ///   trailing `%` are left alone.
+    /// - A lone digit followed by a single space and an already-grouped number is joined, which is
+    ///   indistinguishable from two adjacent table cells: `"5 12,000"` -> `"512,000"`.
+    ///
+    /// The repair is skipped entirely when `tesseract_config.output_format` is `"hocr"` or
+    /// `"tsv"`, because it would re-punctuate the bare coordinate integers in that markup.
+    #[serde(default)]
+    pub numeric_repair: bool,
+
+    /// Read a standalone camera photo again with the built-in PaddleOCR backend when the default
+    /// Tesseract read of it is sparse and unreliable, and keep the PaddleOCR read when its text
+    /// keeps at least the word- and number-shaped tokens Tesseract read with confidence (and at
+    /// least four), is about as word-like as Tesseract's read, and passes the OCR quality gate.
+    ///
+    /// Defaults to `true`. It applies only to a JPEG or WebP whose pixel size is not a standard
+    /// page at a scan resolution (PNG, BMP, GIF and TIFF images, and HEIC, which reaches OCR as
+    /// PNG, never qualify). The request must use `backend = "tesseract"` and leave every other
+    /// OCR choice unset: no `tesseract_config` (even a default one), `element_config`,
+    /// `paddle_ocr_settings`, `tessdata_path`, `tessdata_bytes`,
+    /// `numeric_repair`, backend tuning, `pipeline`, `vlm_fallback`, layout detection or
+    /// `include_document_structure`, and one Latin-script language. Tesseract must have read
+    /// between 1 and 80 words with word confidences that fail the sparse-text robustness check.
+    /// It needs a build with PaddleOCR and models already in the local cache: this re-read never
+    /// downloads a model, so the output for such a photo depends on whether the models are
+    /// cached, and the extraction cache keys on their state. An explicit `backend = "tesseract"`
+    /// with no other setting cannot be told apart from the default, so set this to `false` to
+    /// keep Tesseract's read on every image. A backend other than `tesseract` is never replaced.
+    #[serde(default = "default_image_paddle_fallback")]
+    pub image_paddle_fallback: bool,
 }
 
 impl Default for OcrConfig {
@@ -929,24 +1548,36 @@ impl Default for OcrConfig {
             language: vec!["eng".to_string()],
             tesseract_config: None,
             output_format: None,
-            paddle_ocr_config: None,
+            paddle_ocr_settings: None,
             backend_options: None,
             element_config: None,
             quality_thresholds: None,
             pipeline: None,
-            auto_rotate: false,
+            auto_rotate: None,
             vlm_fallback: VlmFallbackPolicy::Disabled,
+            vlm_escalation_max_pages: None,
             vlm_config: None,
             vlm_prompt: None,
             acceleration: None,
             security_limits: None,
             tessdata_bytes: None,
             tessdata_path: None,
+            tessdata_model: None,
+            numeric_repair: false,
+            image_paddle_fallback: default_image_paddle_fallback(),
         }
     }
 }
 
 impl OcrConfig {
+    /// The model set this section resolves: its own, else `fast`. An `OcrConfig` taken from an
+    /// `ExtractionConfig` carries the inherited top-level set once
+    /// `ExtractionConfig::resolve_tessdata_model` or `ExtractionConfig::ocr_or_default` ran.
+    #[must_use]
+    pub fn effective_tessdata_model(&self) -> TessdataModel {
+        self.tessdata_model.unwrap_or_default()
+    }
+
     #[cfg(any(feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline"))]
     pub(crate) fn select_public_elements(
         &self,
@@ -955,6 +1586,15 @@ impl OcrConfig {
         let element_config = self.element_config.as_ref()?;
         let selected = element_config.select_elements(elements.as_deref().unwrap_or_default());
         (!selected.is_empty()).then_some(selected)
+    }
+
+    /// Hands an image route's backend the extraction's `output_format`, except that a caller-set
+    /// `output_format` is kept for a backend that answers in Markdown, as on the PDF page routes (#3503).
+    #[cfg(any(feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline"))]
+    pub(crate) fn inherit_output_format(&mut self, output_format: &OutputFormat) {
+        if self.output_format.is_none() || !crate::plugins::registry::ocr_backend_answers_in_markdown(&self.backend) {
+            self.output_format = Some(output_format.clone());
+        }
     }
 
     #[cfg(any(feature = "ocr", all(feature = "pdf", feature = "ocr-pipeline")))]
@@ -986,6 +1626,9 @@ impl OcrConfig {
     /// Typos in backend names are caught at configuration validation time, not at runtime.
     /// Also validates pipeline stage backends when a pipeline is configured.
     ///
+    /// Also validates, for the backend and each pipeline stage, the options only that backend
+    /// parses: a compiled candle backend's `backend_options`.
+    ///
     /// Also validates every non-blank entry of `language` (and, per pipeline stage, its
     /// `language` override) as an ISO 639 code, and the `vlm_fallback` quality threshold as a
     /// `[0.0, 1.0]` confidence value. OCR quality thresholds are validated against their
@@ -1012,15 +1655,28 @@ impl OcrConfig {
             )));
         }
         self.validate_quality_thresholds()?;
-        validate_tesseract_tuning(self.tesseract_config.as_ref())?;
+        validate_tesseract_tuning(self.tesseract_config.as_ref(), &self.language, &self.backend)?;
+        validate_backend_owned_options(&self.backend, self.backend_options.as_ref())?;
         if let Some(ref pipeline) = self.pipeline {
             for stage in &pipeline.stages {
                 validate_ocr_backend(&stage.backend)?;
-                crate::core::config_validation::validate_vlm_backend_config(&stage.backend, stage.vlm_config.as_ref())?;
+                // A VLM pipeline stage falls back to the parent `ocr.vlm_config` when it carries no
+                // override of its own, matching `OcrPipelineStage::vlm_config`'s documented override
+                // semantics.
+                crate::core::config_validation::validate_vlm_backend_config(
+                    &stage.backend,
+                    stage.vlm_config.as_ref().or(self.vlm_config.as_ref()),
+                )?;
                 if let Some(ref languages) = stage.language {
                     validate_languages(languages)?;
                 }
-                validate_tesseract_tuning(stage.tesseract_config.as_ref())?;
+                // ~keep A stage without its own Tesseract section reads the parent's.
+                validate_tesseract_tuning(
+                    stage.tesseract_config.as_ref().or(self.tesseract_config.as_ref()),
+                    stage.language.as_deref().unwrap_or(&self.language),
+                    &stage.backend,
+                )?;
+                validate_backend_owned_options(&stage.backend, stage.backend_options.as_ref())?;
             }
         } else if self.vlm_fallback != VlmFallbackPolicy::Disabled && self.vlm_config.is_none() {
             return Err(XbergError::validation(
@@ -1040,26 +1696,9 @@ impl OcrConfig {
     /// an engine as an empty language string — which Tesseract would otherwise
     /// try to load as a language pack named `""`, surfacing as a confusing
     /// "Failed to download language pack ''" error.
-    #[cfg(any(
-        feature = "ocr",
-        feature = "ocr-wasm",
-        feature = "ocr-pipeline",
-        paddle_ocr,
-        all(feature = "liter-llm", not(target_arch = "wasm32")),
-    ))]
+    #[cfg(any(feature = "ocr", paddle_ocr, all(feature = "liter-llm", not(target_arch = "wasm32")),))]
     pub(crate) fn effective_languages(&self) -> Vec<String> {
-        let langs: Vec<String> = self
-            .language
-            .iter()
-            .map(|lang| lang.trim())
-            .filter(|lang| !lang.is_empty())
-            .map(str::to_string)
-            .collect();
-        if langs.is_empty() {
-            vec![DEFAULT_OCR_LANGUAGE.to_string()]
-        } else {
-            langs
-        }
+        effective_languages_for(&self.language)
     }
 
     /// Resolve the language Tesseract should use, reconciling [`Self::language`] with
@@ -1080,17 +1719,27 @@ impl OcrConfig {
         all(feature = "liter-llm", not(target_arch = "wasm32")),
     ))]
     pub(crate) fn effective_tesseract_language(&self) -> Vec<String> {
-        if self.language != [DEFAULT_OCR_LANGUAGE.to_string()] {
-            return self.effective_languages();
-        }
-        match &self.tesseract_config {
-            Some(tess) if !tess.language.is_empty() => tess.language.clone(),
-            _ => self.effective_languages(),
-        }
+        effective_tesseract_language_for(&self.language, self.tesseract_config.as_ref())
+    }
+
+    /// Whether [`OcrConfig::backend_options`] tunes the backend: any key besides the result-cache
+    /// switch (`use_cache`). The stock-profile recovery lanes opt out of caller tuning, but turning
+    /// the cache off for a cold read (as `use_cache: false` requests and benchmarks do) changes no
+    /// recognition, so it must not move a request off the default route.
+    #[cfg(feature = "ocr")]
+    pub(crate) fn has_tuning_backend_options(&self) -> bool {
+        self.backend_options.as_ref().is_some_and(|options| {
+            options
+                .as_object()
+                .is_none_or(|fields| fields.keys().any(|key| key != "use_cache"))
+        })
     }
 
     /// Returns the effective quality thresholds, using configured values or defaults.
-    #[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "pdf"))]
+    ///
+    /// The native Tesseract backend reads the noise threshold of the script retry from it, so
+    /// the method exists under `ocr` alone as well as on the PDF route.
+    #[cfg(any(feature = "ocr", all(feature = "ocr-pipeline", feature = "pdf")))]
     pub(crate) fn effective_thresholds(&self) -> OcrQualityThresholds {
         self.quality_thresholds.clone().unwrap_or_default()
     }
@@ -1139,7 +1788,7 @@ impl OcrConfig {
                         Some(self.language.clone())
                     },
                     tesseract_config: self.tesseract_config.clone(),
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: None,
                     backend_options: self.backend_options.clone(),
                 };
@@ -1148,7 +1797,7 @@ impl OcrConfig {
                     priority: 50,
                     language: None,
                     tesseract_config: None,
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: Some(vlm_cfg),
                     backend_options: None,
                 };
@@ -1170,7 +1819,7 @@ impl OcrConfig {
                     priority: 100,
                     language: None,
                     tesseract_config: None,
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: Some(vlm_cfg),
                     backend_options: None,
                 };
@@ -1207,7 +1856,7 @@ impl OcrConfig {
                         Some(self.language.clone())
                     },
                     tesseract_config: self.tesseract_config.clone(),
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: self.vlm_config.clone(),
                     backend_options: self.backend_options.clone(),
                 },
@@ -1216,7 +1865,7 @@ impl OcrConfig {
                     priority: 50,
                     language: None,
                     tesseract_config: None,
-                    paddle_ocr_config: self.paddle_ocr_config.clone(),
+                    paddle_ocr_settings: self.paddle_ocr_settings.clone(),
                     vlm_config: None,
                     backend_options: None,
                 },
@@ -1274,22 +1923,113 @@ fn validate_languages(languages: &[String]) -> Result<(), XbergError> {
     Ok(())
 }
 
+/// Whether `name` can name a Tesseract model: one or two `/`-separated components of ASCII
+/// letters, digits, `_` and `-`, none starting with `-` (`eng`, `chi_sim`, `jpn_vert`, a
+/// user-trained `my_font`, upstream's `script/Latin`), or the `*` wildcard.
+///
+/// The name is joined onto a tessdata directory as `<name>.traineddata`, so `..`, an absolute
+/// path, a drive prefix or a backslash must never reach that join. ~keep
+pub(crate) fn is_tesseract_language_name(name: &str) -> bool {
+    name == "*"
+        || (name.split('/').count() <= 2
+            && name.split('/').all(|component| {
+                !component.is_empty()
+                    && !component.starts_with('-')
+                    && component
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            }))
+}
+
+/// Whether Tesseract reads `tesseract_config.language`: only when `ocr_language` is the default,
+/// the rule [`effective_tesseract_language_for`] applies. Otherwise the nested value is never used,
+/// and `ocr.language` is validated as ISO codes by [`validate_languages`].
+fn tesseract_language_is_selected(ocr_language: &[String], tesseract: &crate::types::TesseractConfig) -> bool {
+    ocr_language.len() == 1 && ocr_language[0] == DEFAULT_OCR_LANGUAGE && !tesseract.language.is_empty()
+}
+
+/// Validate every non-blank, `+`-separated entry of `tesseract_config.language` as a model name.
+///
+/// Unlike `ocr.language` these are not limited to the known codes, so a user-trained model keeps
+/// working; they only have to be names, never paths.
+fn validate_tesseract_languages(languages: &[String]) -> Result<(), XbergError> {
+    for name in languages
+        .iter()
+        .flat_map(|entry| entry.split('+'))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !is_tesseract_language_name(name) {
+            return Err(XbergError::validation(format!(
+                "Invalid Tesseract language '{name}' in tesseract_config.language: a language is a model \
+                 name of letters, digits, '_' and '-' (for example 'eng' or 'chi_sim'), not a path. \
+                 Set ocr.tessdata_path to use models from another directory."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate the Tesseract tuning knobs that are plain integers and strings rather than enums.
 ///
-/// `psm`, `oem` and `binarization_method` are the only OCR fields whose type does not already
-/// constrain them at deserialization time, so an out-of-range mode reaches the backend and fails
-/// there — far from the config that caused it. Validating here keeps the error next to the input.
-fn validate_tesseract_tuning(tesseract_config: Option<&crate::types::TesseractConfig>) -> Result<(), XbergError> {
+/// `psm`, `oem`, `thresholding_method` and `binarization_method` are the only OCR fields whose
+/// type does not already constrain them at deserialization time, so an out-of-range mode
+/// reaches the backend and fails there — far from the config that caused it. Validating here
+/// keeps the error next to the input. `language` is validated as model names because it is
+/// joined into file paths.
+fn validate_tesseract_tuning(
+    tesseract_config: Option<&crate::types::TesseractConfig>,
+    ocr_language: &[String],
+    backend: &str,
+) -> Result<(), XbergError> {
     let Some(tesseract_config) = tesseract_config else {
         return Ok(());
     };
+    // ~keep Only the Tesseract backend reads the nested language; another backend carrying one is
+    // not joined into a model path.
+    if backend.eq_ignore_ascii_case("tesseract") && tesseract_language_is_selected(ocr_language, tesseract_config) {
+        validate_tesseract_languages(&tesseract_config.language)?;
+    }
     if let Some(psm) = tesseract_config.psm {
         crate::core::config_validation::validate_tesseract_psm(psm)?;
     }
     crate::core::config_validation::validate_tesseract_oem(tesseract_config.oem)?;
+    crate::core::config_validation::validate_tesseract_thresholding_method(tesseract_config.thresholding_method)?;
     if let Some(ref preprocessing) = tesseract_config.preprocessing {
         crate::core::config_validation::validate_image_preprocessing_config(preprocessing)?;
     }
+    Ok(())
+}
+
+/// Validate the settings that only a backend parses: a candle backend's `backend_options`.
+///
+/// This runs the same check the backend runs on each page, so an invalid value fails the
+/// extraction before any page runs. The automatic OCR route keeps native text when a page
+/// fails, so a value first rejected on a page would surface only as a warning. ~keep
+#[cfg_attr(
+    not(any(
+        feature = "candle-trocr",
+        feature = "candle-paddleocr-vl",
+        all(
+            not(target_arch = "wasm32"),
+            any(feature = "candle-glm-ocr", feature = "candle-deepseek-ocr")
+        )
+    )),
+    allow(unused_variables)
+)]
+fn validate_backend_owned_options(
+    backend: &str,
+    backend_options: Option<&serde_json::Value>,
+) -> Result<(), XbergError> {
+    #[cfg(any(
+        feature = "candle-trocr",
+        feature = "candle-paddleocr-vl",
+        all(
+            not(target_arch = "wasm32"),
+            any(feature = "candle-glm-ocr", feature = "candle-deepseek-ocr")
+        )
+    ))]
+    crate::candle_ocr::validate_backend_options(backend, backend_options)?;
     Ok(())
 }
 
@@ -1301,12 +2041,78 @@ fn default_tesseract_backend() -> String {
     "tesseract".to_string()
 }
 
+fn default_image_paddle_fallback() -> bool {
+    true
+}
+
 /// Default OCR language (Tesseract/ISO 639 naming): English.
 ///
-/// Single source of truth for the empty-language fallback shared by every OCR
-/// backend. Use [`OcrConfig::effective_languages`] rather than this constant
-/// directly when a defaulted language list is needed.
+/// Use the effective language resolver for the active backend when a defaulted
+/// language list is needed.
 pub(crate) const DEFAULT_OCR_LANGUAGE: &str = "eng";
+
+#[cfg(any(
+    feature = "ocr",
+    feature = "ocr-wasm",
+    feature = "ocr-pipeline",
+    paddle_ocr,
+    all(feature = "liter-llm", not(target_arch = "wasm32"))
+))]
+fn effective_languages_for(language: &[String]) -> Vec<String> {
+    let languages: Vec<_> = language
+        .iter()
+        .map(|language| language.trim())
+        .filter(|language| !language.is_empty())
+        .map(str::to_string)
+        .collect();
+    if languages.is_empty() {
+        vec![DEFAULT_OCR_LANGUAGE.to_string()]
+    } else {
+        languages
+    }
+}
+
+#[cfg(any(
+    feature = "ocr",
+    feature = "ocr-wasm",
+    feature = "ocr-pipeline",
+    paddle_ocr,
+    all(feature = "liter-llm", not(target_arch = "wasm32"))
+))]
+pub(crate) fn effective_tesseract_language_for(
+    language: &[String],
+    tesseract: Option<&crate::types::TesseractConfig>,
+) -> Vec<String> {
+    let selected = match tesseract {
+        Some(tesseract) if tesseract_language_is_selected(language, tesseract) => tesseract.language.clone(),
+        _ => effective_languages_for(language),
+    };
+    split_tesseract_names(&selected)
+}
+
+/// One trimmed model name per entry of `languages`, splitting the `+`-joined form Tesseract
+/// accepts (`eng+deu`) so the resolver and the WASM byte lookup never see a joined name.
+#[cfg(any(
+    feature = "ocr",
+    feature = "ocr-wasm",
+    feature = "ocr-pipeline",
+    paddle_ocr,
+    all(feature = "liter-llm", not(target_arch = "wasm32"))
+))]
+fn split_tesseract_names(languages: &[String]) -> Vec<String> {
+    let names: Vec<String> = languages
+        .iter()
+        .flat_map(|entry| entry.split('+'))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        vec![DEFAULT_OCR_LANGUAGE.to_string()]
+    } else {
+        names
+    }
+}
 
 fn default_eng() -> Vec<String> {
     vec![DEFAULT_OCR_LANGUAGE.to_string()]
@@ -1315,6 +2121,109 @@ fn default_eng() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        all(feature = "ocr", feature = "tokio-runtime"),
+        all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+    ))]
+    fn config_with_options(options: Option<serde_json::Value>) -> OcrConfig {
+        OcrConfig {
+            backend_options: options,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(any(
+        all(feature = "ocr", feature = "tokio-runtime"),
+        all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+    ))]
+    #[test]
+    fn a_proven_resolution_is_merged_into_existing_options() {
+        let base = config_with_options(Some(serde_json::json!({ "use_cache": false })));
+        let stamped = with_source_dpi(&base, Some(150.0));
+        assert_eq!(
+            stamped.backend_options,
+            Some(serde_json::json!({ "use_cache": false, "source_dpi": 150.0 }))
+        );
+        let bare = config_with_options(None);
+        let from_none = with_source_dpi(&bare, Some(150.0));
+        assert_eq!(
+            from_none.backend_options,
+            Some(serde_json::json!({ "source_dpi": 150.0 }))
+        );
+    }
+
+    #[cfg(any(
+        all(feature = "ocr", feature = "tokio-runtime"),
+        all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+    ))]
+    #[test]
+    fn a_caller_set_resolution_or_no_proof_leaves_the_config_alone() {
+        use std::borrow::Cow;
+        let explicit = config_with_options(Some(serde_json::json!({ "source_dpi": 96.0 })));
+        assert!(matches!(with_source_dpi(&explicit, Some(150.0)), Cow::Borrowed(_)));
+        assert!(matches!(
+            with_source_dpi(&config_with_options(None), None),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[cfg(any(
+        all(feature = "ocr", feature = "tokio-runtime"),
+        all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))
+    ))]
+    #[test]
+    fn options_that_are_not_an_object_are_kept() {
+        let base = config_with_options(Some(serde_json::json!("opaque")));
+        let stamped = with_source_dpi(&base, Some(150.0));
+        assert_eq!(stamped.backend_options, Some(serde_json::json!("opaque")));
+    }
+
+    #[test]
+    fn should_parse_both_tessdata_models_and_default_to_fast() {
+        let parse = |json: &str| serde_json::from_str::<OcrConfig>(json).map(|config| config.tessdata_model);
+
+        assert_eq!(
+            parse(r#"{"tessdata_model":"fast"}"#).unwrap(),
+            Some(TessdataModel::Fast)
+        );
+        assert_eq!(
+            parse(r#"{"tessdata_model":"best"}"#).unwrap(),
+            Some(TessdataModel::Best)
+        );
+        assert_eq!(parse("{}").unwrap(), None, "an unset section inherits");
+        assert_eq!(OcrConfig::default().effective_tessdata_model(), DEFAULT_TESSDATA_MODEL);
+        assert_eq!(TessdataModel::default(), DEFAULT_TESSDATA_MODEL);
+        assert_eq!(DEFAULT_TESSDATA_MODEL, TessdataModel::Fast);
+        assert!(parse(r#"{"tessdata_model":"medium"}"#).is_err());
+    }
+
+    #[test]
+    fn should_parse_tessdata_model_from_toml_and_round_trip_through_json() {
+        let config: OcrConfig = toml::from_str("tessdata_model = \"best\"").unwrap();
+        assert_eq!(config.tessdata_model, Some(TessdataModel::Best));
+
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["tessdata_model"], "best");
+        let default_json = serde_json::to_value(OcrConfig::default()).unwrap();
+        assert!(
+            default_json.get("tessdata_model").is_none(),
+            "an unset set is not serialized"
+        );
+        let round_trip: OcrConfig = serde_json::from_value(default_json).unwrap();
+        assert_eq!(round_trip.tessdata_model, None);
+        assert_eq!(round_trip.effective_tessdata_model(), TessdataModel::Fast);
+        assert_eq!("best".parse::<TessdataModel>(), Ok(TessdataModel::Best));
+        assert_eq!("fast".parse::<TessdataModel>(), Ok(TessdataModel::Fast));
+        assert!(
+            "Best".parse::<TessdataModel>().is_err(),
+            "values are lowercase everywhere"
+        );
+        assert!(serde_json::from_str::<TessdataModel>(r#""Best""#).is_err());
+        assert!("medium".parse::<TessdataModel>().is_err());
+        assert_eq!(TessdataModel::Best.to_string(), "best");
+        assert_eq!(TessdataModel::Best.repository(), "tessdata_best");
+    }
 
     fn tesseract_config_with(psm: i32, oem: i32) -> crate::types::TesseractConfig {
         crate::types::TesseractConfig {
@@ -1332,6 +2241,151 @@ mod tests {
         };
 
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn should_reject_tesseract_languages_that_are_paths() {
+        let with_language = |language: &str| OcrConfig {
+            tesseract_config: Some(crate::types::TesseractConfig {
+                language: vec![language.to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        for language in [
+            "../x",
+            "/etc/passwd",
+            "eng/../../x",
+            "eng+../x",
+            r"..\x",
+            r"C:\tessdata\eng",
+            "eng.traineddata",
+            "/eng",
+            "eng/",
+            "-eng",
+            "script/-Latin",
+            "script/Latin/x",
+        ] {
+            let message = with_language(language)
+                .validate()
+                .expect_err("a path must not be accepted as a Tesseract language")
+                .to_string();
+            assert!(message.contains("tesseract_config.language"), "{language}: {message}");
+        }
+        for language in [
+            "eng",
+            "eng+deu",
+            " eng + deu ",
+            "chi_sim",
+            "jpn_vert",
+            "deu_latf",
+            "my_custom-font2",
+            "script/Latin",
+            "all",
+            "*",
+            "",
+        ] {
+            assert!(with_language(language).validate().is_ok(), "{language}");
+        }
+    }
+
+    #[test]
+    fn should_not_validate_the_nested_language_when_ocr_language_is_selected() {
+        let nested = |language: Vec<&str>, nested: &str| OcrConfig {
+            language: language.into_iter().map(str::to_owned).collect(),
+            tesseract_config: Some(crate::types::TesseractConfig {
+                language: vec![nested.to_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(nested(vec!["deu"], "eng.traineddata").validate().is_ok());
+        assert!(
+            nested(vec!["eng"], "eng.traineddata")
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("tesseract_config.language")
+        );
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    fn should_split_joined_and_padded_tesseract_languages() {
+        let split = |language: &str| {
+            effective_tesseract_language_for(
+                &["eng".to_owned()],
+                Some(&crate::types::TesseractConfig {
+                    language: vec![language.to_owned()],
+                    ..Default::default()
+                }),
+            )
+        };
+
+        assert_eq!(split(" deu + fra "), ["deu", "fra"]);
+        assert_eq!(split("deu+fra+"), ["deu", "fra"]);
+        assert_eq!(split(" + "), ["eng"]);
+        assert_eq!(
+            effective_tesseract_language_for(&["deu+fra".to_owned()], None),
+            ["deu", "fra"]
+        );
+    }
+
+    #[test]
+    fn should_not_validate_the_nested_language_for_a_non_tesseract_backend() {
+        let top: OcrConfig = serde_json::from_value(serde_json::json!({
+            "backend": "paddleocr",
+            "tesseract_config": {"language": ["eng.traineddata"]}
+        }))
+        .unwrap();
+        assert!(top.validate().is_ok());
+        let stage: OcrConfig = serde_json::from_value(serde_json::json!({
+            "pipeline": {"stages": [
+                {"backend": "paddleocr", "tesseract_config": {"language": ["eng.traineddata"]}}
+            ]}
+        }))
+        .unwrap();
+        assert!(stage.validate().is_ok());
+        let tuned: OcrConfig = serde_json::from_value(serde_json::json!({
+            "backend": "paddleocr",
+            "tesseract_config": {"language": ["eng.traineddata"], "psm": 99}
+        }))
+        .unwrap();
+        assert!(tuned.validate().is_err(), "tuning checks stay on for every backend");
+    }
+
+    #[test]
+    fn should_reject_a_path_inherited_by_a_tesseract_pipeline_stage() {
+        let config: OcrConfig = serde_json::from_value(serde_json::json!({
+            "backend": "paddleocr",
+            "tesseract_config": {"language": ["../x"]},
+            "pipeline": {"stages": [{"backend": "tesseract"}]}
+        }))
+        .unwrap();
+
+        let message = config
+            .validate()
+            .expect_err("the stage reads the parent's section")
+            .to_string();
+        assert!(message.contains("'../x'"), "{message}");
+    }
+
+    #[test]
+    fn should_reject_a_path_as_a_pipeline_stage_tesseract_language() {
+        let config: OcrConfig = serde_json::from_value(serde_json::json!({
+            "pipeline": {"stages": [
+                {"backend": "tesseract", "tesseract_config": {"language": ["../x"]}}
+            ]}
+        }))
+        .unwrap();
+
+        let message = config
+            .validate()
+            .expect_err("stage languages are validated too")
+            .to_string();
+        assert!(message.contains("'../x'"), "{message}");
     }
 
     #[test]
@@ -1483,6 +2537,26 @@ mod tests {
         assert_eq!(config.language, vec!["eng".to_string(), "deu".to_string()]);
     }
 
+    /// GH#1621: `fao` (Faroese) is a real Tesseract-supported ISO 639-3 code, but
+    /// `OcrConfig::validate` rejected it because the general validator's allowlist
+    /// (`core::config_validation::sections::VALID_LANGUAGE_CODES`) omitted it while the
+    /// Tesseract-specific list (`ocr::validation::TESSERACT_SUPPORTED_LANGUAGE_CODES`)
+    /// already carried it. ~keep
+    #[test]
+    fn should_accept_fao_for_tesseract_backend_regression_gh_1621() {
+        let config = OcrConfig {
+            backend: "tesseract".to_string(),
+            language: vec!["fao".to_string()],
+            ..Default::default()
+        };
+        let result = config.validate();
+        assert!(
+            result.is_ok(),
+            "expected 'fao' to be accepted as a valid Tesseract language code, got {:?}",
+            result
+        );
+    }
+
     #[test]
     fn test_language_deserialization_single_string() {
         let json = r#"{"language": "eng"}"#;
@@ -1534,6 +2608,230 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_paddle_ocr_settings_deserializes_to_typed_struct() {
+        let config: OcrConfig = serde_json::from_value(serde_json::json!({
+            "backend": "paddle-ocr",
+            "paddle_ocr_settings": {"use_angle_cls": true, "enable_table_detection": true},
+        }))
+        .unwrap();
+        let paddle = config
+            .paddle_ocr_settings
+            .expect("paddle_ocr_settings must deserialize");
+        assert!(paddle.use_angle_cls);
+        assert!(paddle.enable_table_detection);
+        let defaults = crate::paddle_ocr::PaddleOcrConfig::default();
+        assert_eq!(paddle.model_tier, defaults.model_tier);
+        assert_eq!(paddle.model_version, defaults.model_version);
+        assert_eq!(paddle.det_db_box_thresh, defaults.det_db_box_thresh);
+    }
+
+    /// The config and a pipeline stage read from the same engine keys.
+    fn engines_from(engine: serde_json::Value) -> (OcrConfig, OcrPipelineStage) {
+        (
+            serde_json::from_value(engine.clone()).expect("the config must deserialize"),
+            serde_json::from_value(engine).expect("the stage must deserialize"),
+        )
+    }
+
+    #[test]
+    fn the_1x_paddle_ocr_config_key_maps_to_paddle_ocr_settings_and_is_never_written() {
+        let (config, stage) = engines_from(serde_json::json!({
+            "backend": "paddleocr",
+            "paddle_ocr_config": {
+                "modelTier": "server",
+                "detDbBoxThresh": 0.97,
+                "use_angle_cls": true,
+                "vendor_extension": {"enabled": true},
+            },
+        }));
+        let expected = crate::paddle_ocr::PaddleOcrConfig {
+            det_db_box_thresh: 0.97,
+            use_angle_cls: true,
+            ..crate::paddle_ocr::PaddleOcrConfig::default().with_model_tier("server")
+        };
+
+        assert_eq!(config.paddle_ocr_settings.as_ref(), Some(&expected));
+        assert_eq!(stage.paddle_ocr_settings.as_ref(), Some(&expected));
+        for written in [
+            serde_json::to_value(&config).unwrap(),
+            serde_json::to_value(&stage).unwrap(),
+        ] {
+            assert_eq!(written["paddle_ocr_settings"]["model_tier"], "server");
+            assert!(written.get("paddle_ocr_config").is_none(), "{written}");
+        }
+    }
+
+    #[test]
+    fn paddle_ocr_settings_win_over_the_1x_key_even_when_that_is_invalid() {
+        let (config, stage) = engines_from(serde_json::json!({
+            "backend": "paddleocr",
+            "paddle_ocr_settings": {"model_tier": "tiny"},
+            "paddle_ocr_config": {"model_tier": 42},
+        }));
+
+        assert_eq!(config.paddle_ocr_settings.unwrap().model_tier, "tiny");
+        assert_eq!(stage.paddle_ocr_settings.unwrap().model_tier, "tiny");
+    }
+
+    #[test]
+    fn a_null_paddle_key_counts_as_absent() {
+        let (config, stage) = engines_from(serde_json::json!({
+            "backend": "paddleocr",
+            "paddle_ocr_settings": null,
+            "paddle_ocr_config": {"model_tier": "server"},
+        }));
+        assert_eq!(config.paddle_ocr_settings.unwrap().model_tier, "server");
+        assert_eq!(stage.paddle_ocr_settings.unwrap().model_tier, "server");
+
+        let (config, stage) = engines_from(serde_json::json!({"backend": "paddleocr", "paddle_ocr_config": null}));
+        assert_eq!(config.paddle_ocr_settings, None);
+        assert_eq!(stage.paddle_ocr_settings, None);
+    }
+
+    #[test]
+    fn an_invalid_known_value_under_the_1x_paddle_key_names_the_key() {
+        let engine = serde_json::json!({"backend": "paddleocr", "paddle_ocr_config": {"det_db_thresh": "high"}});
+        let errors = [
+            serde_json::from_value::<OcrConfig>(engine.clone())
+                .expect_err("config")
+                .to_string(),
+            serde_json::from_value::<OcrPipelineStage>(engine)
+                .expect_err("stage")
+                .to_string(),
+        ];
+        for error in errors {
+            assert!(
+                error.contains("paddle_ocr_config") && error.contains("expected f32"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_1x_config_file_sets_paddle_ocr_settings() {
+        let config: crate::ExtractionConfig = toml::from_str(
+            r#"
+[ocr]
+backend = "paddleocr"
+paddle_ocr_config = { modelTier = "server" }
+
+[[ocr.pipeline.stages]]
+backend = "paddleocr"
+paddle_ocr_config = { enable_table_detection = true }
+"#,
+        )
+        .expect("a 1.x TOML config must load");
+        let ocr = config.ocr.expect("an ocr block");
+
+        assert_eq!(ocr.paddle_ocr_settings.unwrap().model_tier, "server");
+        let stage = &ocr.pipeline.unwrap().stages[0];
+        assert!(stage.paddle_ocr_settings.as_ref().unwrap().enable_table_detection);
+    }
+
+    #[test]
+    fn tessdata_bytes_is_serde_skipped_and_clones_share_the_model_buffer() {
+        let model = bytes::Bytes::from_static(&[1, 2, 3]);
+        let config = OcrConfig {
+            tessdata_bytes: Some(std::collections::HashMap::from([("eng".to_string(), model.clone())]).into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.tessdata_bytes.as_ref().unwrap()["eng"].as_ptr(),
+            model.as_ptr(),
+            "cloning a Bytes entry must not copy the model"
+        );
+        let written = serde_json::to_value(&config).expect("serialize OCR config");
+        assert!(
+            written.get("tessdata_bytes").is_none(),
+            "serde must skip tessdata_bytes"
+        );
+        let parsed: OcrConfig = serde_json::from_value(written).expect("read OCR config");
+        assert!(parsed.tessdata_bytes.is_none());
+    }
+
+    #[test]
+    fn an_unknown_ocr_key_is_still_rejected_on_the_config_and_on_a_stage() {
+        let engine = serde_json::json!({"backend": "paddleocr", "paddle_ocr_unknown": {}});
+        let config = serde_json::from_value::<OcrConfig>(engine.clone()).expect_err("config");
+        let stage = serde_json::from_value::<OcrPipelineStage>(engine).expect_err("stage");
+        assert!(config.to_string().contains("paddle_ocr_unknown"), "{config}");
+        assert!(stage.to_string().contains("paddle_ocr_unknown"), "{stage}");
+    }
+
+    #[test]
+    fn test_paddle_ocr_settings_unknown_key_fails_deserialization() {
+        let err = serde_json::from_value::<OcrConfig>(serde_json::json!({
+            "paddle_ocr_settings": {"useAngleCls": true},
+        }))
+        .expect_err("an unknown paddle_ocr_settings key must fail deserialization");
+        assert!(err.to_string().contains("useAngleCls"), "{err}");
+    }
+
+    #[test]
+    fn test_pipeline_stage_paddle_ocr_settings_unknown_key_fails_deserialization() {
+        let err = serde_json::from_value::<OcrPipelineStage>(serde_json::json!({
+            "backend": "paddleocr",
+            "paddle_ocr_settings": {"bogus": 1},
+        }))
+        .expect_err("an unknown pipeline-stage paddle_ocr_settings key must fail deserialization");
+        assert!(err.to_string().contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn auto_rotate_is_tri_state_and_omitted_means_unset() {
+        let omitted: OcrConfig = serde_json::from_value(serde_json::json!({"backend": "tesseract"})).unwrap();
+        assert_eq!(omitted.auto_rotate, None);
+        assert_eq!(OcrConfig::default().auto_rotate, None);
+        for (json, expected) in [(true, Some(true)), (false, Some(false))] {
+            let parsed: OcrConfig = serde_json::from_value(serde_json::json!({"auto_rotate": json})).unwrap();
+            assert_eq!(parsed.auto_rotate, expected);
+        }
+        let unset = serde_json::to_value(OcrConfig::default()).unwrap();
+        assert!(
+            unset.get("auto_rotate").is_none(),
+            "an unset policy must not serialize as false"
+        );
+    }
+
+    #[test]
+    fn auto_rotate_round_trips_through_json_and_toml() {
+        for value in [None, Some(true), Some(false)] {
+            let config = OcrConfig {
+                auto_rotate: value,
+                ..Default::default()
+            };
+            let json: OcrConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+            assert_eq!(json.auto_rotate, value);
+            let toml: OcrConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(toml.auto_rotate, value);
+        }
+        let parsed: OcrConfig = toml::from_str("auto_rotate = false\n").unwrap();
+        assert_eq!(parsed.auto_rotate, Some(false));
+        let parsed: OcrConfig = toml::from_str("backend = \"tesseract\"\n").unwrap();
+        assert_eq!(parsed.auto_rotate, None);
+    }
+
+    #[test]
+    fn test_paddle_ocr_settings_deserializes_from_toml() {
+        let config: OcrConfig = toml::from_str(
+            r#"
+backend = "paddle-ocr"
+
+[paddle_ocr_settings]
+model_version = "pp-ocrv5"
+model_tier = "server"
+"#,
+        )
+        .unwrap();
+        let paddle = config
+            .paddle_ocr_settings
+            .expect("paddle_ocr_settings must deserialize");
+        assert_eq!(paddle.model_version, "pp-ocrv5");
+        assert_eq!(paddle.model_tier, "server");
+        assert!(!paddle.enable_table_detection);
     }
 
     #[test]
@@ -1597,7 +2895,7 @@ mod tests {
                 priority: 200,
                 language: Some(vec!["fra".to_string()]),
                 tesseract_config: None,
-                paddle_ocr_config: None,
+                paddle_ocr_settings: None,
                 vlm_config: None,
                 backend_options: None,
             }],
@@ -1661,6 +2959,66 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "ocr", paddle_ocr, feature = "pdf"))]
+    #[test]
+    fn should_keep_synthesized_paddle_fallback_on_its_safe_table_default() {
+        let pipeline = OcrConfig::default()
+            .effective_pipeline()
+            .expect("paddle-ocr feature must produce a pipeline");
+        assert!(pipeline.stages[1].paddle_ocr_settings.is_none());
+    }
+
+    #[cfg(all(feature = "ocr", paddle_ocr, feature = "pdf"))]
+    #[test]
+    fn should_not_copy_tesseract_table_intent_into_synthesized_paddle_fallback() {
+        let config = OcrConfig {
+            tesseract_config: Some(crate::types::TesseractConfig {
+                enable_table_detection: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pipeline = config
+            .effective_pipeline()
+            .expect("paddle-ocr feature must produce a pipeline");
+        assert_eq!(pipeline.stages[1].paddle_ocr_settings, None);
+    }
+
+    #[cfg(all(feature = "ocr", paddle_ocr, feature = "pdf"))]
+    #[test]
+    fn should_preserve_typed_paddle_model_settings_without_enabling_tables() {
+        let paddle_ocr_settings = crate::paddle_ocr::PaddleOcrConfig::default().with_model_tier("server");
+        let config = OcrConfig {
+            paddle_ocr_settings: Some(paddle_ocr_settings.clone()),
+            ..Default::default()
+        };
+        let pipeline = config
+            .effective_pipeline()
+            .expect("paddle-ocr feature must produce a pipeline");
+        assert_eq!(pipeline.stages[1].paddle_ocr_settings, Some(paddle_ocr_settings));
+        assert!(
+            !pipeline.stages[1]
+                .paddle_ocr_settings
+                .as_ref()
+                .expect("typed settings must remain present")
+                .enable_table_detection
+        );
+    }
+
+    #[cfg(all(feature = "ocr", paddle_ocr, feature = "pdf"))]
+    #[test]
+    fn should_preserve_explicit_typed_paddle_table_setting_in_synthesized_fallback() {
+        let paddle_ocr_settings = crate::paddle_ocr::PaddleOcrConfig::default().with_table_detection(true);
+        let config = OcrConfig {
+            paddle_ocr_settings: Some(paddle_ocr_settings.clone()),
+            ..Default::default()
+        };
+        let pipeline = config
+            .effective_pipeline()
+            .expect("paddle-ocr feature must produce a pipeline");
+        assert_eq!(pipeline.stages[1].paddle_ocr_settings, Some(paddle_ocr_settings));
+    }
+
     #[cfg(all(feature = "ocr", feature = "pdf"))]
     #[test]
     fn test_effective_thresholds_custom_vs_default() {
@@ -1684,6 +3042,21 @@ mod tests {
     }
 
     #[test]
+    fn vlm_escalation_max_pages_is_unset_by_default() {
+        assert_eq!(OcrConfig::default().vlm_escalation_max_pages, None);
+    }
+
+    #[test]
+    fn vlm_escalation_max_pages_round_trips_and_keeps_zero() {
+        let config: OcrConfig = serde_json::from_str(r#"{"vlm_escalation_max_pages": 0}"#).unwrap();
+        assert_eq!(config.vlm_escalation_max_pages, Some(0));
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["vlm_escalation_max_pages"], 0);
+        let unset = serde_json::to_value(OcrConfig::default()).unwrap();
+        assert!(unset.get("vlm_escalation_max_pages").is_none());
+    }
+
+    #[test]
     fn test_vlm_fallback_policy_default_is_disabled() {
         let config = OcrConfig::default();
         assert_eq!(config.vlm_fallback, VlmFallbackPolicy::Disabled);
@@ -1691,24 +3064,21 @@ mod tests {
 
     #[test]
     fn auto_strategy_reports_the_default_scan_threshold() {
-        assert_eq!(
-            OcrStrategy::Auto.effective_min_confidence(),
-            DEFAULT_SCANNED_MIN_CONFIDENCE
-        );
+        assert_eq!(OcrMode::Auto.effective_min_confidence(), DEFAULT_SCANNED_MIN_CONFIDENCE);
     }
 
     #[test]
     fn scanned_pages_strategy_clamps_its_threshold_into_the_unit_interval() {
         assert_eq!(
-            OcrStrategy::ScannedPages { min_confidence: -0.5 }.effective_min_confidence(),
+            OcrMode::ScannedPages { min_confidence: -0.5 }.effective_min_confidence(),
             0.0
         );
         assert_eq!(
-            OcrStrategy::ScannedPages { min_confidence: 1.5 }.effective_min_confidence(),
+            OcrMode::ScannedPages { min_confidence: 1.5 }.effective_min_confidence(),
             1.0
         );
         assert_eq!(
-            OcrStrategy::ScannedPages { min_confidence: 0.42 }.effective_min_confidence(),
+            OcrMode::ScannedPages { min_confidence: 0.42 }.effective_min_confidence(),
             0.42
         );
     }
@@ -1717,7 +3087,7 @@ mod tests {
     fn scanned_pages_strategy_uses_the_default_for_non_finite_direct_values() {
         for min_confidence in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(
-                OcrStrategy::ScannedPages { min_confidence }.effective_min_confidence(),
+                OcrMode::ScannedPages { min_confidence }.effective_min_confidence(),
                 DEFAULT_SCANNED_MIN_CONFIDENCE
             );
         }
@@ -1727,12 +3097,12 @@ mod tests {
     fn should_reject_invalid_typed_scanned_pages_confidence_at_the_public_boundary() {
         for min_confidence in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
             let config = crate::ExtractionConfig {
-                ocr_strategy: OcrStrategy::ScannedPages { min_confidence },
+                ocr_mode: OcrMode::ScannedPages { min_confidence },
                 ..Default::default()
             };
             let error = config.validate().unwrap_err();
             assert!(
-                error.to_string().contains("ocr_strategy.min_confidence"),
+                error.to_string().contains("ocr_mode.min_confidence"),
                 "unexpected error for {min_confidence}: {error}"
             );
         }
@@ -1740,10 +3110,10 @@ mod tests {
 
     #[test]
     fn should_reject_invalid_json_scanned_pages_confidence_at_the_public_boundary() {
-        let json = r#"{"ocr_strategy":{"mode":"scanned_pages","min_confidence":1.1}}"#;
+        let json = r#"{"ocr_mode":{"mode":"scanned_pages","min_confidence":1.1}}"#;
         let config: crate::ExtractionConfig = serde_json::from_str(json).unwrap();
         let error = config.validate().unwrap_err();
-        assert!(error.to_string().contains("ocr_strategy.min_confidence"));
+        assert!(error.to_string().contains("ocr_mode.min_confidence"));
     }
 
     #[test]
@@ -1754,6 +3124,45 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn explicit_vlm_pipeline_stage_inherits_parent_vlm_config_for_validation() {
+        let stage = OcrPipelineStage {
+            backend: "vlm".to_string(),
+            priority: 100,
+            language: None,
+            tesseract_config: None,
+            paddle_ocr_settings: None,
+            vlm_config: None,
+            backend_options: None,
+        };
+        let pipeline = OcrPipelineConfig {
+            stages: vec![OcrPipelineStage {
+                backend: stage.backend.clone(),
+                ..stage.clone()
+            }],
+            quality_thresholds: OcrQualityThresholds::default(),
+        };
+        let inherited = OcrConfig {
+            pipeline: Some(pipeline.clone()),
+            vlm_config: Some(super::super::llm::LlmConfig {
+                model: "openai/gpt-4o".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            inherited.validate().is_ok(),
+            "a vlm pipeline stage without its own override reads the parent ocr.vlm_config"
+        );
+        let missing = OcrConfig {
+            pipeline: Some(pipeline),
+            ..Default::default()
+        };
+        let error = missing.validate().expect_err("no vlm_config anywhere must still fail");
+        assert!(error.to_string().contains("vlm_config"), "{error}");
     }
 
     #[test]
@@ -1788,27 +3197,9 @@ mod tests {
         );
     }
 
-    /// `OnLowQuality` synthesises a two-stage pipeline equivalent to what a caller
-    /// would write by hand with an explicit `OcrPipelineConfig`.
     #[cfg(all(feature = "ocr", feature = "pdf"))]
-    #[test]
-    fn test_vlm_fallback_on_low_quality_synthesises_two_stage_pipeline() {
-        use super::super::llm::LlmConfig;
-
-        let vlm_cfg = LlmConfig {
-            model: "openai/gpt-4o-mini".to_string(),
-            base_url: Some("http://localhost:9999".to_string()),
-            ..Default::default()
-        };
-
-        let config = OcrConfig {
-            backend: "tesseract".to_string(),
-            vlm_fallback: VlmFallbackPolicy::OnLowQuality { quality_threshold: 0.6 },
-            vlm_config: Some(vlm_cfg.clone()),
-            ..Default::default()
-        };
-
-        let explicit = OcrConfig {
+    fn explicit_low_quality_vlm_config(vlm_cfg: super::super::llm::LlmConfig) -> OcrConfig {
+        OcrConfig {
             pipeline: Some(OcrPipelineConfig {
                 stages: vec![
                     OcrPipelineStage {
@@ -1816,7 +3207,7 @@ mod tests {
                         priority: 100,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: None,
                     },
@@ -1825,7 +3216,7 @@ mod tests {
                         priority: 50,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: Some(vlm_cfg),
                         backend_options: None,
                     },
@@ -1836,13 +3227,11 @@ mod tests {
                 },
             }),
             ..Default::default()
-        };
+        }
+    }
 
-        let synthesised = config.effective_pipeline().expect("must synthesise a pipeline");
-        let hand_written = explicit
-            .effective_pipeline()
-            .expect("explicit pipeline must be returned");
-
+    #[cfg(all(feature = "ocr", feature = "pdf"))]
+    fn assert_vlm_pipeline_stages_match(synthesised: &OcrPipelineConfig, hand_written: &OcrPipelineConfig) {
         assert_eq!(
             synthesised.stages.len(),
             hand_written.stages.len(),
@@ -1863,6 +3252,36 @@ mod tests {
             .as_ref()
             .expect("hand-written stage 1 must have vlm_config");
         assert_eq!(s_vlm.model, h_vlm.model);
+    }
+
+    /// `OnLowQuality` synthesises a two-stage pipeline equivalent to what a caller
+    /// would write by hand with an explicit `OcrPipelineConfig`.
+    #[cfg(all(feature = "ocr", feature = "pdf"))]
+    #[test]
+    fn test_vlm_fallback_on_low_quality_synthesises_two_stage_pipeline() {
+        use super::super::llm::LlmConfig;
+
+        let vlm_cfg = LlmConfig {
+            model: "openai/gpt-4o-mini".to_string(),
+            base_url: Some("http://localhost:9999".to_string()),
+            ..Default::default()
+        };
+
+        let config = OcrConfig {
+            backend: "tesseract".to_string(),
+            vlm_fallback: VlmFallbackPolicy::OnLowQuality { quality_threshold: 0.6 },
+            vlm_config: Some(vlm_cfg.clone()),
+            ..Default::default()
+        };
+
+        let explicit = explicit_low_quality_vlm_config(vlm_cfg);
+
+        let synthesised = config.effective_pipeline().expect("must synthesise a pipeline");
+        let hand_written = explicit
+            .effective_pipeline()
+            .expect("explicit pipeline must be returned");
+
+        assert_vlm_pipeline_stages_match(&synthesised, &hand_written);
 
         assert!(
             (synthesised.quality_thresholds.pipeline_min_quality - 0.6).abs() < f64::EPSILON,
@@ -1931,7 +3350,7 @@ mod tests {
                 priority: 99,
                 language: None,
                 tesseract_config: None,
-                paddle_ocr_config: None,
+                paddle_ocr_settings: None,
                 vlm_config: None,
                 backend_options: None,
             }],
@@ -2000,7 +3419,7 @@ mod tests {
                     priority: 100,
                     language: Some(vec!["eng".to_string()]),
                     tesseract_config: None,
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: None,
                     backend_options: None,
                 },
@@ -2009,7 +3428,7 @@ mod tests {
                     priority: 50,
                     language: None,
                     tesseract_config: None,
-                    paddle_ocr_config: Some(serde_json::json!({"use_gpu": false})),
+                    paddle_ocr_settings: Some(crate::paddle_ocr::PaddleOcrConfig::new("en").with_model_tier("server")),
                     vlm_config: None,
                     backend_options: None,
                 },
@@ -2023,7 +3442,10 @@ mod tests {
         assert_eq!(deserialized.stages[0].priority, 100);
         assert_eq!(deserialized.stages[1].backend, "paddleocr");
         assert_eq!(deserialized.stages[1].priority, 50);
-        assert!(deserialized.stages[1].paddle_ocr_config.is_some());
+        assert_eq!(
+            deserialized.stages[1].paddle_ocr_settings, pipeline.stages[1].paddle_ocr_settings,
+            "typed paddle_ocr_settings must survive a JSON round trip"
+        );
     }
 
     /// `pipeline_selection` derives the best-effort policy from the `OcrConfig` rather
@@ -2068,7 +3490,7 @@ mod tests {
         assert_eq!(stage.priority, 100);
         assert!(stage.language.is_none());
         assert!(stage.tesseract_config.is_none());
-        assert!(stage.paddle_ocr_config.is_none());
+        assert!(stage.paddle_ocr_settings.is_none());
     }
 
     #[test]
@@ -2117,6 +3539,15 @@ mod tests {
     #[test]
     fn destructive_ocr_noise_filter_defaults_disabled() {
         assert!(!OcrQualityThresholds::default().discard_suspected_ocr_noise);
+    }
+
+    #[test]
+    fn symbol_noise_line_pruning_defaults_on_and_can_be_switched_off() {
+        assert!(OcrQualityThresholds::default().prune_symbol_noise_lines);
+        let thresholds: OcrQualityThresholds = serde_json::from_str(r#"{"prune_symbol_noise_lines":false}"#).unwrap();
+        assert!(!thresholds.prune_symbol_noise_lines);
+        let partial: OcrQualityThresholds = serde_json::from_str(r#"{"min_total_non_whitespace": 256}"#).unwrap();
+        assert!(partial.prune_symbol_noise_lines);
     }
 
     #[test]
@@ -2246,6 +3677,29 @@ mod tests {
     }
 
     #[test]
+    fn test_plausibility_ocr_routing_defaults_enabled_with_tenth_ratio() {
+        let thresholds = OcrQualityThresholds::default();
+        assert!(thresholds.enable_plausibility_ocr_routing);
+        assert!((thresholds.min_reliable_language_chunk_ratio - 0.10).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_plausibility_ocr_routing_deserializes_overrides() {
+        let json = r#"{"enable_plausibility_ocr_routing": false, "min_reliable_language_chunk_ratio": 0.25}"#;
+        let thresholds: OcrQualityThresholds = serde_json::from_str(json).unwrap();
+        assert!(!thresholds.enable_plausibility_ocr_routing);
+        assert!((thresholds.min_reliable_language_chunk_ratio - 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn should_reject_out_of_range_min_reliable_language_chunk_ratio() {
+        let json = r#"{"ocr": {"quality_thresholds": {"min_reliable_language_chunk_ratio": 1.5}}}"#;
+        let config: crate::ExtractionConfig = serde_json::from_str(json).unwrap();
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("min_reliable_language_chunk_ratio"));
+    }
+
+    #[test]
     fn test_validate_catches_invalid_pipeline_stage_backend() {
         let config = OcrConfig {
             pipeline: Some(OcrPipelineConfig {
@@ -2255,7 +3709,7 @@ mod tests {
                         priority: 100,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: None,
                     },
@@ -2264,7 +3718,7 @@ mod tests {
                         priority: 50,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: None,
                     },
@@ -2289,7 +3743,7 @@ mod tests {
                         priority: 100,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: None,
                     },
@@ -2298,7 +3752,7 @@ mod tests {
                         priority: 50,
                         language: None,
                         tesseract_config: None,
-                        paddle_ocr_config: None,
+                        paddle_ocr_settings: None,
                         vlm_config: None,
                         backend_options: None,
                     },
@@ -2347,7 +3801,7 @@ mod tests {
             priority: 80,
             language: None,
             tesseract_config: None,
-            paddle_ocr_config: None,
+            paddle_ocr_settings: None,
             vlm_config: None,
             backend_options: Some(serde_json::json!({"batch_size": 4, "device": "cpu"})),
         };
@@ -2365,7 +3819,7 @@ mod tests {
             priority: 100,
             language: None,
             tesseract_config: None,
-            paddle_ocr_config: None,
+            paddle_ocr_settings: None,
             vlm_config: None,
             backend_options: None,
         };
@@ -2415,7 +3869,7 @@ mod tests {
                     priority: 100,
                     language: None,
                     tesseract_config: None,
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: None,
                     backend_options: None,
                 }],
@@ -2445,7 +3899,7 @@ mod tests {
                     priority: 100,
                     language: None,
                     tesseract_config: None,
-                    paddle_ocr_config: None,
+                    paddle_ocr_settings: None,
                     vlm_config: None,
                     backend_options: Some(stage_opts.clone()),
                 }],
@@ -2466,8 +3920,8 @@ mod tests {
 }
 #[test]
 fn tagged_ocr_policies_reject_fields_for_unit_variants() {
-    let strategy = r#"{"mode":"auto","min_confidence":0.95}"#;
-    assert!(serde_json::from_str::<OcrStrategy>(strategy).is_err());
+    let mode = r#"{"mode":"auto","min_confidence":0.95}"#;
+    assert!(serde_json::from_str::<OcrMode>(mode).is_err());
 
     let fallback = r#"{"mode":"disabled","quality_threshold":0.8}"#;
     assert!(serde_json::from_str::<VlmFallbackPolicy>(fallback).is_err());

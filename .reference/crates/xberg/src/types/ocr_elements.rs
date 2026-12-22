@@ -138,11 +138,8 @@ impl OcrBoundingGeometry {
     /// Tuple of `(left, top, width, height)` in pixels.
     #[cfg(any(
         paddle_ocr,
-        all(
-            feature = "layout-detection",
-            feature = "pdf",
-            any(feature = "ocr", feature = "ocr-wasm")
-        ),
+        feature = "ocr",
+        all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")),
         all(test, any(paddle_ocr, feature = "layout-detection", feature = "ocr"))
     ))]
     pub(crate) fn to_aabb(&self) -> (u32, u32, u32, u32) {
@@ -165,11 +162,7 @@ impl OcrBoundingGeometry {
 
     /// Get the center point of the bounding geometry.
     #[cfg(any(
-        all(
-            feature = "layout-detection",
-            feature = "pdf",
-            any(feature = "ocr", feature = "ocr-wasm")
-        ),
+        all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")),
         all(test, feature = "layout-detection")
     ))]
     pub(crate) fn center(&self) -> (f64, f64) {
@@ -208,7 +201,9 @@ pub struct OcrConfidence {
 
     /// Recognition confidence: how confident about the text content.
     ///
-    /// Range: 0.0 to 1.0.
+    /// Range: 0.0 to 1.0. When the element's `backend_metadata` has
+    /// `recognition_confidence_unavailable: true`, the backend measured no confidence and
+    /// this 0.0 is a placeholder, not a low score.
     pub recognition: f64,
 }
 
@@ -216,7 +211,7 @@ impl OcrConfidence {
     /// Create confidence from Tesseract's single confidence value.
     ///
     /// Tesseract provides confidence as 0-100, which we normalize to 0.0-1.0.
-    #[cfg(feature = "ocr")]
+    #[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
     pub(crate) fn from_tesseract(confidence: f64) -> Self {
         Self {
             detection: None,
@@ -343,6 +338,7 @@ pub struct OcrElement {
 
     /// Rotation information (if detected).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub rotation: Option<OcrRotation>,
 
     /// Page number (1-indexed).
@@ -357,11 +353,18 @@ pub struct OcrElement {
     pub parent_id: Option<String>,
 
     /// Backend-specific metadata that doesn't fit the unified schema.
+    ///
+    /// `recognition_confidence_unavailable: true` marks an element whose backend reported no
+    /// recognition confidence, such as VLM OCR text: `confidence.recognition` is then a 0.0
+    /// placeholder, which confidence aggregates and `min_confidence` filtering ignore. Xberg sets
+    /// it on elements it builds from OCR text without a confidence; a backend that returns
+    /// `ocr_elements` directly sets it to mark a confidence it did not measure.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub backend_metadata: HashMap<String, serde_json::Value>,
 }
 
 const OCR_ELEMENT_ID_METADATA_KEY: &str = "element_id";
+const RECOGNITION_CONFIDENCE_UNAVAILABLE_METADATA_KEY: &str = "recognition_confidence_unavailable";
 
 impl OcrElement {
     /// Return this element's hierarchy ID when hierarchy output was requested.
@@ -374,13 +377,35 @@ impl OcrElement {
             .get(OCR_ELEMENT_ID_METADATA_KEY)
             .and_then(serde_json::Value::as_str)
     }
+
+    /// Record that the backend reported no recognition confidence for this element, so
+    /// `confidence.recognition` is a `0.0` placeholder rather than a measurement.
+    ///
+    /// ~keep Stored in `backend_metadata` for the same binding-safe-shape reason as
+    /// [`Self::element_id`]: `OcrConfidence::recognition` is a plain `f64` in every binding (#3968).
+    pub(crate) fn mark_recognition_confidence_unavailable(&mut self) {
+        self.backend_metadata.insert(
+            RECOGNITION_CONFIDENCE_UNAVAILABLE_METADATA_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+
+    /// Whether `confidence.recognition` was measured by the backend rather than filled in as a
+    /// placeholder by [`Self::mark_recognition_confidence_unavailable`].
+    #[cfg(any(feature = "heuristics", feature = "ocr", feature = "ocr-pipeline"))]
+    pub(crate) fn has_recognition_confidence(&self) -> bool {
+        self.backend_metadata
+            .get(RECOGNITION_CONFIDENCE_UNAVAILABLE_METADATA_KEY)
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    }
 }
 
 fn default_page_number() -> u32 {
     1
 }
 
-#[cfg(feature = "ocr")]
+#[cfg(any(feature = "ocr", feature = "ocr-wasm"))]
 impl OcrElement {
     /// Create a new OCR element with minimal required fields.
     pub(crate) fn new(text: impl Into<String>, geometry: OcrBoundingGeometry, confidence: OcrConfidence) -> Self {
@@ -443,7 +468,9 @@ pub struct OcrElementConfig {
 
     /// Minimum recognition confidence threshold (0.0-1.0).
     ///
-    /// Elements with confidence below this threshold will be filtered out.
+    /// Elements with confidence below this threshold will be filtered out. Elements marked
+    /// `recognition_confidence_unavailable` in `backend_metadata` are kept, since their
+    /// confidence is unknown rather than low.
     #[serde(default)]
     pub min_confidence: f64,
 
@@ -465,7 +492,9 @@ impl OcrElementConfig {
         let minimum_rank = element_level_rank(self.min_level);
         let mut selected = elements
             .iter()
-            .filter(|element| element.confidence.recognition >= self.min_confidence)
+            .filter(|element| {
+                !element.has_recognition_confidence() || element.confidence.recognition >= self.min_confidence
+            })
             .filter(|element| element_level_rank(element.level) >= minimum_rank)
             .cloned()
             .collect::<Vec<_>>();
@@ -498,8 +527,8 @@ impl OcrElementConfig {
     }
 }
 
-#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
-fn element_level_rank(level: OcrElementLevel) -> u8 {
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "heuristics"))]
+pub(crate) fn element_level_rank(level: OcrElementLevel) -> u8 {
     match level {
         OcrElementLevel::Word => 0,
         OcrElementLevel::Line => 1,
@@ -758,6 +787,28 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].parent_id, None);
         assert_eq!(selected[0].element_id(), None);
+    }
+
+    /// xberg#3968: an unknown confidence is not a low one, so `min_confidence` must keep VLM text.
+    #[test]
+    fn should_keep_elements_without_recognition_confidence_above_min_confidence() {
+        let mut unmeasured = positioned_element("vlm text", OcrElementLevel::Block, 0, 0, 0, 0);
+        unmeasured.confidence.recognition = 0.0;
+        unmeasured.mark_recognition_confidence_unavailable();
+        let mut low = positioned_element("noise", OcrElementLevel::Word, 0, 0, 10, 5);
+        low.confidence.recognition = 0.2;
+        let config = OcrElementConfig {
+            include_elements: true,
+            min_level: OcrElementLevel::Word,
+            min_confidence: 0.5,
+            build_hierarchy: false,
+        };
+
+        let selected = config.select_elements(&[unmeasured, low]);
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].text, "vlm text");
+        assert!(!selected[0].has_recognition_confidence());
     }
 
     #[test]

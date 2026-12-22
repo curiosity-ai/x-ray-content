@@ -34,7 +34,7 @@
 //!
 //! register_tokenizer_backend(Arc::new(MyTokenizer))?;
 //! // ChunkSizing::Tokenizer { model: "my-tokenizer".into(), cache_dir: None }
-//! // now resolves to this backend, and `max_characters` becomes its token budget.
+//! // now resolves to this backend, and `max_size` becomes its token budget.
 //! # xberg::plugins::unregister_tokenizer_backend("my-tokenizer")?;
 //! # Ok::<(), xberg::XbergError>(())
 //! ```
@@ -74,9 +74,11 @@ use std::sync::Arc;
 /// - `count_tokens` must return a non-zero count for non-empty text. The
 ///   registry probes this once at registration and rejects backends that
 ///   report zero — a zero count would make every span appear to fit any
-///   budget. At runtime, a zero count for non-empty text is not trusted:
-///   the chunker substitutes the character count and logs the substitution.
-///   (An implementation may still return 0 for the empty string.)
+///   budget. At runtime, a zero count for non-empty text is a failure: the
+///   chunker sizes the whole document by characters, leaves `token_count`
+///   unset on its chunks and adds a `chunking` processing warning.
+///   (An implementation may still return 0 for the empty string, and for
+///   whitespace-only text.)
 /// - `count_tokens` must not panic; return a best-effort count for text the
 ///   tokenizer can't fully process.
 /// - Counting should be deterministic for a given input — the splitter may
@@ -84,6 +86,13 @@ use std::sync::Arc;
 pub trait TokenizerBackend: Plugin {
     /// Count the tokens in `text` according to this backend's tokenizer.
     fn count_tokens(&self, text: &str) -> usize;
+
+    /// Count tokens for the registration probe while preserving backend failures.
+    ///
+    /// Existing infallible implementations use `count_tokens` by default.
+    fn try_count_tokens(&self, text: &str) -> Result<usize> {
+        Ok(self.count_tokens(text))
+    }
 }
 
 /// Register a tokenizer backend with the global registry.
@@ -98,6 +107,7 @@ pub trait TokenizerBackend: Plugin {
 /// - [`crate::XbergError::Validation`] if the name is empty, contains
 ///   whitespace, or the backend reports zero tokens for non-empty text.
 /// - [`crate::XbergError::Plugin`] if a backend with that name is already registered.
+/// - A plugin error retaining the cause if the token-count probe fails.
 /// - Any error from the backend's `initialize()` method.
 #[cfg_attr(alef, alef(skip))]
 pub fn register_tokenizer_backend(backend: Arc<dyn TokenizerBackend>) -> Result<()> {

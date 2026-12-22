@@ -209,6 +209,26 @@ const VALID_LANGUAGE_CODES: &[&str] = &[
     "chs",
 ];
 
+/// Canonical set of Tesseract-supported ISO 639-3 traineddata language codes.
+///
+/// This is the single source of truth for which codes Tesseract can OCR with. It lives here,
+/// feature-independent, rather than in `ocr::validation` (which is gated behind `feature = "ocr"`
+/// and would otherwise not exist for a build that compiles `OcrConfig` without the `ocr` feature).
+/// `ocr::validation::TESSERACT_SUPPORTED_LANGUAGE_CODES` builds its lookup set from this exact
+/// array instead of maintaining a second hardcoded copy — two independently maintained allowlists
+/// silently drifted apart before (GH#1621: `fao` was Tesseract-supported but missing here), and a
+/// single array that both call sites read from makes that drift impossible. ~keep
+pub(crate) const TESSERACT_LANGUAGE_CODES: &[&str] = &[
+    "afr", "amh", "ara", "asm", "aze", "aze_cyrl", "bel", "ben", "bod", "bos", "bre", "bul", "cat", "ceb", "ces",
+    "chi_sim", "chi_tra", "chr", "cos", "cym", "dan", "deu", "div", "dzo", "ell", "eng", "enm", "epo", "equ", "est",
+    "eus", "fao", "fas", "fil", "fin", "fra", "frk", "frm", "fry", "gla", "gle", "glg", "grc", "guj", "hat", "heb",
+    "hin", "hrv", "hun", "hye", "iku", "ind", "isl", "ita", "ita_old", "jav", "jpn", "kan", "kat", "kat_old", "kaz",
+    "khm", "kir", "kmr", "kor", "lao", "lat", "lav", "lit", "ltz", "mal", "mar", "mkd", "mlt", "mon", "mri", "msa",
+    "mya", "nep", "nld", "nor", "oci", "ori", "osd", "pan", "pol", "por", "pus", "que", "ron", "rus", "san", "sin",
+    "slk", "slv", "snd", "spa", "spa_old", "sqi", "srp", "srp_latn", "sun", "swa", "swe", "syr", "tam", "tat", "tel",
+    "tgk", "tha", "tir", "ton", "tur", "uig", "ukr", "urd", "uzb", "uzb_cyrl", "vie", "yid", "yor",
+];
+
 /// Valid tesseract PSM (Page Segmentation Mode) values.
 ///
 /// 0 is deliberately absent. Tesseract's PSM 0 is `PSM_OSD_ONLY` -- orientation and script
@@ -218,6 +238,9 @@ const VALID_TESSERACT_PSM: &[i32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
 
 /// Valid tesseract OEM (OCR Engine Mode) values.
 const VALID_TESSERACT_OEM: &[i32] = &[0, 1, 2, 3];
+
+/// Valid tesseract `thresholding_method` values: 0 = Otsu, 1 = LeptonicaOtsu, 2 = Sauvola.
+const VALID_TESSERACT_THRESHOLDING_METHOD: &[i32] = &[0, 1, 2];
 
 /// Valid output formats for document extraction.
 /// Supports plain text, markdown, djot, HTML, JSON, and structured output formats.
@@ -395,7 +418,11 @@ pub(crate) fn validate_language_code(code: &str) -> Result<()> {
         return Ok(());
     }
 
-    if VALID_LANGUAGE_CODES.contains(&code_lower.as_str()) || VALID_LANGUAGE_CODES.contains(&code_normalized.as_str()) {
+    if VALID_LANGUAGE_CODES.contains(&code_lower.as_str())
+        || VALID_LANGUAGE_CODES.contains(&code_normalized.as_str())
+        || TESSERACT_LANGUAGE_CODES.contains(&code_lower.as_str())
+        || TESSERACT_LANGUAGE_CODES.contains(&code_normalized.as_str())
+    {
         return Ok(());
     }
 
@@ -481,6 +508,43 @@ pub(crate) fn validate_tesseract_oem(oem: i32) -> Result<()> {
                 "Invalid tesseract OEM value '{}'. Valid range is 0-3. \
                  0=Legacy, 1=LSTM, 2=Legacy+LSTM, 3=Default",
                 oem
+            ),
+            source: None,
+        })
+    }
+}
+
+/// Validate a tesseract `thresholding_method` value.
+///
+/// # Arguments
+///
+/// * `thresholding_method` - The thresholding method to validate (0-2)
+///
+/// # Returns
+///
+/// `Ok(())` if the value is valid, or a `ValidationError` with details about valid options.
+///
+/// # Examples
+///
+/// Not run as a doctest: `pub(crate)`, so it is unreachable from a downstream crate.
+///
+/// ```ignore
+/// use xberg::core::config_validation::validate_tesseract_thresholding_method;
+///
+/// assert!(validate_tesseract_thresholding_method(0).is_ok());  // Otsu
+/// assert!(validate_tesseract_thresholding_method(1).is_ok());  // LeptonicaOtsu
+/// assert!(validate_tesseract_thresholding_method(2).is_ok());  // Sauvola
+/// assert!(validate_tesseract_thresholding_method(3).is_err()); // Out of range
+/// ```
+pub(crate) fn validate_tesseract_thresholding_method(thresholding_method: i32) -> Result<()> {
+    if VALID_TESSERACT_THRESHOLDING_METHOD.contains(&thresholding_method) {
+        Ok(())
+    } else {
+        Err(XbergError::Validation {
+            message: format!(
+                "Invalid tesseract thresholding_method value '{}'. Valid range is 0-2. \
+                 0=Otsu, 1=LeptonicaOtsu, 2=Sauvola",
+                thresholding_method
             ),
             source: None,
         })
@@ -610,12 +674,12 @@ pub(crate) fn validate_dpi(dpi: i32) -> Result<()> {
 
 /// Validate chunk size parameters.
 ///
-/// Checks that max_chars > 0 and max_overlap < max_chars.
+/// Checks that max_size > 0 and overlap < max_size.
 ///
 /// # Arguments
 ///
-/// * `max_chars` - The maximum characters per chunk
-/// * `max_overlap` - The maximum overlap between chunks
+/// * `max_size` - The maximum size per chunk
+/// * `overlap` - The maximum overlap between chunks
 ///
 /// # Returns
 ///
@@ -628,23 +692,20 @@ pub(crate) fn validate_dpi(dpi: i32) -> Result<()> {
 ///
 /// assert!(validate_chunking_params(1000, 200).is_ok());
 /// assert!(validate_chunking_params(500, 50).is_ok());
-/// assert!(validate_chunking_params(0, 100).is_err()); // max_chars must be > 0
-/// assert!(validate_chunking_params(100, 150).is_err()); // overlap >= max_chars
+/// assert!(validate_chunking_params(0, 100).is_err()); // max_size must be > 0
+/// assert!(validate_chunking_params(100, 150).is_err()); // overlap >= max_size
 /// ```
-pub(crate) fn validate_chunking_params(max_chars: usize, max_overlap: usize) -> Result<()> {
-    if max_chars == 0 {
+pub(crate) fn validate_chunking_params(max_size: usize, overlap: usize) -> Result<()> {
+    if max_size == 0 {
         return Err(XbergError::Validation {
-            message: "max_chars must be greater than 0".to_string(),
+            message: "max_size must be greater than 0".to_string(),
             source: None,
         });
     }
 
-    if max_overlap >= max_chars {
+    if overlap >= max_size {
         return Err(XbergError::Validation {
-            message: format!(
-                "max_overlap ({}) must be less than max_chars ({})",
-                max_overlap, max_chars
-            ),
+            message: format!("overlap ({}) must be less than max_size ({})", overlap, max_size),
             source: None,
         });
     }
@@ -719,7 +780,7 @@ pub(crate) fn validate_csv_delimiter(delimiter: &str) -> Result<()> {
     }
 }
 
-/// Whether enabling layout detection while `output_format` stays [`crate::OutputFormat::Plain`]
+/// Whether enabling layout detection while `output_format` is [`crate::OutputFormat::Plain`]
 /// wastes the layout pass.
 ///
 /// Layout detection exists to feed the structured-reconstruction pipeline that turns
@@ -730,9 +791,9 @@ pub(crate) fn validate_csv_delimiter(delimiter: &str) -> Result<()> {
 /// structured, never plain."
 ///
 /// This is a pure predicate meant to back a *warning*, not a validation error and not a
-/// coercion: `Plain` stays the default output format and layout stays off by default, so a
-/// caller combining both deliberately is still free to do so. Pass the fully resolved values
-/// (after every override has been applied), not raw CLI flags.
+/// coercion: layout stays off by default, so a caller combining both deliberately is still
+/// free to do so. Pass the fully resolved values (after every override has been applied), not
+/// raw CLI flags.
 ///
 /// # Arguments
 ///

@@ -227,10 +227,10 @@ Lightweight line-level text recognition using Microsoft's TrOCR model. **Trained
 
 **Variants:** Four model sizes are available:
 
-- `base-printed` (default) — Optimized for printed text, ~250 MB
-- `large-printed` — Higher accuracy, ~400 MB
-- `base-handwritten` — Trained on handwritten text
-- `large-handwritten` — Large variant for handwriting
+- `base-printed` (default) — Optimized for printed text, ~1.3 GB
+- `large-printed` — Higher accuracy, ~2.4 GB
+- `base-handwritten` — Trained on English handwritten lines, ~1.3 GB
+- `large-handwritten` — Large variant for handwriting, ~2.2 GB
 
 **Limitation:** TrOCR is designed for single lines of text, not full pages. Pair with a layout detector to crop regions before OCR.
 
@@ -382,7 +382,9 @@ Vision-language model combining SAM vision encoder, ViT/Qwen2, CLIP, and languag
 Language selection follows the configuration cascade (highest to lowest priority):
 
 1. **CLI flag:** `--ocr-language eng` or `--ocr-language eng+deu`
+
 2. **Inline JSON config:** `--config-json '{"ocr": {"language": ["eng", "deu"]}}'`
+
 3. **Config file:** `xberg.toml` or `xberg.yaml`:
 
    ```toml

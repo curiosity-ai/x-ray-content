@@ -6,7 +6,246 @@
 use std::borrow::Cow;
 
 use crate::types::document_structure::{AnnotationKind, ContentLayer, TextAnnotation};
-use crate::types::internal::{ElementKind, InternalDocument, InternalElement, RelationshipKind, RelationshipTarget};
+use crate::types::internal::{
+    ElementKind, InternalDocument, InternalElement, LIST_ITEM_SOURCE_LABEL_ATTRIBUTE, RelationshipKind,
+    RelationshipTarget, SOURCE_HEADING_LEVEL_ATTRIBUTE, STYLE_NAME_ATTRIBUTE, is_internal_only_attribute,
+};
+
+const MAX_INLINE_ANNOTATION_DEPTH: usize = 32;
+
+pub(crate) fn annotated_math<'a>(span: &'a str, kind: &AnnotationKind) -> Option<(&'a str, bool)> {
+    let display = kind.math_display()?;
+    if !display && span.starts_with("$$") {
+        return None;
+    }
+    let delimiter = if display { "$$" } else { "$" };
+    let literal = span.strip_prefix(delimiter)?.strip_suffix(delimiter)?;
+    if literal.is_empty() || literal.starts_with('$') {
+        return None;
+    }
+    if let Some(prefix) = literal.strip_suffix('$') {
+        let backslashes = prefix.bytes().rev().take_while(|byte| *byte == b'\\').count();
+        if backslashes.is_multiple_of(2) {
+            return None;
+        }
+    }
+    Some((literal, display))
+}
+
+/// Byte offset of the first `%` in a TeX line that starts a comment: one preceded by an even
+/// number of backslashes, since `\%` is a literal percent sign. Verbatim text such as
+/// `\verb|%|` is not understood: its `%` counts as a comment.
+pub(crate) fn tex_comment_start(line: &str) -> Option<usize> {
+    let mut backslashes = 0;
+    for (index, byte) in line.bytes().enumerate() {
+        if byte == b'%' && backslashes % 2 == 0 {
+            return Some(index);
+        }
+        backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
+    }
+    None
+}
+
+pub(crate) fn has_tex_comment(tex: &str) -> bool {
+    tex.lines().any(|line| tex_comment_start(line).is_some())
+}
+
+/// TeX on one line: a comment runs to the end of its line, so joining lines with a space would
+/// bring the next line into it. The comments, which render nothing, are dropped before the join.
+pub(crate) fn join_tex_lines(tex: &str) -> String {
+    tex.replace("\r\n", "\n")
+        .split(['\r', '\n'])
+        .map(|line| {
+            line.get(..tex_comment_start(line).unwrap_or(line.len()))
+                .unwrap_or(line)
+                .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The TeX of a math node that comrak read from the Markdown writer's output, on one line.
+///
+/// The writer escapes inline and one-line math as CommonMark text, since a GitHub-style reader
+/// applies those escapes before it looks for math, and comrak keeps the escapes in the literal.
+/// Display math between `$$` lines and code math are written as they are.
+#[cfg(any(feature = "office", feature = "pdf"))]
+pub(crate) fn math_node_tex(math: &comrak::nodes::NodeMath) -> String {
+    join_tex_lines(&math_node_literal(math))
+}
+
+#[cfg(any(feature = "office", feature = "pdf", feature = "redaction"))]
+pub(crate) fn math_node_literal(math: &comrak::nodes::NodeMath) -> Cow<'_, str> {
+    if markdown_math_is_unescaped(math) {
+        Cow::Borrowed(&math.literal)
+    } else {
+        Cow::Owned(unescape_markdown_text(&math.literal))
+    }
+}
+
+/// Code math and display math that the Markdown writer put between `$$` lines hold their TeX
+/// unescaped. The second starts with a line break, which no single-dollar literal does: comrak
+/// turns the line breaks of those into spaces.
+#[cfg(any(test, feature = "office", feature = "pdf", feature = "redaction"))]
+pub(crate) fn markdown_math_is_unescaped(math: &comrak::nodes::NodeMath) -> bool {
+    !math.dollar_math || math.literal.starts_with('\n')
+}
+
+/// Undo the CommonMark backslash escape (a backslash before an ASCII punctuation mark) and the
+/// decimal character references the writer uses, such as `&#42;`.
+#[cfg(any(test, feature = "office", feature = "pdf", feature = "redaction"))]
+pub(crate) fn unescape_markdown_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next_if(char::is_ascii_punctuation)
+        {
+            out.push(next);
+        } else if ch == '&'
+            && let Some(decoded) = numeric_reference(&mut chars)
+        {
+            out.push(decoded);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// The character of a decimal reference whose `&` the caller has read: `#42;` gives `*`. Reads
+/// nothing when the text is not a reference.
+#[cfg(any(test, feature = "office", feature = "pdf", feature = "redaction"))]
+fn numeric_reference(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let mut ahead = chars.clone();
+    (ahead.next()? == '#').then_some(())?;
+    let mut code = 0u32;
+    let mut digits = 0;
+    loop {
+        match ahead.next()? {
+            ';' if digits > 0 => break,
+            digit @ '0'..='9' if digits < 7 => {
+                code = code * 10 + digit.to_digit(10)?;
+                digits += 1;
+            }
+            _ => return None,
+        }
+    }
+    let decoded = char::from_u32(code)?;
+    *chars = ahead;
+    Some(decoded)
+}
+
+pub(crate) fn valid_math_annotation(text: &str, annotation: &TextAnnotation) -> bool {
+    text.get(annotation.start as usize..annotation.end as usize)
+        .and_then(|span| annotated_math(span, &annotation.kind))
+        .is_some()
+}
+
+pub(crate) fn sorted_inline_annotations<'a>(text: &str, annotations: &'a [TextAnnotation]) -> Vec<&'a TextAnnotation> {
+    let mut sorted: Vec<_> = annotations
+        .iter()
+        .filter(|annotation| annotation.kind.math_display().is_none() || valid_math_annotation(text, annotation))
+        .collect();
+    sorted.sort_by_key(|annotation| {
+        let priority = match &annotation.kind {
+            AnnotationKind::Link { .. } => 0,
+            kind if kind.math_display().is_some() => 2,
+            _ => 1,
+        };
+        (
+            annotation.start,
+            std::cmp::Reverse(annotation.end.saturating_sub(annotation.start)),
+            priority,
+        )
+    });
+    sorted
+}
+
+/// Kinds that add no inline markup of their own. Like the comrak bridge, an annotation
+/// nested inside one is dropped unless it is math.
+pub(crate) fn is_transparent_annotation(kind: &AnnotationKind) -> bool {
+    matches!(
+        kind,
+        AnnotationKind::Color { .. } | AnnotationKind::FontSize { .. } | AnnotationKind::Custom { .. }
+    ) && kind.math_display().is_none()
+}
+
+pub(crate) fn render_nested_annotated_text(
+    text: &str,
+    annotations: &[TextAnnotation],
+    atomic: &impl Fn(&str, &AnnotationKind) -> Option<String>,
+    wrap: &impl Fn(&str, &AnnotationKind) -> String,
+    plain: &impl Fn(&str) -> String,
+) -> String {
+    render_nested_annotations(text, annotations, atomic, wrap, plain, 0)
+}
+
+fn render_nested_annotations(
+    text: &str,
+    annotations: &[TextAnnotation],
+    atomic: &impl Fn(&str, &AnnotationKind) -> Option<String>,
+    wrap: &impl Fn(&str, &AnnotationKind) -> String,
+    plain: &impl Fn(&str) -> String,
+    depth: usize,
+) -> String {
+    // Same-range annotations consume no text as they nest; bound their recursion. ~keep
+    if depth >= MAX_INLINE_ANNOTATION_DEPTH {
+        tracing::warn!(
+            depth_limit = MAX_INLINE_ANNOTATION_DEPTH,
+            "inline annotation nesting limit reached"
+        );
+        return plain(text);
+    }
+    let sorted = sorted_inline_annotations(text, annotations);
+    let mut output = String::new();
+    let mut position = 0;
+    for (index, annotation) in sorted.iter().enumerate() {
+        let start = text.ceil_char_boundary((annotation.start as usize).min(text.len()));
+        let end = text.floor_char_boundary((annotation.end as usize).min(text.len()));
+        if start < position || start >= end {
+            continue;
+        }
+        output.push_str(&plain(&text[position..start]));
+        let span = &text[start..end];
+        if let Some(rendered) = atomic(span, &annotation.kind) {
+            output.push_str(&rendered);
+        } else {
+            let mut inner = contained_annotations(text, &sorted[index + 1..], start, end);
+            let rendered = if is_transparent_annotation(&annotation.kind) {
+                if inner.iter().any(|annotation| valid_math_annotation(span, annotation)) {
+                    inner.retain(|annotation| !is_transparent_annotation(&annotation.kind));
+                    render_nested_annotations(span, &inner, atomic, wrap, plain, depth + 1)
+                } else {
+                    plain(span)
+                }
+            } else {
+                render_nested_annotations(span, &inner, atomic, wrap, plain, depth + 1)
+            };
+            output.push_str(&wrap(&rendered, &annotation.kind));
+        }
+        position = end;
+    }
+    output.push_str(&plain(&text[position..]));
+    output
+}
+
+fn contained_annotations(text: &str, annotations: &[&TextAnnotation], start: usize, end: usize) -> Vec<TextAnnotation> {
+    annotations
+        .iter()
+        .take_while(|annotation| (annotation.start as usize) < end)
+        .filter_map(|annotation| {
+            let inner_start = text.ceil_char_boundary((annotation.start as usize).min(text.len()));
+            let inner_end = text.floor_char_boundary((annotation.end as usize).min(text.len()));
+            (inner_start >= start && inner_end <= end && inner_start < inner_end).then(|| TextAnnotation {
+                start: (inner_start - start) as u32,
+                end: (inner_end - start) as u32,
+                kind: annotation.kind.clone(),
+            })
+        })
+        .collect()
+}
 
 /// Kind of container on the nesting stack.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +344,7 @@ pub(crate) fn render_annotated_text(
     render_annotated_text_with_plain(text, annotations, emit, |s| s.to_string())
 }
 
+#[cfg(any(feature = "html", test))]
 pub(crate) fn render_annotated_text_with_plain(
     text: &str,
     annotations: &[TextAnnotation],
@@ -156,7 +396,10 @@ pub(crate) fn render_annotated_text_with_plain(
 #[derive(Debug)]
 pub(crate) struct FootnoteEntry {
     pub(crate) text: String,
+    pub(crate) annotations: Vec<TextAnnotation>,
     pub(crate) number: u32,
+    /// Index of the definition element in `doc.elements`, when it has one.
+    pub(crate) element_index: Option<usize>,
 }
 
 /// Pre-scans elements and relationships to build a sequential footnote numbering.
@@ -166,50 +409,68 @@ pub(crate) struct FootnoteCollector {
     ref_numbers: ahash::AHashMap<u32, u32>,
     /// Ordered definitions.
     definitions: Vec<FootnoteEntry>,
+    /// Map from the anchor of a definition that a reference points at -> the number that
+    /// reference carries; an unreferenced definition has none.
+    anchor_numbers: ahash::AHashMap<String, u32>,
+}
+
+/// Maps each `FootnoteDefinition` element's anchor to its `(element index, text)`.
+/// Split out of [`FootnoteCollector::new`] purely to shorten that constructor.
+fn build_footnote_def_by_anchor(doc: &InternalDocument) -> ahash::AHashMap<String, (u32, String)> {
+    let mut def_by_anchor: ahash::AHashMap<String, (u32, String)> = ahash::AHashMap::new();
+    for (i, elem) in doc.elements.iter().enumerate() {
+        if elem.kind == ElementKind::FootnoteDefinition
+            && let Some(ref anchor) = elem.anchor
+        {
+            def_by_anchor.insert(anchor.clone(), (i as u32, elem.text.clone()));
+        }
+    }
+    def_by_anchor
+}
+
+/// Maps each `FootnoteRef` element index to the anchor of the definition it points at,
+/// first from `doc.relationships`, then falling back to a `FootnoteRef` element's own
+/// anchor or text for refs no relationship covers. Split out of
+/// [`FootnoteCollector::new`] purely to shorten that constructor.
+fn build_footnote_ref_to_def_anchor(doc: &InternalDocument) -> ahash::AHashMap<u32, String> {
+    let mut ref_to_def_anchor: ahash::AHashMap<u32, String> = ahash::AHashMap::new();
+    for rel in &doc.relationships {
+        if rel.kind == RelationshipKind::FootnoteReference {
+            match &rel.target {
+                RelationshipTarget::Key(key) => {
+                    ref_to_def_anchor.insert(rel.source, key.clone());
+                }
+                RelationshipTarget::Index(idx) => {
+                    if let Some(elem) = doc.elements.get(*idx as usize)
+                        && let Some(ref anchor) = elem.anchor
+                    {
+                        ref_to_def_anchor.insert(rel.source, anchor.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    for (i, elem) in doc.elements.iter().enumerate() {
+        if elem.kind == ElementKind::FootnoteRef {
+            let idx = i as u32;
+            if !ref_to_def_anchor.contains_key(&idx) {
+                if let Some(ref anchor) = elem.anchor {
+                    ref_to_def_anchor.insert(idx, anchor.clone());
+                } else if !elem.text.is_empty() {
+                    ref_to_def_anchor.insert(idx, elem.text.clone());
+                }
+            }
+        }
+    }
+    ref_to_def_anchor
 }
 
 impl FootnoteCollector {
     /// Scan the document and build footnote mappings.
     pub(crate) fn new(doc: &InternalDocument) -> Self {
-        let mut def_by_anchor: ahash::AHashMap<String, (u32, String)> = ahash::AHashMap::new();
-        for (i, elem) in doc.elements.iter().enumerate() {
-            if elem.kind == ElementKind::FootnoteDefinition
-                && let Some(ref anchor) = elem.anchor
-            {
-                def_by_anchor.insert(anchor.clone(), (i as u32, elem.text.clone()));
-            }
-        }
-
-        let mut ref_to_def_anchor: ahash::AHashMap<u32, String> = ahash::AHashMap::new();
-        for rel in &doc.relationships {
-            if rel.kind == RelationshipKind::FootnoteReference {
-                match &rel.target {
-                    RelationshipTarget::Key(key) => {
-                        ref_to_def_anchor.insert(rel.source, key.clone());
-                    }
-                    RelationshipTarget::Index(idx) => {
-                        if let Some(elem) = doc.elements.get(*idx as usize)
-                            && let Some(ref anchor) = elem.anchor
-                        {
-                            ref_to_def_anchor.insert(rel.source, anchor.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        for (i, elem) in doc.elements.iter().enumerate() {
-            if elem.kind == ElementKind::FootnoteRef {
-                let idx = i as u32;
-                if !ref_to_def_anchor.contains_key(&idx) {
-                    if let Some(ref anchor) = elem.anchor {
-                        ref_to_def_anchor.insert(idx, anchor.clone());
-                    } else if !elem.text.is_empty() {
-                        ref_to_def_anchor.insert(idx, elem.text.clone());
-                    }
-                }
-            }
-        }
+        let def_by_anchor = build_footnote_def_by_anchor(doc);
+        let ref_to_def_anchor = build_footnote_ref_to_def_anchor(doc);
 
         let mut ref_numbers: ahash::AHashMap<u32, u32> = ahash::AHashMap::new();
         let mut anchor_to_number: ahash::AHashMap<String, u32> = ahash::AHashMap::new();
@@ -224,7 +485,18 @@ impl FootnoteCollector {
                         let n = next_number;
                         next_number += 1;
                         let text = def_by_anchor.get(anchor).map(|(_, t)| t.clone()).unwrap_or_default();
-                        definitions.push(FootnoteEntry { text, number: n });
+                        let annotations = def_by_anchor
+                            .get(anchor)
+                            .and_then(|(index, _)| doc.elements.get(*index as usize))
+                            .map(|element| element.annotations.clone())
+                            .unwrap_or_default();
+                        let element_index = def_by_anchor.get(anchor).map(|(index, _)| *index as usize);
+                        definitions.push(FootnoteEntry {
+                            text,
+                            annotations,
+                            number: n,
+                            element_index,
+                        });
                         n
                     });
                     ref_numbers.insert(idx, number);
@@ -232,12 +504,14 @@ impl FootnoteCollector {
             }
         }
 
+        let referenced_numbers = anchor_to_number.clone();
+
         // A definition that no reference points at is still authored content.
         // `definitions` was previously populated only from inside the FootnoteRef
         // loop above, so an unreferenced definition never reached any renderer and
         // was silently lost. Append the orphans after the referenced ones, in
         // document order, continuing the same numbering. See #68.
-        for elem in &doc.elements {
+        for (element_index, elem) in doc.elements.iter().enumerate() {
             if elem.kind != ElementKind::FootnoteDefinition {
                 continue;
             }
@@ -252,14 +526,22 @@ impl FootnoteCollector {
             anchor_to_number.insert(anchor.clone(), number);
             definitions.push(FootnoteEntry {
                 text: elem.text.clone(),
+                annotations: elem.annotations.clone(),
                 number,
+                element_index: Some(element_index),
             });
         }
 
         Self {
             ref_numbers,
             definitions,
+            anchor_numbers: referenced_numbers,
         }
+    }
+
+    /// Get the footnote number of the definition with this anchor.
+    pub(crate) fn anchor_number(&self, anchor: &str) -> Option<u32> {
+        self.anchor_numbers.get(anchor).copied()
     }
 
     /// Get the footnote number for a FootnoteRef element at the given index.
@@ -299,25 +581,83 @@ pub(crate) fn render_table_markdown(cells: &[Vec<String>]) -> String {
 /// the buffer from a capacity estimate use this to skip the intermediate
 /// allocation.
 pub(crate) fn render_table_markdown_into(out: &mut String, cells: &[Vec<String>]) {
-    if cells.is_empty() {
-        return;
+    render_table_markdown_rows(out, cells, true);
+}
+
+/// Byte length of what [`render_table_markdown`] returns, counted without building it: for a caller
+/// that only charges the size against a budget.
+#[cfg(any(feature = "sqlite", test))]
+pub(crate) fn table_markdown_len(cells: &[Vec<String>]) -> usize {
+    let num_cols = cells.iter().map(|row| row.len()).max().unwrap_or(0);
+    if num_cols == 0 {
+        return 0;
     }
-    let num_cols = cells.iter().map(|r| r.len()).max().unwrap_or(0);
+    // `|` and `\n` frame each row; every column adds ` ` + cell + ` |`. The separator row is `|` + ` --- |` per column.
+    let framing = 2 + 3 * num_cols;
+    let separator = 2 + 6 * num_cols;
+    let rows: usize = cells
+        .iter()
+        .map(|row| framing + row.iter().map(|cell| escaped_cell_len(cell)).sum::<usize>())
+        .sum();
+    rows + separator
+}
+
+/// Byte length of `content` after [`push_escaped_cell`].
+#[cfg(any(feature = "sqlite", test))]
+fn escaped_cell_len(content: &str) -> usize {
+    let bytes = content.as_bytes();
+    if memchr::memchr3(b'|', b'\n', b'\r', bytes).is_none() {
+        return bytes.len();
+    }
+    let mut len = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'|' => len += 2,
+            b'\r' => {
+                if bytes.get(index + 1) == Some(&b'\n') {
+                    index += 1;
+                }
+                len += CELL_LINE_BREAK.len();
+            }
+            b'\n' => len += CELL_LINE_BREAK.len(),
+            _ => len += 1,
+        }
+        index += 1;
+    }
+    len
+}
+
+pub(crate) fn render_cells_markdown(cells: &[Vec<String>], has_header: bool) -> String {
+    let mut out = String::new();
+    render_table_markdown_rows(&mut out, cells, has_header);
+    out
+}
+
+#[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
+pub(crate) fn render_headerless_table_markdown(cells: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    render_table_markdown_rows(&mut out, cells, false);
+    out
+}
+
+fn render_table_markdown_rows(out: &mut String, cells: &[Vec<String>], has_header: bool) {
+    let num_cols = cells.iter().map(|row| row.len()).max().unwrap_or(0);
     if num_cols == 0 {
         return;
     }
-
-    if let Some(header) = cells.first() {
-        push_table_row(out, header, num_cols);
-
-        out.push('|');
-        for _ in 0..num_cols {
-            out.push_str(" --- |");
-        }
-        out.push('\n');
+    let (header, body) = if has_header {
+        (cells[0].as_slice(), &cells[1..])
+    } else {
+        (&[][..], cells)
+    };
+    push_table_row(out, header, num_cols);
+    out.push('|');
+    for _ in 0..num_cols {
+        out.push_str(" --- |");
     }
-
-    for row in cells.iter().skip(1) {
+    out.push('\n');
+    for row in body {
         push_table_row(out, row, num_cols);
     }
 }
@@ -336,12 +676,12 @@ fn push_table_row(out: &mut String, row: &[String], num_cols: usize) {
 
 /// Stand-in for a line break inside a table cell. A raw newline ends the table
 /// row, splitting one cell's content across two rows (xberg-io/xberg#163).
-const CELL_LINE_BREAK: &str = "<br>";
+pub(crate) const CELL_LINE_BREAK: &str = "<br>";
 
 /// Push `content` into `out`, escaping every character that would let a cell
 /// break out of its row. Avoids allocation when there is nothing to escape (the
 /// common case for table cell content).
-fn push_escaped_cell(out: &mut String, content: &str) {
+pub(crate) fn push_escaped_cell(out: &mut String, content: &str) {
     if memchr::memchr3(b'|', b'\n', b'\r', content.as_bytes()).is_none() {
         out.push_str(content);
         return;
@@ -377,9 +717,91 @@ pub(crate) fn render_table_plain(cells: &[Vec<String>]) -> String {
     out
 }
 
-/// Render a table as djot pipe table (same syntax as GFM).
+/// Render a table as djot pipe table (same syntax as GFM), except that Djot has no line break
+/// inside a pipe-table cell and `<br>` would print literally: a cell's line break becomes a space.
 pub(crate) fn render_table_djot(cells: &[Vec<String>]) -> String {
-    render_table_markdown(cells)
+    let flat = |cell: &String| cell.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    render_table_markdown(
+        &cells
+            .iter()
+            .map(|row| row.iter().map(flat).collect())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Whether an XML/SVG attribute value reads as prose rather than markup, geometry, an identifier or a
+/// style value: at least two alphabetic words, no code or punctuation characters, and no more numeric
+/// tokens than words. The rule is format-agnostic: it inspects only the value, never the element or
+/// attribute name, so it can be shared by every structured text renderer.
+pub(crate) fn is_readable_xml_attribute_value(value: &str) -> bool {
+    let mut words = 0usize;
+    let mut numbers = 0usize;
+    for token in value.split_whitespace() {
+        if token.chars().all(char::is_alphabetic) {
+            words += 1;
+        } else if token.chars().all(char::is_numeric) {
+            numbers += 1;
+        } else {
+            return false;
+        }
+    }
+    words >= 2 && numbers <= words
+}
+
+/// The readable prose values among an element's attributes, in attribute-key order with duplicate
+/// values removed. Shared by Markdown, HTML, Djot, JSON and DocTags so they keep the same selection.
+pub(crate) fn readable_xml_attribute_values(attributes: Option<&ahash::AHashMap<String, String>>) -> Vec<String> {
+    let Some(attributes) = attributes else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(&str, &str)> = attributes
+        .iter()
+        .filter(|(key, value)| {
+            let key = key.as_str();
+            !key.starts_with("xmlns")
+                && !is_internal_only_attribute(key)
+                && !matches!(
+                    key,
+                    STYLE_NAME_ATTRIBUTE | LIST_ITEM_SOURCE_LABEL_ATTRIBUTE | SOURCE_HEADING_LEVEL_ATTRIBUTE
+                )
+                && !value.trim().is_empty()
+        })
+        .map(|(key, value)| (key.as_str(), value.trim()))
+        .collect();
+    entries.sort_by_key(|(key, _)| *key);
+    let mut values = Vec::new();
+    for (_, value) in entries {
+        if is_readable_xml_attribute_value(value) {
+            let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !values.contains(&normalized) {
+                values.push(normalized);
+            }
+        }
+    }
+    values
+}
+
+/// The text a structured renderer writes for a heading, including readable XML/SVG attribute values.
+pub(crate) fn heading_text_with_readable_xml_attributes<'a>(
+    source_format: &str,
+    elem: &'a InternalElement,
+) -> Cow<'a, str> {
+    let text = elem.text_with_source_label();
+    if source_format != "xml" {
+        return text;
+    }
+    let values = readable_xml_attribute_values(elem.attributes.as_ref());
+    if values.is_empty() {
+        return text;
+    }
+    let mut combined = text.into_owned();
+    for value in values {
+        if !combined.is_empty() && !combined.ends_with(' ') {
+            combined.push(' ');
+        }
+        combined.push_str(&value);
+    }
+    Cow::Owned(combined)
 }
 
 /// Normalize inline text for consistent output across renderers.
@@ -480,6 +902,33 @@ pub(crate) fn handle_container_end(kind: &ElementKind, state: &mut RenderState) 
 /// Check if an element should be rendered in the body pass.
 pub(crate) fn is_body_element(elem: &InternalElement) -> bool {
     elem.layer == ContentLayer::Body
+        || (matches!(elem.layer, ContentLayer::Header | ContentLayer::Footer)
+            && elem
+                .attributes
+                .as_ref()
+                .and_then(|attributes| attributes.get(crate::types::internal::RETAINED_FURNITURE_RENDER_ATTRIBUTE))
+                .is_some_and(|value| value == "true"))
+}
+
+/// The OCR text of the picture that the image element `elem` shows, where there is text to add.
+///
+/// `None` for a picture with no OCR text, and for a picture whose text whole-page OCR
+/// replaced. Plain output and the plain content of a page both read it here, so the two
+/// cannot disagree about a picture. ~keep
+pub(crate) fn image_ocr_text<'a>(
+    doc: &'a InternalDocument,
+    elem: &InternalElement,
+    image_index: u32,
+) -> Option<&'a str> {
+    if !elem.should_render_image_ocr() {
+        return None;
+    }
+    doc.images
+        .get(image_index as usize)?
+        .ocr_result
+        .as_ref()
+        .map(|result| result.content.as_str())
+        .filter(|content| !content.is_empty())
 }
 
 /// Check if an element is a container end marker.
@@ -568,6 +1017,11 @@ pub(crate) fn escape_html_text(input: &str) -> Cow<'_, str> {
         return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len() + 16);
+    push_html_text(&mut out, input);
+    Cow::Owned(out)
+}
+
+pub(crate) fn push_html_text(out: &mut String, input: &str) {
     for c in input.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -576,544 +1030,123 @@ pub(crate) fn escape_html_text(input: &str) -> Cow<'_, str> {
             _ => out.push(c),
         }
     }
-    Cow::Owned(out)
+}
+
+// ~keep Read only by the DOCX and PDF writers, which need `office` and `pdf`; a
+// hand-kept union-of-consumers `cfg` is what drifted and failed the 1.3.0 publish (GH#1951).
+/// The target of a link a reader can open outside the document, in the URL parser's
+/// percent-encoded form. Fragment and relative links have no such target, so a binary
+/// format keeps their text and drops the link.
+#[allow(dead_code)]
+pub(crate) fn external_link_target(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https" | "mailto" | "ftp").then(|| parsed.into())
+}
+
+mod link_url;
+pub(crate) use link_url::{safe_image_url, safe_link_url};
+
+#[cfg(test)]
+mod tests;
+
+/// The non-empty trimmed lines of a paragraph marked as leader rows, each of which a renderer
+/// that folds paragraph line breaks into spaces (Markdown, HTML, Djot) emits as its own
+/// paragraph. `None` when the paragraph is unmarked or carries annotations.
+pub(crate) fn marked_row_lines<'a>(
+    text: &'a str,
+    annotations: &[crate::types::document_structure::TextAnnotation],
+    attributes: Option<&ahash::AHashMap<String, String>>,
+) -> Option<impl Iterator<Item = &'a str>> {
+    if !annotations.is_empty() || !attributes?.contains_key(crate::types::internal::MARKDOWN_ROW_LINES_ATTRIBUTE) {
+        return None;
+    }
+    Some(text.lines().map(str::trim).filter(|line| !line.is_empty()))
+}
+
+const MAX_DECIMAL_ORDINAL_DIGITS: usize = 9;
+
+/// A source list label CommonMark and Djot can express with their own ordered
+/// decimal marker: a `N.` run of digits that no renumbering could corrupt. Any
+/// other label (lettered, roman, `(1)`, zero-padded) keeps its literal text on a
+/// bullet, because the renderers' ordered marker is an auto-incrementing
+/// decimal that cannot be made to show it.
+pub(crate) fn decimal_ordinal(label: &str) -> Option<usize> {
+    let digits = label.strip_suffix('.')?;
+    if digits.is_empty()
+        || digits.len() > MAX_DECIMAL_ORDINAL_DIGITS
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || digits.len() > 1 && digits.starts_with('0')
+    {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 #[cfg(test)]
-mod tests {
+mod retained_furniture_tests {
     use super::*;
-    use crate::types::document_structure::{AnnotationKind, TextAnnotation};
 
-    #[test]
-    fn test_finalize_output_trims_and_adds_newline() {
-        assert_eq!(finalize_output("Hello\n\n\n".to_string()), "Hello\n");
+    const RENDER_MARKER: &str = "xberg:internal:render-retained-furniture";
+
+    fn marked_element(text: &str, layer: ContentLayer) -> InternalElement {
+        let mut element = InternalElement::text(ElementKind::Paragraph, text, 0);
+        element.layer = layer;
+        element.attributes = Some(ahash::AHashMap::from([(RENDER_MARKER.to_owned(), "true".to_owned())]));
+        element
     }
 
     #[test]
-    fn test_finalize_output_empty_input() {
-        assert_eq!(finalize_output("".to_string()), "");
-    }
-
-    #[test]
-    fn test_finalize_output_whitespace_only() {
-        assert_eq!(finalize_output("   \n\n  ".to_string()), "");
-    }
-
-    #[test]
-    fn test_ensure_trailing_newline_adds_when_missing() {
-        let mut s = "hello".to_string();
-        ensure_trailing_newline(&mut s);
-        assert_eq!(s, "hello\n");
-    }
-
-    #[test]
-    fn test_ensure_trailing_newline_no_double() {
-        let mut s = "hello\n".to_string();
-        ensure_trailing_newline(&mut s);
-        assert_eq!(s, "hello\n");
-    }
-
-    #[test]
-    fn test_blockquote_prefix_depth_zero() {
-        let result = apply_blockquote_prefix("hello\n", 0);
-        assert_eq!(result.as_ref(), "hello\n");
-        assert!(matches!(result, Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn test_blockquote_prefix_depth_one() {
-        let result = apply_blockquote_prefix("hello\n", 1);
-        assert_eq!(result.as_ref(), "> hello\n");
-    }
-
-    #[test]
-    fn test_blockquote_prefix_depth_two() {
-        let result = apply_blockquote_prefix("hello\n", 2);
-        assert_eq!(result.as_ref(), "> > hello\n");
-    }
-
-    #[test]
-    fn test_blockquote_prefix_multiline() {
-        let result = apply_blockquote_prefix("line1\nline2\n", 1);
-        assert_eq!(result.as_ref(), "> line1\n> line2\n");
-    }
-
-    #[test]
-    fn test_parse_metadata_entries_basic() {
-        let entries = parse_metadata_entries("Author: Alice\nDate: 2024-01-01");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], ("Author", "Alice"));
-        assert_eq!(entries[1], ("Date", "2024-01-01"));
-    }
-
-    #[test]
-    fn test_parse_metadata_entries_empty() {
-        let entries = parse_metadata_entries("");
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_parse_metadata_entries_no_colon() {
-        let entries = parse_metadata_entries("no colon here");
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_parse_metadata_entries_empty_key() {
-        let entries = parse_metadata_entries(": value");
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_render_annotated_text_no_annotations() {
-        let result = render_annotated_text("Hello", &[], |span, _| span.to_string());
-        assert_eq!(result, "Hello");
-    }
-
-    #[test]
-    fn test_render_annotated_text_single_annotation() {
-        let ann = vec![TextAnnotation {
-            start: 0,
-            end: 5,
-            kind: AnnotationKind::Bold,
-        }];
-        let result = render_annotated_text("Hello world", &ann, |span, kind| match kind {
-            AnnotationKind::Bold => format!("[B:{}]", span),
-            _ => span.to_string(),
-        });
-        assert_eq!(result, "[B:Hello] world");
-    }
-
-    #[test]
-    fn test_render_annotated_text_multiple_non_overlapping() {
-        let ann = vec![
-            TextAnnotation {
-                start: 0,
-                end: 5,
-                kind: AnnotationKind::Bold,
-            },
-            TextAnnotation {
-                start: 6,
-                end: 11,
-                kind: AnnotationKind::Italic,
-            },
-        ];
-        let result = render_annotated_text("Hello world", &ann, |span, kind| match kind {
-            AnnotationKind::Bold => format!("[B:{}]", span),
-            AnnotationKind::Italic => format!("[I:{}]", span),
-            _ => span.to_string(),
-        });
-        assert_eq!(result, "[B:Hello] [I:world]");
-    }
-
-    #[test]
-    fn test_render_annotated_text_overlapping_skips_inner() {
-        let ann = vec![
-            TextAnnotation {
-                start: 0,
-                end: 11,
-                kind: AnnotationKind::Bold,
-            },
-            TextAnnotation {
-                start: 6,
-                end: 11,
-                kind: AnnotationKind::Italic,
-            },
-        ];
-        let result = render_annotated_text("Hello world", &ann, |span, kind| match kind {
-            AnnotationKind::Bold => format!("[B:{}]", span),
-            AnnotationKind::Italic => format!("[I:{}]", span),
-            _ => span.to_string(),
-        });
-        assert_eq!(result, "[B:Hello world]");
-    }
-
-    /// `TextAnnotation::start`/`end` are byte offsets that can be produced by any
-    /// extractor, not just the char-boundary-safe path in `pdf::structure::assembly`.
-    /// An annotation landing mid-codepoint made `&text[start..end]` panic with
-    /// "byte index 1 is not a char boundary".
-    ///
-    /// The span here is deliberately NON-EMPTY after clamping. An empty one
-    /// (`start: 1, end: 1`) proves nothing: the accompanying `start >= end` skip
-    /// discards it before any slicing happens, so that case still passes with the
-    /// boundary clamp removed. `é` occupies bytes `0..2`, so `start: 1` cuts inside
-    /// it while `end: 3` is a real boundary -- reaching the slice and panicking
-    /// unless `start` is rounded up to 2.
-    #[test]
-    fn render_annotated_text_clamps_mid_codepoint_offset_instead_of_panicking() {
-        let text = "éab";
-        let ann = vec![TextAnnotation {
-            start: 1,
-            end: 3,
-            kind: AnnotationKind::Bold,
-        }];
-        let result = render_annotated_text(text, &ann, |span, kind| match kind {
-            AnnotationKind::Bold => format!("[B:{}]", span),
-            _ => span.to_string(),
-        });
-        assert_eq!(
-            result, "é[B:a]b",
-            "start must round up to the char boundary at 2, bolding only the complete chars"
-        );
-    }
-
-    /// The empty-after-clamping case, kept separately so each guard has its own test:
-    /// `start: 1, end: 1` inside `é` collapses to nothing and must be dropped.
-    #[test]
-    fn render_annotated_text_drops_an_annotation_that_clamps_to_empty() {
-        let text = "é world";
-        let ann = vec![TextAnnotation {
-            start: 1,
-            end: 1,
-            kind: AnnotationKind::Bold,
-        }];
-        let result = render_annotated_text(text, &ann, |span, kind| match kind {
-            AnnotationKind::Bold => format!("[B:{}]", span),
-            _ => span.to_string(),
-        });
-        assert_eq!(result, text, "an annotation with no content must be dropped, not panic");
-    }
-
-    #[test]
-    fn test_render_state_blockquote_depth() {
-        let mut state = RenderState::default();
-        assert_eq!(state.blockquote_depth(), 0);
-        state.push_container(NestingKind::BlockQuote, 0);
-        assert_eq!(state.blockquote_depth(), 1);
-        state.push_container(NestingKind::BlockQuote, 1);
-        assert_eq!(state.blockquote_depth(), 2);
-        state.pop_container(&NestingKind::BlockQuote);
-        assert_eq!(state.blockquote_depth(), 1);
-    }
-
-    #[test]
-    fn test_render_state_list_depth() {
-        let mut state = RenderState::default();
-        assert_eq!(state.list_depth(), 0);
-        state.push_container(
-            NestingKind::List {
-                ordered: false,
-                item_count: 0,
-            },
-            0,
-        );
-        assert_eq!(state.list_depth(), 1);
-        state.push_container(
-            NestingKind::List {
-                ordered: true,
-                item_count: 0,
-            },
-            1,
-        );
-        assert_eq!(state.list_depth(), 2);
-    }
-
-    #[test]
-    fn test_render_state_next_list_number() {
-        let mut state = RenderState::default();
-        state.push_container(
-            NestingKind::List {
-                ordered: true,
-                item_count: 0,
-            },
-            0,
-        );
-        assert_eq!(state.next_list_number(), 1);
-        assert_eq!(state.next_list_number(), 2);
-        assert_eq!(state.next_list_number(), 3);
-    }
-
-    #[test]
-    fn test_render_table_markdown_basic() {
-        let cells = vec![
-            vec!["A".to_string(), "B".to_string()],
-            vec!["1".to_string(), "2".to_string()],
-        ];
-        let out = render_table_markdown(&cells);
-        assert!(out.contains("| A | B |"), "got: {}", out);
-        assert!(out.contains("| --- | --- |"), "got: {}", out);
-        assert!(out.contains("| 1 | 2 |"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_table_markdown_empty() {
-        let out = render_table_markdown(&[]);
-        assert_eq!(out, "");
-    }
-
-    #[test]
-    fn test_render_table_markdown_escapes_pipe() {
-        let cells = vec![vec!["A|B".to_string()], vec!["C|D".to_string()]];
-        let out = render_table_markdown(&cells);
-        assert!(out.contains("A\\|B"), "pipe should be escaped, got: {}", out);
-    }
-
-    /// xberg-io/xberg#221: the grid is sized from the widest row, not the header.
-    #[test]
-    fn should_size_the_grid_from_the_widest_row() {
-        let cells = vec![
-            vec!["A".to_string(), "B".to_string()],
-            vec!["1".to_string(), "2".to_string(), "3".to_string()],
-        ];
-        let out = render_table_markdown(&cells);
-        assert_eq!(out, "| A | B |  |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n");
-    }
-
-    /// xberg-io/xberg#163: a line break inside a cell must not end the row.
-    #[test]
-    fn should_replace_cell_line_breaks_with_a_break_tag() {
-        let cells = vec![
-            vec!["H".to_string()],
-            vec!["x\ny".to_string()],
-            vec!["p\r\nq".to_string()],
-        ];
-        let out = render_table_markdown(&cells);
-        assert_eq!(out, "| H |\n| --- |\n| x<br>y |\n| p<br>q |\n");
-        assert_eq!(out.lines().count(), 4, "embedded newlines must not add rows: {out}");
-    }
-
-    #[test]
-    fn test_render_table_plain_basic() {
-        let cells = vec![
-            vec!["A".to_string(), "B".to_string()],
-            vec!["1".to_string(), "2".to_string()],
-        ];
-        let out = render_table_plain(&cells);
-        assert!(out.contains("A B"), "got: {}", out);
-        assert!(out.contains("1 2"), "got: {}", out);
-    }
-
-    #[test]
-    fn test_render_table_plain_empty() {
-        let out = render_table_plain(&[]);
-        assert_eq!(out, "");
-    }
-
-    #[test]
-    fn test_footnote_collector_basic() {
-        use crate::types::internal_builder::InternalDocumentBuilder;
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_footnote_ref("1", "fn1", None);
-        let def = b.push_footnote_definition("Note text.", "fn1", None);
-        b.set_layer(def, ContentLayer::Footnote);
-        let doc = b.build();
-
-        let collector = FootnoteCollector::new(&doc);
-        assert_eq!(collector.ref_number(0), Some(1));
-        let defs = collector.definitions();
-        assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].text, "Note text.");
-        assert_eq!(defs[0].number, 1);
-    }
-
-    #[test]
-    fn test_footnote_collector_multiple() {
-        use crate::types::internal_builder::InternalDocumentBuilder;
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_footnote_ref("a", "fn1", None);
-        b.push_footnote_ref("b", "fn2", None);
-        let d1 = b.push_footnote_definition("First.", "fn1", None);
-        let d2 = b.push_footnote_definition("Second.", "fn2", None);
-        b.set_layer(d1, ContentLayer::Footnote);
-        b.set_layer(d2, ContentLayer::Footnote);
-        let doc = b.build();
-
-        let collector = FootnoteCollector::new(&doc);
-        assert_eq!(collector.ref_number(0), Some(1));
-        assert_eq!(collector.ref_number(1), Some(2));
-        let defs = collector.definitions();
-        assert_eq!(defs.len(), 2);
-        assert_eq!(defs[0].number, 1);
-        assert_eq!(defs[1].number, 2);
-    }
-
-    /// Regression for #68: a footnote definition that no `FootnoteRef` points at
-    /// is still authored content and must be emitted, numbered after the
-    /// referenced ones. Before the fix `definitions` was filled only from inside
-    /// the reference loop, so "Orphaned." never reached a renderer.
-    #[test]
-    fn footnote_collector_emits_unreferenced_definitions() {
-        use crate::types::internal_builder::InternalDocumentBuilder;
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_footnote_ref("a", "fn1", None);
-        let d1 = b.push_footnote_definition("Referenced.", "fn1", None);
-        let d2 = b.push_footnote_definition("Orphaned.", "fn2", None);
-        b.set_layer(d1, ContentLayer::Footnote);
-        b.set_layer(d2, ContentLayer::Footnote);
-        let doc = b.build();
-
-        let collector = FootnoteCollector::new(&doc);
-        assert_eq!(collector.ref_number(0), Some(1));
-        let defs = collector.definitions();
-        assert_eq!(defs.len(), 2, "the unreferenced definition must still be emitted");
-        assert_eq!(defs[0].text, "Referenced.");
-        assert_eq!(defs[0].number, 1);
-        assert_eq!(defs[1].text, "Orphaned.");
-        assert_eq!(defs[1].number, 2);
-    }
-
-    /// A document with footnote definitions but no references at all still emits
-    /// every definition, numbered from 1 in document order.
-    #[test]
-    fn footnote_collector_emits_definitions_when_no_references_exist() {
-        use crate::types::internal_builder::InternalDocumentBuilder;
-        let mut b = InternalDocumentBuilder::new("test");
-        let d1 = b.push_footnote_definition("First orphan.", "fn1", None);
-        let d2 = b.push_footnote_definition("Second orphan.", "fn2", None);
-        b.set_layer(d1, ContentLayer::Footnote);
-        b.set_layer(d2, ContentLayer::Footnote);
-        let doc = b.build();
-
-        let collector = FootnoteCollector::new(&doc);
-        let defs = collector.definitions();
-        assert_eq!(defs.len(), 2);
-        assert_eq!(defs[0].text, "First orphan.");
-        assert_eq!(defs[0].number, 1);
-        assert_eq!(defs[1].text, "Second orphan.");
-        assert_eq!(defs[1].number, 2);
-    }
-
-    /// Two definitions sharing one anchor must not be double-numbered by the
-    /// orphan tail pass.
-    #[test]
-    fn footnote_collector_does_not_duplicate_shared_anchor_definitions() {
-        use crate::types::internal_builder::InternalDocumentBuilder;
-        let mut b = InternalDocumentBuilder::new("test");
-        let d1 = b.push_footnote_definition("Only once.", "fn1", None);
-        let d2 = b.push_footnote_definition("Duplicate anchor.", "fn1", None);
-        b.set_layer(d1, ContentLayer::Footnote);
-        b.set_layer(d2, ContentLayer::Footnote);
-        let doc = b.build();
-
-        let collector = FootnoteCollector::new(&doc);
-        let defs = collector.definitions();
-        assert_eq!(defs.len(), 1, "a repeated anchor must be numbered once");
-        assert_eq!(defs[0].text, "Only once.");
-        assert_eq!(defs[0].number, 1);
-    }
-
-    #[test]
-    fn test_footnote_collector_no_footnotes() {
-        use crate::types::internal_builder::InternalDocumentBuilder;
-        let mut b = InternalDocumentBuilder::new("test");
-        b.push_paragraph("No footnotes here", vec![], None, None);
-        let doc = b.build();
-
-        let collector = FootnoteCollector::new(&doc);
-        assert!(collector.definitions().is_empty());
-        assert_eq!(collector.ref_number(0), None);
-    }
-
-    #[test]
-    fn test_normalize_inline_text_collapses_spaces() {
-        assert_eq!(normalize_inline_text("Hello   world"), "Hello world");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_newlines_to_spaces() {
-        assert_eq!(normalize_inline_text("Hello\nworld"), "Hello world");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_mixed_whitespace() {
-        assert_eq!(normalize_inline_text("Hello \n  world"), "Hello world");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_strips_control_chars() {
-        assert_eq!(normalize_inline_text("Hello\x02world"), "Helloworld");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_preserves_tabs() {
-        assert_eq!(normalize_inline_text("Hello\tworld"), "Hello\tworld");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_empty() {
-        assert_eq!(normalize_inline_text(""), "");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_no_change() {
-        let result = normalize_inline_text("Hello world");
-        assert!(matches!(result, Cow::Borrowed(_)), "should not allocate when unchanged");
-        assert_eq!(result, "Hello world");
-    }
-
-    #[test]
-    fn test_normalize_inline_text_collapses_spaces_allocates() {
-        let result = normalize_inline_text("Hello   world");
-        assert!(
-            matches!(result, Cow::Owned(_)),
-            "should allocate when spaces are collapsed"
-        );
-        assert_eq!(result, "Hello world");
-    }
-
-    #[test]
-    fn test_annotation_type_label_highlight() {
-        assert_eq!(
-            annotation_type_label(crate::types::annotations::PdfAnnotationType::Highlight),
-            "Highlight"
-        );
-    }
-
-    #[test]
-    fn test_annotation_type_label_previously_collapsed_variant() {
-        assert_eq!(
-            annotation_type_label(crate::types::annotations::PdfAnnotationType::Squiggly),
-            "Squiggly"
-        );
-        assert_eq!(
-            annotation_type_label(crate::types::annotations::PdfAnnotationType::FileAttachment),
-            "FileAttachment"
-        );
-    }
-
-    fn make_annotation(content: Option<&str>, marked_text: Option<&str>) -> crate::types::annotations::PdfAnnotation {
-        crate::types::annotations::PdfAnnotation {
-            annotation_type: crate::types::annotations::PdfAnnotationType::Highlight,
-            content: content.map(str::to_string),
-            page_number: 1,
-            bounding_box: None,
-            author: None,
-            modified: None,
-            color: None,
-            subject: None,
-            quad_points: None,
-            marked_text: marked_text.map(str::to_string),
+    fn should_only_render_explicitly_retained_header_and_footer_layers_gh2304() {
+        for layer in [ContentLayer::Header, ContentLayer::Footer, ContentLayer::Footnote] {
+            let mut plain = InternalElement::text(ElementKind::Paragraph, "Region", 0);
+            plain.layer = layer;
+            assert!(!is_body_element(&plain), "unmarked non-body regions stay excluded");
+            let mut marked = marked_element("Region", layer);
+            assert_eq!(is_body_element(&marked), layer != ContentLayer::Footnote);
+            marked
+                .attributes
+                .as_mut()
+                .unwrap()
+                .insert(RENDER_MARKER.to_owned(), "false".to_owned());
+            assert!(!is_body_element(&marked), "only an explicit true marker opts in");
         }
+        assert!(is_body_element(&InternalElement::text(
+            ElementKind::Paragraph,
+            "Body",
+            0
+        )));
     }
 
     #[test]
-    fn test_annotation_display_text_prefers_marked_text() {
-        let annotation = make_annotation(Some("a comment"), Some("the highlighted words"));
-        assert_eq!(annotation_display_text(&annotation), Some("the highlighted words"));
-    }
-
-    #[test]
-    fn test_annotation_display_text_falls_back_to_content() {
-        let annotation = make_annotation(Some("a comment"), None);
-        assert_eq!(annotation_display_text(&annotation), Some("a comment"));
-    }
-
-    #[test]
-    fn test_annotation_display_text_none_when_both_absent() {
-        let annotation = make_annotation(None, None);
-        assert_eq!(annotation_display_text(&annotation), None);
-    }
-
-    #[test]
-    fn test_escape_html_text_no_special_chars_returns_borrowed() {
-        let result = escape_html_text("plain text");
-        assert!(matches!(result, Cow::Borrowed(_)));
-        assert_eq!(result, "plain text");
-    }
-
-    #[test]
-    fn test_escape_html_text_escapes_ampersand_and_angle_brackets() {
-        let result = escape_html_text("a < b & c > d");
-        assert_eq!(result, "a &lt; b &amp; c &gt; d");
+    fn should_render_retained_furniture_without_leaking_private_markers_gh2304() {
+        let header = marked_element("Retained header", ContentLayer::Header);
+        let footer = marked_element("Retained footer", ContentLayer::Footer);
+        assert!(header.public_attributes().is_none());
+        assert!(footer.public_attributes().is_none());
+        let document = InternalDocument {
+            elements: vec![
+                header,
+                InternalElement::text(ElementKind::Paragraph, "Body", 0),
+                footer,
+                marked_element("Hidden footnote", ContentLayer::Footnote),
+            ],
+            ..Default::default()
+        };
+        let expected = "Retained header\n\nBody\n\nRetained footer";
+        assert_eq!(crate::rendering::render_plain(&document), expected);
+        assert_eq!(crate::rendering::render_markdown(&document).trim(), expected);
+        #[cfg(feature = "html")]
+        {
+            use crate::plugins::InternalRenderer;
+            let html = crate::rendering::html_styled::StyledHtmlRenderer::new(Default::default())
+                .unwrap()
+                .render(&document)
+                .unwrap();
+            for included in ["Retained header", "Body", "Retained footer"] {
+                assert!(html.contains(included));
+            }
+            assert!(!html.contains("Hidden footnote"));
+            assert!(!html.contains(RENDER_MARKER));
+        }
     }
 }

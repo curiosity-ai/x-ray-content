@@ -17,6 +17,10 @@ on:
         required: false
         type: boolean
         default: false
+      ref:
+        description: "Git ref to publish; defaults to the caller ref"
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
       tag:
@@ -50,11 +54,18 @@ jobs:
       # Required for cosign keyless signing (Sigstore OIDC token). ~keep
       id-token: write
     steps:
+      # The release publisher advances the tag to its checksum commit while Docker is still
+      # running, so a caller-provided tag must override the stale workflow-call SHA. ~keep
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || inputs.tag || github.event.client_payload.tag || github.ref }}
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      - name: Install mise
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install: "false"
+          config-ref: ${{ github.sha }}
 
       - name: Resolve version
         id: meta
@@ -90,10 +101,13 @@ jobs:
       - name: Validate release metadata
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: task version:check
+        run: mise run version:check
 
       - name: Setup Helm
-        uses: azure/setup-helm@v5
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          tools: helm
+          config-ref: ${{ github.sha }}
 
       - name: Install kubeconform
         run: |
@@ -118,6 +132,8 @@ jobs:
       - name: Publish chart
         uses: xberg-io/actions/publish-helm-chart@v1
         with:
+          # publish-helm-chart installs its own helm, at latest unless told; keep it on the mise.toml pin. ~keep
+          helm-version: v4.3.1
           chart-path: charts/xberg
           version: ${{ steps.meta.outputs.version }}
           registry: oci://ghcr.io/xberg-io/charts
@@ -127,8 +143,13 @@ jobs:
 
       - name: Install cosign
         if: steps.meta.outputs.dry_run != 'true'
-        uses: sigstore/cosign-installer@v3
+        # cosign-installer has no v4 major tag. v4 defaults to cosign 3, whose bundle-format signatures the Artifact Hub
+        # "Signed" label has not been verified against, so stay on cosign 2 (legacy .sig format). ~keep
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v2.6.5
 
+      # oras stays on its setup action: the toolchains baseline carries no oras tool. ~keep
       - name: Install oras
         if: steps.meta.outputs.dry_run != 'true'
         uses: oras-project/setup-oras@v2

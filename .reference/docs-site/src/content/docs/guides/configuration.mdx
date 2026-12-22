@@ -131,7 +131,7 @@ ocr:
 
 ### Automatic Discovery
 
-When no `--config` path is supplied, Xberg walks up from the current working directory looking for `xberg.toml` and uses the first match. If no project-local file is found, it falls back to a per-user global config at `xberg/xberg.{toml,yaml,yml,json}` in the platform config directory — `$XDG_CONFIG_HOME` (or `~/.config`) on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. In the project walk, YAML and JSON files are supported only when passed explicitly via `--config`. If nothing is found, defaults are used.
+When no `--config` path is supplied, Xberg walks up from the current working directory and probes `xberg.toml`, `xberg.yaml`, `xberg.yml`, then `xberg.json` in each directory. The nearest directory wins, with that format order breaking ties. If no project-local file is found, it applies the same order in the per-user `xberg` config directory — `$XDG_CONFIG_HOME` (or `~/.config`) on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. If nothing is found, defaults are used.
 
 <Tabs syncKey="lang">
 <TabItem label="Python">
@@ -189,6 +189,7 @@ Automatic discovery is a CLI and server feature. The Node binding has no discove
 | `XBERG_OCR_LANGUAGE` | OCR language (ISO 639 code, e.g. `eng`, `deu`) |
 | `XBERG_OCR_BACKEND` | OCR backend (`tesseract`, `paddle-ocr`, `sceptre`, `vlm`) |
 | `XBERG_DISABLE_OCR` | Disable OCR entirely (`true`/`false`) |
+| `XBERG_STRICT_PARSE` | Error instead of plain-text fallback on unparseable YAML/JSON/TOML/XML (`true`/`false`) |
 | `XBERG_CHUNKING_MAX_CHARS` | Maximum characters per chunk |
 | `XBERG_CHUNKING_MAX_OVERLAP` | Overlap between chunks |
 | `XBERG_CHUNKING_TOKENIZER` | HuggingFace tokenizer model ID for token-based sizing |
@@ -307,6 +308,34 @@ Use `ocr.language` for language selection; it overrides `backend_options.model.l
 builds. Android and iOS exclude the downloader; both model paths are required and must reference application-resolved
 bundle or asset files.
 
+### Text-Layer Page Image Policy
+
+On PDF pages that already carry a usable native text layer, image-heavy pages still have
+embedded images extracted and may run image OCR. Set `images.text_layer_image_policy` to skip or
+downscale embedded images on those pages while preserving scanned and image-only pages:
+
+```toml title="xberg.toml"
+[images]
+extract_images = true
+text_layer_image_policy = "downscale" # "extract" (default) | "skip" | "downscale"
+text_layer_max_image_dimension = 1024 # optional; falls back to max_image_dimension (default 4096)
+```
+
+- `extract` (default) preserves existing behavior for every page.
+- `skip` does not enumerate or decode embedded images on native-text pages, emits no placeholders
+  for them, and skips their image OCR.
+- `downscale` extracts embedded images on native-text pages resized to fit the configured bound;
+  images already within the bound pass through unchanged.
+
+A page whose native text layer is blank, only lost glyphs, ungraded, garbled, flagged as a scan,
+fabricated text or implausible text, or forced to OCR keeps existing extraction behavior so its
+images remain available to OCR. Missing scan-grading metadata fails closed to `extract`; the policy
+does not skip page rasters, layout detection or vision inputs.
+
+The new fields are appended to the Rust struct and generated record/struct layouts. In generated
+Python, PHP and WebAssembly positional constructors, `text_layer_image_policy` comes before the
+optional DPI arguments, so pass those optional arguments by keyword/named argument.
+
 ### Chunking for RAG
 
 <Tabs syncKey="lang">
@@ -349,7 +378,7 @@ bundle or asset files.
 
 ### Concurrency and Thread Limits
 
-`ConcurrencyConfig.max_threads` caps every internal thread pool at once: the global Rayon pool, ONNX Runtime intra-op threads, and the combined document/worker budget used by batch extraction.
+`ConcurrencyConfig.max_threads` caps every internal thread pool at once: the global Rayon pool, ONNX Runtime intra-op threads, and the combined document/worker budget used by batch extraction. All ONNX Runtime sessions in the process share one intra-op thread pool sized by `OrtSessionOptions::max_threads` when it is set, or by this thread budget otherwise; the first model load creates that pool, and a later change does not resize it (it logs a warning).
 
 **When `max_threads` is left unset, the effective budget is `min(detected_cpu_cores, 8)` — not "use all available cores".** This 8-core ceiling is a deliberate serverless/shared-tenant default, not an auto-scaling target. On a host with more than 8 cores, the extra cores go unused by default:
 
@@ -363,6 +392,14 @@ If none of the above applies and the host has more than 8 cores, a one-time `WAR
 max_threads = 32
 ```
 
+`ConcurrencyConfig.max_concurrent_ocr` limits concurrent Tesseract recognition sessions on its own. When it is unset, recognition follows the thread budget, reduced to the number of sessions the host's free memory holds. Set it when the host has cores to spare but not the memory to run a recognition session on each of them. The value is applied as given: neither `max_threads` nor the free-memory reading reduces it. The first extraction in a process fixes it for the rest of that process, and a later extraction that names a different value keeps the first one and logs a one-time `WARN`. See [Concurrency & Scaling](/guides/concurrency/#recognition-sessions-max_concurrent_ocr).
+
+```toml
+[concurrency]
+max_threads = 32
+max_concurrent_ocr = 8
+```
+
 ## All Configuration Categories
 
 - [ExtractionConfig](/reference/configuration/#extractionconfig) — top-level options
@@ -373,7 +410,7 @@ max_threads = 32
 - [ContentFilterConfig](/reference/configuration/#contentfilterconfig) — header/footer/watermark filtering
 - [PageConfig](/reference/configuration/#pageconfig) — page tracking and markers
 - [AccelerationConfig](/reference/configuration/#accelerationconfig) — ONNX Runtime execution provider
-- [ConcurrencyConfig](#concurrency-and-thread-limits) — thread pool caps (`max_threads`); not in the auto-generated reference below, see the section above
+- [ConcurrencyConfig](#concurrency-and-thread-limits) — thread pool caps (`max_threads`) and the recognition session limit (`max_concurrent_ocr`); not in the auto-generated reference below, see the section above
 
 ## Next Steps
 

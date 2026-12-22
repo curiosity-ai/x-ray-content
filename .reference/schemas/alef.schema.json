@@ -146,6 +146,36 @@
       ],
       "type": "string"
     },
+    "AdditionalLicenseConfig": {
+      "additionalProperties": false,
+      "description": "One extra `<license>` entry in a generated Maven POM.",
+      "properties": {
+        "comments": {
+          "default": null,
+          "description": "Free-form note shown in the POM, e.g. which bundled component the\nlicense covers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "SPDX expression or license name, e.g. `\"LGPL-2.1-or-later\"`.",
+          "type": "string"
+        },
+        "url": {
+          "default": null,
+          "description": "URL of the license text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "ArgMapping": {
       "additionalProperties": false,
       "description": "Maps a fixture input field to a function argument.",
@@ -376,6 +406,14 @@
           "default": false,
           "description": "Affirms every configured capsule wrapper uses the exact native runtime instance ~keep\nand ownership contract that produced its pointer. ~keep",
           "type": "boolean"
+        },
+        "split_bytes_disjoint_sources": {
+          "default": [],
+          "description": "Split-byte DTOs whose Bytes and Uri variants describe mutually exclusive sources.\nManaged extraction honors the source discriminator when both payload fields are populated.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "target_framework": {
           "type": [
@@ -724,7 +762,15 @@
         },
         "client_factory": {
           "default": null,
-          "description": "Client factory function name for instance-method languages (WASM, etc.).\n\nWhen set, the generated test imports this function, creates a client,\nand calls API methods on the instance instead of as top-level functions.\n\nE.g., `\"createClient\"` generates:\n```typescript\nimport { createClient } from 'pkg';\nconst client = createClient('test-key');\nconst result = await client.chat(request);\n```",
+          "description": "Client factory function name for instance-method languages (WASM, etc.).\n\nWhen set, the generated test imports this function, creates a client,\nand calls API methods on the instance instead of as top-level functions.\n\nE.g., `\"createClient\"` generates:\n```typescript\nimport { createClient } from 'pkg';\nconst client = createClient('test-key');\nconst result = await client.chat(request);\n```\n\nAn empty string on a named call marks it as a free-function call: it needs no client, so\nthe generated test imports and calls the function directly instead of inheriting the\ndefault call's client.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_factory_from_json": {
+          "default": null,
+          "description": "Name of a client factory that takes the client configuration as one JSON string.\n\nA fixture that declares `docs.client.config` documents a client whose behaviour comes\nfrom that configuration (a budget, a cache, a rate limit), which the positional\n`client_factory` cannot express. When both are set, a documentation snippet for\nthat fixture constructs the client as `client_factory_from_json(\"<json>\")`, with\nthe fixture's `docs.client.config` serialized verbatim as a string literal.\n\nA fixture with `docs.client.config` is excluded from the snippet corpus, with a\nrecorded reason, for every language that leaves this unset.\n\n```toml\n[e2e.call.overrides.go]\nclient_factory = \"CreateClient\"\nclient_factory_from_json = \"CreateClientFromJSON\"\n```",
           "type": [
             "string",
             "null"
@@ -823,6 +869,14 @@
         "handle_struct_type": {
           "default": null,
           "description": "Elixir struct module name for the handle config argument.\n\nWhen set, the generated Elixir handle config uses struct literal syntax\n(`%Module.StructType{key: val}`) instead of a plain string-keyed map.\nRustler `NifStruct` requires a proper Elixir struct — plain maps are rejected.\n\nE.g., `\"CrawlConfig\"` generates `%SampleCrawler.CrawlConfig{download_assets: true}`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handle_teardown": {
+          "default": null,
+          "description": "Async function that consumes a generated handle after fixture assertions\ncomplete (Rust generator only).",
           "type": [
             "string",
             "null"
@@ -1080,6 +1134,26 @@
       },
       "type": "object"
     },
+    "CargoPackageFilesConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "exclude": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "CitationAuthor": {
       "additionalProperties": false,
       "description": "A person or legal-entity author in a generated `CITATION.cff`. ~keep",
@@ -1223,6 +1297,256 @@
       },
       "required": [
         "body"
+      ],
+      "type": "object"
+    },
+    "ComponentConfig": {
+      "additionalProperties": false,
+      "description": "One deployable unit: a fixed Cargo feature set built into a single signed\nprebuilt artifact per target, providing one or more [`ComponentContractConfig`]s.\n\nModelled on Python extras but language-neutral: the core crate ships small,\nand a component is the thing a consumer opts into downloading.",
+      "properties": {
+        "bundled_on": {
+          "default": [],
+          "description": "Targets/platforms for which downloading component code is unsupported\n(e.g. mobile/wasm hosts) and the component must instead be linked\ndirectly into the binding. No backend generates the bundled delivery\nitself: this shapes config, validation, and the lock file's per-target\n`mode`. For Rust hosts the supported fallback is a manual static link\n(the host depends on the implementation crate behind a cargo feature\nand calls it directly, since musl targets cannot `dlopen`); see\n\"Bundled (static-link) fallback\" in `docs/design/components.md`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "default_features": {
+          "default": false,
+          "description": "Whether the core crate's default Cargo features are also enabled.",
+          "type": "boolean"
+        },
+        "executable": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComponentExecutableConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Build, payload and fingerprint settings of an `executable` producer. Required when\n`producer_language = \"executable\"` and rejected otherwise."
+        },
+        "extra_dependencies": {
+          "additionalProperties": true,
+          "description": "Extra Cargo dependencies for this component's generated producer crate, keyed by crate name.\n\nEach value is a Cargo dependency spec: a version string (`\"1\"`) or an inline table\n(`{ version = \"1\", features = [\"x\"] }`, `{ path = \"../x\" }`, `{ git = \"...\" }`), emitted\nverbatim into the producer `Cargo.toml`. Lets an implementation type live in a crate other\nthan the core crate. Cannot override `alef-component-abi`, `futures` or the core crate.",
+          "type": "object"
+        },
+        "features": {
+          "default": [],
+          "description": "Exact Cargo feature set enabled for this component. Required and non-empty unless the\ncomponent is a Go producer or names its own `source_manifest` crate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Stable component name used in manifests and release assets.",
+          "type": "string"
+        },
+        "producer_dir": {
+          "description": "Directory where the producer crate is generated and built from\n(`cargo build --manifest-path <producer_dir>/Cargo.toml`).\n\nDefaults to `crates/<core>-<name>-component`. Relative to the directory containing\n`alef.toml`; must not contain `..`. For Go producers it is the Go module directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "producer_language": {
+          "$ref": "#/$defs/ComponentProducerLanguage",
+          "description": "Language used by the generated component producer; defaults to Rust."
+        },
+        "provides": {
+          "description": "Contracts this component implements. Must declare at least one entry;\na component provides each contract at most once, though the same\ncontract may be provided by more than one component under different\nfeature sets.",
+          "items": {
+            "$ref": "#/$defs/ComponentProvidesConfig"
+          },
+          "type": "array"
+        },
+        "source_manifest": {
+          "description": "Path to the `Cargo.toml` of the crate that holds this component's `implementation` types.\n\nDefaults to the `[[crates]]` core crate. When set, the generated producer keeps its path\ndependency on the core crate (the contract trait home) and additionally depends on this\ncrate, named by its `[package] name`. The component's `features` go on this source crate\n(so they must be defined there) and `default_features` applies to both dependencies; the\ncore crate gets no features. When the manifest resolves to the core crate itself, a single\ndependency carrying the features is emitted as usual. Rust producers only. Relative to the\ndirectory containing `alef.toml`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targets": {
+          "default": null,
+          "description": "Rust target triples for which this component is built and published.\n\nDefaults to every target in [`SUPPORTED_COMPONENT_TARGETS`] enabled by\nthe crate's `[targets]` table, minus anything listed in `bundled_on`.\nAn explicit list may name any well-formed Rust target triple (see\n[`is_valid_target_triple`]), including ones outside the default matrix such as\n`aarch64-pc-windows-msvc`, and must not overlap `bundled_on`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "provides"
+      ],
+      "type": "object"
+    },
+    "ComponentContractConfig": {
+      "additionalProperties": false,
+      "description": "A stable component interface authored as a Rust trait.",
+      "properties": {
+        "interface_version": {
+          "default": 1,
+          "description": "Version of the generated C interface for compatibility negotiation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "description": "Stable name referenced by components.",
+          "type": "string"
+        },
+        "trait_path": {
+          "description": "Fully-qualified Rust path to the trait that defines the contract.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "trait_path"
+      ],
+      "type": "object"
+    },
+    "ComponentDistributionConfig": {
+      "additionalProperties": false,
+      "description": "Distribution settings shared by every component in a crate.\n\nMay be declared at the workspace level (`[component_distribution]`), the\ncrate level (`[crates.component_distribution]`), or both; see [`Self::merge`].",
+      "properties": {
+        "artifact_name_template": {
+          "description": "Optional template for artifact file names, replacing the default\n[`DEFAULT_ARTIFACT_NAME_TEMPLATE`].\n\nPlaceholders: `{crate}`, `{component}`, `{version}`, `{target}`, `{fh16}` and `{ch16}`\n(the first 16 hex characters of the feature and contract hashes). Must contain\n`{component}` and `{target}`; the rendered name may only use `[A-Za-z0-9._-]`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "public_keys": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Trusted public keys accepted when verifying component manifests.",
+          "type": "object"
+        },
+        "url_template": {
+          "default": "",
+          "description": "URL template used to locate a component artifact or release manifest.\n\nMust start with `https://` (or `file://` for local dev locks) and contain `{artifact}`,\nwhich expands to the artifact file name. `{crate}`, `{component}`, `{version}`,\n`{target}`, `{feature_hash}` and `{contract_hash}` are optional.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ComponentExecutableConfig": {
+      "additionalProperties": false,
+      "description": "How to build the executable of a `producer_language = \"executable\"` component.",
+      "properties": {
+        "build": {
+          "description": "Shell command that builds the executable for one target, run with `sh -c` from the\ncomponent's `producer_dir`. Placeholders: `{target}` (Rust target triple), `{out}` (absolute\npath the command must write the executable to; required) and `{profile}` (`release` or\n`debug`). Each substituted value is inserted POSIX single-quoted, so a path containing\nspaces or quotes stays one word: write `-o {out}`, never `-o \"{out}\"`. On Windows `{out}`\nuses forward slashes. The same values are exported unquoted as `ALEF_COMPONENT_TARGET`,\n`ALEF_COMPONENT_OUT` and `ALEF_COMPONENT_PROFILE`. Mapping a triple to the consumer's\ntoolchain (for example GOOS/GOARCH) is the command's job, and cross-compilation is allowed.\nA POSIX `sh` must be on `PATH` of the build host, Windows included (Git for Windows or\nMSYS2 provide one).",
+          "type": "string"
+        },
+        "file": {
+          "description": "Payload file name; defaults to the component name. `.exe` is appended for `*-windows-*`\ntargets unless `target_files` names the target.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputs": {
+          "description": "Glob patterns (relative to the directory of `alef.toml`) of the files whose content decides\nwhether `alef component plan` reuses a previous build. A directory matches every file under\nit; `.git` directories and alef's own `.alef` build directory are skipped. An entry that\nnames an existing path is taken literally before it is tried as a glob. Symbolic links are\nhashed by their target string and never followed. Defaults to the component's\n`producer_dir`; when set it replaces that default, so list the producer directory too when\nit should still count, plus files outside it such as a shared `go.work`. Unlike\n`producer_dir`, entries may use `..` to reach files outside the producer directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_files": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Exact payload file name per target triple, overriding `file` and the `.exe` rule.",
+          "type": "object"
+        },
+        "toolchain_version_cmd": {
+          "description": "Shell command whose trimmed standard output identifies the toolchain (for example\n`go version`); it is part of the fingerprint, so a compiler upgrade rebuilds. Run with\n`sh -c` from the `producer_dir` by `plan`, `build` and `package`, never by `lock`. Because\n`lock` does not run it, `lock --reuse` re-verification covers the input files and the build\ncommand but not the toolchain: the toolchain is trusted to the plan that produced the\nreused artifact.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "build"
+      ],
+      "type": "object"
+    },
+    "ComponentHostConfig": {
+      "additionalProperties": false,
+      "description": "A standalone Rust host module for hosts that load components without an ffi/pyo3 binding.\n\n`alef generate` writes one Rust file at `output` holding the contract tables, proxies,\nentry-symbol constants and a `component_manager` constructor over the embedded lock.",
+      "properties": {
+        "lock_path": {
+          "description": "Path of `components.lock.json` as written in the module's `include_str!`, relative to the\ngenerated module's directory. Defaults to [`DEFAULT_COMPONENT_HOST_LOCK_PATH`] (next to\nthe module). `alef component lock` stages the lock at this location.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": {
+          "description": "Path of the generated Rust module, relative to the project root. Must end in `.rs`.",
+          "type": "string"
+        },
+        "stdio_components": {
+          "description": "Component IDs loaded as child processes by this standalone Rust host.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "output"
+      ],
+      "type": "object"
+    },
+    "ComponentProducerLanguage": {
+      "description": "Language used to build a component producer.",
+      "oneOf": [
+        {
+          "const": "rust",
+          "description": "Rust cdylib producer.",
+          "type": "string"
+        },
+        {
+          "const": "go",
+          "description": "Go c-shared producer using the native C ABI.",
+          "type": "string"
+        },
+        {
+          "const": "executable",
+          "description": "Prebuilt executable speaking the framed stdio transport, built by a consumer command; alef\ngenerates no producer or bridge for it.",
+          "type": "string"
+        }
+      ]
+    },
+    "ComponentProvidesConfig": {
+      "additionalProperties": false,
+      "description": "One contract a component implements, and the Rust type that implements it.",
+      "properties": {
+        "contract": {
+          "description": "Name of an entry in `component_contracts`.",
+          "type": "string"
+        },
+        "implementation": {
+          "description": "Fully-qualified Rust implementation type, or plain Go constructor identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "contract",
+        "implementation"
       ],
       "type": "object"
     },
@@ -2253,6 +2577,11 @@
       "additionalProperties": false,
       "description": "Root e2e configuration from `[e2e]` section of alef.toml.",
       "properties": {
+        "alt_host": {
+          "default": "localhost",
+          "description": "Base hostname for `{{mock_alt_origin}}` / `{{mock_sub_origin}}` origin-token\nsubstitution in generated mock-server response bodies (default: `\"localhost\"`).\n\n`{{mock_alt_origin}}` resolves to `http://<alt_host>:<port>` and `{{mock_sub_origin}}`\nresolves to `http://sub.<alt_host>:<port>` -- the same dedicated per-fixture listener\nunder a different hostname, which is what makes cross-host client behavior (following\nor refusing a link to \"this same server, different host\") testable at all. See\n`crate::e2e::fixture::origin_tokens`.\n\nThe default relies on `*.localhost` resolving to loopback, which is not guaranteed on\nevery platform. A consumer whose test runner lacks that resolution can point this at a\nname it has registered in `/etc/hosts` instead.\n\nValidated by `crate::e2e::validate` as a bare hostname: no scheme, port, path, or\nwhitespace.\n\nExample:\n```toml\n[crates.e2e]\nalt_host = \"alt.test\"\n```",
+          "type": "string"
+        },
         "call": {
           "$ref": "#/$defs/CallConfig",
           "description": "Default function call configuration."
@@ -2328,7 +2657,7 @@
         },
         "fields_display_as_text": {
           "default": [],
-          "description": "Optional fields whose inner type carries a text accessor rather than\nbeing a plain `String`.\n\nWhen a `contains` / `equals` assertion targets one of these fields,\nlanguage generators call the language-idiomatic text accessor:\n\n- Go: `field.Text()` instead of `string(*field)`\n- Java: `.map(v -> v.text()).orElse(\"\")` instead of `Objects::toString`\n- C#: `field?.Text()?.Trim()` instead of `field?.ToString()?.Trim()`\n- PHP: `$result->getText()` instead of raw property access\n\nUse this for fields like `content` whose Rust type is `Option<RichTextContent>`\n(a multimodal union) rather than `Option<String>`. The inner type must\nexpose a `text()` / `Text()` method that returns the textual representation.\n\nExample:\n```toml\n[e2e]\nfields_display_as_text = [\"content\", \"choices[0].message.content\"]\n```",
+          "description": "Optional fields whose inner type carries a text accessor rather than\nbeing a plain `String`.\n\nWhen a `contains` / `equals` assertion targets one of these fields,\nlanguage generators call the language-idiomatic text accessor:\n\n- Go: `field.Text()` instead of `string(*field)`\n- Java: `.map(v -> v.text()).orElse(\"\")` instead of `Objects::toString`\n- C#: `field?.Text()?.Trim()` instead of `field?.ToString()?.Trim()`\n- PHP: `$result->getText()` instead of raw property access\n- Python: `field.text` instead of `str(field)`, for string comparisons only;\n  `not_empty` and length checks keep the whole value\n\nUse this for fields like `content` whose Rust type is `Option<RichTextContent>`\n(a multimodal union) rather than `Option<String>`. The inner type must\nexpose a `text()` / `Text()` method that returns the textual representation.\n\nExample:\n```toml\n[e2e]\nfields_display_as_text = [\"content\", \"choices[0].message.content\"]\n```",
           "items": {
             "type": "string"
           },
@@ -2466,6 +2795,19 @@
           "default": "test_documents",
           "description": "Repo-root-relative directory holding binary file fixtures referenced by\n`file_path` / `bytes` fixture args (default: \"test_documents\").\n\nBackends that emit chdir / setup hooks for file-based fixtures resolve\nthe relative path from the test-emission directory via\n[`E2eConfig::test_documents_relative_from`]. The default matches the\nsample_core convention; downstream crates whose fixtures don't reference\nfiles (e.g. sample-llm, which uses pure mock-server fixtures) can leave\nthe default in place — backends conditionally emit the setup only when\nfixtures actually need it.",
           "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 1800,
+          "description": "Wall-clock timeout, in seconds, for a generated e2e test runner's whole test\ntask/process. Default: 1800 (30 minutes), the same convention\n`[setup.*].timeout_seconds`/`[build_commands.*].timeout_seconds` already use\nelsewhere in this schema.\n\nConsumed today by the kotlin_android Gradle emitter, which sets\n`timeout.set(Duration.ofSeconds(...))` on `tasks.withType<Test>` -- without it, a\nhung native call blocks the whole `gradle test` invocation with no attribution\nbeyond an eventual, much later CI-level kill.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wasm_config_overrides": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "`handle`-arg config-object field paths to force to a fixed value when generating the\n`wasm` target only, keyed by dotted path within the handle's own config object (e.g.\n`\"ssrf.deny_private\"`).\n\n`std::env::var` is unavailable on `wasm32`, so a Rust config field whose default reads an\nenvironment variable silently falls back to its compiled-in default under wasm-bindgen,\neven though the same fixture's node/native targets see the real environment. An e2e suite\npointed at a local mock server needs such a field forced to a runtime-appropriate value on\nwasm specifically; every other target keeps the fixture's own config value unchanged.\nEmpty by default, so a project with no env-defaulted config field gets no override.\n\nEach path's value folds onto whatever the fixture already set there (creating intermediate\nobjects as needed), riding the same setter every class-typed field uses rather than a\nfollow-up mutation a wasm-bindgen detached-clone getter would silently discard.\n\n```toml\n[crates.e2e]\nwasm_config_overrides = { \"ssrf.deny_private\" = false }\n```",
+          "type": "object"
         }
       },
       "required": [
@@ -2484,11 +2826,19 @@
         },
         "cpu_bound_functions": {
           "default": [],
-          "description": "Functions that should be scheduled on the dirty CPU scheduler.\nHTML parsing and other CPU-intensive NIFs should be listed here to avoid\nblocking BEAM scheduler threads.",
+          "description": "Functions that should be scheduled on the dirty CPU scheduler.\nHTML parsing and other CPU-intensive NIFs should be listed here to avoid\nblocking BEAM scheduler threads.\n\nEvery synchronous NIF that calls into the core crate -- a free function or a method on a\nvalue type -- is scheduled on the dirty CPU scheduler automatically, because the generator\ncannot see how much work that call does; list it here only to force the choice for a NIF\nthe generator leaves plain.",
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "dependency_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Per-dependency version overrides for the manifests alef regenerates for this\nlanguage. Keys are ecosystem-qualified (`cargo:pyo3`, `pypi:pyrefly`, `maven:junit`,\n`hex:credo`, `gem:rspec`, `cran:rextendr`) and are listed, with the literal each one\ndefaults to, by `alef::core::managed_versions`. An unknown key is rejected outright\nrather than ignored: silently dropping an override is the exact failure this table\nexists to prevent.",
+          "type": "object"
         },
         "exclude_functions": {
           "default": [],
@@ -2538,6 +2888,14 @@
             "null"
           ]
         },
+        "io_bound_functions": {
+          "default": [],
+          "description": "Functions that block on the network or the filesystem rather than on the CPU.\n\nDownloads and other IO-bound NIFs belong on the dirty IO scheduler: they can wait much\nlonger than a scheduler slice, but they do not need a CPU thread while they wait. Wins over\n[`Self::cpu_bound_functions`] and the automatic dirty-CPU default;\n[`Self::normal_scheduler_functions`] still wins over this list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "nif_features": {
           "default": null,
           "description": "NIF crate `[features]` to forward to the core crate. If not set, defaults to\nthe core crate's own declared `[features] default = [...]` list (read from its\n`Cargo.toml`), so a consumer whose core crate declares no defaults gets no\nimplicit forwarding. Set to an empty list to disable default feature forwarding\noutright regardless of what the core crate declares.",
@@ -2552,6 +2910,14 @@
         "nif_targets": {
           "default": [],
           "description": "Rust target triples for which precompiled NIFs are uploaded to the\nGitHub release. `RustlerPrecompiled` reads this list to know which\narchives to download at install time. Must agree with the consumer's\nCI build matrix and the `generate-elixir-checksums` action's targets\ninput. When empty, falls back to [`DEFAULT_NIF_TARGETS`]:\n`aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc`.\nWindows is msvc, not gnu -- `RustlerPrecompiled` resolves the msvc triple at install time\nand rejects any triple this list omits.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "normal_scheduler_functions": {
+          "default": [],
+          "description": "Functions the automatic dirty-CPU default must leave on a normal BEAM scheduler.\nUse this to undo the default for a cheap NIF -- a free function or a method on a value\ntype -- that only reads a field. Named with the generated NIF name (`pack_process`).",
           "items": {
             "type": "string"
           },
@@ -2749,6 +3115,12 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "extra_dependencies": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Additional Cargo dependencies for the generated FFI crate only. A top-level line for the\nsame dependency replaces the scaffold's default instead of duplicating it, so a consumer\ncan pin exact features (for example tokio without `parking_lot`).",
+          "type": "object"
         },
         "extra_features": {
           "default": [],
@@ -3149,6 +3521,17 @@
           },
           "type": "array"
         },
+        "link_flags": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "description": "Extra cgo `LDFLAGS` appended after the FFI library's own `-l` flag, keyed by a cgo build\nconstraint: a GOOS (`darwin`, `linux`, `windows`, ...) or `GOOS,GOARCH`\n(`windows,arm64`). Each value is the list of linker arguments for that constraint and\nrenders as one `#cgo <constraint> LDFLAGS: ...` line in the generated cgo preamble.\n\nNeeded when the Go package links the static FFI library, which leaves the native\nlibraries the Rust standard library and its dependencies need (`-framework Security`,\n`-lresolv`, `-lws2_32`, ...) for the final link to supply.",
+          "type": "object"
+        },
         "module": {
           "type": [
             "string",
@@ -3445,6 +3828,29 @@
       },
       "type": "object"
     },
+    "HarperConfig": {
+      "additionalProperties": false,
+      "description": "harper prose checks, emitted as `[engines.harper]`.\n\n```toml\n[workspace.poly.harper]\n```",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether harper runs. Emitted as `enabled`.",
+          "type": "boolean"
+        },
+        "ignore": {
+          "default": null,
+          "description": "harper rules to switch off. Absent emits the org's default list (title case, Oxford comma\nand the technical-shorthand expansions); a list replaces it.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "HomebrewCliTest": {
       "additionalProperties": false,
       "description": "A single CLI test entry for the Homebrew test_app generator.\n\nEach entry describes one test step in `run_tests.sh`.  The `command`\nfield is a verbatim shell fragment; the following variables are already\nexported by `run_tests.sh` when the fragment is evaluated:\n\n- `$CLI_FORMULA` — the CLI binary name (from `cli_formula`)\n- `$VERSION` — the package version\n- `$TAP` — the Homebrew tap (e.g. `\"myorg/tap\"`)\n- `$SCRIPT_DIR` — absolute directory of `run_tests.sh`\n\nIf `expect_contains` is set the test passes only when the command's\ncombined stdout+stderr contains the given substring; otherwise a zero\nexit code is sufficient.\n\nExample `alef.toml`:\n\n```toml\n[[crates.e2e.registry.packages.homebrew.cli_tests]]\nname = \"version\"\ncommand = \"$CLI_FORMULA --version\"\nexpect_contains = \"1.2.3\"\n\n[[crates.e2e.registry.packages.homebrew.cli_tests]]\nname = \"convert-h1\"\ncommand = \"echo '<h1>Hi</h1>' | $CLI_FORMULA\"\nexpect_contains = \"# Hi\"\n```",
@@ -3626,6 +4032,14 @@
           "description": "Map of Rust type name -> host-native capsule (Language-passthrough) config.\nWhen set, functions returning the type construct the host runtime's native\n`Language` (e.g. jtreesitter's `io.github.treesitter.jtreesitter.Language` from a\n`MemorySegment`) instead of an opaque handle. See [`crate::core::config::HostCapsuleTypeConfig`].",
           "type": "object"
         },
+        "dependency_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Per-dependency version overrides for the manifests alef regenerates for this\nlanguage. Keys are ecosystem-qualified (`cargo:pyo3`, `pypi:pyrefly`, `maven:junit`,\n`hex:credo`, `gem:rspec`, `cran:rextendr`) and are listed, with the literal each one\ndefaults to, by `alef::core::managed_versions`. An unknown key is rejected outright\nrather than ignored: silently dropping an override is the exact failure this table\nexists to prevent.",
+          "type": "object"
+        },
         "dto": {
           "$ref": "#/$defs/JavaDtoConfig",
           "default": {
@@ -3774,6 +4188,25 @@
       },
       "type": "object"
     },
+    "JsEngineConfig": {
+      "additionalProperties": false,
+      "description": "A poly engine scoped to one JS/TS workspace, emitted as `[engines.skif]`.\n\n```toml\n[workspace.poly.skif]\ndir = \"docs-site\"\n```",
+      "properties": {
+        "dir": {
+          "description": "The workspace directory holding the `package.json`, relative to the repository root.\nEmitted as `dir`.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the engine runs. Emitted as `enabled`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dir"
+      ],
+      "type": "object"
+    },
     "KotlinAndroidConfig": {
       "additionalProperties": false,
       "description": "Configuration for the dedicated Kotlin/Android backend (`alef-backend-kotlin-android`).\n\nDistinct from [`crate::core::config::languages::KotlinConfig`] (Kotlin/JVM). When a crate targets the\n`kotlin_android` language slug, this struct controls the emitted\n`build.gradle.kts`, `AndroidManifest.xml`, namespace, Maven publish\ncoordinates, ABI list, and the bundled Java facade emitted into\n`src/main/java/` so the AAR is self-contained.",
@@ -3796,6 +4229,14 @@
             "string",
             "null"
           ]
+        },
+        "bundled_notices": {
+          "default": [],
+          "description": "Workspace-root-relative files (e.g. `\"LICENSE\"`, `\"THIRD_PARTY_LICENSES.md\"`)\ncopied into the generated AAR at `META-INF/<path>`. Every path is\nchecked to exist when alef generates the project.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "capsule_types": {
           "additionalProperties": {
@@ -4271,17 +4712,6 @@
           },
           "type": "array"
         },
-        "tokio_util_features": {
-          "default": null,
-          "description": "Features for the auto-emitted `tokio-util` dependency that backs napi trait-bridge\ncancellation tokens. Defaults to `[\"rt\"]` because `tokio_util::sync::CancellationToken`\nis gated behind the `rt` feature in tokio-util 0.7+. Override when a consumer needs\nadditional tokio-util features (e.g. `[\"rt\", \"codec\"]`). ~keep",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
         "type_prefix": {
           "default": null,
           "description": "Prefix for generated type names (e.g. \"Js\" produces `JsConversionOptions`).\nDefaults to `\"Js\"`.",
@@ -4289,6 +4719,13 @@
             "string",
             "null"
           ]
+        },
+        "visitor_context_accessors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Callback-only borrowed string-map accessors, keyed by visitor context type.\n\nWith `[crates.node.visitor_context_accessors]` a context getter such as\n`NodeContext.attributes` is defined as a JS property accessor that reads the borrowed\ncore context during the visitor callback, instead of copying the map into the context\nobject on every callback. A visitor that never reads the property never builds the map.\nA context that does not opt in keeps the copied property.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -4536,12 +4973,31 @@
       "additionalProperties": false,
       "description": "Shared package metadata used by language package manifests.\n\nValues can be set at `[workspace.package_metadata]` and overridden per\n`[[crates]]` entry with `[crates.package_metadata]`.",
       "properties": {
+        "additional_licenses": {
+          "default": [],
+          "description": "Extra licenses shipped inside the generated package, declared after the\nproject license in a generated Maven POM's `<licenses>` block (for\nexample the license of a bundled native library).",
+          "items": {
+            "$ref": "#/$defs/AdditionalLicenseConfig"
+          },
+          "type": "array"
+        },
         "authors": {
           "default": [],
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "cargo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CargoPackageFilesConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "categories": {
           "default": [],
@@ -4679,7 +5135,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "Platform-specific Zig package hashes keyed by platform suffix\n(`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`).\n\nWhen present in registry mode, alef emits one lazy dependency per platform.",
+          "description": "Platform-specific Zig package hashes keyed by platform suffix\n(`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `windows-x86_64`).\n\nWhen present in registry mode, alef emits one lazy dependency per platform.",
           "type": "object"
         },
         "tap": {
@@ -4704,6 +5160,11 @@
     "PhpConfig": {
       "additionalProperties": false,
       "properties": {
+        "allow_service_handler_callbacks": {
+          "default": false,
+          "description": "Acknowledge that generated service handler bridges retain request-scoped Zend\ncallables behind `Send + Sync` Rust trait objects.\n\nalef refuses to generate PHP service handler registrations by default: the bridge\nkeeps a request-owned `ZendCallable` reachable from a `Send + Sync` trait object, so a\ncallback (or the final reference release) can run on a non-PHP thread or after the\noriginating request ended. Set this to `true` only when the consumer guarantees that\nevery registered callback is dispatched and dropped on the originating PHP thread for\nas long as the request is alive. ~keep",
+          "type": "boolean"
+        },
         "cargo_crate_name": {
           "default": null,
           "description": "Cargo crate name for the PHP binding (e.g. `\"parser-core-core-php\"`).\nUsed to derive the shared library filename in the e2e test runner.\nWhen absent, the lib name is derived from `extension_name` by appending `_php`.",
@@ -4879,7 +5340,7 @@
     },
     "PolyConfig": {
       "additionalProperties": false,
-      "description": "Repo-specific `poly.toml` overrides merged into the emitter's generated\noutput.\n\nDeclared under `[workspace.poly]` in `alef.toml`.  An empty (or absent)\n`[workspace.poly]` section leaves the generated output byte-identical to the\ndefault.\n\n```toml\n[workspace.poly]\nexclude = [\"vendor/generated/**\", \"third-party/**\"]\nfile-safety-exclude = [\"crates/*/src/lib.rs\"]\n\n[workspace.poly.typos.extend-words]\nflate = \"flate\"\n\n[workspace.poly.typos.extend-identifiers]\nPyMuPDF = \"PyMuPDF\"\n\n[workspace.poly.per-file-ignores]\n\"**/legacy_api.py\" = [\"ANN\", \"D103\"]\n\"**/compat.py\"     = [\"UP035\", \"F401\"]\n\n[workspace.poly.uncomment]\nenabled = true\npreserve-patterns = [\"SAFETY:\"]\n```",
+      "description": "Repo-specific `poly.toml` overrides merged into the emitter's generated\noutput.\n\nDeclared under `[workspace.poly]` in `alef.toml`.  An empty (or absent)\n`[workspace.poly]` section leaves the generated output byte-identical to the\ndefault.\n\n```toml\n[workspace.poly]\nexclude = [\"vendor/generated/**\", \"third-party/**\"]\nfile-safety-exclude = [\"crates/*/src/lib.rs\"]\n\n[workspace.poly.typos.extend-words]\nflate = \"flate\"\n\n[workspace.poly.typos.extend-identifiers]\nPyMuPDF = \"PyMuPDF\"\n\n[workspace.poly.per-file-ignores]\n\"**/legacy_api.py\" = [\"ANN\", \"D103\"]\n\"**/compat.py\"     = [\"UP035\", \"F401\"]\n\n[workspace.poly.uncomment]\nenabled = true\npreserve-patterns = [\"SAFETY:\"]\n\n[workspace.poly.shell-formatter]\nenabled = true\nindent-width = 2\n```",
       "properties": {
         "exclude": {
           "default": [],
@@ -4897,6 +5358,18 @@
           },
           "type": "array"
         },
+        "harper": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HarperConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opt-in harper prose and grammar checks, emitted as `[engines.harper]`. Absent (the\ndefault) emits nothing; an empty `[workspace.poly.harper]` table enables it with the org's\ndefault `ignore` list."
+        },
         "hooks-sources": {
           "default": [],
           "description": "External git-sourced pre-commit hook sources, emitted as `[[hooks.sources]]`\nblocks in the generated `poly.toml`. Each entry pins a hook repository (e.g.\nan `ai-rulez` validation hook) by git URL + revision.\n\nEmpty (the default) emits no `[[hooks.sources]]` blocks, leaving the output\nbyte-identical to the pre-feature default.",
@@ -4907,7 +5380,7 @@
         },
         "lint-workspace": {
           "default": null,
-          "description": "Whether `poly lint` runs its whole-project lint phase, emitted as `[lint] workspace`.\n\nAbsent (the default) emits no `[lint]` table, matching poly's own default of `true`.\nSet to `false` for repos whose CI installs only a subset of toolchains, so the\nwhole-workspace linters that cannot run there are skipped — equivalent to always passing\n`poly lint --no-workspace`.",
+          "description": "Whether `poly lint` runs its whole-project lint phase, emitted as `[workspace] run`\n(`\"never\"` for `false`, `\"auto\"` for `true`).\n\nAbsent (the default) emits no `[workspace]` table, leaving poly's own default (`\"auto\"`).\nSet to `false` for repos whose CI installs only a subset of toolchains, so the\nwhole-workspace linters that cannot run there are skipped — equivalent to always passing\n`poly lint --workspace never`.",
           "type": [
             "boolean",
             "null"
@@ -4921,7 +5394,7 @@
             "type": "array"
           },
           "default": {},
-          "description": "Repo-specific cross-engine per-file rule suppressions merged into the\nemitted `[per-file-ignores]` table.\n\nKeys are gitignore-style glob patterns; values are lists of rule codes.\nRule codes are engine-agnostic — an unknown code simply no-ops on files\nof other languages.\n\nUses [`BTreeMap`] so entries are written to `poly.toml` in\ndeterministic (alphabetical key) order.",
+          "description": "Repo-specific cross-engine per-file rule suppressions merged into the\nemitted `[per_file_ignores]` table.\n\nKeys are gitignore-style glob patterns; values are lists of rule codes.\nRule codes are engine-agnostic — an unknown code simply no-ops on files\nof other languages.\n\nUses [`BTreeMap`] so entries are written to `poly.toml` in\ndeterministic (alphabetical key) order.",
           "type": "object"
         },
         "pyrefly-sub-configs": {
@@ -4935,13 +5408,49 @@
           "description": "Extra pyrefly type-checker error suppressions, emitted as additional\n`[[tool.pyrefly.sub-config]]` blocks in the generated `pyproject.toml`\n(alongside the always-emitted `api.py` wrapper sub-config).\n\nKeys are glob patterns (matched against file paths by pyrefly); values\nare the pyrefly error codes to disable for the matched files (e.g.\n`bad-argument-type`, `missing-import`). Use this for extension-generated\nPython modules whose runtime-reconciled pyo3 boundaries a static checker\ncannot follow — the same rationale as the built-in `api.py` sub-config.\n\nUses [`BTreeMap`] so entries are written in deterministic (alphabetical\nkey) order. An empty map emits no extra sub-config blocks.",
           "type": "object"
         },
+        "shell-formatter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShellFormatterConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional shell formatter (`shfmt`) opt-in emitted as a `[engines.shfmt.format]`\ntable.\n\nAbsent (the default) emits NO `[engines.shfmt.format]` table, keeping alef's\npure-Rust-tooling policy intact and the output byte-identical to the\npre-feature default. When present, a `[engines.shfmt.format]` table is\nemitted with the configured `enabled` / `indent_width` values."
+        },
+        "skif": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsEngineConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opt-in skif JS/TS project analysis (unused files, exports and dependencies), emitted as\n`[engines.skif]`. Absent (the default) emits nothing."
+        },
+        "tsrs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TsrsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opt-in tsrs TypeScript type check, emitted as `[engines.tsrs]`. Absent (the default) emits\nnothing."
+        },
         "typos": {
           "$ref": "#/$defs/TyposConfig",
           "default": {
             "extend-identifiers": {},
             "extend-words": {}
           },
-          "description": "Typos spell-checker word and identifier allowlists.\n\nMerged into `[lint.typos.extend_words]` and\n`[lint.typos.extend_identifiers]` in the generated poly.toml.\nWhen all sub-tables are empty, no `[lint.typos.*]` sections are emitted."
+          "description": "Typos spell-checker word and identifier allowlists.\n\nMerged into `[engines.typos.extend_words]` and\n`[engines.typos.extend_identifiers]` in the generated poly.toml.\nWhen all sub-tables are empty, no `[engines.typos.*]` sections are emitted."
         },
         "uncomment": {
           "anyOf": [
@@ -4953,7 +5462,7 @@
             }
           ],
           "default": null,
-          "description": "Optional uncomment-linter configuration emitted as a `[lint.uncomment]`\ntable.\n\nAbsent (the default) emits NO `[lint.uncomment]` table, leaving the\noutput byte-identical to the pre-feature default. When present — even as\nan empty `[workspace.poly.uncomment]` table — a `[lint.uncomment]` table\nis emitted with poly-default values filled in."
+          "description": "Optional uncomment-linter configuration emitted as a `[engines.uncomment]`\ntable.\n\nAbsent (the default) emits NO `[engines.uncomment]` table, leaving the\noutput byte-identical to the pre-feature default. When present — even as\nan empty `[workspace.poly.uncomment]` table — a `[engines.uncomment]` table\nis emitted with poly-default values filled in."
         }
       },
       "type": "object"
@@ -5132,6 +5641,7 @@
       "additionalProperties": false,
       "properties": {
         "async_runtime": {
+          "description": "Use `managed` for a restartable Tokio runtime with an explicit idle shutdown API. ~keep",
           "type": [
             "string",
             "null"
@@ -5143,6 +5653,14 @@
           },
           "default": {},
           "description": "Map of type name -> capsule config for PyCapsule pass-through.\nTypes listed here are emitted as PyCapsule_New / PyCapsule_GetPointer instead of\nopaque `#[pyclass]` wrappers. Use `CapsuleTypeConfig::Capsule` for raw capsule\nround-trips and `CapsuleTypeConfig::ConstructFrom` for Python-side construction.",
+          "type": "object"
+        },
+        "dependency_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Per-dependency version overrides for the manifests alef regenerates for this\nlanguage. Keys are ecosystem-qualified (`cargo:pyo3`, `pypi:pyrefly`, `maven:junit`,\n`hex:credo`, `gem:rspec`, `cran:rextendr`) and are listed, with the literal each one\ndefaults to, by `alef::core::managed_versions`. An unknown key is rejected outright\nrather than ignored: silently dropping an override is the exact failure this table\nexists to prevent.",
           "type": "object"
         },
         "exclude_functions": {
@@ -5229,7 +5747,7 @@
         },
         "release_gil": {
           "default": false,
-          "description": "When true, wrap blocking function bodies in py.allow_threads() to release the GIL.",
+          "description": "When true, release the GIL around the core call of synchronous `capsule_types`\nfunctions and methods. Every other synchronous free function, trait-bridge\nwrappers included, releases it regardless of this setting.",
           "type": "boolean"
         },
         "rename_fields": {
@@ -5263,6 +5781,14 @@
           },
           "type": "array"
         },
+        "send_sync_types": {
+          "default": [],
+          "description": "Extracted opaque types whose Python objects may cross runtime threads.\nEmits a frozen pyclass; the generated wrapper must satisfy PyO3's Send + Sync bounds.\nOther opaque types remain unsendable. This does not enable free-threaded Python. ~keep",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "serde_rename_all": {
           "default": null,
           "description": "Override the serde rename_all strategy for JSON field names (e.g. \"camelCase\", \"snake_case\").\nWhen set, this takes priority over the IR type-level serde_rename_all.",
@@ -5288,6 +5814,13 @@
             "$ref": "#/$defs/FfiTargetDepOverride"
           },
           "type": "array"
+        },
+        "visitor_context_accessors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Callback-only borrowed string-map accessors, keyed by visitor context type.\nAn accessor is evaluated only when called on the context during its callback.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -5311,6 +5844,14 @@
             "boolean",
             "null"
           ]
+        },
+        "dependency_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Per-dependency version overrides for the manifests alef regenerates for this\nlanguage. Keys are ecosystem-qualified (`cargo:pyo3`, `pypi:pyrefly`, `maven:junit`,\n`hex:credo`, `gem:rspec`, `cran:rextendr`) and are listed, with the literal each one\ndefaults to, by `alef::core::managed_versions`. An unknown key is rejected outright\nrather than ignored: silently dropping an override is the exact failure this table\nexists to prevent.",
+          "type": "object"
         },
         "exclude_functions": {
           "default": [],
@@ -5391,6 +5932,13 @@
             "string",
             "null"
           ]
+        },
+        "visitor_context_accessors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Callback-only borrowed string-map accessors, keyed by visitor context type.\n\nWith `[crates.r.visitor_context_accessors]` the context list gains a function element\n(`ctx$attributes()`) that reads the borrowed core context during the visitor callback,\ninstead of copying the map into the list on every callback. A visitor that never calls it\nnever builds the map. A context that does not opt in keeps the copied element.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -5428,6 +5976,46 @@
             "rust": {}
           },
           "description": "Raw `[lints.rust]` / `[lints.clippy]` tables spliced into every generated\nRust binding-crate `Cargo.toml` for this crate — across every backend that\nemits a standalone Rust crate (ffi, jni, node, python, php, wasm, ruby,\nelixir, R, swift, dart). Mirrors [`Self::crate_attributes`]'s placement and\nrationale: `[lints]\\nworkspace = true` cannot be used for this because it is\nall-or-nothing and would also pull in `unsafe_code = \"deny\"`, which breaks\nany FFI crate with legitimate `unsafe` blocks. This is a pure passthrough —\nalef does not validate or interpret lint names, and neither table is emitted\nwhen empty (the default), so output is byte-identical to a crate that does\nnot set this field.\n\nA handful of backends (dart, swift, elixir) already emit their own\n`unexpected_cfgs` check-cfg allowlist into `[lints.rust]`; entries configured\nhere compose with that rather than replacing it, and lose on a key collision\nsince the backend's own entry encodes a compile-correctness requirement.\n\nExample — opt a crate's generated bindings into the workspace's deny-by-default\nlint policy:\n```toml\n[[crates]]\nname = \"sample-core\"\n\n[crates.cargo_lints.rust]\nunused_must_use = \"deny\"\n\n[crates.cargo_lints.clippy]\nprint_stdout = \"deny\"\nprint_stderr = \"deny\"\ndbg_macro = \"deny\"\n```"
+        },
+        "component_contracts": {
+          "default": [],
+          "description": "Stable Rust-trait contracts that downloadable components may implement.",
+          "items": {
+            "$ref": "#/$defs/ComponentContractConfig"
+          },
+          "type": "array"
+        },
+        "component_distribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComponentDistributionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Download and signature-verification settings for this crate's components,\nmerged field by field over `[workspace] component_distribution` -- see\n[`ComponentDistributionConfig::merge`]."
+        },
+        "component_host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComponentHostConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Standalone Rust host module for non-binding hosts that load this crate's components."
+        },
+        "components": {
+          "default": [],
+          "description": "Feature-set-specific downloadable component builds.",
+          "items": {
+            "$ref": "#/$defs/ComponentConfig"
+          },
+          "type": "array"
         },
         "core_import": {
           "default": null,
@@ -5551,7 +6139,7 @@
         },
         "error_constructor": {
           "default": null,
-          "description": "Pattern for constructing error values from a String in trait bridges.\n`{msg}` is replaced with the format!(...) expression.",
+          "description": "Rust expression for trait bridge errors. `{msg}` is a `String`. `{trait}` is the trait name as a string literal.\n`{source}` is an `Option<Box<dyn std::error::Error + Send + Sync>>` (ADR-0031).\nUse `{python_source}` to carry a host exception only in PyO3. It expands to `None` elsewhere.",
           "type": [
             "string",
             "null"
@@ -5916,7 +6504,7 @@
         },
         "untagged_union_text_types": {
           "default": [],
-          "description": "Untagged-union type names that should emit a display-text accessor in generated\nbindings.\n\nFor each Rust type name in this list whose generated binding is an\nuntagged-union wrapper (i.e., a `#[serde(untagged)]` enum), alef emits a\nlanguage-idiomatic `text()` / `Text()` method that extracts the plain-text\nrepresentation from the JSON payload:\n\n- Go:   `func (e RichTextContent) Text() string`\n- Java: `public String text()`\n- C#:   `public string Text()`\n\nSemantics (mirrors the Rust `Display` implementation of the same type):\n- JSON string → return it verbatim.\n- JSON array of objects with `\"type\":\"text\"` → concatenate their `\"text\"` fields.\n- Otherwise → return `\"\"`.\n\nThe list is matched against the Rust type name exactly (e.g. `\"RichTextContent\"`).\nWhen the list is empty (the default) no text accessor is emitted and the generated\noutput for all types is identical to what was produced before this feature existed.\n\nExample:\n```toml\n[[crates]]\nname = \"sample-core\"\nuntagged_union_text_types = [\"RichTextContent\"]\n```",
+          "description": "Untagged-union type names that should emit a display-text accessor in generated\nbindings.\n\nFor each Rust type name in this list whose generated binding is an\nuntagged-union wrapper (i.e., a `#[serde(untagged)]` enum), alef emits a\nlanguage-idiomatic `text()` / `Text()` method that extracts the plain-text\nrepresentation from the JSON payload:\n\n- Go:   `func (e RichTextContent) Text() string`\n- Java: `public String text()`\n- C#:   `public string Text()`\n\nSemantics (mirrors the Rust `Display` implementation of the same type):\n- JSON string → return it verbatim.\n- JSON array of objects with `\"type\":\"text\"` → concatenate their `\"text\"` fields.\n- Otherwise → return `\"\"`.\n\nThe Swift binding also gives each such field a public accessor named `<field>Value()` on\nthe bridge type. It returns the whole union as a Swift value, so the parts of a list stay\nreadable when both the containing struct and enum have extracted `Serialize` and\n`Deserialize` support and the field is not serde-skipped. The ordinary getter keeps its\n`Display` text behavior for every configured type, including Display-only types; no\nserialization requirement is added when a lossless typed accessor is unavailable. ~keep\n\nThe list is matched against the Rust type name exactly (e.g. `\"RichTextContent\"`).\nWhen the list is empty (the default) no text accessor is emitted and the generated\noutput for all types is identical to what was produced before this feature existed.\n\nExample:\n```toml\n[[crates]]\nname = \"sample-core\"\nuntagged_union_text_types = [\"RichTextContent\"]\n```",
           "items": {
             "type": "string"
           },
@@ -5955,6 +6543,14 @@
             "string",
             "null"
           ]
+        },
+        "wrapper_default_features": {
+          "default": [],
+          "description": "Core features that generated native wrapper crates must declare and enable by default,\neven when binding projection removes every cfg-gated symbol that references them.\nEvery name must use Cargo's plain feature-name grammar, exist in the core crate's\n`[features]` table, differ from the wrapper-owned `default` and `extension-module` names,\nand stay absent from each active native language's `excluded_default_features`. This\naffects manifests only; it does not restore hidden Rust APIs. ~keep",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "zig": {
           "anyOf": [
@@ -6063,6 +6659,14 @@
           "description": "Named shortcuts over this registration with pinned parameter values.\nEach variant emits as an additional method on the service owner whose\nsignature drops the pinned params and whose body forwards to this base\nregistration with the pinned values substituted in.",
           "items": {
             "$ref": "#/$defs/RegistrationVariantSpec"
+          },
+          "type": "array"
+        },
+        "wrapper_options": {
+          "default": [],
+          "description": "Chaining methods on the wrapper type that every variant of this registration exposes as\nan extra optional parameter.\n\nOnly meaningful when the base registration takes a wrapper-typed metadata param with a\nstatic constructor (the `wrapper_call` shape). Each entry names a method on that wrapper\ntaking exactly one argument and returning the wrapper, e.g. `RouteBuilder::cors`. A\nvariant then gains an optional param of that argument's type and, when the caller passes\none, chains the method onto the constructed wrapper before delegating.\n\nExists because a verb shortcut that can only pin constructor args is strictly weaker than\nthe base registration it wraps: everything the builder can express after construction --\nper-route CORS, compression, timeouts -- becomes unreachable through the shortcut, and a\nbinding whose only route API is the shortcut cannot express it at all.\n\n```toml\n[[crates.services.registrations]]\nmethod = \"route\"\nwrapper_options = [\"cors\", \"compression\"]\n```",
+          "items": {
+            "type": "string"
           },
           "type": "array"
         }
@@ -6199,6 +6803,14 @@
     "RubyConfig": {
       "additionalProperties": false,
       "properties": {
+        "dependency_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Per-dependency version overrides for the manifests alef regenerates for this\nlanguage. Keys are ecosystem-qualified (`cargo:pyo3`, `pypi:pyrefly`, `maven:junit`,\n`hex:credo`, `gem:rspec`, `cran:rextendr`) and are listed, with the literal each one\ndefaults to, by `alef::core::managed_versions`. An unknown key is rejected outright\nrather than ignored: silently dropping an override is the exact failure this table\nexists to prevent.",
+          "type": "object"
+        },
         "exclude_functions": {
           "default": [],
           "description": "Functions to exclude from Ruby binding generation.",
@@ -6264,7 +6876,7 @@
         },
         "required_ruby_version": {
           "default": null,
-          "description": "Override the `required_ruby_version` constraint emitted into the gemspec. A single\nRubyGems requirement string (e.g. `\">= 3.2.0\"`). When unset, defaults to `\">= 3.2.0\"`\n(no upper bound, so the gem installs on Ruby 4.x). ~keep",
+          "description": "Override the `required_ruby_version` constraint emitted into the gemspec. A single\nRubyGems requirement string (e.g. `\">= 3.3.0\"`). When unset, defaults to `\">= 3.3.0\"`\n(no upper bound, so the gem installs on Ruby 4.x). ~keep",
           "type": [
             "string",
             "null"
@@ -6311,6 +6923,13 @@
             "$ref": "#/$defs/FfiTargetDepOverride"
           },
           "type": "array"
+        },
+        "visitor_context_accessors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Callback-only borrowed string-map accessors, keyed by visitor context type.\n\nWith `[crates.ruby.visitor_context_accessors]` the context hash gains a singleton method\nsuch as `ctx.attributes` that reads the borrowed core context during the visitor callback,\ninstead of copying the map into the hash on every callback. A visitor that never calls it\nnever builds the map. A context that does not opt in keeps the copied symbol key.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -6374,12 +6993,12 @@
           "default": {
             "aarch64_unknown_linux_gnu": true,
             "i686_pc_windows_msvc": true,
-            "macos_dynamic_lookup": true,
+            "macos_dynamic_lookup": false,
             "wasm32_unknown_unknown": true,
             "x86_64_pc_windows_msvc": true,
             "x86_64_unknown_linux_musl": true
           },
-          "description": "Per-target cross-compile / rustflags overrides. Defaults emit the canonical\n6-target template (macOS dynamic_lookup, Windows MSVC rust-lld x64+i686,\naarch64-linux-gnu cross-gcc, x86_64-linux-musl, wasm32 bulk-memory)."
+          "description": "Per-target cross-compile / rustflags overrides. Defaults emit the canonical\n5-target template (Windows MSVC rust-lld x64+i686, aarch64-linux-gnu cross-gcc,\nx86_64-linux-musl, wasm32 bulk-memory); the workspace-wide macOS\n`-undefined dynamic_lookup` block is opt-in via `macos_dynamic_lookup`."
         }
       },
       "type": "object"
@@ -6409,7 +7028,7 @@
     },
     "ScaffoldCargoTargets": {
       "additionalProperties": false,
-      "description": "Per-target opt-out flags. All default to `true`.",
+      "description": "Per-target flags. All default to `true` except `macos_dynamic_lookup`.",
       "properties": {
         "aarch64_unknown_linux_gnu": {
           "default": true,
@@ -6420,7 +7039,8 @@
           "type": "boolean"
         },
         "macos_dynamic_lookup": {
-          "default": true,
+          "default": false,
+          "description": "Emit `-C link-arg=-Wl,-undefined,dynamic_lookup` for every macOS target in the\nworkspace. Defaults to `false`. The Python, PHP and Ruby extension crates get the flag\nfrom their generated `build.rs` for their cdylib, test, bench and example targets only.\n`[[bin]]` executables and unrelated crates keep the default ld64 behaviour: chained\nfixups and link-time errors for unresolved symbols. Set to `true` only for a workspace\nthat needs it everywhere.",
           "type": "boolean"
         },
         "wasm32_unknown_unknown": {
@@ -6612,6 +7232,29 @@
       "required": [
         "owner_type"
       ],
+      "type": "object"
+    },
+    "ShellFormatterConfig": {
+      "additionalProperties": false,
+      "description": "Shell formatter (`shfmt`) opt-in emitted under `[engines.shfmt.format]`.\n\nDeclared under `[workspace.poly.shell-formatter]` in `alef.toml`. Absent\n(the default) emits NO `[engines.shfmt.format]` table, leaving the output\nbyte-identical to the pre-feature default and preserving alef's\npure-Rust-tooling policy (see `poly_toml_never_enables_system_native_formatters`).\nA consumer repo that needs shell scripts formatted opts in explicitly.\n\n```toml\n[workspace.poly.shell-formatter]\nenabled = true\nindent-width = 2\n```",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether the shfmt catalog tool runs at all.\n\nEmitted as `enabled` in the generated `[engines.shfmt.format]` table.",
+          "type": "boolean"
+        },
+        "indent-width": {
+          "default": null,
+          "description": "Indent width (in spaces) shfmt uses to reformat shell scripts.\n\nEmitted as `indent_width` in the generated `[engines.shfmt.format]` table\nwhen set. Absent leaves the key unset, so shfmt falls back to its own\ndefault (tabs).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "SnippetCapabilities": {
@@ -6915,6 +7558,14 @@
           "description": "Per-target overrides for the injected secondary FFI crate dependency\n(the C-ABI `*-ffi` crate; see [`Self::ffi_features`]). Each entry\nreplaces the default `[dependencies]` entry for that dependency with a\n`[target.'cfg(...)'.dependencies]` block scoped to the cfg predicate.\nWhen non-empty, the default entry (using `ffi_features`, if any) is\ngated on `cfg(not(any(<override cfgs>)))` so exactly one branch\nmatches per build target — mirrors [`Self::target_dep_overrides`], but\nfor the FFI crate dependency instead of the core crate dependency.\n\nNeeded because Cargo unifies feature sets across all dependency edges\nto the same resolved package: an unconditionally-enabled feature set\non the FFI dep (e.g. `full-no-heic`, which pulls in `sceptre-ocr` ->\n`sceptre-ocr-ort`) can activate desktop/server-only code even on\ntargets where the *core* dep only asks for a reduced feature set (e.g.\n`android-target`), tripping `compile_error!` guards meant to keep\nmobile builds from linking incompatible native dependencies. Without\nthis knob, the injected FFI dep has no equivalent to\n[`Self::target_dep_overrides`] / [`Self::excluded_default_features`],\nwhich only govern the primary core dep.\n\nA configuration that sets only `ffi_features` and leaves this list\nempty is unaffected: the FFI dependency is still emitted as a single\n`[dependencies]` line. ~keep",
           "items": {
             "$ref": "#/$defs/SwiftTargetDepOverride"
+          },
+          "type": "array"
+        },
+        "lenient_serde_types": {
+          "default": [],
+          "description": "Types whose Swift DTO is generated without `serde(deny_unknown_fields)`: it ignores unknown\nkeys instead of rejecting them. For strict types whose fields use custom input codecs\n(`deserialize_with`, `with`) that the strict Swift decoder cannot mirror. Each entry must name\na type with `deny_unknown_fields`.",
+          "items": {
+            "type": "string"
           },
           "type": "array"
         },
@@ -7223,7 +7874,7 @@
         "bind_via": {
           "$ref": "#/$defs/BridgeBinding",
           "default": "function_param",
-          "description": "How the bridge attaches to the public API.\n\n- `\"function_param\"` (default): the bridge object arrives as a function argument\n  at the position of any `param_name`-matching parameter. This is the legacy mode.\n- `\"options_field\"`: the bridge object lives as a field on a configured options\n  struct that itself arrives as a function argument. Backends emit a host-language\n  field on that struct instead of a separate function parameter; the bridge object\n  is attached to `options.<field>` before the underlying core call."
+          "description": "How the bridge attaches to the public API.\n\n- `\"function_param\"` (default): the bridge object arrives as a function argument\n  at the position of any `param_name`-matching parameter. This is the legacy mode.\n- `\"options_field\"`: the bridge object lives as a field on a configured options\n  struct that itself arrives as a function argument. Backends emit a host-language\n  field on that struct instead of a separate function parameter; the bridge object\n  is attached to `options.<field>` before the underlying core call.\n\nIn both modes the host value must be an **object that provides the trait's methods by\nname**. A bare callable (a Python `lambda`, a JS arrow function, a Ruby `proc`) is not\naccepted: the bridge dispatches `obj.<method>(...)`, never `obj(...)`. Passing one is\nrejected with an error naming the methods the object has to define — a method with a\nRust default would otherwise be skipped silently and the listener would simply never\nfire."
         },
         "clear_fn": {
           "default": null,
@@ -7241,9 +7892,17 @@
             "null"
           ]
         },
+        "exclude_functions": {
+          "default": [],
+          "description": "Free functions that should NOT gain this bridge's extra argument.\n\nEvery generated function that takes the bridge's owning type picks up the bridge\nkeyword by default. List a function's Rust name here to leave it alone — a synchronous\ndiagnostic entry point, say, where a listener has no meaning. Mirrors the\n`exclude_functions` key each `[crates.<lang>]` table already accepts, and is honoured\nidentically by the Rust wrapper, the host-language facade and the type stub.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "exclude_languages": {
           "default": [],
-          "description": "Language backends that should NOT generate this trait bridge.\nUse backend names as they appear in `Backend::name()`, e.g. `[\"elixir\", \"wasm\"]`.\nWhen a backend's name is listed here, the bridge struct and all related code are\nomitted from that backend's output.",
+          "description": "Language backends that should NOT generate this trait bridge.\n\nA target answers to its language name and, where they differ, to its backend's own\nname: `[\"python\"]` and `[\"pyo3\"]` are the same exclusion, as are `node`/`napi`,\n`ruby`/`magnus`, `elixir`/`rustler`, `r`/`extendr` and `c`/`ffi`. When a target is\nlisted here, the bridge struct and everything that references it — the wrapper\nfunctions, the options setter, the registration surface — are omitted from that\ntarget's output.\n\nFor PHP, use `\"php:callbacks\"` to retain the public interface/class and configured\nregister, unregister, and clear symbols while disabling host callback execution.\nRegistration then returns a deterministic unsupported error, while unregister and clear\ncontinue to call the Rust host. This preserves an existing PHP plugin API without\nretaining request-bound Zend values behind `Send + Sync` Rust trait objects. No other\nlanguage supports this suffix. It uses this existing string list so adding the mode does\nnot break Rust callers that construct `TraitBridgeConfig` exhaustively.\n\nAn entry whose language/backend portion names neither a language nor a backend is rejected\nat config resolution rather than silently excluding nothing.",
           "items": {
             "type": "string"
           },
@@ -7347,16 +8006,43 @@
       ],
       "type": "object"
     },
+    "TsrsConfig": {
+      "additionalProperties": false,
+      "description": "The tsrs TypeScript type check, emitted as `[engines.tsrs]`.\n\n```toml\n[workspace.poly.tsrs]\ndir = \"docs-site\"\n```",
+      "properties": {
+        "dir": {
+          "description": "The directory holding the `tsconfig.json`, relative to the repository root. Emitted as\n`dir`.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the type check runs. Emitted as `enabled`.",
+          "type": "boolean"
+        },
+        "project": {
+          "default": null,
+          "description": "A `tsconfig` other than `<dir>/tsconfig.json`. Emitted as `project` when set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dir"
+      ],
+      "type": "object"
+    },
     "TyposConfig": {
       "additionalProperties": false,
-      "description": "Typos spell-checker customisations emitted under `[lint.typos.*]`.\n\nDeclared under `[workspace.poly.typos]` in `alef.toml`. When all\nsub-tables are absent or empty, no `[lint.typos.*]` tables are emitted.\n\n```toml\n[workspace.poly.typos.extend-words]\n# \"typo\" = \"correct\" — set both equal to suppress without correcting.\nflate = \"flate\"\ndelocate = \"delocate\"\n\n[workspace.poly.typos.extend-identifiers]\nPyMuPDF = \"PyMuPDF\"\nPDFium  = \"PDFium\"\n```",
+      "description": "Typos spell-checker customisations emitted under `[engines.typos.*]`.\n\nDeclared under `[workspace.poly.typos]` in `alef.toml`. When all\nsub-tables are absent or empty, no `[engines.typos.*]` tables are emitted.\n\n```toml\n[workspace.poly.typos.extend-words]\n# \"typo\" = \"correct\" — set both equal to suppress without correcting.\nflate = \"flate\"\ndelocate = \"delocate\"\n\n[workspace.poly.typos.extend-identifiers]\nPyMuPDF = \"PyMuPDF\"\nPDFium  = \"PDFium\"\n```",
       "properties": {
         "extend-identifiers": {
           "additionalProperties": {
             "type": "string"
           },
           "default": {},
-          "description": "Extra identifier corrections for the typos spell-checker.\n\nSame semantics as `extend_words` but applied to CamelCase / PascalCase\nidentifiers in source code.\n\nUses [`BTreeMap`] so entries are written in deterministic order.\n\nEmitted as `[lint.typos.extend_identifiers]` in the generated poly.toml.",
+          "description": "Extra identifier corrections for the typos spell-checker.\n\nSame semantics as `extend_words` but applied to CamelCase / PascalCase\nidentifiers in source code.\n\nUses [`BTreeMap`] so entries are written in deterministic order.\n\nEmitted as `[engines.typos.extend_identifiers]` in the generated poly.toml.",
           "type": "object"
         },
         "extend-words": {
@@ -7364,7 +8050,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "Extra word corrections for the typos spell-checker.\n\nKey = the \"incorrect\" spelling typos would flag; value = the intended\nspelling. Set both equal to suppress a false-positive without\nauto-correcting it (e.g. `flate = \"flate\"` keeps `flate` unchanged).\n\nUses [`BTreeMap`] so entries are written to `poly.toml` in\ndeterministic (alphabetical key) order.\n\nEmitted as `[lint.typos.extend_words]` in the generated poly.toml.",
+          "description": "Extra word corrections for the typos spell-checker.\n\nKey = the \"incorrect\" spelling typos would flag; value = the intended\nspelling. Set both equal to suppress a false-positive without\nauto-correcting it (e.g. `flate = \"flate\"` keeps `flate` unchanged).\n\nUses [`BTreeMap`] so entries are written to `poly.toml` in\ndeterministic (alphabetical key) order.\n\nEmitted as `[engines.typos.extend_words]` in the generated poly.toml.",
           "type": "object"
         }
       },
@@ -7372,16 +8058,16 @@
     },
     "UncommentConfig": {
       "additionalProperties": false,
-      "description": "Uncomment linter customisations emitted under `[lint.uncomment]`.\n\nDeclared under `[workspace.poly.uncomment]` in `alef.toml`. When the section\nis absent, no `[lint.uncomment]` table is emitted (the generated output is\nbyte-identical to the default). When present, a `[lint.uncomment]` table is\nemitted with each field rendered under its snake_case poly key.\n\nField defaults mirror poly's own `uncomment` defaults so declaring an empty\n`[workspace.poly.uncomment]` table opts the linter in with poly-default\nbehaviour.\n\n```toml\n[workspace.poly.uncomment]\nenabled = true\nremove-todos = false\npreserve-patterns = [\"allow(\", \"SAFETY:\"]\n```",
+      "description": "Uncomment linter customisations emitted under `[engines.uncomment]`.\n\nDeclared under `[workspace.poly.uncomment]` in `alef.toml`. When the section\nis absent, no `[engines.uncomment]` table is emitted (the generated output is\nbyte-identical to the default). When present, a `[engines.uncomment]` table is\nemitted with each field rendered under its snake_case poly key.\n\nField defaults mirror poly's own `uncomment` defaults so declaring an empty\n`[workspace.poly.uncomment]` table opts the linter in with poly-default\nbehaviour.\n\n```toml\n[workspace.poly.uncomment]\nenabled = true\nremove-todos = false\npreserve-patterns = [\"allow(\", \"SAFETY:\"]\n```",
       "properties": {
         "enabled": {
           "default": true,
-          "description": "Whether the uncomment linter runs at all.\n\nEmitted as `enabled` in the generated `[lint.uncomment]` table.",
+          "description": "Whether the uncomment linter runs at all.\n\nEmitted as `enabled` in the generated `[engines.uncomment]` table.",
           "type": "boolean"
         },
         "preserve-patterns": {
           "default": [],
-          "description": "Extra comment-content substrings that exempt a comment from removal.\n\nEmitted as `preserve_patterns` in the generated `[lint.uncomment]`\ntable. Order is preserved as written. An empty list still emits an empty\narray so the key round-trips.",
+          "description": "Extra comment-content substrings that exempt a comment from removal.\n\nEmitted as `preserve_patterns` in the generated `[engines.uncomment]`\ntable. Order is preserved as written. An empty list still emits an empty\narray so the key round-trips.",
           "items": {
             "type": "string"
           },
@@ -7389,22 +8075,22 @@
         },
         "remove-docs": {
           "default": false,
-          "description": "Whether documentation comments are stripped.\n\nEmitted as `remove_docs` in the generated `[lint.uncomment]` table.",
+          "description": "Whether documentation comments are stripped.\n\nEmitted as `remove_docs` in the generated `[engines.uncomment]` table.",
           "type": "boolean"
         },
         "remove-fixme": {
           "default": false,
-          "description": "Whether `FIXME` comments are stripped.\n\nEmitted as `remove_fixme` in the generated `[lint.uncomment]` table.",
+          "description": "Whether `FIXME` comments are stripped.\n\nEmitted as `remove_fixme` in the generated `[engines.uncomment]` table.",
           "type": "boolean"
         },
         "remove-todos": {
           "default": false,
-          "description": "Whether `TODO` comments are stripped.\n\nEmitted as `remove_todos` in the generated `[lint.uncomment]` table.",
+          "description": "Whether `TODO` comments are stripped.\n\nEmitted as `remove_todos` in the generated `[engines.uncomment]` table.",
           "type": "boolean"
         },
         "use-default-ignores": {
           "default": true,
-          "description": "Whether poly's built-in ignore patterns apply.\n\nEmitted as `use_default_ignores` in the generated `[lint.uncomment]`\ntable.",
+          "description": "Whether poly's built-in ignore patterns apply.\n\nEmitted as `use_default_ignores` in the generated `[engines.uncomment]`\ntable.",
           "type": "boolean"
         }
       },
@@ -7595,6 +8281,11 @@
           },
           "type": "array"
         },
+        "omit_getrandom_02": {
+          "default": false,
+          "description": "Omit the legacy getrandom 0.2 JS feature shim when the WASM graph no longer uses it.",
+          "type": "boolean"
+        },
         "package_name": {
           "default": null,
           "description": "npm package name for the WASM package. Defaults to the Node package\nname with a trailing `-node` removed, plus `-wasm`.",
@@ -7662,6 +8353,13 @@
             "string",
             "null"
           ]
+        },
+        "visitor_context_accessors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Callback-only borrowed string-map accessors, keyed by visitor context type.\n\nWith `[crates.wasm.visitor_context_accessors]` a context getter such as\n`NodeContext.attributes` is defined as a JS property accessor that reads the borrowed\ncore context during the visitor callback, instead of copying the map into the context\nobject on every callback. A visitor that never reads the property never builds the map.\nA context that does not opt in keeps the copied property.",
+          "type": "object"
         },
         "wasm_opt": {
           "default": [],
@@ -7988,10 +8686,14 @@
           "default": {
             "exclude": [],
             "file-safety-exclude": [],
+            "harper": null,
             "hooks-sources": [],
             "lint-workspace": null,
             "per-file-ignores": {},
             "pyrefly-sub-configs": {},
+            "shell-formatter": null,
+            "skif": null,
+            "tsrs": null,
             "typos": {
               "extend-identifiers": {},
               "extend-words": {}
@@ -8077,7 +8779,7 @@
             "type": "boolean"
           },
           "default": {},
-          "description": "Per-target build opt-out toggles, shared across all crates.\n\nKeys are canonical target families — `linux_x64`, `linux_arm64`,\n`linux_x64_musl`, `linux_arm64_musl`, `mac_intel`, `mac_arm`,\n`windows_x64`, `windows_arm64` (see\n[`crate::publish::platform::CANONICAL_TARGET_KEYS`]). Setting a key to\n`false` drops every matching target triple from every language's\ngenerated target list (napi platforms, elixir nif targets, C# RIDs,\nruby cross-platforms, dart native RIDs). Absent keys default to enabled,\nso an empty table leaves generated output unchanged. A per-crate\n`[[crates]] targets` table overrides individual keys.",
+          "description": "Per-target build opt-out toggles, shared across all crates.\n\nKeys are canonical target families — `linux_x64`, `linux_arm64`,\n`linux_x64_musl`, `linux_arm64_musl`, `mac_intel`, `mac_arm`,\n`windows_x64`, `windows_arm64` (see\n[`crate::publish::platform::CANONICAL_TARGET_KEYS`]). Setting a key to\n`false` drops every matching target triple from every language's\ngenerated target list (napi platforms, elixir nif targets, C# RIDs,\nruby cross-platforms, dart native RIDs). The toggles only filter: they\ncannot add a target the generated default lists omit, so `mac_intel = true`\ndoes not restore Intel macOS, which the defaults no longer contain. Name\nsuch a target in an explicit per-language platform list instead. Absent\nkeys leave the default lists unchanged. A per-crate `[[crates]] targets`\ntable overrides individual keys.",
           "type": "object"
         },
         "test": {
@@ -8216,11 +8918,23 @@
       "type": "object"
     }
   },
-  "$id": "https://github.com/xberg-io/alef/releases/download/v0.85.4/alef.schema.json",
+  "$id": "https://github.com/xberg-io/alef/releases/download/v0.135.24/alef.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "JSON Schema for the JSON representation of alef.toml.",
   "properties": {
+    "component_distribution": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ComponentDistributionConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Default download and signature-verification settings for downloadable native\ncomponents, shared by every crate unless overridden by `[crates.component_distribution]`.\nSee [`ComponentDistributionConfig::merge`] for the per-field override rule."
+    },
     "crates": {
       "description": "One entry per independently published binding package.",
       "items": {
@@ -8301,10 +9015,14 @@
         "poly": {
           "exclude": [],
           "file-safety-exclude": [],
+          "harper": null,
           "hooks-sources": [],
           "lint-workspace": null,
           "per-file-ignores": {},
           "pyrefly-sub-configs": {},
+          "shell-formatter": null,
+          "skif": null,
+          "tsrs": null,
           "typos": {
             "extend-identifiers": {},
             "extend-words": {}
@@ -8335,6 +9053,6 @@
   ],
   "title": "Alef configuration",
   "type": "object",
-  "version": "0.85.4",
-  "x-alef-version": "0.85.4"
+  "version": "0.135.24",
+  "x-alef-version": "0.135.24"
 }

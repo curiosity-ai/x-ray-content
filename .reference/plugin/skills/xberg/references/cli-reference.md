@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:fc2412f569929a95cf1b988c5c33aa4d064b52712f8d606de11eb58b3f5d86ff
-Source-Hash: blake3:b4d7bed4b4d3a6a30408bf787c69ff09c73a68092ee161ecf2a72f11338b8435
+Content-Hash: blake3:8d6c6579952ddf042af5645a1d47916190c2ce51a87a7448963b19e43a4f7c4f
+Source-Hash: blake3:01a8dc41db0068fa190f597ba885bef96e702fe5f335d509bc8c1bfaad3e060f
 Schema-Version: v1
 -->
 
@@ -13,9 +13,6 @@ Comprehensive command-line interface for the Xberg document intelligence library
 
 ```bash
 brew install xberg-io/tap/xberg
-# or run without a persistent install (self-installs the binary):
-npx @xberg-io/xberg-cli --help
-uvx --from xberg-cli xberg --help
 ```
 
 Or download a pre-built binary from the [latest GitHub Release](https://github.com/xberg-io/xberg/releases/latest), or build from source:
@@ -75,6 +72,7 @@ xberg extract <path> [FLAGS]
 - `--msg-codepage <n>` — Windows codepage fallback for MSG files.
 - `--max-concurrent <n>` — Max parallel extractions in batch mode.
 - `--max-threads <n>` — Cap all internal thread pools.
+- `--max-concurrent-ocr <n>` — Set concurrent Tesseract recognition sessions, not capped by `--max-threads`.
 - `--cache-namespace <name>` — Cache namespace for tenant isolation.
 - `--cache-ttl-secs <n>` — Per-request cache TTL in seconds.
 
@@ -421,7 +419,7 @@ xberg batch *.pdf --config extraction-config.toml
 
 ```bash
 # Extract to JSON for downstream processing
-xberg extract file.pdf --format json | jq '.content'
+xberg extract file.pdf --format json | jq '.result.content'
 
 # Batch process with error handling
 xberg batch docs/*.pdf --format json || exit 1

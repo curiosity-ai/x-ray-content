@@ -22,7 +22,8 @@
 
 use crate::Result;
 use crate::core::config::ExtractionConfig;
-use crate::extraction::{cells_to_markdown, cells_to_text};
+use crate::extraction::cells_to_text;
+use crate::extraction::markdown::cells_to_markdown;
 use crate::extractors::security::SecurityBudget;
 use crate::plugins::{InternalDocumentExtractor, Plugin};
 use crate::text::utf8_validation;
@@ -409,10 +410,18 @@ fn build_docbook_internal_document(
                         }
                     }
                     "note" | "warning" | "tip" | "caution" | "important" => {
-                        let admonition_text = extract_element_text(&mut reader, budget)?;
-                        if !admonition_text.is_empty() {
-                            builder.push_admonition(tag, None, None);
-                            builder.push_paragraph(&admonition_text, vec![], None, None);
+                        let (title, admonition_text) = extract_text_and_title(&mut reader, budget)?;
+                        if !admonition_text.is_empty() || !title.is_empty() {
+                            // The body is the admonition's own text, as in the other extractors;
+                            // a paragraph after it rendered outside the callout, under the kind. ~keep
+                            let title = (!title.is_empty()).then_some(title.as_str());
+                            let idx = builder.push_admonition(tag, title, None);
+                            builder.set_admonition_body(idx, &admonition_text);
+                            if admonition_text.is_empty() {
+                                // `push_admonition` stored the title as the text; with no body the
+                                // renderers would print it a second time as one. ~keep
+                                builder.set_text(idx, "");
+                            }
                         }
                     }
                     "figure" => {
@@ -796,7 +805,6 @@ fn parse_docbook_single_pass(content: &str, plain: bool, budget: &mut SecurityBu
                             output.push('\n');
                             tables.push(Table {
                                 cells: std::mem::take(&mut current_table),
-                                markdown,
                                 page_number: table_index + 1,
                                 bounding_box: None,
                                 ..Default::default()
@@ -1344,7 +1352,23 @@ fn extract_para_with_annotations(
 /// Extract text content from a DocBook element and its children.
 /// Used for extracting nested content within elements.
 fn extract_element_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudget) -> Result<String> {
+    extract_text_parts(reader, budget, false).map(|(_, text)| text)
+}
+
+/// Like [`extract_element_text`], but the text of a `<title>` child is returned apart, as
+/// `(title, text)`: an admonition's title is not part of its body.
+fn extract_text_and_title(reader: &mut EntityReader<'_>, budget: &mut SecurityBudget) -> Result<(String, String)> {
+    extract_text_parts(reader, budget, true)
+}
+
+fn extract_text_parts(
+    reader: &mut EntityReader<'_>,
+    budget: &mut SecurityBudget,
+    split_title: bool,
+) -> Result<(String, String)> {
     let mut text = String::new();
+    let mut title = String::new();
+    let mut in_title = false;
     let mut depth = 0;
 
     loop {
@@ -1357,6 +1381,10 @@ fn extract_element_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudg
                     let val = std::borrow::Cow::Borrowed(attr.value.as_ref());
                     budget.check_attr(&key, &val)?;
                 }
+                if split_title && depth == 0 {
+                    let name = e.name();
+                    in_title = strip_namespace(&crate::utils::xml_tag_name(name.as_ref())) == "title";
+                }
                 depth += 1;
             }
             Ok(Event::End(_)) => {
@@ -1365,6 +1393,9 @@ fn extract_element_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudg
                 }
                 budget.leave();
                 depth -= 1;
+                if depth == 0 {
+                    in_title = false;
+                }
             }
             Ok(Event::Text(t)) => {
                 let decoded = std::borrow::Cow::Borrowed(t.as_ref());
@@ -1372,6 +1403,7 @@ fn extract_element_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudg
                 let trimmed = decoded.trim();
                 if !trimmed.is_empty() {
                     budget.account_text(trimmed.len())?;
+                    let text = if in_title { &mut title } else { &mut text };
                     if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
                         text.push(' ');
                     }
@@ -1384,6 +1416,7 @@ fn extract_element_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudg
                 let trimmed = decoded_str.trim();
                 if !trimmed.is_empty() {
                     budget.account_text(trimmed.len())?;
+                    let text = if in_title { &mut title } else { &mut text };
                     if !text.is_empty() {
                         text.push(' ');
                     }
@@ -1398,7 +1431,7 @@ fn extract_element_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudg
         }
     }
 
-    Ok(text.trim().to_string())
+    Ok((title.trim().to_string(), text.trim().to_string()))
 }
 
 impl Plugin for DocbookExtractor {
@@ -1637,6 +1670,32 @@ mod tests {
             "expected warning admonition, got: {content}"
         );
         assert!(content.contains("**Tip:**"), "expected tip admonition, got: {content}");
+    }
+
+    #[test]
+    fn should_keep_an_admonition_body_inside_the_admonition() {
+        use crate::types::internal::ElementKind;
+        let docbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<article><title>Test</title><note><para>Careful.</para></note><para>After.</para></article>"#;
+
+        let mut budget = SecurityBudget::with_defaults();
+        let doc = build_docbook_internal_document(docbook, false, &mut budget).expect("Parse failed");
+        let elements: Vec<(String, &str)> = doc
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, ElementKind::Admonition | ElementKind::Paragraph))
+            .map(|e| (format!("{:?}", e.kind), e.text.as_str()))
+            .collect();
+
+        assert_eq!(
+            elements,
+            [
+                ("Admonition".to_string(), "Careful."),
+                ("Paragraph".to_string(), "After.")
+            ]
+        );
+        let markdown = crate::rendering::render_markdown(&doc);
+        assert!(markdown.contains("> [!NOTE]\n> Careful."), "got: {markdown}");
     }
 
     #[test]

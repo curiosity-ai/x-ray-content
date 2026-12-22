@@ -1,6 +1,15 @@
 ---
-name: config-loading-precedence
-description: How Xberg resolves configuration — CLI-mode and server/MCP-mode precedence orders, config file auto-discovery (xberg.toml walk-up, then the user config dir), field-level inline JSON merge (merge_json_into_config), the ExtractionOverrides CLI layer, and the two mechanisms that make a config change silently do nothing. Load when adding a config flag or env var, changing config precedence, or debugging why a setting is or isn't taking effect.
+type: Playbook
+title: Config Loading Precedence
+description: "Resolve config precedence: CLI, server/MCP, walk-up files, JSON and overrides."
+paths:
+  - "crates/xberg/src/core/config/**"
+  - "crates/xberg-cli/src/**"
+x-ai-rulez:
+  kind: skill
+  id: config-loading-precedence
+  metadata:
+    name: config-loading-precedence
 ---
 
 # Configuration Loading & Precedence
@@ -10,7 +19,7 @@ description: How Xberg resolves configuration — CLI-mode and server/MCP-mode p
 1. Individual CLI flags (`--ocr`, `--output-format`, `--chunk`)
 2. Inline JSON config (`--config-json` or `--config-json-base64`)
 3. Config file (`--config path.toml`)
-4. Auto-discovered config (`xberg.toml` in cwd/parents, then the user config dir)
+4. Auto-discovered config (`xberg.{toml,yaml,yml,json}` in cwd/parents, then the user config dir)
 5. Default values
 
 ## Server/MCP Mode Precedence
@@ -22,15 +31,14 @@ description: How Xberg resolves configuration — CLI-mode and server/MCP-mode p
 
 ## Config File Discovery
 
-`ExtractionConfig::discover()` (`core/config/extraction/loaders.rs`) does two different things:
+`ExtractionConfig::discover()` (`core/config/extraction/loaders.rs`) uses the same deterministic
+format precedence at every level:
 
-1. Walks the current directory and its parents looking for **`xberg.toml` only** — no
-   `.yaml`/`.yml`/`.json` at this stage. First hit wins.
+1. Walks the current directory and its parents, probing `xberg.toml`, `xberg.yaml`,
+   `xberg.yml`, then `xberg.json` in each directory. The first hit wins.
 2. If that finds nothing, falls back to the per-user global config directory
    (`dirs::config_dir()/xberg`) and probes four basenames in a fixed order:
    `xberg.toml`, `xberg.yaml`, `xberg.yml`, `xberg.json`.
-
-So a project-local `xberg.yaml` is **not** auto-discovered — pass it with `--config`.
 
 ## Inline JSON Config
 
@@ -63,7 +71,7 @@ max_archive_size = 524288000
 
 ## CLI Flag Overrides
 
-`crates/xberg-cli/src/commands/overrides.rs`: the `ExtractionOverrides` struct's `validate()`
+`crates/xberg-cli/src/commands/overrides/mod.rs`: the `ExtractionOverrides` struct's `validate()`
 runs first, then `apply(self, config: &mut ExtractionConfig)` lays individual CLI flags over
 the merged config. There is no `apply_extraction_overrides()` and no `commands.rs` —
 `commands/` is a directory.
@@ -80,17 +88,17 @@ routes that materialise that struct. Before changing any config default, grep th
 type name (a `pub use module::*;` makes a qualified path unsearchable) and check for a second
 definition.
 
-**Unknown keys are ignored.** `#[serde(deny_unknown_fields)]` is on exactly two structs:
-`ExtractionConfig` (`core/config/extraction/core.rs`) and `UrlExtractionConfig`
-(`core/config/extraction/types.rs`). Every nested config silently ignores a typo'd key, so a
-wrong setting parses clean, does nothing, and the test still passes. Write config fixtures
-against the serde **wire** names (`ChunkingConfig` declares `max_characters` but renames to
-`max_chars`), and assert the parsed config differs from the default rather than that it parsed.
+**Unknown keys are rejected.** Nearly every config struct under `core/config/` (including
+`ExtractionConfig`, `OcrConfig`, `PdfConfig`, `ChunkingConfig` and `LlmConfig`) carries
+`#[serde(deny_unknown_fields)]`, so a typo'd key fails to parse instead of being ignored. Check the
+struct's definition before relying on that for a new one. Write config fixtures against the serde
+**wire** names (`ChunkingConfig`'s `max_characters` is `max_chars` on the wire; the field name
+is only an alias).
 
 ## Critical Rules
 
 1. CLI flags always win over config file
 2. JSON merge is field-level, not whole-object
-3. Auto-discovery walks parents for `xberg.toml` only; other extensions need `--config`
+3. Auto-discovery probes TOML, YAML, YML, then JSON in each directory before walking to its parent
 4. `--config-json-base64` for shell-safe JSON passing
 5. Server config uses `[server]` section + extraction config

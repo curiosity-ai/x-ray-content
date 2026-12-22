@@ -99,6 +99,7 @@ use std::sync::Arc;
 
 use crate::document::PdfDocument;
 use crate::object::Object;
+use crate::rendering::ext_gstate::{SoftMaskValue, parse_ext_g_state_inner};
 
 /// Classification of a PDF blend-mode name into the three categories
 /// §11.7.4.2 cares about.
@@ -233,12 +234,27 @@ pub(crate) struct CmykSidecar {
     /// ASCII and dedups; `/All` and `/None` are filtered out by that
     /// helper per §8.6.6.4.
     spot_names: Vec<String>,
-    /// Stack of per-ink tint planes. Length is `spot_names.len() · w
-    /// · h`. Plane `i` lives at `spots[i·w·h .. (i+1)·w·h]`, one byte
-    /// per pixel (0 = no ink, 255 = full tint). Initialised to zero
-    /// per §11.7.3 ("an additive value of 1.0 or a subtractive tint
-    /// value of 0.0 shall be assumed" for an unset component).
+    /// Stack of per-ink tint planes followed by one backdrop-alpha plane
+    /// per ink. Length is `2 · spot_names.len() · w · h`. Tint plane `i`
+    /// lives at `spots[i·w·h .. (i+1)·w·h]`, one byte per pixel (0 = no
+    /// ink, 255 = full tint). Initialised to zero per §11.7.3 ("an
+    /// additive value of 1.0 or a subtractive tint value of 0.0 shall
+    /// be assumed" for an unset component). Alpha plane `i` lives at
+    /// `spots[(n+i)·w·h .. (n+i+1)·w·h]` with `n = spot_names.len()`: the
+    /// union of the alpha of every paint that reached lane `i` (0 =
+    /// untouched paper, 255 = fully painted). A tint of 0 alone cannot
+    /// tell an explicit tint-0 paint from untouched paper, and §11.3.6
+    /// blends against the backdrop only where its alpha is above 0.
+    /// The two stacks share one buffer so every snapshot, soft-mask
+    /// attenuation and knockout restore of the lanes covers both.
     spots: Vec<u8>,
+    /// The spot inks an overprint laid on the composite raster, which the process plates do not
+    /// hold, eight bytes per pixel: the RGB factor they multiply the process colour by (255 = none)
+    /// and a spare byte, then the RGBA the pixel held once they were laid. A later paint that
+    /// rebuilds the raster from the plates lays the factor back while the pixel still holds that
+    /// RGBA; any other paint changes the pixel and so retires it. Allocated on the first spot
+    /// overprint. ~keep
+    spot_sim: Option<Vec<u8>>,
 }
 
 impl CmykSidecar {
@@ -252,12 +268,38 @@ impl CmykSidecar {
     pub(crate) fn new(width: u32, height: u32, spot_names: Vec<String>) -> Self {
         let pixels = (width as usize) * (height as usize);
         let cmyk = vec![0u8; 4 * pixels];
-        let spots = vec![0u8; spot_names.len() * pixels];
+        let spots = vec![0u8; 2 * spot_names.len() * pixels];
         Self {
             dims: (width, height),
             cmyk,
             spot_names,
             spots,
+            spot_sim: None,
+        }
+    }
+
+    pub(crate) fn image_buffer_bytes(&self) -> u64 {
+        let spot_sim = self.spot_sim.as_ref().map_or(0, Vec::capacity);
+        self.cmyk.capacity() as u64 + self.spots.capacity() as u64 + spot_sim as u64
+    }
+
+    /// The spot simulation factor at `pixel` while the pixel still holds `current`, the RGBA
+    /// recorded when it was laid; `None` when none was laid or another paint has since replaced it.
+    pub(crate) fn spot_sim_factor(&self, pixel: usize, current: &[u8]) -> Option<[u8; 3]> {
+        let entry = self.spot_sim.as_ref()?.get(pixel * 8..pixel * 8 + 8)?;
+        (entry[4..8] == current[..4] && entry[..3] != [255, 255, 255]).then(|| [entry[0], entry[1], entry[2]])
+    }
+
+    /// Record the spot simulation `factor` at `pixel`, laid on a pixel that now holds `rgba`.
+    pub(crate) fn set_spot_sim(&mut self, pixel: usize, factor: [u8; 3], rgba: [u8; 4]) {
+        if self.spot_sim.is_none() && factor == [255, 255, 255] {
+            return;
+        }
+        let pixels = (self.dims.0 as usize) * (self.dims.1 as usize);
+        let plane = self.spot_sim.get_or_insert_with(|| vec![255; pixels * 8]);
+        if let Some(entry) = plane.get_mut(pixel * 8..pixel * 8 + 8) {
+            entry[..3].copy_from_slice(&factor);
+            entry[4..].copy_from_slice(&rgba);
         }
     }
 
@@ -287,27 +329,31 @@ impl CmykSidecar {
     pub(crate) fn spot_plane(&self, index: usize) -> Option<&[u8]> {
         let (w, h) = self.dims;
         let plane_size = (w as usize) * (h as usize);
-        let start = index.checked_mul(plane_size)?;
-        let end = start.checked_add(plane_size)?;
-        if end > self.spots.len() {
+        if index >= self.spot_names.len() {
             return None;
         }
+        let start = index.checked_mul(plane_size)?;
+        let end = start.checked_add(plane_size)?;
         Some(&self.spots[start..end])
     }
 
-    /// Mutable slice over the tint plane for spot ink `index`.
-    /// Returns `None` when `index >= spot_count()`. The per-paint spot
-    /// mirror writes through this accessor to compose new tints
-    /// against the backdrop.
-    pub(crate) fn spot_plane_mut(&mut self, index: usize) -> Option<&mut [u8]> {
+    /// Mutable tint plane and backdrop-alpha plane for spot ink `index`,
+    /// in that order. Returns `None` when `index >= spot_count()`. The
+    /// per-paint spot mirror writes through this accessor to compose new
+    /// tints against the backdrop and to record where the lane is painted.
+    pub(crate) fn spot_lane_mut(&mut self, index: usize) -> Option<(&mut [u8], &mut [u8])> {
         let (w, h) = self.dims;
         let plane_size = (w as usize) * (h as usize);
-        let start = index.checked_mul(plane_size)?;
-        let end = start.checked_add(plane_size)?;
-        if end > self.spots.len() {
+        if index >= self.spot_names.len() {
             return None;
         }
-        Some(&mut self.spots[start..end])
+        let tint_start = index.checked_mul(plane_size)?;
+        let alpha_start = self.spot_names.len().checked_add(index)?.checked_mul(plane_size)?;
+        let (tints, alphas) = self.spots.split_at_mut(alpha_start);
+        Some((
+            &mut tints[tint_start..tint_start + plane_size],
+            &mut alphas[..plane_size],
+        ))
     }
 
     /// Find the spot plane index for an ink name, or `None` when the
@@ -318,18 +364,19 @@ impl CmykSidecar {
         self.spot_names.iter().position(|n| n == ink)
     }
 
-    /// Read-only view of every spot plane stacked end-to-end. Layout
-    /// matches the internal `spots` buffer: plane `i` lives at
-    /// `[i·w·h, (i+1)·w·h)`. Used by the SMask path to snapshot every
-    /// spot lane before the paint mirror writes so the post-paint
-    /// attenuation can blend `m·post + (1-m)·pre` per pixel per lane.
-    pub(crate) fn spots_all(&self) -> &[u8] {
+    /// Read-only view of the whole spot lane state: every tint plane,
+    /// then every backdrop-alpha plane, each `w·h` bytes. Used by the
+    /// SMask path to snapshot every lane before the paint mirror writes
+    /// so the post-paint attenuation can blend `m·post + (1-m)·pre` per
+    /// pixel per plane, and by the knockout replay to snapshot and merge
+    /// the lanes.
+    pub(crate) fn spot_state(&self) -> &[u8] {
         &self.spots
     }
 
-    /// Mutable counterpart of [`Self::spots_all`]. The SMask attenuation
-    /// path writes the per-lane blend back through this slice.
-    pub(crate) fn spots_all_mut(&mut self) -> &mut [u8] {
+    /// Mutable counterpart of [`Self::spot_state`]. The SMask attenuation
+    /// path writes the per-plane blend back through this slice.
+    pub(crate) fn spot_state_mut(&mut self) -> &mut [u8] {
         &mut self.spots
     }
 
@@ -389,37 +436,6 @@ impl CmykSidecar {
     pub(crate) fn spot_plate(&self, ink: &str) -> Option<&[u8]> {
         let idx = self.spot_index(ink)?;
         self.spot_plane(idx)
-    }
-
-    /// Overwrite the packed `(C, M, Y, K)` plane with `data`. Used by
-    /// the knockout-group cumulative replay path to restore the
-    /// group's initial backdrop state before composing each element so
-    /// later paints compose against the backdrop rather than the
-    /// accumulated paint from earlier elements
-    /// (ISO 32000-1 §11.4.6.2).
-    ///
-    /// Panics if `data.len() != self.cmyk.len()`. The caller is the
-    /// knockout-group replay which snapshots the exact buffer before
-    /// the loop.
-    pub(crate) fn restore_cmyk(&mut self, data: &[u8]) {
-        debug_assert_eq!(data.len(), self.cmyk.len());
-        self.cmyk.copy_from_slice(data);
-    }
-
-    /// Overwrite the spot plane stack with `data`. Companion to
-    /// [`Self::restore_cmyk`] for the spot lanes inside a knockout
-    /// group's cumulative replay. ISO 32000-1 §11.3.3 + §11.4.6.2:
-    /// "a single shape value and opacity value shall be maintained at
-    /// each point in the computed group results; they shall apply to
-    /// both process and spot colour components" — so the knockout's
-    /// "compose against backdrop" rule covers the spot lanes too,
-    /// which means each replay iteration must start from the group's
-    /// backdrop spot state, not the previously-composed state.
-    ///
-    /// Panics if `data.len() != self.spots.len()`.
-    pub(crate) fn restore_spots(&mut self, data: &[u8]) {
-        debug_assert_eq!(data.len(), self.spots.len());
-        self.spots.copy_from_slice(data);
     }
 }
 
@@ -496,42 +512,24 @@ pub(crate) fn page_declares_transparency(doc: &PdfDocument, resources: &Object) 
     resources_declare_transparency_or_overprint(doc, resources, &mut visited, 0, false)
 }
 
+/// Reads each state through the shared ExtGState parser, so the sidecar and the
+/// renderers agree on what a key means. Blend mode is compared with `"Normal"`
+/// exactly as the page renderer's `non_trivial` and `transparent` tests do.
+fn ext_g_states_signal(doc: &PdfDocument, ext_g_states: &HashMap<String, Object>, include_overprint: bool) -> bool {
+    ext_g_states.values().any(|state| {
+        let Ok(parsed) = parse_ext_g_state_inner(state, doc) else {
+            return false;
+        };
+        parsed.fill_alpha.is_some_and(|a| a < 1.0)
+            || parsed.stroke_alpha.is_some_and(|a| a < 1.0)
+            || matches!(parsed.smask, Some(SoftMaskValue::Form(_)))
+            || parsed.blend_mode.as_deref().is_some_and(|m| m != "Normal")
+            || (include_overprint && (parsed.stroke_overprint == Some(true) || parsed.fill_overprint == Some(true)))
+    })
+}
+
 fn ext_g_states_signal_transparency_only(doc: &PdfDocument, ext_g_states: &HashMap<String, Object>) -> bool {
-    for state in ext_g_states.values() {
-        let state_resolved = match doc.resolve_object(state) {
-            Ok(o) => o,
-            Err(_) => continue,
-        };
-        let Some(state_dict) = state_resolved.as_dict() else {
-            continue;
-        };
-        for key in ["CA", "ca"] {
-            if let Some(v_raw) = state_dict.get(key) {
-                let v = doc.resolve_object(v_raw).unwrap_or_else(|_| v_raw.clone());
-                let alpha = match v {
-                    Object::Real(r) => r as f32,
-                    Object::Integer(i) => i as f32,
-                    _ => 1.0,
-                };
-                if alpha < 1.0 {
-                    return true;
-                }
-            }
-        }
-        if let Some(smask_raw) = state_dict.get("SMask") {
-            let smask = doc.resolve_object(smask_raw).unwrap_or_else(|_| smask_raw.clone());
-            if !matches!(&smask, Object::Name(n) if n == "None") {
-                return true;
-            }
-        }
-        if let Some(bm_raw) = state_dict.get("BM") {
-            let bm = doc.resolve_object(bm_raw).unwrap_or_else(|_| bm_raw.clone());
-            if bm_is_non_normal(&bm) {
-                return true;
-            }
-        }
-    }
-    false
+    ext_g_states_signal(doc, ext_g_states, false)
 }
 
 /// Conservative detection: does this page declare any resource that
@@ -579,7 +577,7 @@ fn resources_declare_transparency_or_overprint(
     };
 
     if let Some(ext_gs_obj) = res_dict.get("ExtGState")
-        && let Ok(ext_gs_resolved) = doc.resolve_object(ext_gs_obj)
+        && let Ok(ext_gs_resolved) = doc.resolve_borrowed(ext_gs_obj)
         && let Some(ext_g_states) = ext_gs_resolved.as_dict()
     {
         let hit = if include_overprint {
@@ -593,7 +591,7 @@ fn resources_declare_transparency_or_overprint(
     }
 
     if let Some(xobj_obj) = res_dict.get("XObject")
-        && let Ok(xobj_resolved) = doc.resolve_object(xobj_obj)
+        && let Ok(xobj_resolved) = doc.resolve_borrowed(xobj_obj)
         && let Some(xobj_dict) = xobj_resolved.as_dict()
     {
         for raw in xobj_dict.values() {
@@ -607,11 +605,11 @@ fn resources_declare_transparency_or_overprint(
             {
                 continue;
             }
-            let resolved = match doc.resolve_object(raw) {
+            let resolved = match doc.resolve_borrowed(raw) {
                 Ok(o) => o,
                 Err(_) => continue,
             };
-            let dict = match &resolved {
+            let dict = match &*resolved {
                 Object::Stream { dict, .. } => Some(dict),
                 _ => None,
             };
@@ -632,7 +630,7 @@ fn resources_declare_transparency_or_overprint(
             // way the page-level ExtGState does. Recurse on
             // the form's resources (or fall through to the
             // parent's when /Resources is absent). ~keep
-            let form_res = match dict.get("Resources").map(|r| doc.resolve_object(r)) {
+            let form_res = match dict.get("Resources").map(|r| doc.resolve_borrowed(r)) {
                 Some(Ok(o)) => o,
                 _ => continue,
             };
@@ -646,83 +644,7 @@ fn resources_declare_transparency_or_overprint(
 }
 
 fn ext_g_states_signal_transparency(doc: &PdfDocument, ext_g_states: &HashMap<String, Object>) -> bool {
-    for state in ext_g_states.values() {
-        let state_resolved = match doc.resolve_object(state) {
-            Ok(o) => o,
-            Err(_) => continue,
-        };
-        let Some(state_dict) = state_resolved.as_dict() else {
-            continue;
-        };
-        let op_true = state_dict
-            .get("OP")
-            .map(|o| {
-                let resolved = doc.resolve_object(o).unwrap_or_else(|_| o.clone());
-                matches!(resolved, Object::Boolean(true))
-            })
-            .unwrap_or(false);
-        let op_lower_true = state_dict
-            .get("op")
-            .map(|o| {
-                let resolved = doc.resolve_object(o).unwrap_or_else(|_| o.clone());
-                matches!(resolved, Object::Boolean(true))
-            })
-            .unwrap_or(false);
-        if op_true || op_lower_true {
-            return true;
-        }
-        for key in ["CA", "ca"] {
-            if let Some(v_raw) = state_dict.get(key) {
-                let v = doc.resolve_object(v_raw).unwrap_or_else(|_| v_raw.clone());
-                let alpha = match v {
-                    Object::Real(r) => r as f32,
-                    Object::Integer(i) => i as f32,
-                    _ => 1.0,
-                };
-                if alpha < 1.0 {
-                    return true;
-                }
-            }
-        }
-        if let Some(smask_raw) = state_dict.get("SMask") {
-            let smask = doc.resolve_object(smask_raw).unwrap_or_else(|_| smask_raw.clone());
-            if !matches!(&smask, Object::Name(n) if n == "None") {
-                return true;
-            }
-        }
-        // ISO 32000-1 §11.3.5 + §11.6.3: `/BM` may be a name OR an
-        // array of names. For an array, "the first name that names a
-        // blend mode supported by the conforming reader shall be used".
-        // An unrecognised name maps to /Normal per §11.6.3. Walk both
-        // shapes; fire the detection trigger only when the resolved
-        // mode is non-/Normal. The raw `/BM` may itself be an indirect
-        // ref to a name / array, so resolve before classifying. ~keep
-        if let Some(bm_raw) = state_dict.get("BM") {
-            let bm = doc.resolve_object(bm_raw).unwrap_or_else(|_| bm_raw.clone());
-            if bm_is_non_normal(&bm) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Resolve a `/BM` entry to "is this a recognised non-Normal blend
-/// mode?". Handles both the name and array forms per §11.3.5 +
-/// §11.6.3: the array form picks the FIRST recognised name; the name
-/// form is classified directly. Unrecognised names fall through to
-/// /Normal per the §11.6.3 fallback.
-fn bm_is_non_normal(bm: &Object) -> bool {
-    match bm {
-        Object::Name(name) => is_non_normal_mode(name),
-        Object::Array(arr) => arr
-            .iter()
-            .filter_map(Object::as_name)
-            .find(|name| is_recognised_mode(name))
-            .map(is_non_normal_mode)
-            .unwrap_or(false),
-        _ => false,
-    }
+    ext_g_states_signal(doc, ext_g_states, true)
 }
 
 /// True when `name` is one of the standard blend-mode names ISO 32000-1
@@ -749,12 +671,6 @@ pub(crate) fn is_recognised_mode(name: &str) -> bool {
             | "Color"
             | "Luminosity"
     )
-}
-
-/// True when `name` is a recognised non-/Normal blend mode. The
-/// transparency trigger fires only on this set.
-fn is_non_normal_mode(name: &str) -> bool {
-    is_recognised_mode(name) && name != "Normal"
 }
 
 /// Evaluate the §11.3.5.2 separable blend function `B(c_b, c_s)` for
@@ -813,6 +729,35 @@ pub(crate) fn separable_blend(mode: &str, c_b: f32, c_s: f32) -> f32 {
         // unexpected name. ~keep
         _ => c_s,
     }
+}
+
+/// Blend one subtractive tint (a spot ink lane) with the §11.3.5.2 separable blend modes.
+///
+/// ISO 32000-1 §11.3.5 defines every blend function on additive values, so a subtractive tint
+/// `t` is blended as `1 - t` and the result is complemented back. Without that, a Multiply
+/// over a lane with ink gives less ink than either tint, and over an empty lane gives
+/// `0 * t_s = 0`, which erases the source ink that the page render shows.
+///
+/// The lane stores the tint times the backdrop alpha, so `t_b` is premultiplied. `a_b` is the
+/// backdrop alpha of the lane at the pixel: 0 where no paint reached it, 1 where a paint
+/// covered it fully, even a paint of tint 0. §11.3.6 blends the unpremultiplied backdrop colour
+/// `t_b / a_b` and mixes the source with that blend by the alpha:
+/// `(1 - a_b) * t_s + a_b * B(t_b / a_b, t_s)`. The caller composes the result with the stored
+/// `t_b` by the source alpha, which is the premultiplied form of the same formula. Where `a_b`
+/// is 0 the result is `t_s` for every mode. `/Normal`, non-separable modes and unknown names
+/// return `t_s` as they are, because `B(c_b, c_s) = c_s` does not depend on the representation.
+pub(crate) fn blend_subtractive_tint(mode: &str, t_b: f32, a_b: f32, t_s: f32) -> f32 {
+    let (t_b, a_b, t_s) = (t_b.clamp(0.0, 1.0), a_b.clamp(0.0, 1.0), t_s.clamp(0.0, 1.0));
+    let non_separable = matches!(mode, "Normal" | "Hue" | "Saturation" | "Color" | "Luminosity");
+    if non_separable || !is_recognised_mode(mode) {
+        return t_s;
+    }
+    if a_b == 0.0 {
+        return t_s;
+    }
+    let c_b = t_b / a_b;
+    let blended = 1.0 - separable_blend(mode, 1.0 - c_b, 1.0 - t_s);
+    (1.0 - a_b) * t_s + a_b * blended
 }
 
 fn hard_light_component(c_b: f32, c_s: f32) -> f32 {
@@ -1038,9 +983,10 @@ fn process_names_if_valid_prefix(
 /// successfully. Returns `None` for:
 ///  - non-`DeviceN` colour spaces (callers should handle Separation /
 ///    Device-family / ICC / CalGray / CalRGB explicitly),
-///  - DeviceN without `/Process` attribution (the paint is a pure spot
-///    paint; the process-side overprint rule is "preserve backdrop" per
-///    Table 149 row 3, handled by the `SeparationOrDeviceN` class),
+///  - DeviceN without `/Process` attribution (Table 149 row 3: a
+///    colorant named Cyan, Magenta, Yellow or Black writes its process
+///    plate through the renderer's `NamedProcess` class, every other
+///    process plate preserves backdrop through `SeparationOrDeviceN`),
 ///  - DeviceN with a `/Process /ColorSpace` whose array form is neither
 ///    `/ICCBased` (N=1/3/4) nor `/Cal*` (the latter falls through to
 ///    the §10.3.5 RGB inverse). Real PDFs use the four device-family
@@ -1322,20 +1268,10 @@ fn try_retarget_cmyk_via_embedded_profile(
     let dst_profile = doc.output_intent_cmyk_profile()?;
 
     // The embedded /Process /ColorSpace [/ICCBased N 0 R] stream
-    // is at index 1 of cs_arr. Resolve the indirect reference,
-    // decode the stream bytes, parse through IccProfile::parse
-    // (which cross-checks N=4 against the ICC header CMYK
-    // signature). ~keep
+    // is at index 1 of cs_arr. ~keep
     let stream_obj = cs_arr.get(1)?;
     let resolved_stream = doc.resolve_object(stream_obj).ok()?;
-    let dict = resolved_stream.as_dict()?;
-    let declared_n: u8 = dict
-        .get("N")
-        .and_then(Object::as_integer)
-        .filter(|n| *n == 4)
-        .map(|n| n as u8)?;
-    let bytes = resolved_stream.decode_stream_data().ok()?;
-    let src_profile = std::sync::Arc::new(crate::color::IccProfile::parse(bytes, declared_n)?);
+    let src_profile = embedded_process_profile(stream_obj, &resolved_stream, doc)?;
 
     // Identity retarget — both profiles are byte-identical, so any
     // transform we built would round-trip the input through Lab and
@@ -1386,6 +1322,30 @@ fn try_retarget_cmyk_via_embedded_profile(
         out[2].clamp(0.0, 1.0),
         out[3].clamp(0.0, 1.0),
     ))
+}
+
+/// The embedded `/Process /ColorSpace [/ICCBased N 0 R]` CMYK profile of `stream_obj`, resolved
+/// by `resolved_stream`. An indirect stream is decoded and parsed once per document through the
+/// document's ICC cache, so two paints naming the same profile share one parse.
+fn embedded_process_profile(
+    stream_obj: &Object,
+    resolved_stream: &Object,
+    doc: &PdfDocument,
+) -> Option<Arc<crate::color::IccProfile>> {
+    let dict = resolved_stream.as_dict()?;
+    let declared_n: u8 = dict
+        .get("N")
+        .and_then(Object::as_integer)
+        .filter(|n| *n == 4)
+        .map(|n| n as u8)?;
+    let parse = || {
+        let bytes = resolved_stream.decode_stream_data().ok()?;
+        crate::color::IccProfile::parse(bytes, declared_n)
+    };
+    match stream_obj.as_reference() {
+        Some(reference) => doc.icc_cache.profile(reference, i64::from(declared_n), parse),
+        None => parse().map(Arc::new),
+    }
 }
 
 /// Initial colour values for a colour space per ISO 32000-1 §8.6.8
@@ -1735,6 +1695,53 @@ mod tests {
         );
     }
 
+    /// Two images whose DeviceN process colour space names the same indirect `/ICCBased` CMYK
+    /// profile retarget through one decode: the second lookup returns the same profile the
+    /// document's ICC cache holds, not a second parse.
+    #[test]
+    fn two_images_sharing_a_process_profile_decode_it_once() {
+        let mut header = vec![0u8; 128];
+        header[8..12].copy_from_slice(&0x0400_0000u32.to_be_bytes());
+        header[12..16].copy_from_slice(b"prtr");
+        header[16..20].copy_from_slice(b"CMYK");
+        header[20..24].copy_from_slice(b"Lab ");
+        header[36..40].copy_from_slice(b"acsp");
+        let header = std::str::from_utf8(&header).expect("header is ASCII");
+        let profile_object = format!(
+            "6 0 obj\n<< /N 4 /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+            header.len(),
+            header
+        );
+        let (doc, _) = build_doc_with_resources_and_objs("", &["5 0 obj\nnull\nendobj\n", profile_object.as_str()]);
+        let reference = crate::object::ObjectRef { id: 6, generation: 0 };
+        let image_space = || Object::Array(vec![Object::Name("ICCBased".to_string()), Object::Reference(reference)]);
+        let retarget_profile = |space: &Object| {
+            let stream_obj = space.as_array().and_then(|arr| arr.get(1)).expect("profile stream");
+            let resolved = doc.resolve_object(stream_obj).expect("resolve profile stream");
+            embedded_process_profile(stream_obj, &resolved, &doc).expect("profile parses")
+        };
+
+        let first = retarget_profile(&image_space());
+        let second = retarget_profile(&image_space());
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the second image retarget must reuse the first image's decoded profile"
+        );
+        let cached = doc
+            .icc_cache
+            .profile(reference, 4, || {
+                panic!("the retarget must decode through the document cache")
+            })
+            .expect("cached profile");
+        assert!(std::sync::Arc::ptr_eq(&first, &cached));
+        doc.icc_cache.clear();
+        let after_clear = retarget_profile(&image_space());
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &after_clear),
+            "clearing the document cache drops the decoded profile"
+        );
+    }
+
     #[test]
     fn sidecar_allocates_cmyk_and_spot_planes() {
         let s = CmykSidecar::new(10, 5, vec!["PMS 185 C".into(), "Dieline".into()]);
@@ -1794,10 +1801,8 @@ mod tests {
     #[test]
     fn sidecar_spot_plate_returns_named_lane() {
         let mut s = CmykSidecar::new(3, 1, vec!["InkA".into(), "InkB".into()]);
-        let plane_a = s.spot_plane_mut(0).unwrap();
-        plane_a.copy_from_slice(&[10, 20, 30]);
-        let plane_b = s.spot_plane_mut(1).unwrap();
-        plane_b.copy_from_slice(&[40, 50, 60]);
+        s.spot_lane_mut(0).unwrap().0.copy_from_slice(&[10, 20, 30]);
+        s.spot_lane_mut(1).unwrap().0.copy_from_slice(&[40, 50, 60]);
         assert_eq!(s.spot_plate("InkA").unwrap(), &[10, 20, 30]);
         assert_eq!(s.spot_plate("InkB").unwrap(), &[40, 50, 60]);
         // Not-discovered → None (the §8.6.6.3 "no plate" semantic at
@@ -1805,21 +1810,19 @@ mod tests {
         assert!(s.spot_plate("InkC").is_none());
     }
 
-    /// `restore_cmyk` and `restore_spots` overwrite the sidecar's
-    /// process and spot buffers. Used by the knockout-group cumulative
-    /// replay to reset lane state to the group's backdrop between
-    /// element compositions (ISO 32000-1 §11.4.6.2).
+    /// The tint planes come first and the backdrop-alpha planes follow, one pair per lane:
+    /// lane 1 must not alias the alpha plane of lane 0.
     #[test]
-    fn sidecar_restore_cmyk_and_spots_overwrites_buffers() {
-        let mut s = CmykSidecar::new(2, 1, vec!["InkA".into()]);
-        s.cmyk_mut().copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        s.spot_plane_mut(0).unwrap().copy_from_slice(&[9, 10]);
-        let backdrop_cmyk = vec![100u8; 8];
-        let backdrop_spots = vec![50u8; 2];
-        s.restore_cmyk(&backdrop_cmyk);
-        s.restore_spots(&backdrop_spots);
-        assert_eq!(s.cmyk(), backdrop_cmyk.as_slice());
-        assert_eq!(s.spots_all(), backdrop_spots.as_slice());
+    fn sidecar_spot_state_holds_every_tint_plane_then_every_alpha_plane() {
+        let mut s = CmykSidecar::new(2, 1, vec!["InkA".into(), "InkB".into()]);
+        let (tint, alpha) = s.spot_lane_mut(0).unwrap();
+        tint.copy_from_slice(&[1, 2]);
+        alpha.copy_from_slice(&[3, 4]);
+        let (tint, alpha) = s.spot_lane_mut(1).unwrap();
+        tint.copy_from_slice(&[5, 6]);
+        alpha.copy_from_slice(&[7, 8]);
+        assert_eq!(s.spot_state(), &[1, 2, 5, 6, 3, 4, 7, 8]);
+        assert!(s.spot_lane_mut(2).is_none());
     }
 
     /// A test-only `tracing_subscriber::Layer` that captures every
@@ -2299,5 +2302,317 @@ mod tests {
             !page_declares_transparency(&doc, &resources),
             "no ExtGState or XObject → no transparency-only trigger."
         );
+    }
+
+    // Characterization of the ExtGState transparency decision. Each case
+    // states the (transparency-only, transparency-or-overprint) result.
+
+    fn detect(state_body: &str, extras: &[&str]) -> (bool, bool) {
+        let inner = format!("/ExtGState << /T << /Type /ExtGState {state_body} >> >>");
+        let (doc, resources) = build_doc_with_resources_and_objs(&inner, extras);
+        (
+            page_declares_transparency(&doc, &resources),
+            page_declares_transparency_or_overprint(&doc, &resources),
+        )
+    }
+
+    #[test]
+    fn detect_opacity_below_one_fires() {
+        assert_eq!(detect("/ca 0.5", &[]), (true, true));
+        assert_eq!(detect("/CA 0", &[]), (true, true));
+        assert_eq!(detect("/CA -0.5", &[]), (true, true));
+    }
+
+    #[test]
+    fn detect_opaque_or_out_of_range_high_or_missing_opacity_does_not_fire() {
+        assert_eq!(detect("/ca 1.0", &[]), (false, false));
+        assert_eq!(detect("/CA 2.5", &[]), (false, false));
+        assert_eq!(detect("", &[]), (false, false));
+        assert_eq!(detect("/ca /Half", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_nan_opacity_does_not_fire() {
+        let doc = build_doc_with_resources_and_objs("", &[]).0;
+        for key in ["CA", "ca"] {
+            let state = Object::Dictionary(HashMap::from([(key.to_string(), Object::Real(f64::NAN))]));
+            let states = HashMap::from([("T".to_string(), state)]);
+            assert!(!ext_g_states_signal_transparency_only(&doc, &states), "{key}");
+            assert!(!ext_g_states_signal_transparency(&doc, &states), "{key}");
+        }
+    }
+
+    #[test]
+    fn detect_state_behind_indirect_reference() {
+        let inner = "/ExtGState << /T 6 0 R >>";
+        let extras = ["6 0 obj\n<< /Type /ExtGState /ca 0.4 >>\nendobj\n"];
+        let (doc, resources) = build_doc_with_resources_and_objs(inner, &extras);
+        assert!(page_declares_transparency(&doc, &resources));
+        assert!(page_declares_transparency_or_overprint(&doc, &resources));
+    }
+
+    #[test]
+    fn detect_smask_none_does_not_fire() {
+        assert_eq!(detect("/SMask /None", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_smask_none_behind_reference_does_not_fire() {
+        assert_eq!(detect("/SMask 6 0 R", &["6 0 obj\n/None\nendobj\n"]), (false, false));
+    }
+
+    #[test]
+    fn detect_smask_dict_behind_reference_fires() {
+        // Positive control for the test above: the same object number resolves to a
+        // soft-mask dict, so the reference is followed.
+        let dict = "6 0 obj\n<< /S /Alpha /G 7 0 R >>\nendobj\n";
+        assert_eq!(detect("/SMask 6 0 R", &[dict]), (true, true));
+    }
+
+    #[test]
+    fn detect_smask_dict_with_form_reference_fires() {
+        assert_eq!(detect("/SMask << /S /Alpha /G 6 0 R >>", &[]), (true, true));
+    }
+
+    #[test]
+    fn detect_smask_dict_without_form_reference() {
+        // Shared-parser rule (ext_gstate.rs parse_smask): a soft-mask dict
+        // without a /G reference parses to no mask, as it does for the renderers.
+        assert_eq!(detect("/SMask << /S /Alpha >>", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_smask_dict_with_direct_form_value() {
+        // Shared-parser rule (ext_gstate.rs parse_smask): /G must be a
+        // reference; anything else parses to no mask.
+        assert_eq!(detect("/SMask << /S /Alpha /G 7 >>", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_smask_non_name_non_dict() {
+        // Shared-parser rule (ext_gstate.rs parse_smask): only /None and a
+        // dict with /G classify; any other value leaves the mask untouched.
+        assert_eq!(detect("/SMask 3", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_smask_unresolvable_reference() {
+        // Shared-parser rule (ext_gstate.rs parse_smask): a reference
+        // that does not resolve is not a mask.
+        assert_eq!(detect("/SMask 99 0 R", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_blend_mode_names() {
+        assert_eq!(detect("/BM /Multiply", &[]), (true, true));
+        assert_eq!(detect("/BM /Normal", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_blend_mode_unrecognised_name() {
+        // Shared-parser rule (ext_gstate.rs parse_blend_mode): a name that is not a
+        // standard blend mode, /Compatible included, reads as /Normal, as in the
+        // array form.
+        assert_eq!(detect("/BM /NoSuchMode", &[]), (false, false));
+        assert_eq!(detect("/BM /Compatible", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_blend_mode_array_takes_first_recognised_name() {
+        assert_eq!(detect("/BM [/NoSuchMode /Multiply]", &[]), (true, true));
+        assert_eq!(detect("/BM [/NoSuchMode /Normal /Multiply]", &[]), (false, false));
+        assert_eq!(detect("/BM [/NoSuchMode]", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_blend_mode_array_with_reference_element() {
+        // Shared-parser rule (ext_gstate.rs parse_blend_mode): array elements are
+        // resolved before the first recognised name is picked.
+        assert_eq!(detect("/BM [6 0 R]", &["6 0 obj\n/Multiply\nendobj\n"]), (true, true));
+    }
+
+    #[test]
+    fn detect_blend_mode_unresolvable_reference_does_not_fire() {
+        assert_eq!(detect("/BM 99 0 R", &[]), (false, false));
+    }
+
+    #[test]
+    fn detect_overprint_counts_only_for_the_overprint_variant() {
+        assert_eq!(detect("/OP true", &[]), (false, true));
+        assert_eq!(detect("/op true", &[]), (false, true));
+        assert_eq!(detect("/OP false /op true", &[]), (false, true));
+        assert_eq!(detect("/OP true /op false", &[]), (false, true));
+        assert_eq!(detect("/OP false /op false", &[]), (false, false));
+        assert_eq!(detect("/OP 6 0 R", &["6 0 obj\ntrue\nendobj\n"]), (false, true));
+    }
+
+    fn opaque_state() -> Object {
+        Object::Dictionary(HashMap::from([("ca".to_string(), Object::Real(1.0))]))
+    }
+
+    fn transparent_state() -> Object {
+        Object::Dictionary(HashMap::from([("ca".to_string(), Object::Real(0.5))]))
+    }
+
+    /// A document whose object 4 has an xref offset past the end of the file, so loading it
+    /// fails. Returns the document and a reference to that object, which the shared parser refuses.
+    fn doc_with_unreadable_state() -> (PdfDocument, Object) {
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>\nendobj\n",
+            "4 0 obj\n<< /Type /ExtGState /ca 0.5 >>\nendobj\n",
+        ];
+        let mut buf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(buf.len());
+            buf.extend_from_slice(object.as_bytes());
+        }
+        let unreadable = buf.len() + 100_000;
+        let xref_offset = buf.len();
+        buf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for offset in [offsets[0], offsets[1], offsets[2], unreadable] {
+            buf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        buf.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+        let doc = PdfDocument::from_bytes(buf).expect("synthetic PDF parses");
+        let state = Object::Reference(crate::object::ObjectRef { id: 4, generation: 0 });
+        assert!(
+            parse_ext_g_state_inner(&state, &doc).is_err(),
+            "fixture must fail to parse"
+        );
+        (doc, state)
+    }
+
+    #[test]
+    fn detect_state_that_fails_to_parse_does_not_fire() {
+        let (doc, broken) = doc_with_unreadable_state();
+        let states = HashMap::from([("T".to_string(), broken.clone()), ("U".to_string(), opaque_state())]);
+        assert!(!ext_g_states_signal_transparency_only(&doc, &states));
+        assert!(!ext_g_states_signal_transparency(&doc, &states));
+        let with_transparent = HashMap::from([("T".to_string(), broken), ("U".to_string(), transparent_state())]);
+        assert!(ext_g_states_signal_transparency_only(&doc, &with_transparent));
+    }
+
+    #[test]
+    fn blend_subtractive_tint_blends_the_complements() {
+        // Two stacked inks are denser than either: 1 - (1 - 0.5) * (1 - 0.25).
+        assert_eq!(blend_subtractive_tint("Multiply", 0.5, 1.0, 0.25), 0.625);
+        assert_eq!(blend_subtractive_tint("Multiply", 0.25, 1.0, 0.5), 0.625);
+        // Screen of the complements 0.5 and 0.75 is 0.875, so the ink is 0.125.
+        assert_eq!(blend_subtractive_tint("Screen", 0.5, 1.0, 0.25), 0.125);
+        // Darken keeps the denser ink and Lighten keeps the lighter ink.
+        assert_eq!(blend_subtractive_tint("Darken", 0.25, 1.0, 0.5), 0.5);
+        assert_eq!(blend_subtractive_tint("Darken", 0.5, 1.0, 0.25), 0.5);
+        assert_eq!(blend_subtractive_tint("Lighten", 0.25, 1.0, 0.5), 0.25);
+        assert_eq!(blend_subtractive_tint("Lighten", 0.5, 1.0, 0.25), 0.25);
+    }
+
+    #[test]
+    fn blend_subtractive_tint_keeps_the_source_where_the_lane_is_unpainted() {
+        for mode in [
+            "Multiply",
+            "Screen",
+            "Overlay",
+            "Darken",
+            "Lighten",
+            "ColorDodge",
+            "ColorBurn",
+            "HardLight",
+            "SoftLight",
+            "Difference",
+            "Exclusion",
+        ] {
+            assert_eq!(blend_subtractive_tint(mode, 0.0, 0.0, 0.5), 0.5, "{mode}");
+        }
+    }
+
+    #[test]
+    fn blend_subtractive_tint_blends_against_an_explicit_tint_zero_backdrop() {
+        // A paint of tint 0 is a backdrop (alpha 1). Its complement is full additive white, so
+        // the modes that lighten, dodge or burn give no ink; Multiply and Darken keep the source.
+        let expected = [
+            ("Multiply", 0.5),
+            ("Darken", 0.5),
+            ("Difference", 0.5),
+            ("Screen", 0.0),
+            ("Lighten", 0.0),
+            ("Overlay", 0.0),
+            ("HardLight", 0.0),
+            ("SoftLight", 0.0),
+            ("ColorDodge", 0.0),
+            ("ColorBurn", 0.0),
+        ];
+        for (mode, ink) in expected {
+            assert_eq!(blend_subtractive_tint(mode, 0.0, 1.0, 0.5), ink, "{mode}");
+        }
+    }
+
+    #[test]
+    fn blend_subtractive_tint_mixes_the_blend_with_the_source_by_the_backdrop_alpha() {
+        // Lighten over a tint-0 backdrop blends to 0; over untouched paper it gives the source.
+        assert_eq!(blend_subtractive_tint("Lighten", 0.0, 0.5, 0.5), 0.25);
+    }
+
+    #[test]
+    fn blend_subtractive_tint_unpremultiplies_the_stored_backdrop_tint() {
+        // The lane stores the tint times the backdrop alpha: 0.25 at alpha 0.5 is the colour 0.5.
+        // Lighten at tint 0.8 gives ink 0.5 against that colour, mixed with the source by the
+        // alpha: 0.5 * 0.8 + 0.5 * 0.5 = 0.65. Reading 0.25 as the colour would give 0.525.
+        let got = blend_subtractive_tint("Lighten", 0.25, 0.5, 0.8);
+        assert!((got - 0.65).abs() < 1e-6, "{got}");
+        // A stored tint above the alpha cannot come from a paint; the blend clamps the colour to 1.
+        let clamped = blend_subtractive_tint("Multiply", 0.9, 0.5, 0.5);
+        assert!((clamped - (0.5 * 0.5 + 0.5 * 1.0)).abs() < 1e-6, "{clamped}");
+    }
+
+    #[test]
+    fn blend_subtractive_tint_follows_the_soft_light_formula_on_the_complements() {
+        // SoftLight is not self-dual, so the complement round trip moves the overlap value.
+        // Additive backdrop 0.5 and source 0.75 give 0.5 + 0.5 * (sqrt(0.5) - 0.5).
+        let additive = 0.5 + 0.5 * (0.5_f32.sqrt() - 0.5);
+        let got = blend_subtractive_tint("SoftLight", 0.5, 1.0, 0.25);
+        assert!((got - (1.0 - additive)).abs() < 1e-6, "{got}");
+        assert!(
+            (got - separable_blend("SoftLight", 0.5, 0.25)).abs() > 0.01,
+            "control: the blend on the raw tints gives another value"
+        );
+    }
+
+    /// Both modes are self-dual, B(1 - b, 1 - s) = 1 - B(b, s), so the round trip gives the raw value.
+    #[test]
+    fn overlay_and_hard_light_overlap_values_do_not_move_with_the_complement() {
+        for mode in ["Overlay", "HardLight"] {
+            for b in [0.1_f32, 0.3, 0.5, 0.8] {
+                for s in [0.2_f32, 0.5, 0.75] {
+                    let got = blend_subtractive_tint(mode, b, 1.0, s);
+                    assert!((got - separable_blend(mode, b, s)).abs() < 1e-6, "{mode} {b} {s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_subtractive_tint_returns_the_source_where_the_complement_does_not_matter() {
+        for mode in ["Normal", "Hue", "Saturation", "Color", "Luminosity", "NoSuchMode"] {
+            assert_eq!(blend_subtractive_tint(mode, 0.7, 1.0, 0.1), 0.1, "{mode}");
+        }
+    }
+
+    #[test]
+    fn detect_one_transparent_state_among_opaque_ones_fires() {
+        let doc = build_doc_with_resources_and_objs("", &[]).0;
+        let states = HashMap::from([
+            ("A".to_string(), opaque_state()),
+            ("B".to_string(), transparent_state()),
+            ("C".to_string(), opaque_state()),
+        ]);
+        assert!(ext_g_states_signal_transparency_only(&doc, &states));
+        assert!(ext_g_states_signal_transparency(&doc, &states));
+        let all_opaque = HashMap::from([("A".to_string(), opaque_state()), ("C".to_string(), opaque_state())]);
+        assert!(!ext_g_states_signal_transparency_only(&doc, &all_opaque));
     }
 }

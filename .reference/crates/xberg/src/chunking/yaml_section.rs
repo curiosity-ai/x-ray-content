@@ -5,7 +5,7 @@
 //! possible for RAG systems to index configuration files at the section level
 //! rather than as a single monolithic document.
 //!
-//! Both formats are parsed into a value tree (`serde_yaml_ng` for YAML,
+//! Both formats are parsed into a value tree (`yaml_serde` for YAML,
 //! `serde_json` for JSON) and walked with BFS to avoid stack overflow on
 //! deeply nested untrusted input (see RUSTSEC-2024-0012).
 
@@ -14,12 +14,14 @@ use std::collections::VecDeque;
 use crate::error::Result;
 use crate::types::{Chunk, ChunkMetadata, PageBoundary};
 
+use super::boundaries::PageIndex;
 use super::config::{ChunkingConfig, ChunkingResult};
+use super::section_spans::{Span, json_member_spans, yaml_member_spans};
 
 /// Split YAML or JSON text into per-section chunks.
 ///
 /// Detects JSON (starts with `{` or `[`) and parses with `serde_json`.
-/// Otherwise parses with `serde_yaml_ng`. Both are walked with BFS.
+/// Otherwise parses with `yaml_serde`. Both are walked with BFS.
 ///
 /// Falls back to plain text chunking if the input cannot be parsed
 /// or has no extractable mapping keys.
@@ -36,7 +38,8 @@ pub(crate) fn chunk_yaml_by_sections(
     }
 
     let trimmed = text.trim();
-    let sections = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+    let is_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let mut sections = if is_json {
         flatten_json(text)?
     } else {
         flatten_yaml(text)?
@@ -46,12 +49,38 @@ pub(crate) fn chunk_yaml_by_sections(
         return fallback_to_text(text, config);
     }
 
+    assign_source_spans(text, is_json, &mut sections);
+
     build_chunks_from_sections(&sections, config, page_boundaries)
+}
+
+/// Locate each section in the source text, falling back to its nearest located ancestor.
+///
+/// Sections the scanners cannot place keep a `0..0` range.
+fn assign_source_spans(text: &str, is_json: bool, sections: &mut [Section]) {
+    let spans = if is_json {
+        json_member_spans(text)
+    } else {
+        let prefixes: Vec<&[String]> = sections
+            .iter()
+            .flat_map(|section| (1..=section.path.len()).map(|len| &section.path[..len]))
+            .collect();
+        yaml_member_spans(text, prefixes)
+    };
+    for section in sections {
+        let located: Option<Span> = (1..=section.path.len())
+            .rev()
+            .find_map(|len| spans.get(&section.path[..len].join(" > ")).copied());
+        if let Some((start, end)) = located {
+            section.byte_start = start;
+            section.byte_end = end;
+        }
+    }
 }
 
 /// Parse JSON and flatten into leaf sections via BFS.
 ///
-/// Uses serde_json for strict JSON parsing, then converts to serde_yaml_ng::Value
+/// Uses serde_json for strict JSON parsing, then converts to yaml_serde::Value
 /// so both paths share the same BFS walker.
 fn flatten_json(text: &str) -> Result<Vec<Section>> {
     let json_val: serde_json::Value = match serde_json::from_str(text) {
@@ -62,7 +91,7 @@ fn flatten_json(text: &str) -> Result<Vec<Section>> {
         return Ok(Vec::new());
     }
     let yaml_str = serde_json::to_string(&json_val).unwrap_or_default();
-    let yaml_val: serde_yaml_ng::Value = match serde_yaml_ng::from_str(&yaml_str) {
+    let yaml_val: yaml_serde::Value = match yaml_serde::from_str(&yaml_str) {
         Ok(v) => v,
         Err(_) => return Ok(Vec::new()),
     };
@@ -79,7 +108,7 @@ fn flatten_json(text: &str) -> Result<Vec<Section>> {
 
 /// Parse YAML and flatten into leaf sections via BFS.
 fn flatten_yaml(text: &str) -> Result<Vec<Section>> {
-    let parsed: serde_yaml_ng::Value = match serde_yaml_ng::from_str(text) {
+    let parsed: yaml_serde::Value = match yaml_serde::from_str(text) {
         Ok(v) => v,
         Err(_) => return Ok(Vec::new()),
     };
@@ -100,9 +129,9 @@ fn flatten_yaml(text: &str) -> Result<Vec<Section>> {
 /// on deeply nested input (RUSTSEC-2024-0012).
 ///
 /// A node is a leaf if it is not a mapping/object, or is an empty mapping/object.
-fn flatten_value_tree(roots: impl Iterator<Item = (String, serde_yaml_ng::Value)>) -> Vec<Section> {
+fn flatten_value_tree(roots: impl Iterator<Item = (String, yaml_serde::Value)>) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
-    let mut queue: VecDeque<(Vec<String>, serde_yaml_ng::Value)> = VecDeque::new();
+    let mut queue: VecDeque<(Vec<String>, yaml_serde::Value)> = VecDeque::new();
 
     for (key, val) in roots {
         queue.push_back((vec![key], val));
@@ -110,7 +139,7 @@ fn flatten_value_tree(roots: impl Iterator<Item = (String, serde_yaml_ng::Value)
 
     while let Some((path, value)) = queue.pop_front() {
         match value {
-            serde_yaml_ng::Value::Mapping(map) if !map.is_empty() => {
+            yaml_serde::Value::Mapping(map) if !map.is_empty() => {
                 for (k, v) in map {
                     if let Some(key_str) = k.as_str() {
                         let mut child_path = path.clone();
@@ -122,6 +151,7 @@ fn flatten_value_tree(roots: impl Iterator<Item = (String, serde_yaml_ng::Value)
             other => {
                 sections.push(Section {
                     key: path.join(" > "),
+                    path,
                     value: format_yaml_value(&other),
                     byte_start: 0,
                     byte_end: 0,
@@ -134,13 +164,13 @@ fn flatten_value_tree(roots: impl Iterator<Item = (String, serde_yaml_ng::Value)
 }
 
 /// Format a YAML value as a readable string for chunk content.
-fn format_yaml_value(value: &serde_yaml_ng::Value) -> String {
+fn format_yaml_value(value: &yaml_serde::Value) -> String {
     match value {
-        serde_yaml_ng::Value::String(s) => s.clone(),
-        serde_yaml_ng::Value::Null => "null".to_string(),
-        serde_yaml_ng::Value::Bool(b) => b.to_string(),
-        serde_yaml_ng::Value::Number(n) => n.to_string(),
-        other => serde_yaml_ng::to_string(other).unwrap_or_default().trim().to_string(),
+        yaml_serde::Value::String(s) => s.clone(),
+        yaml_serde::Value::Null => "null".to_string(),
+        yaml_serde::Value::Bool(b) => b.to_string(),
+        yaml_serde::Value::Number(n) => n.to_string(),
+        other => yaml_serde::to_string(other).unwrap_or_default().trim().to_string(),
     }
 }
 
@@ -150,16 +180,72 @@ fn fallback_to_text(text: &str, config: &ChunkingConfig) -> Result<ChunkingResul
         chunker_type: super::config::ChunkerType::Text,
         ..config.clone()
     };
-    super::core::chunk_text(text, &fallback_config, None)
+    super::core::chunk_text_lenient(text, &fallback_config, None)
 }
 
-/// Return the page number for a byte offset, or `None` if no boundary covers it.
-fn page_for_offset(offset: usize, boundaries: &[PageBoundary]) -> Option<u32> {
-    boundaries
-        .iter()
-        .find(|b| offset >= b.byte_start && offset < b.byte_end)
-        .map(|b| b.page_number)
-        .or_else(|| boundaries.last().map(|b| b.page_number))
+/// Per-section page data derived from `page_boundaries`.
+struct SectionPageData {
+    first_page: Option<u32>,
+    last_page: Option<u32>,
+    page_spans: Vec<crate::types::PageSpan>,
+}
+
+/// Compute the page data for a section from the pages its source range overlaps.
+///
+/// A section the scanners could not place has an empty range at offset 0 and resolves to the
+/// page containing that offset.
+fn section_page_data(section: &Section, pages: Option<&PageIndex<'_>>) -> SectionPageData {
+    let Some(pages) = pages else {
+        return SectionPageData {
+            first_page: None,
+            last_page: None,
+            page_spans: Vec::new(),
+        };
+    };
+    let end = section.byte_end.max(section.byte_start + 1);
+    let (first_page, last_page) = pages.range(section.byte_start, end);
+    SectionPageData {
+        first_page,
+        last_page,
+        page_spans: pages.spans(section.byte_start, end),
+    }
+}
+
+/// Build `ChunkMetadata` for a section (or sub-chunk) from its byte range, token count,
+/// and page data.
+fn section_chunk_metadata(
+    byte_start: usize,
+    byte_end: usize,
+    token_count: Option<usize>,
+    page_data: &SectionPageData,
+) -> ChunkMetadata {
+    ChunkMetadata {
+        byte_start,
+        byte_end,
+        token_count,
+        chunk_index: 0,
+        total_chunks: 0,
+        first_page: page_data.first_page,
+        last_page: page_data.last_page,
+        heading_context: None,
+        heading_path: Vec::new(),
+        image_indices: Vec::new(),
+        node_ids: Vec::new(),
+        page_spans: page_data.page_spans.clone(),
+        classifications: Vec::new(),
+    }
+}
+
+/// Build a `Chunk` from its content and metadata.
+fn build_chunk(content: String, metadata: ChunkMetadata) -> Chunk {
+    Chunk {
+        content,
+        chunk_type: Default::default(),
+        embedding: None,
+        sparse_embedding: None,
+        late_interaction: None,
+        metadata,
+    }
 }
 
 /// Shared logic: convert Sections into Chunks, handling oversized splitting.
@@ -170,48 +256,22 @@ fn build_chunks_from_sections(
 ) -> Result<ChunkingResult> {
     let mut chunks: Vec<Chunk> = Vec::new();
     let token_counter = super::builder::resolve_token_counter(&config.sizing);
+    let page_index = page_boundaries
+        .filter(|b| !b.is_empty())
+        .map(PageIndex::new)
+        .transpose()?;
 
     for section in sections {
         let prefix = format!("# {}", section.key);
         let content = format!("{}\n\n{}", prefix, section.value.trim());
+        let page_data = section_page_data(section, page_index.as_ref());
 
-        let (first_page, last_page) = match page_boundaries {
-            Some(b) if !b.is_empty() => (
-                page_for_offset(section.byte_start, b),
-                page_for_offset(section.byte_start, b),
-            ),
-            _ => (None, None),
-        };
-        let page_spans: Vec<crate::types::PageSpan> = first_page
-            .map(|page| vec![crate::types::PageSpan { page, bbox: None }])
-            .unwrap_or_default();
-
-        if config.max_characters == 0 || content.len() <= config.max_characters {
-            let token_count = token_counter.as_ref().map(|counter| counter(&content));
-            chunks.push(Chunk {
-                content,
-                chunk_type: Default::default(),
-                embedding: None,
-                sparse_embedding: None,
-                late_interaction: None,
-                metadata: ChunkMetadata {
-                    byte_start: section.byte_start,
-                    byte_end: section.byte_end,
-                    token_count,
-                    chunk_index: 0,
-                    total_chunks: 0,
-                    first_page,
-                    last_page,
-                    heading_context: None,
-                    heading_path: Vec::new(),
-                    image_indices: Vec::new(),
-                    node_ids: Vec::new(),
-                    page_spans: page_spans.clone(),
-                    classifications: Vec::new(),
-                },
-            });
+        if config.max_size == 0 || content.len() <= config.max_size {
+            let token_count = token_counter.as_ref().and_then(|counter| counter(&content));
+            let metadata = section_chunk_metadata(section.byte_start, section.byte_end, token_count, &page_data);
+            chunks.push(build_chunk(content, metadata));
         } else {
-            let sub_result = super::core::chunk_text(
+            let sub_result = super::core::chunk_text_lenient(
                 section.value.trim(),
                 &ChunkingConfig {
                     chunker_type: super::config::ChunkerType::Text,
@@ -220,28 +280,13 @@ fn build_chunks_from_sections(
                 None,
             )?;
             for sub_chunk in sub_result.chunks {
-                chunks.push(Chunk {
-                    content: format!("{}\n\n{}", prefix, sub_chunk.content),
-                    chunk_type: Default::default(),
-                    embedding: None,
-                    sparse_embedding: None,
-                    late_interaction: None,
-                    metadata: ChunkMetadata {
-                        byte_start: section.byte_start + sub_chunk.metadata.byte_start,
-                        byte_end: section.byte_start + sub_chunk.metadata.byte_end,
-                        token_count: sub_chunk.metadata.token_count,
-                        chunk_index: 0,
-                        total_chunks: 0,
-                        first_page,
-                        last_page,
-                        heading_context: None,
-                        heading_path: Vec::new(),
-                        image_indices: Vec::new(),
-                        node_ids: Vec::new(),
-                        page_spans: page_spans.clone(),
-                        classifications: Vec::new(),
-                    },
-                });
+                let metadata = section_chunk_metadata(
+                    section.byte_start,
+                    section.byte_end,
+                    sub_chunk.metadata.token_count,
+                    &page_data,
+                );
+                chunks.push(build_chunk(format!("{}\n\n{}", prefix, sub_chunk.content), metadata));
             }
         }
     }
@@ -260,6 +305,8 @@ fn build_chunks_from_sections(
 
 struct Section {
     key: String,
+    /// Key segments from the document root to this section.
+    path: Vec<String>,
     value: String,
     byte_start: usize,
     byte_end: usize,
@@ -272,7 +319,7 @@ mod tests {
 
     fn make_config() -> ChunkingConfig {
         ChunkingConfig {
-            max_characters: 10000,
+            max_size: 10000,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Yaml,
@@ -408,7 +455,7 @@ mod tests {
         let long_text = "word ".repeat(500);
         let yaml = format!("description: |\n  {}\nother: ok", long_text.trim());
         let config = ChunkingConfig {
-            max_characters: 100,
+            max_size: 100,
             ..make_config()
         };
         let result = chunk_yaml_by_sections(&yaml, &config, None).unwrap();
@@ -468,11 +515,11 @@ mod tests {
     }
 
     #[test]
-    fn test_max_characters_zero_disables_splitting() {
+    fn test_max_size_zero_disables_splitting() {
         let long_text = "word ".repeat(500);
         let yaml = format!("big: |\n  {}\nsmall: ok", long_text.trim());
         let config = ChunkingConfig {
-            max_characters: 0,
+            max_size: 0,
             ..make_config()
         };
         let result = chunk_yaml_by_sections(&yaml, &config, None).unwrap();
@@ -667,7 +714,7 @@ mod tests {
         let long_text = "word ".repeat(500);
         let yaml = format!("description: |\n  {}\nother: ok", long_text.trim());
         let config = ChunkingConfig {
-            max_characters: 100,
+            max_size: 100,
             ..make_config()
         };
         let boundaries = vec![PageBoundary {
@@ -781,7 +828,7 @@ mod tests {
         let long_text = "word ".repeat(500);
         let yaml = format!("description: |\n  {}\nother: ok", long_text.trim());
         let config = ChunkingConfig {
-            max_characters: 100,
+            max_size: 100,
             sizing: crate::core::config::ChunkSizing::Tokenizer {
                 model: "chunking-yaml-oversized-word-count-tokenizer".to_string(),
                 cache_dir: None,

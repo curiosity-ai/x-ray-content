@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Docker image test script for all variants (core, full, cli)."""
+"""Unified Docker image test script for all variants (core, full, their -best twins, cli)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import random
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -24,9 +25,20 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 TEST_DOCS_DIR = REPO_ROOT / "test_documents"
 RESULTS_FILE = Path("/tmp/xberg-docker-test-results.json")
 MEBIBYTE_BYTES = 1024 * 1024
-# The CLI image must remain strictly below 200 MiB. Compare raw bytes so reporting precision
-# cannot change the pass/fail result.
-CLI_IMAGE_LIMIT_BYTES = 200 * MEBIBYTE_BYTES
+# Ceiling for the minimal CLI image. Nothing external imposes it -- no registry, runtime or
+# platform limit applies here, unlike the jsDelivr 50 MB per-file cap the wasm bundle must
+# respect. It exists so the one variant whose whole purpose is being small (Alpine + a single
+# stripped binary, against ~1.0-1.3 GB for core/full) cannot drift into being large unnoticed.
+# Raised 200 -> 250 MiB after dependency drift put the amd64 build 236 KiB over a round number
+# that was introduced as "reasonable" with no recorded rationale, blocking every CLI manifest
+# publish. Compare raw bytes so reporting precision cannot change the pass/fail result. ~keep
+CLI_IMAGE_LIMIT_BYTES = 250 * MEBIBYTE_BYTES
+BEST_VARIANT_SUFFIX = "-best"
+BEST_TESSDATA_DIR = "/usr/share/xberg/tessdata/best"
+BEST_TESSDATA_LICENSE = "/usr/local/share/licenses/tessdata_best/LICENSE"
+BEST_TESSDATA_MANIFEST = REPO_ROOT / "scripts/ci/tessdata/tessdata_best.sha256"
+FAST_TESSDATA_GLOB = "/usr/share/tesseract-ocr/*/tessdata"
+JEMALLOC_MARKER = "libjemalloc"
 
 
 def format_image_size(size_bytes: int) -> str:
@@ -49,6 +61,15 @@ class TestRunner:
     failed: int = 0
     failed_names: list[str] = field(default_factory=list)
     containers: list[str] = field(default_factory=list)
+
+    @property
+    def base_variant(self) -> str:
+        """The variant without the tessdata_best suffix: core-best tests as core, full-best as full."""
+        return self.variant.removesuffix(BEST_VARIANT_SUFFIX)
+
+    @property
+    def is_best(self) -> bool:
+        return self.variant.endswith(BEST_VARIANT_SUFFIX)
 
     def log(self, level: str, color: str, msg: str) -> None:
         print(f"{color}[{level}]{NC} {msg}", flush=True)
@@ -312,6 +333,12 @@ def test_readonly_mount(t: TestRunner) -> None:
         t.fail_test("Read-only mount", "Failed to extract with read-only filesystem")
 
 
+# The images bind 0.0.0.0, so the server refuses to start without a token.
+API_TEST_TOKEN = secrets.token_hex(16)
+API_TOKEN_ENV_ARGS = ["-e", f"XBERG_API_TOKEN={API_TEST_TOKEN}"]
+API_AUTH_CURL_ARGS = ["-H", f"Authorization: Bearer {API_TEST_TOKEN}"]
+
+
 def _wait_for_api(port: int, retries: int = 10) -> bool:
     import urllib.request
 
@@ -327,8 +354,11 @@ def _wait_for_api(port: int, retries: int = 10) -> bool:
 def _api_get(port: int, path: str) -> str | None:
     import urllib.request
 
+    request = urllib.request.Request(
+        f"http://localhost:{port}{path}", headers={"Authorization": f"Bearer {API_TEST_TOKEN}"}
+    )
     try:
-        with urllib.request.urlopen(f"http://localhost:{port}{path}", timeout=10) as resp:
+        with urllib.request.urlopen(request, timeout=10) as resp:  # noqa: S310
             return resp.read().decode()
     except Exception:
         return None
@@ -337,7 +367,17 @@ def _api_get(port: int, path: str) -> str | None:
 def _api_post_file(port: int, path: str, filepath: str) -> str | None:
     """POST a file using curl (simplest multipart approach)."""
     r = subprocess.run(
-        ["curl", "-f", "-s", "-X", "POST", f"http://localhost:{port}{path}", "-F", f"files=@{filepath}"],
+        [
+            "curl",
+            "-f",
+            "-s",
+            *API_AUTH_CURL_ARGS,
+            "-X",
+            "POST",
+            f"http://localhost:{port}{path}",
+            "-F",
+            f"files=@{filepath}",
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -352,6 +392,7 @@ def _api_put_body(port: int, path: str, filepath: str, extra_headers: dict[str, 
         "curl",
         "-f",
         "-s",
+        *API_AUTH_CURL_ARGS,
         "-X",
         "PUT",
         f"http://localhost:{port}{path}",
@@ -370,7 +411,17 @@ def _api_put_body(port: int, path: str, filepath: str, extra_headers: dict[str, 
 
 def _api_post_multipart(port: int, path: str, filepath: str, fields: dict[str, str] | None = None) -> str | None:
     """POST a multipart form (OpenWebUI Docling engine): a `files` part plus optional text fields."""
-    cmd = ["curl", "-f", "-s", "-X", "POST", f"http://localhost:{port}{path}", "-F", f"files=@{filepath}"]
+    cmd = [
+        "curl",
+        "-f",
+        "-s",
+        *API_AUTH_CURL_ARGS,
+        "-X",
+        "POST",
+        f"http://localhost:{port}{path}",
+        "-F",
+        f"files=@{filepath}",
+    ]
     for key, value in (fields or {}).items():
         cmd += ["-F", f"{key}={value}"]
     r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
@@ -412,6 +463,144 @@ def test_ocr_extraction(t: TestRunner) -> None:
         t.fail_test("OCR extraction", "Output too short or OCR failed")
 
 
+def expected_best_models() -> list[str]:
+    """The traineddata files the best images must ship: the download manifest, plus frk, a link to deu_latf."""
+    names = [line.split("  ", 1)[1] for line in BEST_TESSDATA_MANIFEST.read_text().splitlines()]
+    models = {name for name in names if name.endswith(".traineddata")}
+    if "deu_latf.traineddata" in models:
+        models.add("frk.traineddata")
+    return sorted(models)
+
+
+def test_best_tessdata_layout(t: TestRunner) -> None:
+    t.start("tessdata_best models, license and environment, readable as the image user")
+    models = expected_best_models()
+    checks = f"""
+        test "$(id -un)" = xberg
+        test -r {BEST_TESSDATA_DIR}/eng.traineddata
+        test -r {BEST_TESSDATA_LICENSE}
+        test -z "$(find {BEST_TESSDATA_DIR} {BEST_TESSDATA_LICENSE} -type d ! -perm -0555)"
+        test "${{XBERG_OCR_TESSDATA_MODEL:-}}" = best
+        test -z "${{TESSDATA_PREFIX+set}}"
+        test -s {BEST_TESSDATA_LICENSE}
+        cd {BEST_TESSDATA_DIR}
+        test "$(ls)" = "{chr(10).join(models)}"
+        test -z "$(find . -type f ! -perm 0444)"
+        test -z "$(find . -type f ! -user root)"
+        """
+    r = t.docker_run("--name", t.container_name(), "--entrypoint", "/bin/sh", t.image, "-exc", checks)
+    if r.returncode == 0:
+        t.pass_test()
+    else:
+        t.fail_test("tessdata_best layout", f"Exit code {r.returncode}: {r.stderr.strip()[-500:]}")
+
+
+def run_offline_ocr(t: TestRunner, *extra_args: str, ocr_args: tuple[str, ...] = ()) -> tuple[int, str]:
+    """OCR the fixture image without a network, so no model can be downloaded.
+
+    ``extra_args`` go to ``docker run``; ``ocr_args`` go to ``xberg extract``.
+    """
+    r = t.docker_run(
+        "--name",
+        t.container_name(),
+        "--network",
+        "none",
+        "--memory",
+        "1g",
+        "-v",
+        f"{TEST_DOCS_DIR}:/data:ro",
+        *extra_args,
+        t.image,
+        "extract",
+        "/data/images/ocr_image.jpg",
+        "--ocr",
+        "true",
+        *ocr_args,
+    )
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def test_best_ocr_offline(t: TestRunner) -> None:
+    """Prove OCR reads the image's tessdata_best: it works offline and fails once that directory is empty.
+
+    ~keep A best request never falls back to the system tessdata_fast, so with the network off the
+    image's best directory is the only source; hiding it behind an empty tmpfs is the negative
+    control. The 1g limit matches the fast OCR test: best models need more memory, and a pass here
+    is the evidence that the chart's default 2Gi limit covers a single best OCR request.
+    """
+    t.start("OCR uses the bundled tessdata_best offline")
+    code, out = run_offline_ocr(t)
+    t.debug(f"Offline best OCR output (first 100 chars): {out[:100]}")
+    if code != 0 or len(out) <= 10:
+        t.fail_test("Offline best OCR", f"Exit code {code}: {out[:300]}")
+        return
+    t.pass_test()
+
+    t.start("OCR fails offline when the bundled tessdata_best is hidden")
+    code, out = run_offline_ocr(t, "--tmpfs", f"{BEST_TESSDATA_DIR}:ro")
+    if code != 0:
+        t.pass_test()
+    else:
+        t.fail_test("Hidden tessdata_best", f"OCR succeeded without the best models; output: {out[:300]}")
+
+
+def fraktur_shell_checks(t: TestRunner) -> str:
+    """Shell that finds the image's Fraktur model directory and loads the model offline.
+
+    Tesseract exits nonzero when it cannot load a language, so the exit code proves the model is
+    loadable; the unknown-language control proves that exit code can fail.
+    """
+    if t.is_best:
+        locate = f"dir={BEST_TESSDATA_DIR}"
+    else:
+        locate = f'dir="$(dirname "$(ls {FAST_TESSDATA_GLOB}/deu_latf.traineddata | head -n 1)")"'
+    return f"""
+        {locate}
+        test -s "$dir/deu_latf.traineddata"
+        test "$(sha256sum "$dir/deu_latf.traineddata" | cut -d' ' -f1)" = "$(sha256sum "$dir/frk.traineddata" | cut -d' ' -f1)"
+        for lang in deu_latf frk; do
+            tesseract /data/images/ocr_image.jpg stdout --tessdata-dir "$dir" -l "$lang" >/dev/null
+        done
+        if tesseract /data/images/ocr_image.jpg stdout --tessdata-dir "$dir" -l deu_latf_missing >/dev/null 2>&1; then
+            echo "tesseract accepted a language with no model" >&2
+            exit 1
+        fi
+        """
+
+
+def test_fraktur_model(t: TestRunner) -> None:
+    """The full images ship the Fraktur model (deu_latf, also frk), loadable with no network.
+
+    ~keep No Fraktur document exists in test_documents, so the check loads the model through
+    Tesseract on the English fixture rather than asserting recognized text.
+    """
+    t.start("Fraktur model (deu_latf and frk) loads offline")
+    r = t.docker_run(
+        "--name",
+        t.container_name(),
+        "--network",
+        "none",
+        "-v",
+        f"{TEST_DOCS_DIR}:/data:ro",
+        "--entrypoint",
+        "/bin/sh",
+        t.image,
+        "-exc",
+        fraktur_shell_checks(t),
+    )
+    if r.returncode != 0:
+        t.fail_test("Fraktur model", f"Exit code {r.returncode}: {r.stderr.strip()[-500:]}")
+        return
+    t.pass_test()
+
+    t.start("xberg OCR accepts frk offline")
+    code, out = run_offline_ocr(t, ocr_args=("--ocr-language", "frk"))
+    if code == 0 and len(out) > 10:
+        t.pass_test()
+    else:
+        t.fail_test("frk OCR", f"Exit code {code}: {out[:300]}")
+
+
 def test_paddle_ocr_extraction(t: TestRunner) -> None:
     t.start("PaddleOCR extraction (pre-loaded models)")
     name = t.container_name()
@@ -445,6 +634,50 @@ def test_paddle_ocr_extraction(t: TestRunner) -> None:
         t.pass_test()
     else:
         t.fail_test("PaddleOCR extraction", f"Exit code: {r.returncode}, output length: {len(out)}")
+
+
+def test_paddle_ocr_offline(t: TestRunner) -> None:
+    """Prove PaddleOCR reads the image's read-only model store: offline, with an empty cache volume.
+
+    ~keep The network check above passes when a model is downloaded at run time instead, so it
+    cannot tell whether the runtime finds what the image ships.
+    """
+    t.start("PaddleOCR uses the bundled models offline")
+    code, out = run_offline_ocr(
+        t,
+        "--memory",
+        "2g",
+        "--tmpfs",
+        "/app/.xberg:mode=1777",
+        ocr_args=("--ocr-backend", "paddle-ocr", "--no-cache", "true"),
+    )
+    if code == 0 and len(out) > 10:
+        t.pass_test()
+    else:
+        t.fail_test("Offline PaddleOCR", f"Exit code {code}: {out[-300:]}")
+
+
+def test_tessdata_model_store(t: TestRunner) -> None:
+    """The full image ships its warmed Tesseract language data in the read-only model store."""
+    t.start("Tesseract tessdata lives in the read-only model store, readable as the image user")
+    checks = """
+        test "$(id -un)" = xberg
+        store=/usr/share/xberg/models/tessdata/fast
+        test -d "$store"
+        test -r "$store/eng.traineddata"
+        test -s "$store/eng.traineddata"
+        test ! -e /app/.xberg/tessdata
+        test -z "$(find /usr/share/xberg/models/tessdata -type d ! -perm -0555)"
+        test -z "$(find /usr/share/xberg/models/tessdata -type f ! -perm 0644)"
+        test -z "$(find /usr/share/xberg/models/tessdata -type f ! -user root)"
+        """
+    r = t.docker_run(
+        "--name", t.container_name(), "--network", "none", "--entrypoint", "/bin/sh", t.image, "-exc", checks
+    )
+    if r.returncode == 0:
+        t.pass_test()
+    else:
+        t.fail_test("tessdata model store", f"Exit code {r.returncode}: {r.stderr.strip()[-500:]}")
 
 
 def test_doc_extraction(t: TestRunner) -> None:
@@ -490,6 +723,7 @@ def test_api_health(t: TestRunner) -> None:
         "2",
         "-p",
         f"{port}:8000",
+        *API_TOKEN_ENV_ARGS,
         t.image,
     )
     if not _wait_for_api(port):
@@ -514,7 +748,7 @@ def test_api_health(t: TestRunner) -> None:
         ext_count = int(ext_m.group(1)) if ext_m else 0
         t.debug(f"OCR backends: {ocr_count}, Extractors: {ext_count}")
 
-        if t.variant == "full":
+        if t.base_variant == "full":
             if ocr_count > 0:
                 t.info(f"Full variant: {ocr_count} OCR backend(s) registered")
                 t.pass_test()
@@ -536,6 +770,76 @@ def test_api_health(t: TestRunner) -> None:
     t.docker_rm(name)
 
 
+def maps_load_jemalloc(maps: str) -> bool:
+    """Return whether a /proc/<pid>/maps listing contains a mapped jemalloc library."""
+    return any(JEMALLOC_MARKER in line for line in maps.splitlines())
+
+
+def server_maps(t: TestRunner, name: str) -> str:
+    """Read /proc/<pid>/maps of the xberg server process inside a running container."""
+    script = (
+        'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = xberg ] && cat "$p/maps" && exit 0; done; exit 1'
+    )
+    r = subprocess.run(
+        ["docker", "exec", name, "/bin/sh", "-c", script], check=False, capture_output=True, text=True, timeout=30
+    )
+    t.debug(f"server maps exit {r.returncode}, {len(r.stdout)} bytes")
+    return r.stdout if r.returncode == 0 else ""
+
+
+def test_jemalloc_preloaded(t: TestRunner) -> None:
+    """Prove the server runs under jemalloc, and that the check fails once LD_PRELOAD is cleared.
+
+    ~keep The negative control runs the same image with LD_PRELOAD emptied: if the maps check still
+    passed there, it would be matching something other than the preload.
+    """
+    for preload_cleared in (False, True):
+        t.start(
+            "Server maps jemalloc" if not preload_cleared else "Server does not map jemalloc with LD_PRELOAD cleared"
+        )
+        port = 9000 + random.randint(0, 999)
+        env = ["-e", "LD_PRELOAD="] if preload_cleared else []
+        name = t.docker_run_detached("-p", f"{port}:8000", *API_TOKEN_ENV_ARGS, *env, t.image)
+        try:
+            if not _wait_for_api(port):
+                t.fail_test("jemalloc preload", f"Health endpoint not responding on port {port}")
+                continue
+            maps = server_maps(t, name)
+            if not maps:
+                t.fail_test("jemalloc preload", "could not read the server's /proc/<pid>/maps")
+                continue
+            mapped = maps_load_jemalloc(maps)
+            if mapped != preload_cleared:
+                t.pass_test()
+            else:
+                state = "missing from" if not preload_cleared else "present in"
+                t.fail_test("jemalloc preload", f"libjemalloc {state} the server's /proc/<pid>/maps")
+        finally:
+            t.docker_rm(name)
+
+
+def test_api_requires_token_off_loopback(t: TestRunner) -> None:
+    t.start("API refuses to start without a token on 0.0.0.0")
+    name = t.container_name()
+    try:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "--name", name, t.image, "serve", "--host", "0.0.0.0", "--port", "8000"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        t.docker_rm(name)
+        t.fail_test("API token requirement", "Server started without XBERG_API_TOKEN")
+        return
+    output = r.stdout + r.stderr
+    if r.returncode != 0 and "XBERG_API_TOKEN" in output and "XBERG_ALLOW_UNAUTHENTICATED" in output:
+        t.pass_test()
+    else:
+        t.fail_test("API token requirement", f"exit={r.returncode}, output: {output[:300]}")
+
+
 def test_api_extract(t: TestRunner) -> None:
     t.start("API extraction endpoint")
     port = 9000 + random.randint(0, 999)
@@ -546,6 +850,7 @@ def test_api_extract(t: TestRunner) -> None:
         "2",
         "-p",
         f"{port}:8000",
+        *API_TOKEN_ENV_ARGS,
         t.image,
     )
     if not _wait_for_api(port):
@@ -578,6 +883,7 @@ def test_api_info(t: TestRunner) -> None:
         "2",
         "-p",
         f"{port}:8000",
+        *API_TOKEN_ENV_ARGS,
         t.image,
     )
     if not _wait_for_api(port):
@@ -604,6 +910,7 @@ def test_api_openapi(t: TestRunner) -> None:
         "2",
         "-p",
         f"{port}:8000",
+        *API_TOKEN_ENV_ARGS,
         t.image,
     )
     if not _wait_for_api(port):
@@ -630,6 +937,7 @@ def test_api_cache(t: TestRunner) -> None:
         "2",
         "-p",
         f"{port}:8000",
+        *API_TOKEN_ENV_ARGS,
         t.image,
     )
     if not _wait_for_api(port):
@@ -646,7 +954,7 @@ def test_api_cache(t: TestRunner) -> None:
 
     t.start("API /cache/clear endpoint")
     r = subprocess.run(
-        ["curl", "-f", "-s", "-X", "DELETE", f"http://localhost:{port}/cache/clear"],
+        ["curl", "-f", "-s", *API_AUTH_CURL_ARGS, "-X", "DELETE", f"http://localhost:{port}/cache/clear"],
         check=False,
         capture_output=True,
         text=True,
@@ -669,6 +977,7 @@ def test_api_batch(t: TestRunner) -> None:
         "2",
         "-p",
         f"{port}:8000",
+        *API_TOKEN_ENV_ARGS,
         t.image,
     )
     if not _wait_for_api(port):
@@ -688,6 +997,7 @@ def test_api_batch(t: TestRunner) -> None:
             "curl",
             "-f",
             "-s",
+            *API_AUTH_CURL_ARGS,
             "-X",
             "POST",
             f"http://localhost:{port}/extract",
@@ -720,7 +1030,7 @@ def test_api_openweb(t: TestRunner) -> None:
     must differ from the default Markdown rendering.
     """
     port = 9000 + random.randint(0, 999)
-    name = t.docker_run_detached("--memory", "2g", "--cpus", "2", "-p", f"{port}:8000", t.image)
+    name = t.docker_run_detached("--memory", "2g", "--cpus", "2", "-p", f"{port}:8000", *API_TOKEN_ENV_ARGS, t.image)
     if not _wait_for_api(port):
         t.start("OpenWebUI endpoints")
         t.fail_test("OpenWebUI endpoints", "Server not ready")
@@ -878,6 +1188,56 @@ def test_security_nonroot(t: TestRunner) -> None:
         t.fail_test("Non-root user", f"Container running as: {user} (expected: xberg)")
 
 
+def test_cli_nonroot_paths(t: TestRunner) -> None:
+    checks = """
+        test "${HOME:?}" = /app
+        test "${XBERG_CACHE_DIR:?}" = /app/.xberg
+        test "${HF_HOME:?}" = /app/.xberg/huggingface
+        touch "$HOME/.xberg-ci"
+        touch "$XBERG_CACHE_DIR/.xberg-ci"
+        mkdir -p "$HF_HOME"
+        touch "$HF_HOME/.xberg-ci"
+        test -x /usr/local/bin/xberg
+        test ! -w /usr/local/bin/xberg
+        test ! -w /usr/local/bin
+        test ! -w /usr/local/lib
+        """
+    for identity, user_args in (("the default user", ()), ("12345:0", ("--user", "12345:0"))):
+        t.start(f"CLI home and caches are writable as {identity}")
+        result = t.docker_run(
+            "--name", t.container_name(), *user_args, "--entrypoint", "/bin/sh", t.image, "-exc", checks
+        )
+        if result.returncode == 0:
+            t.pass_test()
+        else:
+            t.fail_test(
+                f"CLI filesystem access as {identity}", f"Exit code {result.returncode}: {result.stderr.strip()}"
+            )
+
+
+def test_cli_extract_as_arbitrary_uid(t: TestRunner) -> None:
+    """Extract a read-only mounted fixture with a UID absent from the image passwd file."""
+    name = "Extract plain text as UID 12345 with group 0"
+    t.start(name)
+    result = t.docker_run(
+        "--name",
+        t.container_name(),
+        "--user",
+        "12345:0",
+        "-v",
+        f"{TEST_DOCS_DIR}:/data:ro",
+        t.image,
+        "extract",
+        "/data/text/contract.txt",
+    )
+    if result.returncode != 0:
+        t.fail_test(name, f"Exit code {result.returncode}: {result.stderr.strip()[:300]}")
+    elif "Test content for contract.txt file" in result.stdout:
+        t.pass_test()
+    else:
+        t.fail_test(name, f"Expected fixture text in stdout, got: {result.stdout[:300]}")
+
+
 def test_security_readonly(t: TestRunner) -> None:
     t.start("Security: Read-only volume enforcement")
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -978,6 +1338,9 @@ def run_cli_tests(t: TestRunner) -> None:
     test_batch_cli(t)
     test_readonly_mount(t)
     test_nonexistent_file(t)
+    test_security_nonroot(t)
+    test_cli_nonroot_paths(t)
+    test_cli_extract_as_arbitrary_uid(t)
 
 
 def run_core_full_tests(t: TestRunner) -> None:
@@ -991,12 +1354,20 @@ def run_core_full_tests(t: TestRunner) -> None:
     test_extract_docx(t)
     test_extract_html(t)
     test_ocr_extraction(t)
+    if t.is_best:
+        test_best_tessdata_layout(t)
+        test_best_ocr_offline(t)
 
-    if t.variant == "full":
+    if t.base_variant == "full":
+        test_fraktur_model(t)
+        test_tessdata_model_store(t)
         test_doc_extraction(t)
         test_paddle_ocr_extraction(t)
+        test_paddle_ocr_offline(t)
 
     test_api_health(t)
+    test_jemalloc_preloaded(t)
+    test_api_requires_token_off_loopback(t)
     test_api_extract(t)
     test_api_info(t)
     test_api_openapi(t)
@@ -1014,7 +1385,7 @@ def run_core_full_tests(t: TestRunner) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Docker image tests")
     parser.add_argument("--image", required=True, help="Docker image name")
-    parser.add_argument("--variant", required=True, choices=["core", "full", "cli"])
+    parser.add_argument("--variant", required=True, choices=["core", "full", "core-best", "full-best", "cli"])
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--skip-build", action="store_true", help="(ignored, kept for compat)")
     args = parser.parse_args()

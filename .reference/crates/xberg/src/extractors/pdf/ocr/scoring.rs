@@ -22,12 +22,14 @@ pub(super) const PUA_RANGE_END: u32 = 0xF8FF;
 pub(super) const MIN_OCR_NATIVE_ALNUM_RETENTION_RATIO: f64 = 0.5;
 /// Returns `true` for characters that indicate a broken glyph-to-Unicode mapping rather
 /// than legible text: Unicode Private Use Area codepoints (a common fallback target for
-/// undecodable CID/glyph indices), the replacement character (U+FFFD), and non-whitespace
+/// undecodable CID/glyph indices), the lost-glyph markers (U+FFFD, U+FFFE), and non-whitespace
 /// control characters. Ordinary symbols, punctuation, and emoji are unaffected.
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
 pub(super) fn is_undecodable_char(ch: char) -> bool {
     let code = ch as u32;
-    (PUA_RANGE_START..=PUA_RANGE_END).contains(&code) || ch == '\u{FFFD}' || (ch.is_control() && !ch.is_whitespace())
+    (PUA_RANGE_START..=PUA_RANGE_END).contains(&code)
+        || super::super::unmapped_glyphs::is_lost_glyph(ch)
+        || (ch.is_control() && !ch.is_whitespace())
 }
 #[cfg_attr(alef, alef(skip))]
 #[derive(Debug, Default)]
@@ -37,7 +39,7 @@ pub struct NativeTextStats {
     pub alnum: usize,
     pub meaningful_words: usize,
     pub alnum_ratio: f64,
-    /// Count of Unicode replacement characters (U+FFFD) indicating encoding failures.
+    /// Count of lost-glyph markers (U+FFFD, and U+FFFE for a symbol font) indicating encoding failures.
     pub garbage_char_count: usize,
     /// Fraction of whitespace-delimited words that are 1-2 characters (0.0-1.0).
     /// High values indicate fragmented/garbled text extraction.
@@ -138,7 +140,7 @@ impl NativeTextStats {
         let mut undecodable_count = 0usize;
 
         for ch in text.chars() {
-            if ch == '\u{FFFD}' {
+            if super::super::unmapped_glyphs::is_lost_glyph(ch) {
                 garbage_char_count += 1;
             }
             if is_undecodable_char(ch) {
@@ -247,6 +249,52 @@ pub(crate) fn evaluate_native_text_for_ocr(
 ) -> OcrFallbackDecision {
     evaluate_native_text_for_ocr_with_garbage_threshold(native_text, page_count, thresholds, true)
 }
+/// The clauses of the native-text gate that mark a text layer as unusable regardless of its
+/// size: no alphanumerics, undecodable characters, fragmentation, repeated runs. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn native_text_definitively_failed(
+    stats: &NativeTextStats,
+    has_substantial_content: bool,
+    thresholds: &OcrQualityThresholds,
+    apply_absolute_garbage_threshold: bool,
+) -> bool {
+    // A page with a high fraction of undecodable characters (PUA / replacement / control
+    // garbage) has a broken glyph-to-Unicode mapping regardless of how "substantial" the
+    // page otherwise looks — it is gated only by a minimum character count so a stray
+    // symbol or two on an otherwise short page can't trip it (issue #1254). ~keep
+    let has_undecodable_text_layer = stats.non_whitespace >= thresholds.min_total_non_whitespace
+        && stats.undecodable_ratio >= thresholds.min_undecodable_ratio;
+
+    let has_excessive_garbage =
+        apply_absolute_garbage_threshold && stats.garbage_char_count >= thresholds.min_garbage_chars;
+
+    stats.non_whitespace == 0
+        || stats.alnum == 0
+        || has_excessive_garbage
+        || stats.fragmented_word_ratio >= thresholds.critical_fragmented_word_ratio
+        || has_undecodable_text_layer
+        || (!has_substantial_content
+            && (stats.fragmented_word_ratio >= thresholds.max_fragmented_word_ratio
+                && stats.meaningful_words < thresholds.min_meaningful_words))
+        || (!has_substantial_content
+            && (stats.avg_word_length < thresholds.min_avg_word_length
+                && stats.word_count >= thresholds.min_words_for_avg_length_check))
+        || (!has_substantial_content && stats.consecutive_repeat_ratio >= thresholds.min_consecutive_repeat_ratio)
+}
+/// True when a text layer is readable text that failed the OCR gate on size only: the layer
+/// holds characters and none of the garble clauses of the gate fires. A caller keeps such a
+/// layer beside OCR text that is judged recognition noise. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(crate) fn native_layer_is_clean(native_text: &str, thresholds: &OcrQualityThresholds) -> bool {
+    let readable = super::super::unmapped_glyphs::readable_text(native_text);
+    let trimmed = readable.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stats = NativeTextStats::compute(trimmed, thresholds);
+    let has_substantial_content = stats.non_whitespace as f64 >= MIN_AVG_NON_WHITESPACE_TO_TRUST;
+    !native_text_definitively_failed(&stats, has_substantial_content, thresholds, true)
+}
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
 pub(super) fn evaluate_native_text_for_ocr_with_garbage_threshold(
     native_text: &str,
@@ -289,29 +337,12 @@ pub(super) fn evaluate_native_text_for_ocr_with_garbage_threshold(
         && stats.meaningful_words >= thresholds.min_meaningful_words;
 
     let has_substantial_content = avg_non_whitespace >= MIN_AVG_NON_WHITESPACE_TO_TRUST;
-
-    // A page with a high fraction of undecodable characters (PUA / replacement / control
-    // garbage) has a broken glyph-to-Unicode mapping regardless of how "substantial" the
-    // page otherwise looks — it is gated only by a minimum character count so a stray
-    // symbol or two on an otherwise short page can't trip it (issue #1254). ~keep
-    let has_undecodable_text_layer = stats.non_whitespace >= thresholds.min_total_non_whitespace
-        && stats.undecodable_ratio >= thresholds.min_undecodable_ratio;
-
-    let has_excessive_garbage =
-        apply_absolute_garbage_threshold && stats.garbage_char_count >= thresholds.min_garbage_chars;
-
-    let definitive_failure = stats.non_whitespace == 0
-        || stats.alnum == 0
-        || has_excessive_garbage
-        || stats.fragmented_word_ratio >= thresholds.critical_fragmented_word_ratio
-        || has_undecodable_text_layer
-        || (!has_substantial_content
-            && (stats.fragmented_word_ratio >= thresholds.max_fragmented_word_ratio
-                && stats.meaningful_words < thresholds.min_meaningful_words))
-        || (!has_substantial_content
-            && (stats.avg_word_length < thresholds.min_avg_word_length
-                && stats.word_count >= thresholds.min_words_for_avg_length_check))
-        || (!has_substantial_content && stats.consecutive_repeat_ratio >= thresholds.min_consecutive_repeat_ratio);
+    let definitive_failure = native_text_definitively_failed(
+        &stats,
+        has_substantial_content,
+        thresholds,
+        apply_absolute_garbage_threshold,
+    );
 
     let fallback = if definitive_failure {
         true
@@ -604,6 +635,358 @@ pub(super) fn repaired_marker_line(line: &str, kind: &LineMarkerKind) -> String 
     out.push_str(rest);
     out
 }
+/// Minimum digit count a bare integer must have before it is treated as a grouped value by
+/// [`repair_ocr_numeric_tokens`]'s separator rule (GH#1789). Below this, a 1-3 digit number is
+/// too common as a small quantity, a percentage, or a short id to safely re-punctuate. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const NUMERIC_REPAIR_MIN_SEPARATOR_DIGITS: usize = 4;
+/// Maximum digit count the separator rule will re-punctuate. Above this the token is more
+/// likely an account or reference number than a currency amount, and grouping it would assert
+/// a scale ("hundred million") the source never claimed. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const NUMERIC_REPAIR_MAX_SEPARATOR_DIGITS: usize = 9;
+/// Digits after the decimal point the period rule requires before treating a misread comma as
+/// restored. Financial schedules in this corpus group in exactly three digits (`7,812`); a
+/// different fraction length (`7.81`) is a real decimal, not an OCR miss. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const NUMERIC_REPAIR_GROUP_WIDTH: usize = 3;
+/// Maximum digits before the decimal point the period rule will treat as the misread leading
+/// group of a grouped number (`7.812` -> `7,812`, `812.812` -> `812,812`). Four or more digits
+/// before the point is already an ordinary decimal (`1234.5`), not a split thousands group.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const NUMERIC_REPAIR_PERIOD_LEAD_DIGITS: usize = 3;
+/// Maximum digits the join rule's second (already-grouped) token may carry before its comma
+/// (`2 2,411` -> `22,411`, capturing `2,411`). A three-or-more digit leading group would make
+/// the "lone digit" on its own a implausible split -- a real 3-digit group does not usually
+/// tear a single leading digit off across a rendering gap.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const NUMERIC_REPAIR_JOIN_LEAD_DIGITS: usize = 2;
+/// `true` if `ch` is a character that, immediately adjacent to a digit run, means the run is
+/// already part of a larger token (a longer number, a decimal, an identifier) and must not be
+/// treated as a repair candidate on its own. Shared by every rule in
+/// [`repair_ocr_numeric_tokens`] as the baseline "already inside a word" boundary; individual
+/// rules layer additional forbidden neighbors on top (see each rule's own comment).
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_blocks_word_boundary(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == ','
+}
+/// Group a base-10 digit string with `NUMERIC_REPAIR_GROUP_WIDTH`-digit thousands separators
+/// (`"1172"` -> `"1,172"`). Leading zeros are dropped, matching the reference implementation's
+/// `int(...)` round trip: a token is a magnitude here, not a preserved digit sequence.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_group_digits(digits: &str) -> String {
+    let normalized = digits.parse::<u64>().map(|value| value.to_string()).unwrap_or_default();
+    let bytes = normalized.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / NUMERIC_REPAIR_GROUP_WIDTH);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 && (bytes.len() - index) % NUMERIC_REPAIR_GROUP_WIDTH == 0 {
+            out.push(',');
+        }
+        out.push(*byte as char);
+    }
+    out
+}
+/// Attempt the join rule (`repair.py`'s `J`) at `chars[start]`: a lone digit, a single literal
+/// space, and a `\d{1,2},\d{3}` group join into one number (`"2 2,411"` -> `"22,411"`).
+///
+/// Returns the number of input characters consumed and the replacement text, or `None` if no
+/// match starts here. The lone digit must not itself sit inside a larger token (checked by the
+/// caller via [`numeric_repair_blocks_word_boundary`] on the preceding character), and the
+/// matched group must not be immediately followed by another digit -- otherwise `"2 22,411"`
+/// would wrongly absorb only part of a longer run.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_match_join(chars: &[char], start: usize) -> Option<(usize, String)> {
+    let lone_digit = *chars.get(start)?;
+    if !lone_digit.is_ascii_digit() || chars.get(start + 1) != Some(&' ') {
+        return None;
+    }
+    let group_start = start + 2;
+    let mut lead_digits = 0usize;
+    while lead_digits < NUMERIC_REPAIR_JOIN_LEAD_DIGITS
+        && chars.get(group_start + lead_digits).is_some_and(char::is_ascii_digit)
+    {
+        lead_digits += 1;
+    }
+    for lead_len in (1..=lead_digits).rev() {
+        let comma_at = group_start + lead_len;
+        if chars.get(comma_at) != Some(&',') {
+            continue;
+        }
+        let tail_start = comma_at + 1;
+        let tail_end = tail_start + NUMERIC_REPAIR_GROUP_WIDTH;
+        if tail_end > chars.len() || !chars[tail_start..tail_end].iter().all(char::is_ascii_digit) {
+            continue;
+        }
+        if chars.get(tail_end).is_some_and(char::is_ascii_digit) {
+            continue;
+        }
+        let joined: String = chars[group_start..tail_end].iter().collect();
+        let mut replacement = String::with_capacity(1 + joined.len());
+        replacement.push(lone_digit);
+        replacement.push_str(&joined);
+        return Some((tail_end - start, replacement));
+    }
+    None
+}
+/// Attempt the period rule (`repair.py`'s `P`) at `chars[start]`: a 1-3 digit leading group,
+/// optionally prefixed by `(` and/or `$`, followed by a period and exactly
+/// `NUMERIC_REPAIR_GROUP_WIDTH` digits, is a comma the OCR engine misread as a period
+/// (`"7.812"` -> `"7,812"`). A trailing digit, `%`, `.`, or `,` means this is actually a longer
+/// decimal or percentage, not a grouped amount, and is left alone.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_match_period(chars: &[char], start: usize) -> Option<(usize, String)> {
+    let mut lead_start = start;
+    if chars.get(lead_start) == Some(&'(') {
+        lead_start += 1;
+    }
+    if chars.get(lead_start) == Some(&'$') {
+        lead_start += 1;
+    }
+    let mut lead_digits = 0usize;
+    while lead_digits < NUMERIC_REPAIR_PERIOD_LEAD_DIGITS
+        && chars.get(lead_start + lead_digits).is_some_and(char::is_ascii_digit)
+    {
+        lead_digits += 1;
+    }
+    for lead_len in (1..=lead_digits).rev() {
+        let dot_at = lead_start + lead_len;
+        if chars.get(dot_at) != Some(&'.') {
+            continue;
+        }
+        let frac_start = dot_at + 1;
+        let frac_end = frac_start + NUMERIC_REPAIR_GROUP_WIDTH;
+        if frac_end > chars.len() || !chars[frac_start..frac_end].iter().all(char::is_ascii_digit) {
+            continue;
+        }
+        let blocked_after = chars
+            .get(frac_end)
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '%' | '.' | ','));
+        if blocked_after {
+            continue;
+        }
+        let prefix: String = chars[start..dot_at].iter().collect();
+        let fraction: String = chars[frac_start..frac_end].iter().collect();
+        let mut replacement = String::with_capacity(prefix.len() + 1 + fraction.len());
+        replacement.push_str(&prefix);
+        replacement.push(',');
+        replacement.push_str(&fraction);
+        return Some((frac_end - start, replacement));
+    }
+    None
+}
+/// Attempt the locale-invariant decimal-comma repair at `chars[start]`: a grouped amount whose
+/// decimal comma was read as a dot (`"2.685.95"` -> `"2.685,95"`). The shape is invalid in every
+/// locale — a thousands group followed by a 2-digit group, with no locale using `.` twice in one
+/// number — so unlike the other numeric rules it is safe to apply without `numeric_repair`.
+/// A plain grouped integer (`"1.234.567"`), a version/IP/phone (`"1.2.3"`, `"192.168.1.1"`,
+/// `"555.123.4567"`) and a leading group of four or more digits are left alone.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_match_decimal_comma(chars: &[char], start: usize) -> Option<(usize, String)> {
+    let mut lead_start = start;
+    if chars.get(lead_start) == Some(&'(') {
+        lead_start += 1;
+    }
+    if chars.get(lead_start) == Some(&'$') {
+        lead_start += 1;
+    }
+    let mut lead_digits = 0usize;
+    while lead_digits < NUMERIC_REPAIR_PERIOD_LEAD_DIGITS
+        && chars.get(lead_start + lead_digits).is_some_and(char::is_ascii_digit)
+    {
+        lead_digits += 1;
+    }
+    if lead_digits == 0 || chars.get(lead_start + lead_digits).is_some_and(char::is_ascii_digit) {
+        return None;
+    }
+
+    let mut cursor = lead_start + lead_digits;
+    let mut grouping_groups = 0usize;
+    loop {
+        if chars.get(cursor) != Some(&'.') {
+            return None;
+        }
+        let last_dot = cursor;
+        let group_start = cursor + 1;
+        let mut group_digits = 0usize;
+        while group_digits <= NUMERIC_REPAIR_GROUP_WIDTH
+            && chars.get(group_start + group_digits).is_some_and(char::is_ascii_digit)
+        {
+            group_digits += 1;
+        }
+        match group_digits {
+            NUMERIC_REPAIR_GROUP_WIDTH => {
+                cursor = group_start + NUMERIC_REPAIR_GROUP_WIDTH;
+                if chars.get(cursor) == Some(&'.') {
+                    grouping_groups += 1;
+                    continue;
+                }
+                return None;
+            }
+            2 if grouping_groups > 0 => {
+                let end = group_start + 2;
+                let blocked_after = chars.get(end).is_some_and(|&c| {
+                    c.is_alphanumeric()
+                        || c == '_'
+                        || c == '.'
+                        || c == '%'
+                        || (c == ',' && chars.get(end + 1).is_some_and(char::is_ascii_digit))
+                });
+                if blocked_after {
+                    return None;
+                }
+                let prefix: String = chars[start..last_dot].iter().collect();
+                let fraction: String = chars[group_start..end].iter().collect();
+                let mut replacement = String::with_capacity(prefix.len() + 1 + fraction.len());
+                replacement.push_str(&prefix);
+                replacement.push(',');
+                replacement.push_str(&fraction);
+                return Some((end - start, replacement));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The always-safe subset of [`repair_ocr_numeric_tokens`]: rewrite only a dotted thousands
+/// group whose final dot is a misplaced decimal comma (`"2.685.95"` -> `"2.685,95"`).
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(crate) fn repair_ocr_decimal_comma_tokens(text: &str) -> std::borrow::Cow<'_, str> {
+    let (repaired, changed) = numeric_repair_apply_rule(text, |_| false, numeric_repair_match_decimal_comma);
+    if changed {
+        std::borrow::Cow::Owned(repaired)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Attempt the separator rule (`repair.py`'s `S`) at `chars[start]`: a bare `NUMERIC_REPAIR_MIN
+/// _SEPARATOR_DIGITS`-to-`NUMERIC_REPAIR_MAX_SEPARATOR_DIGITS`-digit integer, optionally
+/// parenthesized, gets thousands separators (`"1172"` -> `"1,172"`). Never applied directly
+/// after a `FY` header token (`"FY 2025"` stays a year), which the generic word-boundary check
+/// alone would not catch because the character right before the digits is a space, not a word
+/// character.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_match_separator(chars: &[char], start: usize) -> Option<(usize, String)> {
+    if start >= 3 && chars[start - 3] == 'F' && chars[start - 2] == 'Y' && chars[start - 1] == ' ' {
+        return None;
+    }
+    let has_open = chars.get(start) == Some(&'(');
+    let digits_start = if has_open { start + 1 } else { start };
+    let mut digit_count = 0usize;
+    while digit_count < NUMERIC_REPAIR_MAX_SEPARATOR_DIGITS
+        && chars.get(digits_start + digit_count).is_some_and(char::is_ascii_digit)
+    {
+        digit_count += 1;
+    }
+    if digit_count < NUMERIC_REPAIR_MIN_SEPARATOR_DIGITS {
+        return None;
+    }
+    let digits_end = digits_start + digit_count;
+    let has_close = chars.get(digits_end) == Some(&')');
+    let after = if has_close { digits_end + 1 } else { digits_end };
+    let blocked_after = chars
+        .get(after)
+        .is_some_and(|&c| numeric_repair_blocks_word_boundary(c) || matches!(c, '%' | '-' | '/'));
+    if blocked_after {
+        return None;
+    }
+    let digits: String = chars[digits_start..digits_end].iter().collect();
+    let mut replacement = String::new();
+    if has_open {
+        replacement.push('(');
+    }
+    replacement.push_str(&numeric_repair_group_digits(&digits));
+    if has_close {
+        replacement.push(')');
+    }
+    Some((after - start, replacement))
+}
+/// Run one repair rule over `chars` left to right, calling `matcher` at every position whose
+/// preceding character does not already block a match. Shared driver for the three
+/// [`repair_ocr_numeric_tokens`] rules, which differ only in `matcher` and in which characters
+/// additionally block the position on the left (`extra_left_block`).
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn numeric_repair_apply_rule(
+    text: &str,
+    extra_left_block: impl Fn(char) -> bool,
+    matcher: impl Fn(&[char], usize) -> Option<(usize, String)>,
+) -> (String, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let left_blocked =
+            index > 0 && (numeric_repair_blocks_word_boundary(chars[index - 1]) || extra_left_block(chars[index - 1]));
+        if !left_blocked && let Some((consumed, replacement)) = matcher(&chars, index) {
+            out.push_str(&replacement);
+            index += consumed;
+            changed = true;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    (out, changed)
+}
+/// Repair OCR tokens that are clearly numeric but were mis-recognized in one of three shapes
+/// Tesseract reliably produces on financial tables (GH#1789): a dropped thousands separator
+/// (`"1172"` for `"1,172"`), a decimal-point misread of a grouping comma (`"7.812"` for
+/// `"7,812"`), and a single number split at a rendering gap into two tokens (`"2 2,411"` for
+/// `"22,411"`). The digits Tesseract reads are correct; only the punctuation is wrong, so this
+/// is a punctuation repair, never a digit correction.
+///
+/// This is deliberately **not** wired in unconditionally the way [`repair_ocr_list_markers`]
+/// is: `[ocr] numeric_repair = true` gates every call site (see
+/// `OcrConfig::numeric_repair`, default `false`). The list-marker repairs above are safe
+/// unconditionally because every ambiguous case is resolved by looking at neighboring list
+/// markers on the same page; this repair has no equivalent column-level context available at
+/// the point OCR text comes back as a flat string; `"1.234,56"` and `"1,234.56"` both mean the
+/// same number and it cannot tell which convention a given page used. Each rule keeps its
+/// pattern deliberately narrow (see the per-rule doc comments), and the issue's own measurement
+/// -- 165 repaired tokens across 33 OCR runs with zero corruptions -- is evidence for those
+/// specific rules on that specific corpus, not a proof that no locale or corpus can defeat
+/// them. Until this can consult table/column context to infer the locale in play, it stays
+/// opt-in.
+///
+/// Applied in the same order as the reference implementation, with the locale-invariant
+/// decimal-comma rule first: decimal comma, join, period, then separator, so a split grouped
+/// number is reassembled before either punctuation rule looks at it.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(crate) fn repair_ocr_numeric_tokens(text: &str) -> std::borrow::Cow<'_, str> {
+    let (decimal_fixed, decimal_changed) =
+        numeric_repair_apply_rule(text, |_| false, numeric_repair_match_decimal_comma);
+    let (joined, join_changed) = numeric_repair_apply_rule(&decimal_fixed, |_| false, numeric_repair_match_join);
+    let (period_fixed, period_changed) = numeric_repair_apply_rule(&joined, |_| false, numeric_repair_match_period);
+    let (separated, separator_changed) = numeric_repair_apply_rule(
+        &period_fixed,
+        |c: char| matches!(c, '-' | '/'),
+        numeric_repair_match_separator,
+    );
+    if decimal_changed || join_changed || period_changed || separator_changed {
+        std::borrow::Cow::Owned(separated)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+/// Whether an OCR run configured this way returns prose that [`repair_ocr_numeric_tokens`] may
+/// be applied to, rather than markup it would corrupt.
+///
+/// `TesseractConfig::output_format` selects the renderer inside the backend (`ocr::processor::
+/// execution`'s `raw_content` match): `"hocr"` returns hOCR HTML and `"tsv"` returns Tesseract's
+/// tab-separated word table. Both carry pixel coordinates as bare space- or tab-delimited
+/// integers, which is exactly the shape the separator rule re-punctuates -- `bbox 1234 567`
+/// becomes `bbox 1,234 567`, and at the default 300 dpi a Letter page is 2550x3300 px, so
+/// four-digit coordinates are the norm rather than an edge case (GH#1836). An allowlist, not a
+/// denylist, so a renderer added later defaults to "not repairable" instead of being silently
+/// corrupted. `None` is repairable because `TesseractConfig::default` renders `"markdown"`. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(crate) fn ocr_content_is_repairable_prose(ocr_config: &crate::core::config::OcrConfig) -> bool {
+    match ocr_config.tesseract_config.as_ref() {
+        Some(tesseract_config) => matches!(tesseract_config.output_format.as_str(), "text" | "markdown"),
+        None => true,
+    }
+}
 /// The backend-native-scale confidence floor a page's confidence must clear, or `false` if
 /// this backend's confidence cannot be used as a calibrated diagnostic at all.
 ///
@@ -632,7 +1015,7 @@ pub(super) struct OcrRecognitionNoiseDecision {
 }
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
 impl OcrRecognitionNoiseDecision {
-    fn suspected(self) -> bool {
+    pub(super) fn suspected(self) -> bool {
         self.low_confidence || self.fragmented_noise
     }
 }
@@ -719,13 +1102,7 @@ pub(crate) fn page_ocr_confidence(
 /// scanned table becomes its most likely false positive.
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
 pub(super) fn ocr_output_stats(text: &str, thresholds: &OcrQualityThresholds) -> NativeTextStats {
-    let normalized = normalize_markdown_for_scoring(text.trim());
-    let scoring_input = if normalized.trim().is_empty() {
-        text.trim()
-    } else {
-        normalized.as_str()
-    };
-    NativeTextStats::compute(scoring_input, thresholds)
+    NativeTextStats::compute(&scoring_input(text.trim()), thresholds)
 }
 /// Is this OCR result recognition noise rather than page content?
 ///
@@ -755,6 +1132,25 @@ pub(crate) fn is_ocr_recognition_noise(text: &str, thresholds: &OcrQualityThresh
         return false;
     }
     stats.fragmented_word_ratio >= thresholds.max_ocr_output_fragmented_word_ratio
+}
+/// Whether the text has too few words for [`is_ocr_recognition_noise`] to judge it.
+#[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "pdf"))]
+pub(super) fn is_below_noise_check_minimum(text: &str, thresholds: &OcrQualityThresholds) -> bool {
+    ocr_output_stats(text, thresholds).word_count < thresholds.min_words_for_ocr_output_check
+}
+
+/// The pool already met the minimum sample size. Compare a member's own fragmentation
+/// without the sample size guard, so a short clean read need not share the pool's verdict.
+#[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "pdf"))]
+pub(super) fn small_read_has_fragmented_words(text: &str, thresholds: &OcrQualityThresholds) -> bool {
+    let input = scoring_input(text.trim());
+    let (words, short) = input
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphabetic))
+        .fold((0, 0), |(words, short), word| {
+            (words + 1, short + usize::from(word.chars().nth(2).is_none()))
+        });
+    short as f64 / words.max(1) as f64 >= thresholds.max_ocr_output_fragmented_word_ratio
 }
 /// Whether a page's Tesseract dictionary-invalid-word ratio crosses the configured
 /// threshold, supplementing [`is_ocr_recognition_noise`] rather than replacing it.
@@ -854,57 +1250,7 @@ pub(super) fn accept_or_reject_ocr_page(
         discarded,
         "OCR output triggered recognition-noise diagnostics"
     );
-    // Name only the signals that actually fired. Leading with the fragmentation numbers
-    // unconditionally would report a ratio *below* its own threshold as the reason whenever
-    // the dictionary signal is what rejected the page.
-    let mut reasons: Vec<String> = Vec::new();
-    if recognition_noise.low_confidence {
-        let scale_max = match confidence_semantics {
-            crate::plugins::ConfidenceSemantics::Legibility { scale_max } => scale_max,
-            _ => 100.0,
-        };
-        reasons.push(format!(
-            "mean confidence {:.0}% of scale is below threshold {:.0}%",
-            (confidence.unwrap_or_default() / scale_max) * 100.0,
-            thresholds.min_ocr_mean_confidence
-        ));
-    }
-    if recognition_noise.fragmented_noise {
-        reasons.push(format!(
-            "{:.0}% of {} words are 1-2 characters, threshold {:.0}%",
-            stats.fragmented_word_ratio * 100.0,
-            stats.word_count,
-            thresholds.max_ocr_output_fragmented_word_ratio * 100.0
-        ));
-    }
-    if let Some(ratio) = dict_invalid_word_ratio
-        && dictionary_noise
-    {
-        reasons.push(format!(
-            "{:.0}% of dictionary-checkable words are dictionary-invalid, threshold {:.0}%",
-            ratio * 100.0,
-            thresholds.max_ocr_output_dict_invalid_word_ratio * 100.0
-        ));
-    }
-    warnings.push(crate::types::ProcessingWarning {
-        source: std::borrow::Cow::Borrowed("ocr"),
-        message: std::borrow::Cow::Owned(if discarded {
-            format!(
-                "Page {} produced suspected OCR recognition noise ({}); its text was discarded \
-                 because discard_suspected_ocr_noise is enabled.",
-                page_index + 1,
-                reasons.join("; ")
-            )
-        } else {
-            format!(
-                "Page {} produced suspected OCR recognition noise ({}); its text was retained. \
-                 Set discard_suspected_ocr_noise to true to discard suspected noise.",
-                page_index + 1,
-                reasons.join("; ")
-            )
-        }),
-    });
-    let verdict = Some(OcrPageNoiseVerdict {
+    let verdict = OcrPageNoiseVerdict {
         page_index,
         low_confidence: recognition_noise.low_confidence,
         fragmented_noise: recognition_noise.fragmented_noise,
@@ -914,7 +1260,9 @@ pub(super) fn accept_or_reject_ocr_page(
         mean_confidence: confidence,
         dict_invalid_word_ratio,
         discarded,
-    });
+    };
+    warnings.push(ocr_noise_warning(&verdict, thresholds, confidence_semantics));
+    let verdict = Some(verdict);
     if discarded {
         OcrPageAcceptance {
             content: String::new(),
@@ -929,6 +1277,87 @@ pub(super) fn accept_or_reject_ocr_page(
         }
     }
 }
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const RETAINED_NOISE_DISPOSITION: &str =
+    "its text was retained. Set discard_suspected_ocr_noise to true to discard suspected noise.";
+
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const DISCARDED_TEXT_KEPT_TABLES_DISPOSITION: &str = "its text was discarded and its tables were kept.";
+
+/// The warning of a read that was refused as noise but whose tables were kept, from one of the
+/// "text was retained" warnings of that read.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(super) fn tables_kept_noise_warning(retained: crate::types::ProcessingWarning) -> crate::types::ProcessingWarning {
+    let stem = retained
+        .message
+        .strip_suffix(RETAINED_NOISE_DISPOSITION)
+        .unwrap_or(&retained.message);
+    crate::types::ProcessingWarning {
+        source: retained.source.clone(),
+        message: format!("{stem}{DISCARDED_TEXT_KEPT_TABLES_DISPOSITION}").into(),
+    }
+}
+
+/// Whether a warning says that the noisy text of its page was kept.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(super) fn is_retained_noise_warning(warning: &crate::types::ProcessingWarning) -> bool {
+    warning.message.ends_with(RETAINED_NOISE_DISPOSITION)
+}
+
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(super) fn ocr_noise_warning(
+    verdict: &OcrPageNoiseVerdict,
+    thresholds: &OcrQualityThresholds,
+    confidence_semantics: crate::plugins::ConfidenceSemantics,
+) -> crate::types::ProcessingWarning {
+    // Name only the signals that actually fired. Leading with the fragmentation numbers
+    // unconditionally would report a ratio *below* its own threshold as the reason whenever
+    // the dictionary signal is what rejected the page.
+    let mut reasons: Vec<String> = Vec::new();
+    if verdict.low_confidence {
+        let scale_max = match confidence_semantics {
+            crate::plugins::ConfidenceSemantics::Legibility { scale_max } => scale_max,
+            _ => 100.0,
+        };
+        reasons.push(format!(
+            "mean confidence {:.0}% of scale is below threshold {:.0}%",
+            (verdict.mean_confidence.unwrap_or_default() / scale_max) * 100.0,
+            thresholds.min_ocr_mean_confidence
+        ));
+    }
+    if verdict.fragmented_noise {
+        reasons.push(format!(
+            "{:.0}% of {} words are 1-2 characters, threshold {:.0}%",
+            verdict.fragmented_word_ratio * 100.0,
+            verdict.word_count,
+            thresholds.max_ocr_output_fragmented_word_ratio * 100.0
+        ));
+    }
+    if let Some(ratio) = verdict.dict_invalid_word_ratio
+        && verdict.dictionary_noise
+    {
+        reasons.push(format!(
+            "{:.0}% of dictionary-checkable words are dictionary-invalid, threshold {:.0}%",
+            ratio * 100.0,
+            thresholds.max_ocr_output_dict_invalid_word_ratio * 100.0
+        ));
+    }
+    let disposition = if verdict.discarded {
+        "its text was discarded because discard_suspected_ocr_noise is enabled."
+    } else {
+        RETAINED_NOISE_DISPOSITION
+    };
+    crate::types::ProcessingWarning {
+        source: std::borrow::Cow::Borrowed("ocr"),
+        message: format!(
+            "Page {} produced suspected OCR recognition noise ({}); {disposition}",
+            verdict.page_index + 1,
+            reasons.join("; ")
+        )
+        .into(),
+    }
+}
+
 /// The text that quality scoring actually judges: the prose content with Markdown scaffolding
 /// stripped (#1341), falling back to the raw trimmed text when normalization leaves nothing
 /// (e.g. a table-only fragment).
@@ -1030,18 +1459,19 @@ pub(crate) fn evaluate_per_page_ocr(
             .iter()
             .map(|boundary| {
                 native_text[boundary.byte_start..boundary.byte_end]
-                    .chars()
-                    .filter(|character| *character == '\u{FFFD}')
+                    .matches(super::super::unmapped_glyphs::is_lost_glyph)
                     .count()
             })
             .sum::<usize>()
-            == native_text.chars().filter(|character| *character == '\u{FFFD}').count();
-    let can_defer_absolute_garbage_threshold = boundaries.len() > 1
-        && boundary_count_matches_pages
+            == native_text
+                .matches(super::super::unmapped_glyphs::is_lost_glyph)
+                .count();
+    let can_evaluate_every_page = boundary_count_matches_pages
         && all_boundaries_are_valid
         && boundaries_are_ordered
         && page_numbers_are_complete
         && all_garbage_is_covered;
+    let can_defer_absolute_garbage_threshold = boundaries.len() > 1 && can_evaluate_every_page;
 
     // Defer the aggregate absolute count only when every page can be evaluated; otherwise
     // the document-level check is the only way to preserve the configured fallback threshold. ~keep
@@ -1052,8 +1482,12 @@ pub(crate) fn evaluate_per_page_ocr(
         !can_defer_absolute_garbage_threshold,
     );
 
-    if document_decision.whole_doc_failure {
+    if document_decision.whole_doc_failure && !can_evaluate_every_page {
         return document_decision;
+    }
+    if can_evaluate_every_page {
+        document_decision.fallback = false;
+        document_decision.whole_doc_failure = false;
     }
 
     let mut failing_pages: Vec<u32> = Vec::with_capacity(boundaries.len());
@@ -1086,4 +1520,70 @@ pub(crate) fn evaluate_per_page_ocr(
     }
     document_decision.failing_pages = failing_pages;
     document_decision
+}
+/// Union signal-flagged pages into a per-page OCR decision.
+///
+/// `NativeTextStats`' character-class checks cannot see either signal-agnostic failure mode
+/// this function is used for: a font whose `/Encoding` or `/ToUnicode` legitimately, from the
+/// §9.10.2 mapping cascade's perspective, resolves glyphs to the wrong-but-ordinary letters and
+/// punctuation produces text that is structurally indistinguishable from real prose — same
+/// alphanumeric ratio, same word-length distribution, same fragmentation, whether the wrong
+/// mapping came from a fallback echo (`MappingProvenance::Fallback`, issue #1667) or from a
+/// `/ToUnicode` CMap that resolves to the wrong-but-real letters (issue #1696's
+/// language/dictionary-plausibility signal). `flagged_pages` (1-indexed) is a fact from a
+/// signal orthogonal to text shape, not a guess about its shape, so it is unioned in
+/// regardless of what the structural heuristics concluded.
+///
+/// The tree already routed the provenance signal, just only under the opt-in
+/// `OcrStrategy::ScannedPages` (via `scanned_pages_to_ocr`, which already starts from
+/// `PdfMetadata.scanned_pages`); `OcrStrategy::Auto`, the default, never read it. This closes
+/// that gap for `Auto` without disturbing `ScannedPages`, whose own union already covers this
+/// list as a strict subset of the merged `scanned_pages` field.
+///
+/// A page index at or beyond `total_pages` is silently dropped rather than accepted into
+/// `failing_pages`: `total_pages` is the authoritative page count, so an out-of-range index is
+/// caller data corruption, not evidence of a real page needing OCR, and padding the failing-page
+/// set with it would let a caller's off-by-one inflate `whole_doc_failure`'s "every page failed"
+/// comparison against a page count the bad index was never part of. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+pub(crate) fn apply_flagged_pages(
+    decision: &mut OcrFallbackDecision,
+    flagged_pages: &[u32],
+    has_boundaries: bool,
+    total_pages: Option<u32>,
+) {
+    if flagged_pages.is_empty() {
+        return;
+    }
+
+    if !has_boundaries {
+        // No boundaries to split mixed OCR by, so the whole document is the only
+        // unit the caller can act on -- matches the empty-native-text precedent above. ~keep
+        decision.fallback = true;
+        decision.whole_doc_failure = true;
+        return;
+    }
+
+    let in_range_pages: Vec<u32> = match total_pages {
+        Some(total) => flagged_pages.iter().copied().filter(|page| *page <= total).collect(),
+        None => flagged_pages.to_vec(),
+    };
+    if in_range_pages.is_empty() {
+        return;
+    }
+
+    decision.fallback = true;
+
+    let mut pages = decision.failing_pages.clone();
+    pages.extend_from_slice(&in_range_pages);
+    pages.sort_unstable();
+    pages.dedup();
+
+    if let Some(total) = total_pages
+        && pages.len() as u32 >= total
+    {
+        decision.whole_doc_failure = true;
+    }
+
+    decision.failing_pages = pages;
 }

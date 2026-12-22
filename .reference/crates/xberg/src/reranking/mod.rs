@@ -27,14 +27,18 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 #[cfg(feature = "reranker")]
-use ahash::AHashMap;
-#[cfg(feature = "reranker")]
 use engine::RerankerEngine;
 #[cfg(feature = "reranker")]
-use std::sync::{Arc, RwLock};
+use std::num::NonZeroUsize;
+#[cfg(feature = "reranker")]
+use std::sync::Arc;
 
 #[cfg(feature = "reranker")]
-type CachedEngine = Arc<RerankerEngine>;
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
+
+/// Path of the ONNX model inside a `Custom` reranker repository when none is given.
+#[cfg(feature = "reranker")]
+const CUSTOM_MODEL_FILE: &str = "onnx/model.onnx";
 
 #[cfg(feature = "reranker")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,6 +58,7 @@ mod engine_cache_key_tests {
     use super::*;
     use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
     use crate::core::config::reranker::RerankerHead;
+    use ahash::AHashMap;
 
     fn key(
         additional_files: &[String],
@@ -129,8 +134,8 @@ impl RerankerEngineCacheKey {
 }
 
 #[cfg(feature = "reranker")]
-static ENGINE_CACHE: LazyLock<RwLock<AHashMap<RerankerEngineCacheKey, CachedEngine>>> =
-    LazyLock::new(|| RwLock::new(AHashMap::new()));
+static ENGINE_CACHE: LazyLock<EngineCache<RerankerEngineCacheKey, RerankerEngine>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Global semaphore that limits concurrent ONNX reranker inference calls.
 ///
@@ -216,6 +221,39 @@ pub(crate) const RERANKER_SHA256_MANIFEST: &str = include_str!("presets.sha256su
 
 #[cfg(feature = "reranker")]
 const RERANKER_MODEL_REVISION: &str = "3d655b40f2e1e087460434a143b11afac4947318";
+
+/// Hosted models whose graph the CoreML execution provider cannot run: ONNX Runtime accepts the
+/// session, then every inference fails with "Unable to compute the prediction using a neural
+/// network model" (#2159). The failure is independent of CoreML's model format, compute units,
+/// static-shape and subgraph options and of the graph optimization level, so these models stay
+/// off CoreML until the cause is found. ~keep
+#[cfg(feature = "reranker")]
+const COREML_INCOMPATIBLE_MODELS: &[(&str, &str)] = &[("xberg-io/reranker-models", "ettin-reranker-150m/model.onnx")];
+
+/// Keep a CoreML-incompatible model off CoreML when the provider was left to `Auto`.
+///
+/// An explicit `coreml` request is returned unchanged, so a caller who asked for it still gets
+/// the real error. Other platforms are returned unchanged too: `Auto` does not pick CoreML there.
+#[cfg(feature = "reranker")]
+fn auto_acceleration_for_model(
+    repo_name: &str,
+    model_file: &str,
+    accel: Option<crate::core::config::acceleration::AccelerationConfig>,
+    on_macos: bool,
+) -> Option<crate::core::config::acceleration::AccelerationConfig> {
+    use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
+
+    let incompatible = COREML_INCOMPATIBLE_MODELS.contains(&(repo_name, model_file));
+    let is_auto = accel.as_ref().is_none_or(|a| a.provider == ExecutionProviderType::Auto);
+    if on_macos && incompatible && is_auto {
+        tracing::debug!(model = model_file, "reranker: CoreML cannot run this model, using CPU");
+        return Some(AccelerationConfig {
+            provider: ExecutionProviderType::Cpu,
+            device_id: accel.map_or(0, |a| a.device_id),
+        });
+    }
+    accel
+}
 
 pub static RERANKER_PRESETS: LazyLock<Vec<RerankerPreset>> = LazyLock::new(|| {
     vec![
@@ -408,6 +446,7 @@ fn get_or_init_engine(
     accel: Option<crate::core::config::acceleration::AccelerationConfig>,
     head: crate::core::config::reranker::RerankerHead,
 ) -> crate::Result<Arc<RerankerEngine>> {
+    let accel = auto_acceleration_for_model(repo_name, model_file, accel, cfg!(target_os = "macos"));
     let revision = (repo_name == "xberg-io/reranker-models").then_some(RERANKER_MODEL_REVISION);
     let engine_key = RerankerEngineCacheKey::new(
         repo_name,
@@ -420,32 +459,7 @@ fn get_or_init_engine(
         head,
     );
 
-    {
-        match ENGINE_CACHE.read() {
-            Ok(cache) => {
-                if let Some(cached) = cache.get(&engine_key) {
-                    return Ok(Arc::clone(cached));
-                }
-            }
-            Err(poison_error) => {
-                let cache = poison_error.get_ref();
-                if let Some(cached) = cache.get(&engine_key) {
-                    return Ok(Arc::clone(cached));
-                }
-            }
-        }
-    }
-
-    {
-        let mut cache = match ENGINE_CACHE.write() {
-            Ok(guard) => guard,
-            Err(poison_error) => poison_error.into_inner(),
-        };
-
-        if let Some(cached) = cache.get(&engine_key) {
-            return Ok(Arc::clone(cached));
-        }
-
+    ENGINE_CACHE.get_or_try_init(engine_key, || {
         crate::ort_discovery::ensure_ort_available();
 
         let files = crate::onnx::download_model_files(
@@ -458,28 +472,104 @@ fn get_or_init_engine(
             Some(RERANKER_SHA256_MANIFEST),
             rerank_err,
         )?;
-        let tokenizer = crate::onnx::load_tokenizer(&files, max_length, rerank_err)?;
-        let session = crate::onnx::build_session(&files.model, accel.as_ref(), rerank_err)?;
+        build_engine(&files, max_length, accel.as_ref(), head)
+    })
+}
 
-        let (true_token_id, false_token_id) = match head {
-            crate::core::config::reranker::RerankerHead::Qwen3Generative => {
-                let (true_id, false_id) = resolve_qwen3_token_ids(&tokenizer)?;
-                (Some(true_id), Some(false_id))
-            }
-            crate::core::config::reranker::RerankerHead::CrossEncoder => (None, None),
-        };
-
-        let new_engine = Arc::new(RerankerEngine::new(
-            tokenizer,
-            session,
-            head,
-            true_token_id,
-            false_token_id,
-        ));
-        cache.insert(engine_key, Arc::clone(&new_engine));
-
-        Ok(new_engine)
+/// Load the tokenizer and ORT session from a model's downloaded files and build its engine.
+#[cfg(feature = "reranker")]
+fn build_engine(
+    files: &crate::onnx::DownloadedModel,
+    max_length: usize,
+    accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
+    head: crate::core::config::reranker::RerankerHead,
+) -> crate::Result<RerankerEngine> {
+    let tokenizer = crate::onnx::load_tokenizer(files, max_length, rerank_err)?;
+    if matches!(head, crate::core::config::reranker::RerankerHead::CrossEncoder) {
+        crate::onnx::check_pair_truncation(&tokenizer, rerank_err)?;
     }
+    let sessions = crate::onnx::build_session_pool(&files.model, accel, rerank_err)?;
+
+    let (true_token_id, false_token_id) = match head {
+        crate::core::config::reranker::RerankerHead::Qwen3Generative => {
+            let (true_id, false_id) = resolve_qwen3_token_ids(&tokenizer)?;
+            (Some(true_id), Some(false_id))
+        }
+        crate::core::config::reranker::RerankerHead::CrossEncoder => (None, None),
+    };
+
+    Ok(RerankerEngine::pooled(
+        tokenizer,
+        sessions,
+        head,
+        true_token_id,
+        false_token_id,
+    ))
+}
+
+/// Resolve the repository and model file that identify `model` in the engine cache.
+#[cfg(feature = "reranker")]
+fn resolve_model_identity(model: &crate::core::config::RerankerModelType) -> crate::Result<(String, String)> {
+    use crate::core::config::RerankerModelType as M;
+    match model {
+        M::Preset { name } => {
+            let preset = get_preset(name)
+                .ok_or_else(|| crate::XbergError::reranking(format!("Unknown reranker preset: {name}")))?;
+            Ok((preset.model_repo, preset.model_file))
+        }
+        M::Custom {
+            model_id, model_file, ..
+        } => Ok((
+            model_id.clone(),
+            model_file.clone().unwrap_or_else(|| CUSTOM_MODEL_FILE.to_string()),
+        )),
+        M::Llm { .. } => Err(crate::XbergError::reranking(
+            "LLM rerankers keep no local model to evict; the provider serves them over HTTP.",
+        )),
+        M::Plugin { .. } => Err(crate::XbergError::reranking(
+            "Plugin rerankers keep no local model to evict; the registered backend owns the model lifecycle.",
+        )),
+    }
+}
+
+/// Drop every resident reranker engine loaded for `model` so its memory can be freed.
+///
+/// Engines are matched by repository and model file, whatever sequence length,
+/// acceleration or cache directory they were loaded with. A caller that still
+/// holds an engine keeps it alive until it drops its handle. Returns the number
+/// of engines removed; `Ok(0)` means none was resident.
+///
+/// # Errors
+///
+/// - [`crate::XbergError::Reranking`] for an unknown preset, or for an `Llm` or
+///   `Plugin` model, which keep no local engine.
+#[cfg(feature = "reranker")]
+#[cfg_attr(alef, alef(skip))]
+pub fn evict_model(model: &crate::core::config::RerankerModelType) -> crate::Result<usize> {
+    let (repo_name, model_file) = resolve_model_identity(model)?;
+    Ok(ENGINE_CACHE.evict_where(|key| key.repo_name == repo_name && key.model_file == model_file))
+}
+
+/// Drop every resident reranker engine. Returns the number of engines removed.
+#[cfg(feature = "reranker")]
+#[cfg_attr(alef, alef(skip))]
+pub fn clear_engine_cache() -> usize {
+    ENGINE_CACHE.clear()
+}
+
+/// Bound the number of reranker engines kept resident, or lift the bound with `None`.
+///
+/// When a new engine would exceed the bound, the least recently used one is
+/// dropped first. Lowering the bound drops engines at once. The default is 2 engines.
+#[cfg(feature = "reranker")]
+#[cfg_attr(alef, alef(skip))]
+pub fn set_engine_cache_limit(max_resident: Option<NonZeroUsize>) {
+    ENGINE_CACHE.set_limit(max_resident);
+}
+
+#[cfg(all(test, feature = "reranker"))]
+pub(crate) fn resident_limit() -> NonZeroUsize {
+    ENGINE_CACHE.limit()
 }
 
 /// Resolve model info (repo, model file, additional_files, max_length, head) from a RerankerModelType config.
@@ -521,7 +611,7 @@ fn resolve_model_info(
                 }
                 n => n as usize,
             };
-            let file = model_file.clone().unwrap_or_else(|| "onnx/model.onnx".to_string());
+            let file = model_file.clone().unwrap_or_else(|| CUSTOM_MODEL_FILE.to_string());
             Ok((model_id.clone(), file, additional_files.clone(), len, *head))
         }
         crate::core::config::RerankerModelType::Llm { .. } => Err(crate::XbergError::reranking(
@@ -605,9 +695,10 @@ fn build_results_for_head(
 /// [`slice::select_nth_unstable_by`] (`O(n)`) to isolate the top-k elements and
 /// sorts only that k-slice (`O(k log k)`), instead of fully sorting all `n`
 /// results (`O(n log n)`) before truncating. The returned order is identical
-/// to a full sort followed by `truncate(k)` — same descending-by-score
-/// ordering, same tie-breaking (`partial_cmp` with `Equal` fallback) applied
-/// consistently by both the partition and the final sort.
+/// to a full sort followed by `truncate(k)`: equal scores are ordered by input
+/// index, so the unstable partition cannot reorder or swap out tied results.
+/// A NaN score ranks after every finite score, so it can never take a top-k
+/// slot from a finite result.
 #[cfg(any(feature = "reranker", test))]
 fn build_results_from_scores(
     documents: &[String],
@@ -626,8 +717,9 @@ fn build_results_from_scores(
         })
         .collect();
 
-    let cmp_desc =
-        |a: &RerankedDocument, b: &RerankedDocument| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal);
+    let cmp_desc = |a: &RerankedDocument, b: &RerankedDocument| {
+        crate::utils::cmp_desc_nan_last(a.score, b.score).then(a.index.cmp(&b.index))
+    };
 
     match top_k {
         Some(k) if k < results.len() => {
@@ -765,6 +857,38 @@ pub fn rerank(
     }
 }
 
+/// Runs `task` on the blocking pool while holding a permit from `semaphore`.
+///
+/// The permit is moved *into* the blocking closure rather than held by this
+/// future. A `spawn_blocking` task cannot be cancelled — dropping its
+/// `JoinHandle` detaches it and the closure still runs to completion — so a
+/// permit owned by the awaiting future is released the moment a caller times
+/// out or drops, while the model load and inference it was bounding continue.
+/// Repeated abandoned calls then exceed the configured concurrency and keep
+/// several models resident (GH#1641). Taking the semaphore as a parameter also
+/// gives the tests a locally-owned semaphore, since the global one's permit
+/// count is 1 on a small host. ~keep
+#[cfg(all(feature = "reranker", feature = "tokio-runtime"))]
+async fn rerank_holding_permit<F>(
+    semaphore: Arc<tokio::sync::Semaphore>,
+    task: F,
+) -> crate::Result<Vec<RerankedDocument>>
+where
+    F: FnOnce() -> crate::Result<Vec<RerankedDocument>> + Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| crate::XbergError::reranking("Reranker semaphore closed".to_string()))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(|e| crate::XbergError::reranking(format!("Reranker task panicked: {e}")))?
+}
+
 /// Rerank documents asynchronously.
 ///
 /// Async counterpart to [`rerank`]. Offloads blocking ONNX inference to a
@@ -830,15 +954,149 @@ pub async fn rerank_async(
         | crate::core::config::RerankerModelType::Custom { .. } => {}
     }
 
-    let _permit = RERANK_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|_| crate::XbergError::reranking("Reranker semaphore closed".to_string()))?;
-
     let config = std::sync::Arc::new(config.clone());
-    tokio::task::spawn_blocking(move || rerank(query, documents, &config))
-        .await
-        .map_err(|e| crate::XbergError::reranking(format!("Reranker task panicked: {e}")))?
+    rerank_holding_permit(RERANK_SEMAPHORE.clone(), move || rerank(query, documents, &config)).await
+}
+
+#[cfg(all(test, feature = "reranker"))]
+mod coreml_pin_tests {
+    use super::*;
+    use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
+
+    const REPO: &str = "xberg-io/reranker-models";
+    const ETTIN: &str = "ettin-reranker-150m/model.onnx";
+
+    fn provider(accel: Option<AccelerationConfig>) -> ExecutionProviderType {
+        accel.map(|a| a.provider).unwrap_or(ExecutionProviderType::Auto)
+    }
+
+    #[test]
+    fn auto_acceleration_moves_an_incompatible_model_to_cpu_on_macos() {
+        assert_eq!(
+            provider(auto_acceleration_for_model(REPO, ETTIN, None, true)),
+            ExecutionProviderType::Cpu
+        );
+        let auto = AccelerationConfig::default();
+        assert_eq!(
+            provider(auto_acceleration_for_model(REPO, ETTIN, Some(auto), true)),
+            ExecutionProviderType::Cpu
+        );
+    }
+
+    #[test]
+    fn an_explicit_provider_request_is_left_alone() {
+        for requested in [ExecutionProviderType::CoreMl, ExecutionProviderType::Cpu] {
+            let accel = AccelerationConfig {
+                provider: requested.clone(),
+                device_id: 0,
+            };
+            assert_eq!(
+                auto_acceleration_for_model(REPO, ETTIN, Some(accel.clone()), true),
+                Some(accel)
+            );
+        }
+    }
+
+    #[test]
+    fn other_models_and_other_platforms_keep_auto() {
+        assert_eq!(
+            auto_acceleration_for_model(REPO, "bge-reranker-base/model.onnx", None, true),
+            None
+        );
+        assert_eq!(auto_acceleration_for_model("owner/ettin", ETTIN, None, true), None);
+        assert_eq!(auto_acceleration_for_model(REPO, ETTIN, None, false), None);
+    }
+}
+
+#[cfg(all(test, feature = "reranker", feature = "tokio-runtime", not(target_arch = "wasm32")))]
+mod permit_tests {
+    use super::*;
+    use std::future::Future;
+    use std::sync::Barrier;
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn permit_stays_with_the_blocking_task_when_the_waiter_is_cancelled() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let release = Arc::new(Barrier::new(2));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+
+        let mut waiter = Box::pin(rerank_holding_permit(Arc::clone(&semaphore), {
+            let release = Arc::clone(&release);
+            move || {
+                let _ = started_tx.send(());
+                release.wait();
+                Ok(Vec::new())
+            }
+        }));
+
+        let first = std::future::poll_fn(|cx| Poll::Ready(Future::poll(waiter.as_mut(), cx))).await;
+        assert!(
+            first.is_pending(),
+            "the blocking task must still be running after the first poll"
+        );
+        started_rx.await.expect("the blocking task must have started");
+
+        drop(waiter);
+
+        // Observe first, release the barrier second, assert last. Asserting before the
+        // `release.wait()` below parks the blocking-pool thread on the barrier forever when the
+        // assertion fails, so the test binary never exits and the whole job dies on a timeout --
+        // which CI reports as `cancelled`, not as this failure. ~keep
+        let permit_withheld = Arc::clone(&semaphore).try_acquire_owned().is_err();
+
+        release.wait();
+
+        assert!(
+            permit_withheld,
+            "a cancelled waiter must not return the permit while its blocking task is still running"
+        );
+        let regained = tokio::time::timeout(std::time::Duration::from_secs(5), semaphore.acquire()).await;
+        assert!(
+            regained.is_ok(),
+            "the permit must return once the blocking task finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn permit_is_returned_after_a_completed_call() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let results = rerank_holding_permit(Arc::clone(&semaphore), || Ok(Vec::new()))
+            .await
+            .expect("the task must succeed");
+
+        assert_eq!(results.len(), 0, "the stub task returns no documents");
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "a completed call must release its permit"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "reranker"))]
+mod eviction_tests {
+    use super::*;
+    use crate::core::config::RerankerModelType;
+
+    #[test]
+    fn evict_model_reports_zero_when_the_model_is_not_resident() {
+        let removed = evict_model(&RerankerModelType::Preset {
+            name: "bge-reranker-base".to_string(),
+        })
+        .expect("a known preset resolves");
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn evict_model_rejects_a_plugin_model_which_keeps_no_local_engine() {
+        let err = evict_model(&RerankerModelType::Plugin {
+            name: "custom".to_string(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("no local model to evict"), "{err}");
+    }
 }
 
 #[cfg(test)]
@@ -913,6 +1171,48 @@ mod tests {
 
         assert_eq!(results.len(), 2, "top_k=2 should truncate to 2 results");
         assert!(results[0].score >= results[1].score);
+    }
+
+    #[test]
+    fn nan_scores_rank_after_every_finite_score() {
+        let documents: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let logits = vec![1.0_f32, f32::NAN, 3.0_f32, 0.5_f32, -f32::NAN];
+
+        let all = build_results(&documents, logits.clone(), None);
+        let order: Vec<usize> = all.iter().map(|r| r.index).collect();
+        assert_eq!(&order[..3], &[2, 0, 3], "finite scores must come first, descending");
+        assert!(
+            all[3].score.is_nan() && all[4].score.is_nan(),
+            "NaN scores must rank last"
+        );
+
+        for k in 1..=3 {
+            let top = build_results(&documents, logits.clone(), Some(k));
+            let order: Vec<usize> = top.iter().map(|r| r.index).collect();
+            assert_eq!(order, [2, 0, 3][..k], "top_k={k} must be the best finite scores");
+            assert!(top.iter().all(|r| !r.score.is_nan()), "top_k={k} must contain no NaN");
+        }
+
+        let wide = build_results(&documents, logits, Some(4));
+        assert_eq!(wide.len(), 4);
+        assert!(
+            wide[3].score.is_nan(),
+            "a NaN only fills a slot once finite scores run out"
+        );
+    }
+
+    #[test]
+    fn tied_scores_keep_input_order_with_and_without_top_k() {
+        let documents: Vec<String> = (0..41).map(|i| format!("doc{i}")).collect();
+        let logits: Vec<f32> = (0..41).map(|i| if i % 3 == 0 { 1.0 } else { 0.0 }).collect();
+
+        let top = build_results(&documents, logits.clone(), Some(6));
+        let order: Vec<usize> = top.iter().map(|r| r.index).collect();
+        assert_eq!(order, [0, 3, 6, 9, 12, 15]);
+
+        let all = build_results(&documents, logits, None);
+        let order: Vec<usize> = all.iter().map(|r| r.index).take(15).collect();
+        assert_eq!(order, [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 1]);
     }
 
     #[test]
@@ -1099,6 +1399,33 @@ mod tests {
             vec!["qwen3-reranker-0.6b/model.onnx.data".to_string()]
         );
         assert_eq!(qwen3.head, crate::core::config::reranker::RerankerHead::Qwen3Generative);
+    }
+
+    #[cfg(feature = "reranker")]
+    #[test]
+    fn build_engine_rejects_a_max_length_below_a_text_pairs_special_tokens() {
+        use crate::core::config::reranker::RerankerHead;
+        use crate::onnx::test_models::{constant_outputs_model, cpu, model_files};
+
+        let test = "build_engine_rejects_a_max_length_below_a_text_pairs_special_tokens";
+        if crate::ort_discovery::test_ort_environment(test).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files = model_files(dir.path(), &constant_outputs_model(&[("logits", &[1], &[0.0])]));
+        let accel = cpu();
+
+        // The test tokenizer adds two special tokens to a text and three to a pair: max_length 2
+        // passes the single-text check and must fail the pair check.
+        let message = match build_engine(&files, 2, Some(&accel), RerankerHead::CrossEncoder) {
+            Ok(_) => panic!("max_length 2 cannot hold [CLS], [SEP] and [SEP]"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains("at least 3") && message.contains("text pair"),
+            "got {message}"
+        );
+        assert!(build_engine(&files, 3, Some(&accel), RerankerHead::CrossEncoder).is_ok());
     }
 
     #[cfg(feature = "reranker")]

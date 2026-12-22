@@ -26,7 +26,6 @@
 //! through `render_with_pipeline`, compare pixmaps byte-for-byte or
 //! sample specific pixel regions.
 
-use std::time::Instant;
 use xberg_native_pdf::document::PdfDocument;
 use xberg_native_pdf::rendering::{ImageFormat, RenderOptions, render_page};
 
@@ -405,16 +404,75 @@ fn qa_text_multi_font_run_paints_red() {
 // Text rendering mode probes — Tr=0..7.
 // ============================================================================
 //
-// `pipeline_resolve_text_gs` short-circuits Tr=3 to None, resolves fill for
-// 0/2/4/6 and stroke for 1/2/5/6. Tr=4-7 add to the current clipping path
-// in the spec; the current text rasteriser does NOT implement clip-add for
-// text, so today these modes paint just like 0-2 and don't accumulate
-// clip state. These tests pin that the pipeline drives those modes into
-// the rasteriser without colour or geometry corruption.
-//
-// If the implementation later adds clip-from-text support, these tests
-// will still hold, just with additional clip-state assertions layered
-// on top. ~keep
+// Modes 1, 2, 5 and 6 stroke glyph outlines. Modes 4 through 7 add the glyph
+// silhouettes to the text clip that takes effect at ET (ISO 32000-1 9.3.6). ~keep
+
+/// Page with a 90 pt `M` under text render mode `tr`: red fill, blue stroke, 4 pt line width, so the
+/// stem is wide enough to hold a fill interior between two stroke bands.
+fn tr_stroke_page(tr: u8) -> Vec<u8> {
+    let content = format!("BT 1 0 0 rg 0 0 1 RG 4 w /F1 90 Tf {tr} Tr 8 20 Td (M) Tj ET\n");
+    let doc = PdfDocument::from_bytes(build_pdf_text(&content, "")).expect("PDF parses");
+    render_with_pipeline(&doc, true)
+}
+
+/// Run-length classes of one pixel row after its first ink pixel: `B` solid stroke blue, `R` solid fill
+/// red, `W` white. Anti-aliased and blended edge pixels are dropped, so runs only count solid colour.
+fn solid_runs(rgba: &[u8], y: u32) -> Vec<(char, usize)> {
+    let mut runs: Vec<(char, usize)> = Vec::new();
+    let mut started = false;
+    for x in 0..100u32 {
+        let o = ((y * 100 + x) * 4) as usize;
+        let (r, g, b) = (rgba[o], rgba[o + 1], rgba[o + 2]);
+        let class = if r >= 250 && g >= 250 && b >= 250 {
+            'W'
+        } else if r >= 235 && g <= 20 && b <= 20 {
+            'R'
+        } else if b >= 235 && r <= 20 && g <= 20 {
+            'B'
+        } else {
+            started = true;
+            continue;
+        };
+        if class == 'W' && !started {
+            continue;
+        }
+        started = true;
+        match runs.last_mut() {
+            Some((last, n)) if *last == class => *n += 1,
+            _ => runs.push((class, 1)),
+        }
+    }
+    runs
+}
+
+/// A stem of a fill-and-stroke glyph is blue, red, blue across (stroke band, fill interior, stroke
+/// band), and the outer stroke band is as wide as a stroke-only glyph's, so the stroke covers the fill
+/// edge instead of the fill covering the stroke's inner half (ISO 32000-1 9.3.6 Table 106).
+fn assert_fill_then_stroke(tr: u8) {
+    let both = solid_runs(&tr_stroke_page(tr), 40);
+    let stroke_only = solid_runs(&tr_stroke_page(1), 40);
+    assert!(
+        matches!(both.as_slice(), [('B', e1), ('R', f), ('B', e2), ..] if *e1 >= 3 && *f >= 2 && *e2 >= 3),
+        "Tr={tr} stem must read stroke blue, fill red, stroke blue, got {both:?}"
+    );
+    assert_eq!(
+        both[0], stroke_only[0],
+        "Tr={tr} outer stroke band must be as wide as a stroke-only glyph's, so the stroke paints after the fill"
+    );
+}
+
+/// A stroke-only glyph is a hollow outline: stroke bands around white, and no fill red anywhere.
+fn assert_hollow_stroke(tr: u8) {
+    let runs = solid_runs(&tr_stroke_page(tr), 40);
+    assert!(
+        matches!(runs.as_slice(), [('B', e1), ('W', gap), ('B', e2), ..] if *e1 >= 3 && *gap >= 2 && *e2 >= 3),
+        "Tr={tr} must draw a hollow blue outline, got {runs:?}"
+    );
+    assert!(
+        runs.iter().all(|(class, _)| *class != 'R'),
+        "Tr={tr} must not paint the fill colour, got {runs:?}"
+    );
+}
 
 /// Probe 5a — Tr=0 (fill-only): the pipeline must paint a plain DeviceRGB
 /// fill on a `Tj` glyph as the expected RGB.
@@ -433,37 +491,16 @@ fn qa_text_tr0_fill_only_paints_red() {
     );
 }
 
-/// Probe 5b — Tr=1 (stroke-only). Pipeline resolves the stroke side only.
-/// The current text rasteriser doesn't emit per-glyph strokes, so the
-/// painted page is blank; the invariant is no-panic plus a full pixmap
-/// (no spurious paint introduced by the pipeline path).
+/// Probe 5b — Tr=1 (stroke-only). The glyph is a hollow outline in the stroke colour.
 #[test]
-fn qa_text_tr1_stroke_only_no_panic() {
-    let content = "BT 1 0 0 RG /F1 40 Tf 1 Tr 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    assert_eq!(on.len(), 100 * 100 * 4, "Tr=1 must produce a full pixmap");
+fn qa_text_tr1_stroke_only_draws_a_hollow_outline() {
+    assert_hollow_stroke(1);
 }
 
-/// Probe 5c — Tr=2 (fill+stroke). Pipeline resolves BOTH sides; the
-/// rasteriser today only paints the fill side. Painted ink must be the
-/// FILL colour.
+/// Probe 5c — Tr=2 (fill then stroke): fill interior in the fill colour, stroke over its edge.
 #[test]
-fn qa_text_tr2_fill_and_stroke_paints_fill_color() {
-    // Tr=2 fill+stroke: pipeline resolves BOTH sides but the
-    // rasteriser paints fill only. The painted ink must be the FILL
-    // colour (red), not the stroke colour (blue). ~keep
-    let content = "BT 1 0 0 rg 0 0 1 RG /F1 40 Tf 2 Tr 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Tr=2 must paint glyph ink");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Tr=2 ink must be FILL red, not stroke blue, got ({r:.1}, {g:.1}, {b:.1})"
-    );
+fn qa_text_tr2_fills_the_interior_and_strokes_the_edge() {
+    assert_fill_then_stroke(2);
 }
 
 /// Probe 5d — Tr=3 (invisible). Pipeline short-circuits to None — no
@@ -485,14 +522,7 @@ fn qa_text_tr3_invisible_paints_zero_pixels() {
     );
 }
 
-/// Probe 5e — Tr=4 (fill + add to clip path). Pipeline resolves the fill
-/// side. The rasteriser today doesn't implement clip-from-text, so the
-/// painted output is the same as Tr=0; the fill colour paints.
-///
-/// This pins the CURRENT behaviour. When clip-from-text lands, this test's
-/// fill-paints assertion still holds — what would change is the assertion on
-/// where ink appears (clip would suppress subsequent paints outside the
-/// glyph silhouette).
+/// Probe 5e — Tr=4 paints the fill and contributes the glyph silhouette to the text clip.
 #[test]
 fn qa_text_tr4_fill_plus_clip_paints_fill_side() {
     let content = "BT 1 0 0 rg /F1 40 Tf 4 Tr 10 30 Td (M) Tj ET\n";
@@ -503,60 +533,94 @@ fn qa_text_tr4_fill_plus_clip_paints_fill_side() {
     assert!(avg.is_some(), "Tr=4 must paint the fill side (red glyph)");
 }
 
-/// Probe 5f — Tr=5 (stroke + add to clip path). Pipeline resolves the
-/// stroke side. Rasteriser doesn't paint strokes for text; the page
-/// must render as a full pixmap with no spurious paint.
+/// Probe 5f — Tr=5 (stroke, then add to the clip path): drawn as a hollow outline.
 #[test]
-fn qa_text_tr5_stroke_plus_clip_renders_without_panic() {
-    // Tr=5 (stroke + clip-from-text). The text rasteriser today
-    // paints the glyph outline as a side effect of the dispatch
-    // even though the rendered colour is not the stroke fill —
-    // clip-from-text and per-glyph stroke colour are documented
-    // capability gaps in the rasteriser. Pin the no-panic / full
-    // pixmap invariant. ~keep
-    let content = "BT 1 0 0 RG /F1 40 Tf 5 Tr 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    assert_eq!(on.len(), 100 * 100 * 4, "Tr=5 must produce a full pixmap");
+fn qa_text_tr5_stroke_plus_clip_draws_a_hollow_outline() {
+    assert_hollow_stroke(5);
 }
 
-/// Probe 5g — Tr=6 (fill + stroke + add to clip path). Pipeline resolves
-/// BOTH sides; rasteriser paints fill only. Painted ink must be the
-/// fill colour, not the stroke colour.
+/// Probe 5g — Tr=6 (fill, stroke, then add to the clip path): painted like Tr=2.
 #[test]
-fn qa_text_tr6_fill_stroke_plus_clip_paints_fill_color() {
-    let content = "BT 1 0 0 rg 0 0 1 RG /F1 40 Tf 6 Tr 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    // Tr=6 (fill+stroke+clip): both sides resolved; rasteriser
-    // paints fill only. Ink must be FILL red, not stroke blue. ~keep
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Tr=6 must paint the fill side");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Tr=6 painted ink must be FILL red, not stroke blue, got ({r:.1}, {g:.1}, {b:.1})"
-    );
+fn qa_text_tr6_fills_strokes_and_adds_to_the_clip() {
+    assert_fill_then_stroke(6);
 }
 
-/// Probe 5h — Tr=7 (add to clip path only). Per the spec Tr=7 is a
-/// clip-only mode that paints nothing. The pipeline helper's `matches!`
-/// rules don't include 7 for either fills or strokes — so the helper
-/// returns None and no GS clone happens. The page must render as a
-/// full pixmap without panicking.
+/// Probe 5h — Tr=7 contributes to the text clip without painting the glyph.
 #[test]
-fn qa_text_tr7_clip_only_renders_without_panic() {
-    // Tr=7 (add-to-clip-only) — the pipeline helper returns None for
-    // both fill and stroke sides. The rasteriser today paints the
-    // glyph outline as a side effect of the dispatch; clip-from-text
-    // is a documented capability gap. Pin the no-panic / full pixmap
-    // invariant. ~keep
-    let content = "BT 1 0 0 rg /F1 40 Tf 7 Tr 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    assert_eq!(on.len(), 100 * 100 * 4, "Tr=7 must produce a full pixmap");
+fn qa_text_tr7_clip_only_leaves_the_page_unpainted() {
+    let content = "BT 1 0 0 rg 0 0 1 RG /F1 40 Tf 7 Tr 10 30 Td (M) Tj ET\n";
+    let doc = PdfDocument::from_bytes(build_pdf_text(content, "")).expect("PDF parses");
+    let pixels = render_with_pipeline(&doc, true);
+    assert_eq!(count_ink_pixels(&pixels, 0, 0, 100, 100), 0);
+}
+
+#[test]
+fn clipping_text_modes_should_clip_the_next_fill_for_every_show_operator() {
+    const ROW_BYTES: usize = 100 * 4;
+    let green = [0, 255, 0, 255];
+    let white = [255, 255, 255, 255];
+    let black = [0, 0, 0, 255];
+    let reference = "BT /F1 60 Tf 20 25 Td (O) Tj ET";
+    let doc = PdfDocument::from_bytes(build_pdf_text(reference, "")).expect("PDF parses");
+    let pixels = render_with_pipeline(&doc, true);
+    let rows = pixels.as_chunks::<ROW_BYTES>().0.iter().enumerate();
+    let has_ink = |row: &[u8; ROW_BYTES]| row.as_chunks::<4>().0.contains(&black);
+    let mut ink_rows = rows.filter(|(_, row)| has_ink(row));
+    let top = ink_rows.next();
+    let bottom = ink_rows.next_back();
+    let (top, _) = top.expect("reference glyph has an opaque row");
+    let (bottom, _) = bottom.expect("reference glyph spans multiple rows");
+    let row_start = ((top + bottom) / 2) * ROW_BYTES;
+    let row = &pixels[row_start..row_start + ROW_BYTES];
+    let row_pixels = row.as_chunks::<4>().0.iter();
+    let left = row_pixels.clone().position(|pixel| *pixel == black);
+    let right = row_pixels.clone().rposition(|pixel| *pixel == black);
+    let left = left.expect("left wall");
+    let right = right.expect("right wall");
+    let wall = row_pixels.skip(left).take_while(|pixel| **pixel == black);
+    let wall_width = wall.count();
+    let inside = row_start + (left + wall_width / 2) * 4;
+    let hole = row_start + ((left + right) / 2) * 4;
+    let reference_wall = &pixels[inside..inside + 4];
+    let reference_hole = &pixels[hole..hole + 4];
+    assert_eq!(reference_wall, &black);
+    assert_eq!(reference_hole, &white);
+
+    for operator in ["(O) Tj", "[(O)] TJ", "(O) '", "0 0 (O) \""] {
+        for mode in [0, 4, 5, 6, 7] {
+            let content = format!(
+                "BT 1 0 0 rg 0 0 1 RG /F1 60 Tf {mode} Tr 0 TL 20 25 Td {operator} ET\n\
+                 0 1 0 rg 0 0 100 100 re f"
+            );
+            let doc = PdfDocument::from_bytes(build_pdf_text(&content, "")).expect("PDF parses");
+            let pixels = render_with_pipeline(&doc, true);
+            let background = if mode == 0 { green } else { white };
+            let corner = &pixels[..4];
+            assert_eq!(corner, &background, "Tr={mode}, {operator}, page corner");
+            let wall_pixel = &pixels[inside..inside + 4];
+            let hole_pixel = &pixels[hole..hole + 4];
+            assert_eq!(wall_pixel, &green, "Tr={mode}, {operator}, glyph wall");
+            assert_eq!(hole_pixel, &background, "Tr={mode}, {operator}, glyph hole");
+        }
+    }
+}
+
+#[test]
+fn text_stroke_should_use_user_space_under_scaled_page_and_text_matrices() {
+    let content = "2 0 0 2 0 0 cm BT 0 0 1 RG 2 w /F1 22.5 Tf 1 Tr 2 0 0 2 4 10 Tm (M) Tj ET";
+    let doc = PdfDocument::from_bytes(build_pdf_text(content, "")).expect("PDF parses");
+    let reference = solid_runs(&tr_stroke_page(1), 40);
+    assert_eq!(reference.first().map(|run| run.0), Some('B'));
+    assert_eq!(solid_runs(&render_with_pipeline(&doc, true), 40), reference);
+}
+
+#[test]
+fn text_array_should_preserve_stroke_only_render_mode() {
+    let content = "BT 1 0 0 rg 0 0 1 RG 4 w /F1 90 Tf 1 Tr 8 20 Td [(M)] TJ ET";
+    let doc = PdfDocument::from_bytes(build_pdf_text(content, "")).expect("PDF parses");
+    let expected = tr_stroke_page(1);
+    assert_eq!(solid_runs(&expected, 40).first().map(|run| run.0), Some('B'));
+    assert_eq!(render_with_pipeline(&doc, true), expected);
 }
 
 /// Probe 6 — Tr changes mid-stream. Sequence: Tr=0 Tj, `Tr 2`, Tr=2 Tj.
@@ -571,14 +635,40 @@ fn qa_text_tr_change_mid_stream_no_leak_paints_red() {
     let bytes = build_pdf_text(content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
     let on = render_with_pipeline(&doc, true);
-    // Tr changes don't leak GS state between Tj calls — every Tj
-    // resolves cleanly. Painted ink must be the fill (red), not the
-    // stroke (blue), across all three glyphs. ~keep
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Tr change mid-stream must paint glyph ink");
+    // Tr changes don't leak GS state between Tj calls: `A` and `C` (Tr 0) paint fill red only,
+    // while `B` (Tr 2) fills and then strokes its outline in blue (ISO 32000-1 9.3.6). A
+    // whole-page average mixes `B`'s stroke into the result, so each glyph is checked in its own
+    // band of the ink's horizontal extent. ~keep
+    let ink_columns: Vec<u32> = (0..100u32)
+        .filter(|&x| {
+            (0..100u32).any(|y| {
+                let o = ((y * 100 + x) * 4) as usize;
+                on[o] < 220 || on[o + 1] < 220 || on[o + 2] < 220
+            })
+        })
+        .collect();
+    let (&left, &right) = (
+        ink_columns.first().expect("Tr change mid-stream must paint glyph ink"),
+        ink_columns.last().expect("Tr change mid-stream must paint glyph ink"),
+    );
+    let fifth = (right - left) / 5;
+    for (name, x0, x1) in [("A", left, left + fifth), ("C", right - fifth, right + 1)] {
+        let (r, g, b) = average_ink_rgb(&on, x0, 0, x1, 100).expect("each Tr 0 glyph must paint ink");
+        assert!(
+            r > 180.0 && r > g + 60.0 && r > b + 60.0,
+            "Tr 0 glyph {name} must paint fill red with no stroke leaking from the Tr 2 show, got ({r:.1}, {g:.1}, {b:.1})"
+        );
+    }
+    let middle = (left + 2 * fifth)..(left + 3 * fifth);
+    let stroked = middle.clone().any(|x| {
+        (0..100u32).any(|y| {
+            let o = ((y * 100 + x) * 4) as usize;
+            u16::from(on[o + 2]) > u16::from(on[o]) + 60 && u16::from(on[o + 2]) > u16::from(on[o + 1]) + 60
+        })
+    });
     assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Tr change mid-stream must paint red fill across all glyphs, got ({r:.1}, {g:.1}, {b:.1})"
+        stroked,
+        "the Tr 2 glyph B must stroke its 1 pt outline in blue (anti-aliased) between columns {middle:?}"
     );
 }
 
@@ -955,340 +1045,9 @@ fn build_pdf_cid_type0(content_ops: &str) -> Vec<u8> {
     buf
 }
 
-/// Probe 17 — CID Type 0 font on `Tj`. Identity-H encoding means each
-/// pair of source bytes is a 16-bit CID. Whether the rasteriser falls
-/// back to a system font or paints glyphs correctly is out of scope;
-/// what we pin is that the renderer's colour-routing dispatch accepts
-/// Type 0 fonts without panicking and produces a full pixmap.
-#[test]
-fn qa_text_cid_type0_font_no_panic_full_pixmap() {
-    // Identity-H two-byte CIDs. The pipeline migration must accept
-    // Type 0 fonts without panicking and produce a full pixmap;
-    // whether the system fallback paints a recognisable glyph is
-    // not what's pinned — only the renderer's no-panic invariant
-    // through the colour-routing dispatch. ~keep
-    let content = "BT 1 0 0 rg /F1 40 Tf 10 30 Td <0048> Tj ET\n";
-    let bytes = build_pdf_cid_type0(content);
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    assert_eq!(on.len(), 100 * 100 * 4, "CID Type 0 Tj must produce a full pixmap");
-}
-
-/// Probe 18 — "Embedded subset" stand-in: simple Type 1 font with no
-/// /FontFile / FontFile2 / FontFile3 reference (the rasteriser treats it
-/// as a non-embedded standard font). The actual embedded-subset code path
-/// requires shipping binary font data; the pipeline's colour-routing
-/// dispatch doesn't depend on the *kind* of font data the rasteriser
-/// loads, so the proxy here is sufficient to pin "blue fill reaches the
-/// pixmap through the fallback font path". A future suite shipping an
-/// embedded subset can tighten this with a known-subset glyph match.
-#[test]
-fn qa_text_embedded_subset_stand_in_paints_blue() {
-    let content = "BT 0 0 1 rg /F1 30 Tf 10 30 Td (Helvetica) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("embedded-subset stand-in must paint glyph ink");
-    assert!(
-        b > 150.0 && b > r + 60.0 && b > g + 60.0,
-        "embedded-subset stand-in must paint blue, got ({r:.1}, {g:.1}, {b:.1})"
-    );
-}
-
-/// Probe 19 — Built-in Helvetica fallback. Most tests use this
-/// implicitly; this is the explicit pin so the QA suite has a named
-/// anchor: the standard-14 Helvetica path is the most common rendering
-/// path and must paint a recognisable blue glyph through the pipeline.
-#[test]
-fn qa_text_built_in_helvetica_fallback_paints_blue_ink() {
-    let content = "BT 0.2 0.4 0.8 rg /F1 24 Tf 10 50 Td (Built-in font!) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Helvetica fallback must paint glyph ink");
-    assert!(
-        b > g + 20.0 && b > r + 20.0,
-        "Helvetica fallback must paint blue-leaning ink, got ({r:.1}, {g:.1}, {b:.1})"
-    );
-}
-
-/// Probe 20 — Unicode mapping via a ToUnicode CMap stream. We don't ship a
-/// binary font with a ToUnicode here; what's pinned is that adding a
-/// /ToUnicode entry to the font dict doesn't perturb rendering. ToUnicode
-/// affects extraction, not rendering — the assertion is that a font with
-/// a ToUnicode entry still paints glyph ink in the requested colour.
-fn build_pdf_text_with_tounicode(content_ops: &str) -> Vec<u8> {
-    let mut buf: Vec<u8> = Vec::new();
-    buf.extend_from_slice(b"%PDF-1.4\n");
-
-    let cat_off = buf.len();
-    buf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    let pages_off = buf.len();
-    buf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-
-    let page_off = buf.len();
-    let page = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
-         /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n";
-    buf.extend_from_slice(page.as_bytes());
-
-    let stream_off = buf.len();
-    let stream_hdr = format!("4 0 obj\n<< /Length {} >>\nstream\n", content_ops.len());
-    buf.extend_from_slice(stream_hdr.as_bytes());
-    buf.extend_from_slice(content_ops.as_bytes());
-    buf.extend_from_slice(b"\nendstream\nendobj\n");
-
-    let font_off = buf.len();
-    buf.extend_from_slice(
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
-          /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>\nendobj\n",
-    );
-
-    let cmap_body = "/CIDInit /ProcSet findresource begin\n\
-12 dict begin\nbegincmap\n\
-/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
-/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
-1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
-1 beginbfchar\n<48> <0048>\nendbfchar\n\
-endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
-    let cmap_off = buf.len();
-    let cmap_hdr = format!("6 0 obj\n<< /Length {} >>\nstream\n", cmap_body.len());
-    buf.extend_from_slice(cmap_hdr.as_bytes());
-    buf.extend_from_slice(cmap_body.as_bytes());
-    buf.extend_from_slice(b"\nendstream\nendobj\n");
-
-    let xref_off = buf.len();
-    buf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
-    for off in [cat_off, pages_off, page_off, stream_off, font_off, cmap_off] {
-        buf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
-    }
-    buf.extend_from_slice(format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off).as_bytes());
-    buf
-}
-
-#[test]
-fn qa_text_unicode_via_tounicode_cmap_paints_red_glyph() {
-    let content = "BT 1 0 0 rg /F1 50 Tf 10 30 Td (H) Tj ET\n";
-    let bytes = build_pdf_text_with_tounicode(content);
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("ToUnicode-bearing font must still paint glyph ink");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "ToUnicode-bearing font Tj must paint red, got ({r:.1}, {g:.1}, {b:.1})"
-    );
-}
-
-/// Probe 21 — `Tj` followed by `re` + `f` of the same colour. The text
-/// runs through the text-side pipeline helper (fill side); the
-/// rectangle fill runs through the path-side helper. Both arms must
-/// paint, AND the page must contain both the glyph ink AND the
-/// rectangle ink in the expected colour.
-#[test]
-fn qa_text_tj_followed_by_path_fill_paints_both_regions() {
-    let content = "BT 1 0 0 rg /F1 30 Tf 5 70 Td (T) Tj ET\n\
-                   60 5 30 30 re f\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let glyph_ink = count_ink_pixels(&on, 0, 0, 50, 50);
-    let rect_ink = count_ink_pixels(&on, 50, 50, 100, 100);
-    assert!(glyph_ink > 5, "glyph region must have ink, got {glyph_ink}");
-    assert!(rect_ink > 100, "rectangle region must be heavily inked, got {rect_ink}");
-}
-
-/// Probe 22 — `Tj` inside `q ... Q` save/restore. The save pushes the
-/// current `GraphicsState` onto the stack and restores it on `Q`. The
-/// pipeline's spliced GS clone is transient — it's owned locally by
-/// the operator arm and dropped at end-of-statement, so `q/Q` shouldn't
-/// see it at all.
-#[test]
-fn qa_text_tj_inside_q_q_restores_outer_color() {
-    let content = "1 0 0 rg \
-                   q \
-                   0 0 1 rg \
-                   BT /F1 30 Tf 5 70 Td (Q) Tj ET \
-                   Q \
-                   BT /F1 30 Tf 5 30 Td (R) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    // The top glyph (inside q…Q) must be BLUE (fill set after q).
-    // The bottom glyph (after Q) must be RED (fill restored). ~keep
-    let top_avg = average_ink_rgb(&on, 0, 0, 100, 50);
-    let bot_avg = average_ink_rgb(&on, 0, 50, 100, 100);
-    let (r_t, g_t, b_t) = top_avg.expect("top glyph must be painted");
-    assert!(
-        b_t > r_t,
-        "top glyph (inside q/Q) must be bluer than red, got ({r_t:.1}, {g_t:.1}, {b_t:.1})"
-    );
-    let (r_b, g_b, b_b) = bot_avg.expect("bottom glyph must be painted");
-    assert!(
-        r_b > b_b,
-        "bottom glyph (after Q restore) must be redder than blue, got ({r_b:.1}, {g_b:.1}, {b_b:.1})"
-    );
-}
-
-/// Probe 23 — `Tj` with an active SMask through ExtGState. The smask
-/// modulates alpha; the pipeline migration must not perturb the smask
-/// path. Use a `/SMask /None` (no soft mask) since shipping an actual
-/// soft-mask form XObject is beyond the scope of the fixture builder.
-/// Even with /None, the ExtGState operator runs and exercises the
-/// dispatch path.
-#[test]
-fn qa_text_tj_with_extgstate_smask_none_paints_red_glyph() {
-    let resources = "/ExtGState << /Sm << /Type /ExtGState /SMask /None >> >>";
-    let content = "/Sm gs BT 1 0 0 rg /F1 40 Tf 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, resources);
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("glyph must paint despite /SMask /None");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "/SMask /None must not suppress the red glyph, got ({r:.1}, {g:.1}, {b:.1})"
-    );
-}
-
-/// Probe 24 — `Tj` with a blend mode set on the active GS via ExtGState.
-/// Multiply blends the painted colour with the destination. On a white
-/// background `(c) * (1)` is `c`, so the painted colour is preserved;
-/// what matters is that the blend-mode field round-trips through the
-/// spliced GS clone unperturbed.
-#[test]
-fn qa_text_tj_with_blend_mode_multiply_paints_red() {
-    let resources = "/ExtGState << /Mul << /Type /ExtGState /BM /Multiply >> >>";
-    let content = "/Mul gs BT 1 0 0 rg /F1 40 Tf 10 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, resources);
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Multiply-mode glyph must paint ink");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Multiply over white must preserve red, got ({r:.1}, {g:.1}, {b:.1})"
-    );
-}
-
-/// Probe 25 — `Tj` with an active clip path. Clip is set via `re W n`,
-/// limiting paint to the clipped region; subsequent text must only paint
-/// inside the clip. The pipeline migration must not perturb the clip
-/// state passed to the text rasteriser.
-#[test]
-fn qa_text_tj_under_active_clip_paints_inside_only() {
-    let content = "20 20 60 60 re W n \
-                   BT 1 0 0 rg /F1 60 Tf 0 30 Td (M) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    let inside = count_ink_pixels(&on, 20, 20, 80, 80);
-    assert!(inside > 0, "clipped Tj must paint inside the clip, got {inside}");
-    // Outside the clip the page must remain white. ~keep
-    let outside_left = count_ink_pixels(&on, 0, 0, 20, 100);
-    let outside_right = count_ink_pixels(&on, 80, 0, 100, 100);
-    let outside_top = count_ink_pixels(&on, 0, 0, 100, 20);
-    let outside_bot = count_ink_pixels(&on, 0, 80, 100, 100);
-    let total_outside = outside_left + outside_right + outside_top + outside_bot;
-    assert_eq!(
-        total_outside, 0,
-        "clip must prevent ink outside the clipped region, got {total_outside}"
-    );
-}
-
-/// Probe 26 — Empty `Tj ()` paints no glyphs. The pipeline helper
-/// still runs (the operator-arm dispatch fires); the spliced GS clone
-/// might happen, but the rasteriser has zero glyphs to paint. The
-/// page must remain white.
-#[test]
-fn qa_text_empty_tj_paints_zero_pixels() {
-    let content = "BT 1 0 0 rg /F1 30 Tf 10 30 Td () Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    assert_eq!(
-        count_ink_pixels(&on, 0, 0, 100, 100),
-        0,
-        "empty Tj must paint zero pixels"
-    );
-}
-
-/// Probe 27 — Whitespace-only Tj string. Tw word-spacing affects only
-/// `0x20` glyphs in the rasteriser; with Tw=0 and a single space, no
-/// visible ink lands (space glyph has zero bbox).
-#[test]
-fn qa_text_whitespace_only_tj_paints_zero_pixels() {
-    let content = "BT 1 0 0 rg /F1 30 Tf 10 30 Td (   ) Tj ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline(&doc, true);
-    assert_eq!(
-        count_ink_pixels(&on, 0, 0, 100, 100),
-        0,
-        "whitespace-only Tj must paint zero pixels"
-    );
-}
-
-/// Probe 28 — TJ with an extreme negative numeric offset that would
-/// push the text cursor far off the page. The pipeline path must not
-/// crash on the off-page cursor.
-#[test]
-fn qa_text_tj_extreme_negative_offset_no_panic() {
-    let content = "BT 1 0 0 rg /F1 15 Tf 50 50 Td [(A) -32767 (B)] TJ ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline_allow_fail(&doc, true);
-    assert!(on.is_some(), "extreme TJ offset must not panic the renderer");
-}
-
-/// Probe 29 — TJ array containing only numeric kerning offsets (no
-/// string segments). The array advances the text cursor but paints no
-/// glyphs; no ink should appear.
-#[test]
-fn qa_text_tj_all_numeric_array_paints_zero_pixels() {
-    let content = "BT 1 0 0 rg /F1 30 Tf 10 50 Td [-100 -200 -300] TJ ET\n";
-    let bytes = build_pdf_text(content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let on = render_with_pipeline_allow_fail(&doc, true);
-    let on = on.expect("all-numeric TJ must not panic the renderer");
-    assert_eq!(
-        count_ink_pixels(&on, 0, 0, 100, 100),
-        0,
-        "all-numeric TJ must paint zero pixels (no string segments)"
-    );
-}
-
-// ============================================================================
-// Performance probes — the "one resolve per Tj" invariant must hold (1000
-// glyphs spread across 10 Tj calls should see ~10× the resolve cost, not
-// 1000×).
-// ============================================================================ ~keep
-
-/// Probe 30 — 1000-glyph render through the pipeline. Wall-clock budget
-/// catches the "pipeline accidentally resolves per glyph" regression
-/// without flaking on shared CI runners: one resolver-construction +
-/// one GS clone per Tj call, with 10 Tj calls each painting 100 glyphs,
-/// is 10 resolver calls and 10 clones, dwarfed by 1000 glyph
-/// rasterisations.
-#[test]
-fn qa_text_perf_thousand_glyphs_completes_within_budget() {
-    let mut content = String::from("BT 0 0 1 rg /F1 6 Tf 5 90 Td ");
-    let row = "ABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJ\
-               ABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJ";
-    for _ in 0..10 {
-        content.push_str(&format!("({}) Tj 0 -7 Td ", row));
-    }
-    content.push_str("ET\n");
-    let bytes = build_pdf_text(&content, "");
-    let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let t = Instant::now();
-    let _ = render_with_pipeline(&doc, true);
-    let dt = t.elapsed();
-    assert!(
-        dt.as_secs_f64() < 30.0,
-        "1000-glyph pipeline render must complete within 30 s, took {:.3} s",
-        dt.as_secs_f64()
-    );
-}
+// Split for file-too-long (#1567): the module continues below via `include!`,
+// not a sibling tests/*_part2.rs file -- Cargo auto-discovers every *.rs file
+// directly under tests/ as its own test binary, so a sibling would fail to
+// compile on its own and, if it somehow did, run every #[test] in it twice.
+// A subdirectory is not auto-discovered. ~keep
+include!("test_render_resolution_pipeline_qa_wave2/part2.rs");

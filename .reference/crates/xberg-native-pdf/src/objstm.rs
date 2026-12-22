@@ -29,13 +29,24 @@
 use crate::error::{Error, Result};
 use crate::object::Object;
 use crate::parser::parse_object;
+use crate::parser_config::ParserOptions;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_OBJECT_STREAM_OBJECTS: i64 = 1_000_000;
 const MAX_OBJECT_STREAM_FIRST_OFFSET: i64 = 10_000_000;
 
+// Bytes this thread handed to `parse_object` for embedded members, so a test can bound the parse work without
+// timing it. ~keep
+#[cfg(test)]
+thread_local! {
+    static EMBEDDED_BYTES_OFFERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct ObjectStreamParseOutcome {
-    pub(crate) objects: HashMap<u32, Object>,
+    /// Shared handles, so the caches that keep a member hold one allocation between them.
+    pub(crate) objects: HashMap<u32, Arc<Object>>,
     recovery: Option<ObjectStreamRecovery>,
 }
 
@@ -126,7 +137,59 @@ pub fn parse_object_stream_with_decryption(
 ) -> Result<HashMap<u32, Object>> {
     let outcome = parse_object_stream_with_decryption_outcome(stream_obj, decryption_fn, obj_num, gen_num)?;
     outcome.trace_recovery();
-    Ok(outcome.objects)
+    Ok(outcome
+        .objects
+        .into_iter()
+        .map(|(number, object)| (number, Arc::unwrap_or_clone(object)))
+        .collect())
+}
+
+/// Output cap for one decoded object stream: the object cache budget.
+///
+/// An object stream that inflates past this cannot be cached, so no valid file needs it.
+pub(crate) const MAX_OBJECT_STREAM_DECODED_BYTES: usize = crate::document::DEFAULT_OBJECT_CACHE_MAX_BYTES;
+
+/// The inflate one document spends on object streams beyond the 100:1 ratio check.
+///
+/// An object stream packs many small dictionaries that repeat their keys, so a valid one compresses
+/// past 100:1. Each stream decodes freely up to 100 times its own size and draws the rest from this
+/// budget, so the total a document inflates past the ratio stays bounded however many streams claim
+/// `/Type /ObjStm`. A lower `XBERG_NATIVE_PDF_MAX_DECOMPRESS_MB` still wins.
+pub(crate) struct ObjectStreamInflateBudget {
+    remaining: AtomicUsize,
+}
+
+impl Default for ObjectStreamInflateBudget {
+    fn default() -> Self {
+        Self {
+            remaining: AtomicUsize::new(MAX_OBJECT_STREAM_DECODED_BYTES),
+        }
+    }
+}
+
+impl ObjectStreamInflateBudget {
+    const FREE_RATIO: usize = 100;
+
+    /// Decode limits for a stream of `compressed_len` bytes: the ratio check is off and the output
+    /// is capped at the free share plus what the budget still holds.
+    pub(crate) fn options_for(&self, compressed_len: usize) -> ParserOptions {
+        let allowed = compressed_len
+            .saturating_mul(Self::FREE_RATIO)
+            .saturating_add(self.remaining.load(Ordering::Acquire))
+            .min(MAX_OBJECT_STREAM_DECODED_BYTES);
+        ParserOptions {
+            max_decompression_ratio: 0,
+            max_decompressed_size: crate::decoders::default_max_decompressed_size().min(allowed),
+            ..ParserOptions::default()
+        }
+    }
+
+    /// Charge the output past the free share of a decoded stream to the budget.
+    pub(crate) fn charge(&self, compressed_len: usize, decoded_len: usize) {
+        let excess = decoded_len.saturating_sub(compressed_len.saturating_mul(Self::FREE_RATIO));
+        self.remaining
+            .update(Ordering::AcqRel, Ordering::Acquire, |left| left.saturating_sub(excess));
+    }
 }
 
 pub(crate) fn parse_object_stream_with_decryption_outcome(
@@ -134,6 +197,22 @@ pub(crate) fn parse_object_stream_with_decryption_outcome(
     decryption_fn: Option<&dyn Fn(&[u8]) -> Result<Vec<u8>>>,
     obj_num: u32,
     gen_num: u32,
+) -> Result<ObjectStreamParseOutcome> {
+    parse_object_stream_in_budget(
+        stream_obj,
+        decryption_fn,
+        obj_num,
+        gen_num,
+        &ObjectStreamInflateBudget::default(),
+    )
+}
+
+pub(crate) fn parse_object_stream_in_budget(
+    stream_obj: &Object,
+    decryption_fn: Option<&dyn Fn(&[u8]) -> Result<Vec<u8>>>,
+    obj_num: u32,
+    gen_num: u32,
+    budget: &ObjectStreamInflateBudget,
 ) -> Result<ObjectStreamParseOutcome> {
     let dict = match stream_obj {
         Object::Stream { dict, .. } => dict,
@@ -174,7 +253,7 @@ pub(crate) fn parse_object_stream_with_decryption_outcome(
     let n = n as usize;
     let first = first as usize;
 
-    let decoded_data = stream_obj.decode_stream_data_with_decryption(decryption_fn, obj_num, gen_num)?;
+    let decoded_data = stream_obj.decode_object_stream_data(decryption_fn, obj_num, gen_num, budget)?;
 
     if decoded_data.len() < first {
         return Err(Error::InvalidPdf(format!(
@@ -191,9 +270,20 @@ pub(crate) fn parse_object_stream_with_decryption_outcome(
 }
 
 fn parse_embedded_objects(objects_data: &[u8], pairs: Vec<(u32, usize)>) -> ObjectStreamParseOutcome {
-    let mut result = HashMap::new();
     let mut invalid_offset_count = 0usize;
     let mut parse_failure_count = 0usize;
+    let mut seen_offsets = std::collections::HashSet::new();
+    let mut parsed_bytes = 0usize;
+    let parse_budget = objects_data.len().saturating_mul(2);
+    let mut starts: Vec<usize> = pairs
+        .iter()
+        .map(|&(_, offset)| offset)
+        .filter(|&offset| offset < objects_data.len())
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    // One member per distinct in-range offset at most, so /N alone cannot size the map.
+    let mut result = HashMap::with_capacity(starts.len());
 
     for (obj_num, offset_in_data) in pairs {
         // The offset is relative to the start of objects_data ~keep
@@ -202,10 +292,23 @@ fn parse_embedded_objects(objects_data: &[u8], pairs: Vec<(u32, usize)>) -> Obje
             continue;
         }
 
-        let obj_data = &objects_data[offset_in_data..];
+        // Distinct objects cannot share an offset; aliased pairs would re-parse one object /N times.
+        if !seen_offsets.insert(offset_in_data) || parsed_bytes > parse_budget {
+            invalid_offset_count += 1;
+            continue;
+        }
+
+        // An object ends before the next one starts, so bounding the slice keeps a failed parse from rescanning
+        // the whole tail once per pair.
+        let next_start = starts.partition_point(|&start| start <= offset_in_data);
+        let end = starts.get(next_start).copied().unwrap_or(objects_data.len());
+        let obj_data = &objects_data[offset_in_data..end];
+        #[cfg(test)]
+        EMBEDDED_BYTES_OFFERED.set(EMBEDDED_BYTES_OFFERED.get() + obj_data.len());
         match parse_object(obj_data) {
-            Ok((_remaining, obj)) => {
-                result.insert(obj_num, obj);
+            Ok((remaining, obj)) => {
+                parsed_bytes = parsed_bytes.saturating_add(obj_data.len() - remaining.len());
+                result.insert(obj_num, Arc::new(obj));
             }
             Err(_) => {
                 parse_failure_count += 1;
@@ -214,6 +317,9 @@ fn parse_embedded_objects(objects_data: &[u8], pairs: Vec<(u32, usize)>) -> Obje
             }
         }
     }
+
+    // Skipped pairs leave room for members that never arrived, and the stream cache charges capacity.
+    result.shrink_to_fit();
 
     let recovery = (invalid_offset_count + parse_failure_count > 0).then_some(ObjectStreamRecovery {
         invalid_offset_count,
@@ -292,7 +398,7 @@ fn skip_whitespace(data: &[u8]) -> &[u8] {
 ///
 /// Reads consecutive digit characters (with optional leading sign).
 /// Returns the remaining input and the integer string.
-fn read_integer_string(data: &[u8]) -> Option<(&[u8], String)> {
+fn read_integer_string(data: &[u8]) -> Option<(&[u8], &str)> {
     if data.is_empty() {
         return None;
     }
@@ -312,7 +418,7 @@ fn read_integer_string(data: &[u8]) -> Option<(&[u8], String)> {
         return None;
     }
 
-    let int_str = String::from_utf8_lossy(&data[..i]).to_string();
+    let int_str = std::str::from_utf8(&data[..i]).ok()?;
     Some((&data[i..], int_str))
 }
 
@@ -320,6 +426,75 @@ fn read_integer_string(data: &[u8]) -> Option<(&[u8], String)> {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    #[test]
+    fn failed_parses_do_not_rescan_the_tail_once_per_pair() {
+        let mut objects_data = vec![b' '; 5_000];
+        objects_data.push(b'[');
+        for _ in 0..5_000 {
+            objects_data.extend_from_slice(b"0 ");
+        }
+        objects_data.extend_from_slice(b">>");
+        let pairs: Vec<(u32, usize)> = (0..5_000usize).map(|offset| (offset as u32 + 1, offset)).collect();
+
+        EMBEDDED_BYTES_OFFERED.set(0);
+        let outcome = parse_embedded_objects(&objects_data, pairs);
+
+        // Each pair's slice ends where the next member starts, so the slices tile the data once;
+        // handing each failed parse the whole tail would offer ~60 million bytes.
+        assert_eq!(
+            EMBEDDED_BYTES_OFFERED.get(),
+            objects_data.len(),
+            "failed parses rescanned the tail"
+        );
+        assert!(outcome.objects.is_empty());
+    }
+
+    #[test]
+    fn member_map_holds_no_more_capacity_than_one_grown_by_insertion() {
+        for (members, unparsable) in [(20usize, 0usize), (20, 15), (3, 40), (0, 9)] {
+            let mut objects_data = b"7 ".repeat(members);
+            objects_data.extend(std::iter::repeat_n(b' ', unparsable));
+            let pairs: Vec<(u32, usize)> = (0..members)
+                .map(|member| (member as u32 + 1, member * 2))
+                .chain((0..unparsable).map(|blank| ((members + blank) as u32 + 1, members * 2 + blank)))
+                .collect();
+
+            let outcome = parse_embedded_objects(&objects_data, pairs);
+
+            let mut grown = HashMap::new();
+            for member in 0..members as u32 {
+                grown.insert(member + 1, Arc::new(Object::Integer(7)));
+            }
+            assert_eq!(outcome.objects, grown, "members={members} unparsable={unparsable}");
+            assert_eq!(
+                outcome.objects.capacity(),
+                grown.capacity(),
+                "members={members} unparsable={unparsable}"
+            );
+            assert_eq!(outcome.has_recovery(), unparsable > 0);
+        }
+    }
+
+    #[test]
+    fn aliased_offsets_do_not_reparse_one_object_per_pair() {
+        let mut objects_data = b"[".to_vec();
+        for _ in 0..25_000 {
+            objects_data.extend_from_slice(b"0 ");
+        }
+        objects_data.push(b']');
+        let pairs: Vec<(u32, usize)> = (1..=50_000u32).map(|n| (n, 0usize)).collect();
+
+        EMBEDDED_BYTES_OFFERED.set(0);
+        let outcome = parse_embedded_objects(&objects_data, pairs);
+
+        assert_eq!(
+            EMBEDDED_BYTES_OFFERED.get(),
+            objects_data.len(),
+            "aliased pairs re-parsed the object"
+        );
+        assert_eq!(outcome.objects.len(), 1);
+    }
     use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::Layer;
@@ -385,17 +560,22 @@ mod tests {
 
     #[test]
     fn test_read_integer_string() {
-        assert_eq!(
-            read_integer_string(b"123 rest"),
-            Some((&b" rest"[..], "123".to_string()))
-        );
-        assert_eq!(
-            read_integer_string(b"-456 rest"),
-            Some((&b" rest"[..], "-456".to_string()))
-        );
-        assert_eq!(read_integer_string(b"+789"), Some((&b""[..], "+789".to_string())));
+        assert_eq!(read_integer_string(b"123 rest"), Some((&b" rest"[..], "123")));
+        assert_eq!(read_integer_string(b"-456 rest"), Some((&b" rest"[..], "-456")));
+        assert_eq!(read_integer_string(b"+789"), Some((&b""[..], "+789")));
         assert_eq!(read_integer_string(b"notanumber"), None);
         assert_eq!(read_integer_string(b""), None);
+    }
+
+    #[test]
+    fn object_stream_header_preserves_signed_tokens_and_pdf_whitespace() {
+        assert_eq!(
+            parse_object_number_pairs(b"+17\x00+42\t0023\x0c000", 2).unwrap(),
+            [(17, 42), (23, 0)]
+        );
+        for data in [b"-17 42".as_slice(), b"17 -42", b"4294967296 0", b"17 +"] {
+            assert!(parse_object_number_pairs(data, 1).is_err());
+        }
     }
 
     #[test]
@@ -418,6 +598,55 @@ mod tests {
         assert_eq!(pairs[0], (10, 0));
         assert_eq!(pairs[1], (11, 15));
         assert_eq!(pairs[2], (12, 28));
+    }
+
+    fn flate_object_stream(typed: bool, decoded_len: usize) -> Object {
+        use std::io::Write;
+        let mut raw = b"12 0 << /K 1 >>".to_vec();
+        raw.resize(decoded_len, 0);
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&raw).unwrap();
+        let mut dict = HashMap::new();
+        if typed {
+            dict.insert("Type".to_string(), Object::Name("ObjStm".to_string()));
+        }
+        dict.insert("Filter".to_string(), Object::Name("FlateDecode".to_string()));
+        dict.insert("N".to_string(), Object::Integer(1));
+        dict.insert("First".to_string(), Object::Integer(5));
+        let data = encoder.finish().unwrap();
+        assert!(
+            data.len() * 200 < decoded_len,
+            "the fixture must inflate well past 100:1"
+        );
+        Object::Stream {
+            dict,
+            data: Bytes::from(data),
+        }
+    }
+
+    #[test]
+    fn an_untyped_object_stream_keeps_the_ratio_check() {
+        let untyped = flate_object_stream(false, 4 * 1024 * 1024);
+        assert!(parse_object_stream(&untyped).is_err());
+        let typed = flate_object_stream(true, 4 * 1024 * 1024);
+        assert!(parse_object_stream(&typed).unwrap().contains_key(&12));
+    }
+
+    #[test]
+    fn object_streams_of_one_document_share_one_inflate_budget() {
+        const DECODED: usize = 40 * 1024 * 1024;
+        let budget = ObjectStreamInflateBudget::default();
+        let mut parsed = 0;
+        for _ in 0..16 {
+            let stream = flate_object_stream(true, DECODED);
+            if parse_object_stream_in_budget(&stream, None, 0, 0, &budget).is_ok() {
+                parsed += 1;
+            }
+        }
+        assert_eq!(
+            parsed, 1,
+            "the first stream spends the budget; later claimed streams keep the ratio check"
+        );
     }
 
     #[test]

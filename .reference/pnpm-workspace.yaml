@@ -11,7 +11,4 @@ allowBuilds:
 sharedWorkspaceLockfile: true
 autoInstallPeers: true
 hoist: true
-overrides:
-  glob: "10.5.0"
-  js-yaml: "4.3.1"
 minimumReleaseAge: 0

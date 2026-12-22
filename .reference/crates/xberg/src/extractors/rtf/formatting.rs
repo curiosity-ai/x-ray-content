@@ -5,14 +5,15 @@
 /// `(old_offset, new_offset)` pairs that covers every byte boundary in the
 /// input. Callers can use [`map_offset`] to translate an arbitrary input byte
 /// offset to the corresponding output byte offset.
-pub(crate) fn normalize_whitespace_with_mapping(s: &str) -> (String, Vec<(usize, usize)>) {
-    let mut mapping: Vec<(usize, usize)> = Vec::new();
+struct LineInfo<'a> {
+    trimmed: &'a str,
+    /// Byte offset of `trimmed` within the original string `s`.
+    start_in_s: usize,
+}
 
-    struct LineInfo<'a> {
-        trimmed: &'a str,
-        /// Byte offset of `trimmed` within the original string `s`.
-        start_in_s: usize,
-    }
+/// Split `s` into non-blank lines (with internal blank runs collapsed to a single blank
+/// line) and trim leading/trailing blank lines.
+fn collect_kept_lines(s: &str) -> Vec<LineInfo<'_>> {
     let mut kept_lines: Vec<LineInfo> = Vec::new();
     let mut last_blank = false;
     let mut line_start = 0usize;
@@ -39,24 +40,60 @@ pub(crate) fn normalize_whitespace_with_mapping(s: &str) -> (String, Vec<(usize,
     while kept_lines.last().is_some_and(|l| l.trimmed.is_empty()) {
         kept_lines.pop();
     }
+    kept_lines
+}
 
+/// Join the kept lines with `\n`.
+fn join_kept_lines(s: &str, kept_lines: &[LineInfo<'_>]) -> String {
     let mut joined = String::with_capacity(s.len());
-    let mut new_pos = 0usize;
     for (li, line_info) in kept_lines.iter().enumerate() {
         if li > 0 {
             joined.push('\n');
-            new_pos += 1;
         }
-        let mut old_pos = line_info.start_in_s;
-        for ch in line_info.trimmed.chars() {
-            mapping.push((old_pos, new_pos));
-            joined.push(ch);
-            old_pos += ch.len_utf8();
-            new_pos += ch.len_utf8();
-        }
+        joined.push_str(line_info.trimmed);
     }
-    mapping.push((s.len(), new_pos));
+    joined
+}
 
+/// Yield the dense `(offset in s, offset in the joined text)` pair at every kept character
+/// boundary and at the end of `s`, without materialising them.
+fn kept_offsets<'a>(s_len: usize, kept_lines: &'a [LineInfo<'a>]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut joined_end = 0usize;
+    let lines = kept_lines.iter().enumerate().map(move |(index, line_info)| {
+        let new_start = if index > 0 { joined_end + 1 } else { 0 };
+        joined_end = new_start + line_info.trimmed.len();
+        (new_start, line_info)
+    });
+    let total = kept_lines.iter().map(|line| line.trimmed.len()).sum::<usize>() + kept_lines.len().saturating_sub(1);
+    lines
+        .flat_map(|(new_start, line_info)| {
+            line_info
+                .trimmed
+                .chars()
+                .scan((line_info.start_in_s, new_start), |(old, new), ch| {
+                    let pair = (*old, *new);
+                    *old += ch.len_utf8();
+                    *new += ch.len_utf8();
+                    Some(pair)
+                })
+        })
+        .chain(std::iter::once((s_len, total)))
+}
+
+/// Append `(old, new)` unless it continues the previous entry's shift, so a run of unchanged
+/// text costs one entry. [`apply_mapping`] interpolates between entries, which makes the
+/// omitted ones redundant.
+fn push_entry(mapping: &mut Vec<(usize, usize)>, old: usize, new: usize) {
+    if let Some(&(last_old, last_new)) = mapping.last()
+        && old.wrapping_sub(new) == last_old.wrapping_sub(last_new)
+    {
+        return;
+    }
+    mapping.push((old, new));
+}
+
+/// Collapse consecutive spaces/tabs into a single space, producing an offset mapping.
+fn collapse_inline_whitespace(joined: &str) -> (String, Vec<(usize, usize)>) {
     let mut result = String::with_capacity(joined.len());
     let mut mapping2: Vec<(usize, usize)> = Vec::new();
     let mut last_was_space = false;
@@ -64,73 +101,94 @@ pub(crate) fn normalize_whitespace_with_mapping(s: &str) -> (String, Vec<(usize,
     let mut result_byte = 0usize;
     for ch in joined.chars() {
         if ch == '\n' {
-            mapping2.push((joined_byte, result_byte));
+            push_entry(&mut mapping2, joined_byte, result_byte);
             result.push('\n');
             joined_byte += 1;
             result_byte += 1;
             last_was_space = false;
         } else if ch == ' ' || ch == '\t' {
             if !last_was_space {
-                mapping2.push((joined_byte, result_byte));
+                push_entry(&mut mapping2, joined_byte, result_byte);
                 result.push(' ');
                 result_byte += 1;
                 last_was_space = true;
             }
             joined_byte += ch.len_utf8();
         } else {
-            mapping2.push((joined_byte, result_byte));
+            push_entry(&mut mapping2, joined_byte, result_byte);
             result.push(ch);
             joined_byte += ch.len_utf8();
             result_byte += ch.len_utf8();
             last_was_space = false;
         }
     }
-    mapping2.push((joined_byte, result_byte));
+    push_entry(&mut mapping2, joined_byte, result_byte);
+    (result, mapping2)
+}
 
-    let trimmed_result = result.trim();
-    let trim_start = result.len() - result.trim_start().len();
-    let trimmed_owned = trimmed_result.to_string();
-
-    let chars_vec: Vec<char> = trimmed_owned.chars().collect();
-    let mut cleaned = String::with_capacity(trimmed_owned.len());
+/// Drop a single space immediately before punctuation (or after `|`), producing an offset
+/// mapping from `trimmed`.
+fn strip_space_before_punctuation(trimmed: &str) -> (String, Vec<(usize, usize)>) {
+    let mut cleaned = String::with_capacity(trimmed.len());
     let mut mapping3: Vec<(usize, usize)> = Vec::new();
     let mut trimmed_byte = 0usize;
     let mut cleaned_byte = 0usize;
-    let mut ci = 0;
-    while ci < chars_vec.len() {
-        let skip = if chars_vec[ci] == ' '
-            && ci + 1 < chars_vec.len()
-            && matches!(chars_vec[ci + 1], '.' | ',' | ';' | ':' | '!' | '?' | '|')
-            && (ci == 0 || chars_vec[ci - 1] != ' ')
-        {
-            true
-        } else {
-            chars_vec[ci] == ' ' && ci > 0 && chars_vec[ci - 1] == '|'
-        };
+    let mut previous: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let skip = ch == ' '
+            && ((chars
+                .peek()
+                .is_some_and(|next| matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | '|'))
+                && previous != Some(' '))
+                || previous == Some('|'));
+        previous = Some(ch);
+        trimmed_byte += ch.len_utf8();
         if skip {
-            trimmed_byte += chars_vec[ci].len_utf8();
-            ci += 1;
             continue;
         }
-        mapping3.push((trimmed_byte, cleaned_byte));
-        cleaned.push(chars_vec[ci]);
-        trimmed_byte += chars_vec[ci].len_utf8();
-        cleaned_byte += chars_vec[ci].len_utf8();
-        ci += 1;
+        push_entry(&mut mapping3, trimmed_byte - ch.len_utf8(), cleaned_byte);
+        cleaned.push(ch);
+        cleaned_byte += ch.len_utf8();
     }
-    mapping3.push((trimmed_byte, cleaned_byte));
+    push_entry(&mut mapping3, trimmed_byte, cleaned_byte);
+    (cleaned, mapping3)
+}
 
-    let mut final_mapping: Vec<(usize, usize)> = Vec::new();
-    for &(s_off, joined_off) in &mapping {
-        let result_off = apply_mapping(&mapping2, joined_off);
-        if result_off < trim_start {
-            final_mapping.push((s_off, 0));
-            continue;
-        }
-        let trimmed_off = result_off - trim_start;
-        let cleaned_off = apply_mapping(&mapping3, trimmed_off);
-        final_mapping.push((s_off, cleaned_off));
+/// Compose the three stage mappings into a single `s`-to-`cleaned` offset mapping, keeping only
+/// the entries where the shift changes. `offsets` is the dense first-stage mapping, consumed
+/// lazily so it is never held in memory.
+fn compose_final_mapping(
+    offsets: impl Iterator<Item = (usize, usize)>,
+    mapping2: &[(usize, usize)],
+    mapping3: &[(usize, usize)],
+    trim_start: usize,
+) -> Vec<(usize, usize)> {
+    let mut mapping: Vec<(usize, usize)> = Vec::new();
+    for (s_off, joined_off) in offsets {
+        let result_off = apply_mapping(mapping2, joined_off);
+        let cleaned_off = match result_off.checked_sub(trim_start) {
+            Some(trimmed_off) => apply_mapping(mapping3, trimmed_off),
+            None => 0,
+        };
+        push_entry(&mut mapping, s_off, cleaned_off);
     }
+    mapping.shrink_to_fit();
+    mapping
+}
+
+pub(crate) fn normalize_whitespace_with_mapping(s: &str) -> (String, Vec<(usize, usize)>) {
+    let kept_lines = collect_kept_lines(s);
+    let joined = join_kept_lines(s, &kept_lines);
+    let (result, mapping2) = collapse_inline_whitespace(&joined);
+    drop(joined);
+
+    let trimmed_result = result.trim();
+    let trim_start = result.len() - result.trim_start().len();
+
+    let (cleaned, mapping3) = strip_space_before_punctuation(trimmed_result);
+
+    let final_mapping = compose_final_mapping(kept_offsets(s.len(), &kept_lines), &mapping2, &mapping3, trim_start);
 
     (cleaned, final_mapping)
 }
@@ -212,25 +270,25 @@ pub fn normalize_whitespace(s: &str) -> String {
         }
     }
 
-    let result = result.trim().to_string();
+    let result = result.trim();
     let mut cleaned = String::with_capacity(result.len());
-    let chars: Vec<char> = result.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ' '
-            && i + 1 < chars.len()
-            && matches!(chars[i + 1], '.' | ',' | ';' | ':' | '!' | '?' | '|')
-            && (i == 0 || chars[i - 1] != ' ')
-        {
-            i += 1;
-            continue;
+    let mut previous: Option<char> = None;
+    let mut chars = result.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let skip = ch == ' '
+            && ((chars
+                .peek()
+                .is_some_and(|next| matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | '|'))
+                && previous != Some(' '))
+                || previous == Some('|'));
+        previous = Some(ch);
+        if !skip {
+            cleaned.push(ch);
         }
-        if chars[i] == ' ' && i > 0 && chars[i - 1] == '|' {
-            i += 1;
-            continue;
-        }
-        cleaned.push(chars[i]);
-        i += 1;
     }
     cleaned
 }
+
+#[cfg(test)]
+#[path = "formatting_tests.rs"]
+mod tests;

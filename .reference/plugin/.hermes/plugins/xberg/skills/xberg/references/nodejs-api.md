@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:ed5336460bae392c7d1f696b8e9b22ddeaa80a725336bb4a5dba4b2709ad89b3
-Source-Hash: blake3:b4d7bed4b4d3a6a30408bf787c69ff09c73a68092ee161ecf2a72f11338b8435
+Content-Hash: blake3:235193bc2757f8f8297af2d2e101c8334aa32edc271a751d2a84fd886f402c2c
+Source-Hash: blake3:01a8dc41db0068fa190f597ba885bef96e702fe5f335d509bc8c1bfaad3e060f
 Schema-Version: v1
 -->
 
@@ -288,16 +288,17 @@ interface ExtractedDocument {
 ```typescript
 interface Table {
   cells: string[][]; // 2D array (rows × columns)
-  markdown: string;
   pageNumber: number; // 1-indexed
 }
 ```
 
 ```typescript
+import { tableToMarkdown } from "@xberg-io/xberg";
+
 const output = await extract({ kind: "uri", uri: "document.pdf" });
 output.results[0].tables?.forEach((table) => {
   console.log(`Table with ${table.cells?.length ?? 0} rows`);
-  console.log(table.markdown);
+  console.log(tableToMarkdown(table));
 });
 ```
 
@@ -326,14 +327,24 @@ interface Keyword {
 
 Metadata is **not** flat. Common fields (`title`, `subject`, `authors`, `keywords`, `language`, `createdAt`/`modifiedAt`, `pages`, etc.) sit at the top level, but format-specific fields nest under `metadata.format` (a `FormatMetadata` discriminated union keyed by `format_type`), and custom post-processor fields nest under `metadata.additional`. There is no `page_count`/`pageCount` member on `Metadata`, and use `authors` (an array), not `author`. Read page count from format-specific metadata or from `metadata.pages` (PageStructure):
 
+The variant payload sits directly on `format`: `format_type` narrows the union and the payload
+fields are read at the same level, matching the JSON the core library serializes.
+
 ```typescript
 const doc = output.results[0];
 if (doc.metadata?.format?.format_type === "pdf") {
-  console.log(`Pages: ${doc.metadata.format.pageCount}`);
+  console.log(`Pages: ${doc.metadata.format.page_count}`);
 } else if (doc.metadata?.pages) {
-  console.log(`Pages: ${doc.metadata.pages}`);
+  console.log(`Pages: ${doc.metadata.pages.totalCount}`);
 }
 ```
+
+> **Changed in 1.1.6:** the payload used to nest one level down under a property named for the
+> variant (`format.pdf.pageCount`). It is now flat (`format.page_count`), which aligns the Node
+> binding with the WebAssembly binding and with the wire format every other binding emits.
+> `format_type` remains the discriminant. The payload fields are **snake_case** here, unlike the
+> camelCase Node uses elsewhere -- the variants carry mutually incompatible field types, so the
+> value is passed through exactly as the core serializes it rather than being remapped.
 
 ---
 
@@ -472,4 +483,4 @@ console.log(listSupportedFormats());
 
 ## Supported Document Formats
 
-Xberg supports 107 formats across 141 file extensions: PDF, Office, eBooks, images, HTML/XML/SVG, email, archives, structured data, academic formats, and source code. See [supported-formats.md](supported-formats.md) for the complete list.
+Xberg supports 116 formats across 152 file extensions: PDF, Office, eBooks, images, HTML/XML/SVG, email, archives, structured data, academic formats, and source code. See [supported-formats.md](supported-formats.md) for the complete list.

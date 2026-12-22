@@ -2,27 +2,52 @@
 //!
 //! The sniffer (`is_heif_container`) is always compiled — it's a 12-byte magic
 //! check used by `extract_image_metadata` to dispatch. Actual pixel decoding
-//! (`decode_heic_to_png`) lives behind the `heic` Cargo feature because it
-//! pulls in the C `libheif` dependency via `xberg-libheif`.
+//! (`decode_heic_to_png`) lives behind the `heic` Cargo feature and uses the pure-Rust `heifer`
+//! crate for HEIC, HEIF and AVIF.
 
 #[cfg(feature = "heic")]
 use crate::error::{Result, XbergError};
-#[cfg(feature = "heic")]
-use crate::extraction::image_decode::{
-    ImageDecodeBudget, copy_decoded_rows, decoded_byte_count, image_dimension_error,
-};
+#[cfg(all(
+    feature = "heic",
+    any(test, feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline")
+))]
+use crate::extraction::image_decode::{ImageDecodeBudget, decoded_byte_count, image_dimension_error};
 #[cfg(feature = "heic")]
 use crate::extractors::security::SecurityLimits;
 
 #[cfg(feature = "heic")]
 const HEIF_TO_PNG_BUFFER_COUNT: u64 = 3;
-
+/// heifer's decode options under `limits`: its pixel cap is the same budget of
+/// `HEIF_TO_PNG_BUFFER_COUNT` RGBA buffers as `validate_heif_decode_budget`. heifer holds at most
+/// three times that cap for derived images (`grid`, `iovl`), so they stay within it too.
 #[cfg(feature = "heic")]
+pub(crate) fn heifer_options(limits: &SecurityLimits) -> heifer::Options {
+    let image_bytes = u64::from(image::ColorType::Rgba8.bytes_per_pixel()) * HEIF_TO_PNG_BUFFER_COUNT;
+    let max_pixels = u64::try_from(limits.max_content_size).unwrap_or(u64::MAX) / image_bytes;
+    // heifer reads 0 as "its default limit", so a budget under one pixel stays at one. ~keep
+    heifer::Options::new().with_max_pixels(max_pixels.max(1))
+}
+
+/// The displayed size (after crop, rotation and mirror) of a HEIF file, from its headers.
+#[cfg(feature = "heic")]
+pub(crate) fn heifer_image_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let info = heifer::read_info(bytes)
+        .map_err(|error| XbergError::parsing(format!("Failed to read HEIF container: {error}")))?;
+    Ok((info.width, info.height))
+}
+
+#[cfg(all(
+    feature = "heic",
+    any(test, feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline")
+))]
 fn validate_heif_encoded_input_budget(bytes: &[u8], limits: &SecurityLimits) -> Result<()> {
     ImageDecodeBudget::from_security_limits(limits).validate(1, 1, u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 }
 
-#[cfg(feature = "heic")]
+#[cfg(all(
+    feature = "heic",
+    any(test, feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline")
+))]
 fn validate_heif_decode_budget(width: u32, height: u32, encoded_bytes: usize, limits: &SecurityLimits) -> Result<()> {
     let rgba_bytes = decoded_byte_count(width, height, u64::from(image::ColorType::Rgba8.bytes_per_pixel()))?;
     let peak_decoded_bytes = rgba_bytes
@@ -62,57 +87,39 @@ pub(crate) fn is_heif_container(bytes: &[u8]) -> bool {
     )
 }
 
-/// Decode any HEIF-family container to PNG bytes via the vendored libheif
-/// bindings.
+/// Decode any HEIF-family container to PNG bytes with heifer.
 ///
-/// Decoded as interleaved RGBA, then re-encoded as PNG so the result can flow
-/// through the existing OCR / image pipeline without further special-casing.
-#[cfg(feature = "heic")]
+/// Decoded as interleaved sRGB RGBA (HDR is tone-mapped), then re-encoded as PNG so the
+/// result can flow through the existing OCR / image pipeline without further special-casing.
+/// Its only caller is the image extractor, compiled with the OCR features.
+#[cfg(all(
+    feature = "heic",
+    any(test, feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline")
+))]
 pub(crate) fn decode_heic_to_png(bytes: &[u8], limits: &SecurityLimits) -> Result<Vec<u8>> {
     use image::ImageEncoder;
-    use image::codecs::png::PngEncoder;
-    use xberg_libheif::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
-    let lib = LibHeif::new();
     validate_heif_encoded_input_budget(bytes, limits)?;
-    let ctx = HeifContext::read_from_bytes(bytes)
-        .map_err(|e| XbergError::parsing(format!("Failed to read HEIF container: {e}")))?;
-    let handle = ctx
-        .primary_image_handle()
-        .map_err(|e| XbergError::parsing(format!("Failed to read HEIF primary image handle: {e}")))?;
-    let width = handle.width();
-    let height = handle.height();
+    let (width, height) = heifer_image_size(bytes)?;
     validate_heif_decode_budget(width, height, bytes.len(), limits)?;
-    let image = lib
-        .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
-        .map_err(|e| XbergError::parsing(format!("Failed to decode HEIF image: {e}")))?;
-
-    let decoded_width = image.width();
-    let decoded_height = image.height();
-    if decoded_width != width || decoded_height != height {
+    let decoded = heifer::decode_srgb_rgba8(bytes, &heifer_options(limits))
+        .map_err(|error| XbergError::parsing(format!("Failed to decode HEIF image: {error}")))?;
+    if (decoded.width, decoded.height) != (width, height) {
         return Err(XbergError::parsing(format!(
-            "HEIF decoded dimensions {decoded_width}x{decoded_height} do not match declared dimensions {width}x{height}"
+            "HEIF decoded dimensions {}x{} do not match declared dimensions {width}x{height}",
+            decoded.width, decoded.height,
         )));
     }
-    let planes = image.planes();
-    let plane = planes
-        .interleaved
-        .ok_or_else(|| XbergError::parsing("HEIF decode returned no interleaved RGBA plane".to_string()))?;
-
-    let packed = copy_decoded_rows(
-        plane.data,
-        plane.stride,
-        width,
-        height,
-        u64::from(image::ColorType::Rgba8.bytes_per_pixel()),
-    )?;
+    let packed = decoded.data;
 
     let mut png_bytes = Vec::new();
     let packed_bytes = packed.len();
     png_bytes
         .try_reserve_exact(packed_bytes)
         .map_err(|error| XbergError::parsing(format!("Failed to reserve HEIF PNG output buffer: {error}")))?;
-    PngEncoder::new(&mut png_bytes)
+    // The PNG is a transient buffer decoded downstream, so compression ratio does not matter.
+    PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::NoFilter)
         .write_image(&packed, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| XbergError::parsing(format!("Failed to re-encode HEIF as PNG: {e}")))?;
     Ok(png_bytes)
@@ -170,6 +177,25 @@ mod tests {
 
     #[cfg(feature = "heic")]
     #[test]
+    fn decode_heic_to_png_pixels_match_heifer_rgba() {
+        let Some(heic) = crate::utils::read_test_fixture("images/test.heic") else {
+            return;
+        };
+        let limits = SecurityLimits::default();
+        let png = decode_heic_to_png(&heic, &limits).expect("decode_heic_to_png");
+        let expected = heifer::decode_srgb_rgba8(&heic, &heifer_options(&limits)).expect("heifer decode");
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .expect("decode PNG")
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (expected.width, expected.height));
+        assert!(
+            decoded.as_raw() == &expected.data,
+            "PNG pixels differ from the HEIF decode"
+        );
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
     fn should_reject_oversized_heic_dimensions_before_pixel_decode() {
         let error = validate_heif_decode_budget(6_000, 6_000, 0, &SecurityLimits::default())
             .expect_err("oversized HEIC must fail at the decoded-image budget");
@@ -192,5 +218,197 @@ mod tests {
             .expect_err("encoded HEIF bytes must remain live with decode and PNG buffers");
 
         assert!(matches!(error, XbergError::Validation { .. }));
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn heifer_pixel_cap_follows_the_content_budget() {
+        let default = heifer_options(&SecurityLimits::default());
+        assert_eq!(default.max_pixels, 100 * 1024 * 1024 / 12);
+        assert!(
+            !default.fallback_to_coded_color,
+            "strict sRGB conversion must stay active"
+        );
+        let tiny = heifer_options(&SecurityLimits {
+            max_content_size: 15,
+            ..Default::default()
+        });
+        assert_eq!(tiny.max_pixels, 1, "0 would mean heifer's own default limit");
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn an_overlay_cannot_exceed_the_content_budget() {
+        // 64x64 `iovl` images; the budget fits one such image: three RGBA buffers. ~keep
+        let decode = |bytes: &[u8]| {
+            let limits = SecurityLimits {
+                max_content_size: 64 * 64 * 12 + bytes.len(),
+                ..Default::default()
+            };
+            decode_heic_to_png(bytes, &limits)
+        };
+        decode(include_bytes!("../../tests/fixtures/heif_overlay/two_layers.heif"))
+            .expect("the canvas and two layers fit the budget");
+        let error = decode(include_bytes!("../../tests/fixtures/heif_overlay/three_layers.heif"))
+            .expect_err("the canvas and three layers exceed the budget");
+        assert!(
+            matches!(error, XbergError::Parsing { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn a_truncated_heic_is_a_parsing_error() {
+        let Some(heic) = crate::utils::read_test_fixture("images/test.heic") else {
+            return;
+        };
+        let error = decode_heic_to_png(&heic[..heic.len() / 2], &SecurityLimits::default())
+            .expect_err("half a HEIC cannot decode");
+        assert!(
+            matches!(error, XbergError::Parsing { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn an_image_within_the_rgba_budget_is_not_refused_by_the_heifer_cap() {
+        // 7.84 Mpx: three RGBA buffers fit in the default 100 MiB budget. ~keep
+        let (width, height) = (2800, 2800);
+        let rgba = vec![128u8; width as usize * height as usize * 4];
+        let heif = heifer::encode_rgba8(width, height, &rgba, &heifer::EncodeOptions::new()).expect("encode");
+        decode_heic_to_png(&heif, &SecurityLimits::default()).expect("an 8 Mpx photo must decode");
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn pq_bt2020_pixels_are_converted_to_srgb() {
+        let rgba = [110u8, 90, 80, 255].repeat(64 * 64);
+        let options = heifer::EncodeOptions::new().with_quality(100);
+        let mut heif = heifer::encode_rgba8(64, 64, &rgba, &options).expect("encode");
+        // Relabel the pixels as BT.2020 primaries (9) with the PQ transfer (16). ~keep
+        let nclx = heif.windows(4).position(|tag| tag == b"nclx").expect("nclx box");
+        heif[nclx + 4..nclx + 8].copy_from_slice(&[0, 9, 0, 16]);
+
+        let png = decode_heic_to_png(&heif, &SecurityLimits::default()).expect("decode PQ");
+        let pixel = image::load_from_memory(&png)
+            .expect("read PNG")
+            .to_rgba8()
+            .get_pixel(32, 32)
+            .0;
+        // ST 2084 to linear, BT.2020 to BT.709, then the sRGB curve; (130, 86, 69) without the gamut step. ~keep
+        for (actual, expected) in pixel.into_iter().zip([152u8, 79, 65, 255]) {
+            assert!(actual.abs_diff(expected) <= 5, "{pixel:?}");
+        }
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn heic_and_avif_decode_with_heifer() {
+        let limits = SecurityLimits::default();
+        for name in ["images/test.heic", "images/test.avif"] {
+            let Some(bytes) = crate::utils::read_test_fixture(name) else {
+                continue;
+            };
+            let expected =
+                heifer::decode_srgb_rgba8(&bytes, &heifer_options(&limits)).expect("heifer decodes the fixture");
+            let png = decode_heic_to_png(&bytes, &limits).expect("decode the fixture");
+            let decoded = image::load_from_memory(&png).expect("PNG output").to_rgba8();
+            assert_eq!(decoded.dimensions(), (expected.width, expected.height), "{name}");
+            assert_eq!(decoded.as_raw(), &expected.data, "{name} must be heifer's pixels");
+        }
+    }
+
+    /// heifer's decode of a corpus file reduced by 8 (rounded mean of each 8x8 block, partial
+    /// blocks at the edges) against the same reduction of libheif 1.23.7's decode, stored in
+    /// `tests/fixtures/heif_parity`: (RGB PSNR in dB, largest alpha difference). Block means
+    /// catch a wrong matrix, range, crop or orientation without depending on how each library
+    /// upsamples 4:2:0 chroma. ~keep
+    #[cfg(feature = "heic")]
+    fn reduced_parity(bytes: &[u8], reference_png: &[u8]) -> (f64, u8) {
+        const BLOCK: u32 = 8;
+        let ours = heifer::decode_rgba8(bytes, &heifer_options(&SecurityLimits::default())).expect("heifer decodes");
+        let reference = image::load_from_memory(reference_png)
+            .expect("reference PNG")
+            .to_rgba8();
+        let (bw, bh) = (ours.width.div_ceil(BLOCK), ours.height.div_ceil(BLOCK));
+        assert_eq!(reference.dimensions(), (bw, bh), "reduced sizes differ");
+        let (mut squared, mut alpha) = (0f64, 0u8);
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (x0, y0) = (bx * BLOCK, by * BLOCK);
+                let (x1, y1) = ((x0 + BLOCK).min(ours.width), (y0 + BLOCK).min(ours.height));
+                let n = (x1 - x0) * (y1 - y0);
+                let mut sum = [0u32; 4];
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = ((y * ours.width + x) * 4) as usize;
+                        for (c, total) in sum.iter_mut().enumerate() {
+                            *total += u32::from(ours.data[i + c]);
+                        }
+                    }
+                }
+                let expected = reference.get_pixel(bx, by).0;
+                for c in 0..4 {
+                    let mean = ((sum[c] + n / 2) / n) as u8;
+                    if c == 3 {
+                        alpha = alpha.max(mean.abs_diff(expected[c]));
+                    } else {
+                        squared += f64::from(mean.abs_diff(expected[c])).powi(2);
+                    }
+                }
+            }
+        }
+        let mse = squared / (f64::from(bw) * f64::from(bh) * 3.0);
+        let psnr = if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        };
+        (psnr, alpha)
+    }
+
+    /// Lowest RGB PSNR accepted for each corpus file against libheif's reduced decode, a little
+    /// under the measured value (63.8, 54.2, 63.8 and 44.8 dB). ~keep
+    #[cfg(feature = "heic")]
+    const CORPUS_PARITY: [(&str, &[u8], f64); 4] = [
+        (
+            "images/test.avif",
+            include_bytes!("../../tests/fixtures/heif_parity/test.avif.png"),
+            60.0,
+        ),
+        (
+            "images/test.heic",
+            include_bytes!("../../tests/fixtures/heif_parity/test.heic.png"),
+            50.0,
+        ),
+        (
+            "images/test.heif",
+            include_bytes!("../../tests/fixtures/heif_parity/test.heif.png"),
+            60.0,
+        ),
+        (
+            "images/alpha.heif",
+            include_bytes!("../../tests/fixtures/heif_parity/alpha.heif.png"),
+            40.0,
+        ),
+    ];
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn heifer_matches_libheif_reference_decodes() {
+        for (name, reference, min_psnr) in CORPUS_PARITY {
+            let Some(bytes) = crate::utils::read_test_fixture(name) else {
+                continue;
+            };
+            let (psnr, alpha) = reduced_parity(&bytes, reference);
+            eprintln!("{name}: reduced RGB PSNR {psnr:.2} dB, alpha max diff {alpha}");
+            assert!(
+                psnr >= min_psnr,
+                "{name}: RGB PSNR {psnr:.2} dB, expected at least {min_psnr} dB"
+            );
+            assert_eq!(alpha, 0, "{name}: alpha differs");
+        }
     }
 }

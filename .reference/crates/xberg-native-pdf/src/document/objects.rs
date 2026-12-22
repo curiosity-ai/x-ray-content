@@ -6,7 +6,352 @@
 
 use super::*;
 
+// Covers bounded object parsing and its temporary buffers. ~keep
+const PROOF_OBJECT_PARSE_FACTOR: usize = 256;
+const MAX_PROOF_OBJECT_INPUT: usize = 64 * 1024;
+const PROOF_OBJECT_COPY_OVERHEAD: usize = 128;
+const MAX_PROOF_OBJECT_COPY_DEPTH: usize = 16;
+
+fn proof_copy_charge(object: &Object, remaining: &mut usize, depth: usize) -> Option<()> {
+    if depth == 0 {
+        return None;
+    }
+    *remaining = remaining.checked_sub(PROOF_OBJECT_COPY_OVERHEAD)?;
+    match object {
+        Object::String(bytes) => *remaining = remaining.checked_sub(bytes.capacity())?,
+        Object::Name(name) => *remaining = remaining.checked_sub(name.capacity())?,
+        Object::Array(items) => {
+            *remaining = remaining.checked_sub(items.capacity().saturating_mul(std::mem::size_of::<Object>()))?;
+            for item in items {
+                proof_copy_charge(item, remaining, depth - 1)?;
+            }
+        }
+        Object::Dictionary(dict) | Object::Stream { dict, .. } => {
+            *remaining = remaining.checked_sub(dict.capacity().saturating_mul(PROOF_OBJECT_COPY_OVERHEAD))?;
+            for (key, value) in dict {
+                *remaining = remaining.checked_sub(key.capacity())?;
+                proof_copy_charge(value, remaining, depth - 1)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+fn proof_clone(object: &Object, max_bytes: usize) -> Option<(Object, usize)> {
+    let mut remaining = max_bytes;
+    proof_copy_charge(object, &mut remaining, MAX_PROOF_OBJECT_COPY_DEPTH)?;
+    Some((object.clone(), max_bytes - remaining))
+}
+
+fn proof_object_body(input: &[u8], reference: ObjectRef) -> Option<&[u8]> {
+    use crate::lexer::{Token, token};
+
+    let (input, Token::Integer(id)) = token(input).ok()? else {
+        return None;
+    };
+    let (input, Token::Integer(generation)) = token(input).ok()? else {
+        return None;
+    };
+    let (input, Token::ObjStart) = token(input).ok()? else {
+        return None;
+    };
+    (id == i64::from(reference.id) && generation == i64::from(reference.generation) && keyword_boundary(input))
+        .then_some(input)
+}
+
+fn stream_length(dict: &HashMap<String, Object>) -> Option<usize> {
+    usize::try_from(dict.get("Length")?.as_integer()?).ok()
+}
+
+fn stream_end(input: &[u8]) -> Option<&[u8]> {
+    use crate::lexer::{Token, token};
+
+    let (tail, Token::StreamEnd) = token(input).ok()? else {
+        return None;
+    };
+    keyword_boundary(tail).then_some(tail)
+}
+
+/// Where the payload ends of the stream whose `stream` keyword closes `line`, a line ending at
+/// `line_end`, when the dictionary at `object_start` declares a direct /Length that lands on
+/// `endstream`. `None` for any other shape, which leaves the object to the line scan.
+fn declared_stream_payload_end(source: &[u8], object_start: usize, line: &[u8], line_end: usize) -> Option<usize> {
+    let keyword_line = line.trim_ascii_end();
+    if !keyword_line.ends_with(b"stream") || keyword_line.ends_with(b"endstream") {
+        return None;
+    }
+    let (payload, dict) = crate::parser::parse_stream_header(source.get(object_start..)?)?;
+    let payload_start = source.len() - payload.len();
+    if payload_start != line_end {
+        return None;
+    }
+    let length = stream_length(&dict)?;
+    let payload_end = payload_start.checked_add(length)?;
+    (payload_end <= source.len() && crate::parser::declared_stream_end_at(payload, length)).then_some(payload_end)
+}
+
+fn keyword_boundary(input: &[u8]) -> bool {
+    input
+        .first()
+        .is_some_and(|byte| matches!(byte, 0 | 9 | 10 | 12 | 13 | 32 | b'<' | b'[' | b'%'))
+}
+
+/// A read-only view holds a cache hit without deep-copying it. A miss that
+/// filled the cache shares the cached allocation instead of copying it; a miss
+/// the cache did not take keeps the owned parse result.
+#[derive(Debug)]
+pub(super) enum LoadedObject {
+    Cached(Arc<Object>),
+    /// Parsed by this read and handed to the cache alongside this handle.
+    Fresh(Arc<Object>),
+    Owned(Object),
+}
+
+impl LoadedObject {
+    /// The object by value, copied only when the cache still shares it.
+    pub(super) fn into_object(self) -> Object {
+        match self {
+            Self::Cached(object) | Self::Fresh(object) => {
+                Arc::try_unwrap(object).unwrap_or_else(|shared| Object::clone(&shared))
+            }
+            Self::Owned(object) => object,
+        }
+    }
+}
+
+/// What [`PdfDocument::resolve_borrowed`] found.
+pub(crate) enum ResolvedObject<'a> {
+    Direct(&'a Object),
+    Shared(Arc<Object>),
+}
+
+impl std::ops::Deref for ResolvedObject<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        match self {
+            Self::Direct(object) => object,
+            Self::Shared(object) => object,
+        }
+    }
+}
+
+impl AsRef<Object> for LoadedObject {
+    fn as_ref(&self) -> &Object {
+        match self {
+            Self::Cached(object) | Self::Fresh(object) => object.as_ref(),
+            Self::Owned(object) => object,
+        }
+    }
+}
+
+impl std::ops::Deref for LoadedObject {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        self.as_ref()
+    }
+}
+
+/// Marks `obj_ref` as being resolved on this thread for the guard's lifetime.
+///
+/// Dropping the guard restores `RESOLVING_STACK` and `RECURSION_DEPTH` on every
+/// exit, including an unwinding panic: callers such as `guard_native_panic` catch
+/// panics and keep the thread, which would otherwise report a false
+/// `CircularReference` for the same object id in every later document. ~keep
+struct ResolvingGuard {
+    obj_ref: ObjectRef,
+}
+
+impl ResolvingGuard {
+    fn enter(obj_ref: ObjectRef) -> Self {
+        RESOLVING_STACK.with(|s| {
+            s.borrow_mut().insert(obj_ref);
+        });
+        RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
+        Self { obj_ref }
+    }
+}
+
+impl Drop for ResolvingGuard {
+    fn drop(&mut self) {
+        // Saturating: an overflow panic here while unwinding would abort. ~keep
+        RECURSION_DEPTH.with(|d| {
+            let mut depth = d.borrow_mut();
+            *depth = depth.saturating_sub(1);
+        });
+        RESOLVING_STACK.with(|s| {
+            s.borrow_mut().remove(&self.obj_ref);
+        });
+    }
+}
+
+/// Test-only fault injected while an object is being resolved.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ResolveFault {
+    Panic,
+    Fail,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static RESOLVE_FAULT: std::cell::Cell<Option<(ObjectRef, ResolveFault)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Fires the fault armed for `obj_ref` on this thread, once.
+#[cfg(test)]
+fn inject_resolve_fault(obj_ref: ObjectRef) -> Result<()> {
+    let armed = RESOLVE_FAULT.with(|fault| match fault.get() {
+        Some((target, kind)) if target == obj_ref => {
+            fault.set(None);
+            Some(kind)
+        }
+        _ => None,
+    });
+    match armed {
+        Some(ResolveFault::Panic) => panic!("injected panic while resolving object {}", obj_ref.id),
+        Some(ResolveFault::Fail) => Err(Error::ObjectNotFound(obj_ref.id, obj_ref.generation)),
+        None => Ok(()),
+    }
+}
+
 impl PdfDocument {
+    /// Resolve an object whose copy or ordinary uncompressed read fits a proof work budget.
+    /// Returns `None` for opaque recovery paths or work without a certified bound.
+    #[doc(hidden)]
+    pub fn resolve_object_for_proof(&self, object: &Object, max_bytes: usize) -> Result<Option<(Object, usize)>> {
+        let Some(reference) = object.as_reference() else {
+            return Ok(proof_clone(object, max_bytes));
+        };
+        {
+            let cache = self.object_cache.lock_or_recover();
+            if let Some(cached) = cache.get(&reference) {
+                return Ok(proof_clone(cached, max_bytes));
+            }
+        }
+        let Some((offset, bytes)) = self.proof_object_span(reference, max_bytes) else {
+            return Ok(None);
+        };
+        let object = self
+            .read_uncompressed_object(reference, offset, true, false)?
+            .into_object();
+        Ok(Some((object, bytes)))
+    }
+
+    /// Read a font already loaded by the native page pass, without inserting into a cache.
+    #[doc(hidden)]
+    pub fn cached_font_for_proof(&self, object: &Object) -> Option<Arc<crate::fonts::FontInfo>> {
+        self.font_cache.lock_or_recover().get(&object.as_reference()?).cloned()
+    }
+
+    fn proof_object_span(&self, reference: ObjectRef, max_bytes: usize) -> Option<(u64, usize)> {
+        let (offset, tail) = self.proof_object_source(reference)?;
+        let input = &tail[..tail
+            .len()
+            .min(MAX_PROOF_OBJECT_INPUT)
+            .min(max_bytes / PROOF_OBJECT_PARSE_FACTOR)];
+        let header_end = input.iter().position(|&byte| byte == b'\n')?;
+        let mut header = std::str::from_utf8(&input[..header_end]).ok()?.split_ascii_whitespace();
+        if header.next()?.parse::<u32>().ok()? != reference.id
+            || header.next()?.parse::<u16>().ok()? != reference.generation
+            || header.next()? != "obj"
+        {
+            return None;
+        }
+        // The ordinary loader reads whole lines through the first endobj marker. ~keep
+        let body = &input[header_end + 1..];
+        let marker = find_substring(body, b"endobj")?;
+        let last_line = body[marker..].iter().position(|&byte| byte == b'\n')?;
+        let extent = header_end + marker + last_line + 2;
+        Some((offset, extent * PROOF_OBJECT_PARSE_FACTOR))
+    }
+
+    fn proof_object_source(&self, reference: ObjectRef) -> Option<(u64, &[u8])> {
+        if self.is_encrypted() || self.xref_reconstructed {
+            return None;
+        }
+        let entry = self.xref.get(reference.id)?;
+        if !entry.in_use
+            || entry.entry_type != crate::xref::XRefEntryType::Uncompressed
+            || entry.generation != reference.generation
+        {
+            return None;
+        }
+        let tail = self.source_bytes.get(usize::try_from(entry.offset).ok()?..)?;
+        Some((entry.offset, tail))
+    }
+
+    pub(super) fn resolve_density_object(&self, object: &Object, remaining: &mut usize) -> Option<Object> {
+        use crate::lexer::{Token, token};
+        use crate::parser::{parse_stream_header, parse_strict_object};
+
+        let (object, charge) = if let Some(reference) = object.as_reference() {
+            let (_, source) = self.proof_object_source(reference)?;
+            let limit = source
+                .len()
+                .min(MAX_PROOF_OBJECT_INPUT)
+                .min(*remaining / PROOF_OBJECT_PARSE_FACTOR);
+            let body = proof_object_body(&source[..limit], reference)?;
+            let (tail, object) = parse_strict_object(body).ok()?;
+            let (tail, object) =
+                if matches!(object, Object::Dictionary(_)) && matches!(token(tail), Ok((_, Token::StreamStart))) {
+                    let (payload, dict) = parse_stream_header(body)?;
+                    let length = stream_length(&dict)?;
+                    let data = payload.get(..length)?;
+                    let tail = stream_end(payload.get(length..)?)?;
+                    (
+                        tail,
+                        Object::Stream {
+                            dict,
+                            data: crate::parser::shared_or_copied(Some(&self.source_bytes), data),
+                        },
+                    )
+                } else {
+                    (tail, object)
+                };
+            let (tail, Token::ObjEnd) = token(tail).ok()? else {
+                return None;
+            };
+            if !keyword_boundary(tail) {
+                return None;
+            }
+            (object, (limit - tail.len() + 1) * PROOF_OBJECT_PARSE_FACTOR)
+        } else {
+            proof_clone(object, *remaining)?
+        };
+        *remaining = remaining.checked_sub(charge)?;
+        Some(object)
+    }
+
+    pub(super) fn prove_image_stream(&self, reference: ObjectRef, remaining: &mut usize) -> Option<()> {
+        use crate::lexer::{Token, token};
+
+        const MAX_HEADER: usize = 1024;
+        const MAX_TRAILER: usize = 32;
+        let (_, source) = self.proof_object_source(reference)?;
+        let limit = source.len().min(MAX_HEADER).min(*remaining / PROOF_OBJECT_PARSE_FACTOR);
+        let body = proof_object_body(&source[..limit], reference)?;
+        let (payload, dictionary) = crate::parser::parse_stream_header(body)?;
+        if dictionary.get("Subtype")?.as_name()? != "Image" {
+            return None;
+        }
+        let payload_start = limit - payload.len();
+        let suffix = source.get(payload_start.checked_add(stream_length(&dictionary)?)?..)?;
+        let suffix = &suffix[..suffix.len().min(MAX_TRAILER)];
+        let (tail, Token::ObjEnd) = token(stream_end(suffix)?).ok()? else {
+            return None;
+        };
+        if !keyword_boundary(tail) {
+            return None;
+        }
+        *remaining =
+            remaining.checked_sub((payload_start + suffix.len() - tail.len() + 1) * PROOF_OBJECT_PARSE_FACTOR)?;
+        Some(())
+    }
+
     /// Get the PDF version.
     ///
     /// Returns a tuple (major, minor) representing the PDF version.
@@ -51,6 +396,27 @@ impl PdfDocument {
         &self.trailer
     }
 
+    /// Whether the reference identifies a live entry that parsed to its own object: an uncompressed
+    /// object that was replaced by a null placeholder after a parse failure does not count, and a
+    /// compressed one must be an actual stream member.
+    pub(crate) fn has_live_reference(&self, reference: ObjectRef) -> bool {
+        use crate::xref::XRefEntryType;
+        self.xref.get(reference.id).is_some_and(|entry| match entry.entry_type {
+            XRefEntryType::Uncompressed => {
+                entry.generation == reference.generation
+                    && !self.corrupt_placeholders.lock_or_recover().contains(&reference)
+            }
+            XRefEntryType::Compressed => {
+                reference.generation == 0
+                    && u32::try_from(entry.offset)
+                        .ok()
+                        .and_then(|stream| self.load_object_stream_objects(stream).ok().flatten())
+                        .is_some_and(|(members, _)| members.get_shared(&reference.id).is_some())
+            }
+            XRefEntryType::Free => false,
+        })
+    }
+
     /// Return every object ID known to this document.
     ///
     /// Unions the cross-reference table with any object IDs that were
@@ -79,12 +445,10 @@ impl PdfDocument {
     /// each `get_page_ref(i)` walks the tree from the root and stops at the
     /// i-th leaf, so collecting all n refs walks 1+2+...+n nodes.
     ///
-    /// Optimised for the common flat-tree case: when a `Pages` node's
-    /// `Count` matches `Kids.len()`, every kid is a leaf and we can take
-    /// the references straight from the array without loading each leaf.
-    /// Only when the tree is multi-level do we recurse and load child nodes.
+    /// Every node is loaded and classified by its `/Type` (or, without one, by
+    /// whether it has `/Kids`), and a branch that fails is skipped.
     pub(crate) fn all_page_refs(&self) -> Result<Vec<ObjectRef>> {
-        let catalog = self.catalog()?;
+        let catalog = self.catalog_shared()?;
         let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
             expected: "Dictionary".to_string(),
             found: catalog.type_name().to_string(),
@@ -96,7 +460,8 @@ impl PdfDocument {
 
         let mut out: Vec<ObjectRef> = Vec::new();
         let mut visited: HashSet<ObjectRef> = HashSet::new();
-        self.collect_page_refs(pages_ref, &mut out, &mut visited)?;
+        let generation = self.page_cache_generation();
+        self.collect_page_refs(pages_ref, &mut out, &mut visited, generation, 0)?;
         Ok(out)
     }
 
@@ -105,72 +470,79 @@ impl PdfDocument {
         node_ref: ObjectRef,
         out: &mut Vec<ObjectRef>,
         visited: &mut HashSet<ObjectRef>,
+        generation: u64,
+        depth: u32,
     ) -> Result<()> {
+        if depth >= MAX_PAGE_TREE_DEPTH {
+            tracing::warn!(target: LOG_TARGET,
+                object_id = node_ref.id,
+                max_depth = MAX_PAGE_TREE_DEPTH,
+                "page tree depth limit exceeded while collecting page references"
+            );
+            return Err(Error::RecursionLimitExceeded(MAX_PAGE_TREE_DEPTH));
+        }
         if !visited.insert(node_ref) {
             return Ok(());
         }
-        let node = self.load_object(node_ref)?;
+        let node = self.load_object_shared(node_ref)?;
         let dict = match node.as_dict() {
             Some(d) => d,
             None => return Ok(()),
         };
 
-        let kids = match dict.get("Kids").and_then(|k| k.as_array()) {
-            Some(k) => k,
-            None => {
+        // Classified as the per-page walks classify a node, so this numbering matches theirs:
+        // only a `Page` is a page, and only a `Pages` node's `/Kids` are walked. ~keep
+        let kids = match super::pages::page_tree_node_type(dict) {
+            Some("Page") => {
                 out.push(node_ref);
                 return Ok(());
             }
+            Some("Pages") => match dict.get("Kids").and_then(|k| k.as_array()) {
+                Some(k) => k,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
         };
 
-        // Fast path: flat subtree — every kid is a leaf when /Count == kids.len(). ~keep
-        let count = dict.get("Count").and_then(|c| c.as_integer()).unwrap_or(-1);
-        if count >= 0 && (count as usize) == kids.len() {
-            for kid in kids {
-                if let Some(kid_ref) = kid.as_reference() {
-                    out.push(kid_ref);
-                }
-            }
-            return Ok(());
-        }
-
+        // GH#1755: degrade rather than abort. One unloadable branch (corrupt object,
+        // recursion limit, ...) must not cost the caller every OTHER page in the
+        // document. Matches `collect_all_pages`'s per-kid handling in `pages.rs`, and
+        // brings this walker in line with the other four page-tree walkers, which all
+        // skip a bad branch instead of failing the whole traversal. ~keep
+        let first_leaf = out.len();
         for kid in kids {
-            if let Some(kid_ref) = kid.as_reference() {
-                self.collect_page_refs(kid_ref, out, visited)?;
+            if self.page_limit.is_some_and(|count| out.len() >= count) {
+                break;
             }
+            if let Some(kid_ref) = kid.as_reference()
+                && let Err(error) = self.collect_page_refs(kid_ref, out, visited, generation, depth + 1)
+            {
+                tracing::warn!(target: LOG_TARGET,
+                    error_code = error.telemetry_code(),
+                    error_offset = ?error.telemetry_offset(),
+                    "error collecting page ref from tree; skipping branch"
+                );
+            }
+        }
+        if self.page_limit.is_none_or(|count| out.len() < count) {
+            self.verify_subtree_count(dict, out.len() - first_leaf, generation);
         }
         Ok(())
     }
 
-    /// Scan the file to find an object by its header.
-    ///
-    /// This is a fallback method used when an object is not in the xref table
-    /// but is referenced by critical structures (like Pages from Catalog).
-    /// Some PDFs have incomplete xref tables that are missing entries for
-    /// objects that actually exist in the file.
-    fn scan_for_object(&self, obj_ref: ObjectRef) -> Result<u64> {
-        {
-            let scan_cache = self.scanned_object_offsets.lock_or_recover();
-            if let Some(offsets) = scan_cache.as_ref() {
-                if let Some(&offset) = offsets.get(&obj_ref.id) {
-                    return Ok(offset);
-                }
-                return Err(Error::ObjectNotFound(obj_ref.id, obj_ref.generation));
-            }
-        }
+    /// Up to `len` bytes of the document starting at `offset`, or `None` when
+    /// `offset` is past the end. Every read of the file body goes through an
+    /// absolute offset into the document's own bytes, so no two callers share a
+    /// cursor and no read depends on what another thread did first. ~keep
+    pub(super) fn bytes_at(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        let bytes = self.source_bytes.get(start..)?;
+        Some(&bytes[..len.min(bytes.len())])
+    }
 
-        tracing::info!(target: LOG_TARGET,
-            "Building object offset map from file scan (triggered by object {} {})",
-            obj_ref.id,
-            obj_ref.generation
-        );
-
-        let mut content = Vec::new();
-        {
-            let mut reader = self.reader.lock_or_recover();
-            reader.seek(SeekFrom::Start(0))?;
-            reader.read_to_end(&mut content)?;
-        }
+    /// The offset of the first `N G obj` header for every object number in the file body.
+    fn scan_object_offsets(&self) -> HashMap<u32, u64> {
+        let content: &[u8] = &self.source_bytes;
 
         let mut offsets = HashMap::new();
 
@@ -223,6 +595,41 @@ impl PdfDocument {
             // Reset pos to just after the start to avoid infinite loop ~keep
             pos = start + 1;
         }
+        offsets
+    }
+
+    /// The highest object number with a header in the file body, found by scanning when the xref
+    /// omits objects. The scan is shared with [`Self::scan_for_object`]: it runs once per document.
+    pub(crate) fn highest_scanned_object_id(&self) -> u32 {
+        let mut cache = self.scanned_object_offsets.lock_or_recover();
+        let offsets = cache.get_or_insert_with(|| self.scan_object_offsets());
+        offsets.keys().copied().max().unwrap_or(0)
+    }
+
+    /// Scan the file to find an object by its header.
+    ///
+    /// This is a fallback method used when an object is not in the xref table
+    /// but is referenced by critical structures (like Pages from Catalog).
+    /// Some PDFs have incomplete xref tables that are missing entries for
+    /// objects that actually exist in the file.
+    fn scan_for_object(&self, obj_ref: ObjectRef) -> Result<u64> {
+        {
+            let scan_cache = self.scanned_object_offsets.lock_or_recover();
+            if let Some(offsets) = scan_cache.as_ref() {
+                if let Some(&offset) = offsets.get(&obj_ref.id) {
+                    return Ok(offset);
+                }
+                return Err(Error::ObjectNotFound(obj_ref.id, obj_ref.generation));
+            }
+        }
+
+        tracing::info!(target: LOG_TARGET,
+            "Building object offset map from file scan (triggered by object {} {})",
+            obj_ref.id,
+            obj_ref.generation
+        );
+
+        let offsets = self.scan_object_offsets();
 
         tracing::debug!(target: LOG_TARGET, "File scan found {} objects", offsets.len());
 
@@ -233,6 +640,48 @@ impl PdfDocument {
             Some(offset) => Ok(offset),
             None => Err(Error::ObjectNotFound(obj_ref.id, obj_ref.generation)),
         }
+    }
+
+    /// [`Self::scan_for_object`] for a reference the xref leaves unresolved, without the scan
+    /// when the reference is to object 0 and the file holds no header for it.
+    ///
+    /// Object 0 heads the free list and is never defined (ISO 32000-1 §7.5.4), and producers
+    /// write `0 0 R` as a null placeholder. On a well-formed file the scan could only confirm
+    /// the absence, after indexing every object header in the file. ~keep
+    fn scan_for_unresolved_object(&self, obj_ref: ObjectRef) -> Result<u64> {
+        if obj_ref.id == 0 && !self.object_zero_header_exists() {
+            return Err(Error::ObjectNotFound(obj_ref.id, obj_ref.generation));
+        }
+        self.scan_for_object(obj_ref)
+    }
+
+    /// Whether the file body holds a `0 G obj` header in the shape [`Self::scan_for_object`]
+    /// accepts: the only evidence that a damaged xref hides a real object 0.
+    fn object_zero_header_exists(&self) -> bool {
+        if let Some(offsets) = self.scanned_object_offsets.lock_or_recover().as_ref() {
+            return offsets.contains_key(&0);
+        }
+        let content: &[u8] = &self.source_bytes;
+        memchr::memmem::find_iter(content, b" obj").any(|keyword| {
+            let terminated = content
+                .get(keyword + 4)
+                .is_none_or(|&byte| matches!(byte, b'\n' | b'\r' | b' ' | b'\t' | b'<'));
+            let digits_start = |end: usize| {
+                content[..end]
+                    .iter()
+                    .rposition(|byte| !byte.is_ascii_digit())
+                    .map_or(0, |separator| separator + 1)
+            };
+            let generation_start = digits_start(keyword);
+            if !terminated || generation_start == 0 || content[generation_start - 1] != b' ' {
+                return false;
+            }
+            let number_end = generation_start - 1;
+            let number_start = digits_start(number_end);
+            number_start < number_end
+                && content[number_start..number_end].iter().all(|digit| *digit == b'0')
+                && (number_start == 0 || matches!(content[number_start - 1], b'\n' | b'\r'))
+        })
     }
 
     /// One-time sweep over every known object stream (`/Type /ObjStm`),
@@ -252,7 +701,8 @@ impl PdfDocument {
     /// Runs at most once per document — guarded by `objstm_recovery_done`.
     /// Cost is amortised across every recovered object.
     pub(super) fn recover_from_object_streams(&self) {
-        use crate::objstm::parse_object_stream_with_decryption_outcome;
+        let _warnings = self.warning_scope();
+        use crate::objstm::parse_object_stream_in_budget;
 
         {
             let done = self.objstm_recovery_done.lock_or_recover();
@@ -273,21 +723,8 @@ impl PdfDocument {
         // describes them.
         //
         // Only flip `objstm_recovery_done` after we finish the scan+parse
-        // pass; a transient seek/read failure should leave the flag unset
-        // so a later retry can still attempt recovery. ~keep
-        let file_bytes = {
-            let mut r = self.reader.lock_or_recover();
-            if r.seek(SeekFrom::Start(0)).is_err() {
-                return;
-            }
-            let mut buf = Vec::new();
-            if r.read_to_end(&mut buf).is_err() {
-                return;
-            }
-            buf
-        };
-
-        let candidates = find_objstm_candidates(&file_bytes);
+        // pass, so a later retry can still attempt recovery. ~keep
+        let candidates = find_objstm_candidates(&self.source_bytes);
 
         let mut objstms_found = 0usize;
         let mut recovered = 0usize;
@@ -311,7 +748,7 @@ impl PdfDocument {
             // Parse the stream body. ISO 32000-2:2020 §7.6.3 says ObjStm
             // shall NOT be individually encrypted, so skip decryption here
             // — mirrors the default branch in `load_compressed_object`. ~keep
-            let outcome = match parse_object_stream_with_decryption_outcome(&stream_obj, None, 0, 0) {
+            let outcome = match parse_object_stream_in_budget(&stream_obj, None, 0, 0, &self.objstm_inflate_budget) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(
@@ -326,12 +763,13 @@ impl PdfDocument {
                 }
             };
             self.trace_object_stream_recovery_once(*stream_obj_num, &outcome);
-            let objects_map = Arc::new(outcome.objects);
+            let objects_map = Arc::new(ObjectStreamMembers::from(outcome.objects));
             self.object_stream_cache
                 .lock_or_recover()
                 .insert(ObjectRef::new(*stream_obj_num, 0), Arc::clone(&objects_map));
 
             let mut cache = self.object_cache.lock_or_recover();
+            let mut published = false;
             for (obj_num, object) in objects_map.iter() {
                 let cache_ref = ObjectRef::new(*obj_num, 0);
                 // Only overwrite entries we'd otherwise have resolved to
@@ -339,11 +777,17 @@ impl PdfDocument {
                 // clobber a real object loaded through the normal path. ~keep
                 match cache.get(&cache_ref) {
                     Some(Object::Null) | None => {
-                        cache.insert(cache_ref, object.clone());
+                        cache.insert_shared(cache_ref, Arc::clone(object));
+                        published |= cache
+                            .get(&cache_ref)
+                            .is_some_and(|value| !matches!(value, Object::Null));
                         recovered += 1;
                     }
                     _ => {}
                 }
+            }
+            if published {
+                self.object_recovery_epoch.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -355,6 +799,27 @@ impl PdfDocument {
         );
 
         *self.objstm_recovery_done.lock_or_recover() = true;
+    }
+
+    /// Run [`recover_from_object_streams`](Self::recover_from_object_streams)
+    /// proactively, once, when this document's xref came from full-file
+    /// reconstruction (GH#1774).
+    ///
+    /// Reconstruction only ever finds objects via a literal "N G obj" header
+    /// scan, so it is structurally blind to anything packed inside a
+    /// `/ObjStm` — routinely true for font dictionaries etc. in the final
+    /// revision of an incrementally-updated PDF. Left unrecovered, such a
+    /// reference resolves to `Object::Null` per §7.3.10 on first use, with no
+    /// error anywhere: exactly the "86 of 88 pages silently empty" shape of
+    /// GH#1774. The sweep is guarded by `objstm_recovery_done`, so calling it
+    /// here costs one whole-file scan, not a per-miss cost — the same sweep
+    /// `pages.rs::get_page_by_scanning` already runs for the analogous
+    /// "compressed object's xref slot is wrong" shape on a *parsed* xref that
+    /// mis-flags a compressed object as free. ~keep
+    pub(super) fn recover_object_streams_if_reconstructed(&self) {
+        if self.xref_reconstructed {
+            self.recover_from_object_streams();
+        }
     }
 
     /// Load an object by its reference.
@@ -387,6 +852,67 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn load_object(&self, obj_ref: ObjectRef) -> Result<Object> {
+        self.load_object_for_read(obj_ref).map(|loaded| match loaded {
+            LoadedObject::Cached(object) => {
+                self.count_cached_object_clone(Some(obj_ref));
+                Object::clone(&object)
+            }
+            fresh @ (LoadedObject::Fresh(_) | LoadedObject::Owned(_)) => fresh.into_object(),
+        })
+    }
+
+    /// Numeric value of the object at `obj_ref`, read without cloning a cached non-numeric object.
+    pub(crate) fn load_number(&self, obj_ref: ObjectRef) -> Option<f32> {
+        match self.load_object_for_read(obj_ref).ok()?.as_ref() {
+            Object::Integer(value) => Some(*value as f32),
+            Object::Real(value) => Some(*value as f32),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::load_object`] but shares a cached object instead of deep-copying it.
+    pub(crate) fn load_object_shared(&self, obj_ref: ObjectRef) -> Result<Arc<Object>> {
+        self.load_object_for_read(obj_ref).map(|loaded| match loaded {
+            LoadedObject::Cached(object) | LoadedObject::Fresh(object) => object,
+            LoadedObject::Owned(object) => Arc::new(object),
+        })
+    }
+
+    /// Follows `obj` when it is an indirect reference, without copying it: a direct object is
+    /// borrowed in place and a cached one is shared.
+    pub(crate) fn resolve_borrowed<'a>(&self, obj: &'a Object) -> Result<ResolvedObject<'a>> {
+        match obj.as_reference() {
+            Some(reference) => self.load_object_shared(reference).map(ResolvedObject::Shared),
+            None => Ok(ResolvedObject::Direct(obj)),
+        }
+    }
+
+    /// Counts one deep copy of a cached object, for tests that pin a read path to none.
+    /// `reference` is the copied object, when the caller knows it.
+    pub(super) fn count_cached_object_clone(&self, reference: Option<ObjectRef>) {
+        #[cfg(test)]
+        {
+            self.cached_object_clone_count.fetch_add(1, Ordering::Relaxed);
+            if let Some(reference) = reference {
+                self.cached_object_clone_ids.lock_or_recover().push(reference.id);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = reference;
+    }
+
+    /// Object numbers of the cached objects copied since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_cached_object_clone_ids(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.cached_object_clone_ids.lock_or_recover())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_object_clone_count(&self) -> usize {
+        self.cached_object_clone_count.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn load_object_for_read(&self, obj_ref: ObjectRef) -> Result<LoadedObject> {
         tracing::trace!(target: LOG_TARGET,
             object_id = obj_ref.id,
             generation = obj_ref.generation,
@@ -420,29 +946,10 @@ impl PdfDocument {
         }
 
         // Check cache first (warm path: fully parallel, no serialization). ~keep
-        let cached_opt = self.object_cache.lock_or_recover().get(&obj_ref).cloned();
+        let cached_opt = self.object_cache.lock_or_recover().get_shared(&obj_ref);
         if let Some(cached) = cached_opt {
-            return Ok(cached);
+            return Ok(LoadedObject::Cached(cached));
         }
-
-        // Cold path: serialize uncached loads across threads so a
-        // single logical load's many `reader` lock scopes are not
-        // interleaved by another thread's load on the shared `BufReader`.
-        // Acquire ONLY at the top-level entry (recursion depth 0); a
-        // recursive call from this same thread (nested-ref resolution)
-        // already holds the guard, so re-acquiring would self-deadlock —
-        // skip it. Held for the remainder of this top-level resolution. ~keep
-        let _load_guard = if RECURSION_DEPTH.with(|d| *d.borrow()) == 0 {
-            let guard = self.load_lock.lock_or_recover();
-            // Double-checked: another thread may have loaded and cached
-            // this object while we were blocked on the guard. ~keep
-            if let Some(cached) = self.object_cache.lock_or_recover().get(&obj_ref).cloned() {
-                return Ok(cached);
-            }
-            Some(guard)
-        } else {
-            None
-        };
 
         let entry = match self.xref.get(obj_ref.id) {
             Some(entry) => entry,
@@ -450,9 +957,11 @@ impl PdfDocument {
                 // Object not in xref table - try scanning the file as fallback
                 // This handles PDFs with incomplete/corrupted xref tables ~keep
                 self.recovery
-                    .xref_misses
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let available: Vec<u32> = self.xref.entries.keys().copied().take(20).collect();
+                    .charge(&crate::extractors::recovery_tally::RecoverySnapshot {
+                        xref_misses: 1,
+                        ..Default::default()
+                    });
+                let available: Vec<u32> = self.xref.entries.keys().take(20).collect();
                 tracing::trace!(target: LOG_TARGET,
                     "Object {} not in xref table. Total entries: {}. First 20 objects: {:?}",
                     obj_ref.id,
@@ -460,44 +969,70 @@ impl PdfDocument {
                     available
                 );
 
-                match self.scan_for_object(obj_ref) {
+                match self.scan_for_unresolved_object(obj_ref) {
                     Ok(offset) => {
                         self.recovery
-                            .file_scan_recoveries
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            .charge(&crate::extractors::recovery_tally::RecoverySnapshot {
+                                file_scan_recoveries: 1,
+                                ..Default::default()
+                            });
                         tracing::trace!(target: LOG_TARGET,
                             "Successfully found object {} via file scan at offset {}",
                             obj_ref.id,
                             offset
                         );
 
-                        RESOLVING_STACK.with(|s| {
-                            s.borrow_mut().insert(obj_ref);
-                        });
-                        RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
-
-                        let result = self.load_uncompressed_object(obj_ref, offset);
-
-                        RECURSION_DEPTH.with(|d| *d.borrow_mut() -= 1);
-                        RESOLVING_STACK.with(|s| {
-                            s.borrow_mut().remove(&obj_ref);
-                        });
-
-                        return result;
+                        let _resolving = ResolvingGuard::enter(obj_ref);
+                        return self.load_uncompressed_object(obj_ref, offset);
                     }
                     Err(_) => {
                         // PDF Spec §7.3.10: missing object reference "shall be treated as null"
                         // ~keep
                         self.recovery
-                            .objects_treated_as_null
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            .charge(&crate::extractors::recovery_tally::RecoverySnapshot {
+                                objects_treated_as_null: 1,
+                                ..Default::default()
+                            });
                         tracing::trace!(target: LOG_TARGET,
                             "Object {} gen {} not found (xref + file scan failed), treating as Null per §7.3.10",
                             obj_ref.id,
                             obj_ref.generation
                         );
+                        // GH#1774: on a document whose xref came from full-file
+                        // reconstruction, "not in the xref table at all" (this
+                        // branch) is a materially different situation than a
+                        // reference that is legitimately free per §7.3.10 (the
+                        // `!entry.in_use` branch above, reached only for an
+                        // entry the xref DOES contain) — a reconstructed xref
+                        // never emits a free entry in the first place (see
+                        // `xref_reconstruction.rs`'s `XRefEntry::uncompressed`
+                        // use), so that branch can't fire here regardless. This
+                        // one fires when reconstruction's header-only scan
+                        // simply never saw the object, which is exactly what
+                        // happens for one still compressed inside an `/ObjStm`
+                        // that `recover_from_object_streams` (already run
+                        // proactively in `open.rs` for a reconstructed xref)
+                        // could not recover either — genuinely gone, not a
+                        // silent-by-design deletion. Surface it instead of
+                        // reproducing the empty-page-with-no-error shape. ~keep
+                        if self.xref_reconstructed {
+                            let msg = format!(
+                                "Object {} {} referenced but absent from the reconstructed xref table \
+                                 (not found by header scan or object-stream recovery); treating as Null \
+                                 per §7.3.10, but this document's xref was reconstructed and content may \
+                                 be missing as a result",
+                                obj_ref.id, obj_ref.generation
+                            );
+                            tracing::warn!(target: LOG_TARGET, "{}", msg);
+                            self.push_structured_warning(crate::extractors::warnings::Warning {
+                                category: crate::extractors::warnings::WarningCategory::XrefRecovery,
+                                page: None,
+                                message: msg,
+                                spec_section: Some("7.3.10"),
+                            });
+                        }
                         self.object_cache.lock_or_recover().insert(obj_ref, Object::Null);
-                        return Ok(Object::Null);
+                        return Ok(LoadedObject::Owned(Object::Null));
                     }
                 }
             }
@@ -531,34 +1066,29 @@ impl PdfDocument {
             // per document and caches it, so the amortised cost is a
             // single O(filesize) pass no matter how many free-marked
             // objects we probe. ~keep
-            if let Ok(scanned_offset) = self.scan_for_object(obj_ref) {
+            if let Ok(scanned_offset) = self.scan_for_unresolved_object(obj_ref) {
                 tracing::warn!(target: LOG_TARGET,
                     "Object {} marked free in xref but found in file scan at offset {}; recovering",
                     obj_ref.id,
                     scanned_offset
                 );
-                RESOLVING_STACK.with(|s| {
-                    s.borrow_mut().insert(obj_ref);
-                });
-                RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
-                let result = self.load_uncompressed_object(obj_ref, scanned_offset);
-                RECURSION_DEPTH.with(|d| *d.borrow_mut() -= 1);
-                RESOLVING_STACK.with(|s| {
-                    s.borrow_mut().remove(&obj_ref);
-                });
-                return result;
+                let _resolving = ResolvingGuard::enter(obj_ref);
+                return self.load_uncompressed_object(obj_ref, scanned_offset);
             }
 
             // Recovery path 2 — the object may be compressed inside a
             // `/Type /ObjStm`. Real-world producers have been seen to
             // mis-flag every compressed object's xref slot as free, so
-            // sweep the object streams once and recheck the cache. ~keep
+            // sweep the object streams once and recheck the cache. A reference
+            // to object 0 still runs the sweep: it republishes every compressed
+            // object, which repairs later lookups of objects the xref omits. ~keep
             self.recover_from_object_streams();
-            if let Some(obj) = self.object_cache.lock_or_recover().get(&obj_ref).cloned()
-                && !matches!(obj, Object::Null)
+            let recovered = self.object_cache.lock_or_recover().get_shared(&obj_ref);
+            if let Some(obj) = recovered
+                && !matches!(*obj, Object::Null)
             {
                 tracing::warn!(target: LOG_TARGET, "Object {} recovered from object-stream sweep", obj_ref.id);
-                return Ok(obj);
+                return Ok(LoadedObject::Cached(obj));
             }
 
             // PDF Spec §7.3.10: free object treated as null ~keep
@@ -568,19 +1098,18 @@ impl PdfDocument {
                 obj_ref.generation
             );
             self.object_cache.lock_or_recover().insert(obj_ref, Object::Null);
-            return Ok(Object::Null);
+            return Ok(LoadedObject::Owned(Object::Null));
         }
 
-        RESOLVING_STACK.with(|s| {
-            s.borrow_mut().insert(obj_ref);
-        });
-        RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
+        let _resolving = ResolvingGuard::enter(obj_ref);
+        #[cfg(test)]
+        inject_resolve_fault(obj_ref)?;
 
         use crate::xref::XRefEntryType;
         let entry_type = entry.entry_type;
         let entry_offset = entry.offset;
         let entry_gen = entry.generation;
-        let result = match entry_type {
+        match entry_type {
             XRefEntryType::Compressed => {
                 // Type 2 entry: object is in an object stream
                 // entry.offset = stream object number
@@ -600,16 +1129,9 @@ impl PdfDocument {
                     obj_ref.id
                 );
                 self.object_cache.lock_or_recover().insert(obj_ref, Object::Null);
-                Ok(Object::Null)
+                Ok(LoadedObject::Owned(Object::Null))
             }
-        };
-
-        RECURSION_DEPTH.with(|d| *d.borrow_mut() -= 1);
-        RESOLVING_STACK.with(|s| {
-            s.borrow_mut().remove(&obj_ref);
-        });
-
-        result
+        }
     }
 
     /// Resolve references within an object recursively.
@@ -718,7 +1240,7 @@ impl PdfDocument {
             }
         }
 
-        let cached_opt = self.object_cache.lock_or_recover().get(&obj_ref).cloned();
+        let cached_opt = self.object_cache.lock_or_recover().get_shared(&obj_ref);
         if let Some(cached) = cached_opt {
             let is_form = cached
                 .as_dict()
@@ -742,27 +1264,9 @@ impl PdfDocument {
             return true;
         }
 
-        // Seek + read under a SINGLE lock guard. Splitting the seek
-        // the read across two `self.reader.lock_or_recover()` acquisitions
-        // is the Race A split-lock bug (same one already fixed in
-        // `load_uncompressed_object_impl`): a concurrent thread can
-        // re-seek the shared reader between our seek() and read(), so we
-        // read a garbage buffer for a different object. That surfaced as
-        // a spurious `[1000] invalid PDF structure or content stream`
-        // ParseError under concurrent `render_page_fit`. ~keep
-        let offset = entry.offset;
-        let mut buf = [0u8; 1024];
-        let n = {
-            let mut reader = self.reader.lock_or_recover();
-            if reader.seek(SeekFrom::Start(offset)).is_err() {
-                return true;
-            }
-            match reader.read(&mut buf) {
-                Ok(n) => n,
-                Err(_) => return true,
-            }
+        let Some(data) = self.bytes_at(entry.offset, 1024) else {
+            return true;
         };
-        let data = &buf[..n];
 
         if let Some(pos) = data.windows(8).position(|w| w == b"/Subtype") {
             let after = &data[pos + 8..];
@@ -783,7 +1287,7 @@ impl PdfDocument {
     }
 
     /// Load an uncompressed object (Type 1 xref entry).
-    fn load_uncompressed_object(&self, obj_ref: ObjectRef, offset: u64) -> Result<Object> {
+    fn load_uncompressed_object(&self, obj_ref: ObjectRef, offset: u64) -> Result<LoadedObject> {
         self.load_uncompressed_object_impl(obj_ref, offset, false)
     }
 
@@ -865,11 +1369,22 @@ impl PdfDocument {
         obj_ref: ObjectRef,
         offset: u64,
         already_corrected: bool,
-    ) -> Result<Object> {
-        // --- Phase 1: read the object header under a single lock guard ---
-        // Holding one guard for seek+read prevents the split-lock race (Race A)
-        // where a concurrent thread can re-seek the shared BufReader between our
-        // seek() and read_until() calls. ~keep
+    ) -> Result<LoadedObject> {
+        self.read_uncompressed_object(obj_ref, offset, already_corrected, true)
+    }
+
+    fn read_uncompressed_object(
+        &self,
+        obj_ref: ObjectRef,
+        offset: u64,
+        already_corrected: bool,
+        cache: bool,
+    ) -> Result<LoadedObject> {
+        // The header and the body are read through ONE cursor, private to this
+        // call, over the document's own bytes. The body read continues from where
+        // the header read stopped, so the two must not be separable: a cursor any
+        // other reader can move between them reads the body of a different object.
+        // ~keep
         // Cap a single header-line read so a CR-terminated PDF (legal per ISO
         // 32000-1) whose next LF is far away — or absent for the rest of the
         // file — cannot make one `read_until` call allocate without limit
@@ -880,8 +1395,9 @@ impl PdfDocument {
         // legitimate header line while still bounding the pathological case.
         // ~keep
         const MAX_HEADER_LINE_BYTES: u64 = 64 * 1024; // 64 KB safety limit per header line ~keep
+        let mut cursor = Cursor::new(&self.source_bytes[..]);
         let (header_bytes, full_header) = {
-            let mut reader = self.reader.lock_or_recover();
+            let reader = &mut cursor;
             reader.seek(SeekFrom::Start(offset))?;
 
             let mut header_bytes = Vec::new();
@@ -929,7 +1445,6 @@ impl PdfDocument {
                 full_header.push_str(&next_line);
                 lines_read += 1;
             }
-            // Reader guard drops here — before any recursive fallback calls. ~keep
             (header_bytes, full_header)
         };
 
@@ -1015,21 +1530,66 @@ impl PdfDocument {
             reason: format!("Invalid generation number in header: {}", parts[1]),
         })?;
 
-        // Verify object reference matches (warn but don't fail on mismatch) ~keep
+        // An xref entry that points at another object's valid header must not
+        // poison the cache under the requested reference. Retry once at the
+        // whole-file scan's offset for the requested object, then fail closed
+        // if that header still disagrees. ~keep
         if obj_num != obj_ref.id || gen_num != obj_ref.generation {
+            if !already_corrected
+                && let Ok(scan_offset) = self.scan_for_object(obj_ref)
+                && scan_offset != offset
+            {
+                self.recovery
+                    .charge(&crate::extractors::recovery_tally::RecoverySnapshot {
+                        file_scan_recoveries: 1,
+                        ..Default::default()
+                    });
+                tracing::warn!(target: LOG_TARGET,
+                    operation = "load_uncompressed_object",
+                    error_code = "object_reference_mismatch",
+                    error_offset = offset,
+                    recovered_offset = scan_offset,
+                    expected_object_id = obj_ref.id,
+                    expected_generation = obj_ref.generation,
+                    found_object_id = obj_num,
+                    found_generation = gen_num,
+                    "retrying PDF object load at scan-reported offset"
+                );
+                return self.load_uncompressed_object_impl(obj_ref, scan_offset, true);
+            }
+
             tracing::warn!(target: LOG_TARGET,
-                "Object reference mismatch at offset {}: expected {} {} obj, found {} {} obj",
-                offset,
-                obj_ref.id,
-                obj_ref.generation,
-                obj_num,
-                gen_num
+                operation = "load_uncompressed_object",
+                error_code = "object_reference_mismatch",
+                error_offset = offset,
+                expected_object_id = obj_ref.id,
+                expected_generation = obj_ref.generation,
+                found_object_id = obj_num,
+                found_generation = gen_num,
+                "PDF object header does not match requested reference"
             );
+            return Err(Error::ParseError {
+                offset: offset as usize,
+                reason: format!(
+                    "Object reference mismatch: expected {} {} obj, found {} {} obj",
+                    obj_ref.id, obj_ref.generation, obj_num, gen_num
+                ),
+            });
         }
 
         // Check if there's content after "obj" on the same line
         // Some PDFs have "N G obj\n<<..." while others have "N G obj<<..." on one line ~keep
-        let mut data = Vec::new();
+        // The object text is a contiguous range of the document's own bytes, so it
+        // is sliced rather than copied; the parser slices stream payloads out of it
+        // the same way. ~keep
+        let body_start = usize::try_from(cursor.position())
+            .unwrap_or(usize::MAX)
+            .min(self.source_bytes.len());
+        let first_line_end = usize::try_from(offset)
+            .ok()
+            .and_then(|start| start.checked_add(header_bytes.len()));
+        let mut data_start = body_start;
+        let mut prefix: Vec<u8> = Vec::new();
 
         if let Some(obj_keyword_pos) = header_bytes.windows(3).position(|w| w == b"obj") {
             let after_obj_pos = obj_keyword_pos + 3;
@@ -1046,7 +1606,14 @@ impl PdfDocument {
             // If there's a newline, skip it (normal case: "N G obj\n")
             // If there's content (like "<<"), include it (malformed case: "N G obj<<...") ~keep
             if content_start < header_bytes.len() && header_bytes[content_start] != b'\n' {
-                data.extend_from_slice(&header_bytes[content_start..]);
+                // Contiguous with the body unless continuation header lines were read in between.
+                match usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| start.checked_add(content_start))
+                {
+                    Some(remainder_start) if first_line_end == Some(body_start) => data_start = remainder_start,
+                    _ => prefix.extend_from_slice(&header_bytes[content_start..]),
+                }
                 tracing::trace!(target: LOG_TARGET,
                     "Object {} has content after 'obj' on header line ({} bytes)",
                     obj_ref.id,
@@ -1055,54 +1622,76 @@ impl PdfDocument {
             }
         }
 
-        // --- Phase 2: read body under a single lock guard (Race A) ---
+        // Body, scanned from where the header left off.
         // Use byte limit instead of line count — large uncompressed streams can have
         // hundreds of thousands of short lines (e.g., vector path drawing commands). ~keep
         const MAX_BYTES: usize = 100 * 1024 * 1024; // 100 MB safety limit ~keep
 
-        {
-            let mut reader = self.reader.lock_or_recover();
-            loop {
-                let mut chunk = Vec::new();
-                let bytes_read = reader.read_until(b'\n', &mut chunk)?;
+        let source: &[u8] = &self.source_bytes;
+        let mut data_end = body_start;
+        let mut line_start = body_start;
+        let mut payload_skipped = false;
+        loop {
+            let line_end =
+                memchr::memchr(b'\n', &source[line_start..]).map_or(source.len(), |newline| line_start + newline + 1);
+            let bytes_read = line_end - line_start;
+            let data_len = prefix.len() + (data_end - data_start);
 
-                if data.len() > MAX_BYTES {
-                    tracing::warn!(target: LOG_TARGET,
-                        "Object {} exceeded maximum byte limit ({} bytes), truncating",
-                        obj_ref.id,
-                        MAX_BYTES
-                    );
-                    break;
-                }
+            if data_len > MAX_BYTES {
+                tracing::warn!(target: LOG_TARGET,
+                    "Object {} exceeded maximum byte limit ({} bytes), truncating",
+                    obj_ref.id,
+                    MAX_BYTES
+                );
+                break;
+            }
 
-                if bytes_read == 0 {
-                    let msg = format!(
-                        "Unexpected EOF while reading object {} (no endobj found after {} bytes)",
-                        obj_ref.id,
-                        data.len()
-                    );
-                    tracing::warn!(target: LOG_TARGET, "{}", msg);
-                    // structured-warnings sink. ~keep
-                    self.push_structured_warning(crate::extractors::warnings::Warning {
-                        category: crate::extractors::warnings::WarningCategory::EofPremature,
-                        page: None,
-                        message: msg,
-                        spec_section: Some("7.5"),
-                    });
-                    // Don't fail - try to parse what we have ~keep
-                    break;
-                }
+            if bytes_read == 0 {
+                let msg = format!(
+                    "Unexpected EOF while reading object {} (no endobj found after {} bytes)",
+                    obj_ref.id, data_len
+                );
+                tracing::warn!(target: LOG_TARGET, "{}", msg);
+                // structured-warnings sink. ~keep
+                self.push_structured_warning(crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::EofPremature,
+                    page: None,
+                    message: msg,
+                    spec_section: Some("7.5"),
+                });
+                // Don't fail - try to parse what we have ~keep
+                break;
+            }
 
-                if chunk.contains(&b'e')
-                    && let Some(endobj_pos) = find_substring(&chunk, b"endobj")
-                {
-                    data.extend_from_slice(&chunk[..endobj_pos]);
-                    break;
-                }
+            let chunk = &source[line_start..line_end];
+            if let Some(endobj_pos) = find_substring(chunk, b"endobj") {
+                data_end = line_start + endobj_pos;
+                break;
+            }
 
-                data.extend_from_slice(&chunk);
+            data_end = line_end;
+            line_start = line_end;
+
+            // A stream whose direct /Length lands on `endstream` is stepped over rather than
+            // scanned: scanning it pages in every payload byte, an image nothing decodes
+            // included. The scan would stop early only on an `endobj` inside the payload. ~keep
+            if !payload_skipped
+                && prefix.is_empty()
+                && let Some(payload_end) = declared_stream_payload_end(source, data_start, chunk, line_end)
+                && payload_end - data_start <= MAX_BYTES
+            {
+                payload_skipped = true;
+                data_end = payload_end;
+                line_start = payload_end;
             }
         }
+
+        let data: bytes::Bytes = if prefix.is_empty() {
+            self.source_bytes.slice(data_start..data_end)
+        } else {
+            prefix.extend_from_slice(&source[body_start..data_end]);
+            bytes::Bytes::from(prefix)
+        };
 
         tracing::trace!(target: LOG_TARGET,
             "About to parse object {} gen {} ({} bytes)",
@@ -1111,7 +1700,8 @@ impl PdfDocument {
             data.len()
         );
 
-        let mut obj = match parse_object(&data) {
+        let _warnings = self.warning_scope();
+        let mut obj = match crate::parser::parse_object_shared(&data, &self.source_bytes) {
             Ok((_, parsed_obj)) => parsed_obj,
             Err(e) => {
                 let error_kind = match &e {
@@ -1130,6 +1720,7 @@ impl PdfDocument {
                     offset,
                     error_kind
                 );
+                self.corrupt_placeholders.lock_or_recover().insert(obj_ref);
                 Object::Null
             }
         };
@@ -1144,9 +1735,15 @@ impl PdfDocument {
             }
         }
 
-        self.object_cache.lock_or_recover().insert(obj_ref, obj.clone());
+        if cache {
+            let shared = Arc::new(obj);
+            self.object_cache
+                .lock_or_recover()
+                .insert_shared(obj_ref, Arc::clone(&shared));
+            return Ok(LoadedObject::Fresh(shared));
+        }
 
-        Ok(obj)
+        Ok(LoadedObject::Owned(obj))
     }
 
     /// Load a compressed object from an object stream (Type 2 xref entry).
@@ -1161,7 +1758,7 @@ impl PdfDocument {
         obj_ref: ObjectRef,
         stream_obj_num: u32,
         _index_in_stream: u16,
-    ) -> Result<Object> {
+    ) -> Result<LoadedObject> {
         tracing::trace!(target: LOG_TARGET,
             object_id = obj_ref.id,
             stream_object_id = stream_obj_num,
@@ -1174,11 +1771,11 @@ impl PdfDocument {
 
         let Some((objects_map, newly_parsed)) = self.load_object_stream_objects(stream_obj_num)? else {
             self.object_cache.lock_or_recover().insert(obj_ref, Object::Null);
-            return Ok(Object::Null);
+            return Ok(LoadedObject::Owned(Object::Null));
         };
 
-        let obj = match objects_map.get(&obj_ref.id) {
-            Some(o) => o.clone(),
+        let obj = match objects_map.get_shared(&obj_ref.id) {
+            Some(shared) => LoadedObject::Fresh(Arc::clone(shared)),
             None => {
                 tracing::warn!(
                     target: crate::LOG_TARGET_ROOT,
@@ -1188,7 +1785,7 @@ impl PdfDocument {
                     stream_object_id = stream_obj_num,
                     "treating missing compressed object as null"
                 );
-                Object::Null
+                LoadedObject::Owned(Object::Null)
             }
         };
 
@@ -1198,13 +1795,14 @@ impl PdfDocument {
         Ok(obj)
     }
 
-    fn load_object_stream_objects(&self, stream_obj_num: u32) -> Result<Option<(Arc<HashMap<u32, Object>>, bool)>> {
-        use crate::objstm::parse_object_stream_with_decryption_outcome;
+    fn load_object_stream_objects(&self, stream_obj_num: u32) -> Result<Option<(Arc<ObjectStreamMembers>, bool)>> {
+        use crate::objstm::parse_object_stream_in_budget;
 
         let stream_ref = ObjectRef::new(stream_obj_num, 0);
         if let Some(cached) = self.object_stream_cache.lock_or_recover().get(&stream_ref).cloned() {
             return Ok(Some((cached, false)));
         }
+        let _warnings = self.warning_scope();
         let Some(stream_entry) = self.xref.get(stream_obj_num) else {
             tracing::warn!(
                 target: crate::LOG_TARGET_ROOT,
@@ -1224,20 +1822,26 @@ impl PdfDocument {
         let stream_obj = self.load_uncompressed_object(stream_ref, stream_entry.offset)?;
         let handler_ref = self.encryption_handler.lock_or_recover();
         let outcome = if let Some(handler) = handler_ref.as_ref() {
-            match parse_object_stream_with_decryption_outcome(&stream_obj, None, 0, 0) {
+            match parse_object_stream_in_budget(&stream_obj, None, 0, 0, &self.objstm_inflate_budget) {
                 Ok(outcome) => outcome,
                 Err(_) => {
                     let decrypt_fn =
                         |data: &[u8]| -> Result<Vec<u8>> { handler.decrypt_stream(data, stream_obj_num, 0) };
-                    parse_object_stream_with_decryption_outcome(&stream_obj, Some(&decrypt_fn), stream_obj_num, 0)?
+                    parse_object_stream_in_budget(
+                        &stream_obj,
+                        Some(&decrypt_fn),
+                        stream_obj_num,
+                        0,
+                        &self.objstm_inflate_budget,
+                    )?
                 }
             }
         } else {
-            parse_object_stream_with_decryption_outcome(&stream_obj, None, 0, 0)?
+            parse_object_stream_in_budget(&stream_obj, None, 0, 0, &self.objstm_inflate_budget)?
         };
         drop(handler_ref);
         self.trace_object_stream_recovery_once(stream_obj_num, &outcome);
-        let parsed = Arc::new(outcome.objects);
+        let parsed = Arc::new(ObjectStreamMembers::from(outcome.objects));
         self.object_stream_cache
             .lock_or_recover()
             .insert(stream_ref, Arc::clone(&parsed));
@@ -1261,8 +1865,10 @@ impl PdfDocument {
         }
     }
 
-    fn cache_object_stream_entries(&self, stream_obj_num: u32, objects_map: &HashMap<u32, Object>) {
-        for (obj_num, object) in objects_map {
+    fn cache_object_stream_entries(&self, stream_obj_num: u32, objects_map: &ObjectStreamMembers) {
+        let mut published = false;
+        let mut cache = self.object_cache.lock_or_recover();
+        for (obj_num, object) in objects_map.iter() {
             let cache_ref = ObjectRef::new(*obj_num, 0);
             let should_cache = if let Some(entry) = self.xref.get(*obj_num) {
                 entry.entry_type == crate::xref::XRefEntryType::Compressed && entry.offset == stream_obj_num as u64
@@ -1270,7 +1876,12 @@ impl PdfDocument {
                 true
             };
             if should_cache {
-                self.object_cache.lock_or_recover().insert(cache_ref, object.clone());
+                let previously_missing = cache.get(&cache_ref).is_none_or(|value| matches!(value, Object::Null));
+                cache.insert_shared(cache_ref, Arc::clone(object));
+                published |= previously_missing
+                    && cache
+                        .get(&cache_ref)
+                        .is_some_and(|value| !matches!(value, Object::Null));
             } else {
                 tracing::trace!(target: LOG_TARGET,
                     object_id = obj_num,
@@ -1278,6 +1889,10 @@ impl PdfDocument {
                     "not caching object from stream — xref points elsewhere"
                 );
             }
+        }
+        drop(cache);
+        if published {
+            self.object_recovery_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1300,12 +1915,10 @@ impl PdfDocument {
         let search_distance = std::cmp::min(100, wrong_offset);
         let search_start = wrong_offset - search_distance;
 
-        let mut buffer = vec![0u8; search_distance as usize + 100];
-        let bytes_read = {
-            let mut reader = self.reader.lock_or_recover();
-            reader.seek(SeekFrom::Start(search_start))?;
-            reader.read(&mut buffer)?
-        };
+        let buffer = self
+            .bytes_at(search_start, search_distance as usize + 100)
+            .unwrap_or_default();
+        let bytes_read = buffer.len();
 
         if bytes_read == 0 {
             return Err(Error::ParseError {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vendor a macOS .node's non-system dylib closure (the libheif stack) beside
+# Vendor a macOS .node's non-system dylib closure beside
 # it, rewrite absolute load commands to @loader_path, and ad-hoc re-sign, so
 # the darwin package dlopens without anything preinstalled. ONNX Runtime is
 # untouched: @rpath-relocatable and resolved by co-location.
@@ -18,10 +18,10 @@ DIR="$(cd "$DIR" && pwd)"
 # @executable_path are already relocatable and left alone. ~keep
 is_vendorable() {
   case "$1" in
-    /usr/lib/*|/System/*) return 1 ;;
-    @*)                   return 1 ;;
-    /*)                   return 0 ;;
-    *)                    return 1 ;;
+  /usr/lib/* | /System/*) return 1 ;;
+  @*) return 1 ;;
+  /*) return 0 ;;
+  *) return 1 ;;
   esac
 }
 
@@ -29,12 +29,13 @@ is_vendorable() {
 # install id (LC_ID_DYLIB) — for a .node the id is often a CI build path that
 # must never be vendored. ~keep
 deps_of() {
-  local self_id
-  self_id="$(otool -D "$1" | tail -n +2 | head -1 | sed 's/^[[:space:]]*//')"
+  local self_id load_commands
+  self_id="$(otool -D "$1" | tail -n +2 | head -1 | sed 's/^[[:space:]]*//')" || return 1
+  load_commands="$(otool -L "$1")" || return 1
   # Drop the header (line 1) and exclude the binary's own id. `|| true` keeps a
   # binary with no vendorable deps from failing the pipeline under `set -e`. ~keep
-  otool -L "$1" | tail -n +2 | sed 's/^[[:space:]]*//; s/ (compatibility.*//' \
-    | grep -vxF -e "$self_id" || true
+  printf '%s\n' "$load_commands" | tail -n +2 | sed 's/^[[:space:]]*//; s/ (compatibility.*//' |
+    grep -vxF -e "$self_id" || true
 }
 
 resolve() { readlink -f "$1" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"; }
@@ -42,27 +43,43 @@ resolve() { readlink -f "$1" 2>/dev/null || python3 -c 'import os,sys;print(os.p
 # that call is suppressed. The re-sign itself must not be, and its exit status is
 # not enough: an unsigned or invalid signature is fatal at dlopen on arm64, so
 # assert the resulting signature actually verifies. ~keep
-resign()  {
+resign() {
   codesign --remove-signature "$1" 2>/dev/null || true
   codesign -f -s - "$1"
   codesign --verify --strict "$1" ||
-    { echo "::error::no valid code signature on $(basename "$1") after ad-hoc re-signing"; exit 1; }
+    {
+      echo "::error::no valid code signature on $(basename "$1") after ad-hoc re-signing"
+      exit 1
+    }
 }
 
-declare -A seen
 queue=()
+found=0
 for node in "$DIR"/*.node; do
   [ -e "$node" ] || continue
-  base="$(basename "$node")"; queue+=("$base"); seen["$base"]=1
+  base="$(basename "$node")"
+  queue+=("$base")
+  found=1
 done
-[ ${#queue[@]} -gt 0 ] || { echo "::error::no .node in $DIR to vendor for"; exit 1; }
+[ "$found" -gt 0 ] || {
+  echo "::error::no .node in $DIR to vendor for"
+  exit 1
+}
 
 i=0
 while [ $i -lt ${#queue[@]} ]; do
-  bin="${queue[$i]}"; i=$((i+1))
+  bin="${queue[$i]}"
+  i=$((i + 1))
   target="$DIR/$bin"
-  [ -f "$target" ] || { echo "::warning::$bin queued but not present"; continue; }
+  [ -f "$target" ] || {
+    echo "::warning::$bin queued but not present"
+    continue
+  }
   changed=0
+  dependencies="$(deps_of "$target")" || {
+    echo "::error::failed to inspect dependencies of $target" >&2
+    exit 1
+  }
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
     is_vendorable "$dep" || continue
@@ -70,20 +87,28 @@ while [ $i -lt ${#queue[@]} ]; do
     if [ ! -f "$DIR/$b" ]; then
       src="$(resolve "$dep")"
       # Homebrew bottles target the runner's own macOS and would raise the
-      # package's floor; the heif closure comes from build-macos-heif-deps.sh. ~keep
+      # package's floor. ~keep
       case "$src" in
-        /opt/homebrew/*|/usr/local/*)
-          echo "::error::refusing to vendor Homebrew dylib $dep"; exit 1 ;;
+      /opt/homebrew/* | /usr/local/*)
+        echo "::error::refusing to vendor Homebrew dylib $dep"
+        exit 1
+        ;;
       esac
-      cp -f "$src" "$DIR/$b"; chmod u+w "$DIR/$b"
+      cp -f "$src" "$DIR/$b"
+      chmod u+w "$DIR/$b"
       echo "vendored $b"
     fi
     install_name_tool -change "$dep" "@loader_path/$b" "$target"
     changed=1
-    if [ -z "${seen[$b]:-}" ]; then seen["$b"]=1; queue+=("$b"); fi
-  done < <(deps_of "$target")
+    if ! printf '%s\n' "${queue[@]}" | grep -xF "$b" >/dev/null; then
+      queue+=("$b")
+    fi
+  done <<<"$dependencies"
   case "$bin" in
-    *.dylib) install_name_tool -id "@loader_path/$bin" "$target"; changed=1 ;;
+  *.dylib)
+    install_name_tool -id "@loader_path/$bin" "$target"
+    changed=1
+    ;;
   esac
   [ $changed -eq 1 ] && resign "$target"
 done
@@ -91,11 +116,21 @@ done
 leaks=0
 for f in "$DIR"/*.node "$DIR"/*.dylib; do
   [ -e "$f" ] || continue
+  dependencies="$(deps_of "$f")" || {
+    echo "::error::failed to inspect final closure of $f" >&2
+    exit 1
+  }
   while IFS= read -r dep; do
-    is_vendorable "$dep" && { echo "::error::unvendored dep $(basename "$f") -> $dep"; leaks=$((leaks+1)); }
-  done < <(deps_of "$f")
+    is_vendorable "$dep" && {
+      echo "::error::unvendored dep $(basename "$f") -> $dep"
+      leaks=$((leaks + 1))
+    }
+  done <<<"$dependencies"
 done
-[ $leaks -eq 0 ] || { echo "::error::$leaks unvendored absolute deps remain"; exit 1; }
+[ $leaks -eq 0 ] || {
+  echo "::error::$leaks unvendored absolute deps remain"
+  exit 1
+}
 
 # The .node must sit at the declared floor. Vendored dylibs we did not compile
 # (ONNX Runtime) are reported so the package's effective floor is visible. ~keep
@@ -105,8 +140,10 @@ if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
     m="$(minos_of "$f")"
     echo "minos $m $(basename "$f")"
     case "$f" in
-      *.node) [ "$m" = "$MACOSX_DEPLOYMENT_TARGET" ] || {
-        echo "::error::$(basename "$f") targets macOS $m, expected $MACOSX_DEPLOYMENT_TARGET"; exit 1; } ;;
+    *.node) [ "$m" = "$MACOSX_DEPLOYMENT_TARGET" ] || {
+      echo "::error::$(basename "$f") targets macOS $m, expected $MACOSX_DEPLOYMENT_TARGET"
+      exit 1
+    } ;;
     esac
   done
 fi

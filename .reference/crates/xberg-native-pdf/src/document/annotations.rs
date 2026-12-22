@@ -25,6 +25,88 @@ impl PdfDocument {
         10.0
     }
 
+    fn parse_widget_rect(arr: &[Object]) -> Option<crate::geometry::Rect> {
+        use crate::geometry::Rect;
+        if arr.len() != 4 {
+            return None;
+        }
+        let mut coords = [0.0f32; 4];
+        for (i, item) in arr.iter().enumerate() {
+            match item {
+                Object::Integer(n) => coords[i] = *n as f32,
+                Object::Real(f) => coords[i] = *f as f32,
+                _ => return None,
+            }
+        }
+        let x = coords[0].min(coords[2]);
+        let y = coords[1].min(coords[3]);
+        let w = (coords[2] - coords[0]).abs();
+        let h = (coords[3] - coords[1]).abs();
+        if w < 0.1 || h < 0.1 {
+            return None;
+        }
+        Some(Rect::new(x, y, w, h))
+    }
+
+    /// Number of per-page annotation summaries built, for cache-reuse tests.
+    #[cfg(test)]
+    pub(crate) fn annotation_summary_build_count_runtime(&self) -> usize {
+        self.annotation_summary_build_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The cached per-page annotation summary, building it on first use.
+    pub(crate) fn page_annotation_summary(
+        &self,
+        page_index: usize,
+    ) -> Result<std::sync::Arc<crate::annotations::PageAnnotationSummary>> {
+        let generation = self.page_cache_generation();
+        let key = (page_index, generation);
+        if let Some(cached) = self.page_annotations_cache.lock_or_recover().get(&key).cloned() {
+            return Ok(cached);
+        }
+
+        let page_ref = self.get_page_ref(page_index)?;
+        let page_obj = self.load_object_shared(page_ref)?;
+        let annots_holder;
+        let annots: &[Object] = match page_obj.as_dict().and_then(|dict| dict.get("Annots")) {
+            Some(Object::Array(arr)) => arr,
+            Some(Object::Reference(annot_ref)) => {
+                annots_holder = self.load_object_shared(*annot_ref)?;
+                match annots_holder.as_array() {
+                    Some(arr) => arr,
+                    None => &[],
+                }
+            }
+            _ => &[],
+        };
+
+        let mut entries = Vec::new();
+        for (index, annot_obj) in annots.iter().enumerate() {
+            let Object::Reference(annot_ref) = annot_obj else {
+                continue;
+            };
+            let Ok(object) = self.load_object_shared(*annot_ref) else {
+                continue;
+            };
+            if object.as_dict().is_none() {
+                continue;
+            }
+            entries.push(crate::annotations::CachedAnnotation::new(index, object));
+        }
+        let summary = std::sync::Arc::new(crate::annotations::PageAnnotationSummary::new(entries));
+        #[cfg(test)]
+        self.annotation_summary_build_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let mut cache = self.page_annotations_cache.lock_or_recover();
+        if let Some(existing) = cache.get(&key).cloned() {
+            return Ok(existing);
+        }
+        cache.insert(key, std::sync::Arc::clone(&summary));
+        Ok(summary)
+    }
+
     /// Extract widget annotation values as TextSpans positioned at their /Rect locations.
     ///
     /// Converts each widget annotation's field value into a `TextSpan` with the annotation's
@@ -32,42 +114,19 @@ impl PdfDocument {
     /// correctly by existing layout algorithms.
     pub(super) fn extract_widget_spans(&self, page_index: usize) -> Vec<TextSpan> {
         use crate::extractors::forms::field_flags;
-        use crate::geometry::Rect;
 
-        let page_obj = match self.get_page(page_index) {
-            Ok(o) => o,
+        let summary = match self.page_annotation_summary(page_index) {
+            Ok(summary) => summary,
             Err(_) => return Vec::new(),
-        };
-        let page_dict = match page_obj.as_dict() {
-            Some(d) => d,
-            None => return Vec::new(),
-        };
-
-        let annots_arr = match page_dict.get("Annots") {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => match self.load_object(*r) {
-                Ok(Object::Array(arr)) => arr,
-                _ => return Vec::new(),
-            },
-            _ => return Vec::new(),
         };
 
         let mut spans = Vec::new();
         let base_sequence = 1_000_000;
         // ~keep
 
-        for (idx, annot_obj) in annots_arr.iter().enumerate() {
-            let annot_ref = match annot_obj {
-                Object::Reference(r) => *r,
-                _ => continue,
-            };
-            let dict = match self.load_object(annot_ref) {
-                Ok(obj) => match obj.as_dict() {
-                    Some(d) => d.clone(),
-                    None => continue,
-                },
-                Err(_) => continue,
-            };
+        for entry in summary.entries() {
+            let idx = entry.index();
+            let dict = entry.dict();
 
             let subtype = match dict.get("Subtype").and_then(|s| s.as_name()) {
                 Some(s) => s.to_string(),
@@ -86,67 +145,26 @@ impl PdfDocument {
             }
 
             let rect = match dict.get("Rect") {
-                Some(Object::Array(arr)) if arr.len() == 4 => {
-                    let mut coords = [0.0f32; 4];
-                    let mut ok = true;
-                    for (i, item) in arr.iter().enumerate() {
-                        match item {
-                            Object::Integer(n) => coords[i] = *n as f32,
-                            Object::Real(f) => coords[i] = *f as f32,
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !ok {
+                Some(rect_obj) => {
+                    let Ok(rect_obj) = self.resolve_borrowed(rect_obj) else {
                         continue;
-                    }
-                    let x = coords[0].min(coords[2]);
-                    let y = coords[1].min(coords[3]);
-                    let w = (coords[2] - coords[0]).abs();
-                    let h = (coords[3] - coords[1]).abs();
-                    if w < 0.1 || h < 0.1 {
+                    };
+                    let Some(arr) = rect_obj.as_array() else {
                         continue;
+                    };
+                    match Self::parse_widget_rect(arr) {
+                        Some(rect) => rect,
+                        None => continue,
                     }
-                    Rect::new(x, y, w, h)
                 }
-                Some(Object::Reference(r)) => match self.load_object(*r) {
-                    Ok(Object::Array(arr)) if arr.len() == 4 => {
-                        let mut coords = [0.0f32; 4];
-                        let mut ok = true;
-                        for (i, item) in arr.iter().enumerate() {
-                            match item {
-                                Object::Integer(n) => coords[i] = *n as f32,
-                                Object::Real(f) => coords[i] = *f as f32,
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if !ok {
-                            continue;
-                        }
-                        let x = coords[0].min(coords[2]);
-                        let y = coords[1].min(coords[3]);
-                        let w = (coords[2] - coords[0]).abs();
-                        let h = (coords[3] - coords[1]).abs();
-                        if w < 0.1 || h < 0.1 {
-                            continue;
-                        }
-                        Rect::new(x, y, w, h)
-                    }
-                    _ => continue,
-                },
-                _ => continue,
+                None => continue,
             };
 
             let ft = dict
                 .get("FT")
                 .and_then(|o| o.as_name())
                 .map(|s| s.to_string())
-                .or_else(|| self.resolve_inherited_ft(&dict));
+                .or_else(|| self.resolve_inherited_ft(dict));
 
             let ff = dict
                 .get("Ff")
@@ -154,7 +172,7 @@ impl PdfDocument {
                     Object::Integer(i) => Some(*i as u32),
                     _ => None,
                 })
-                .or_else(|| self.resolve_inherited_ff(&dict));
+                .or_else(|| self.resolve_inherited_ff(dict));
             let ff = ff.unwrap_or(0);
 
             let display_text = match ft.as_deref() {
@@ -163,7 +181,7 @@ impl PdfDocument {
                         Some("********".to_string())
                     } else {
                         let value = Self::parse_string_value_static(dict.get("V"))
-                            .or_else(|| self.resolve_inherited_field_value(&dict));
+                            .or_else(|| self.resolve_inherited_field_value(dict));
                         match value {
                             Some(v) if !v.trim().is_empty() => {
                                 // Bound the value to the widget's visual
@@ -185,7 +203,7 @@ impl PdfDocument {
                                 // appearance at the page-background
                                 // content; without the cap each widget
                                 // would extract that content once. ~keep
-                                self.extract_text_from_ap_stream(&dict).and_then(|t| {
+                                self.extract_text_from_ap_stream(dict).and_then(|t| {
                                     let t = t.trim().to_string();
                                     if t.is_empty() {
                                         return None;
@@ -211,7 +229,7 @@ impl PdfDocument {
                             })
                     } else {
                         let value = Self::parse_string_value_static(dict.get("V"))
-                            .or_else(|| self.resolve_inherited_field_value(&dict));
+                            .or_else(|| self.resolve_inherited_field_value(dict));
                         let is_checked = match &value {
                             Some(v) => {
                                 let v_lower = v.to_ascii_lowercase();
@@ -242,7 +260,7 @@ impl PdfDocument {
                             if items.is_empty() { None } else { Some(items.join(", ")) }
                         }
                         other => Self::parse_string_value_static(other)
-                            .or_else(|| self.resolve_inherited_field_value(&dict))
+                            .or_else(|| self.resolve_inherited_field_value(dict))
                             .and_then(|v| {
                                 let t = v.trim().to_string();
                                 if t.is_empty() { None } else { Some(t) }
@@ -251,7 +269,7 @@ impl PdfDocument {
                 }
                 Some("Sig") => None,
                 _ => Self::parse_string_value_static(dict.get("V"))
-                    .or_else(|| self.resolve_inherited_field_value(&dict))
+                    .or_else(|| self.resolve_inherited_field_value(dict))
                     .and_then(|v| {
                         let t = v.trim().to_string();
                         if t.is_empty() { None } else { Some(t) }
@@ -268,7 +286,7 @@ impl PdfDocument {
                     // fall back to the appearance stream so it isn't dropped.
                     // Fields that DO yield a /V value take the arm above, so this
                     // never double-extracts. ~keep
-                    match self.extract_text_from_ap_stream(&dict) {
+                    match self.extract_text_from_ap_stream(dict) {
                         Some(ap) if !ap.trim().is_empty() => ap.trim().to_string(),
                         _ => continue,
                     }
@@ -282,7 +300,7 @@ impl PdfDocument {
                         Object::String(s) => Some(Self::decode_pdf_text_string(s)),
                         _ => None,
                     })
-                    .or_else(|| self.resolve_inherited_da(&dict));
+                    .or_else(|| self.resolve_inherited_da(dict));
 
                 match da {
                     Some(da_str) => {
@@ -302,7 +320,7 @@ impl PdfDocument {
                 artifact_type: None,
                 text,
                 bbox: rect,
-                font_name: String::new(),
+                font_name: Default::default(),
                 font_size,
                 font_weight: crate::layout::text_block::FontWeight::Normal,
                 is_italic: false,
@@ -324,8 +342,12 @@ impl PdfDocument {
                 wmode: 0,
                 text_rise: 0.0,
                 rtl_draw_logical: false,
+                ligature_glyph: false,
+                sheared: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             });
         }
 
@@ -341,39 +363,17 @@ impl PdfDocument {
     pub(super) fn annotation_content_spans(&self, page_index: usize) -> Vec<TextSpan> {
         use crate::geometry::Rect;
 
-        let page_obj = match self.get_page(page_index) {
-            Ok(o) => o,
+        let summary = match self.page_annotation_summary(page_index) {
+            Ok(summary) => summary,
             Err(_) => return Vec::new(),
-        };
-        let page_dict = match page_obj.as_dict() {
-            Some(d) => d,
-            None => return Vec::new(),
-        };
-
-        let annots_arr = match page_dict.get("Annots") {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => match self.load_object(*r) {
-                Ok(Object::Array(arr)) => arr,
-                _ => return Vec::new(),
-            },
-            _ => return Vec::new(),
         };
 
         let mut spans: Vec<TextSpan> = Vec::new();
         let base_sequence = 2_000_000usize; // sort after widget spans ~keep
 
-        for (idx, annot_obj) in annots_arr.iter().enumerate() {
-            let annot_ref = match annot_obj {
-                Object::Reference(r) => *r,
-                _ => continue,
-            };
-            let dict = match self.load_object(annot_ref) {
-                Ok(obj) => match obj.as_dict() {
-                    Some(d) => d.clone(),
-                    None => continue,
-                },
-                Err(_) => continue,
-            };
+        for entry in summary.entries() {
+            let idx = entry.index();
+            let dict = entry.dict();
 
             let subtype = match dict.get("Subtype").and_then(|s| s.as_name()) {
                 Some(s) => s.to_string(),
@@ -414,20 +414,18 @@ impl PdfDocument {
                 if let Some(t) = from_contents {
                     t
                 } else {
-                    match self.extract_text_from_ap_stream(&dict) {
+                    match self.extract_text_from_ap_stream(dict) {
                         Some(ap_text) if !ap_text.trim().is_empty() => ap_text.trim().to_string(),
                         _ => continue,
                     }
                 }
             };
 
-            let rect_obj = match dict.get("Rect") {
-                Some(Object::Reference(r)) => match self.load_object(*r) {
-                    Ok(o) => o,
-                    Err(_) => continue,
-                },
-                Some(o) => o.clone(),
-                None => continue,
+            let Some(rect_entry) = dict.get("Rect") else {
+                continue;
+            };
+            let Ok(rect_obj) = self.resolve_borrowed(rect_entry) else {
+                continue;
             };
             let rect = match rect_obj.as_array() {
                 Some(arr) if arr.len() == 4 => {
@@ -465,7 +463,7 @@ impl PdfDocument {
                 artifact_type: None,
                 text,
                 bbox: rect,
-                font_name: String::new(),
+                font_name: Default::default(),
                 font_size: 12.0,
                 font_weight: crate::layout::text_block::FontWeight::Normal,
                 is_italic: false,
@@ -487,8 +485,12 @@ impl PdfDocument {
                 wmode: 0,
                 text_rise: 0.0,
                 rtl_draw_logical: false,
+                ligature_glyph: false,
+                sheared: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink_extent: None,
+                inferred_space_offsets: Vec::new(),
             });
         }
 
@@ -507,7 +509,7 @@ impl PdfDocument {
                 break;
             }
             depth += 1;
-            match self.load_object(pref) {
+            match self.load_object_shared(pref) {
                 Ok(parent_obj) => {
                     if let Some(parent_dict) = parent_obj.as_dict() {
                         if let Some(Object::Integer(ff)) = parent_dict.get("Ff") {
@@ -541,7 +543,7 @@ impl PdfDocument {
                 break;
             }
             depth += 1;
-            match self.load_object(pref) {
+            match self.load_object_shared(pref) {
                 Ok(parent_obj) => {
                     if let Some(parent_dict) = parent_obj.as_dict() {
                         if let Some(Object::String(da)) = parent_dict.get("DA") {
@@ -563,12 +565,16 @@ impl PdfDocument {
 
         if let Some(trailer_dict) = self.trailer.as_dict()
             && let Some(root_ref) = trailer_dict.get("Root").and_then(|o| o.as_reference())
-            && let Ok(root_obj) = self.load_object(root_ref)
+            && let Ok(root_obj) = self.load_object_shared(root_ref)
             && let Some(root_dict) = root_obj.as_dict()
         {
-            let acroform = match root_dict.get("AcroForm") {
-                Some(Object::Reference(r)) => self.load_object(*r).ok(),
-                Some(obj) => Some(obj.clone()),
+            let acroform_holder;
+            let acroform: Option<&Object> = match root_dict.get("AcroForm") {
+                Some(Object::Reference(r)) => {
+                    acroform_holder = self.load_object_shared(*r).ok();
+                    acroform_holder.as_deref()
+                }
+                Some(obj) => Some(obj),
                 None => None,
             };
             if let Some(acroform_obj) = acroform
@@ -592,39 +598,16 @@ impl PdfDocument {
         // Lightweight annotation text extraction — avoids full get_annotations() overhead.
         // Only reads /Subtype, /V, /Contents, /F, and /Parent (for field value inheritance).
         // Uses get_page() which is cached after first access. ~keep
-        let page_obj = match self.get_page(page_index) {
-            Ok(o) => o,
+        let summary = match self.page_annotation_summary(page_index) {
+            Ok(summary) => summary,
             Err(_) => return,
-        };
-        let page_dict = match page_obj.as_dict() {
-            Some(d) => d,
-            None => return,
-        };
-
-        let annots_arr = match page_dict.get("Annots") {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => match self.load_object(*r) {
-                Ok(Object::Array(arr)) => arr,
-                _ => return,
-            },
-            _ => return,
         };
 
         let mut annot_texts: Vec<String> = Vec::new();
 
-        for annot_obj in &annots_arr {
+        for entry in summary.entries() {
             let len_before_annot = annot_texts.len();
-            let annot_ref = match annot_obj {
-                Object::Reference(r) => *r,
-                _ => continue,
-            };
-            let dict = match self.load_object(annot_ref) {
-                Ok(obj) => match obj.as_dict() {
-                    Some(d) => d.clone(),
-                    None => continue,
-                },
-                Err(_) => continue,
-            };
+            let dict = entry.dict();
 
             // Check /F flags — skip invisible/hidden annotations
             // Bit 1 (0x1) = Invisible, Bit 2 (0x2) = Hidden, Bit 6 (0x20) = NoView ~keep
@@ -688,7 +671,7 @@ impl PdfDocument {
                 "popup" => {
                     let mut got_text = false;
                     if let Some(parent_ref) = dict.get("Parent").and_then(|o| o.as_reference())
-                        && let Ok(parent_obj) = self.load_object(parent_ref)
+                        && let Ok(parent_obj) = self.load_object_shared(parent_ref)
                         && let Some(parent_dict) = parent_obj.as_dict()
                         && let Some(Object::String(s)) = parent_dict.get("Contents")
                     {
@@ -720,7 +703,7 @@ impl PdfDocument {
 
             let text_before = annot_texts.len();
             if text_before == len_before_annot
-                && let Some(ap_text) = self.extract_text_from_ap_stream(&dict)
+                && let Some(ap_text) = self.extract_text_from_ap_stream(dict)
             {
                 let trimmed = ap_text.trim().to_string();
                 if !trimmed.is_empty() {
@@ -747,7 +730,7 @@ impl PdfDocument {
         annotation: &crate::annotations::Annotation,
         excluded_layers: &std::collections::HashSet<String>,
     ) -> Option<String> {
-        self.extract_text_from_ap_stream_filtered(annotation.raw_dict.as_ref()?, excluded_layers)
+        self.extract_text_from_ap_stream_filtered(annotation.raw_dict.as_deref()?, excluded_layers)
     }
 
     fn extract_text_from_ap_stream(&self, annot_dict: &std::collections::HashMap<String, Object>) -> Option<String> {
@@ -762,16 +745,12 @@ impl PdfDocument {
         use crate::extractors::TextExtractor;
 
         let ap_obj = annot_dict.get("AP")?;
-        let ap = if let Some(r) = ap_obj.as_reference() {
-            self.load_object(r).ok()?
-        } else {
-            ap_obj.clone()
-        };
+        let ap = self.resolve_borrowed(ap_obj).ok()?;
         let ap_dict = ap.as_dict()?;
 
         let n_obj = ap_dict.get("N")?;
         let (n_stream, n_ref) = match n_obj {
-            Object::Reference(r) => (self.load_object(*r).ok()?, *r),
+            Object::Reference(r) => (self.load_object_shared(*r).ok()?, *r),
             _ => return None,
         };
 
@@ -864,7 +843,7 @@ impl PdfDocument {
                 break;
             }
             depth += 1;
-            match self.load_object(pref) {
+            match self.load_object_shared(pref) {
                 Ok(parent_obj) => {
                     if let Some(parent_dict) = parent_obj.as_dict() {
                         if let Some(ft) = parent_dict.get("FT").and_then(|o| o.as_name()) {
@@ -898,7 +877,7 @@ impl PdfDocument {
                 break;
             }
             depth += 1;
-            match self.load_object(pref) {
+            match self.load_object_shared(pref) {
                 Ok(parent_obj) => {
                     if let Some(parent_dict) = parent_obj.as_dict() {
                         if let Some(v) = Self::parse_string_value_static(parent_dict.get("V")) {
@@ -932,32 +911,10 @@ impl PdfDocument {
         }
     }
 
-    /// Decode a PDF text string that may be UTF-16BE/LE (with BOM) or PDFDocEncoding.
+    /// Decode a PDF text string: UTF-16BE/LE or UTF-8 with a BOM, PDFDocEncoding
+    /// otherwise. Delegates to [`crate::object::decode_pdf_text_string`].
     pub(super) fn decode_pdf_text_string(bytes: &[u8]) -> String {
-        if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-            let utf16_bytes = &bytes[2..];
-            let utf16_pairs: Vec<u16> = utf16_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-                .collect();
-            String::from_utf16(&utf16_pairs).unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
-        } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            let utf16_bytes = &bytes[2..];
-            let utf16_pairs: Vec<u16> = utf16_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                .collect();
-            String::from_utf16(&utf16_pairs).unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
-        } else {
-            bytes
-                .iter()
-                .filter_map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b))
-                .collect()
-        }
+        crate::object::decode_pdf_text_string(bytes)
     }
 
     /// Strip XHTML tags from rich content (/RC) to extract plain text.

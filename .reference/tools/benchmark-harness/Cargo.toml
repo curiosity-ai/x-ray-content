@@ -54,37 +54,44 @@ ahash = { workspace = true }
 
 async-trait = { workspace = true }
 blake3 = { workspace = true }
-chrono = { workspace = true }
 
 clap = { workspace = true }
 dirs = "7"
 futures = { workspace = true }
 
+image = { workspace = true, features = ["jpeg", "png"] }
 inferno = { version = "0.12.8", default-features = false, features = ["nameattr"], optional = true }
-jsonschema = "0.55"
+jiff = { workspace = true }
+jsonschema = "0.66"
 libc = { workspace = true }
 num_cpus = { workspace = true }
 pprof = { version = "0.15", optional = true }
 pulldown-cmark = "0.13"
 rayon = { workspace = true }
 regex = "1"
+roxmltree = "0.21.3"
 serde = { workspace = true }
 serde_ignored = "0.1"
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 shellexpand = "3"
 
-sysinfo = "0.38"
+sysinfo = "0.40"
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"], optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-normalization = "0.1.25"
+unicode-normalization = "0.1.26"
 url = { workspace = true }
 which = "8"
 xberg = { path = "../../crates/xberg", features = ["full"] }
 
 [dev-dependencies]
 dotenvy = "0.15"
+xberg-child-test = { workspace = true }
+
+[lints]
+workspace = true

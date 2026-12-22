@@ -6,6 +6,91 @@
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
+
+mod field_pages;
+
+const MAX_FIELD_DEPTH: usize = 64;
+const MAX_FIELD_COUNT: usize = 100_000;
+const MAX_PARENT_DEPTH: usize = 64;
+
+// /Opt entries this thread read while mapping choice values, so a test can prove the mapping is linear without
+// timing it. ~keep
+#[cfg(test)]
+thread_local! {
+    static CHOICE_OPTIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where a button field's /V can be attributed when a widget omits /AS.
+enum ButtonSelection {
+    NamedAppearance {
+        value: String,
+        allow_unknown: bool,
+        members: Option<HashSet<ObjectRef>>,
+    },
+    NoInheritance,
+    IndexedWidget {
+        widget: ObjectRef,
+        value: String,
+    },
+}
+
+impl ButtonSelection {
+    fn inherited_name(&self, doc: &PdfDocument, widget: ObjectRef, appearance: Option<&Object>) -> Option<&str> {
+        match self {
+            Self::NamedAppearance {
+                value,
+                allow_unknown,
+                members,
+            } if members.as_ref().is_none_or(|kids| kids.contains(&widget)) => appearance
+                .map_or(*allow_unknown, |ap| {
+                    normal_appearance_supports(doc, ap, value) == Some(true)
+                })
+                .then_some(value.as_str()),
+            Self::IndexedWidget {
+                widget: selected,
+                value,
+            } if *selected == widget => appearance
+                .is_none_or(|ap| normal_appearance_supports(doc, ap, value) != Some(false))
+                .then_some(value.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// A normal appearance stream does not enumerate states. Only a state dictionary
+/// can tell us whether this widget supports the named value.
+fn normal_appearance_supports(doc: &PdfDocument, appearance: &Object, value: &str) -> Option<bool> {
+    let resolved_ap = appearance.as_reference().and_then(|r| doc.load_object_shared(r).ok());
+    let Some(normal) = resolved_ap
+        .as_deref()
+        .unwrap_or(appearance)
+        .as_dict()
+        .and_then(|ap| ap.get("N"))
+    else {
+        return Some(false);
+    };
+    let resolved_normal = normal.as_reference().and_then(|r| doc.load_object_shared(r).ok());
+    match resolved_normal.as_deref().unwrap_or(normal) {
+        Object::Stream { .. } => None,
+        Object::Dictionary(states) => Some(states.get(value).is_some_and(|state| {
+            let stream = state.as_reference().and_then(|r| doc.load_object_shared(r).ok());
+            matches!(stream.as_deref().unwrap_or(state), Object::Stream { .. })
+        })),
+        _ => Some(false),
+    }
+}
+
+/// Traversal state shared across one AcroForm field-tree walk. ~keep
+#[derive(Default)]
+struct FieldWalk<'a> {
+    visited: HashSet<ObjectRef>,
+    visited_fields: usize,
+    visible_fields: Option<&'a HashMap<ObjectRef, HashSet<String>>>,
+    /// Keep choice values as export values (what FDF/XFDF `/V` must carry) instead of display text.
+    export_values: bool,
+}
 
 /// A form field extracted from a PDF AcroForm.
 #[derive(Debug, Clone)]
@@ -39,6 +124,22 @@ pub struct FormField {
     pub border_style: Option<BorderStyle>,
     /// Appearance characteristics from /MK key
     pub appearance_chars: Option<AppearanceCharacteristics>,
+}
+
+/// Per-field attributes resolved by [`FormExtractor::extract_field_attributes`],
+/// mirroring the subset of [`FormField`] that doesn't depend on name resolution
+/// or /Kids recursion. Internal to the extraction pass. ~keep
+struct FieldAttributes {
+    value: FieldValue,
+    tooltip: Option<String>,
+    bounds: Option<[f64; 4]>,
+    flags: Option<u32>,
+    default_value: Option<FieldValue>,
+    max_length: Option<u32>,
+    alignment: Option<u32>,
+    default_appearance: Option<String>,
+    border_style: Option<BorderStyle>,
+    appearance_chars: Option<AppearanceCharacteristics>,
 }
 
 /// Field type from /FT key in field dictionary.
@@ -209,6 +310,19 @@ impl FormExtractor {
         }
     }
 
+    fn resolve_button_state(doc: &PdfDocument, state: &Object) -> Result<Object> {
+        let resolved = Self::resolve_object(doc, state)?;
+        // The PDF reader represents missing references as null. Only a real null
+        // appearance state can be treated like an omitted one.
+        if matches!(resolved, Object::Null)
+            && let Some(reference) = state.as_reference()
+            && !doc.has_live_reference(reference)
+        {
+            return Err(Error::ObjectNotFound(reference.id, reference.generation));
+        }
+        Ok(resolved)
+    }
+
     /// Decode a PDF string that may be UTF-16BE (with BOM) or PDFDocEncoding.
     ///
     /// Per ISO 32000-1:2008, Section 7.9.2.2 - Text String Type:
@@ -270,15 +384,230 @@ impl FormExtractor {
     /// ```
     #[tracing::instrument(name = "pdf.extract_fields", skip_all)]
     pub fn extract_fields(doc: &PdfDocument) -> Result<Vec<FormField>> {
-        let result = Self::extract_fields_impl(doc);
+        let result = Self::extract_fields_impl(doc, false, None);
         if let Err(error) = &result {
             crate::error::trace_failure("extract_form_fields", error);
         }
         result
     }
 
-    fn extract_fields_impl(doc: &PdfDocument) -> Result<Vec<FormField>> {
-        let catalog = doc.catalog()?;
+    /// Extract AcroForm fields associated with widgets on visible pages.
+    pub fn extract_visible_page_fields(doc: &PdfDocument) -> Result<Vec<FormField>> {
+        if doc
+            .catalog_shared()?
+            .as_dict()
+            .is_some_and(|dict| !dict.contains_key("AcroForm"))
+        {
+            return Ok(Vec::new());
+        }
+        let mut visible_fields = HashMap::<ObjectRef, HashSet<String>>::new();
+        let mut button_selections = HashMap::new();
+        for index in 0..doc.page_count()? {
+            let Ok(page) = doc.get_page_shared(index) else {
+                continue;
+            };
+            let Some(annotations) = page.as_dict().and_then(|dict| dict.get("Annots")) else {
+                continue;
+            };
+            let Ok(annotations) = doc.resolve_borrowed(annotations) else {
+                continue;
+            };
+            let Some(annotations) = annotations.as_array() else {
+                continue;
+            };
+            for annotation in annotations {
+                let Some(reference) = annotation.as_reference() else {
+                    continue;
+                };
+                let Ok(widget) = doc.load_object_shared(reference) else {
+                    continue;
+                };
+                let Some(dict) = widget.as_dict() else { continue };
+                if !dict
+                    .get("Subtype")
+                    .and_then(|subtype| doc.resolve_borrowed(subtype).ok())
+                    .is_some_and(|subtype| subtype.as_name() == Some("Widget"))
+                {
+                    continue;
+                }
+                // A missing or null /AS allows inheritance. An unreadable /AS does not.
+                let appearance = dict
+                    .get("AS")
+                    .and_then(|state| match Self::resolve_button_state(doc, state) {
+                        Ok(Object::Null) => None,
+                        resolved => Some(resolved),
+                    });
+                let parent = dict.get("Parent").and_then(Object::as_reference);
+                let selected = match appearance {
+                    Some(Ok(Object::Name(name))) if name != "Off" => Some(name),
+                    None => {
+                        // A merged field/widget may override its parent's /V.
+                        let field = if dict.contains_key("V") {
+                            Some(reference)
+                        } else {
+                            parent
+                        };
+                        field.and_then(|field| {
+                            button_selections
+                                .entry(field)
+                                .or_insert_with(|| Self::button_selection(doc, field))
+                                .inherited_name(doc, reference, dict.get("AP"))
+                                .map(str::to_owned)
+                        })
+                    }
+                    _ => None,
+                };
+                Self::record_visible_button_state(doc, &mut visible_fields, reference, parent, selected);
+            }
+        }
+        Self::extract_fields_impl(doc, false, Some(&visible_fields))
+    }
+
+    fn record_visible_button_state(
+        doc: &PdfDocument,
+        visible_fields: &mut HashMap<ObjectRef, HashSet<String>>,
+        reference: ObjectRef,
+        mut parent: Option<ObjectRef>,
+        selected: Option<String>,
+    ) {
+        let states = visible_fields.entry(reference).or_default();
+        states.extend(selected.iter().cloned());
+        for _ in 0..MAX_PARENT_DEPTH {
+            let Some(reference) = parent else { break };
+            match visible_fields.entry(reference) {
+                Entry::Vacant(entry) => {
+                    entry.insert(selected.iter().cloned().collect());
+                }
+                Entry::Occupied(mut entry) => {
+                    if selected
+                        .as_ref()
+                        .is_none_or(|name| !entry.get_mut().insert(name.clone()))
+                    {
+                        break;
+                    }
+                }
+            }
+            let Ok(field) = doc.load_object_shared(reference) else {
+                break;
+            };
+            parent = field
+                .as_dict()
+                .and_then(|dict| dict.get("Parent"))
+                .and_then(Object::as_reference);
+        }
+    }
+
+    fn button_selection(doc: &PdfDocument, group: ObjectRef) -> ButtonSelection {
+        let Ok(field) = doc.load_object_shared(group) else {
+            return ButtonSelection::NoInheritance;
+        };
+        let Some(dict) = field.as_dict() else {
+            return ButtonSelection::NoInheritance;
+        };
+        let flags = Self::field_dict_integer(doc, dict, "Ff").unwrap_or_default();
+        if flags & field_flags::PUSH_BUTTON != 0
+            || !Self::inherited_attr(doc, dict, "FT").is_some_and(|ft| ft.as_name() == Some("Btn"))
+        {
+            return ButtonSelection::NoInheritance;
+        }
+        let Some(value) = Self::inherited_attr(doc, dict, "V").and_then(|value| value.as_name().map(str::to_string))
+        else {
+            return ButtonSelection::NoInheritance;
+        };
+        // /Off is not a selected name.
+        if value == "Off" {
+            return ButtonSelection::NoInheritance;
+        }
+        let kids = match dict.get("Kids").map(|kids| doc.resolve_borrowed(kids)) {
+            Some(Ok(kids)) if kids.as_array().is_some() => Some(kids),
+            None => None,
+            _ => return ButtonSelection::NoInheritance,
+        };
+        let kids: &[Object] = kids
+            .as_ref()
+            .and_then(|kids| kids.as_array())
+            .map_or(&[], Vec::as_slice);
+        // With /Opt, a numeric on-state identifies the corresponding widget in /Kids.
+        let digits = value.strip_prefix(['+', '-']).unwrap_or(&value);
+        if !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && let Some(options) = Self::lookup_inherited_attr(doc, dict, "Opt")
+        {
+            let Some(options) = options.as_ref().ok().and_then(|options| options.as_array()) else {
+                return ButtonSelection::NoInheritance;
+            };
+            let Some(widget) = value
+                .parse::<usize>()
+                .ok()
+                .filter(|&index| index < options.len())
+                .and_then(|index| kids.get(index))
+                .and_then(Object::as_reference)
+            else {
+                return ButtonSelection::NoInheritance;
+            };
+            return ButtonSelection::IndexedWidget { widget, value };
+        }
+        if !dict.contains_key("Kids") {
+            return ButtonSelection::NamedAppearance {
+                value,
+                allow_unknown: true,
+                members: None,
+            };
+        }
+        Self::named_button_selection(doc, kids, value, flags)
+    }
+
+    fn named_button_selection(doc: &PdfDocument, kids: &[Object], value: String, flags: u32) -> ButtonSelection {
+        let exclusive = flags & field_flags::RADIO != 0 && flags & field_flags::RADIOS_IN_UNISON == 0;
+        let mut matching_sibling = false;
+        let mut candidates = HashSet::new();
+        for kid in kids {
+            let Some(reference) = kid.as_reference() else {
+                return ButtonSelection::NoInheritance;
+            };
+            let Ok(widget) = doc.load_object_shared(reference) else {
+                return ButtonSelection::NoInheritance;
+            };
+            let Some(dict) = widget.as_dict() else {
+                return ButtonSelection::NoInheritance;
+            };
+            match dict.get("AS").map(|state| Self::resolve_button_state(doc, state)) {
+                Some(Ok(Object::Name(name))) => {
+                    if name == value {
+                        if exclusive {
+                            return ButtonSelection::NoInheritance;
+                        }
+                        matching_sibling = true;
+                    }
+                }
+                None | Some(Ok(Object::Null)) => {
+                    if !exclusive
+                        || dict
+                            .get("AP")
+                            .is_none_or(|ap| normal_appearance_supports(doc, ap, &value) == Some(true))
+                    {
+                        candidates.insert(reference);
+                        if exclusive && candidates.len() > 1 {
+                            return ButtonSelection::NoInheritance;
+                        }
+                    }
+                }
+                _ => return ButtonSelection::NoInheritance,
+            }
+        }
+        ButtonSelection::NamedAppearance {
+            value,
+            allow_unknown: !matching_sibling,
+            members: Some(candidates),
+        }
+    }
+
+    fn extract_fields_impl(
+        doc: &PdfDocument,
+        export_values: bool,
+        visible_fields: Option<&HashMap<ObjectRef, HashSet<String>>>,
+    ) -> Result<Vec<FormField>> {
+        let catalog = doc.catalog_shared()?;
         let catalog_dict = catalog
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
@@ -290,7 +619,7 @@ impl FormExtractor {
             }
         };
 
-        let acroform = Self::resolve_object(doc, acroform_ref)?;
+        let acroform = doc.resolve_borrowed(acroform_ref)?;
         let acroform_dict = acroform
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("AcroForm is not a dictionary".to_string()))?;
@@ -302,14 +631,21 @@ impl FormExtractor {
             }
         };
 
-        let fields_obj = Self::resolve_object(doc, fields_ref)?;
+        let fields_obj = doc.resolve_borrowed(fields_ref)?;
         let fields_array = fields_obj
             .as_array()
             .ok_or_else(|| Error::InvalidPdf("AcroForm /Fields is not an array".to_string()))?;
 
         let mut result = Vec::new();
+        let mut walk = FieldWalk {
+            export_values,
+            visible_fields,
+            ..FieldWalk::default()
+        };
         for field_ref in fields_array {
-            Self::extract_field_recursive(doc, field_ref, "", &mut result)?;
+            if let Err(error) = Self::extract_field_recursive(doc, field_ref, "", 0, &mut walk, &mut result) {
+                tracing::warn!("skipping unreadable form field: {error}");
+            }
         }
 
         Ok(result)
@@ -333,55 +669,36 @@ impl FormExtractor {
         doc: &PdfDocument,
         field_ref: &Object,
         parent_name: &str,
+        depth: usize,
+        walk: &mut FieldWalk<'_>,
         result: &mut Vec<FormField>,
     ) -> Result<()> {
         let object_ref = field_ref.as_reference();
+        if let Some(visible_fields) = walk.visible_fields
+            && object_ref.is_none_or(|reference| !visible_fields.contains_key(&reference))
+        {
+            return Ok(());
+        }
+        if depth > MAX_FIELD_DEPTH || walk.visited_fields >= MAX_FIELD_COUNT {
+            return Ok(());
+        }
+        if let Some(r) = object_ref
+            && !walk.visited.insert(r)
+        {
+            return Ok(());
+        }
+        walk.visited_fields += 1;
 
-        let field = Self::resolve_object(doc, field_ref)?;
+        let field = doc.resolve_borrowed(field_ref)?;
         let field_dict = match field.as_dict() {
             Some(d) => d,
             None => return Ok(()),
         };
 
-        let partial_name = field_dict
-            .get("T")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes))
-            .unwrap_or_default();
+        let (partial_name, full_name) = Self::resolve_field_names(doc, field_dict, parent_name);
+        let has_kids = Self::recurse_into_kids(doc, field_dict, &full_name, depth, walk, result)?;
 
-        let full_name = if parent_name.is_empty() {
-            partial_name.clone()
-        } else if partial_name.is_empty() {
-            parent_name.to_string()
-        } else {
-            format!("{}.{}", parent_name, partial_name)
-        };
-
-        // Recurse into Kids and also emit a row for parent fields
-        // that carry a /T name, matching pypdf's traversal. The
-        // previous behaviour recursed into Kids and dropped any
-        // parent without an explicit /FT, which under-counted IRS
-        // AcroForms by 15–30% (parent dictionaries for grouped
-        // fields like multi-digit SSN boxes have /T but no /FT —
-        // pypdf surfaces them, we did not). ~keep
-        let has_kids = if let Some(kids_ref) = field_dict.get("Kids") {
-            let kids = Self::resolve_object(doc, kids_ref)?;
-            if let Some(kids_array) = kids.as_array() {
-                for kid_ref in kids_array {
-                    Self::extract_field_recursive(doc, kid_ref, &full_name, result)?;
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        let field_type = field_dict
-            .get("FT")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+        let field_type = Self::inherited_attr(doc, field_dict, "FT")
             .and_then(|obj| obj.as_name().map(|s| s.to_string()))
             .map(|name| Self::parse_field_type(&name))
             .unwrap_or(FieldType::Unknown("".to_string()));
@@ -400,93 +717,244 @@ impl FormExtractor {
             return Ok(());
         }
 
-        let value = field_dict
-            .get("V")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .map(|obj| Self::parse_field_value(&obj, &field_type))
+        let mut attrs = Self::extract_field_attributes(doc, field_dict, &field_type, !walk.export_values);
+        // A merged widget/field with its own value is already scoped by its
+        // annotation. Shared buttons may select /V explicitly or inherit it.
+        if field_type == FieldType::Button
+            && (field_dict.contains_key("Kids") || !field_dict.contains_key("V"))
+            && let Some(states) = walk.visible_fields.and_then(|fields| fields.get(&object_ref?))
+            && let Some(value) = Self::inherited_attr(doc, field_dict, "V")
+            && let Some(name) = value.as_name()
+            && name != "Off"
+            && !states.contains(name)
+        {
+            attrs.value = FieldValue::None;
+        }
+
+        let form_field = FormField {
+            name: partial_name,
+            field_type,
+            value: attrs.value,
+            tooltip: attrs.tooltip,
+            full_name,
+            bounds: attrs.bounds,
+            object_ref,
+            flags: attrs.flags,
+            default_value: attrs.default_value,
+            max_length: attrs.max_length,
+            alignment: attrs.alignment,
+            default_appearance: attrs.default_appearance,
+            border_style: attrs.border_style,
+            appearance_chars: attrs.appearance_chars,
+        };
+
+        result.push(form_field);
+        Ok(())
+    }
+
+    /// Resolves a field's partial name (/T) and its fully qualified name
+    /// (parent name joined with '.'), matching pypdf's dotted-path
+    /// convention for hierarchical AcroForm fields. ~keep
+    fn resolve_field_names(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        parent_name: &str,
+    ) -> (String, String) {
+        let partial_name = field_dict
+            .get("T")
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
+            .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
+            .and_then(|bytes| Self::decode_text_string(&bytes))
+            .unwrap_or_default();
+
+        let full_name = if parent_name.is_empty() {
+            partial_name.clone()
+        } else if partial_name.is_empty() {
+            parent_name.to_string()
+        } else {
+            format!("{}.{}", parent_name, partial_name)
+        };
+
+        (partial_name, full_name)
+    }
+
+    /// Recurses into a field's /Kids array (if any), extracting each child
+    /// field. Returns whether the field carried a /Kids array at all.
+    ///
+    /// Recurse into Kids and also emit a row for parent fields that carry a
+    /// /T name, matching pypdf's traversal. The previous behaviour recursed
+    /// into Kids and dropped any parent without an explicit /FT, which
+    /// under-counted IRS AcroForms by 15-30% (parent dictionaries for
+    /// grouped fields like multi-digit SSN boxes have /T but no /FT — pypdf
+    /// surfaces them, we did not). ~keep
+    fn recurse_into_kids(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        full_name: &str,
+        depth: usize,
+        walk: &mut FieldWalk<'_>,
+        result: &mut Vec<FormField>,
+    ) -> Result<bool> {
+        let Some(kids_ref) = field_dict.get("Kids") else {
+            return Ok(false);
+        };
+        let kids = doc.resolve_borrowed(kids_ref)?;
+        let Some(kids_array) = kids.as_array() else {
+            return Ok(false);
+        };
+        for kid_ref in kids_array {
+            if let Err(error) = Self::extract_field_recursive(doc, kid_ref, full_name, depth + 1, walk, result) {
+                tracing::warn!("skipping unreadable form field {full_name:?}: {error}");
+            }
+        }
+        Ok(true)
+    }
+
+    /// Looks up an inheritable field attribute (ISO 32000-1 §12.7.3.1) on the
+    /// field itself, then up its /Parent chain, bounded and cycle-safe.
+    fn inherited_attr(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        key: &str,
+    ) -> Option<Arc<Object>> {
+        Self::lookup_inherited_attr(doc, field_dict, key)?.ok()
+    }
+
+    /// Shares a cached indirect attribute, such as an `/Opt` array many fields point at.
+    fn resolve_shared(doc: &PdfDocument, obj: &Object) -> Result<Arc<Object>> {
+        match obj.as_reference() {
+            Some(reference) => doc.load_object_shared(reference),
+            None => Ok(Arc::new(obj.clone())),
+        }
+    }
+
+    // Preserve a present but unreadable attribute for callers that must reject it.
+    fn lookup_inherited_attr(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        key: &str,
+    ) -> Option<Result<Arc<Object>>> {
+        if let Some(value) = field_dict.get(key) {
+            return Some(Self::resolve_shared(doc, value));
+        }
+        let mut seen = HashSet::new();
+        let mut parent = field_dict.get("Parent").cloned();
+        for _ in 0..MAX_PARENT_DEPTH {
+            let parent_obj = parent.take()?;
+            let resolved = match parent_obj.as_reference() {
+                Some(r) => {
+                    if !seen.insert(r) {
+                        return None;
+                    }
+                    doc.load_object_shared(r).ok()?
+                }
+                None => Arc::new(parent_obj),
+            };
+            let dict = resolved.as_dict()?;
+            if let Some(value) = dict.get(key) {
+                return Some(Self::resolve_shared(doc, value));
+            }
+            parent = dict.get("Parent").cloned();
+        }
+        None
+    }
+
+    /// Maps a choice field's export value(s) to display text through /Opt
+    /// `[export display]` pairs; plain-string options and unmatched values pass through.
+    fn map_choice_value(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        value: FieldValue,
+    ) -> FieldValue {
+        let options = Self::inherited_attr(doc, field_dict, "Opt");
+        let Some(opts) = options.as_deref().and_then(Object::as_array) else {
+            return value;
+        };
+        let mut displays: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for opt in opts {
+            #[cfg(test)]
+            CHOICE_OPTIONS_READ.set(CHOICE_OPTIONS_READ.get() + 1);
+            let pair = doc
+                .resolve_borrowed(opt)
+                .ok()
+                .and_then(|resolved| resolved.as_array().cloned());
+            let Some(pair) = pair else { continue };
+            let key = pair
+                .first()
+                .and_then(|k| doc.resolve_borrowed(k).ok())
+                .and_then(|k| k.as_string().and_then(Self::decode_text_string));
+            let shown = pair
+                .get(1)
+                .and_then(|v| doc.resolve_borrowed(v).ok())
+                .and_then(|v| v.as_string().and_then(Self::decode_text_string));
+            if let (Some(key), Some(shown)) = (key, shown) {
+                displays.entry(key).or_insert(shown);
+            }
+        }
+        let display_for = |export: &str| -> Option<String> { displays.get(export).cloned() };
+        match value {
+            FieldValue::Text(t) => FieldValue::Text(display_for(&t).unwrap_or(t)),
+            FieldValue::Array(items) => {
+                FieldValue::Array(items.into_iter().map(|t| display_for(&t).unwrap_or(t)).collect())
+            }
+            other => other,
+        }
+    }
+
+    /// Resolves the remaining per-field attributes (/V, /TU, /Rect, /Ff,
+    /// /DV, /MaxLen, /Q, /DA, /BS, /MK) once a field is known to be worth
+    /// surfacing. Split out of [`Self::extract_field_recursive`] purely to
+    /// keep that function's control flow (name resolution, Kids recursion,
+    /// the no-/FT skip check) legible on its own. ~keep
+    fn extract_field_attributes(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        field_type: &FieldType,
+        map_choices: bool,
+    ) -> FieldAttributes {
+        let value = Self::inherited_attr(doc, field_dict, "V")
+            .map(|obj| Self::parse_field_value(&obj, field_type))
             .unwrap_or(FieldValue::None);
+        let value = if map_choices && *field_type == FieldType::Choice {
+            Self::map_choice_value(doc, field_dict, value)
+        } else {
+            value
+        };
 
         let tooltip = field_dict
             .get("TU")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
-        let bounds = field_dict
-            .get("Rect")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_array().cloned())
-            .and_then(|arr| {
-                if arr.len() == 4 {
-                    let mut coords = Vec::with_capacity(4);
-                    for item in &arr {
-                        let val = match item {
-                            Object::Integer(i) => Some(*i as f64),
-                            Object::Real(f) => Some(*f),
-                            _ => None,
-                        }?;
-                        coords.push(val);
-                    }
-                    Some([coords[0], coords[1], coords[2], coords[3]])
-                } else {
-                    None
-                }
-            });
+        let bounds = Self::parse_field_bounds(doc, field_dict);
+        let flags = Self::field_dict_integer(doc, field_dict, "Ff");
 
-        let flags = field_dict
-            .get("Ff")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| match obj {
-                Object::Integer(i) => Some(i as u32),
-                _ => None,
-            });
+        let default_value =
+            Self::inherited_attr(doc, field_dict, "DV").map(|obj| Self::parse_field_value(&obj, field_type));
 
-        let default_value = field_dict
-            .get("DV")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .map(|obj| Self::parse_field_value(&obj, &field_type));
-
-        let max_length = field_dict
-            .get("MaxLen")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| match obj {
-                Object::Integer(i) => Some(i as u32),
-                _ => None,
-            });
-
+        let max_length = Self::field_dict_integer(doc, field_dict, "MaxLen");
         // Extract text alignment /Q (0=left, 1=center, 2=right) ~keep
-        let alignment = field_dict
-            .get("Q")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| match obj {
-                Object::Integer(i) => Some(i as u32),
-                _ => None,
-            });
+        let alignment = Self::field_dict_integer(doc, field_dict, "Q");
 
-        let default_appearance = field_dict
-            .get("DA")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+        let default_appearance = Self::inherited_attr(doc, field_dict, "DA")
             .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
         let border_style = field_dict
             .get("BS")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| Self::parse_border_style(&obj));
 
         let appearance_chars = field_dict
             .get("MK")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| Self::parse_appearance_characteristics(doc, &obj));
 
-        let form_field = FormField {
-            name: partial_name,
-            field_type,
+        FieldAttributes {
             value,
             tooltip,
-            full_name,
             bounds,
-            object_ref,
             flags,
             default_value,
             max_length,
@@ -494,10 +962,45 @@ impl FormExtractor {
             default_appearance,
             border_style,
             appearance_chars,
-        };
+        }
+    }
 
-        result.push(form_field);
-        Ok(())
+    /// Parses a field's /Rect bounding box, [x1, y1, x2, y2] in default user
+    /// space, from an array of 4 Integer/Real objects.
+    fn parse_field_bounds(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<[f64; 4]> {
+        let arr = field_dict
+            .get("Rect")
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
+            .and_then(|obj| obj.as_array().cloned())?;
+        if arr.len() != 4 {
+            return None;
+        }
+        let mut coords = Vec::with_capacity(4);
+        for item in &arr {
+            let val = match item {
+                Object::Integer(i) => Some(*i as f64),
+                Object::Real(f) => Some(*f),
+                _ => None,
+            }?;
+            coords.push(val);
+        }
+        Some([coords[0], coords[1], coords[2], coords[3]])
+    }
+
+    /// Resolves a field-dictionary key to a `u32`, shared by /Ff, /MaxLen
+    /// and /Q, all of which are a single Integer object. ~keep
+    fn field_dict_integer(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        key: &str,
+    ) -> Option<u32> {
+        Self::inherited_attr(doc, field_dict, key).and_then(|obj| match *obj {
+            Object::Integer(i) => Some(i as u32),
+            _ => None,
+        })
     }
 
     /// Parse field type from /FT value.
@@ -618,31 +1121,31 @@ impl FormExtractor {
 
         let background_color = dict
             .get("BG")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_array().cloned())
             .and_then(|arr| parse_color(&arr));
 
         let border_color = dict
             .get("BC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_array().cloned())
             .and_then(|arr| parse_color(&arr));
 
         let caption = dict
             .get("CA")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
         let rollover_caption = dict
             .get("RC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
         let alternate_caption = dict
             .get("AC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
@@ -680,7 +1183,7 @@ impl FormExtractor {
     /// FormExtractor::export_fdf(&mut doc, "form_data.fdf")?;
     /// ```
     pub fn export_fdf(doc: &PdfDocument, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        let fields = Self::extract_fields(doc)?;
+        let fields = Self::extract_fields_impl(doc, true, None)?;
         let writer = crate::fdf::FdfWriter::from_fields(fields);
         writer.write_to_file(output_path)
     }
@@ -704,571 +1207,11 @@ impl FormExtractor {
     /// FormExtractor::export_xfdf(&mut doc, "form_data.xfdf")?;
     /// ```
     pub fn export_xfdf(doc: &PdfDocument, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        let fields = Self::extract_fields(doc)?;
+        let fields = Self::extract_fields_impl(doc, true, None)?;
         let writer = crate::fdf::XfdfWriter::from_fields(fields);
         writer.write_to_file(output_path)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_field_type() {
-        assert_eq!(FormExtractor::parse_field_type("Btn"), FieldType::Button);
-        assert_eq!(FormExtractor::parse_field_type("Tx"), FieldType::Text);
-        assert_eq!(FormExtractor::parse_field_type("Ch"), FieldType::Choice);
-        assert_eq!(FormExtractor::parse_field_type("Sig"), FieldType::Signature);
-        assert!(matches!(
-            FormExtractor::parse_field_type("Unknown"),
-            FieldType::Unknown(_)
-        ));
-    }
-
-    #[test]
-    fn test_parse_field_value_string() {
-        let obj = Object::String(b"John Doe".to_vec());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
-        assert!(matches!(value, FieldValue::Text(ref s) if s == "John Doe"));
-    }
-
-    #[test]
-    fn test_parse_field_value_boolean() {
-        let obj = Object::Name("Yes".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Boolean(true)));
-
-        let obj = Object::Name("Off".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Boolean(false)));
-    }
-
-    #[test]
-    fn test_parse_field_value_array() {
-        let obj = Object::Array(vec![
-            Object::String(b"Option1".to_vec()),
-            Object::String(b"Option2".to_vec()),
-        ]);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Choice);
-        assert!(matches!(
-            value,
-            FieldValue::Array(ref v) if v.len() == 2 && v[0] == "Option1"
-        ));
-    }
-
-    #[test]
-    fn test_form_field_construction_minimal() {
-        let field = FormField {
-            name: "field1".to_string(),
-            field_type: FieldType::Text,
-            value: FieldValue::None,
-            tooltip: None,
-            full_name: "field1".to_string(),
-            bounds: None,
-            object_ref: None,
-            flags: None,
-            default_value: None,
-            max_length: None,
-            alignment: None,
-            default_appearance: None,
-            border_style: None,
-            appearance_chars: None,
-        };
-        assert_eq!(field.name, "field1");
-        assert_eq!(field.field_type, FieldType::Text);
-        assert_eq!(field.value, FieldValue::None);
-        assert!(field.tooltip.is_none());
-        assert!(field.bounds.is_none());
-        assert!(field.object_ref.is_none());
-        assert!(field.flags.is_none());
-    }
-
-    #[test]
-    fn test_form_field_construction_full() {
-        let field = FormField {
-            name: "name".to_string(),
-            field_type: FieldType::Text,
-            value: FieldValue::Text("John".to_string()),
-            tooltip: Some("Enter name".to_string()),
-            full_name: "form.name".to_string(),
-            bounds: Some([10.0, 20.0, 200.0, 40.0]),
-            object_ref: Some(ObjectRef::new(5, 0)),
-            flags: Some(field_flags::REQUIRED),
-            default_value: Some(FieldValue::Text("Default".to_string())),
-            max_length: Some(100),
-            alignment: Some(1),
-            default_appearance: Some("/Helv 12 Tf 0 g".to_string()),
-            border_style: Some(BorderStyle::default()),
-            appearance_chars: Some(AppearanceCharacteristics::default()),
-        };
-        assert_eq!(field.full_name, "form.name");
-        assert_eq!(field.bounds.unwrap()[0], 10.0);
-        assert_eq!(field.object_ref.unwrap().id, 5);
-        assert_eq!(field.flags.unwrap(), field_flags::REQUIRED);
-        assert_eq!(field.max_length.unwrap(), 100);
-        assert_eq!(field.alignment.unwrap(), 1);
-        assert!(field.default_appearance.is_some());
-        assert!(field.border_style.is_some());
-        assert!(field.appearance_chars.is_some());
-    }
-
-    #[test]
-    fn test_field_type_equality() {
-        assert_eq!(FieldType::Button, FieldType::Button);
-        assert_eq!(FieldType::Text, FieldType::Text);
-        assert_eq!(FieldType::Choice, FieldType::Choice);
-        assert_eq!(FieldType::Signature, FieldType::Signature);
-        assert_ne!(FieldType::Button, FieldType::Text);
-    }
-
-    #[test]
-    fn test_field_type_unknown_variant() {
-        let unknown = FieldType::Unknown("Custom".to_string());
-        assert!(matches!(unknown, FieldType::Unknown(ref s) if s == "Custom"));
-        assert_eq!(FieldType::Unknown("X".to_string()), FieldType::Unknown("X".to_string()));
-        assert_ne!(FieldType::Unknown("X".to_string()), FieldType::Unknown("Y".to_string()));
-    }
-
-    #[test]
-    fn test_field_type_clone() {
-        let ft = FieldType::Button;
-        let cloned = ft.clone();
-        assert_eq!(ft, cloned);
-    }
-
-    #[test]
-    fn test_field_value_text() {
-        let val = FieldValue::Text("hello".to_string());
-        assert!(matches!(val, FieldValue::Text(ref s) if s == "hello"));
-    }
-
-    #[test]
-    fn test_field_value_boolean_true() {
-        let val = FieldValue::Boolean(true);
-        assert!(matches!(val, FieldValue::Boolean(true)));
-    }
-
-    #[test]
-    fn test_field_value_boolean_false() {
-        let val = FieldValue::Boolean(false);
-        assert!(matches!(val, FieldValue::Boolean(false)));
-    }
-
-    #[test]
-    fn test_field_value_name() {
-        let val = FieldValue::Name("Option1".to_string());
-        assert!(matches!(val, FieldValue::Name(ref s) if s == "Option1"));
-    }
-
-    #[test]
-    fn test_field_value_array_empty() {
-        let val = FieldValue::Array(vec![]);
-        assert!(matches!(val, FieldValue::Array(ref v) if v.is_empty()));
-    }
-
-    #[test]
-    fn test_field_value_none() {
-        let val = FieldValue::None;
-        assert!(matches!(val, FieldValue::None));
-    }
-
-    #[test]
-    fn test_field_value_clone() {
-        let val = FieldValue::Text("test".to_string());
-        let cloned = val.clone();
-        assert_eq!(val, cloned);
-    }
-
-    #[test]
-    fn test_parse_field_value_button_on() {
-        let obj = Object::Name("On".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Boolean(true)));
-    }
-
-    #[test]
-    fn test_parse_field_value_button_no() {
-        // /No is a real on-state (only /Off means unselected, ISO 32000-1
-        // §12.7.4.2.3): the export value must survive. ~keep
-        let obj = Object::Name("No".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Name(ref s) if s == "No"));
-    }
-
-    #[test]
-    fn test_parse_field_value_button_custom_name() {
-        let obj = Object::Name("RadioOption3".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Name(ref s) if s == "RadioOption3"));
-    }
-
-    #[test]
-    fn test_parse_field_value_name_for_choice() {
-        let obj = Object::Name("SelectedItem".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Choice);
-        assert!(matches!(value, FieldValue::Name(ref s) if s == "SelectedItem"));
-    }
-
-    #[test]
-    fn test_parse_field_value_name_for_text_field() {
-        let obj = Object::Name("SomeName".to_string());
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
-        assert!(matches!(value, FieldValue::Name(ref s) if s == "SomeName"));
-    }
-
-    #[test]
-    fn test_parse_field_value_boolean_object() {
-        let obj = Object::Boolean(true);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Boolean(true)));
-
-        let obj = Object::Boolean(false);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Boolean(false)));
-    }
-
-    #[test]
-    fn test_parse_field_value_null_returns_none() {
-        let obj = Object::Null;
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
-        assert!(matches!(value, FieldValue::None));
-    }
-
-    #[test]
-    fn test_parse_field_value_integer_returns_none() {
-        let obj = Object::Integer(42);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
-        assert!(matches!(value, FieldValue::None));
-    }
-
-    #[test]
-    fn test_parse_field_value_array_with_names() {
-        let obj = Object::Array(vec![
-            Object::Name("Item1".to_string()),
-            Object::Name("Item2".to_string()),
-        ]);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Choice);
-        match value {
-            FieldValue::Array(v) => {
-                assert_eq!(v.len(), 2);
-                assert_eq!(v[0], "Item1");
-                assert_eq!(v[1], "Item2");
-            }
-            _ => panic!("Expected Array"),
-        }
-    }
-
-    #[test]
-    fn test_parse_field_value_array_mixed_types() {
-        let obj = Object::Array(vec![
-            Object::String(b"Text".to_vec()),
-            Object::Integer(42),
-            Object::Name("Name".to_string()),
-        ]);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Choice);
-        match value {
-            FieldValue::Array(v) => {
-                assert_eq!(v.len(), 2);
-                assert_eq!(v[0], "Text");
-                assert_eq!(v[1], "Name");
-            }
-            _ => panic!("Expected Array"),
-        }
-    }
-
-    #[test]
-    fn test_border_style_default() {
-        let bs = BorderStyle::default();
-        assert_eq!(bs.width, 1.0);
-        assert_eq!(bs.style, BorderStyleType::Solid);
-        assert!(bs.dash_array.is_none());
-    }
-
-    #[test]
-    fn test_border_style_custom() {
-        let bs = BorderStyle {
-            width: 2.5,
-            style: BorderStyleType::Dashed,
-            dash_array: Some(vec![3, 2]),
-        };
-        assert_eq!(bs.width, 2.5);
-        assert_eq!(bs.style, BorderStyleType::Dashed);
-        assert_eq!(bs.dash_array.as_ref().unwrap(), &vec![3, 2]);
-    }
-
-    #[test]
-    fn test_border_style_type_from_pdf_name_all_variants() {
-        assert_eq!(BorderStyleType::from_pdf_name("S"), BorderStyleType::Solid);
-        assert_eq!(BorderStyleType::from_pdf_name("D"), BorderStyleType::Dashed);
-        assert_eq!(BorderStyleType::from_pdf_name("B"), BorderStyleType::Beveled);
-        assert_eq!(BorderStyleType::from_pdf_name("I"), BorderStyleType::Inset);
-        assert_eq!(BorderStyleType::from_pdf_name("U"), BorderStyleType::Underline);
-    }
-
-    #[test]
-    fn test_border_style_type_from_pdf_name_unknown() {
-        assert_eq!(BorderStyleType::from_pdf_name("X"), BorderStyleType::Solid);
-        assert_eq!(BorderStyleType::from_pdf_name(""), BorderStyleType::Solid);
-    }
-
-    #[test]
-    fn test_border_style_type_to_pdf_name() {
-        assert_eq!(BorderStyleType::Solid.to_pdf_name(), "S");
-        assert_eq!(BorderStyleType::Dashed.to_pdf_name(), "D");
-        assert_eq!(BorderStyleType::Beveled.to_pdf_name(), "B");
-        assert_eq!(BorderStyleType::Inset.to_pdf_name(), "I");
-        assert_eq!(BorderStyleType::Underline.to_pdf_name(), "U");
-    }
-
-    #[test]
-    fn test_border_style_type_roundtrip() {
-        let variants = vec![
-            BorderStyleType::Solid,
-            BorderStyleType::Dashed,
-            BorderStyleType::Beveled,
-            BorderStyleType::Inset,
-            BorderStyleType::Underline,
-        ];
-        for v in variants {
-            let name = v.to_pdf_name();
-            let back = BorderStyleType::from_pdf_name(name);
-            assert_eq!(v, back);
-        }
-    }
-
-    #[test]
-    fn test_border_style_type_default() {
-        let bst: BorderStyleType = Default::default();
-        assert_eq!(bst, BorderStyleType::Solid);
-    }
-
-    #[test]
-    fn test_appearance_characteristics_default() {
-        let ac = AppearanceCharacteristics::default();
-        assert!(ac.background_color.is_none());
-        assert!(ac.border_color.is_none());
-        assert!(ac.caption.is_none());
-        assert!(ac.rollover_caption.is_none());
-        assert!(ac.alternate_caption.is_none());
-        assert!(ac.rotation.is_none());
-    }
-
-    #[test]
-    fn test_appearance_characteristics_custom() {
-        let ac = AppearanceCharacteristics {
-            background_color: Some([1.0, 0.0, 0.0]),
-            border_color: Some([0.0, 0.0, 1.0]),
-            caption: Some("OK".to_string()),
-            rollover_caption: Some("Hover".to_string()),
-            alternate_caption: Some("Pressed".to_string()),
-            rotation: Some(90),
-        };
-        assert_eq!(ac.background_color.unwrap(), [1.0, 0.0, 0.0]);
-        assert_eq!(ac.border_color.unwrap(), [0.0, 0.0, 1.0]);
-        assert_eq!(ac.caption.as_deref(), Some("OK"));
-        assert_eq!(ac.rollover_caption.as_deref(), Some("Hover"));
-        assert_eq!(ac.alternate_caption.as_deref(), Some("Pressed"));
-        assert_eq!(ac.rotation.unwrap(), 90);
-    }
-
-    #[test]
-    fn test_parse_border_style_full() {
-        use std::collections::HashMap;
-        let mut dict = HashMap::new();
-        dict.insert("W".to_string(), Object::Real(2.0));
-        dict.insert("S".to_string(), Object::Name("D".to_string()));
-        dict.insert(
-            "D".to_string(),
-            Object::Array(vec![Object::Integer(3), Object::Integer(1)]),
-        );
-        let obj = Object::Dictionary(dict);
-        let bs = FormExtractor::parse_border_style(&obj).unwrap();
-        assert_eq!(bs.width, 2.0);
-        assert_eq!(bs.style, BorderStyleType::Dashed);
-        assert_eq!(bs.dash_array.unwrap(), vec![3, 1]);
-    }
-
-    #[test]
-    fn test_parse_border_style_integer_width() {
-        use std::collections::HashMap;
-        let mut dict = HashMap::new();
-        dict.insert("W".to_string(), Object::Integer(3));
-        let obj = Object::Dictionary(dict);
-        let bs = FormExtractor::parse_border_style(&obj).unwrap();
-        assert_eq!(bs.width, 3.0);
-        assert_eq!(bs.style, BorderStyleType::Solid);
-    }
-
-    #[test]
-    fn test_parse_border_style_defaults() {
-        use std::collections::HashMap;
-        let dict = HashMap::new();
-        let obj = Object::Dictionary(dict);
-        let bs = FormExtractor::parse_border_style(&obj).unwrap();
-        assert_eq!(bs.width, 1.0);
-        assert_eq!(bs.style, BorderStyleType::Solid);
-        assert!(bs.dash_array.is_none());
-    }
-
-    #[test]
-    fn test_parse_border_style_not_dict() {
-        let obj = Object::Integer(42);
-        let result = FormExtractor::parse_border_style(&obj);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_field_flags_read_only() {
-        assert_eq!(field_flags::READ_ONLY, 1);
-    }
-
-    #[test]
-    fn test_field_flags_required() {
-        assert_eq!(field_flags::REQUIRED, 2);
-    }
-
-    #[test]
-    fn test_field_flags_no_export() {
-        assert_eq!(field_flags::NO_EXPORT, 4);
-    }
-
-    #[test]
-    fn test_field_flags_combined() {
-        let flags = field_flags::READ_ONLY | field_flags::REQUIRED;
-        assert_eq!(flags, 3);
-        assert!(flags & field_flags::READ_ONLY != 0);
-        assert!(flags & field_flags::REQUIRED != 0);
-        assert!(flags & field_flags::NO_EXPORT == 0);
-    }
-
-    #[test]
-    fn test_field_flags_button_flags() {
-        assert_eq!(field_flags::PUSH_BUTTON, 1 << 16);
-        assert_eq!(field_flags::RADIO, 1 << 15);
-    }
-
-    #[test]
-    fn test_field_flags_text_flags() {
-        assert_eq!(field_flags::MULTILINE, 1 << 12);
-        assert_eq!(field_flags::PASSWORD, 1 << 13);
-        assert_eq!(field_flags::DO_NOT_SCROLL, 1 << 23);
-        assert_eq!(field_flags::COMB, 1 << 24);
-        assert_eq!(field_flags::RICH_TEXT, 1 << 25);
-    }
-
-    #[test]
-    fn test_field_flags_choice_flags() {
-        assert_eq!(field_flags::COMBO, 1 << 17);
-        assert_eq!(field_flags::EDIT, 1 << 18);
-        assert_eq!(field_flags::SORT, 1 << 19);
-        assert_eq!(field_flags::MULTI_SELECT, 1 << 21);
-        assert_eq!(field_flags::DO_NOT_SPELL_CHECK, 1 << 22);
-        assert_eq!(field_flags::COMMIT_ON_SEL_CHANGE, 1 << 26);
-    }
-
-    #[test]
-    fn test_decode_text_string_ascii() {
-        let bytes = b"Hello World";
-        let result = FormExtractor::decode_text_string(bytes);
-        assert_eq!(result, Some("Hello World".to_string()));
-    }
-
-    #[test]
-    fn test_decode_text_string_utf16be() {
-        let bytes = vec![0xFE, 0xFF, 0x00, 0x48, 0x00, 0x69];
-        let result = FormExtractor::decode_text_string(&bytes);
-        assert_eq!(result, Some("Hi".to_string()));
-    }
-
-    #[test]
-    fn test_decode_text_string_empty() {
-        let bytes = b"";
-        let result = FormExtractor::decode_text_string(bytes);
-        assert_eq!(result, Some("".to_string()));
-    }
-
-    #[test]
-    fn test_decode_text_string_utf16be_empty_after_bom() {
-        let bytes = vec![0xFE, 0xFF];
-        let result = FormExtractor::decode_text_string(&bytes);
-        assert_eq!(result, Some("".to_string()));
-    }
-
-    #[test]
-    fn test_form_field_clone() {
-        let field = FormField {
-            name: "test".to_string(),
-            field_type: FieldType::Text,
-            value: FieldValue::Text("val".to_string()),
-            tooltip: Some("tip".to_string()),
-            full_name: "test".to_string(),
-            bounds: Some([0.0, 0.0, 100.0, 20.0]),
-            object_ref: None,
-            flags: Some(1),
-            default_value: None,
-            max_length: Some(50),
-            alignment: Some(0),
-            default_appearance: None,
-            border_style: None,
-            appearance_chars: None,
-        };
-        let cloned = field.clone();
-        assert_eq!(cloned.name, "test");
-        assert_eq!(cloned.flags, Some(1));
-        assert_eq!(cloned.max_length, Some(50));
-    }
-
-    #[test]
-    fn test_form_field_debug() {
-        let field = FormField {
-            name: "f".to_string(),
-            field_type: FieldType::Signature,
-            value: FieldValue::None,
-            tooltip: None,
-            full_name: "f".to_string(),
-            bounds: None,
-            object_ref: None,
-            flags: None,
-            default_value: None,
-            max_length: None,
-            alignment: None,
-            default_appearance: None,
-            border_style: None,
-            appearance_chars: None,
-        };
-        let debug_str = format!("{:?}", field);
-        assert!(debug_str.contains("Signature"));
-    }
-
-    #[test]
-    fn test_parse_field_type_all_known() {
-        assert_eq!(FormExtractor::parse_field_type("Btn"), FieldType::Button);
-        assert_eq!(FormExtractor::parse_field_type("Tx"), FieldType::Text);
-        assert_eq!(FormExtractor::parse_field_type("Ch"), FieldType::Choice);
-        assert_eq!(FormExtractor::parse_field_type("Sig"), FieldType::Signature);
-    }
-
-    #[test]
-    fn test_parse_field_type_preserves_unknown_name() {
-        match FormExtractor::parse_field_type("FooBar") {
-            FieldType::Unknown(s) => assert_eq!(s, "FooBar"),
-            _ => panic!("Expected Unknown variant"),
-        }
-    }
-
-    #[test]
-    fn test_parse_field_value_utf16be_string() {
-        let bytes = vec![0xFE, 0xFF, 0x00, 0x41, 0x00, 0x42];
-        let obj = Object::String(bytes);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
-        assert!(matches!(value, FieldValue::Text(ref s) if s == "AB"));
-    }
-
-    #[test]
-    fn test_parse_field_value_real_returns_none() {
-        let obj = Object::Real(std::f64::consts::PI);
-        let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
-        assert!(matches!(value, FieldValue::None));
-    }
-}
+mod tests;

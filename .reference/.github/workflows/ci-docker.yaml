@@ -2,18 +2,23 @@ name: CI Docker
 
 on:
   push:
-    branches: [main, chore/alef-fixes]
-    paths: &docker-paths
+    branches: [main]
+    paths:
+      - "vendored/**"
       - "docker/**"
+      - ".dockerignore"
+      - "LICENSE"
+      - "THIRD_PARTY_LICENSES.md"
+      - "scripts/pdfium-runtime-checksums.sha256"
+      - "scripts/ci/actions/setup-onnx-runtime/checksums.sha256"
+      - "scripts/ci/actions/setup-onnx-runtime/verify-archive.sh"
+      - "scripts/ci/actions/setup-onnx-runtime/stage-runtime.sh"
       - "scripts/ci/docker/**"
+      - "scripts/ci/tessdata/**"
       - "scripts/test/test-docker-config-local.sh"
       - "crates/xberg/Cargo.toml"
       - "crates/xberg-cli/Cargo.toml"
       - ".github/workflows/ci-docker.yaml"
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
-    paths: *docker-paths
   workflow_dispatch:
 
 concurrency:
@@ -21,7 +26,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ORT_VERSION: "1.24.2"
+  ORT_VERSION: "1.32.0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 permissions:
@@ -30,7 +35,8 @@ permissions:
 jobs:
   docker:
     name: Docker (${{ matrix.variant }})
-    if: github.repository == 'xberg-io/xberg' && github.actor != 'dependabot[bot]' && github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.repository == 'xberg-io/xberg' && github.actor != 'dependabot[bot]' && github.event.pull_request.draft != true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -75,6 +81,18 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      # The image builder cannot derive this itself: `.dockerignore` excludes `**/.git/`, so
+      # build.rs falls back to `""` and every image at one crate version shares a cache key
+      # space (#1845). Asserted non-empty here because an empty `--build-arg` is indistinguishable
+      # from the bug it fixes.
+      - name: Resolve build id
+        id: build_id
+        run: |
+          set -euo pipefail
+          id=$(git rev-parse HEAD)
+          [ -n "$id" ] || { echo "::error::git rev-parse HEAD produced an empty build id"; exit 1; }
+          echo "value=$id" >> "$GITHUB_OUTPUT"
+
       - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
@@ -83,9 +101,18 @@ jobs:
           push: false
           load: true
           tags: xberg:${{ matrix.variant }}
-          build-args: ONNXRUNTIME_VERSION=${{ env.ORT_VERSION }}
+          build-args: |
+            ONNXRUNTIME_VERSION=${{ env.ORT_VERSION }}
+            XBERG_BUILD_ID=${{ steps.build_id.outputs.value }}
           cache-from: type=gha,scope=ci-docker-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.variant }}
+
+      # A Dockerfile lint cannot prove the shipped bytes: the final stage can drop the COPY,
+      # the build context can carry stale notices, and a copy can be truncated. Open every
+      # image here, before any test that is skipped for the cli variant, and compare both
+      # notices byte for byte with the repository. ~keep
+      - name: Verify image notices
+        run: python3 scripts/ci/docker/verify_image_notices.py --image xberg:${{ matrix.variant }}
 
       - name: Check image size
         if: matrix.variant != 'cli'
@@ -102,11 +129,21 @@ jobs:
         if: matrix.variant != 'cli'
         run: scripts/ci/docker/run-config-tests.sh "${{ matrix.variant }}"
 
+      # The images bind 0.0.0.0, so the server refuses to start without XBERG_API_TOKEN or
+      # XBERG_ALLOW_UNAUTHENTICATED, and the contract action starts the image with `docker run`
+      # and no way to pass either. A one-layer derived image carries the opt-out so schemathesis
+      # reaches the spec; authentication itself is covered by scripts/ci/docker/test_docker.py. ~keep
+      - name: Derive the contract-test image
+        if: matrix.variant != 'cli'
+        run: |
+          printf 'FROM xberg:%s\nENV XBERG_ALLOW_UNAUTHENTICATED=true\n' "${{ matrix.variant }}" \
+            | docker build --tag "xberg:${{ matrix.variant }}-contract" -
+
       - name: Run API contract tests with schemathesis
         if: matrix.variant != 'cli'
         uses: xberg-io/actions/run-api-contract-tests@v1
         with:
-          image: xberg:${{ matrix.variant }}
+          image: xberg:${{ matrix.variant }}-contract
           port: "8000"
           # `POST /cache/warm` eagerly DOWNLOADS models -- that is the endpoint's
           # entire purpose, and an empty `{}` body is explicitly valid (it warms
@@ -117,6 +154,34 @@ jobs:
           # it keeps the contract suite meaningful rather than raising the timeout
           # to something a cold model download might still exceed. ~keep
           extra-args: "--exclude-path /cache/warm"
+
+      # The tessdata_best twin, core only: the `best` stage is the same in both Dockerfiles, and
+      # on top of this job's cached layers it adds the model download and one more test_docker.py
+      # pass (about 10-15 minutes). Full adds only its longer suite here; the publish workflow
+      # still tests full-best before pushing it. ~keep
+      - name: Build best Docker image
+        if: matrix.variant == 'core'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile.${{ matrix.variant }}
+          target: best
+          push: false
+          load: true
+          tags: xberg:${{ matrix.variant }}-best
+          build-args: |
+            ONNXRUNTIME_VERSION=${{ env.ORT_VERSION }}
+            XBERG_BUILD_ID=${{ steps.build_id.outputs.value }}
+          cache-from: type=gha,scope=ci-docker-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.variant }}
+
+      - name: Verify best image notices
+        if: matrix.variant == 'core'
+        run: python3 scripts/ci/docker/verify_image_notices.py --image xberg:${{ matrix.variant }}-best
+
+      - name: Run best image tests
+        if: matrix.variant == 'core'
+        run: python3 scripts/ci/docker/test_docker.py --image xberg:${{ matrix.variant }}-best --variant ${{ matrix.variant }}-best --verbose
 
       - name: Run CLI tests
         if: matrix.variant == 'cli'

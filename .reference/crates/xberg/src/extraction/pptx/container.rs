@@ -68,14 +68,14 @@ impl PptxContainer<std::fs::File> {
     }
 }
 
-impl PptxContainer<Cursor<Vec<u8>>> {
+impl<'a> PptxContainer<Cursor<&'a [u8]>> {
     /// `limits` is the caller's configured `SecurityLimits` (see
     /// `PptxExtractionOptions::security_limits`), not hardcoded ceilings.
     ///
     /// See `PptxContainer::open` (the file-based constructor above) for why both
     /// `check_entry_count` and `ZipBombValidator::validate` run here.
-    pub(super) fn from_bytes(data: &[u8], limits: &SecurityLimits) -> Result<Self> {
-        let cursor = Cursor::new(data.to_vec());
+    pub(super) fn from_bytes(data: &'a [u8], limits: &SecurityLimits) -> Result<Self> {
+        let cursor = Cursor::new(data);
 
         let mut archive = match ZipArchive::new(cursor) {
             Ok(arc) => arc,
@@ -150,9 +150,11 @@ impl<R: Read + Seek> PptxContainer<R> {
         let mut slide_paths = Vec::new();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = file.name();
+                let name = file
+                    .name()
+                    .map_err(|error| XbergError::parsing(format!("Invalid ZIP entry name: {error}")))?;
                 if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
-                    slide_paths.push(name.to_string());
+                    slide_paths.push(name.into_owned());
                 }
             }
         }

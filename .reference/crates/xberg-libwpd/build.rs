@@ -18,6 +18,11 @@
 //! librevenge uses), and `vendor/boost-subset.tar.gz` supplies exactly that
 //! subset. All three archives are decompressed into `OUT_DIR` on every build.
 
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "build scripts report to cargo on stdout and stderr"
+)]
 // Host-side gate: this `cfg` mirrors the `[target.'cfg(...)'.build-dependencies]`
 // block in Cargo.toml, which Cargo resolves against the host, so the module only
 // exists where `cc`/`flate2`/`tar`/`sha2` are available. Whether we *do*
@@ -51,7 +56,7 @@ mod build_libwpd {
 
     /// vcpkg triplet used for Windows native deps across this workspace's CI
     /// (see `scripts/ci/install-system-deps/install-windows.ps1`, which installs
-    /// `libheif`/`zlib` the same way). Only used for zlib on Windows.
+    /// boost and zlib that way). Only used for zlib on Windows.
     const VCPKG_TRIPLET: &str = "x64-windows-static-md";
 
     /// The OS we are building *for*, per Cargo. See the module docs for why this
@@ -248,17 +253,17 @@ mod build_libwpd {
         fs::write(&path, patched).unwrap_or_else(|error| panic!("writing {path:?}: {error}"));
     }
 
-    pub fn build() {
-        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
-
+    /// Extract and patch the vendored librevenge/libwpd/boost archives into `out_dir`,
+    /// returning `(librevenge_root, libwpd_root, boost_root)`. ~keep
+    fn extract_sources(out_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let rev = extract(
-            &out_dir,
+            out_dir,
             "librevenge-0.0.6.tar.gz",
             Some(LIBREVENGE_SHA256),
             &format!("librevenge-{LIBREVENGE_VERSION}"),
         );
         let wpd = extract(
-            &out_dir,
+            out_dir,
             "libwpd-0.10.3.tar.gz",
             Some(LIBWPD_SHA256),
             &format!("libwpd-{LIBWPD_VERSION}"),
@@ -269,7 +274,13 @@ mod build_libwpd {
         // layout `bcp` produces, so the include root is the extracted `boost`
         // dir itself (headers live one level below it, at
         // `boost/boost/version.hpp`).
-        let boost = extract(&out_dir, "boost-subset.tar.gz", Some(BOOST_SUBSET_SHA256), "boost");
+        let boost = extract(out_dir, "boost-subset.tar.gz", Some(BOOST_SUBSET_SHA256), "boost");
+        (rev, wpd, boost)
+    }
+
+    pub fn build() {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+        let (rev, wpd, boost) = extract_sources(&out_dir);
 
         let mut build = cc::Build::new();
         build

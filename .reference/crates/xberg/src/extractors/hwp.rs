@@ -6,7 +6,8 @@
 use crate::Result;
 use crate::core::config::ExtractionConfig;
 use crate::core::diagnostics::push_warning;
-use crate::extraction::hwp::model::{CharShape, HwpDocument, SummaryInfo};
+use crate::extraction::hwp::error::HwpError;
+use crate::extraction::hwp::model::{CharShape, HwpDocument, HwpImage, Paragraph, SummaryInfo};
 use crate::plugins::{InternalDocumentExtractor, Plugin};
 use crate::types::ExtractedImage;
 use crate::types::document_structure::{AnnotationKind, TextAnnotation};
@@ -63,9 +64,12 @@ impl Plugin for HwpExtractor {
     }
 }
 
-fn extract_hwp_content(content: &[u8]) -> Result<HwpDocument> {
-    crate::extraction::hwp::extract_hwp_document(content)
-        .map_err(|e| crate::XbergError::parsing(format!("Failed to read HWP file: {e}")))
+fn extract_hwp_content(content: &[u8], config: &ExtractionConfig) -> Result<HwpDocument> {
+    let limits = config.security_limits.clone().unwrap_or_default();
+    crate::extraction::hwp::extract_hwp_document(content, &limits).map_err(|e| match e {
+        HwpError::Security(security) => crate::XbergError::from(security),
+        e => crate::XbergError::parsing(format!("Failed to read HWP file: {e}")),
+    })
 }
 
 /// The LaTeX of a paragraph that holds one equation and nothing else.
@@ -82,7 +86,7 @@ fn standalone_equation(text: &str) -> Option<&str> {
 }
 
 /// Build an `InternalDocument` from HWP structured model.
-fn build_hwp_internal_document(hwp_doc: &HwpDocument) -> InternalDocument {
+pub(crate) fn build_hwp_internal_document(hwp_doc: &HwpDocument) -> InternalDocument {
     let mut builder = InternalDocumentBuilder::new("hwp");
 
     if let Some(metadata) = build_metadata(hwp_doc.summary_info.as_ref()) {
@@ -90,53 +94,68 @@ fn build_hwp_internal_document(hwp_doc: &HwpDocument) -> InternalDocument {
     }
 
     for section in &hwp_doc.sections {
-        for para in &section.paragraphs {
-            if let Some(ref t) = para.text
-                && !t.content.is_empty()
-            {
-                // The parser converts an equation record to LaTeX and splices it
-                // into this text between `$` delimiters. A paragraph that holds
-                // nothing else is an equation object, so it becomes a formula.
-                // Math mixed with prose stays in the sentence: `char_shape_runs`
-                // are byte offsets into this string, so lifting a span out would
-                // move every annotation after it.
-                if let Some(latex) = standalone_equation(&t.content) {
-                    builder.push_formula(latex, None, None);
-                    continue;
-                }
-                // Math mixed with prose stays in the sentence, because
-                // `char_shape_runs` are byte offsets into this string and
-                // lifting a span out would move every annotation after it. The
-                // equation is still one of the document's formulas, so it is
-                // recorded in the side channel, which leaves the text alone.
-                for latex in &para.equations {
-                    builder.record_formula(latex, None);
-                }
-                let annotations = apply_char_shapes(&t.content, &para.char_shape_runs, &hwp_doc.char_shapes);
-                if para.outline_level > 0 {
-                    let idx = builder.push_heading(para.outline_level, &t.content, None, None);
-                    if !annotations.is_empty() {
-                        builder.set_annotations(idx, annotations);
-                    }
-                } else {
-                    builder.push_paragraph(&t.content, annotations, None, None);
-                }
-            }
-        }
-
-        // #105/#236 — tables were previously not read from the parsed model at all.
-        for table in &section.tables {
-            if !table.rows.is_empty() {
+        // Tables are recorded in reading order, each after the paragraph that anchors it
+        // (#105/#236 read them from the model; they used to follow the whole section).
+        // `Section::tables` is ordered by `paragraphs_before` (see its invariant), so only
+        // the next table needs checking before each paragraph.
+        let mut tables = section.tables.iter().filter(|table| !table.rows.is_empty()).peekable();
+        for (index, para) in section.paragraphs.iter().enumerate() {
+            while let Some(table) = tables.next_if(|table| table.paragraphs_before <= index) {
                 builder.push_table_from_cells(&table.rows, None, None);
             }
+            push_hwp_paragraph(&mut builder, para, &hwp_doc.char_shapes);
+        }
+        for table in tables {
+            builder.push_table_from_cells(&table.rows, None, None);
         }
     }
 
-    for (idx, image) in hwp_doc.images.iter().enumerate() {
-        let format = match infer::get(&image.data) {
-            Some(info) => Cow::Owned(info.mime_type().to_string()),
-            None => Cow::Borrowed("application/octet-stream"),
-        };
+    push_hwp_images(&mut builder, &hwp_doc.images);
+
+    builder.build()
+}
+
+/// Push one paragraph's formula, heading, or prose content (with its annotations) into
+/// `builder`. A paragraph with no text, or empty text, contributes nothing.
+fn push_hwp_paragraph(builder: &mut InternalDocumentBuilder, para: &Paragraph, char_shapes: &[CharShape]) {
+    let Some(ref t) = para.text else {
+        return;
+    };
+    if t.content.is_empty() {
+        return;
+    }
+
+    // The parser converts an equation record to LaTeX and splices it into this text
+    // between `$` delimiters. A paragraph that holds nothing else is an equation
+    // object, so it becomes a formula. Math mixed with prose stays in the sentence:
+    // `char_shape_runs` are byte offsets into this string, so lifting a span out
+    // would move every annotation after it.
+    if let Some(latex) = standalone_equation(&t.content) {
+        builder.push_formula(latex, None, None);
+        return;
+    }
+    // Math mixed with prose stays in the sentence, because `char_shape_runs` are
+    // byte offsets into this string and lifting a span out would move every
+    // annotation after it. The equation is still one of the document's formulas, so
+    // it is recorded in the side channel, which leaves the text alone.
+    for latex in &para.equations {
+        builder.record_formula(latex, None);
+    }
+    let annotations = apply_char_shapes(&t.content, &para.char_shape_runs, char_shapes);
+    if para.outline_level > 0 {
+        let idx = builder.push_heading(para.outline_level, &t.content, None, None);
+        if !annotations.is_empty() {
+            builder.set_annotations(idx, annotations);
+        }
+    } else {
+        builder.push_paragraph(&t.content, annotations, None, None);
+    }
+}
+
+/// Push every parsed HWP image into `builder` as an `ExtractedImage`.
+fn push_hwp_images(builder: &mut InternalDocumentBuilder, images: &[HwpImage]) {
+    for (idx, image) in images.iter().enumerate() {
+        let format = crate::extraction::image_format::detect_image_format(&image.data);
 
         let extracted = ExtractedImage {
             data: Bytes::from(image.data.clone()),
@@ -157,12 +176,9 @@ fn build_hwp_internal_document(hwp_doc: &HwpDocument) -> InternalDocument {
             cluster_id: None,
             caption: None,
             qr_codes: None,
-            data_base64: None,
         };
         builder.push_image(None, extracted, None, None);
     }
-
-    builder.build()
 }
 
 /// Maps the parsed `SummaryInformation` stream to the common `Metadata` DTO (#105).
@@ -244,6 +260,28 @@ fn apply_char_shapes(text: &str, runs: &[(u32, u16)], char_shapes: &[CharShape])
     annotations
 }
 
+fn extract_hwp_sync(content: &[u8], mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+    let hwp_doc = extract_hwp_content(content, config)?;
+    if hwp_doc.sections.is_empty() {
+        return Err(crate::XbergError::parsing(
+            "no BodyText sections found in HWP document".to_string(),
+        ));
+    }
+    let mut doc = build_hwp_internal_document(&hwp_doc);
+    if doc.elements.is_empty() {
+        return Err(crate::XbergError::parsing(
+            "no BodyText sections found in HWP document".to_string(),
+        ));
+    }
+    doc.mime_type = mime_type.to_string();
+    // #236 — name what parsing could not recover instead of returning `Ok` with
+    // no indication that some body-text content was abandoned.
+    for warning in &hwp_doc.warnings {
+        push_warning(&mut doc.processing_warnings, HWP_WARNING_SOURCE, warning.clone());
+    }
+    Ok(doc)
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl InternalDocumentExtractor for HwpExtractor {
@@ -251,27 +289,28 @@ impl InternalDocumentExtractor for HwpExtractor {
         &self,
         content: &[u8],
         mime_type: &str,
-        _config: &ExtractionConfig,
+        config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        let hwp_doc = extract_hwp_content(content)?;
-        if hwp_doc.sections.is_empty() {
-            return Err(crate::XbergError::parsing(
-                "no BodyText sections found in HWP document".to_string(),
-            ));
-        }
-        let mut doc = build_hwp_internal_document(&hwp_doc);
-        if doc.elements.is_empty() {
-            return Err(crate::XbergError::parsing(
-                "no BodyText sections found in HWP document".to_string(),
-            ));
-        }
-        doc.mime_type = mime_type.to_string();
-        // #236 — name what parsing could not recover instead of returning `Ok` with
-        // no indication that some body-text content was abandoned.
-        for warning in &hwp_doc.warnings {
-            push_warning(&mut doc.processing_warnings, HWP_WARNING_SOURCE, warning.clone());
-        }
-        Ok(doc)
+        crate::core::io::extract_bytes_offloaded(content, mime_type, config, extract_hwp_sync).await
+    }
+
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_shared_offloaded(content, mime_type, config, extract_hwp_sync).await
+    }
+
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    async fn extract_path(
+        &self,
+        path: &std::path::Path,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_path_blocking(path, mime_type, config, extract_hwp_sync).await
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -334,6 +373,7 @@ mod tests {
                     vec!["Name".to_string(), "Age".to_string()],
                     vec!["Alice".to_string(), "30".to_string()],
                 ],
+                paragraphs_before: 0,
             }],
         };
         let hwp_doc = HwpDocument {
@@ -351,6 +391,140 @@ mod tests {
                 vec!["Alice".to_string(), "30".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn should_place_each_table_after_the_paragraph_that_anchors_it() {
+        let paragraph = |text: &str| Paragraph {
+            text: Some(crate::extraction::hwp::model::ParaText {
+                content: text.to_string(),
+            }),
+            ..Paragraph::default()
+        };
+        let table = |cell: &str, paragraphs_before: usize| HwpTable {
+            rows: vec![
+                vec![cell.to_string(), "x".to_string()],
+                vec!["y".to_string(), "z".to_string()],
+            ],
+            paragraphs_before,
+        };
+        let section = Section {
+            paragraphs: vec![paragraph("Title"), paragraph("Body"), paragraph("Closing")],
+            tables: vec![table("first", 0), table("second", 2), table("last", 3)],
+        };
+        let hwp_doc = HwpDocument {
+            sections: vec![section],
+            ..HwpDocument::default()
+        };
+
+        let internal_doc = build_hwp_internal_document(&hwp_doc);
+
+        let order: Vec<String> = internal_doc
+            .elements
+            .iter()
+            .map(|element| match element.kind {
+                crate::types::internal::ElementKind::Table { table_index } => {
+                    format!("table:{}", internal_doc.tables[table_index as usize].cells[0][0])
+                }
+                _ => element.text.clone(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec!["table:first", "Title", "Body", "table:second", "Closing", "table:last"]
+        );
+    }
+
+    /// The reading order of an internal document: paragraph text, and `table:<first cell>`
+    /// for each table.
+    fn reading_order(internal_doc: &InternalDocument) -> Vec<String> {
+        internal_doc
+            .elements
+            .iter()
+            .map(|element| match element.kind {
+                crate::types::internal::ElementKind::Table { table_index } => {
+                    format!("table:{}", internal_doc.tables[table_index as usize].cells[0][0])
+                }
+                _ => element.text.clone(),
+            })
+            .collect()
+    }
+
+    fn text_paragraph(text: &str) -> Paragraph {
+        Paragraph {
+            text: Some(crate::extraction::hwp::model::ParaText {
+                content: text.to_string(),
+            }),
+            ..Paragraph::default()
+        }
+    }
+
+    fn two_by_two(cell: &str, paragraphs_before: usize) -> HwpTable {
+        HwpTable {
+            rows: vec![
+                vec![cell.to_string(), "x".to_string()],
+                vec!["y".to_string(), "z".to_string()],
+            ],
+            paragraphs_before,
+        }
+    }
+
+    #[test]
+    fn should_keep_source_order_for_tables_anchored_in_one_paragraph() {
+        let section = Section {
+            paragraphs: vec![text_paragraph("Intro"), text_paragraph("Outro")],
+            tables: vec![two_by_two("first", 1), two_by_two("second", 1)],
+        };
+        let hwp_doc = HwpDocument {
+            sections: vec![section],
+            ..HwpDocument::default()
+        };
+
+        let order = reading_order(&build_hwp_internal_document(&hwp_doc));
+
+        assert_eq!(order, vec!["Intro", "table:first", "table:second", "Outro"]);
+    }
+
+    #[test]
+    fn should_place_a_table_without_a_recorded_position_after_all_paragraphs() {
+        // A model serialized before `paragraphs_before` existed has no such field.
+        let legacy: HwpTable = serde_json::from_str(r#"{"rows": [["old", "x"], ["y", "z"]]}"#).unwrap();
+        assert_eq!(legacy.paragraphs_before, usize::MAX);
+        assert_eq!(HwpTable::default().paragraphs_before, usize::MAX);
+
+        let section = Section {
+            paragraphs: vec![text_paragraph("Title"), text_paragraph("Body")],
+            tables: vec![legacy],
+        };
+        let hwp_doc = HwpDocument {
+            sections: vec![section],
+            ..HwpDocument::default()
+        };
+
+        let order = reading_order(&build_hwp_internal_document(&hwp_doc));
+
+        assert_eq!(order, vec!["Title", "Body", "table:old"]);
+    }
+
+    #[test]
+    fn should_skip_a_table_without_rows() {
+        let empty = HwpTable {
+            rows: Vec::new(),
+            paragraphs_before: 1,
+        };
+        let section = Section {
+            paragraphs: vec![text_paragraph("Only")],
+            tables: vec![empty, two_by_two("kept", 1)],
+        };
+        let hwp_doc = HwpDocument {
+            sections: vec![section],
+            ..HwpDocument::default()
+        };
+
+        let internal_doc = build_hwp_internal_document(&hwp_doc);
+
+        assert_eq!(internal_doc.tables.len(), 1);
+        assert_eq!(reading_order(&internal_doc), vec!["Only", "table:kept"]);
     }
 
     #[tokio::test]
@@ -374,6 +548,27 @@ mod tests {
 
         let text: String = result.elements.iter().map(|element| element.text.as_str()).collect();
         assert!(!text.trim().is_empty(), "expected non-empty extracted text");
+    }
+
+    #[test]
+    fn should_name_image_formats_with_the_shared_helper() {
+        let image = |name: &str, data: &[u8]| HwpImage {
+            name: name.to_string(),
+            data: data.to_vec(),
+        };
+        let images = [
+            image("BinData/BIN0001.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+            image("BinData/BIN0002.jpg", b"\xff\xd8\xff\xe0\0\x10JFIF\0"),
+            image("BinData/BIN0003.bmp", b"BM\x96j\0\0\0\0\0\0\x36\0\0\0"),
+            image("BinData/BIN0004.WMF", b"\xd7\xcd\xc6\x9a\0\0"),
+            image("BinData/BIN0005.tif", b"II\x2A\0\x08\0"),
+            image("BinData/BIN0006.exe", b"MZ\x90\0"),
+        ];
+        let mut builder = InternalDocumentBuilder::new("hwp");
+        push_hwp_images(&mut builder, &images);
+        let doc = builder.build();
+        let formats: Vec<&str> = doc.images.iter().map(|image| image.format.as_ref()).collect();
+        assert_eq!(formats, ["png", "jpeg", "bmp", "wmf", "tiff", "unknown"]);
     }
 
     #[test]
@@ -472,7 +667,7 @@ mod tests {
             crate::types::internal::ElementKind::Image { image_index } => {
                 let i = &internal_doc.images[image_index as usize];
                 assert_eq!(i.source_path.as_deref(), Some("image1.png"));
-                assert_eq!(i.format, Cow::Borrowed("image/png"));
+                assert_eq!(i.format, Cow::Borrowed("png"));
             }
             _ => panic!("Expected Image"),
         }

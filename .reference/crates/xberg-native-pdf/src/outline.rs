@@ -3,9 +3,57 @@
 //! Provides access to the PDF document outline, also known as bookmarks,
 //! which allow users to navigate a PDF document.
 
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, ResolvedObject};
 use crate::error::{Error, Result};
-use crate::object::Object;
+use crate::object::{Object, ObjectRef};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// Maximum outline nesting followed; deeper children are dropped.
+const OUTLINE_MAX_DEPTH: usize = 64;
+
+/// Maximum outline items visited in one walk, however the /First and /Next
+/// links are wired.
+const OUTLINE_MAX_ITEMS: usize = 100_000;
+
+/// Maximum name-tree nodes visited in one lookup or collection; a wide
+/// malformed tree cannot force unbounded work either.
+pub(crate) const NAME_TREE_MAX_NODES: usize = 500;
+
+/// Visit budget for a name-tree walk: each indirect node is entered at most
+/// once and the total node count is capped. ~keep
+#[derive(Default)]
+pub(crate) struct NameTreeBudget {
+    visited: HashSet<ObjectRef>,
+    nodes: usize,
+}
+
+impl NameTreeBudget {
+    pub(crate) fn admit(&mut self, node: &Object) -> bool {
+        if self.nodes >= NAME_TREE_MAX_NODES {
+            return false;
+        }
+        if let Object::Reference(r) = node
+            && !self.visited.insert(*r)
+        {
+            return false;
+        }
+        self.nodes += 1;
+        true
+    }
+}
+
+/// Visit budget for an outline walk: each item is entered at most once.
+#[derive(Default)]
+struct OutlineWalk {
+    visited: HashSet<ObjectRef>,
+}
+
+impl OutlineWalk {
+    fn admit(&mut self, item: ObjectRef) -> bool {
+        self.visited.len() < OUTLINE_MAX_ITEMS && self.visited.insert(item)
+    }
+}
 
 /// A single outline item (bookmark) in the document hierarchy.
 #[derive(Debug, Clone)]
@@ -57,7 +105,7 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn get_outline(&self) -> Result<Option<Vec<OutlineItem>>> {
-        let catalog = self.catalog()?;
+        let catalog = self.catalog_shared()?;
 
         let outlines_ref = match catalog.as_dict() {
             Some(dict) => match dict.get("Outlines") {
@@ -67,7 +115,7 @@ impl PdfDocument {
             None => return Ok(None),
         };
 
-        let outlines_dict = self.load_object(outlines_ref)?;
+        let outlines_dict = self.load_object_shared(outlines_ref)?;
 
         let first_ref = match outlines_dict.as_dict() {
             Some(dict) => match dict.get("First") {
@@ -78,14 +126,18 @@ impl PdfDocument {
         };
 
         let mut items = Vec::new();
+        let mut walk = OutlineWalk::default();
         let mut current_ref = Some(first_ref);
 
         while let Some(item_ref) = current_ref {
-            if let Ok(item) = self.parse_outline_item(item_ref) {
+            if !walk.admit(item_ref) {
+                break;
+            }
+            if let Ok(item) = self.parse_outline_item(item_ref, 0, &mut walk) {
                 items.push(item);
             }
 
-            let item_obj = self.load_object(item_ref)?;
+            let item_obj = self.load_object_shared(item_ref)?;
             current_ref = match item_obj.as_dict() {
                 Some(dict) => match dict.get("Next") {
                     Some(Object::Reference(obj_ref)) => Some(*obj_ref),
@@ -99,8 +151,8 @@ impl PdfDocument {
     }
 
     /// Parse a single outline item and its children recursively.
-    fn parse_outline_item(&self, item_ref: crate::object::ObjectRef) -> Result<OutlineItem> {
-        let item_obj = self.load_object(item_ref)?;
+    fn parse_outline_item(&self, item_ref: ObjectRef, depth: usize, walk: &mut OutlineWalk) -> Result<OutlineItem> {
+        let item_obj = self.load_object_shared(item_ref)?;
 
         // Extract title. `/Title` is a PDF text string (ISO 32000-1
         // §7.9.2.2): UTF-16BE/LE prefixed with a BOM, or PDFDocEncoding
@@ -111,9 +163,9 @@ impl PdfDocument {
         let title = match item_obj.as_dict().and_then(|dict| dict.get("Title")) {
             Some(Object::String(s)) => crate::optional_content::decode_pdf_text_string(s),
             Some(Object::Reference(r)) => self
-                .load_object(*r)
+                .load_object_shared(*r)
                 .ok()
-                .as_ref()
+                .as_deref()
                 .and_then(Object::as_string)
                 .map(crate::optional_content::decode_pdf_text_string)
                 .unwrap_or_else(|| "(No Title)".to_string()),
@@ -123,17 +175,21 @@ impl PdfDocument {
         let dest = self.parse_outline_destination(&item_obj)?;
 
         let mut children = Vec::new();
-        if let Some(dict) = item_obj.as_dict()
+        if depth < OUTLINE_MAX_DEPTH
+            && let Some(dict) = item_obj.as_dict()
             && let Some(Object::Reference(first_child_ref)) = dict.get("First")
         {
             let mut child_ref = Some(*first_child_ref);
 
             while let Some(c_ref) = child_ref {
-                if let Ok(child) = self.parse_outline_item(c_ref) {
+                if !walk.admit(c_ref) {
+                    break;
+                }
+                if let Ok(child) = self.parse_outline_item(c_ref, depth + 1, walk) {
                     children.push(child);
                 }
 
-                let child_obj = self.load_object(c_ref)?;
+                let child_obj = self.load_object_shared(c_ref)?;
                 child_ref = match child_obj.as_dict() {
                     Some(dict) => match dict.get("Next") {
                         Some(Object::Reference(obj_ref)) => Some(*obj_ref),
@@ -162,7 +218,7 @@ impl PdfDocument {
 
         let obj;
         if let Some(Object::Reference(obj_ref)) = action {
-            obj = self.load_object(*obj_ref)?;
+            obj = self.load_object_shared(*obj_ref)?;
             action = Some(&obj);
         }
 
@@ -210,11 +266,11 @@ impl PdfDocument {
     /// re-encode mangles the key (e.g. the `FE FF` BOM becomes two
     /// U+FFFD replacement characters) and the lookup can never match. ~keep
     fn resolve_named_destination_bytes(&self, name: &[u8]) -> Result<Option<usize>> {
-        let catalog = self.catalog()?;
+        let catalog = self.catalog_shared()?;
         let Some(cat) = catalog.as_dict() else {
             return Ok(None);
         };
-        let resolve = |r: crate::object::ObjectRef| self.load_object(r).ok();
+        let resolve = |r: crate::object::ObjectRef| self.load_object_shared(r).ok();
         let Some(dest) = lookup_named_dest(cat, name, &resolve, 0) else {
             return Ok(None);
         };
@@ -259,7 +315,7 @@ impl PdfDocument {
             },
 
             Object::Reference(dest_ref) => {
-                let resolved = self.load_object(*dest_ref)?;
+                let resolved = self.load_object_shared(*dest_ref)?;
                 self.resolve_destination(&resolved)
             }
 
@@ -282,26 +338,29 @@ impl PdfDocument {
 /// unbounded recursion (foundation §6.3 untrusted-input limits).
 const NAME_TREE_MAX_DEPTH: u8 = 32;
 
-/// Follow one level of indirection. Pure given `resolve`.
-fn deref_obj(o: &Object, resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>) -> Option<Object> {
+/// Loads the object behind a reference, shared with the document's cache.
+type Resolve<'r> = dyn Fn(crate::object::ObjectRef) -> Option<Arc<Object>> + 'r;
+
+/// Follow one level of indirection without copying. Pure given `resolve`.
+fn deref_obj<'a>(o: &'a Object, resolve: &Resolve<'_>) -> Option<ResolvedObject<'a>> {
     match o {
-        Object::Reference(r) => resolve(*r),
-        other => Some(other.clone()),
+        Object::Reference(r) => resolve(*r).map(ResolvedObject::Shared),
+        other => Some(ResolvedObject::Direct(other)),
     }
 }
 
 /// A name-tree / `/Dests` value is either the destination **array**
 /// directly, or a dictionary with a `/D` entry holding it
 /// (ISO 32000-1 §12.3.2.3). Normalise to the array object.
-fn normalize_dest_value(v: &Object, resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>) -> Option<Object> {
+fn normalize_dest_value(v: &Object, resolve: &Resolve<'_>) -> Option<Object> {
     let v = deref_obj(v, resolve)?;
     if let Some(d) = v.as_dict()
         && let Some(inner) = d.get("D")
     {
-        return deref_obj(inner, resolve);
+        return deref_obj(inner, resolve).map(|found| (*found).clone());
     }
     if v.as_array().is_some() {
-        return Some(v);
+        return Some((*v).clone());
     }
     None
 }
@@ -311,8 +370,9 @@ fn normalize_dest_value(v: &Object, resolve: &dyn Fn(crate::object::ObjectRef) -
 fn walk_name_tree(
     node: &Object,
     target: &[u8],
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Resolve<'_>,
     depth: u8,
+    budget: &mut NameTreeBudget,
 ) -> Option<Object> {
     if depth > NAME_TREE_MAX_DEPTH {
         return None;
@@ -345,26 +405,39 @@ fn walk_name_tree(
         .filter(|k| k.as_array().is_some())
     {
         for kid in kids.as_array().expect("checked array above") {
+            if !budget.admit(kid) {
+                continue;
+            }
             let Some(kid_node) = deref_obj(kid, resolve) else {
                 continue;
             };
-            let in_range = match kid_node.as_dict().and_then(|d| d.get("Limits")) {
-                Some(lim) => match deref_obj(lim, resolve).as_ref().and_then(Object::as_array) {
-                    Some(l) if l.len() == 2 => match (l[0].as_string(), l[1].as_string()) {
-                        (Some(lo), Some(hi)) => lo <= target && target <= hi,
-                        // Malformed Limits → search the kid anyway (robust). ~keep
-                        _ => true,
-                    },
-                    _ => true,
-                },
-                None => true,
-            };
-            if in_range && let Some(found) = walk_name_tree(&kid_node, target, resolve, depth + 1) {
+            if kid_limits_admit(&kid_node, target, resolve)
+                && let Some(found) = walk_name_tree(&kid_node, target, resolve, depth + 1, budget)
+            {
                 return Some(found);
             }
         }
     }
     None
+}
+
+/// Whether `target` can lie under this name-tree kid, per its `/Limits`
+/// entry. A missing, unresolvable or malformed `/Limits` admits the kid, so
+/// the search stays robust against damaged trees. ~keep
+fn kid_limits_admit(kid_node: &Object, target: &[u8], resolve: &Resolve<'_>) -> bool {
+    let Some(lim) = kid_node.as_dict().and_then(|d| d.get("Limits")) else {
+        return true;
+    };
+    let Some(limits) = deref_obj(lim, resolve) else {
+        return true;
+    };
+    match limits.as_array() {
+        Some(l) if l.len() == 2 => match (l[0].as_string(), l[1].as_string()) {
+            (Some(lo), Some(hi)) => lo <= target && target <= hi,
+            _ => true,
+        },
+        _ => true,
+    }
 }
 
 /// Resolve `target` to its destination object via the catalog
@@ -374,7 +447,7 @@ fn walk_name_tree(
 fn lookup_named_dest(
     catalog: &std::collections::HashMap<String, Object>,
     target: &[u8],
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Resolve<'_>,
     depth: u8,
 ) -> Option<Object> {
     if let Some(dests) = catalog.get("Dests").and_then(|d| deref_obj(d, resolve))
@@ -389,7 +462,7 @@ fn lookup_named_dest(
     }
     let names = catalog.get("Names").and_then(|n| deref_obj(n, resolve))?;
     let root = names.as_dict()?.get("Dests").and_then(|d| deref_obj(d, resolve))?;
-    walk_name_tree(&root, target, resolve, depth)
+    walk_name_tree(&root, target, resolve, depth, &mut NameTreeBudget::default())
 }
 
 #[cfg(test)]
@@ -406,7 +479,7 @@ mod tests {
             Object::Name("Fit".to_string()),
         ])
     }
-    fn no_resolve() -> impl Fn(crate::object::ObjectRef) -> Option<Object> {
+    fn no_resolve() -> impl Fn(crate::object::ObjectRef) -> Option<Arc<Object>> {
         |_r| None
     }
 
@@ -439,6 +512,63 @@ mod tests {
 
         assert_eq!(parent.children.len(), 1);
         assert_eq!(parent.children[0].title, "Section 1.1");
+    }
+
+    #[test]
+    fn name_tree_repeated_kid_is_not_resolved_again() {
+        let node = crate::object::ObjectRef::new(7, 0);
+        let mut dict = HashMap::new();
+        dict.insert("Kids".to_string(), Object::Array(vec![Object::Reference(node); 1_000]));
+        let root = Object::Dictionary(dict);
+        let resolved = std::cell::Cell::new(0usize);
+        let resolve = |r: crate::object::ObjectRef| {
+            resolved.set(resolved.get() + 1);
+            (r == node).then(|| Arc::new(root.clone()))
+        };
+        let found = walk_name_tree(
+            &Object::Reference(node),
+            b"x",
+            &resolve,
+            0,
+            &mut NameTreeBudget::default(),
+        );
+        assert!(found.is_none());
+        assert!(resolved.get() <= 4, "resolved {} times", resolved.get());
+    }
+
+    #[test]
+    fn name_tree_range_rejected_repeated_kid_is_not_resolved_again() {
+        let node = crate::object::ObjectRef::new(7, 0);
+        let root_ref = crate::object::ObjectRef::new(1, 0);
+        let mut kid = HashMap::new();
+        kid.insert(
+            "Limits".to_string(),
+            Object::Array(vec![Object::String(b"a".to_vec()), Object::String(b"b".to_vec())]),
+        );
+        let kid = Object::Dictionary(kid);
+        let mut root = HashMap::new();
+        root.insert("Kids".to_string(), Object::Array(vec![Object::Reference(node); 1_000]));
+        let root = Object::Dictionary(root);
+        let resolved = std::cell::Cell::new(0usize);
+        let resolve = |r: crate::object::ObjectRef| {
+            resolved.set(resolved.get() + 1);
+            if r == node {
+                Some(Arc::new(kid.clone()))
+            } else if r == root_ref {
+                Some(Arc::new(root.clone()))
+            } else {
+                None
+            }
+        };
+        let found = walk_name_tree(
+            &Object::Reference(root_ref),
+            b"x",
+            &resolve,
+            0,
+            &mut NameTreeBudget::default(),
+        );
+        assert!(found.is_none());
+        assert!(resolved.get() <= 3, "resolved {} times", resolved.get());
     }
 
     /// Catalog `/Dests` dict, value is the destination array directly.
@@ -508,8 +638,8 @@ mod tests {
             ),
         ]));
         let resolve = move |rf: ObjectRef| match rf.id {
-            100 => Some(leaf_l.clone()),
-            101 => Some(leaf_r.clone()),
+            100 => Some(Arc::new(leaf_l.clone())),
+            101 => Some(Arc::new(leaf_r.clone())),
             _ => None,
         };
         let root = Object::Dictionary(HashMap::from([(
@@ -545,10 +675,10 @@ mod tests {
         use crate::object::ObjectRef;
         let resolve = |rf: ObjectRef| {
             if rf.id == 200 {
-                Some(Object::Dictionary(HashMap::from([(
+                Some(Arc::new(Object::Dictionary(HashMap::from([(
                     "Kids".to_string(),
                     Object::Array(vec![Object::Reference(ObjectRef::new(200, 0))]),
-                )])))
+                )]))))
             } else {
                 None
             }

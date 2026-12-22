@@ -1,76 +1,27 @@
 //! Shared utilities for resolving and verifying model artifacts from Hugging Face Hub.
 
-// Every `Duration` use in this file (the two timeout constants and `model_download_timeout`)
-// sits behind the model-download feature set, so a default build has none and the bare import
-// warns as unused. Gate the import with the superset of those gates -- the `test` arm is
-// included because `DEFAULT_MODEL_DOWNLOAD_TIMEOUT` and `model_download_timeout` carry it for
-// the always-compiled `download_deadline_tests` watchdog.
-#[cfg(any(
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "candle-paddleocr-vl",
-            paddle_ocr,
-            auto_rotate,
-            layout_detection,
-            feature = "transcription",
-            feature = "chunking-tokenizers",
-            feature = "onnx-runtime",
-            feature = "ner-onnx",
-            feature = "static-embeddings"
-        )
-    ),
-    test
-))]
+/// Hub repository that holds the PaddleOCR, table-structure and orientation models.
+///
+/// Every reader and downloader of that repository takes its coordinates from here, so a cache that
+/// one of them fills is the cache that the others read. ~keep
+#[cfg(any(paddle_ocr, layout_detection, all(auto_rotate, any(feature = "ocr", sceptre_ocr))))]
+pub(crate) const PADDLE_MODELS_REPO_ID: &str = "xberg-io/paddleocr-onnx-models";
+
+/// The one immutable revision of [`PADDLE_MODELS_REPO_ID`]. It is the newest revision, because the
+/// PP-OCRv6 recognition checksums in the PaddleOCR manifest belong to it; every other file is
+/// identical between it and the older pin. ~keep
+#[cfg(any(paddle_ocr, layout_detection, all(auto_rotate, any(feature = "ocr", sceptre_ocr))))]
+pub(crate) const PADDLE_MODELS_REVISION: &str = "bc5ec866cf0e798e667808dfa51b0ba8ad0dafc8";
+
 use std::time::Duration;
 
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 use sha2::{Digest, Sha256};
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
-use std::io::{BufReader, Read};
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
+use std::io::Read;
+#[cfg(model_download)]
 use std::path::Path;
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 use std::path::PathBuf;
 
 /// Default wall-clock ceiling for a single model-file download. This is a *total* deadline covering
@@ -79,82 +30,23 @@ use std::path::PathBuf;
 /// on a dead/blackholed network comes instead from the bounded `connect_timeout` and lowered retry
 /// count on the client built by [`hf_client_builder`], not from shortening this deadline (which would
 /// break legitimate slow downloads).
-///
-/// Gate mirrors [`model_download_timeout`], its only reader: the model-download feature set, plus
-/// `test` for the always-compiled `download_deadline_tests` watchdog below.
-#[cfg(any(
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "candle-paddleocr-vl",
-            paddle_ocr,
-            auto_rotate,
-            layout_detection,
-            feature = "transcription",
-            feature = "chunking-tokenizers",
-            feature = "onnx-runtime",
-            feature = "ner-onnx",
-            feature = "static-embeddings"
-        )
-    ),
-    test
-))]
 const DEFAULT_MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 static QUARANTINE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Per-connect ceiling for HuggingFace requests. On a host that advertises an IPv6 default route but
 /// blackholes IPv6 (common corporate config), a connect to an AAAA address otherwise parks in TCP
 /// `SYN_SENT` until the OS SYN timeout (~75 s) with no happy-eyeballs/IPv4 race — see #1249. Bounding
 /// the connect lets hf-hub's retry fail over quickly instead of burning the total deadline.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "candle-paddleocr-vl",
-        paddle_ocr,
-        auto_rotate,
-        layout_detection,
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "ner-onnx",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 const HF_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Max connect/transient retry attempts for HuggingFace requests. hf-hub's default is 5, which
 /// multiplies a blackholed-connect stall fivefold. Lowering it bounds *both* hf-hub retry loops —
 /// the metadata `HEAD` (via hf-hub's internal, non-overridable client) and the blob `GET` — since
 /// they share one `RetryConfig`. Two attempts still tolerate a single transient blip.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "candle-paddleocr-vl",
-        paddle_ocr,
-        auto_rotate,
-        layout_detection,
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "ner-onnx",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 const HF_MAX_RETRY_ATTEMPTS: usize = 2;
 
 /// A DNS resolver that orders IPv4 (`A`-record) addresses ahead of IPv6 (`AAAA`) ones.
@@ -166,37 +58,11 @@ const HF_MAX_RETRY_ATTEMPTS: usize = 2;
 /// `AAAA` only) keep working — unlike binding an IPv4 `local_address`, which would break them.
 /// Resolution runs on a blocking thread because `getaddrinfo` is synchronous; DNS itself is not the
 /// blackholed path (that's the TCP connect), so this stays fast.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "candle-paddleocr-vl",
-        paddle_ocr,
-        auto_rotate,
-        layout_detection,
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "ner-onnx",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 #[derive(Debug, Default)]
 struct Ipv4FirstResolver;
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "candle-paddleocr-vl",
-        paddle_ocr,
-        auto_rotate,
-        layout_detection,
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "ner-onnx",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 impl reqwest::dns::Resolve for Ipv4FirstResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
@@ -216,20 +82,7 @@ impl reqwest::dns::Resolve for Ipv4FirstResolver {
 /// Reorder resolved addresses so IPv4 (`A`) entries precede IPv6 (`AAAA`) ones, preserving the
 /// relative order within each family. Stable so the resolver stays deterministic for a given
 /// `getaddrinfo` result. See [`Ipv4FirstResolver`] for why (the #1249 IPv4 fallback).
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "candle-paddleocr-vl",
-        paddle_ocr,
-        auto_rotate,
-        layout_detection,
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "ner-onnx",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 fn order_ipv4_first(addrs: &mut [std::net::SocketAddr]) {
     addrs.sort_by_key(std::net::SocketAddr::is_ipv6);
 }
@@ -244,20 +97,7 @@ fn order_ipv4_first(addrs: &mut [std::net::SocketAddr]) {
 /// `HEAD` path. The HF auth token is applied per-request by hf-hub (not via client default headers),
 /// so injecting our own client does not disturb `HF_TOKEN`-gated downloads. If the client fails to
 /// build we fall back to hf-hub's default (unbounded) client rather than failing the download.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "candle-paddleocr-vl",
-        paddle_ocr,
-        auto_rotate,
-        layout_detection,
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "ner-onnx",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 pub(crate) fn hf_client_builder() -> hf_hub::HFClientBuilder {
     let builder = hf_hub::HFClientBuilder::new().retry_max_attempts(HF_MAX_RETRY_ATTEMPTS);
     match reqwest::Client::builder()
@@ -280,26 +120,8 @@ pub(crate) fn hf_client_builder() -> hf_hub::HFClientBuilder {
 /// Resolve the model-download deadline, honoring `XBERG_MODEL_DOWNLOAD_TIMEOUT_SECS` (seconds; a
 /// value of 0 or unparseable falls back to the default).
 ///
-/// Callers are [`with_download_deadline`] (same gate) and [`acquire_artifact_file_lock`] (a strict
-/// subset of it), plus the always-compiled `download_deadline_tests` module — hence `test` in the
-/// gate below rather than the bare feature disjunction most siblings in this file use.
-#[cfg(any(
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "candle-paddleocr-vl",
-            paddle_ocr,
-            auto_rotate,
-            layout_detection,
-            feature = "transcription",
-            feature = "chunking-tokenizers",
-            feature = "onnx-runtime",
-            feature = "ner-onnx",
-            feature = "static-embeddings"
-        )
-    ),
-    test
-))]
+/// Ungated inside the module: its `test` arm builds the watchdog tests without any
+/// `model_download` feature.
 pub(crate) fn model_download_timeout() -> Duration {
     std::env::var("XBERG_MODEL_DOWNLOAD_TIMEOUT_SECS")
         .ok()
@@ -313,17 +135,7 @@ pub(crate) fn model_download_timeout() -> Duration {
 ///
 /// Match the boolean spellings accepted by the Python Hugging Face clients while
 /// honoring both the current and legacy environment variable names.
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 pub(crate) fn hf_offline_mode() -> bool {
     ["HF_HUB_OFFLINE", "HUGGINGFACE_HUB_OFFLINE"]
         .iter()
@@ -331,34 +143,14 @@ pub(crate) fn hf_offline_mode() -> bool {
         .any(|value| env_flag_enabled(&value))
 }
 
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 fn env_flag_enabled(value: &std::ffi::OsStr) -> bool {
     value
         .to_str()
         .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true"))
 }
 
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 fn offline_cache_miss(repo_id: &str, remote_filename: &str, revision: Option<&str>) -> String {
     format!(
         "Hugging Face offline mode is enabled and '{remote_filename}' from {repo_id}@{} is not available in the local cache",
@@ -373,27 +165,8 @@ fn offline_cache_miss(repo_id: &str, remote_filename: &str, revision: Option<&st
 /// force-killed — it stays parked on the socket until the OS tears the connection down — but it
 /// holds no lock the pipeline needs, so progress resumes. `label` names the fetch in the log/error.
 ///
-/// Feature-gated callers (`hf_resolve_file_with_progress`, `hf_download_at_revision`,
-/// `hf_force_download_revision`) all fall within the model-download feature set below; the
-/// always-compiled `download_deadline_tests` module below exercises this watchdog directly under
-/// plain `#[cfg(test)]`, hence `test` in the gate rather than the bare feature disjunction.
-#[cfg(any(
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "candle-paddleocr-vl",
-            paddle_ocr,
-            auto_rotate,
-            layout_detection,
-            feature = "transcription",
-            feature = "chunking-tokenizers",
-            feature = "onnx-runtime",
-            feature = "ner-onnx",
-            feature = "static-embeddings"
-        )
-    ),
-    test
-))]
+/// Ungated inside the module: its `test` arm builds the watchdog tests without any
+/// `model_download` feature.
 pub(crate) fn with_download_deadline<T, F>(label: &str, f: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -436,17 +209,7 @@ where
 /// the same cold model can knock each other out. Serializing above hf-hub, keyed on
 /// the exact file, lets the first thread populate the cache while the rest wait and
 /// then get the warm copy; downloads of *different* files still run in parallel.
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 pub(crate) fn download_lock(key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -456,44 +219,21 @@ pub(crate) fn download_lock(key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A lock nobody holds or waits on has a strong count of 1: drop it so the map does not grow
+    // with every distinct model file a caller names.
+    map.retain(|_, lock| Arc::strong_count(lock) > 1);
     Arc::clone(map.entry(key.to_string()).or_default())
 }
 
 /// Held advisory lock for model-cache mutations shared by all Xberg processes.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 #[derive(Debug)]
 pub(crate) struct ArtifactFileLock {
     file: std::fs::File,
     path: PathBuf,
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 impl Drop for ArtifactFileLock {
     fn drop(&mut self) {
         if let Err(error) = fs2::FileExt::unlock(&self.file) {
@@ -502,38 +242,12 @@ impl Drop for ArtifactFileLock {
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 pub(crate) fn acquire_artifact_file_lock(path: &Path) -> Result<ArtifactFileLock, String> {
     acquire_artifact_file_lock_with_timeout(path, model_download_timeout())
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 pub(crate) fn acquire_artifact_file_lock_with_timeout(
     path: &Path,
     timeout: Duration,
@@ -555,7 +269,7 @@ pub(crate) fn acquire_artifact_file_lock_with_timeout(
         .write(true)
         .open(path)
         .map_err(|error| format!("Failed to open model-cache lock {}: {error}", path.display()))?;
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => {
@@ -584,20 +298,7 @@ pub(crate) fn acquire_artifact_file_lock_with_timeout(
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 fn hf_artifact_lock_path(repo_id: &str, cache_dir: Option<&Path>, expected_sha256: &str) -> Result<PathBuf, String> {
     if !is_sha256_hex(expected_sha256) {
         return Err("Cannot construct Hugging Face artifact lock for an invalid SHA-256".to_string());
@@ -609,39 +310,14 @@ fn hf_artifact_lock_path(repo_id: &str, cache_dir: Option<&Path>, expected_sha25
         .join(format!(".xberg-{}.lock", expected_sha256.to_ascii_lowercase())))
 }
 
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Build an hf-hub client using its standard cache resolution unless the caller
 /// explicitly supplied an alternative Hugging Face cache root.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 pub(crate) fn hf_client(cache_dir: Option<&Path>) -> Result<hf_hub::HFClientSync, String> {
     let builder = hf_client_builder();
     let builder = match cache_dir {
@@ -658,10 +334,7 @@ pub(crate) fn hf_client(cache_dir: Option<&Path>) -> Result<hf_hub::HFClientSync
 /// This does not create an Xberg cache or stage files. It mirrors the root used
 /// by [`hf_client`] so changing standard HF environment configuration cannot
 /// accidentally reuse an engine loaded from a different snapshot cache.
-#[cfg(any(
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(any(onnx_retrieval, all(test, feature = "onnx-runtime"), feature = "static-embeddings"))]
 pub(crate) fn hf_cache_key(cache_dir: Option<&Path>) -> String {
     cache_dir
         .map(Path::to_path_buf)
@@ -685,22 +358,7 @@ pub(crate) fn hf_cached_file(
 /// Minimum wall-clock gap between rendered progress lines. hf-hub emits a progress event per
 /// stream chunk, which on a fast link is thousands per second; throttling keeps both the
 /// rendering cost and the emitted log volume bounded.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 const PROGRESS_RENDER_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Reports Hugging Face download progress through `tracing`.
@@ -708,68 +366,23 @@ const PROGRESS_RENDER_INTERVAL: Duration = Duration::from_secs(1);
 /// Registered with hf-hub only when the capability config that triggered the download asked for
 /// it (see [`progress_handler`]). Each download builds its own handler, so concurrent downloads
 /// never share mutable state.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
+#[cfg(model_download)]
 #[derive(Default)]
-#[allow(dead_code)]
 struct TracingDownloadProgress {
     state: std::sync::Mutex<TracingProgressState>,
 }
 
 /// Mutable accounting behind [`TracingDownloadProgress`]. `per_file_bytes` holds each file's
 /// cumulative byte count because hf-hub's `Progress` events carry only the files that changed.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
+#[cfg(model_download)]
 #[derive(Default)]
-#[allow(dead_code)]
 struct TracingProgressState {
     total_bytes: u64,
     per_file_bytes: std::collections::HashMap<String, u64>,
-    last_render: Option<std::time::Instant>,
+    last_render: Option<web_time::Instant>,
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 impl TracingDownloadProgress {
     /// Record a batch of per-file deltas and return the line to render, or `None` while the
     /// render interval has not elapsed.
@@ -778,7 +391,7 @@ impl TracingDownloadProgress {
         for file in files {
             state.per_file_bytes.insert(file.filename.clone(), file.bytes_completed);
         }
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         if state
             .last_render
             .is_some_and(|last| now.duration_since(last) < PROGRESS_RENDER_INTERVAL)
@@ -791,21 +404,7 @@ impl TracingDownloadProgress {
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
+#[cfg(model_download)]
 impl hf_hub::progress::ProgressHandler for TracingDownloadProgress {
     fn on_progress(&self, event: &hf_hub::progress::ProgressEvent) {
         use hf_hub::progress::{DownloadEvent, ProgressEvent};
@@ -850,44 +449,14 @@ impl hf_hub::progress::ProgressHandler for TracingDownloadProgress {
 /// diagnostics belong to the subscriber (`clippy::print_stderr` is denied). Hosts that want the
 /// line visible need an `info`-level subscriber for `xberg::model_download`; the CLI installs
 /// one.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 fn render_progress(message: &str) {
     tracing::info!(target: "xberg::model_download", progress = %message, "model download progress");
 }
 
 /// Format `completed`/`total` as a human-readable transfer line. A zero total means hf-hub could
 /// not determine the remote size, so only the transferred amount is reported.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 fn format_transfer(completed: u64, total: u64) -> String {
     if total == 0 {
         return format!("downloaded {}", format_bytes(completed));
@@ -901,22 +470,7 @@ fn format_transfer(completed: u64, total: u64) -> String {
 }
 
 /// Format a byte count in MiB (models are megabyte-to-gigabyte scale).
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 fn format_bytes(bytes: u64) -> String {
     const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
     format!("{:.1} MiB", bytes as f64 / BYTES_PER_MIB)
@@ -926,43 +480,14 @@ fn format_bytes(bytes: u64) -> String {
 ///
 /// `None` is hf-hub's "emit nothing" — a disabled setting is genuinely silent rather than merely
 /// quiet, and no handler is allocated.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 pub(crate) fn progress_handler(progress: crate::core::config::DownloadProgress) -> Option<hf_hub::progress::Progress> {
     progress
         .is_enabled()
         .then(|| hf_hub::progress::Progress::new(TracingDownloadProgress::default()))
 }
 
-#[cfg(all(
-    test,
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(all(test, model_download))]
 mod progress_tests {
     use super::*;
     use crate::core::config::DownloadProgress;
@@ -1041,21 +566,7 @@ mod progress_tests {
 /// Entry point for artifact downloads that no capability config governs (OCR, layout,
 /// orientation, transcription and tokenizer models). Capability downloads whose config carries
 /// `show_download_progress` call [`hf_resolve_file_with_progress`] instead.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
+#[cfg(model_download)]
 #[allow(dead_code)]
 pub(crate) fn hf_resolve_file(
     repo_id: &str,
@@ -1087,22 +598,7 @@ pub(crate) fn hf_resolve_file(
 /// `progress` carries the triggering capability config's `show_download_progress` setting
 /// (#279). It is consulted only when a transfer actually happens — a cache hit stays silent
 /// whatever the setting says, because there is nothing to report.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings",
-        all(test, feature = "layout-detection")
-    )
-))]
-#[allow(dead_code)]
+#[cfg(model_download)]
 pub(crate) fn hf_resolve_file_with_progress(
     repo_id: &str,
     remote_filename: &str,
@@ -1118,12 +614,20 @@ pub(crate) fn hf_resolve_file_with_progress(
     }
 
     let api = hf_client(cache_dir)?;
-    let cached = hf_cached_revision_with_client(&api, repo_id, remote_filename, revision)?;
-    let cached_is_valid = match (&cached, expected_sha256) {
+    let mut cached = hf_cached_revision_with_client(&api, repo_id, remote_filename, revision)?;
+    let mut cached_is_valid = match (&cached, expected_sha256) {
         (Some(path), Some(expected)) => verify_sha256(path, expected, remote_filename).is_ok(),
         (Some(_), None) => true,
         (None, _) => false,
     };
+    if !cached_is_valid
+        && let (Some(failed), Some(expected)) = (cached.as_deref(), expected_sha256)
+        && let Some(repaired) =
+            hf_writable_replacement(&api, repo_id, remote_filename, revision, failed, (None, expected))
+    {
+        cached = Some(repaired);
+        cached_is_valid = true;
+    }
     if cached_is_valid {
         return cached.ok_or_else(|| "validated Hugging Face cache entry disappeared".to_string());
     }
@@ -1158,7 +662,13 @@ pub(crate) fn hf_resolve_file_with_progress(
             match expected.as_deref() {
                 Some(sha) if verify_sha256(path, sha, &filename).is_ok() => return Ok(path.to_path_buf()),
                 None => return Ok(path.to_path_buf()),
-                Some(_) => {}
+                Some(sha) => {
+                    if let Some(repaired) =
+                        hf_writable_replacement(&api, &repo, &filename, revision.as_deref(), path, (None, sha))
+                    {
+                        return Ok(repaired);
+                    }
+                }
             }
         }
 
@@ -1167,7 +677,9 @@ pub(crate) fn hf_resolve_file_with_progress(
         let force = force_download || current.is_some();
         #[cfg(windows)]
         let quarantined = match (current.as_deref(), expected.as_deref()) {
-            (Some(path), Some(sha)) if force => quarantine_hf_cache_entry(path, None, sha, &filename)?,
+            (Some(path), Some(sha)) if force && !in_model_store(path, &crate::cache_dir::model_store_roots()) => {
+                quarantine_hf_cache_entry(path, None, sha, &filename)?
+            }
             _ => Vec::new(),
         };
 
@@ -1233,15 +745,12 @@ pub(crate) fn hf_resolve_file_with_progress(
 /// Uses `hf-hub`'s built-in caching so repeated calls for the same file are fast.
 /// Concurrent calls for the same file serialize (see [`download_lock`]) so a cold
 /// cache is populated once instead of racing hf-hub's blob lock.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl"
-    )
+#[cfg(any(
+    paddle_ocr,
+    layout_detection,
+    auto_rotate,
+    feature = "ner-onnx",
+    feature = "candle-paddleocr-vl"
 ))]
 #[allow(dead_code)]
 pub(crate) fn hf_download(repo_id: &str, remote_filename: &str) -> Result<PathBuf, String> {
@@ -1250,26 +759,13 @@ pub(crate) fn hf_download(repo_id: &str, remote_filename: &str) -> Result<PathBu
 
 /// Resolve a pinned model artifact from the standard Hugging Face cache, falling
 /// back to the network only on a cache miss.
-#[cfg(all(not(target_arch = "wasm32"), any(layout_detection, paddle_ocr)))]
+#[cfg(any(layout_detection, paddle_ocr))]
 #[allow(dead_code)]
 pub(crate) fn hf_download_revision(repo_id: &str, remote_filename: &str, revision: &str) -> Result<PathBuf, String> {
     hf_download_at_revision(repo_id, remote_filename, Some(revision))
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(model_download)]
 #[allow(dead_code)]
 fn hf_download_at_revision(repo_id: &str, remote_filename: &str, revision: Option<&str>) -> Result<PathBuf, String> {
     tracing::info!(
@@ -1317,7 +813,7 @@ fn hf_download_at_revision(repo_id: &str, remote_filename: &str, revision: Optio
 }
 
 /// Force a network refresh of a pinned artifact in the standard Hugging Face cache.
-#[cfg(all(not(target_arch = "wasm32"), layout_detection))]
+#[cfg(layout_detection)]
 pub(crate) fn hf_force_download_revision(
     repo_id: &str,
     remote_filename: &str,
@@ -1326,11 +822,6 @@ pub(crate) fn hf_force_download_revision(
     expected_sha256: &str,
     label: &str,
 ) -> Result<PathBuf, String> {
-    if hf_offline_mode() {
-        return Err(format!(
-            "Hugging Face offline mode is enabled; cannot refresh '{remote_filename}' from {repo_id}@{revision}"
-        ));
-    }
     let artifact_key = format!("{repo_id}/{remote_filename}@{revision}");
     let file_lock = download_lock(&artifact_key);
     let artifact_file_lock = hf_artifact_lock_path(repo_id, None, expected_sha256)?;
@@ -1352,11 +843,30 @@ pub(crate) fn hf_force_download_revision(
         if let Some(path) = verified_cached_path(cached.as_deref(), expected_size, &expected_sha256, &model_label) {
             return Ok(path);
         }
+        if let Some(failed) = cached.as_deref()
+            && let Some(repaired) = hf_writable_replacement(
+                &api,
+                &repo_id,
+                &filename,
+                Some(revision.as_str()),
+                failed,
+                (Some(expected_size), &expected_sha256),
+            )
+        {
+            return Ok(repaired);
+        }
+        if hf_offline_mode() {
+            return Err(format!(
+                "Hugging Face offline mode is enabled; cannot refresh '{filename}' from {repo_id}@{revision}"
+            ));
+        }
 
         #[cfg(windows)]
         let quarantined = match cached.as_deref() {
-            Some(path) => quarantine_hf_cache_entry(path, Some(expected_size), &expected_sha256, &model_label)?,
-            None => Vec::new(),
+            Some(path) if !in_model_store(path, &crate::cache_dir::model_store_roots()) => {
+                quarantine_hf_cache_entry(path, Some(expected_size), &expected_sha256, &model_label)?
+            }
+            Some(_) | None => Vec::new(),
         };
 
         let (owner, name) = hf_hub::split_id(&repo_id);
@@ -1399,17 +909,7 @@ pub(crate) fn hf_force_download_revision(
     })
 }
 
-#[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
-    feature = "ner-onnx",
-    feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
-    feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
-))]
+#[cfg(model_download)]
 fn verify_cached_artifact(
     path: &Path,
     expected_size: Option<u64>,
@@ -1429,7 +929,7 @@ fn verify_cached_artifact(
     verify_sha256(path, expected_sha256, label)
 }
 
-#[cfg(all(not(target_arch = "wasm32"), layout_detection))]
+#[cfg(layout_detection)]
 fn verified_cached_path(
     path: Option<&Path>,
     expected_size: u64,
@@ -1440,20 +940,7 @@ fn verified_cached_path(
         .map(Path::to_path_buf)
 }
 
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 #[derive(Debug)]
 struct QuarantinedEntry {
     original: PathBuf,
@@ -1466,20 +953,7 @@ struct QuarantinedEntry {
 /// cannot rename a replacement over an existing file, so both names must be absent.
 /// The caller holds the process-local artifact lock. Cross-process repair remains
 /// coordinated only by hf-hub's own blob lock.
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 fn quarantine_hf_cache_entry(
     path: &Path,
     expected_size: Option<u64>,
@@ -1532,20 +1006,7 @@ fn quarantine_hf_cache_entry(
     Ok(moved)
 }
 
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 fn deterministic_hf_blob_path(snapshot: &Path, expected_sha256: &str) -> Option<PathBuf> {
     if !is_sha256_hex(expected_sha256) {
         return None;
@@ -1559,20 +1020,7 @@ fn deterministic_hf_blob_path(snapshot: &Path, expected_sha256: &str) -> Option<
     blob.starts_with(repo_root.join("blobs")).then_some(blob)
 }
 
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 fn hf_blob_belongs_to_snapshot(snapshot: &Path, blob: &Path) -> bool {
     snapshot
         .ancestors()
@@ -1584,20 +1032,7 @@ fn hf_blob_belongs_to_snapshot(snapshot: &Path, blob: &Path) -> bool {
         })
 }
 
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 fn restore_quarantined_entries(
     entries: &[QuarantinedEntry],
     expected_size: Option<u64>,
@@ -1660,20 +1095,7 @@ fn restore_quarantined_entries(
     }
 }
 
-#[cfg(all(
-    any(windows, test),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
-    )
-))]
+#[cfg(all(any(windows, test), model_download))]
 fn remove_quarantined_entries(entries: &[QuarantinedEntry]) {
     let failures: Vec<String> = entries
         .iter()
@@ -1692,7 +1114,7 @@ fn remove_quarantined_entries(entries: &[QuarantinedEntry]) {
 }
 
 /// Resolve a pinned artifact strictly from the standard Hugging Face cache.
-#[cfg(all(not(target_arch = "wasm32"), layout_detection))]
+#[cfg(layout_detection)]
 pub(crate) fn hf_cached_revision(
     repo_id: &str,
     remote_filename: &str,
@@ -1704,21 +1126,78 @@ pub(crate) fn hf_cached_revision(
     hf_cached_revision_with_client(&api, repo_id, remote_filename, Some(revision))
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+/// Look an artifact up in the read-only model store ([`crate::cache_dir::MODEL_PATH_ENV`])
+/// before the writable cache `api` points at. A store root that cannot be inspected is skipped
+/// with a warning, so a broken store degrades to the writable cache instead of failing.
+#[cfg(model_download)]
 pub(crate) fn hf_cached_revision_with_client(
+    api: &hf_hub::HFClientSync,
+    repo_id: &str,
+    remote_filename: &str,
+    revision: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let roots = crate::cache_dir::model_store_roots();
+    if let Some(path) = hf_model_store_lookup(&roots, repo_id, remote_filename, revision) {
+        return Ok(Some(path));
+    }
+    hf_cached_in_client(api, repo_id, remote_filename, revision)
+}
+
+/// First hit for the artifact across `roots`, each an hf-hub cache root consulted local-only.
+#[cfg(model_download)]
+fn hf_model_store_lookup(
+    roots: &[PathBuf],
+    repo_id: &str,
+    remote_filename: &str,
+    revision: Option<&str>,
+) -> Option<PathBuf> {
+    roots.iter().find_map(|root| {
+        let found =
+            hf_client(Some(root)).and_then(|client| hf_cached_in_client(&client, repo_id, remote_filename, revision));
+        match found {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "Skipping unreadable model store root");
+                None
+            }
+        }
+    })
+}
+
+/// The artifact in the writable cache `api` points at, when `failed` came from the model store,
+/// is not it, and it verifies. A store file that fails verification is left untouched and a
+/// refresh lands in the writable cache, so without this the store hit would shadow the repaired
+/// copy on every later call.
+#[cfg(model_download)]
+fn hf_writable_replacement(
+    api: &hf_hub::HFClientSync,
+    repo_id: &str,
+    remote_filename: &str,
+    revision: Option<&str>,
+    failed: &Path,
+    (expected_size, expected_sha256): (Option<u64>, &str),
+) -> Option<PathBuf> {
+    if !in_model_store(failed, &crate::cache_dir::model_store_roots()) {
+        return None;
+    }
+    let found = hf_cached_in_client(api, repo_id, remote_filename, revision)
+        .ok()
+        .flatten()?;
+    (found != failed && verify_cached_artifact(&found, expected_size, expected_sha256, remote_filename).is_ok())
+        .then_some(found)
+}
+
+/// Whether `path` lies under a read-only model store root, so it must never be moved or rewritten.
+#[cfg(model_download)]
+fn in_model_store(path: &Path, roots: &[PathBuf]) -> bool {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    roots
+        .iter()
+        .any(|root| path.starts_with(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone())))
+}
+
+#[cfg(model_download)]
+fn hf_cached_in_client(
     api: &hf_hub::HFClientSync,
     repo_id: &str,
     remote_filename: &str,
@@ -1749,67 +1228,184 @@ pub(crate) fn hf_cached_revision_with_client(
 /// `<64-hex-sha256>  <path>`. Leading `./` is stripped from paths and checksums are
 /// lowercased. Returns the pairs in file order (may be empty if the content is all
 /// comments — callers that require at least one entry check that themselves).
+/// Artifact paths must be unique relative file paths; extra fields and traversal
+/// components are rejected rather than silently changing the selected inventory.
 ///
 /// Shared by every checksum-manifest consumer (GLiNER model checksums, Candle VLM-OCR
 /// weight staging) so the format and validation live in one place.
+// The cfg gate is broader than any single consumer, so a feature combination that enables
+// onnx-runtime without a manifest consumer would otherwise warn on this shared helper. ~keep
 #[cfg(any(
     feature = "ner-onnx",
     feature = "candle-paddleocr-vl",
+    feature = "candle-deepseek-ocr",
     feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
+    feature = "static-embeddings"
 ))]
+#[allow(dead_code)]
 pub(crate) fn parse_sha256_manifest(content: &str) -> Result<Vec<(String, String)>, String> {
     let mut entries = Vec::new();
+    let mut paths = std::collections::HashSet::new();
     for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let checksum = parts
-            .next()
-            .ok_or_else(|| format!("Invalid checksum line {}: missing checksum", index + 1))?;
-        let path = parts
-            .next()
-            .ok_or_else(|| format!("Invalid checksum line {}: missing path", index + 1))?;
+        let (Some(checksum), Some(path), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!(
+                "Invalid checksum line {}: expected exactly two fields",
+                index + 1
+            ));
+        };
         if checksum.len() != 64 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!(
                 "Invalid checksum line {}: checksum must be SHA256 hex",
                 index + 1
             ));
         }
-        entries.push((path.trim_start_matches("./").to_string(), checksum.to_ascii_lowercase()));
+        let path = path.strip_prefix("./").unwrap_or(path);
+        if !path.split('/').all(portable_artifact_component) {
+            return Err(format!(
+                "Invalid checksum line {}: path must be a relative artifact file",
+                index + 1
+            ));
+        }
+        if !paths.insert(path.to_ascii_lowercase()) {
+            return Err(format!(
+                "Invalid checksum line {}: duplicate artifact path {path}",
+                index + 1
+            ));
+        }
+        entries.push((path.to_owned(), checksum.to_ascii_lowercase()));
     }
     Ok(entries)
 }
 
-/// Verify the SHA256 checksum of a file using streaming reads.
-///
-/// Streams the file in 64 KiB chunks to avoid loading large model files (100MB+) entirely
-/// into memory. Returns `Ok(())` if the checksum matches or is empty (skip verification).
 #[cfg(any(
-    paddle_ocr,
-    layout_detection,
-    auto_rotate,
     feature = "ner-onnx",
     feature = "candle-paddleocr-vl",
-    feature = "transcription",
-    feature = "chunking-tokenizers",
+    feature = "candle-deepseek-ocr",
     feature = "onnx-runtime",
-    all(feature = "static-embeddings", not(target_arch = "wasm32"))
+    feature = "static-embeddings"
 ))]
+#[allow(dead_code)]
+fn portable_artifact_component(component: &str) -> bool {
+    if component.is_empty()
+        || component.ends_with(['.', ' '])
+        || component.contains(['<', '>', ':', '"', '\\', '|', '?', '*'])
+        || component.chars().any(char::is_control)
+    {
+        return false;
+    }
+    // Windows reserves device stems even with extensions and superscript port digits. ~keep
+    let stem = component.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return false;
+    }
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    !port.is_some_and(|number| {
+        matches!(
+            number,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    })
+}
+
+/// Verify the SHA256 checksum of a file using streaming reads.
+///
+/// ~keep Streams the file in 1 MiB chunks to avoid loading large model files (100MB+) entirely
+/// into memory. Returns `Ok(())` if the checksum matches or is empty (skip verification).
+///
+/// On Unix, a file this process already hashed to `expected` is not hashed again while its
+/// [`VerifiedStamp`] is unchanged; a failed check is never remembered.
+#[cfg(model_download)]
 pub(crate) fn verify_sha256(path: &Path, expected: &str, label: &str) -> Result<(), String> {
+    verify_sha256_with(
+        path,
+        expected,
+        label,
+        &crate::cache_dir::model_store_roots(),
+        StoreTrust::current(),
+    )
+}
+
+/// Who the model store manifest is trusted to be written by; there is no store off Unix.
+#[cfg(all(model_download, unix))]
+use crate::model_store::Trust as StoreTrust;
+
+#[cfg(all(model_download, not(unix)))]
+#[derive(Clone, Copy)]
+struct StoreTrust;
+
+#[cfg(all(model_download, not(unix)))]
+impl StoreTrust {
+    fn current() -> Self {
+        Self
+    }
+}
+
+/// [`verify_sha256`] against explicit store `roots` and `trust`, so a test can stand in for root.
+#[cfg(model_download)]
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn verify_sha256_with(
+    path: &Path,
+    expected: &str,
+    label: &str,
+    roots: &[PathBuf],
+    trust: StoreTrust,
+) -> Result<(), String> {
     if expected.is_empty() {
         return Ok(());
     }
 
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file for checksum: {e}"))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
+    if let Ok(metadata) = std::fs::metadata(path)
+        && verified_earlier(path, &metadata, expected)
+    {
+        // A fresh hash would pin the file again, so a remembered one does too.
+        #[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+        record_pinned_file(expected, FileIdentity::of(&metadata));
+        tracing::trace!(label, "Checksum verified earlier in this process; file unchanged");
+        return Ok(());
+    }
 
-    let mut buf = [0u8; 64 * 1024];
+    // The metadata is that of the file the manifest vouched for, not a stat taken before the
+    // vouching resolved the path, so what is recorded below is what was checked.
+    #[cfg(unix)]
+    if let Some(metadata) = crate::model_store::vouches(path, expected, roots, trust) {
+        #[cfg(all(inference_ort, model_download, any(layout_detection, auto_rotate)))]
+        record_pinned_file(expected, FileIdentity::of(&metadata));
+        // A snapshot consumer needs the record a hash would have left, or it would reject a file
+        // this process never hashed.
+        if let Some(stamp) = VerifiedStamp::of(&metadata) {
+            let reusable = stamp.reusable();
+            remember_verified(
+                path,
+                Verified {
+                    stamp,
+                    sha256: expected.to_ascii_lowercase(),
+                    reusable,
+                },
+            );
+        }
+        tracing::trace!(
+            label,
+            "Checksum vouched for by the model store manifest; file unchanged"
+        );
+        return Ok(());
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Failed to open file for checksum: {e}"))?;
+    let stamp_before = file.metadata().ok().and_then(|metadata| VerifiedStamp::of(&metadata));
+    #[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+    let identity_before = file.metadata().ok().map(|metadata| FileIdentity::of(&metadata));
+    let mut hasher = Sha256::new();
+    #[cfg(test)]
+    HASHED_FILES.with(|count| count.set(count.get() + 1));
+
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let n = reader
+        let n = file
             .read(&mut buf)
             .map_err(|e| format!("Failed to read file for checksum: {e}"))?;
         if n == 0 {
@@ -1826,25 +1422,853 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str, label: &str) -> Result<
         ));
     }
 
+    // Only a file that did not change while it was hashed is recorded as holding the hashed bytes.
+    #[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+    if let Some(identity) = identity_before
+        && file
+            .metadata()
+            .is_ok_and(|metadata| FileIdentity::of(&metadata) == identity)
+    {
+        record_pinned_file(&hash_hex, identity);
+    }
+    if let Some(stamp) = stamp_before
+        && file
+            .metadata()
+            .is_ok_and(|metadata| VerifiedStamp::of(&metadata).as_ref() == Some(&stamp))
+    {
+        let reusable = stamp.reusable();
+        remember_verified(
+            path,
+            Verified {
+                stamp,
+                sha256: hash_hex,
+                reusable,
+            },
+        );
+    }
+
     tracing::debug!(label, "Checksum verified");
     Ok(())
 }
 
-#[cfg(all(
-    test,
-    not(target_arch = "wasm32"),
-    any(
-        paddle_ocr,
-        layout_detection,
-        auto_rotate,
-        feature = "ner-onnx",
-        feature = "candle-paddleocr-vl",
-        feature = "transcription",
-        feature = "chunking-tokenizers",
-        feature = "onnx-runtime",
-        feature = "static-embeddings"
-    )
-))]
+#[cfg(all(test, model_download))]
+thread_local! {
+    /// Files hashed by [`verify_sha256`] on this thread, counted for the tests of its memo.
+    static HASHED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What identifies the contents [`verify_sha256`] hashed at a path: the file's size and
+/// modification time, and on Unix also its device, inode and change time (which userland cannot
+/// set). A write, truncation, or a rename over the path changes it.
+#[cfg(model_download)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[cfg(model_download)]
+impl VerifiedStamp {
+    /// `None` where the platform reports no modification time: such a file is hashed every time.
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    /// Whether a repeat check may trust this stamp instead of hashing. Only on Unix: elsewhere the
+    /// stamp is size and modification time, and a same-size rewrite that restores the
+    /// modification time would keep it.
+    fn reusable(&self) -> bool {
+        cfg!(unix) && self.settled()
+    }
+
+    /// Whether the modification time, and on Unix the change time, are at least
+    /// [`VERIFIED_STAMP_SETTLE`] in the past, so a later write in place cannot land in the same
+    /// timestamp tick and keep the stamp. The change time is what a restored modification time
+    /// cannot hide, so it must have settled too.
+    fn settled(&self) -> bool {
+        self.modified.elapsed().is_ok_and(|age| age >= VERIFIED_STAMP_SETTLE) && self.change_settled()
+    }
+
+    #[cfg(unix)]
+    fn change_settled(&self) -> bool {
+        let (seconds, nanos) = self.changed;
+        let (Ok(seconds), Ok(nanos)) = (u64::try_from(seconds), u32::try_from(nanos)) else {
+            return false;
+        };
+        std::time::UNIX_EPOCH
+            .checked_add(Duration::new(seconds, nanos))
+            .is_some_and(|changed| changed.elapsed().is_ok_and(|age| age >= VERIFIED_STAMP_SETTLE))
+    }
+
+    #[cfg(not(unix))]
+    fn change_settled(&self) -> bool {
+        true
+    }
+}
+
+/// The coarsest timestamp granularity of a common file system (FAT's 2 s).
+#[cfg(model_download)]
+const VERIFIED_STAMP_SETTLE: Duration = Duration::from_secs(2);
+
+/// Verified files remembered per process; the memo is cleared when full.
+#[cfg(model_download)]
+const MAX_VERIFIED_FILES: usize = 256;
+
+/// A file [`verify_sha256`] hashed successfully and that did not change while it was hashed.
+#[cfg(model_download)]
+#[derive(Debug)]
+struct Verified {
+    stamp: VerifiedStamp,
+    /// Lowercase hex SHA-256 of the hashed contents.
+    sha256: String,
+    /// Whether a repeat check may skip the hash, judged when the file was hashed. A record that
+    /// may not is still the stamp a [`VerifiedSnapshot`] compares against.
+    reusable: bool,
+}
+
+/// The last successful check of each file [`verify_sha256`] hashed, by path. In memory only,
+/// for the reason [`pinned_file`]'s record is: whoever can write the cache could write a record
+/// on disk, so every process hashes a model once before using it.
+#[cfg(model_download)]
+static VERIFIED_FILES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Verified>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(model_download)]
+fn verified_earlier(path: &Path, metadata: &std::fs::Metadata, expected: &str) -> bool {
+    let Some(stamp) = VerifiedStamp::of(metadata) else {
+        return false;
+    };
+    VERIFIED_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&memo_key(path))
+        .is_some_and(|seen| seen.reusable && seen.stamp == stamp && seen.sha256 == expected)
+}
+
+/// The memo's key for `path`: the file it resolves to, so a Hub snapshot symlink and the blob it
+/// points at share one record.
+#[cfg(model_download)]
+fn memo_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(model_download)]
+fn remember_verified(path: &Path, verified: Verified) {
+    let mut files = VERIFIED_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    insert_verified(&mut files, &memo_key(path), verified);
+}
+
+#[cfg(model_download)]
+fn insert_verified(files: &mut std::collections::HashMap<PathBuf, Verified>, path: &Path, verified: Verified) {
+    if files.len() >= MAX_VERIFIED_FILES && !files.contains_key(path) {
+        files.clear();
+    }
+    files.insert(path.to_path_buf(), verified);
+}
+
+/// A model file a loader is about to open by path, stamped as [`verify_sha256`] last verified
+/// it, so the caller can confirm once the load is done that the loader read verified bytes.
+///
+/// The stamp recorded at verification exposes a change at any point since: on Unix through the
+/// device, inode and change time, elsewhere through size and modification time, which a same-size
+/// rewrite restoring the modification time keeps, so the check also hashes the file again there.
+/// A file with no record (never verified, or forgotten when the memo was cleared) is hashed again
+/// by [`VerifiedSnapshot::take_verified`] and fails the load if that leaves no record.
+#[cfg(model_download)]
+#[cfg_attr(not(paddle_ocr), allow(dead_code))]
+pub(crate) struct VerifiedSnapshot {
+    path: PathBuf,
+    stamp: Option<VerifiedStamp>,
+    /// The digest the file was verified against, hashed again after the load where the stamp is
+    /// only size and modification time.
+    sha256: String,
+    label: String,
+}
+
+#[cfg(model_download)]
+#[cfg_attr(not(paddle_ocr), allow(dead_code))]
+impl VerifiedSnapshot {
+    /// Snapshots the file `path` resolves to, which the caller must then load and check by
+    /// [`Self::path`]. The stamp is the one [`verify_sha256`] recorded for it under the digest
+    /// `expected`, used only while the file still has it and the memo would reuse it for a repeat
+    /// check; a file with no such record (none, another digest, a file replaced since, one still
+    /// inside the settle window, or any file off Unix) is hashed against `expected` first, so one
+    /// that does not hold it is an error before any load. A file that changed while it was hashed, or that has no
+    /// checksum to hash against, keeps no record and its snapshot fails
+    /// [`Self::check_unchanged`].
+    pub(crate) fn take_verified(path: &Path, expected: &str, label: &str) -> Result<Self, String> {
+        let path = match std::fs::canonicalize(path) {
+            Ok(resolved) => resolved,
+            // Off Unix a path that cannot be canonicalized for a reason other than being absent (a
+            // verbatim-path limit, say) is loaded as given; the checksum below still has to hold.
+            Err(e) if cfg!(not(unix)) && e.kind() != std::io::ErrorKind::NotFound => {
+                std::path::absolute(path).map_err(|e| format!("Failed to resolve {}: {e}", path.display()))?
+            }
+            Err(e) => return Err(format!("Failed to resolve {}: {e}", path.display())),
+        };
+        let recorded = |reusable_only: bool| {
+            let current = current_stamp(&path)?;
+            VERIFIED_FILES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&path)
+                .filter(|verified| {
+                    verified.sha256 == expected && verified.stamp == current && (verified.reusable || !reusable_only)
+                })
+                .map(|verified| verified.stamp.clone())
+        };
+        // A record the memo would not reuse (a file still inside the settle window, or any file off
+        // Unix) cannot vouch for the file now either; only the hash taken just below can. If the
+        // memo was cleared between that hash and the second lookup the snapshot has no stamp and
+        // fails the check after the load, which is the safe side.
+        let stamp = match recorded(true) {
+            Some(stamp) => Some(stamp),
+            None => {
+                verify_sha256(&path, expected, label)?;
+                recorded(false)
+            }
+        };
+        Ok(Self {
+            path,
+            stamp,
+            sha256: expected.to_string(),
+            label: label.to_string(),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the file still has the stamp taken; `false` when it could not be read either time.
+    /// Off Unix the stamp cannot expose a same-size rewrite that restores the modification time,
+    /// so the file is also hashed again there.
+    #[cfg(test)]
+    pub(crate) fn unchanged_since_verified(&self) -> bool {
+        self.check_unchanged().is_ok()
+    }
+
+    /// Whether the file still holds what was verified, saying why it does not.
+    pub(crate) fn check_unchanged(&self) -> Result<(), String> {
+        let Some(stamp) = &self.stamp else {
+            return Err("no verification record was left for it".to_string());
+        };
+        if current_stamp(&self.path).as_ref() != Some(stamp) {
+            return Err("it no longer holds the verified contents".to_string());
+        }
+        if cfg!(unix) {
+            return Ok(());
+        }
+        verify_sha256(&self.path, &self.sha256, &self.label)
+    }
+}
+
+#[cfg(model_download)]
+#[cfg_attr(not(paddle_ocr), allow(dead_code))]
+fn current_stamp(path: &Path) -> Option<VerifiedStamp> {
+    VerifiedStamp::of(&std::fs::metadata(path).ok()?)
+}
+
+/// Device, inode, size and nanosecond modification and change times of a file. A write,
+/// truncation, or rename over the path changes it; ctime cannot be set from userland.
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+impl FileIdentity {
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// A file this process hashed and found equal to the digest its caller required.
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedFile {
+    /// Lowercase hex SHA-256 of the verified contents.
+    pub(crate) sha256: String,
+    identity: FileIdentity,
+}
+
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+impl PinnedFile {
+    /// Whether `path` still resolves to the file whose contents were verified, unchanged.
+    pub(crate) fn still_at(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| FileIdentity::of(&metadata) == self.identity)
+    }
+}
+
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+static PINNED_FILES: std::sync::Mutex<Vec<PinnedFile>> = std::sync::Mutex::new(Vec::new());
+
+/// Distinct verified files remembered per process; the oldest is forgotten first.
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+const MAX_PINNED_FILES: usize = 256;
+
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+fn record_pinned_file(sha256: &str, identity: FileIdentity) {
+    let mut files = PINNED_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    files.retain(|file| file.identity != identity);
+    if files.len() >= MAX_PINNED_FILES {
+        files.remove(0);
+    }
+    files.push(PinnedFile {
+        sha256: sha256.to_ascii_lowercase(),
+        identity,
+    });
+}
+
+/// The digest `path` was verified against by [`verify_sha256`] in this process, if the file has
+/// not changed since. The record lives in memory only: a record on disk could be written by
+/// whoever can write the cache, which is why every process still hashes a model before using it.
+#[cfg(all(unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+pub(crate) fn pinned_file(path: &Path) -> Option<PinnedFile> {
+    let identity = FileIdentity::of(&std::fs::metadata(path).ok()?);
+    let files = PINNED_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    files.iter().rev().find(|file| file.identity == identity).cloned()
+}
+
+#[cfg(all(test, unix, inference_ort, model_download, any(layout_detection, auto_rotate)))]
+mod pinned_file_tests {
+    use super::*;
+
+    fn sha256(payload: &[u8]) -> String {
+        hex::encode(Sha256::digest(payload))
+    }
+
+    #[test]
+    fn a_verified_file_is_pinned_to_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        std::fs::write(&path, b"verified weights").unwrap();
+
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+
+        let pinned = pinned_file(&path).expect("a verified file is pinned");
+        assert_eq!(pinned.sha256, sha256(b"verified weights"));
+        assert!(pinned.still_at(&path));
+    }
+
+    #[test]
+    fn a_rewritten_file_is_no_longer_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        std::fs::write(&path, b"verified weights").unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        let pinned = pinned_file(&path).unwrap();
+
+        std::fs::write(&path, b"tampered weights").unwrap();
+
+        assert!(!pinned.still_at(&path));
+        assert_eq!(pinned_file(&path), None);
+    }
+
+    #[test]
+    fn a_mismatched_or_unchecked_file_is_never_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        std::fs::write(&path, b"weights").unwrap();
+
+        verify_sha256(&path, &sha256(b"other weights"), "model").unwrap_err();
+        assert_eq!(pinned_file(&path), None, "a failed check pins nothing");
+
+        verify_sha256(&path, "", "model").unwrap();
+        assert_eq!(
+            pinned_file(&path),
+            None,
+            "an empty digest skips the check and pins nothing"
+        );
+    }
+}
+
+#[cfg(all(test, model_download))]
+mod verified_memo_tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    fn sha256(payload: &[u8]) -> String {
+        hex::encode(Sha256::digest(payload))
+    }
+
+    fn snapshot(path: &Path, payload: &[u8]) -> VerifiedSnapshot {
+        VerifiedSnapshot::take_verified(path, &sha256(payload), "model").unwrap()
+    }
+
+    fn hashed() -> usize {
+        HASHED_FILES.with(std::cell::Cell::get)
+    }
+
+    /// Writes `payload` with a modification time `age` in the past, then waits out the settle
+    /// time, since the change time of the write cannot be backdated.
+    fn write_aged(path: &Path, payload: &[u8], age: Duration) {
+        write_unsettled(path, payload, age);
+        std::thread::sleep(VERIFIED_STAMP_SETTLE + Duration::from_millis(100));
+    }
+
+    /// As [`write_aged`], without waiting: the change time is that of the write.
+    fn write_unsettled(path: &Path, payload: &[u8], age: Duration) {
+        std::fs::write(path, payload).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_file_is_hashed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        let before = hashed();
+
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+
+        assert_eq!(hashed() - before, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_file_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        let before = hashed();
+
+        // Same length, so only the timestamps tell the two files apart.
+        write_aged(&path, b"tampered weights", HOUR / 2);
+
+        let error = verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap_err();
+        assert!(error.contains("Checksum mismatch"), "{error}");
+        assert_eq!(hashed() - before, 1, "the rewritten file was read");
+
+        verify_sha256(&path, &sha256(b"tampered weights"), "model").unwrap();
+        verify_sha256(&path, &sha256(b"tampered weights"), "model").unwrap();
+        assert_eq!(hashed() - before, 2, "the new contents are remembered once verified");
+    }
+
+    #[test]
+    fn a_resized_file_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        let before = hashed();
+
+        write_aged(&path, b"verified weights and more", HOUR);
+
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap_err();
+        assert_eq!(hashed() - before, 1);
+    }
+
+    #[test]
+    fn a_failed_check_is_never_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"weights", HOUR);
+        let before = hashed();
+
+        verify_sha256(&path, &sha256(b"other weights"), "model").unwrap_err();
+        verify_sha256(&path, &sha256(b"other weights"), "model").unwrap_err();
+
+        assert_eq!(hashed() - before, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_file_still_fails_another_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+        let before = hashed();
+
+        verify_sha256(&path, &sha256(b"other weights"), "model").unwrap_err();
+
+        assert_eq!(hashed() - before, 1);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+        assert_eq!(hashed() - before, 1, "the failed check kept the verified record");
+    }
+
+    #[test]
+    fn a_just_written_file_is_hashed_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        // A modification time ahead of the clock never settles, however slow the test runs.
+        std::fs::write(&path, b"fresh weights").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + HOUR)
+            .unwrap();
+        let before = hashed();
+
+        verify_sha256(&path, &sha256(b"fresh weights"), "model").unwrap();
+        verify_sha256(&path, &sha256(b"fresh weights"), "model").unwrap();
+
+        assert_eq!(hashed() - before, 2);
+    }
+
+    /// A same-size rewrite that restores the modification time changes only the change time.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_that_restores_the_modification_time_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        // Linux takes the change time from a coarse clock; a later tick keeps the rewrite's apart.
+        std::thread::sleep(Duration::from_millis(50));
+
+        std::fs::write(&path, b"tampered weights").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let before = hashed();
+
+        let error = verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap_err();
+        assert!(error.contains("Checksum mismatch"), "{error}");
+        assert_eq!(hashed() - before, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_over_the_path_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+
+        let sibling = dir.path().join("model.onnx.partial");
+        std::fs::write(&sibling, b"tampered weights").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&sibling)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&sibling, &path).unwrap();
+        let before = hashed();
+
+        let error = verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap_err();
+        assert!(error.contains("Checksum mismatch"), "{error}");
+        assert_eq!(hashed() - before, 1);
+    }
+
+    #[test]
+    fn a_full_memo_is_cleared_for_a_new_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        let stamp = VerifiedStamp::of(&std::fs::metadata(&path).unwrap()).unwrap();
+        let verified = |stamp| Verified {
+            stamp,
+            sha256: sha256(b"weights"),
+            reusable: true,
+        };
+        let mut files = std::collections::HashMap::new();
+        for index in 0..MAX_VERIFIED_FILES {
+            let other = dir.path().join(format!("{index}.onnx"));
+            insert_verified(&mut files, &other, verified(stamp.clone()));
+        }
+        assert_eq!(files.len(), MAX_VERIFIED_FILES);
+
+        insert_verified(&mut files, &dir.path().join("0.onnx"), verified(stamp.clone()));
+        assert_eq!(files.len(), MAX_VERIFIED_FILES, "a remembered file is updated in place");
+
+        insert_verified(&mut files, &path, verified(stamp));
+        assert_eq!(files.len(), 1);
+        assert!(files.contains_key(&path));
+    }
+
+    #[test]
+    fn a_verified_file_left_alone_passes_the_load_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        assert!(snapshot(&path, b"weights").unchanged_since_verified());
+    }
+
+    #[test]
+    fn a_just_downloaded_file_left_alone_passes_the_load_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        std::fs::write(&path, b"weights").unwrap();
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        assert!(snapshot(&path, b"weights").unchanged_since_verified());
+    }
+
+    #[test]
+    fn a_file_changed_between_verification_and_load_is_refused_before_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        write_unsettled(&path, b"other weights", HOUR);
+
+        let error = VerifiedSnapshot::take_verified(&path, &sha256(b"weights"), "model")
+            .err()
+            .expect("the replaced file is hashed, not trusted from the old record");
+        assert!(error.contains("Checksum mismatch"), "{error}");
+    }
+
+    #[test]
+    fn a_file_changed_during_the_load_fails_the_load_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+        let snapshot = snapshot(&path, b"weights");
+
+        write_unsettled(&path, b"other weights", HOUR);
+
+        assert!(!snapshot.unchanged_since_verified());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_over_the_path_during_the_load_fails_the_load_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"verified weights", HOUR);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        let snapshot = snapshot(&path, b"verified weights");
+
+        let sibling = dir.path().join("model.onnx.partial");
+        std::fs::write(&sibling, b"tampered weights").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&sibling)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&sibling, &path).unwrap();
+
+        assert!(!snapshot.unchanged_since_verified());
+    }
+
+    #[test]
+    fn an_unrecorded_file_is_hashed_before_its_load_and_then_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        let before = hashed();
+
+        let snapshot = snapshot(&path, b"weights");
+
+        assert_eq!(hashed() - before, 1, "no record, so the file was hashed");
+        assert!(snapshot.unchanged_since_verified());
+        write_unsettled(&path, b"other weights", HOUR);
+        assert!(!snapshot.unchanged_since_verified());
+    }
+
+    #[test]
+    fn an_unrecorded_file_of_the_wrong_checksum_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"tampered weights", HOUR);
+
+        let error = VerifiedSnapshot::take_verified(&path, &sha256(b"weights"), "model")
+            .err()
+            .expect("a file that does not hash to the checksum is refused");
+
+        assert!(error.contains("Checksum mismatch"), "{error}");
+    }
+
+    #[test]
+    fn an_unrecorded_file_with_no_checksum_to_hash_against_fails_the_load_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+
+        let snapshot = VerifiedSnapshot::take_verified(&path, "", "model").unwrap();
+
+        assert!(!snapshot.unchanged_since_verified());
+    }
+
+    #[test]
+    fn a_record_made_under_another_digest_does_not_pass_for_the_requested_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        let error = VerifiedSnapshot::take_verified(&path, &sha256(b"other weights"), "model")
+            .err()
+            .expect("the file does not hold the requested digest");
+
+        assert!(error.contains("Checksum mismatch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settled_record_is_reused_by_the_snapshot_until_the_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        let before = hashed();
+
+        let snapshot = snapshot(&path, b"verified weights");
+
+        assert_eq!(
+            hashed() - before,
+            0,
+            "a settled, unchanged file is not hashed a second time"
+        );
+        assert!(snapshot.unchanged_since_verified());
+
+        // Same size, same modification time: only the inode and change time tell it apart.
+        let sibling = dir.path().join("model.onnx.partial");
+        std::fs::write(&sibling, b"tampered weights").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&sibling)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&sibling, &path).unwrap();
+
+        let error = VerifiedSnapshot::take_verified(&path, &sha256(b"verified weights"), "model")
+            .err()
+            .expect("the replaced file is hashed, not vouched for by the old record");
+        assert!(error.contains("Checksum mismatch"), "{error}");
+        assert!(!snapshot.unchanged_since_verified());
+    }
+
+    #[test]
+    fn a_record_the_memo_would_not_reuse_is_hashed_again_before_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        // The change time is fresh, so the record verify_sha256 leaves is not reusable.
+        write_unsettled(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+        let before = hashed();
+
+        let snapshot = snapshot(&path, b"weights");
+
+        assert_eq!(hashed() - before, 1);
+        assert!(snapshot.unchanged_since_verified());
+    }
+
+    #[test]
+    fn a_missing_file_fails_the_load_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+
+        assert!(VerifiedSnapshot::take_verified(&path, &sha256(b"weights"), "model").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_change_time_is_recent_is_hashed_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        // The modification time is old, but the write just changed the file.
+        write_unsettled(&path, b"weights", HOUR);
+        let before = hashed();
+
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        assert_eq!(hashed() - before, 2);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn an_unchanged_file_is_hashed_every_time_off_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"verified weights", HOUR);
+        let before = hashed();
+
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+        verify_sha256(&path, &sha256(b"verified weights"), "model").unwrap();
+
+        assert_eq!(hashed() - before, 2);
+    }
+
+    #[test]
+    fn a_missing_file_fails_after_it_was_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_unsettled(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+
+        let error = verify_sha256(&path, &sha256(b"weights"), "model").unwrap_err();
+        assert!(error.contains("Failed to open file for checksum"), "{error}");
+    }
+
+    #[cfg(all(unix, inference_ort, any(layout_detection, auto_rotate)))]
+    #[test]
+    fn a_remembered_file_stays_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        write_aged(&path, b"weights", HOUR);
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+        let before = hashed();
+        PINNED_FILES.lock().unwrap().retain(|file| !file.still_at(&path));
+        assert_eq!(pinned_file(&path), None);
+
+        verify_sha256(&path, &sha256(b"weights"), "model").unwrap();
+
+        assert_eq!(hashed() - before, 0);
+        assert_eq!(pinned_file(&path).expect("pinned again").sha256, sha256(b"weights"));
+    }
+}
+
+#[cfg(all(test, model_download))]
 mod hf_cache_tests {
     use super::*;
 
@@ -1853,22 +2277,18 @@ mod hf_cache_tests {
         hex::encode(Sha256::digest(payload))
     }
 
+    const CACHE_ROOT: &str = "XBERG_HF_CACHE_TEST_ROOT";
+
     fn run_env_child(test_name: &str, cache: &Path, offline_variable: Option<&str>) {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .arg("--exact")
-            .arg(test_name)
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env("XBERG_HF_CACHE_TEST_ROOT", cache)
-            .env("HF_HUB_CACHE", cache)
-            .env_remove("HF_HUB_OFFLINE")
-            .env_remove("HUGGINGFACE_HUB_OFFLINE");
-        if let Some(variable) = offline_variable {
-            command.env(variable, "1");
-        }
-        let status = command.status().expect("launch isolated Hugging Face environment test");
-        assert!(status.success(), "isolated test {test_name} failed with {status}");
+        crate::utils::test_support::run_child_test(test_name, CACHE_ROOT, cache, |command| {
+            command
+                .env("HF_HUB_CACHE", cache)
+                .env_remove("HF_HUB_OFFLINE")
+                .env_remove("HUGGINGFACE_HUB_OFFLINE");
+            if let Some(variable) = offline_variable {
+                command.env(variable, "1");
+            }
+        });
     }
 
     #[test]
@@ -1946,7 +2366,9 @@ mod hf_cache_tests {
     #[test]
     #[ignore = "run in an isolated subprocess by shared_resolver_uses_standard_hf_hub_cache_environment"]
     fn standard_hf_hub_cache_environment_child() {
-        let cache = PathBuf::from(std::env::var_os("XBERG_HF_CACHE_TEST_ROOT").expect("test cache root"));
+        let Some(cache) = crate::utils::test_support::child_test_root(CACHE_ROOT) else {
+            return;
+        };
         let revision = "0123456789abcdef0123456789abcdef01234567";
         let payload = b"standard environment cache";
         let cached_file = cache
@@ -1991,7 +2413,9 @@ mod hf_cache_tests {
     #[test]
     #[ignore = "run in isolated subprocesses by offline_cache_miss_and_corruption_never_refresh_from_network"]
     fn offline_cache_miss_and_corruption_child() {
-        let cache = PathBuf::from(std::env::var_os("XBERG_HF_CACHE_TEST_ROOT").expect("test cache root"));
+        let Some(cache) = crate::utils::test_support::child_test_root(CACHE_ROOT) else {
+            return;
+        };
         let revision = "0123456789abcdef0123456789abcdef01234567";
         let cached_file = cache
             .join("models--owner--repo")
@@ -2212,10 +2636,8 @@ mod hf_cache_tests {
 /// Each family's manifest const is only reachable when its module is compiled, so
 /// every entry is pushed under its own `#[cfg]` matching that module's feature gate.
 /// Returns an empty `Vec` when no relevant feature is enabled — callers must not
-/// assume non-empty. Used by the coverage test below and available for future
-/// tooling (e.g. `xberg cache manifest`) that wants a single source of truth for
-/// "which families are checksum-pinned right now".
-#[cfg_attr(not(test), allow(dead_code))]
+/// assume non-empty. Used by the manifest coverage tests below.
+#[cfg(test)]
 #[allow(unused_mut)]
 // Every push below is individually `#[cfg]`-gated on its family's feature, so the
 // entries cannot be expressed as a single `vec![]` literal. ~keep
@@ -2269,6 +2691,18 @@ pub(crate) fn vendored_model_manifests() -> Vec<(&'static str, &'static str)> {
         crate::candle_ocr::model_stager::PADDLEOCR_VL_16_SHA256_MANIFEST,
     ));
 
+    #[cfg(feature = "candle-paddleocr-vl")]
+    manifests.push((
+        "paddleocr-vl-1.8",
+        crate::candle_ocr::model_stager::PADDLEOCR_VL_18_SHA256_MANIFEST,
+    ));
+
+    #[cfg(all(feature = "candle-deepseek-ocr", not(target_arch = "wasm32")))]
+    manifests.push((
+        "deepseek-ocr",
+        crate::candle_ocr::model_stager::DEEPSEEK_OCR_SHA256_MANIFEST,
+    ));
+
     manifests
 }
 
@@ -2278,7 +2712,8 @@ pub(crate) fn vendored_model_manifests() -> Vec<(&'static str, &'static str)> {
 #[cfg(test)]
 mod download_deadline_tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use web_time::Instant;
 
     #[test]
     fn with_download_deadline_returns_ok_for_fast_closure() {
@@ -2287,6 +2722,7 @@ mod download_deadline_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn deadline_reads_env_override_and_aborts_a_hung_closure() {
         #[allow(unsafe_code)]
         unsafe {
@@ -2298,12 +2734,16 @@ mod download_deadline_tests {
             "explicit override must win"
         );
 
+        // The closure hangs until released (or two minutes pass), far longer than any scheduling
+        // delay, so a generous ceiling still tells the 1s guard apart from waiting the hang out.
+        let (release, hang) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
-        let result = with_download_deadline("hung", || {
-            std::thread::sleep(Duration::from_secs(10));
+        let result = with_download_deadline("hung", move || {
+            let _ = hang.recv_timeout(Duration::from_secs(120));
             Ok::<(), String>(())
         });
         let elapsed = started.elapsed();
+        let _ = release.send(());
         #[allow(unsafe_code)]
         unsafe {
             std::env::remove_var("XBERG_MODEL_DOWNLOAD_TIMEOUT_SECS");
@@ -2312,8 +2752,8 @@ mod download_deadline_tests {
         let err = result.expect_err("a closure that outlives the deadline must return Err");
         assert!(err.contains("timed out"), "error must mention the timeout, got: {err}");
         assert!(
-            elapsed < Duration::from_secs(3),
-            "guard must fire near the 1s deadline, not wait out the 10s sleep (took {elapsed:?})"
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(60),
+            "guard must fire at the 1s deadline, not wait out the hang (took {elapsed:?})"
         );
     }
 }
@@ -2323,9 +2763,9 @@ mod download_deadline_tests {
 /// `connect_timeout` client path compiles and constructs on this platform.
 #[cfg(all(
     test,
-    not(target_arch = "wasm32"),
     any(
         feature = "candle-paddleocr-vl",
+        feature = "candle-deepseek-ocr",
         paddle_ocr,
         auto_rotate,
         layout_detection,
@@ -2416,6 +2856,19 @@ mod tests {
     }
 
     #[test]
+    fn download_lock_forgets_a_key_nobody_holds() {
+        let idle = std::sync::Arc::downgrade(&download_lock("xberg-io/idle-model/model.onnx"));
+        let held = download_lock("xberg-io/held-model/model.onnx");
+        let _other = download_lock("xberg-io/other-model/model.onnx");
+
+        assert!(idle.upgrade().is_none(), "an idle lock stayed in the map");
+        assert!(
+            std::sync::Arc::ptr_eq(&held, &download_lock("xberg-io/held-model/model.onnx")),
+            "a held lock must survive the prune"
+        );
+    }
+
+    #[test]
     fn download_lock_serializes_same_key_across_threads() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2458,8 +2911,9 @@ mod tests {
     any(
         feature = "ner-onnx",
         feature = "candle-paddleocr-vl",
+        feature = "candle-deepseek-ocr",
         feature = "onnx-runtime",
-        all(feature = "static-embeddings", not(target_arch = "wasm32"))
+        feature = "static-embeddings"
     )
 ))]
 mod vendored_manifest_tests {
@@ -2517,6 +2971,277 @@ mod vendored_manifest_registry_tests {
     #[test]
     fn registry_never_panics_even_when_empty() {
         let manifests = vendored_model_manifests();
-        assert!(manifests.len() <= 6, "registry declares more families than expected");
+        assert!(manifests.len() <= 9, "registry declares more families than expected");
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "ner-onnx",
+        feature = "candle-paddleocr-vl",
+        feature = "candle-deepseek-ocr",
+        feature = "onnx-runtime",
+        feature = "static-embeddings"
+    )
+))]
+#[path = "model_download/manifest_validation_tests.rs"]
+mod manifest_validation_tests;
+
+#[cfg(all(test, unix, model_download))]
+mod model_store_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const STORE_ROOT: &str = "XBERG_MODEL_STORE_TEST_ROOT";
+    const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+    const GOOD: &[u8] = b"warmed model bytes";
+
+    fn sha256(payload: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(payload))
+    }
+
+    fn store_file(root: &Path) -> PathBuf {
+        root.join("models--owner--repo")
+            .join("snapshots")
+            .join(REVISION)
+            .join("model.onnx")
+    }
+
+    fn set_modes(root: &Path, dir_mode: u32, file_mode: u32) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                set_modes(&path, dir_mode, file_mode);
+            } else {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode)).unwrap();
+            }
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    }
+
+    fn tree(root: &Path) -> Vec<(PathBuf, u64)> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            entries.push((path.clone(), metadata.len()));
+            if metadata.is_dir() {
+                entries.extend(tree(&path));
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    fn run_child(test: &str, store: &Path, writable: &Path) {
+        crate::utils::test_support::run_child_test(test, STORE_ROOT, store, |command| {
+            command
+                .env("XBERG_MODEL_PATH", store)
+                .env("HF_HUB_CACHE", writable)
+                .env("HF_HUB_OFFLINE", "1")
+                .env_remove("HUGGINGFACE_HUB_OFFLINE");
+        });
+    }
+
+    fn read_only_store(payload: &[u8]) -> tempfile::TempDir {
+        let store = tempfile::TempDir::new().unwrap();
+        let file = store_file(store.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, payload).unwrap();
+        set_modes(store.path(), 0o555, 0o444);
+        store
+    }
+
+    #[test]
+    fn a_model_resolves_from_the_read_only_store_without_writing_or_downloading() {
+        let store = read_only_store(GOOD);
+        let writable = tempfile::TempDir::new().unwrap();
+        let before = tree(store.path());
+
+        run_child(
+            "model_download::model_store_tests::resolve_from_store_child",
+            store.path(),
+            writable.path(),
+        );
+
+        assert_eq!(tree(store.path()), before, "the store must not gain or change an entry");
+        assert_eq!(std::fs::read_dir(writable.path()).unwrap().count(), 0);
+        set_modes(store.path(), 0o755, 0o644);
+    }
+
+    #[test]
+    #[ignore = "run in an isolated subprocess by a_model_resolves_from_the_read_only_store_without_writing_or_downloading"]
+    fn resolve_from_store_child() {
+        let Some(store) = crate::utils::test_support::child_test_root(STORE_ROOT) else {
+            return;
+        };
+        let resolved = hf_resolve_file("owner/repo", "model.onnx", Some(REVISION), None, Some(&sha256(GOOD))).unwrap();
+        assert_eq!(resolved, store_file(&store));
+    }
+
+    #[test]
+    fn a_corrupted_store_file_fails_verification_and_is_left_untouched() {
+        let store = read_only_store(b"bit-rotted bytes");
+        let writable = tempfile::TempDir::new().unwrap();
+        let before = tree(store.path());
+
+        run_child(
+            "model_download::model_store_tests::corrupted_store_child",
+            store.path(),
+            writable.path(),
+        );
+
+        assert_eq!(tree(store.path()), before);
+        assert_eq!(std::fs::read(store_file(store.path())).unwrap(), b"bit-rotted bytes");
+        set_modes(store.path(), 0o755, 0o644);
+    }
+
+    #[test]
+    #[ignore = "run in an isolated subprocess by a_corrupted_store_file_fails_verification_and_is_left_untouched"]
+    fn corrupted_store_child() {
+        if crate::utils::test_support::child_test_root(STORE_ROOT).is_none() {
+            return;
+        }
+        let error = hf_resolve_file("owner/repo", "model.onnx", Some(REVISION), None, Some(&sha256(GOOD))).unwrap_err();
+        assert!(error.contains("failed checksum verification"), "{error}");
+    }
+
+    fn sealed_store(payload: &[u8]) -> tempfile::TempDir {
+        let store = tempfile::TempDir::new().unwrap();
+        let file = store_file(store.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, payload).unwrap();
+        set_modes(store.path(), 0o755, 0o644);
+        crate::model_store::seal_model_store(store.path()).unwrap();
+        store
+    }
+
+    fn hashed() -> usize {
+        HASHED_FILES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_file_the_manifest_vouches_for_is_not_hashed_and_leaves_a_verification_record() {
+        let store = sealed_store(GOOD);
+        let file = store_file(store.path());
+        let roots = [store.path().to_path_buf()];
+        let trust = crate::model_store::Trust::standing_in_for_root();
+        let before = hashed();
+
+        verify_sha256_with(&file, &sha256(GOOD), "model.onnx", &roots, trust).unwrap();
+
+        assert_eq!(hashed(), before, "a vouched file must not be hashed");
+        let recorded = VERIFIED_FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&memo_key(&file))
+            .map(|verified| (verified.stamp.clone(), verified.sha256.clone()));
+        assert_eq!(
+            recorded,
+            Some((current_stamp(&file).unwrap(), sha256(GOOD))),
+            "a snapshot of a vouched file needs the record a hash would leave"
+        );
+    }
+
+    #[test]
+    fn a_file_the_manifest_does_not_vouch_for_is_hashed() {
+        let store = sealed_store(GOOD);
+        let file = store_file(store.path());
+        std::fs::write(&file, b"tampered model bytes").unwrap();
+        let roots = [store.path().to_path_buf()];
+        let trust = crate::model_store::Trust::standing_in_for_root();
+        let before = hashed();
+
+        let error = verify_sha256_with(&file, &sha256(GOOD), "model.onnx", &roots, trust).unwrap_err();
+
+        assert_eq!(hashed(), before + 1);
+        assert!(error.contains("Checksum mismatch"), "{error}");
+    }
+
+    #[test]
+    fn a_repaired_writable_copy_supersedes_a_corrupt_store_file() {
+        let store = read_only_store(b"bit-rotted bytes");
+        let writable = tempfile::TempDir::new().unwrap();
+        let repaired = store_file(writable.path());
+        std::fs::create_dir_all(repaired.parent().unwrap()).unwrap();
+        std::fs::write(&repaired, GOOD).unwrap();
+
+        run_child(
+            "model_download::model_store_tests::repaired_copy_child",
+            store.path(),
+            writable.path(),
+        );
+
+        set_modes(store.path(), 0o755, 0o644);
+    }
+
+    #[test]
+    #[ignore = "run in an isolated subprocess by a_repaired_writable_copy_supersedes_a_corrupt_store_file"]
+    fn repaired_copy_child() {
+        let Some(store) = crate::utils::test_support::child_test_root(STORE_ROOT) else {
+            return;
+        };
+        let resolved = hf_resolve_file("owner/repo", "model.onnx", Some(REVISION), None, Some(&sha256(GOOD))).unwrap();
+        assert_ne!(resolved, store_file(&store));
+        assert_eq!(std::fs::read(&resolved).unwrap(), GOOD);
+        assert_eq!(std::fs::read(store_file(&store)).unwrap(), b"bit-rotted bytes");
+    }
+
+    #[cfg(layout_detection)]
+    #[test]
+    fn an_offline_refresh_returns_the_repaired_writable_copy_of_a_corrupt_store_file() {
+        let store = read_only_store(b"bit-rotted bytes");
+        let writable = tempfile::TempDir::new().unwrap();
+        let repaired = store_file(writable.path());
+        std::fs::create_dir_all(repaired.parent().unwrap()).unwrap();
+        std::fs::write(&repaired, GOOD).unwrap();
+
+        run_child(
+            "model_download::model_store_tests::offline_refresh_child",
+            store.path(),
+            writable.path(),
+        );
+
+        set_modes(store.path(), 0o755, 0o644);
+    }
+
+    #[cfg(layout_detection)]
+    #[test]
+    #[ignore = "run in an isolated subprocess by an_offline_refresh_returns_the_repaired_writable_copy_of_a_corrupt_store_file"]
+    fn offline_refresh_child() {
+        let Some(store) = crate::utils::test_support::child_test_root(STORE_ROOT) else {
+            return;
+        };
+        let size = GOOD.len() as u64;
+        let refreshed =
+            hf_force_download_revision("owner/repo", "model.onnx", REVISION, size, &sha256(GOOD), "model").unwrap();
+        assert_ne!(refreshed, store_file(&store));
+        assert_eq!(std::fs::read(&refreshed).unwrap(), GOOD);
+
+        let error = hf_force_download_revision("owner/repo", "absent.onnx", REVISION, size, &sha256(GOOD), "model")
+            .unwrap_err();
+        assert!(error.contains("cannot refresh"), "{error}");
+    }
+
+    #[test]
+    fn store_roots_are_searched_in_order_and_a_missing_root_is_skipped() {
+        let first = tempfile::TempDir::new().unwrap();
+        let second = tempfile::TempDir::new().unwrap();
+        for (root, payload) in [(&first, b"first".as_slice()), (&second, b"second".as_slice())] {
+            let file = store_file(root.path());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, payload).unwrap();
+        }
+        let missing = first.path().join("absent");
+
+        let roots = [missing.clone(), second.path().to_path_buf(), first.path().to_path_buf()];
+        let found = hf_model_store_lookup(&roots, "owner/repo", "model.onnx", Some(REVISION));
+
+        assert_eq!(found, Some(store_file(second.path())));
+        assert!(!missing.exists(), "a lookup must not create the root");
+        assert!(in_model_store(&store_file(second.path()), &roots));
+        assert!(!in_model_store(Path::new("/elsewhere/model.onnx"), &roots));
     }
 }

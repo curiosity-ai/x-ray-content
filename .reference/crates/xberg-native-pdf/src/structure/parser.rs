@@ -3,7 +3,7 @@
 //! Parses StructTreeRoot and StructElem dictionaries according to PDF spec Section 14.7.
 
 use super::types::{StructChild, StructElem, StructTreeRoot, StructType};
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, ResolvedObject};
 use crate::error::Error;
 use crate::object::Object;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +49,10 @@ impl ParseBudget {
     /// Always `false` for an unbounded guard.
     #[inline]
     fn exceeded(&self, element_count: usize) -> bool {
+        #[cfg(test)]
+        if self.max_elements.is_some() && TEST_PARSE_CUTOFF.get().is_some_and(|cutoff| element_count >= cutoff) {
+            return true;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(deadline) = self.deadline
             && std::time::Instant::now() > deadline
@@ -57,6 +61,41 @@ impl ParseBudget {
         }
         self.max_elements.is_some_and(|max| element_count > max)
     }
+
+    fn check(&self, element_count: usize) -> Result<(), ParseFailure> {
+        if self.exceeded(element_count) {
+            return Err(ParseFailure::BudgetExceeded);
+        }
+        Ok(())
+    }
+}
+
+enum ParseFailure {
+    BudgetExceeded,
+    Pdf(Error),
+}
+
+impl From<Error> for ParseFailure {
+    fn from(error: Error) -> Self {
+        Self::Pdf(error)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PARSE_CUTOFF: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_structure_parse_cutoff<T>(after_elements: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PARSE_CUTOFF.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PARSE_CUTOFF.replace(Some(after_elements)));
+    run()
 }
 
 /// A timer for measuring elapsed time, WASM-safe.
@@ -127,67 +166,21 @@ fn decode_pdf_text_string(bytes: &[u8]) -> String {
 }
 
 /// Helper function to resolve an object (handles both direct objects and references).
-fn resolve_object(document: &PdfDocument, obj: &Object) -> Result<Object, Error> {
-    match obj {
-        Object::Reference(obj_ref) => document.load_object(*obj_ref),
-        _ => Ok(obj.clone()),
-    }
+fn resolve_object<'a>(document: &PdfDocument, obj: &'a Object) -> Result<ResolvedObject<'a>, Error> {
+    document.resolve_borrowed(obj)
 }
 
 /// Build a mapping from page object IDs to page indices.
 /// This allows resolving /Pg references in marked content references.
 ///
-/// Uses a single-pass traversal of the page tree (O(n)) instead of
-/// calling get_page_ref per page (which is O(n) per call → O(n²) total).
+/// Shares the page-tree walk of [`PdfDocument::all_page_refs`], which is
+/// cycle- and depth-guarded and infers node kind when /Type is missing.
 fn build_page_map(document: &PdfDocument) -> HashMap<u32, u32> {
     let mut page_map = HashMap::new();
-
-    let pages_ref = match document.catalog().ok().and_then(|cat| {
-        cat.as_dict()
-            .and_then(|d| d.get("Pages"))
-            .and_then(|p| p.as_reference())
-    }) {
-        Some(r) => r,
-        None => return page_map,
-    };
-
-    let mut index: u32 = 0;
-    build_page_map_recursive(document, pages_ref, &mut page_map, &mut index);
-    page_map
-}
-
-/// Recursively walk the page tree once, collecting page object IDs.
-fn build_page_map_recursive(
-    document: &PdfDocument,
-    node_ref: crate::object::ObjectRef,
-    page_map: &mut HashMap<u32, u32>,
-    index: &mut u32,
-) {
-    let node = match document.load_object(node_ref) {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-    let dict = match node.as_dict() {
-        Some(d) => d,
-        None => return,
-    };
-    let node_type = dict.get("Type").and_then(|t| t.as_name()).unwrap_or("");
-
-    match node_type {
-        "Page" => {
-            page_map.insert(node_ref.id, *index);
-            *index += 1;
-        }
-        "Pages" => {
-            if let Some(kids) = dict.get("Kids").and_then(|k| k.as_array()) {
-                let kid_refs: Vec<_> = kids.iter().filter_map(|k| k.as_reference()).collect();
-                for kid_ref in kid_refs {
-                    build_page_map_recursive(document, kid_ref, page_map, index);
-                }
-            }
-        }
-        _ => {}
+    for (index, page_ref) in document.all_page_refs().unwrap_or_default().into_iter().enumerate() {
+        page_map.entry(page_ref.id).or_insert(index as u32);
     }
+    page_map
 }
 
 /// Parse the complete structure tree from a PDF document.
@@ -204,6 +197,7 @@ fn build_page_map_recursive(
 /// * `Ok(None)` - the document is not tagged (no `/StructTreeRoot`)
 /// * `Err(Error)` - parsing failed
 pub fn parse_structure_tree(document: &PdfDocument) -> Result<Option<StructTreeRoot>, Error> {
+    let _span = tracing::debug_span!("xberg_native_pdf::structure_tree_parse", budgeted = false).entered();
     parse_structure_tree_inner(document, ParseBudget::unbounded())
 }
 
@@ -219,13 +213,29 @@ pub fn parse_structure_tree_with_budget(
     document: &PdfDocument,
     budget: Option<Duration>,
 ) -> Result<Option<StructTreeRoot>, Error> {
+    let _span = tracing::debug_span!("xberg_native_pdf::structure_tree_parse", budgeted = budget.is_some()).entered();
     parse_structure_tree_inner(document, ParseBudget::from_option(budget))
 }
 
 fn parse_structure_tree_inner(document: &PdfDocument, deadline: ParseBudget) -> Result<Option<StructTreeRoot>, Error> {
-    let parse_start = Timer::now();
+    match parse_structure_tree_checked(document, deadline) {
+        Ok(tree) => Ok(tree),
+        Err(ParseFailure::Pdf(error)) => Err(error),
+        Err(ParseFailure::BudgetExceeded) => {
+            tracing::warn!("structure tree parse budget exceeded; falling back to content order");
+            Ok(None)
+        }
+    }
+}
 
-    let catalog = document.catalog()?;
+fn parse_structure_tree_checked(
+    document: &PdfDocument,
+    deadline: ParseBudget,
+) -> Result<Option<StructTreeRoot>, ParseFailure> {
+    let parse_start = Timer::now();
+    deadline.check(0)?;
+
+    let catalog = document.catalog_shared()?;
 
     let catalog_dict = catalog
         .as_dict()
@@ -277,16 +287,13 @@ fn parse_structure_tree_inner(document: &PdfDocument, deadline: ParseBudget) -> 
     if let Some(k_obj) = struct_tree_dict.get("K") {
         let k_obj = resolve_object(document, k_obj)?;
 
-        match k_obj {
+        match &*k_obj {
             Object::Array(arr) => {
                 for elem_obj in arr {
-                    if deadline.exceeded(element_count) {
-                        tracing::warn!("structure tree parse budget exceeded; falling back to content order");
-                        return Ok(None);
-                    }
+                    deadline.check(element_count)?;
                     // Record root element IDs before descending so that a back-reference
                     // from any descendant to this root is detectable as a cycle. ~keep
-                    if let Object::Reference(obj_ref) = &elem_obj
+                    if let Object::Reference(obj_ref) = elem_obj
                         && !visited.insert(obj_ref.id)
                     {
                         tracing::warn!(
@@ -297,26 +304,28 @@ fn parse_structure_tree_inner(document: &PdfDocument, deadline: ParseBudget) -> 
                     }
                     if let Some(elem) = parse_struct_elem(
                         document,
-                        &elem_obj,
+                        elem_obj,
                         &struct_tree.role_map,
                         &page_map,
                         deadline,
                         &mut element_count,
                         &mut visited,
+                        ElemScope::root(),
                     )? {
                         struct_tree.add_root_element(elem);
                     }
                 }
             }
-            _ => {
+            k_obj => {
                 if let Some(elem) = parse_struct_elem(
                     document,
-                    &k_obj,
+                    k_obj,
                     &struct_tree.role_map,
                     &page_map,
                     deadline,
                     &mut element_count,
                     &mut visited,
+                    ElemScope::root(),
                 )? {
                     struct_tree.add_root_element(elem);
                 }
@@ -324,6 +333,7 @@ fn parse_structure_tree_inner(document: &PdfDocument, deadline: ParseBudget) -> 
         }
     }
 
+    deadline.check(element_count)?;
     tracing::debug!(
         count = element_count,
         root_count = struct_tree.root_elements.len(),
@@ -334,10 +344,33 @@ fn parse_structure_tree_inner(document: &PdfDocument, deadline: ParseBudget) -> 
     Ok(Some(struct_tree))
 }
 
+/// Maximum structure-element nesting depth; deeper subtrees are truncated so
+/// recursive parsing, traversal and drop stay within the stack.
+pub(crate) const MAX_STRUCT_DEPTH: usize = 128;
+
+/// Position of an element in the tree: its nesting depth and the nearest
+/// ancestor's resolved /Pg, which /Pg-less descendants inherit.
+#[derive(Clone, Copy)]
+struct ElemScope {
+    depth: usize,
+    page: Option<u32>,
+}
+
+impl ElemScope {
+    fn root() -> Self {
+        Self { depth: 0, page: None }
+    }
+}
+
+/// Resolves a dictionary's own /Pg reference to a page index.
+fn dict_page(dict: &HashMap<String, Object>, page_map: &HashMap<u32, u32>) -> Option<u32> {
+    match dict.get("Pg") {
+        Some(Object::Reference(pg_ref)) => page_map.get(&pg_ref.id).copied(),
+        _ => None,
+    }
+}
+
 /// Parse a structure element (StructElem) from a PDF object.
-///
-/// Returns `Ok(None)` if the deadline is exceeded, causing the caller to
-/// abandon the tree and fall back to content-stream order.
 fn parse_struct_elem(
     document: &PdfDocument,
     obj: &Object,
@@ -346,8 +379,11 @@ fn parse_struct_elem(
     deadline: ParseBudget,
     element_count: &mut usize,
     visited: &mut HashSet<u32>,
-) -> Result<Option<StructElem>, Error> {
-    if deadline.exceeded(*element_count) {
+    scope: ElemScope,
+) -> Result<Option<StructElem>, ParseFailure> {
+    deadline.check(*element_count)?;
+    if scope.depth > MAX_STRUCT_DEPTH {
+        tracing::warn!("structure tree deeper than {MAX_STRUCT_DEPTH} levels, truncating");
         return Ok(None);
     }
     *element_count += 1;
@@ -376,8 +412,9 @@ fn parse_struct_elem(
                     );
                     return Ok(None);
                 }
-                match document.load_object(obj_ref) {
+                match document.load_object_shared(obj_ref) {
                     Ok(resolved) => {
+                        let objr_page = dict_page(dict, page_map).or(scope.page);
                         return parse_struct_elem(
                             document,
                             &resolved,
@@ -386,6 +423,10 @@ fn parse_struct_elem(
                             deadline,
                             element_count,
                             visited,
+                            ElemScope {
+                                depth: scope.depth + 1,
+                                page: objr_page,
+                            },
                         );
                     }
                     Err(error) => {
@@ -425,11 +466,13 @@ fn parse_struct_elem(
         struct_elem.source_role = Some(s_name.to_string());
     }
 
-    if let Some(Object::Reference(pg_ref)) = dict.get("Pg")
-        && let Some(&page_num) = page_map.get(&pg_ref.id)
-    {
+    if let Some(page_num) = dict_page(dict, page_map) {
         struct_elem.page = Some(page_num);
     }
+    let child_scope = ElemScope {
+        depth: scope.depth,
+        page: struct_elem.page.or(scope.page),
+    };
 
     // Skip /A (attributes) during text extraction — not needed for reading order.
     // Skip /Alt (alternate description) — not needed for text extraction. ~keep
@@ -453,7 +496,7 @@ fn parse_struct_elem(
         // Load it here while we still have the reference ID, insert into visited,
         // and short-circuit if it has already been visited. ~keep
         if let Object::Reference(r) = k_obj_raw {
-            let k_resolved = match document.load_object(*r) {
+            let k_resolved = match document.load_object_shared(*r) {
                 Ok(obj) => obj,
                 Err(error) => {
                     tracing::warn!(
@@ -481,6 +524,7 @@ fn parse_struct_elem(
                 deadline,
                 element_count,
                 visited,
+                child_scope,
             )?;
         } else {
             let k_obj = resolve_object(document, k_obj_raw)?;
@@ -493,6 +537,7 @@ fn parse_struct_elem(
                 deadline,
                 element_count,
                 visited,
+                child_scope,
             )?;
         }
     }
@@ -510,14 +555,20 @@ fn parse_k_children(
     deadline: ParseBudget,
     element_count: &mut usize,
     visited: &mut HashSet<u32>,
-) -> Result<(), Error> {
+    scope: ElemScope,
+) -> Result<(), ParseFailure> {
+    let page_ctx = parent.page.or(scope.page).unwrap_or(0);
+    let child_scope = ElemScope {
+        depth: scope.depth + 1,
+        page: parent.page.or(scope.page),
+    };
     match k_obj {
         Object::Integer(mcid) => {
             // Single MCID — bare integer child references the page's
             // own content stream (ISO 32000-1:2008 §14.7.5.4.2 "MCR"
             // form is reserved for cross-stream refs). ~keep
             if let Some(mcid) = checked_mcid(*mcid) {
-                let page = parent.page.unwrap_or(0);
+                let page = page_ctx;
                 parent.add_child(StructChild::MarkedContentRef {
                     mcid,
                     page,
@@ -528,9 +579,7 @@ fn parse_k_children(
 
         Object::Array(arr) => {
             for child_obj in arr {
-                if deadline.exceeded(*element_count) {
-                    return Ok(());
-                }
+                deadline.check(*element_count)?;
 
                 // Guard against cycles before resolving: an indirect reference that has
                 // already been visited would resolve to a dictionary and slip through to
@@ -548,10 +597,10 @@ fn parse_k_children(
 
                 let child_obj = resolve_object(document, child_obj)?;
 
-                match &child_obj {
+                match &*child_obj {
                     Object::Integer(mcid) => {
                         if let Some(mcid) = checked_mcid(*mcid) {
-                            let page = parent.page.unwrap_or(0);
+                            let page = page_ctx;
                             parent.add_child(StructChild::MarkedContentRef {
                                 mcid,
                                 page,
@@ -570,12 +619,13 @@ fn parse_k_children(
                             deadline,
                             element_count,
                             visited,
+                            child_scope,
                         )? {
                             Some(child_elem) => {
                                 parent.add_child(StructChild::StructElem(Box::new(child_elem)));
                             }
                             _ => {
-                                if let Some(mcr) = parse_marked_content_ref(document, &child_obj, page_map)? {
+                                if let Some(mcr) = parse_marked_content_ref(document, &child_obj, page_map, page_ctx)? {
                                     parent.add_child(mcr);
                                 }
                             }
@@ -590,7 +640,7 @@ fn parse_k_children(
                             );
                             continue;
                         }
-                        match document.load_object(*obj_ref) {
+                        match document.load_object_shared(*obj_ref) {
                             Ok(resolved) => {
                                 match parse_struct_elem(
                                     document,
@@ -600,12 +650,15 @@ fn parse_k_children(
                                     deadline,
                                     element_count,
                                     visited,
+                                    child_scope,
                                 )? {
                                     Some(child_elem) => {
                                         parent.add_child(StructChild::StructElem(Box::new(child_elem)));
                                     }
                                     _ => {
-                                        if let Some(mcr) = parse_marked_content_ref(document, &resolved, page_map)? {
+                                        if let Some(mcr) =
+                                            parse_marked_content_ref(document, &resolved, page_map, page_ctx)?
+                                        {
                                             parent.add_child(mcr);
                                         }
                                     }
@@ -629,12 +682,21 @@ fn parse_k_children(
         }
 
         Object::Dictionary(_) => {
-            match parse_struct_elem(document, k_obj, role_map, page_map, deadline, element_count, visited)? {
+            match parse_struct_elem(
+                document,
+                k_obj,
+                role_map,
+                page_map,
+                deadline,
+                element_count,
+                visited,
+                child_scope,
+            )? {
                 Some(child_elem) => {
                     parent.add_child(StructChild::StructElem(Box::new(child_elem)));
                 }
                 _ => {
-                    if let Some(mcr) = parse_marked_content_ref(document, k_obj, page_map)? {
+                    if let Some(mcr) = parse_marked_content_ref(document, k_obj, page_map, page_ctx)? {
                         parent.add_child(mcr);
                     }
                 }
@@ -649,7 +711,7 @@ fn parse_k_children(
                 );
                 return Ok(());
             }
-            match document.load_object(*obj_ref) {
+            match document.load_object_shared(*obj_ref) {
                 Ok(resolved) => {
                     match parse_struct_elem(
                         document,
@@ -659,12 +721,13 @@ fn parse_k_children(
                         deadline,
                         element_count,
                         visited,
+                        child_scope,
                     )? {
                         Some(child_elem) => {
                             parent.add_child(StructChild::StructElem(Box::new(child_elem)));
                         }
                         _ => {
-                            if let Some(mcr) = parse_marked_content_ref(document, &resolved, page_map)? {
+                            if let Some(mcr) = parse_marked_content_ref(document, &resolved, page_map, page_ctx)? {
                                 parent.add_child(mcr);
                             }
                         }
@@ -708,6 +771,7 @@ fn parse_marked_content_ref(
     document: &PdfDocument,
     obj: &Object,
     page_map: &HashMap<u32, u32>,
+    inherited_page: u32,
 ) -> Result<Option<StructChild>, Error> {
     let dict = match obj.as_dict() {
         Some(d) => d,
@@ -729,16 +793,7 @@ fn parse_marked_content_ref(
         return Ok(None);
     };
 
-    let page = dict
-        .get("Pg")
-        .and_then(|pg_obj| {
-            if let Object::Reference(pg_ref) = pg_obj {
-                page_map.get(&pg_ref.id).copied()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
+    let page = dict_page(dict, page_map).unwrap_or(inherited_page);
 
     // Resolve /Stm to determine the MCID's content-stream scope.
     // `/StmOwn` is the "inline image" form (§14.7.5.4.2) — out of
@@ -794,7 +849,7 @@ fn resolve_mcr_scope(
         }
     };
 
-    let stm_obj = match document.load_object(stm_ref) {
+    let stm_obj = match document.load_object_shared(stm_ref) {
         Ok(o) => o,
         Err(error) => {
             tracing::warn!(
@@ -809,7 +864,7 @@ fn resolve_mcr_scope(
     };
 
     // For both streams and dictionaries, locate the dict-half. ~keep
-    let stream_dict: &HashMap<String, Object> = match &stm_obj {
+    let stream_dict: &HashMap<String, Object> = match &*stm_obj {
         Object::Stream { dict, .. } => dict,
         Object::Dictionary(d) => d,
         _ => {
@@ -920,7 +975,7 @@ mod tests {
             PdfDocument::from_bytes(pdf).unwrap()
         };
         let result = resolve_object(&doc, &obj).unwrap();
-        assert_eq!(result, Object::Integer(42));
+        assert_eq!(*result, Object::Integer(42));
     }
 
     fn minimal_test_doc() -> PdfDocument {
@@ -933,7 +988,7 @@ mod tests {
         let doc = minimal_test_doc();
         let obj = Object::Integer(5);
         let page_map = HashMap::new();
-        let result = parse_marked_content_ref(&doc, &obj, &page_map).unwrap();
+        let result = parse_marked_content_ref(&doc, &obj, &page_map, 0).unwrap();
         assert!(result.is_none());
     }
 
@@ -945,7 +1000,7 @@ mod tests {
         dict.insert("MCID".to_string(), Object::Integer(5));
         let obj = Object::Dictionary(dict);
         let page_map = HashMap::new();
-        let result = parse_marked_content_ref(&doc, &obj, &page_map).unwrap();
+        let result = parse_marked_content_ref(&doc, &obj, &page_map, 0).unwrap();
         assert!(result.is_none());
     }
 
@@ -956,7 +1011,7 @@ mod tests {
         dict.insert("Type".to_string(), Object::Name("MCR".to_string()));
         let obj = Object::Dictionary(dict);
         let page_map = HashMap::new();
-        let result = parse_marked_content_ref(&doc, &obj, &page_map).unwrap();
+        let result = parse_marked_content_ref(&doc, &obj, &page_map, 0).unwrap();
         assert!(result.is_none());
     }
 
@@ -968,7 +1023,7 @@ mod tests {
         dict.insert("MCID".to_string(), Object::Integer(7));
         let obj = Object::Dictionary(dict);
         let page_map = HashMap::new();
-        let result = parse_marked_content_ref(&doc, &obj, &page_map).unwrap();
+        let result = parse_marked_content_ref(&doc, &obj, &page_map, 0).unwrap();
         assert!(result.is_some());
         if let Some(StructChild::MarkedContentRef { mcid, page, scope }) = result {
             assert_eq!(mcid, 7);
@@ -991,7 +1046,7 @@ mod tests {
             Object::Reference(crate::object::ObjectRef { id: 10, generation: 0 }),
         );
         let obj = Object::Dictionary(dict);
-        let result = parse_marked_content_ref(&doc, &obj, &page_map).unwrap();
+        let result = parse_marked_content_ref(&doc, &obj, &page_map, 0).unwrap();
         if let Some(StructChild::MarkedContentRef { mcid, page, scope }) = result {
             assert_eq!(mcid, 3);
             assert_eq!(page, 2);

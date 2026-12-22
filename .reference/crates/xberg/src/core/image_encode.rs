@@ -15,14 +15,12 @@ use crate::core::config::extraction::ImageOutputFormat;
 #[cfg(feature = "svg")]
 use crate::core::config::extraction::SvgOptions;
 use crate::error::XbergError;
+use crate::extraction::image_decode::{
+    FLATTEN_ALPHA_BYTES_PER_PIXEL, decode_standard_image_with_format_and_security_limits,
+    decode_standard_image_with_security_limits, flatten_alpha, validate_dynamic_image_additional_live_bytes,
+};
 #[cfg(feature = "heic")]
-use crate::extraction::image_decode::{
-    ImageDecodeBudget, copy_decoded_rows, decoded_byte_count, image_dimension_error,
-};
-use crate::extraction::image_decode::{
-    decode_standard_image_with_format_and_security_limits, decode_standard_image_with_security_limits,
-    validate_dynamic_image_additional_live_bytes,
-};
+use crate::extraction::image_decode::{ImageDecodeBudget, decoded_byte_count, image_dimension_error};
 use crate::extractors::security::SecurityLimits;
 use crate::types::ExtractedImage;
 
@@ -49,14 +47,6 @@ pub(crate) enum EncodeWarning {
         /// Name of the target format (e.g. `"jpeg"`, `"webp"`).
         target_format: &'static str,
         /// Underlying error message from the encoder.
-        message: String,
-    },
-    /// The encoder for the target format is not available at runtime.
-    #[cfg(feature = "heic")]
-    EncoderUnavailable {
-        /// Name of the target format.
-        target_format: &'static str,
-        /// Details about why the encoder is unavailable.
         message: String,
     },
     /// The requested conversion direction is not supported (e.g. raster → SVG).
@@ -88,10 +78,6 @@ impl std::fmt::Display for EncodeWarning {
             }
             EncodeWarning::EncodeFailed { target_format, message } => {
                 write!(f, "failed to encode image as {target_format}: {message}")
-            }
-            #[cfg(feature = "heic")]
-            EncodeWarning::EncoderUnavailable { target_format, message } => {
-                write!(f, "encoder for {target_format} is unavailable: {message}")
             }
             #[cfg(feature = "svg")]
             EncodeWarning::UnsupportedDirection { from_format, to_format } => {
@@ -159,15 +145,25 @@ pub(crate) fn re_encode(
         });
     }
 
-    let dynamic = decode_source(image, limits)?;
-    validate_reencode_peak(&dynamic, target, image.data.len(), limits)?;
-
-    let (new_bytes, new_format) = encode_to_target(&dynamic, target)?;
+    let (new_bytes, new_format) = transcode(&image.data, &image.format, target, limits)?;
 
     image.data = Bytes::from(new_bytes);
     image.format = Cow::Borrowed(new_format);
 
     Ok(true)
+}
+
+/// Decode `data` of the given source `format` and encode it as `target`, without taking
+/// ownership of the source bytes.
+pub(crate) fn transcode(
+    data: &[u8],
+    format: &str,
+    target: ImageOutputFormat,
+    limits: &SecurityLimits,
+) -> Result<(Vec<u8>, &'static str), EncodeWarning> {
+    let dynamic = decode_source(data, format, limits)?;
+    validate_reencode_peak(&dynamic, target, data.len(), limits)?;
+    encode_to_target(&dynamic, target)
 }
 
 const ENCODE_FIXED_OVERHEAD_BYTES: u64 = 256 * 1024;
@@ -184,6 +180,9 @@ fn validate_reencode_peak(
     let additional_bytes_per_pixel = match target {
         ImageOutputFormat::Native => 0,
         ImageOutputFormat::Png | ImageOutputFormat::Webp { .. } => PNG_WEBP_ENCODE_BYTES_PER_PIXEL,
+        ImageOutputFormat::Jpeg { .. } if image.color().has_alpha() => {
+            JPEG_ENCODE_BYTES_PER_PIXEL + FLATTEN_ALPHA_BYTES_PER_PIXEL
+        }
         ImageOutputFormat::Jpeg { .. } => JPEG_ENCODE_BYTES_PER_PIXEL,
         ImageOutputFormat::Heif { .. } => HEIF_ENCODE_LIVE_BYTES_PER_PIXEL,
         #[cfg(feature = "svg")]
@@ -286,14 +285,19 @@ fn sanitize_svg(data: &[u8]) -> Result<String, EncodeWarning> {
 
     let opts = usvg::Options {
         resources_dir: None,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
         ..usvg::Options::default()
     };
 
-    let tree = usvg::Tree::from_data(data, &opts).map_err(|e| EncodeWarning::DecodeFailed {
+    // `font` exists only when another crate turns on usvg's `text` feature.
+    #[allow(clippy::needless_update)]
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(data, &opts, &resolvers).map_err(|e| EncodeWarning::DecodeFailed {
         source_format: "svg".to_string(),
         message: e.to_string(),
     })?;
@@ -326,14 +330,19 @@ fn rasterize_svg(
     let opts = usvg::Options {
         resources_dir: None,
         dpi: svg_options.render_dpi,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
         ..usvg::Options::default()
     };
 
-    let tree = usvg::Tree::from_data(data, &opts).map_err(|e| EncodeWarning::DecodeFailed {
+    // `font` exists only when another crate turns on usvg's `text` feature.
+    #[allow(clippy::needless_update)]
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(data, &opts, &resolvers).map_err(|e| EncodeWarning::DecodeFailed {
         source_format: "svg".to_string(),
         message: e.to_string(),
     })?;
@@ -374,20 +383,20 @@ fn rasterize_svg(
 ///
 /// The dispatch order is:
 /// 1. Known format strings → the format-specific `image` decoder
-/// 2. `"heic"` / `"heif"` / `"HEIC"` / `"HEIF"` → `xberg-libheif` (feature `heic`)
+/// 2. `"heic"` / `"heif"` / `"HEIC"` / `"HEIF"` → `heifer` (feature `heic`)
 /// 3. `"unknown"` or anything else → magic-byte auto-detect
-fn decode_source(image: &ExtractedImage, limits: &SecurityLimits) -> Result<DynamicImage, EncodeWarning> {
-    let format_lc = image.format.to_ascii_lowercase();
+fn decode_source(data: &[u8], format: &str, limits: &SecurityLimits) -> Result<DynamicImage, EncodeWarning> {
+    let format_lc = format.to_ascii_lowercase();
 
     #[cfg(feature = "heic")]
     if matches!(format_lc.as_str(), "heic" | "heif") {
-        return decode_heic(&image.data, &format_lc, limits);
+        return decode_heic(data, &format_lc, limits);
     }
 
     #[cfg(not(feature = "heic"))]
     if matches!(format_lc.as_str(), "heic" | "heif") {
         return Err(EncodeWarning::Undecodable {
-            source_format: image.format.to_string(),
+            source_format: format.to_string(),
         });
     }
 
@@ -403,21 +412,18 @@ fn decode_source(image: &ExtractedImage, limits: &SecurityLimits) -> Result<Dyna
     };
 
     match maybe_fmt {
-        Some(format) => {
-            decode_standard_image_with_format_and_security_limits(&image.data, format, limits).map_err(|error| {
-                EncodeWarning::DecodeFailed {
-                    source_format: image.format.to_string(),
-                    message: error.to_string(),
-                }
-            })
-        }
-        None => decode_standard_image_with_security_limits(&image.data, limits).map_err(|error| match error {
+        Some(image_format) => decode_standard_image_with_format_and_security_limits(data, image_format, limits)
+            .map_err(|error| EncodeWarning::DecodeFailed {
+                source_format: format.to_string(),
+                message: error.to_string(),
+            }),
+        None => decode_standard_image_with_security_limits(data, limits).map_err(|error| match error {
             XbergError::Validation { .. } => EncodeWarning::DecodeFailed {
-                source_format: image.format.to_string(),
+                source_format: format.to_string(),
                 message: error.to_string(),
             },
             _ => EncodeWarning::Undecodable {
-                source_format: image.format.to_string(),
+                source_format: format.to_string(),
             },
         }),
     }
@@ -462,74 +468,31 @@ fn validate_heic_encoded_input_budget(
         })
 }
 
-/// Decode a HEIC/HEIF image via `xberg-libheif` into a [`DynamicImage`].
+/// Decode a HEIC/HEIF/AVIF image into a [`DynamicImage`] with `heifer`.
 ///
 /// The decoded output is always RGBA8 so that the subsequent encode step has a
 /// uniform input regardless of the source chroma.
 #[cfg(feature = "heic")]
 fn decode_heic(data: &[u8], source_format: &str, limits: &SecurityLimits) -> Result<DynamicImage, EncodeWarning> {
-    use xberg_libheif::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+    use crate::extraction::heif::{heifer_image_size, heifer_options};
 
+    let decode_failed = |message: String| EncodeWarning::DecodeFailed {
+        source_format: source_format.to_string(),
+        message,
+    };
     validate_heic_encoded_input_budget(data.len(), source_format, limits)?;
-    let context = HeifContext::read_from_bytes(data).map_err(|err| EncodeWarning::DecodeFailed {
-        source_format: source_format.to_string(),
-        message: format!("{err:?}"),
-    })?;
-
-    let handle = context
-        .primary_image_handle()
-        .map_err(|err| EncodeWarning::DecodeFailed {
-            source_format: source_format.to_string(),
-            message: format!("{err:?}"),
-        })?;
-
-    let width = handle.width();
-    let height = handle.height();
+    let (width, height) = heifer_image_size(data).map_err(|error| decode_failed(error.to_string()))?;
     validate_heic_decode_budget(width, height, source_format, data.len(), limits)?;
-
-    let lib = LibHeif::new();
-    let heif_img = lib
-        .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
-        .map_err(|err| EncodeWarning::DecodeFailed {
-            source_format: source_format.to_string(),
-            message: format!("{err:?}"),
-        })?;
-
-    let planes = heif_img.planes();
-    let plane = planes.interleaved.as_ref().ok_or_else(|| EncodeWarning::DecodeFailed {
-        source_format: source_format.to_string(),
-        message: "HEIF image has no interleaved plane".to_string(),
-    })?;
-
-    let decoded_width = heif_img.width();
-    let decoded_height = heif_img.height();
-    if decoded_width != width || decoded_height != height {
-        return Err(EncodeWarning::DecodeFailed {
-            source_format: source_format.to_string(),
-            message: format!(
-                "HEIF decoded dimensions {decoded_width}x{decoded_height} do not match declared dimensions {width}x{height}"
-            ),
-        });
+    let decoded =
+        heifer::decode_srgb_rgba8(data, &heifer_options(limits)).map_err(|error| decode_failed(error.to_string()))?;
+    if (decoded.width, decoded.height) != (width, height) {
+        return Err(decode_failed(format!(
+            "HEIF decoded dimensions {}x{} do not match declared dimensions {width}x{height}",
+            decoded.width, decoded.height,
+        )));
     }
-
-    let rgba_bytes = copy_decoded_rows(
-        plane.data,
-        plane.stride,
-        width,
-        height,
-        u64::from(image::ColorType::Rgba8.bytes_per_pixel()),
-    )
-    .map_err(|error| EncodeWarning::DecodeFailed {
-        source_format: source_format.to_string(),
-        message: error.to_string(),
-    })?;
-
-    let rgba_img =
-        image::RgbaImage::from_raw(width, height, rgba_bytes).ok_or_else(|| EncodeWarning::DecodeFailed {
-            source_format: source_format.to_string(),
-            message: format!("RGBA buffer does not fit {width}×{height} image"),
-        })?;
-
+    let rgba_img = image::RgbaImage::from_raw(width, height, decoded.data)
+        .ok_or_else(|| decode_failed(format!("RGBA buffer does not fit {width}×{height} image")))?;
     Ok(DynamicImage::ImageRgba8(rgba_img))
 }
 
@@ -607,15 +570,19 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, EncodeWarning> {
     Ok(buf)
 }
 
-/// Encode `img` as JPEG at the given quality (1–100).
+/// Encode `img` as JPEG at the given quality (1–100). JPEG has no alpha, so transparent pixels
+/// are composited onto a background first.
 fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, EncodeWarning> {
     use image::codecs::jpeg::JpegEncoder;
     let mut buf: Vec<u8> = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
-    encoder.encode_image(img).map_err(|err| EncodeWarning::EncodeFailed {
-        target_format: "jpeg",
-        message: err.to_string(),
-    })?;
+    let flattened = flatten_alpha(img);
+    encoder
+        .encode_image(flattened.as_ref().unwrap_or(img))
+        .map_err(|err| EncodeWarning::EncodeFailed {
+            target_format: "jpeg",
+            message: err.to_string(),
+        })?;
     Ok(buf)
 }
 
@@ -635,416 +602,17 @@ fn encode_webp_lossless(img: &DynamicImage) -> Result<Vec<u8>, EncodeWarning> {
     Ok(buf)
 }
 
-/// Encode `img` as HEIF/HEVC using `xberg-libheif`.
-///
-/// The pixel data is first converted to RGBA8 (via `DynamicImage::to_rgba8`)
-/// and then written into a libheif interleaved plane before encoding.
+/// Encode `img` as HEIF/HEVC with `heifer`'s pure-Rust encoder, from its RGBA8 pixels.
 #[cfg(feature = "heic")]
 fn encode_heif(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, EncodeWarning> {
-    use xberg_libheif::{
-        Channel, ColorSpace, CompressionFormat, EncoderQuality, HeifContext, Image, LibHeif, RgbChroma,
-    };
-
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
-
-    let mut context = HeifContext::new().map_err(|err| EncodeWarning::EncoderUnavailable {
+    let options = heifer::EncodeOptions::new().with_quality(quality);
+    heifer::encode_rgba8(width, height, rgba.as_raw(), &options).map_err(|err| EncodeWarning::EncodeFailed {
         target_format: "heif",
-        message: format!("HeifContext::new failed: {err:?}"),
-    })?;
-
-    let mut heif_img =
-        Image::new(width, height, ColorSpace::Rgb(RgbChroma::Rgba)).map_err(|err| EncodeWarning::EncodeFailed {
-            target_format: "heif",
-            message: format!("Image::new failed: {err:?}"),
-        })?;
-
-    heif_img
-        .create_plane(Channel::Interleaved, width, height, 8)
-        .map_err(|err| EncodeWarning::EncodeFailed {
-            target_format: "heif",
-            message: format!("create_plane failed: {err:?}"),
-        })?;
-
-    {
-        let mut planes = heif_img.planes_mut();
-        let plane = planes.interleaved.as_mut().ok_or(EncodeWarning::EncodeFailed {
-            target_format: "heif",
-            message: "interleaved plane missing after create_plane".to_string(),
-        })?;
-        let row_size = (width as usize) * 4;
-        for (dst_row, src_row) in plane.data.chunks_mut(plane.stride).zip(rgba.chunks_exact(row_size)) {
-            dst_row[..row_size].copy_from_slice(src_row);
-        }
-    }
-
-    let lib = LibHeif::new();
-    let mut encoder =
-        lib.encoder_for_format(CompressionFormat::Hevc)
-            .map_err(|err| EncodeWarning::EncoderUnavailable {
-                target_format: "heif",
-                message: format!("no HEVC encoder available: {err:?}"),
-            })?;
-
-    encoder
-        .set_quality(EncoderQuality::Lossy(quality))
-        .map_err(|err| EncodeWarning::EncodeFailed {
-            target_format: "heif",
-            message: format!("set_quality failed: {err:?}"),
-        })?;
-
-    context
-        .encode_image(&heif_img, &mut encoder, None)
-        .map_err(|err| EncodeWarning::EncodeFailed {
-            target_format: "heif",
-            message: format!("encode_image failed: {err:?}"),
-        })?;
-
-    context.write_to_bytes().map_err(|err| EncodeWarning::EncodeFailed {
-        target_format: "heif",
-        message: format!("write_to_bytes failed: {err:?}"),
+        message: err.to_string(),
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Thin wrapper around `re_encode` that supplies default `SvgOptions` when the
-    /// `svg` feature is active, so callers in this test module need not repeat the
-    /// cfg-gated argument at every call site.
-    fn re_encode_default(image: &mut ExtractedImage, target: ImageOutputFormat) -> Result<bool, EncodeWarning> {
-        re_encode(
-            image,
-            target,
-            &SecurityLimits::default(),
-            #[cfg(feature = "svg")]
-            &SvgOptions::default(),
-        )
-    }
-
-    #[test]
-    fn reencode_honors_request_security_limit() {
-        let original = make_png_bytes();
-        let mut image = make_image(original.clone(), "png");
-        let limits = SecurityLimits {
-            max_content_size: 1_024,
-            ..Default::default()
-        };
-
-        let result = re_encode(
-            &mut image,
-            ImageOutputFormat::Jpeg { quality: 85 },
-            &limits,
-            #[cfg(feature = "svg")]
-            &SvgOptions::default(),
-        );
-
-        assert!(matches!(result, Err(EncodeWarning::EncodeFailed { .. })));
-        assert_eq!(image.data, original, "a rejected re-encode must preserve source bytes");
-    }
-
-    /// Create a minimal valid 4×4 PNG image as `Bytes` for use in tests.
-    fn make_png_bytes() -> Bytes {
-        let img = image::RgbImage::new(4, 4);
-        let mut buf: Vec<u8> = Vec::new();
-        DynamicImage::ImageRgb8(img)
-            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
-            .expect("test PNG encode");
-        Bytes::from(buf)
-    }
-
-    /// Create a minimal valid 4×4 JPEG image as `Bytes` for use in tests.
-    fn make_jpeg_bytes() -> Bytes {
-        use image::codecs::jpeg::JpegEncoder;
-        let img = image::RgbImage::new(4, 4);
-        let mut buf: Vec<u8> = Vec::new();
-        JpegEncoder::new_with_quality(&mut buf, 85)
-            .encode_image(&DynamicImage::ImageRgb8(img))
-            .expect("test JPEG encode");
-        Bytes::from(buf)
-    }
-
-    /// Create a minimal `ExtractedImage` from raw bytes and a format string.
-    fn make_image(data: Bytes, format: &'static str) -> ExtractedImage {
-        ExtractedImage {
-            data,
-            format: Cow::Borrowed(format),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn native_target_no_op() {
-        let original_data = make_png_bytes();
-        let mut image = make_image(original_data.clone(), "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Native);
-        assert!(matches!(result, Ok(false)), "Native must return Ok(false)");
-        assert_eq!(image.data, original_data, "bytes must be untouched");
-        assert_eq!(image.format.as_ref(), "png", "format must be untouched");
-    }
-
-    #[test]
-    fn same_format_no_op() {
-        let original_data = make_png_bytes();
-        let mut image = make_image(original_data.clone(), "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Png);
-        assert!(matches!(result, Ok(false)), "already-PNG → Png must return Ok(false)");
-        assert_eq!(image.data, original_data, "bytes must be untouched");
-    }
-
-    #[test]
-    fn png_to_jpeg() {
-        let mut image = make_image(make_png_bytes(), "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Jpeg { quality: 85 });
-        assert!(
-            matches!(result, Ok(true)),
-            "png→jpeg must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "jpeg");
-        let guessed = image::guess_format(&image.data).expect("should detect valid JPEG");
-        assert_eq!(guessed, ImageFormat::Jpeg);
-    }
-
-    #[test]
-    fn jpeg_to_png() {
-        let mut image = make_image(make_jpeg_bytes(), "jpeg");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Png);
-        assert!(
-            matches!(result, Ok(true)),
-            "jpeg→png must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "png");
-        let guessed = image::guess_format(&image.data).expect("should detect valid PNG");
-        assert_eq!(guessed, ImageFormat::Png);
-    }
-
-    #[test]
-    fn png_to_webp() {
-        let mut image = make_image(make_png_bytes(), "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Webp { quality: 80 });
-        assert!(
-            matches!(result, Ok(true)),
-            "png→webp must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "webp");
-        let guessed = image::guess_format(&image.data).expect("should detect valid WebP");
-        assert_eq!(guessed, ImageFormat::WebP);
-    }
-
-    /// Without `svg` feature: SVG is untranslatable → `Err(Undecodable)`.
-    /// With `svg` feature: SVG → PNG rasterizes successfully → `Ok(true)`.
-    #[test]
-    fn svg_to_png_behaviour() {
-        let svg_bytes = Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>");
-        let original_data = svg_bytes.clone();
-        let mut image = make_image(svg_bytes, "svg");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Png);
-        #[cfg(not(feature = "svg"))]
-        assert!(
-            matches!(result, Err(EncodeWarning::Undecodable { ref source_format }) if source_format == "svg"),
-            "svg (no svg feature) must return Err(Undecodable); got {result:?}",
-        );
-        #[cfg(not(feature = "svg"))]
-        {
-            assert_eq!(image.data, original_data);
-            assert_eq!(image.format.as_ref(), "svg");
-        }
-        #[cfg(feature = "svg")]
-        assert!(
-            matches!(result, Ok(true)),
-            "svg→png (svg feature) must return Ok(true); got {result:?}",
-        );
-        #[cfg(feature = "svg")]
-        {
-            assert_eq!(image.format.as_ref(), "png");
-            let _ = original_data;
-        }
-    }
-
-    #[test]
-    fn corrupt_png_decode_fails() {
-        let corrupt = Bytes::from_static(b"\x89PNG\r\n\x1a\ncorrupt garbage bytes here");
-        let original_data = corrupt.clone();
-        let mut image = make_image(corrupt, "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Jpeg { quality: 85 });
-        assert!(
-            matches!(result, Err(EncodeWarning::DecodeFailed { ref source_format, .. }) if source_format == "png"),
-            "corrupt PNG must return Err(DecodeFailed); got {result:?}",
-        );
-        assert_eq!(image.data, original_data, "bytes must be untouched on decode failure");
-    }
-
-    #[test]
-    fn should_reject_oversized_declared_dimensions_before_reencoding() {
-        let oversized = crate::extraction::image_decode::bmp_with_declared_dimensions(6_000, 6_000);
-        let mut image = make_image(Bytes::from(oversized), "bmp");
-
-        let result = re_encode_default(&mut image, ImageOutputFormat::Png);
-
-        assert!(
-            matches!(result, Err(EncodeWarning::DecodeFailed { ref message, .. }) if message.contains("security_limits.max_content_size")),
-            "oversized image must fail at the decoded-image budget; got {result:?}"
-        );
-    }
-
-    #[test]
-    fn unknown_format_auto_detects() {
-        let png_bytes = make_png_bytes();
-        let mut image = make_image(png_bytes, "unknown");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Jpeg { quality: 85 });
-        assert!(
-            matches!(result, Ok(true)),
-            "unknown-format valid PNG→jpeg must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "jpeg");
-    }
-
-    #[test]
-    fn quality_out_of_range_clamps() {
-        let mut image = make_image(make_png_bytes(), "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Jpeg { quality: 200 });
-        assert!(
-            matches!(result, Ok(true)),
-            "quality 200 should clamp and encode; got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "jpeg");
-    }
-
-    #[cfg(feature = "svg")]
-    #[test]
-    fn svg_sanitize_pass_on_native_target() {
-        let svg_bytes = Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>");
-        let mut image = make_image(svg_bytes, "svg");
-        let opts = SvgOptions {
-            sanitize: true,
-            render_dpi: 96.0,
-        };
-        let result = re_encode(&mut image, ImageOutputFormat::Native, &SecurityLimits::default(), &opts);
-        assert!(
-            matches!(result, Ok(true)),
-            "SVG sanitize on Native must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "svg", "format must remain 'svg'");
-        std::str::from_utf8(&image.data).expect("sanitized SVG must be valid UTF-8");
-    }
-
-    #[cfg(feature = "svg")]
-    #[test]
-    fn svg_no_sanitize_native_is_noop() {
-        let svg_bytes = Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>");
-        let original_data = svg_bytes.clone();
-        let mut image = make_image(svg_bytes, "svg");
-        let opts = SvgOptions {
-            sanitize: false,
-            render_dpi: 96.0,
-        };
-        let result = re_encode(&mut image, ImageOutputFormat::Native, &SecurityLimits::default(), &opts);
-        assert!(
-            matches!(result, Ok(false)),
-            "SVG no-sanitize on Native must return Ok(false); got {result:?}"
-        );
-        assert_eq!(image.data, original_data);
-    }
-
-    #[cfg(feature = "svg")]
-    #[test]
-    fn svg_to_svg_sanitize_roundtrip() {
-        let svg_bytes = Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>");
-        let mut image = make_image(svg_bytes, "svg");
-        let result = re_encode(
-            &mut image,
-            ImageOutputFormat::Svg,
-            &SecurityLimits::default(),
-            &SvgOptions::default(),
-        );
-        assert!(
-            matches!(result, Ok(true)),
-            "svg→svg must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "svg");
-        std::str::from_utf8(&image.data).expect("output must be valid UTF-8");
-    }
-
-    #[cfg(feature = "svg")]
-    #[test]
-    fn raster_to_svg_returns_unsupported_direction() {
-        let mut image = make_image(make_png_bytes(), "png");
-        let result = re_encode(
-            &mut image,
-            ImageOutputFormat::Svg,
-            &SecurityLimits::default(),
-            &SvgOptions::default(),
-        );
-        assert!(
-            matches!(result, Err(EncodeWarning::UnsupportedDirection { ref from_format, to_format: "svg" }) if from_format == "png"),
-            "png→svg must return Err(UnsupportedDirection); got {result:?}",
-        );
-        let guessed = image::guess_format(&image.data).expect("data must still be valid PNG");
-        assert_eq!(guessed, ImageFormat::Png);
-    }
-
-    #[cfg(feature = "svg")]
-    #[test]
-    fn svg_to_jpeg_rasterizes() {
-        let svg_bytes = Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>");
-        let mut image = make_image(svg_bytes, "svg");
-        let result = re_encode(
-            &mut image,
-            ImageOutputFormat::Jpeg { quality: 85 },
-            &SecurityLimits::default(),
-            &SvgOptions::default(),
-        );
-        assert!(
-            matches!(result, Ok(true)),
-            "svg→jpeg must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "jpeg");
-        let guessed = image::guess_format(&image.data).expect("output must be valid JPEG");
-        assert_eq!(guessed, ImageFormat::Jpeg);
-    }
-
-    #[cfg(feature = "heic")]
-    #[test]
-    fn png_to_heif_round_trip() {
-        let mut image = make_image(make_png_bytes(), "png");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Heif { quality: 80 });
-        assert!(
-            matches!(result, Ok(true)),
-            "png→heif must return Ok(true); got {result:?}"
-        );
-        assert_eq!(image.format.as_ref(), "heif");
-        let context = xberg_libheif::HeifContext::read_from_bytes(&image.data).expect("output should be valid HEIF");
-        let handle = context.primary_image_handle().expect("should have primary image");
-        assert_eq!(handle.width(), 4);
-        assert_eq!(handle.height(), 4);
-    }
-
-    #[cfg(feature = "heic")]
-    #[test]
-    fn heif_same_format_no_op() {
-        let mut image = make_image(Bytes::from_static(b"placeholder"), "heif");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Heif { quality: 80 });
-        assert!(matches!(result, Ok(false)), "heif→heif must return Ok(false)");
-    }
-
-    #[cfg(feature = "heic")]
-    #[test]
-    fn heic_format_string_matches() {
-        let mut image = make_image(Bytes::from_static(b"placeholder"), "heic");
-        let result = re_encode_default(&mut image, ImageOutputFormat::Heif { quality: 80 });
-        assert!(matches!(result, Ok(false)), "heic→Heif must return Ok(false)");
-    }
-
-    #[cfg(feature = "heic")]
-    #[test]
-    fn should_reject_oversized_heic_dimensions_before_reencoding_decode() {
-        let error = validate_heic_decode_budget(6_000, 6_000, "heic", 0, &SecurityLimits::default())
-            .expect_err("oversized HEIC must fail at the decoded-image budget");
-
-        assert!(
-            matches!(error, EncodeWarning::DecodeFailed { ref message, .. } if message.contains("security_limits.max_content_size")),
-            "unexpected error: {error}"
-        );
-    }
-}
+mod tests;

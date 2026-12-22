@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::extractors::ccitt_bilevel;
 use crate::geometry::Rect;
 use crate::object::ObjectRef;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::path::Path;
 
@@ -49,6 +50,9 @@ pub struct PdfImage {
     /// additive-clamp fallback.
     #[serde(skip)]
     icc_profile: Option<std::sync::Arc<crate::color::IccProfile>>,
+    /// Where the transform for `icc_profile` is compiled once for every image of the document.
+    #[serde(skip)]
+    icc_cache: ImageIccCache,
     /// Rendering intent from the image dictionary's `/Intent`, or the
     /// graphics-state default per ISO 32000-1:2008 §8.6.5.8.
     rendering_intent: crate::color::RenderingIntent,
@@ -75,6 +79,82 @@ pub struct PdfImage {
     /// owed (e.g. a `/Decode [1 0]` inversion) on every sub-byte image.
     #[serde(skip)]
     decode_folded_in: bool,
+    /// For an `/Indexed` image, the raw index stream unpacked to one byte per
+    /// pixel (values `0..=2^bpc-1`), kept alongside the palette-expanded RGB
+    /// `data` holds for display. A colour-key `/Mask` on an Indexed image
+    /// states its range in this index space (ISO 32000-1 §8.9.6.4), not in
+    /// the expanded RGB `samples_are_raw` tracks — so that flag alone cannot
+    /// tell a consumer whether masking is possible. `None` for every other
+    /// colour space. A JPX-coded Indexed image keeps its decoded index plane
+    /// here only when it carries a colour-key `/Mask`. (GH#1899, GH#1885) ~keep
+    #[serde(skip)]
+    raw_indexed_samples: Option<Vec<u8>>,
+    /// The raw samples, one byte per component per pixel in the declared bit depth, kept only
+    /// when the dictionary carries a colour-key `/Mask` and an image unpacked from 1, 2 or 4 bits
+    /// or with a `/Decode` folded in left that space (GH#1904). The mask ranges are written in that
+    /// space, so the renderer tests the mask against these instead. An `/Indexed` image keeps its
+    /// indices in `raw_indexed_samples`. ~keep
+    #[serde(skip)]
+    color_key_samples: Option<Vec<u8>>,
+    /// The JPEG 2000 opacity channel and whether its colour is already premultiplied, kept only
+    /// when `/SMaskInData` is 1 or 2 and the image has no `/SMask`. (GH#1902) ~keep
+    #[serde(skip)]
+    soft_mask_in_data: Option<JpxSoftMaskInData>,
+    /// For a `/Separation` image, what each stored sample paints. `data` keeps the tints, which
+    /// separation-plate routing reads, so every conversion to displayable pixels maps them through
+    /// this. (GH#3972) ~keep
+    #[serde(skip)]
+    separation_tints: Option<std::sync::Arc<super::separation_tints::SeparationTintLut>>,
+    /// For a `/DeviceN` image, what each tuple of stored samples paints. `data` keeps the tints for
+    /// separation-plate routing, as for `separation_tints`. (GH#3975) ~keep
+    #[serde(skip)]
+    devicen_tints: Option<std::sync::Arc<super::devicen_tints::DeviceNTints>>,
+}
+
+/// The document cache an extracted image compiles its transform in; `None` for an image built
+/// by a caller. A cache is not part of what an image is, so it never affects equality.
+#[derive(Clone, Default)]
+struct ImageIccCache(Option<std::sync::Arc<crate::color::DocumentIccCache>>);
+
+impl ImageIccCache {
+    fn transform(
+        &self,
+        profile: &std::sync::Arc<crate::color::IccProfile>,
+        intent: crate::color::RenderingIntent,
+    ) -> std::sync::Arc<crate::color::Transform> {
+        match &self.0 {
+            Some(cache) => cache.transform(profile, intent).0,
+            None => std::sync::Arc::new(crate::color::Transform::new_srgb_target(profile.clone(), intent)),
+        }
+    }
+}
+
+impl PartialEq for ImageIccCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for ImageIccCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Shared" } else { "None" })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct JpxSoftMaskInData {
+    samples: Vec<u8>,
+    premultiplied: bool,
+}
+
+impl JpxSoftMaskInData {
+    pub(crate) fn samples(&self) -> &[u8] {
+        &self.samples
+    }
+
+    pub(crate) fn is_premultiplied(&self) -> bool {
+        self.premultiplied
+    }
 }
 
 impl PdfImage {
@@ -91,9 +171,15 @@ impl PdfImage {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             ccitt_params: None,
             icc_profile: None,
+            icc_cache: ImageIccCache::default(),
             rendering_intent: crate::color::RenderingIntent::default(),
             samples_are_raw: true,
             decode_folded_in: false,
+            raw_indexed_samples: None,
+            color_key_samples: None,
+            soft_mask_in_data: None,
+            separation_tints: None,
+            devicen_tints: None,
         }
     }
 
@@ -122,6 +208,48 @@ impl PdfImage {
         self.decode_folded_in = folded;
     }
 
+    /// The raw index stream of an `/Indexed` image, one byte per pixel, kept
+    /// beside the palette-expanded RGB `data()` holds for display. `None` for
+    /// every non-Indexed image and for a JPX-coded Indexed image. See the
+    /// field docs. (GH#1899)
+    pub(crate) fn raw_indexed_samples(&self) -> Option<&[u8]> {
+        self.raw_indexed_samples.as_deref()
+    }
+
+    /// Record an `/Indexed` image's raw index plane.
+    pub(crate) fn set_raw_indexed_samples(&mut self, samples: Vec<u8>) {
+        self.raw_indexed_samples = Some(samples);
+    }
+
+    /// The raw samples a colour-key `/Mask` is tested against, when the stored samples left the
+    /// raw sample space.
+    pub(crate) fn color_key_samples(&self) -> Option<&[u8]> {
+        self.color_key_samples.as_deref()
+    }
+
+    /// The opacity channel a JPEG 2000 image carries as its soft mask (`/SMaskInData`).
+    pub(crate) fn soft_mask_in_data(&self) -> Option<&JpxSoftMaskInData> {
+        self.soft_mask_in_data.as_ref()
+    }
+
+    /// Whether the stored samples are tints that display only through a tint transform, so no
+    /// conversion may read them as gray, RGB or CMYK. (GH#3972, GH#3975)
+    pub fn paints_through_tints(&self) -> bool {
+        self.separation_tints.is_some() || self.devicen_tints.is_some()
+    }
+
+    /// The ink count of a `/DeviceN` image whose tuples paint through its tint transform.
+    pub(crate) fn devicen_inks(&self) -> Option<usize> {
+        self.devicen_tints
+            .as_deref()
+            .map(super::devicen_tints::DeviceNTints::inks)
+    }
+
+    /// What each stored sample of a `/Separation` image paints; see the field docs.
+    pub(crate) fn separation_tints(&self) -> Option<&super::separation_tints::SeparationTintLut> {
+        self.separation_tints.as_deref()
+    }
+
     /// Create a new PDF image with spatial metadata.
     pub fn with_spatial(
         width: u32,
@@ -144,9 +272,15 @@ impl PdfImage {
             matrix,
             ccitt_params: None,
             icc_profile: None,
+            icc_cache: ImageIccCache::default(),
             rendering_intent: crate::color::RenderingIntent::default(),
             samples_are_raw: true,
             decode_folded_in: false,
+            raw_indexed_samples: None,
+            color_key_samples: None,
+            soft_mask_in_data: None,
+            separation_tints: None,
+            devicen_tints: None,
         }
     }
 
@@ -191,9 +325,15 @@ impl PdfImage {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             ccitt_params: Some(ccitt_params),
             icc_profile: None,
+            icc_cache: ImageIccCache::default(),
             rendering_intent: crate::color::RenderingIntent::default(),
             samples_are_raw: true,
             decode_folded_in: false,
+            raw_indexed_samples: None,
+            color_key_samples: None,
+            soft_mask_in_data: None,
+            separation_tints: None,
+            devicen_tints: None,
         }
     }
 
@@ -220,6 +360,28 @@ impl PdfImage {
     /// Get the image data.
     pub fn data(&self) -> &ImageData {
         &self.data
+    }
+
+    /// Take the image data, so a caller that re-encodes it need not copy the buffer.
+    pub fn into_data(self) -> ImageData {
+        self.data
+    }
+
+    pub(crate) fn retained_image_buffer_bytes(&self) -> Option<u64> {
+        let data = match &self.data {
+            ImageData::Jpeg(bytes) => bytes.capacity(),
+            ImageData::Raw { pixels, .. } => pixels.capacity(),
+        };
+        [
+            data,
+            self.raw_indexed_samples.as_ref().map_or(0, Vec::capacity),
+            self.color_key_samples.as_ref().map_or(0, Vec::capacity),
+            self.soft_mask_in_data
+                .as_ref()
+                .map_or(0, |mask| mask.samples.capacity()),
+        ]
+        .into_iter()
+        .try_fold(0u64, |total, capacity| total.checked_add(capacity as u64))
     }
 
     /// Get the bounding box if available.
@@ -294,19 +456,25 @@ impl PdfImage {
     /// matching `Transform::convert_{cmyk,rgb,gray}_*` method based on
     /// the source pixel format. Used by the `decode_cmyk_jpeg_to_rgb_…`,
     /// `cmyk_to_rgb_with_transform`, and `save_raw_as_*` paths.
-    fn build_icc_transform(&self) -> Option<crate::color::Transform> {
+    fn build_icc_transform(&self) -> Option<std::sync::Arc<crate::color::Transform>> {
         self.icc_profile
             .as_ref()
-            .map(|p| crate::color::Transform::new_srgb_target(p.clone(), self.rendering_intent))
+            .map(|p| self.icc_cache.transform(p, self.rendering_intent))
     }
 
     /// Save the image as PNG format.
     pub fn save_as_png(&self, path: impl AsRef<Path>) -> Result<()> {
+        if self.paints_through_tints() {
+            return self
+                .to_dynamic_image()?
+                .save_with_format(path, image::ImageFormat::Png)
+                .map_err(|e| Error::Image(format!("Failed to save PNG: {}", e)));
+        }
         match &self.data {
             ImageData::Jpeg(jpeg_data) => {
                 if self.color_space.components() == 4 {
                     let transform = self.build_icc_transform();
-                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_ref())?;
+                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_deref())?;
                     let buf = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(self.width, self.height, rgb)
                         .ok_or_else(|| Error::Image("Invalid CMYK image dimensions".to_string()))?;
                     buf.save_with_format(path, image::ImageFormat::Png)
@@ -323,13 +491,19 @@ impl PdfImage {
                 // wide-gamut (Adobe RGB, ProPhoto, …) or a calibrated
                 // grayscale other than sRGB gamma. ~keep
                 let transform = self.build_icc_transform();
-                save_raw_as_png(pixels, self.width, self.height, *format, transform.as_ref(), path)
+                save_raw_as_png(pixels, self.width, self.height, *format, transform.as_deref(), path)
             }
         }
     }
 
     /// Save the image as JPEG format.
     pub fn save_as_jpeg(&self, path: impl AsRef<Path>) -> Result<()> {
+        if self.paints_through_tints() {
+            return self
+                .to_dynamic_image()?
+                .save_with_format(path, image::ImageFormat::Jpeg)
+                .map_err(|e| Error::Image(format!("Failed to save JPEG: {}", e)));
+        }
         match &self.data {
             // Pass-through for RGB / grayscale JPEGs — viewers handle those
             // uniformly. CMYK JPEGs (4-channel ColorSpace such as DeviceCMYK
@@ -344,7 +518,7 @@ impl PdfImage {
             ImageData::Jpeg(jpeg_data) => {
                 if self.color_space.components() == 4 {
                     let transform = self.build_icc_transform();
-                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_ref())?;
+                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_deref())?;
                     let buf = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(self.width, self.height, rgb)
                         .ok_or_else(|| Error::Image("Invalid CMYK image dimensions".to_string()))?;
                     buf.save_with_format(path, image::ImageFormat::Jpeg)
@@ -355,7 +529,7 @@ impl PdfImage {
             }
             ImageData::Raw { pixels, format } => {
                 let transform = self.build_icc_transform();
-                save_raw_as_jpeg(pixels, self.width, self.height, *format, transform.as_ref(), path)
+                save_raw_as_jpeg(pixels, self.width, self.height, *format, transform.as_deref(), path)
             }
         }
     }
@@ -375,58 +549,78 @@ impl PdfImage {
         // byte-identical either way. ~keep
         let encoder = PngEncoder::new_with_quality(&mut buffer, CompressionType::Default, FilterType::Adaptive);
 
-        match &self.data {
+        let (pixels, color_type) = match &self.data {
             ImageData::Raw { pixels, format } => {
                 let expected_gray = (self.width * self.height) as usize;
                 let expected_rgb = expected_gray * 3;
 
-                if *format == PixelFormat::Grayscale
-                    && matches!(self.color_space, ColorSpace::DeviceGray | ColorSpace::CalGray)
-                    && pixels.len() == expected_gray
-                {
+                // Gray rasters with no per-sample transform — DeviceGray, CalGray,
+                // Gray ICCBased (the profile is not applied here), and untinted
+                // Separation/DeviceN — are already the gray samples an L8 PNG
+                // stores; encode them directly instead of widening to RGB8. ~keep
+                let tinted = self.paints_through_tints();
+                let gray_like = matches!(
+                    self.color_space,
+                    ColorSpace::DeviceGray
+                        | ColorSpace::CalGray
+                        | ColorSpace::ICCBased(1)
+                        | ColorSpace::Separation
+                        | ColorSpace::DeviceN
+                );
+                if !tinted && *format == PixelFormat::Grayscale && gray_like && pixels.len() == expected_gray {
                     // image 0.25 changed `write_image` to take
                     // `ExtendedColorType` — `ColorType::*` now converts
                     // through `Into`. API-only change, same semantics. ~keep
-                    encoder
-                        .write_image(pixels, self.width, self.height, image::ColorType::L8.into())
-                        .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
-                } else if *format == PixelFormat::RGB && pixels.len() == expected_rgb {
-                    encoder
-                        .write_image(pixels, self.width, self.height, image::ColorType::Rgb8.into())
-                        .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
+                    (Cow::Borrowed(pixels.as_slice()), image::ColorType::L8)
+                } else if !tinted && *format == PixelFormat::RGB && pixels.len() == expected_rgb {
+                    (Cow::Borrowed(pixels.as_slice()), image::ColorType::Rgb8)
                 } else {
                     let dynamic_image = self.to_dynamic_image()?;
-                    let rgb = dynamic_image.to_rgb8();
-                    // `ImageBuffer::from_raw` accepts a buffer at least as long
-                    // as the image needs, so a mis-declared depth can leave the
-                    // RGB buffer larger than width×height×3. Reject that here
-                    // with a recoverable error instead of handing the encoder a
-                    // mismatched buffer, which it asserts on (panicking through
-                    // the FFI boundary where callers cannot catch it). ~keep
-                    if rgb.as_raw().len() != expected_rgb {
-                        return Err(Error::Encode(format!(
-                            "image buffer length {} does not match {}x{} RGB image ({} expected)",
-                            rgb.as_raw().len(),
-                            self.width,
-                            self.height,
-                            expected_rgb
-                        )));
-                    }
-                    encoder
-                        .write_image(rgb.as_raw(), self.width, self.height, image::ColorType::Rgb8.into())
-                        .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
+                    let (bytes, color_type) = self.dynamic_png_payload(dynamic_image)?;
+                    (Cow::Owned(bytes), color_type)
                 }
             }
             ImageData::Jpeg(_) => {
                 let dynamic_image = self.to_dynamic_image()?;
-                let rgb = dynamic_image.to_rgb8();
-                encoder
-                    .write_image(rgb.as_raw(), self.width, self.height, image::ColorType::Rgb8.into())
-                    .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
+                let (bytes, color_type) = self.dynamic_png_payload(dynamic_image)?;
+                (Cow::Owned(bytes), color_type)
             }
-        }
+        };
+        encoder
+            .write_image(&pixels, self.width, self.height, color_type.into())
+            .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
 
         Ok(buffer.into_inner())
+    }
+
+    /// The bytes and colour type an already-decoded image encodes to. Keeps an L8 or Rgb8 raster in
+    /// its own format instead of widening a gray raster to RGB first. Rejects a buffer whose length
+    /// does not match the image dimensions instead of handing the encoder a mismatched buffer,
+    /// which it asserts on (panicking through the FFI boundary where callers cannot catch it).
+    fn dynamic_png_payload(&self, dynamic_image: image::DynamicImage) -> Result<(Vec<u8>, image::ColorType)> {
+        let expected_gray = (self.width * self.height) as usize;
+        let expected_rgb = expected_gray * 3;
+        let (bytes, color_type, expected, kind) = match dynamic_image {
+            image::DynamicImage::ImageLuma8(gray) => (gray.into_raw(), image::ColorType::L8, expected_gray, "L8"),
+            image::DynamicImage::ImageRgb8(rgb) => (rgb.into_raw(), image::ColorType::Rgb8, expected_rgb, "RGB"),
+            other => (
+                other.into_rgb8().into_raw(),
+                image::ColorType::Rgb8,
+                expected_rgb,
+                "RGB",
+            ),
+        };
+        if bytes.len() != expected {
+            return Err(Error::Encode(format!(
+                "image buffer length {} does not match {}x{} {} image ({} expected)",
+                bytes.len(),
+                self.width,
+                self.height,
+                kind,
+                expected
+            )));
+        }
+        Ok((bytes, color_type))
     }
 
     /// Convert image to a base64 data URI for embedding in HTML.
@@ -434,11 +628,11 @@ impl PdfImage {
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         match &self.data {
-            ImageData::Jpeg(jpeg_data) => {
+            ImageData::Jpeg(jpeg_data) if !self.paints_through_tints() => {
                 let base64_str = STANDARD.encode(jpeg_data);
                 Ok(format!("data:image/jpeg;base64,{}", base64_str))
             }
-            ImageData::Raw { .. } => {
+            ImageData::Jpeg(_) | ImageData::Raw { .. } => {
                 let png_bytes = self.to_png_bytes()?;
                 let base64_str = STANDARD.encode(&png_bytes);
                 Ok(format!("data:image/png;base64,{}", base64_str))
@@ -448,121 +642,171 @@ impl PdfImage {
 
     /// Convert this PDF image to a `DynamicImage`.
     pub fn to_dynamic_image(&self) -> Result<image::DynamicImage> {
-        match &self.data {
-            ImageData::Jpeg(jpeg_data) => {
-                if self.color_space.components() == 4 {
-                    // 4-component (DeviceCMYK / ICCBased N=4) JPEGs must go
-                    // through the Adobe-aware CMYK path. image::load_from_memory
-                    // routes them through zune-jpeg's own CMYK->RGB, which does
-                    // not honor the APP14 inversion and yields near-black output
-                    // (see decode_cmyk_jpeg_to_rgb_with_profile). ~keep
-                    let transform = self.build_icc_transform();
-                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_ref())?;
-                    return image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb)
-                        .ok_or_else(|| Error::Decode("Invalid CMYK image dimensions".to_string()))
-                        .map(image::DynamicImage::ImageRgb8);
+        if let Some(tints) = self.devicen_tints.as_deref() {
+            return match &self.data {
+                ImageData::Raw { pixels, .. } => tints.map_samples(self.width, self.height, pixels),
+                ImageData::Jpeg(jpeg) => {
+                    let tuples = decode_devicen_jpeg(jpeg, tints.inks(), (self.width, self.height))?;
+                    tints.map_samples(self.width, self.height, &tuples)
                 }
-                tracing::debug!(
-                    "Decoding JPEG data ({} bytes), starts with: {:02X?}",
-                    jpeg_data.len(),
-                    &jpeg_data[..min(jpeg_data.len(), 16)]
-                );
-                image::load_from_memory(jpeg_data).map_err(|e| Error::Decode(format!("Failed to decode JPEG: {}", e)))
+            };
+        }
+        match (&self.data, self.separation_tints.as_deref()) {
+            (
+                ImageData::Raw {
+                    pixels,
+                    format: PixelFormat::Grayscale,
+                },
+                Some(tints),
+            ) => tints.map_samples(self.width, self.height, pixels),
+            (ImageData::Jpeg(jpeg_data), Some(tints)) => tints.map_image(self.jpeg_to_dynamic_image(jpeg_data)?),
+            (ImageData::Jpeg(jpeg_data), _) => self.jpeg_to_dynamic_image(jpeg_data),
+            (ImageData::Raw { pixels, format }, _) => self.raw_to_dynamic_image(Cow::Borrowed(pixels), format),
+        }
+    }
+
+    /// By-value [`to_dynamic_image`](Self::to_dynamic_image): the same pixels, but a raw
+    /// RGB or DeviceGray raster is moved into the result instead of copied. Every other
+    /// image kind decodes exactly as `to_dynamic_image` does.
+    pub fn into_dynamic_image(mut self) -> Result<image::DynamicImage> {
+        self.take_dynamic_image()
+    }
+
+    /// [`into_dynamic_image`](Self::into_dynamic_image) for a caller that still needs the
+    /// image's metadata. A moved raster leaves [`data`](Self::data) empty.
+    pub(crate) fn take_dynamic_image(&mut self) -> Result<image::DynamicImage> {
+        let tinted = self.devicen_tints.is_some() || self.separation_tints.is_some();
+        if !tinted && let ImageData::Raw { pixels, format } = &mut self.data {
+            let pixels = std::mem::take(pixels);
+            let format = *format;
+            return self.raw_to_dynamic_image(Cow::Owned(pixels), &format);
+        }
+        self.to_dynamic_image()
+    }
+
+    /// [`to_dynamic_image`](Self::to_dynamic_image) for `ImageData::Jpeg`.
+    fn jpeg_to_dynamic_image(&self, jpeg_data: &[u8]) -> Result<image::DynamicImage> {
+        if self.color_space.components() == 4 {
+            // 4-component (DeviceCMYK / ICCBased N=4) JPEGs must go
+            // through the Adobe-aware CMYK path. image::load_from_memory
+            // routes them through zune-jpeg's own CMYK->RGB, which does
+            // not honor the APP14 inversion and yields near-black output
+            // (see decode_cmyk_jpeg_to_rgb_with_profile). ~keep
+            let transform = self.build_icc_transform();
+            let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_deref())?;
+            return image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb)
+                .ok_or_else(|| Error::Decode("Invalid CMYK image dimensions".to_string()))
+                .map(image::DynamicImage::ImageRgb8);
+        }
+        tracing::debug!(
+            "Decoding JPEG data ({} bytes), starts with: {:02X?}",
+            jpeg_data.len(),
+            &jpeg_data[..min(jpeg_data.len(), 16)]
+        );
+        image::load_from_memory(jpeg_data).map_err(|e| Error::Decode(format!("Failed to decode JPEG: {}", e)))
+    }
+
+    /// [`to_dynamic_image`](Self::to_dynamic_image) for `ImageData::Raw`.
+    fn raw_to_dynamic_image(&self, pixels: Cow<'_, [u8]>, format: &PixelFormat) -> Result<image::DynamicImage> {
+        let is_1bpc_gray = self.bits_per_component == 1 && matches!(self.color_space, ColorSpace::DeviceGray);
+        if is_1bpc_gray && self.ccitt_params.is_some() {
+            return self.ccitt_to_dynamic_image(&pixels);
+        }
+        if is_1bpc_gray {
+            return self.unpack_1bpc_gray_to_dynamic_image(&pixels);
+        }
+        match (format, self.color_space) {
+            (PixelFormat::RGB, ColorSpace::DeviceRGB) => {
+                image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, pixels.into_owned())
+                    .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
+                    .map(image::DynamicImage::ImageRgb8)
             }
-            ImageData::Raw { pixels, format } => {
-                if self.bits_per_component == 1
-                    && matches!(self.color_space, ColorSpace::DeviceGray)
-                    && self.ccitt_params.is_some()
-                {
-                    // Only genuinely CCITT-filtered images reach here — see
-                    // `extract_image_from_xobject`, which sets `ccitt_params`
-                    // solely when the XObject's `/Filter` is CCITTFaxDecode. ~keep
-                    let Some(params) = self.ccitt_params.clone() else {
-                        unreachable!("guarded by ccitt_params.is_some() above")
-                    };
-
-                    let decompressed = ccitt_bilevel::decompress_ccitt(pixels, &params)?;
-                    let grayscale = ccitt_bilevel::bilevel_to_grayscale(&decompressed, self.width, self.height);
-
-                    image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, grayscale)
-                        .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
-                        .map(image::DynamicImage::ImageLuma8)
-                } else if self.bits_per_component == 1 && matches!(self.color_space, ColorSpace::DeviceGray) {
-                    // Packed 1-bit DeviceGray rows, `ceil(width / 8)` bytes
-                    // each, MSB first. `extract_image_from_xobject` unpacks
-                    // sub-byte images to 8-bit samples (with /Decode applied)
-                    // before storing, so this branch only serves externally
-                    // constructed images; it unpacks with the ISO 32000-1
-                    // §8.9.5.2 Table 90 default semantics: sample bit 0 ->
-                    // component 0.0 (black), bit 1 -> component 1.0 (white). ~keep
-                    // `/Width` and `/Height` are document-declared and
-                    // untrusted, so the output buffer size is checked before
-                    // allocating — the same 256 MiB cap
-                    // `expand_indexed_to_rgb_with_transform` and
-                    // `samples_to_decoded_bytes` use elsewhere in this file. ~keep
-                    const MAX_GRAYSCALE_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
-                    let output_bytes = (self.width as usize).checked_mul(self.height as usize).ok_or_else(|| {
-                        Error::Decode(format!(
-                            "1-bit DeviceGray image output size overflow: {} x {} exceeds usize",
-                            self.width, self.height
-                        ))
-                    })?;
-                    if output_bytes > MAX_GRAYSCALE_OUTPUT_BYTES {
-                        return Err(Error::Decode(format!(
-                            "1-bit DeviceGray image decode would produce {output_bytes} bytes, exceeds guard \
-                             limit of {MAX_GRAYSCALE_OUTPUT_BYTES} bytes (width={}, height={})",
-                            self.width, self.height
-                        )));
-                    }
-                    let row_bytes = (self.width as usize).div_ceil(8);
-                    let mut grayscale = Vec::with_capacity(output_bytes);
-                    for row in 0..self.height as usize {
-                        let row_start = row * row_bytes;
-                        for col in 0..self.width as usize {
-                            let byte_idx = row_start + col / 8;
-                            let bit = pixels.get(byte_idx).map(|b| (b >> (7 - (col % 8))) & 1).unwrap_or(1);
-                            grayscale.push(if bit == 0 { 0x00 } else { 0xFF });
+            (
+                PixelFormat::Grayscale,
+                ColorSpace::DeviceGray
+                | ColorSpace::CalGray
+                | ColorSpace::ICCBased(1)
+                | ColorSpace::Separation
+                | ColorSpace::DeviceN,
+            ) => image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, pixels.into_owned())
+                .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
+                .map(image::DynamicImage::ImageLuma8),
+            _ => {
+                let rgb_pixels = match (*format, pixels) {
+                    (PixelFormat::Grayscale, pixels) => gray_to_rgb(&pixels),
+                    (PixelFormat::CMYK, pixels) => {
+                        let transform = self.build_icc_transform();
+                        match pixels {
+                            Cow::Owned(pixels) => cmyk_to_rgb_owned_with_transform(pixels, transform.as_deref()),
+                            Cow::Borrowed(pixels) => cmyk_to_rgb_with_transform(pixels, transform.as_deref()),
                         }
                     }
-
-                    image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, grayscale)
-                        .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
-                        .map(image::DynamicImage::ImageLuma8)
-                } else {
-                    match (format, self.color_space) {
-                        (PixelFormat::RGB, ColorSpace::DeviceRGB) => {
-                            image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(
-                                self.width,
-                                self.height,
-                                pixels.clone(),
-                            )
-                            .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
-                            .map(image::DynamicImage::ImageRgb8)
-                        }
-                        (PixelFormat::Grayscale, ColorSpace::DeviceGray) => image::ImageBuffer::<
-                            image::Luma<u8>,
-                            Vec<u8>,
-                        >::from_raw(
-                            self.width, self.height, pixels.clone()
-                        )
-                        .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
-                        .map(image::DynamicImage::ImageLuma8),
-                        _ => {
-                            let rgb_pixels = match format {
-                                PixelFormat::Grayscale => pixels.iter().flat_map(|&g| vec![g, g, g]).collect(),
-                                PixelFormat::CMYK => {
-                                    cmyk_to_rgb_with_transform(pixels, self.build_icc_transform().as_ref())
-                                }
-                                PixelFormat::RGB => pixels.clone(),
-                            };
-                            image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb_pixels)
-                                .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
-                                .map(image::DynamicImage::ImageRgb8)
-                        }
-                    }
-                }
+                    (PixelFormat::RGB, pixels) => pixels.into_owned(),
+                };
+                image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb_pixels)
+                    .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
+                    .map(image::DynamicImage::ImageRgb8)
             }
         }
+    }
+
+    /// [`raw_to_dynamic_image`](Self::raw_to_dynamic_image) for a genuinely
+    /// CCITT-filtered 1-bit DeviceGray image. Only reached from there — see
+    /// `extract_image_from_xobject`, which sets `ccitt_params` solely when
+    /// the XObject's `/Filter` is CCITTFaxDecode. ~keep
+    fn ccitt_to_dynamic_image(&self, pixels: &[u8]) -> Result<image::DynamicImage> {
+        let Some(params) = self.ccitt_params.clone() else {
+            unreachable!("guarded by ccitt_params.is_some() above")
+        };
+
+        let decompressed = ccitt_bilevel::decompress_ccitt(pixels, &params)?;
+        let grayscale = ccitt_bilevel::bilevel_to_grayscale(&decompressed, self.width, self.height);
+
+        image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, grayscale)
+            .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
+            .map(image::DynamicImage::ImageLuma8)
+    }
+
+    /// [`raw_to_dynamic_image`](Self::raw_to_dynamic_image) for packed 1-bit
+    /// DeviceGray rows, `ceil(width / 8)` bytes each, MSB first.
+    /// `extract_image_from_xobject` unpacks sub-byte images to 8-bit samples
+    /// (with /Decode applied) before storing, so this branch only serves
+    /// externally constructed images; it unpacks with the ISO 32000-1
+    /// §8.9.5.2 Table 90 default semantics: sample bit 0 -> component 0.0
+    /// (black), bit 1 -> component 1.0 (white). ~keep
+    fn unpack_1bpc_gray_to_dynamic_image(&self, pixels: &[u8]) -> Result<image::DynamicImage> {
+        // `/Width` and `/Height` are document-declared and untrusted, so the
+        // output buffer size is checked before allocating — the same 256 MiB
+        // cap `expand_indexed_to_rgb_with_transform` and
+        // `samples_to_decoded_bytes` use elsewhere in this file. ~keep
+        const MAX_GRAYSCALE_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+        let output_bytes = (self.width as usize).checked_mul(self.height as usize).ok_or_else(|| {
+            Error::Decode(format!(
+                "1-bit DeviceGray image output size overflow: {} x {} exceeds usize",
+                self.width, self.height
+            ))
+        })?;
+        if output_bytes > MAX_GRAYSCALE_OUTPUT_BYTES {
+            return Err(Error::Decode(format!(
+                "1-bit DeviceGray image decode would produce {output_bytes} bytes, exceeds guard \
+                 limit of {MAX_GRAYSCALE_OUTPUT_BYTES} bytes (width={}, height={})",
+                self.width, self.height
+            )));
+        }
+        let row_bytes = (self.width as usize).div_ceil(8);
+        let mut grayscale = Vec::with_capacity(output_bytes);
+        for row in 0..self.height as usize {
+            let row_start = row * row_bytes;
+            for col in 0..self.width as usize {
+                let byte_idx = row_start + col / 8;
+                let bit = pixels.get(byte_idx).map(|b| (b >> (7 - (col % 8))) & 1).unwrap_or(1);
+                grayscale.push(if bit == 0 { 0x00 } else { 0xFF });
+            }
+        }
+
+        image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, grayscale)
+            .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
+            .map(image::DynamicImage::ImageLuma8)
     }
 }
 
@@ -696,28 +940,12 @@ pub fn parse_color_space(obj: &crate::object::Object) -> Result<ColorSpace> {
         Object::Array(arr) if !arr.is_empty() => {
             if let Some(name) = arr[0].as_name() {
                 match name {
+                    "DeviceGray" if arr.len() == 1 => Ok(ColorSpace::DeviceGray),
                     "Indexed" => Ok(ColorSpace::Indexed),
                     "CalGray" => Ok(ColorSpace::CalGray),
                     "CalRGB" => Ok(ColorSpace::CalRGB),
                     "Lab" => Ok(ColorSpace::Lab),
-                    "ICCBased" => {
-                        let num_components = if arr.len() > 1 {
-                            if let Some(stream_dict) = arr[1].as_dict() {
-                                stream_dict
-                                    .get("N")
-                                    .and_then(|obj| match obj {
-                                        Object::Integer(n) => Some(*n as usize),
-                                        _ => None,
-                                    })
-                                    .unwrap_or(3)
-                            } else {
-                                3
-                            }
-                        } else {
-                            3
-                        };
-                        Ok(ColorSpace::ICCBased(num_components))
-                    }
+                    "ICCBased" => Ok(ColorSpace::ICCBased(iccbased_num_components(arr))),
                     "Separation" => Ok(ColorSpace::Separation),
                     "DeviceN" => Ok(ColorSpace::DeviceN),
                     "Pattern" => Ok(ColorSpace::Pattern),
@@ -729,6 +957,24 @@ pub fn parse_color_space(obj: &crate::object::Object) -> Result<ColorSpace> {
         }
         _ => Err(Error::Image(format!("Invalid color space object: {:?}", obj))),
     }
+}
+
+/// The `/N` component count from an `[/ICCBased <stream>]` color space array,
+/// defaulting to 3 when the stream dict is missing, unresolved, or carries no
+/// `/N` integer.
+fn iccbased_num_components(arr: &[crate::object::Object]) -> usize {
+    use crate::object::Object;
+
+    let Some(stream_dict) = arr.get(1).and_then(|obj| obj.as_dict()) else {
+        return 3;
+    };
+    stream_dict
+        .get("N")
+        .and_then(|obj| match obj {
+            Object::Integer(n) => Some(*n as usize),
+            _ => None,
+        })
+        .unwrap_or(3)
 }
 
 /// True when a 1-bit image's `/Decode` array is `[1 0]` (inverted) rather
@@ -745,15 +991,13 @@ fn decode_array_inverts_1bpc(decode: Option<&crate::object::Object>) -> bool {
     matches!((as_num(&arr[0]), as_num(&arr[1])), (Some(lo), Some(hi)) if lo > hi)
 }
 
-/// Per-component `(Dmin, Dmax)` pairs from a `/Decode` array, or `None` when
-/// the array is absent or does not hold `2 × ncomp` numbers.
 /// The number of inks a `/DeviceN` colour space names (ISO 32000-1 §8.6.6.5,
 /// `[/DeviceN names alternate tint]`), or `None` for any other space.
 ///
 /// `ColorSpace::DeviceN` is a unit variant: the parser keeps the tag and drops
 /// the name array, so `components()` can only answer a flat 4. Sample geometry
 /// needs the true count, and 4 is merely the most common one.
-fn devicen_ink_count(cs_obj: &crate::object::Object) -> Option<usize> {
+pub(super) fn devicen_ink_count(cs_obj: &crate::object::Object) -> Option<usize> {
     let arr = cs_obj.as_array()?;
     if !matches!(arr.first(), Some(crate::object::Object::Name(n)) if n == "DeviceN") {
         return None;
@@ -764,6 +1008,8 @@ fn devicen_ink_count(cs_obj: &crate::object::Object) -> Option<usize> {
     }
 }
 
+/// Per-component `(Dmin, Dmax)` pairs from a `/Decode` array, or `None` when
+/// the array is absent or does not hold `2 × ncomp` numbers.
 fn decode_ranges(decode: Option<&crate::object::Object>, ncomp: usize) -> Option<Vec<(f32, f32)>> {
     let arr = decode.and_then(|o| o.as_array())?;
     if arr.len() != ncomp * 2 {
@@ -771,7 +1017,7 @@ fn decode_ranges(decode: Option<&crate::object::Object>, ncomp: usize) -> Option
     }
     let as_num = |o: &crate::object::Object| o.as_integer().map(|i| i as f64).or_else(|| o.as_real());
     let mut out = Vec::with_capacity(ncomp);
-    for pair in arr.chunks_exact(2) {
+    for pair in arr.as_chunks::<2>().0 {
         out.push((as_num(&pair[0])? as f32, as_num(&pair[1])? as f32));
     }
     Some(out)
@@ -785,7 +1031,7 @@ fn decode_ranges(decode: Option<&crate::object::Object>, ncomp: usize) -> Option
 /// Returns `None` for a `/BitsPerComponent` outside the spec's {1, 2, 4, 8}
 /// (Table 89) rather than trusting it as shift arithmetic: a malformed value
 /// must surface as a recoverable decode error, never a panic.
-fn samples_to_decoded_bytes(
+pub(super) fn samples_to_decoded_bytes(
     data: &[u8],
     width: u32,
     height: u32,
@@ -797,6 +1043,41 @@ fn samples_to_decoded_bytes(
         return None;
     }
     let bpc = usize::from(bpc);
+    let (samples_per_row, row_bytes, total) = unpacked_sample_geometry(width, height, ncomp, bpc)?;
+    let lut = build_decode_lut(ncomp, bpc, ranges);
+
+    if bpc == 8 {
+        return Some(
+            data.iter()
+                .enumerate()
+                .map(|(i, &b)| lut[i % ncomp][b as usize])
+                .collect(),
+        );
+    }
+    let mask = (1u32 << bpc) - 1;
+    let mut out = Vec::with_capacity(total);
+    for row in 0..height as usize {
+        let row_start = row * row_bytes;
+        for s in 0..samples_per_row {
+            let bit_offset = s * bpc;
+            // Past the end of a short stream the sample reads as zero, which
+            // is what the packed path produced before unpacking existed. ~keep
+            let byte = data.get(row_start + bit_offset / 8).copied().unwrap_or(0);
+            // Cannot underflow: bpc < 8 here (the bpc == 8 case returned
+            // above) and `bit_offset % 8` is at most 8 - bpc for those depths. ~keep
+            let shift = 8 - bpc - (bit_offset % 8);
+            let raw = ((byte >> shift) as u32) & mask;
+            out.push(lut[s % ncomp][raw as usize]);
+        }
+    }
+    Some(out)
+}
+
+/// Row/total-byte geometry for [`samples_to_decoded_bytes`]'s output buffer,
+/// with the overflow and 256 MiB output-size guards it always applied.
+/// Returns `(samples_per_row, row_bytes, total)`, or `None` when a product
+/// overflows `usize` or the unpacked buffer would exceed the cap.
+fn unpacked_sample_geometry(width: u32, height: u32, ncomp: usize, bpc: usize) -> Option<(usize, usize, usize)> {
     // Sizes come from /Width and /Height, which a hostile file controls, so
     // every product is checked: a wrapped `usize` (reachable on 32-bit wasm
     // with ordinary dimensions) would under-reserve and then grow until the
@@ -830,10 +1111,16 @@ fn samples_to_decoded_bytes(
         );
         return None;
     }
+    Some((samples_per_row, row_bytes, total))
+}
 
+/// Per-component 8-bit `/Decode` + bit-depth-scaling lookup table (ISO
+/// 32000-1 §8.9.5.2): `Dmin + raw · (Dmax − Dmin) / (2^bpc − 1)`, scaled to
+/// `0..=255`. Indexed by raw sample value, one table per component.
+fn build_decode_lut(ncomp: usize, bpc: usize, ranges: Option<&[(f32, f32)]>) -> Vec<[u8; 256]> {
     let levels = 1usize << bpc;
     let max = (levels - 1) as f32;
-    let lut: Vec<[u8; 256]> = (0..ncomp)
+    (0..ncomp)
         .map(|comp| {
             let (lo, hi) = ranges.map_or((0.0, 1.0), |r| r[comp]);
             let mut table = [0u8; 256];
@@ -843,33 +1130,7 @@ fn samples_to_decoded_bytes(
             }
             table
         })
-        .collect();
-
-    if bpc == 8 {
-        return Some(
-            data.iter()
-                .enumerate()
-                .map(|(i, &b)| lut[i % ncomp][b as usize])
-                .collect(),
-        );
-    }
-    let mask = (1u32 << bpc) - 1;
-    let mut out = Vec::with_capacity(total);
-    for row in 0..height as usize {
-        let row_start = row * row_bytes;
-        for s in 0..samples_per_row {
-            let bit_offset = s * bpc;
-            // Past the end of a short stream the sample reads as zero, which
-            // is what the packed path produced before unpacking existed. ~keep
-            let byte = data.get(row_start + bit_offset / 8).copied().unwrap_or(0);
-            // Cannot underflow: bpc < 8 here (the bpc == 8 case returned
-            // above) and `bit_offset % 8` is at most 8 - bpc for those depths. ~keep
-            let shift = 8 - bpc - (bit_offset % 8);
-            let raw = ((byte >> shift) as u32) & mask;
-            out.push(lut[s % ncomp][raw as usize]);
-        }
-    }
-    Some(out)
+        .collect()
 }
 
 fn expected_image_filter_output_size(
@@ -892,7 +1153,12 @@ fn expected_image_filter_output_size(
         .checked_mul(height as usize)
         .ok_or_else(|| Error::Decode("image raster byte count overflow".to_string()))?;
 
-    let Some(params) = crate::object::extract_decode_params(dict.get("DecodeParms")) else {
+    let predictors = crate::object::filter_predictor_params(dict.get("Filter"), dict.get("DecodeParms"));
+    let final_predictor = match &predictors {
+        Some(stages) => stages.last().and_then(Option::as_ref).cloned(),
+        None => crate::object::extract_decode_params(dict.get("DecodeParms")),
+    };
+    let Some(params) = final_predictor else {
         return Ok(Some(raster_bytes));
     };
     if params.predictor == 1 {
@@ -909,81 +1175,88 @@ fn expected_image_filter_output_size(
     Ok(Some(encoded_bytes))
 }
 
+fn resolve_image_decode_parms(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+) -> Result<Option<crate::object::Object>> {
+    use crate::object::Object;
+
+    let (Some(doc), Object::Stream { dict, data }) = (doc, xobject) else {
+        return Ok(None);
+    };
+    let Some(params) = dict.get("DecodeParms") else {
+        return Ok(None);
+    };
+    let resolve = |value: &Object| {
+        doc.resolve_object(value)
+            .map_err(|error| Error::Image(format!("Unable to resolve image /DecodeParms: {error}")))
+    };
+    let resolved = match params {
+        Object::Reference(_) => resolve(params)?,
+        Object::Array(values) if values.iter().any(|value| value.as_reference().is_some()) => params.clone(),
+        _ => return Ok(None),
+    };
+    let resolved = match resolved {
+        Object::Array(values) => Object::Array(values.iter().map(resolve).collect::<Result<Vec<_>>>()?),
+        value => value,
+    };
+    let mut dict = dict.clone();
+    dict.insert("DecodeParms".into(), resolved);
+    Ok(Some(Object::Stream {
+        dict,
+        data: data.clone(),
+    }))
+}
+
 fn decode_dimension_bounded_image_stream(
     doc: Option<&crate::document::PdfDocument>,
     xobject: &crate::object::Object,
     obj_ref: Option<ObjectRef>,
     expected_filter_output_size: Option<usize>,
 ) -> Result<Vec<u8>> {
-    match (doc, obj_ref, expected_filter_output_size) {
-        (Some(document), Some(reference), Some(expected_size)) => {
-            document.decode_image_stream_with_encryption(xobject, reference, expected_size)
+    match (doc, obj_ref) {
+        (Some(document), Some(reference)) => {
+            document.decode_image_stream_with_encryption(xobject, reference, expected_filter_output_size)
         }
-        (Some(document), Some(reference), None) => document.decode_stream_with_encryption(xobject, reference),
-        (_, _, Some(expected_size)) => xobject.decode_image_stream_data(expected_size),
-        (_, _, None) => xobject.decode_stream_data(),
+        _ => xobject.decode_image_stream_data(expected_filter_output_size),
     }
 }
 
-/// Extract an image from an XObject stream.
-pub fn extract_image_from_xobject(
+// Test-only count of calls into `extract_image_from_xobject`, the single function every
+// image-decode path (`PdfDocument::extract_images` and `PdfImageHandle::decode`) funnels
+// through. Thread-local rather than a process-wide `AtomicUsize`: `cargo test`'s default
+// runner puts each test on its own thread, so a thread-local counter needs no cross-test
+// locking to stay free of interference from unrelated tests decoding images concurrently
+// elsewhere in the same binary (GH#1732 regression coverage). A doc comment (`///`) here
+// would attach to the macro invocation rather than the generated static, which rustc
+// warns is meaningless -- a plain `//` comment avoids that warning. ~keep
+#[cfg(test)]
+thread_local! {
+    static DECODE_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Current value of this thread's [`DECODE_CALL_COUNT`].
+#[cfg(test)]
+pub(crate) fn decode_call_count() -> usize {
+    DECODE_CALL_COUNT.with(std::cell::Cell::get)
+}
+
+/// Resolve an image dictionary's `/ColorSpace` entry to a direct object:
+/// one indirect-reference hop (with the document's named-resource map
+/// substituted for a plain `/Name`), then a second hop for array-form
+/// spaces whose second element is itself commonly an indirect reference
+/// to an ICC profile / palette stream (`[/ICCBased <ref>]`,
+/// `[/Indexed <base> <hi> <palette_ref>]`). `parse_color_space` only
+/// inspects the immediate `Object::Stream` dict, so leaving that second
+/// reference unresolved silently falls back to `N = 3` and mislabels a
+/// CMYK (N = 4) image as RGB. Split out of [`resolve_image_xobject_metadata`]
+/// purely to keep that function shorter. ~keep
+fn resolve_image_color_space_object(
     doc: Option<&crate::document::PdfDocument>,
-    xobject: &crate::object::Object,
-    obj_ref: Option<ObjectRef>,
+    color_space_obj: &crate::object::Object,
     color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
-) -> Result<PdfImage> {
+) -> Result<(crate::object::Object, Option<ObjectRef>)> {
     use crate::object::Object;
-
-    let dict = xobject
-        .as_dict()
-        .ok_or_else(|| Error::Image("XObject is not a stream".to_string()))?;
-
-    let subtype = dict
-        .get("Subtype")
-        .and_then(|obj| obj.as_name())
-        .ok_or_else(|| Error::Image("XObject missing /Subtype".to_string()))?;
-
-    if subtype != "Image" {
-        return Err(Error::Image(format!("XObject subtype is not Image: {}", subtype)));
-    }
-
-    // /Width and /Height may be indirect references (ISO 32000-1 §7.3.10
-    // permits any object entry to be an indirect reference); resolve them
-    // the same way the /ColorSpace resolution just below does. ~keep
-    let resolve_int = |obj: &Object| -> Option<i64> {
-        if let (Some(d), Some(r)) = (doc, obj.as_reference()) {
-            d.load_object(r).ok().and_then(|o| o.as_integer())
-        } else {
-            obj.as_integer()
-        }
-    };
-
-    let width = dict
-        .get("Width")
-        .and_then(resolve_int)
-        .ok_or_else(|| Error::Image("Image missing /Width".to_string()))? as u32;
-
-    let height = dict
-        .get("Height")
-        .and_then(resolve_int)
-        .ok_or_else(|| Error::Image("Image missing /Height".to_string()))? as u32;
-
-    let is_image_mask = dict
-        .get("ImageMask")
-        .is_some_and(|value| matches!(value, Object::Boolean(true)));
-    // ImageMask defaults to one bit when /BitsPerComponent is omitted;
-    // ordinary sampled images retain the historical eight-bit default. ~keep
-    let default_bits_per_component = if is_image_mask { 1 } else { 8 };
-    let bits_per_component = dict
-        .get("BitsPerComponent")
-        .and_then(resolve_int)
-        .unwrap_or(default_bits_per_component) as u8;
-    let default_mask_color_space = Object::Name("DeviceGray".to_string());
-    let color_space_obj = match dict.get("ColorSpace") {
-        Some(color_space) => color_space,
-        None if is_image_mask => &default_mask_color_space,
-        None => return Err(Error::Image("Image missing /ColorSpace".to_string())),
-    };
 
     let resolved_color_space = if let Some(d) = doc {
         let res = if let Some(obj_ref) = color_space_obj.as_reference() {
@@ -1004,12 +1277,12 @@ pub fn extract_image_from_xobject(
         color_space_obj.clone()
     };
 
-    // For array-form color spaces (e.g. [/ICCBased <ref>], [/Indexed <base> <hi> <palette_ref>])
-    // the second element is commonly an indirect reference to the ICC profile
-    // stream / palette. `parse_color_space` only inspects the immediate
-    // `Object::Stream` dict, so an unresolved reference silently falls back to
-    // `N = 3` and a CMYK (N = 4) image is labelled as RGB. Resolve the stream
-    // reference here so the component count reflects the real profile. ~keep
+    // Inlining `arr[1]` below drops the reference an ICCBased profile is cached under. ~keep
+    let second_reference = match &resolved_color_space {
+        Object::Array(arr) => arr.get(1).and_then(Object::as_reference),
+        _ => None,
+    };
+
     let resolved_color_space = if let (Some(doc_mut), Object::Array(arr)) = (doc, &resolved_color_space) {
         if arr.len() > 1 {
             if let Some(second_ref) = arr[1].as_reference() {
@@ -1031,50 +1304,90 @@ pub fn extract_image_from_xobject(
         resolved_color_space
     };
 
-    let color_space = parse_color_space(&resolved_color_space)?;
-    // For Indexed color spaces, resolve the base color space and palette now so we
-    // can expand indices to RGB after decoding the stream. Without this, raw
-    // Indexed pixel data (1 byte per pixel) is mislabelled as RGB (3 bytes per
-    // pixel) and ImageBuffer::from_raw rejects the wrong length. Fail fast if
-    // the palette cannot be resolved so the error points at the real root cause
-    // instead of the downstream "Invalid RGB image dimensions" symptom. ~keep
-    let indexed_resolution: Option<IndexedResolution> = if color_space == ColorSpace::Indexed {
-        let resolved = resolve_indexed_palette(doc, &resolved_color_space)?;
-        if resolved.is_none() {
-            return Err(Error::Image(
-                "Unable to resolve Indexed color space palette".to_string(),
-            ));
+    Ok((resolved_color_space, second_reference))
+}
+
+/// An image XObject's `/Width`, `/Height` and effective `/BitsPerComponent`,
+/// plus whether it is an `/ImageMask`. Split out of
+/// [`resolve_image_xobject_metadata`] purely to keep that function shorter. ~keep
+struct ImageDimensions {
+    width: u32,
+    height: u32,
+    bits_per_component: u8,
+    is_image_mask: bool,
+}
+
+/// Resolve `/Width`, `/Height` and `/BitsPerComponent` (each of which may be
+/// an indirect reference per ISO 32000-1 §7.3.10) and whether `/ImageMask`
+/// is set. See [`ImageDimensions`] for why this is split out.
+fn resolve_image_dimensions(
+    doc: Option<&crate::document::PdfDocument>,
+    dict: &std::collections::HashMap<String, crate::object::Object>,
+) -> Result<ImageDimensions> {
+    use crate::object::Object;
+
+    let resolve_int = |obj: &Object| -> Option<i64> {
+        if let (Some(d), Some(r)) = (doc, obj.as_reference()) {
+            d.load_object(r).ok().and_then(|o| o.as_integer())
+        } else {
+            obj.as_integer()
         }
-        resolved
-    } else {
-        None
     };
 
-    // For a plain (non-Indexed) `[/ICCBased <stream>]` colour space,
-    // capture the profile bytes so the CMM can convert through the
-    // document's actual source characterisation instead of the
-    // §10.3.5 additive-clamp fallback.
-    //
-    // When the image uses plain `/DeviceCMYK` with no ICC profile of
-    // its own, fall back to the document's `/OutputIntents` CMYK
-    // profile if one exists — the standard PDF/X assumption per
-    // ISO 32000-1:2008 §14.11.5. ~keep
-    let direct_icc_profile = if matches!(color_space, ColorSpace::ICCBased(_)) {
-        resolve_icc_profile_from_obj(doc, &resolved_color_space)
-    } else if color_space == ColorSpace::DeviceCMYK {
-        doc.and_then(|d| d.output_intent_cmyk_profile())
-    } else {
-        None
+    let dimension = |key: &str| -> Result<u32> {
+        let value = dict
+            .get(key)
+            .and_then(resolve_int)
+            .ok_or_else(|| Error::Image(format!("Image missing /{key}")))?;
+        match u32::try_from(value) {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(Error::Image(format!("Image /{key} must be a positive integer"))),
+        }
     };
 
-    // Per §8.6.5.8, an image dictionary may override the graphics-state
-    // rendering intent via `/Intent`. Unrecognised names fall through
-    // to `RelativeColorimetric`. ~keep
-    let rendering_intent = dict
-        .get("Intent")
-        .and_then(|obj| obj.as_name())
-        .map(crate::color::RenderingIntent::from_pdf_name)
-        .unwrap_or_default();
+    let width = dimension("Width")?;
+    let height = dimension("Height")?;
+
+    let is_image_mask = dict
+        .get("ImageMask")
+        .is_some_and(|value| matches!(value, Object::Boolean(true)));
+    // ImageMask defaults to one bit when /BitsPerComponent is omitted;
+    // ordinary sampled images retain the historical eight-bit default. ~keep
+    let default_bits_per_component = if is_image_mask { 1 } else { 8 };
+    let bits_per_component = dict
+        .get("BitsPerComponent")
+        .and_then(resolve_int)
+        .unwrap_or(default_bits_per_component) as u8;
+
+    Ok(ImageDimensions {
+        width,
+        height,
+        bits_per_component,
+        is_image_mask,
+    })
+}
+
+/// Which codec an image XObject's `/Filter` chain selects, plus the parsed
+/// CCITT parameters when applicable. Split out of
+/// [`resolve_image_xobject_metadata`] purely to keep that function shorter. ~keep
+struct ImageFilterInfo {
+    is_jbig2: bool,
+    is_jpx: bool,
+    is_jpeg_only: bool,
+    is_jpeg_chain: bool,
+    is_ccitt: bool,
+    ccitt_params: Option<crate::decoders::CcittParams>,
+}
+
+/// Classify an image dictionary's `/Filter` chain and, for CCITT, parse its
+/// `/DecodeParms`. See [`ImageFilterInfo`] for why this is split out.
+fn resolve_image_filter_info(
+    doc: Option<&crate::document::PdfDocument>,
+    dict: &std::collections::HashMap<String, crate::object::Object>,
+    width: u32,
+    height: u32,
+) -> ImageFilterInfo {
+    use crate::object::Object;
 
     let filter_names = if let Some(filter_obj) = dict.get("Filter") {
         match filter_obj {
@@ -1101,8 +1414,20 @@ pub fn extract_image_from_xobject(
             .iter()
             .position(|name| name.eq_ignore_ascii_case("CCITTFaxDecode"))
             .unwrap_or(0);
+        // /DecodeParms, or its array elements, may be indirect references; left
+        // unresolved, K defaults to 0 and a Group 4 stream decodes as Group 3.
+        let decode_parms = dict.get("DecodeParms").map(|parms| {
+            let resolve = |value: &Object| match (doc, value) {
+                (Some(d), Object::Reference(_)) => d.resolve_object(value).unwrap_or_else(|_| value.clone()),
+                _ => value.clone(),
+            };
+            match resolve(parms) {
+                Object::Array(values) => Object::Array(values.iter().map(resolve).collect()),
+                other => other,
+            }
+        });
         let mut params =
-            crate::object::extract_ccitt_params_with_width_at_index(dict.get("DecodeParms"), ccitt_index, Some(width))
+            crate::object::extract_ccitt_params_with_width_at_index(decode_parms.as_ref(), ccitt_index, Some(width))
                 .unwrap_or(crate::decoders::CcittParams {
                     columns: width,
                     rows: Some(height),
@@ -1122,6 +1447,272 @@ pub fn extract_image_from_xobject(
         None
     };
 
+    ImageFilterInfo {
+        is_jbig2,
+        is_jpx,
+        is_jpeg_only,
+        is_jpeg_chain,
+        is_ccitt,
+        ccitt_params,
+    }
+}
+
+/// Resolve an already-parsed color space's Indexed palette (if any) and its
+/// direct or output-intent ICC profile (if any). Fails fast when the color
+/// space is Indexed but its palette cannot be resolved, so the error points
+/// at the real root cause instead of a downstream "Invalid RGB image
+/// dimensions" symptom. Split out of [`resolve_image_xobject_metadata`]
+/// purely to keep that function shorter. ~keep
+fn resolve_indexed_and_icc_profile(
+    doc: Option<&crate::document::PdfDocument>,
+    color_space: ColorSpace,
+    resolved_color_space: &crate::object::Object,
+    profile_reference: Option<ObjectRef>,
+) -> Result<(
+    Option<IndexedResolution>,
+    Option<std::sync::Arc<crate::color::IccProfile>>,
+)> {
+    // For Indexed color spaces, resolve the base color space and palette now so we
+    // can expand indices to RGB after decoding the stream. Without this, raw
+    // Indexed pixel data (1 byte per pixel) is mislabelled as RGB (3 bytes per
+    // pixel) and ImageBuffer::from_raw rejects the wrong length. ~keep
+    let indexed_resolution: Option<IndexedResolution> = if color_space == ColorSpace::Indexed {
+        let resolved = resolve_indexed_palette(doc, resolved_color_space)?;
+        if resolved.is_none() {
+            return Err(Error::Image(
+                "Unable to resolve Indexed color space palette".to_string(),
+            ));
+        }
+        resolved
+    } else {
+        None
+    };
+
+    // For a plain (non-Indexed) `[/ICCBased <stream>]` colour space,
+    // capture the profile bytes so the CMM can convert through the
+    // document's actual source characterisation instead of the
+    // §10.3.5 additive-clamp fallback.
+    //
+    // When the image uses plain `/DeviceCMYK` with no ICC profile of
+    // its own, fall back to the document's `/OutputIntents` CMYK
+    // profile if one exists — the standard PDF/X assumption per
+    // ISO 32000-1:2008 §14.11.5. ~keep
+    let direct_icc_profile = if matches!(color_space, ColorSpace::ICCBased(_)) {
+        resolve_iccbased_profile(doc, resolved_color_space, profile_reference)
+    } else if color_space == ColorSpace::DeviceCMYK {
+        doc.and_then(|d| d.output_intent_cmyk_profile())
+    } else {
+        None
+    };
+
+    Ok((indexed_resolution, direct_icc_profile))
+}
+
+/// Metadata resolved from an image XObject dictionary before pixel decoding
+/// begins: dimensions, color space (with any Indexed palette or ICC profile
+/// already resolved), rendering intent, and which stream filter chain
+/// applies. Split out of `extract_image_from_xobject` purely to keep that
+/// function's decode branch -- which threads `stored_bpc`, `samples_are_raw`
+/// and `decode_folded_in` through several codecs -- legible on its own. ~keep
+struct ImageXObjectMetadata {
+    width: u32,
+    height: u32,
+    bits_per_component: u8,
+    color_space: ColorSpace,
+    resolved_color_space: crate::object::Object,
+    indexed_resolution: Option<IndexedResolution>,
+    direct_icc_profile: Option<std::sync::Arc<crate::color::IccProfile>>,
+    rendering_intent: crate::color::RenderingIntent,
+    is_jbig2: bool,
+    is_jpx: bool,
+    /// Set when `color_space` above is a placeholder because the JPXDecode
+    /// image named no `/ColorSpace` (see `resolve_image_xobject_metadata`).
+    /// The caller must replace it with the colour space `decode_jpx_image`
+    /// actually decoded before storing it on the returned `PdfImage`. ~keep
+    jpx_color_space_is_placeholder: bool,
+    is_jpeg_only: bool,
+    is_jpeg_chain: bool,
+    is_ccitt: bool,
+    ccitt_params: Option<crate::decoders::CcittParams>,
+}
+
+/// Resolve dimensions, color space, ICC/rendering-intent metadata, and the
+/// applicable stream filter chain for an image XObject dictionary. See
+/// [`ImageXObjectMetadata`] for why this is split from the decode step.
+fn resolve_image_xobject_metadata(
+    doc: Option<&crate::document::PdfDocument>,
+    dict: &std::collections::HashMap<String, crate::object::Object>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+) -> Result<ImageXObjectMetadata> {
+    use crate::object::Object;
+
+    let ImageDimensions {
+        width,
+        height,
+        bits_per_component,
+        is_image_mask,
+    } = resolve_image_dimensions(doc, dict)?;
+
+    let ImageFilterInfo {
+        is_jbig2,
+        is_jpx,
+        is_jpeg_only,
+        is_jpeg_chain,
+        is_ccitt,
+        ccitt_params,
+    } = resolve_image_filter_info(doc, dict, width, height);
+
+    let default_mask_color_space = Object::Name("DeviceGray".to_string());
+    // ISO 32000-1 Table 89 permits /ColorSpace to be omitted for a JPXDecode
+    // image: the codestream carries its own colour space, matching the
+    // precedent for /BitsPerComponent defaulting to 8 above. The placeholder
+    // here is never read for pixel interpretation -- decode_jpx_image derives
+    // the real component count from the codestream and the caller overwrites
+    // `color_space` with it once decoding is done -- it only needs to parse
+    // into a valid ColorSpace so the rest of this function can run. ~keep
+    let default_jpx_color_space = Object::Name("DeviceRGB".to_string());
+    let color_space_missing_ok_for_jpx = is_jpx && !is_image_mask;
+    let color_space_obj = match dict.get("ColorSpace") {
+        Some(color_space) => color_space,
+        None if is_image_mask => &default_mask_color_space,
+        None if color_space_missing_ok_for_jpx => &default_jpx_color_space,
+        None => return Err(Error::Image("Image missing /ColorSpace".to_string())),
+    };
+
+    let (resolved_color_space, second_reference) =
+        resolve_image_color_space_object(doc, color_space_obj, color_space_map)?;
+
+    let color_space = parse_color_space(&resolved_color_space)?;
+    let (indexed_resolution, direct_icc_profile) =
+        resolve_indexed_and_icc_profile(doc, color_space, &resolved_color_space, second_reference)?;
+
+    // Per §8.6.5.8, an image dictionary may override the graphics-state
+    // rendering intent via `/Intent`. Unrecognised names fall through
+    // to `RelativeColorimetric`. ~keep
+    let rendering_intent = dict
+        .get("Intent")
+        .and_then(|obj| obj.as_name())
+        .map(crate::color::RenderingIntent::from_pdf_name)
+        .unwrap_or_default();
+
+    Ok(ImageXObjectMetadata {
+        width,
+        height,
+        bits_per_component,
+        color_space,
+        resolved_color_space,
+        indexed_resolution,
+        direct_icc_profile,
+        rendering_intent,
+        is_jbig2,
+        is_jpx,
+        jpx_color_space_is_placeholder: dict.get("ColorSpace").is_none() && color_space_missing_ok_for_jpx,
+        is_jpeg_only,
+        is_jpeg_chain,
+        is_ccitt,
+        ccitt_params,
+    })
+}
+
+fn invert_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        *byte = !*byte;
+    }
+}
+
+/// Extract an image from an XObject stream.
+pub fn extract_image_from_xobject(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+) -> Result<PdfImage> {
+    extract_image_from_xobject_at(doc, xobject, obj_ref, color_space_map, None)
+}
+
+/// Extract an image XObject, decoding no larger than `target` where the format allows it.
+///
+/// An image is mapped to the unit square whatever its sample count (ISO 32000-1 §8.9.5.1), so
+/// decoding past the painted size buys nothing. JPEG 2000 stores successive resolution levels, so a
+/// caller that knows the painted footprint can have the decoder stop early: one real 12608 x 16806
+/// image peaks at 11 GB decoded in full. `target` is a hint that other formats ignore, and JPEG 2000
+/// returns the smallest level that still covers it. The returned [`PdfImage`] reports the geometry
+/// of the samples it holds, which for a reduced decode is below the dictionary's `/Width` and
+/// `/Height`. ~keep
+pub fn extract_image_from_xobject_at(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+    target: Option<(u32, u32)>,
+) -> Result<PdfImage> {
+    extract_image(doc, xobject, obj_ref, color_space_map, target, true)
+}
+
+/// [`extract_image_from_xobject`] for a reader of the stored samples alone, such as
+/// separation-plate routing, which never converts them to display pixels and so has no use for a
+/// `/Separation` image's tint table.
+pub(crate) fn extract_image_samples_from_xobject(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+) -> Result<PdfImage> {
+    extract_image(doc, xobject, obj_ref, color_space_map, None, false)
+}
+
+fn extract_image(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+    target: Option<(u32, u32)>,
+    with_tints: bool,
+) -> Result<PdfImage> {
+    #[cfg(test)]
+    DECODE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+
+    let icc_cache = ImageIccCache(doc.map(|doc| std::sync::Arc::clone(&doc.icc_cache)));
+
+    let dict = xobject
+        .as_dict()
+        .ok_or_else(|| Error::Image("XObject is not a stream".to_string()))?;
+
+    let subtype = dict
+        .get("Subtype")
+        .and_then(|obj| obj.as_name())
+        .ok_or_else(|| Error::Image("XObject missing /Subtype".to_string()))?;
+
+    if subtype != "Image" {
+        return Err(Error::Image(format!("XObject subtype is not Image: {}", subtype)));
+    }
+
+    let ImageXObjectMetadata {
+        mut width,
+        mut height,
+        bits_per_component,
+        mut color_space,
+        resolved_color_space,
+        indexed_resolution,
+        mut direct_icc_profile,
+        rendering_intent,
+        is_jbig2,
+        is_jpx,
+        jpx_color_space_is_placeholder,
+        is_jpeg_only,
+        is_jpeg_chain,
+        is_ccitt,
+        ccitt_params,
+    } = resolve_image_xobject_metadata(doc, dict, color_space_map)?;
+    // A palette over a /Separation or /DeviceN base holds tints, which display through the base's
+    // tint transform. Plate routing reads the palette itself. (GH#3975) ~keep
+    let indexed_resolution = match (doc, indexed_resolution) {
+        (Some(doc), Some(ir)) if with_tints => {
+            Some(with_tinted_palette(doc, &resolved_color_space, ir, rendering_intent))
+        }
+        (_, ir) => ir,
+    };
+
     // Bit depth of the buffer actually stored: raised to 8 when a transform
     // below (sub-byte unpack, /Decode application, 16-bit reduction) rewrites
     // the samples as one byte per component. ~keep
@@ -1135,11 +1726,120 @@ pub fn extract_image_from_xobject(
     // below leave the raw space without applying /Decode, and a consumer that
     // applies it itself (plate routing) must still do so for those. ~keep
     let mut decode_folded_in = false;
+    // Populated only for an /Indexed image, whose raw index plane a colour-key
+    // /Mask needs (GH#1899); see `raw_indexed_samples` field docs. ~keep
+    let mut raw_indexed_samples: Option<Vec<u8>> = None;
+    // A colour-key /Mask is tested against the raw samples, so they are kept wherever unpacking
+    // below moves the stored samples out of that space. (GH#1904) ~keep
+    let has_color_key_mask = matches!(dict.get("Mask"), Some(crate::object::Object::Array(_)));
+    let mut color_key_samples = None;
+    // With `/SMaskInData` 1 or 2 and no `/SMask`, the JPEG 2000 opacity channel is the image's soft
+    // mask (ISO 32000-1 Table 89). A `/SMask` entry takes precedence. (GH#1902) ~keep
+    let soft_mask_in_data = (is_jpx && dict.get("SMask").is_none())
+        .then(|| {
+            dict.get("SMaskInData").and_then(|obj| match (doc, obj.as_reference()) {
+                (Some(d), Some(r)) => d.load_object(r).ok().and_then(|o| o.as_integer()),
+                _ => obj.as_integer(),
+            })
+        })
+        .flatten()
+        .filter(|value| matches!(value, 1 | 2));
+    let mut jpx_opacity = None;
     let data = if is_jbig2 {
-        decode_jbig2_image(xobject, obj_ref, dict, doc, width, height)?
+        let decoded = decode_jbig2_image(xobject, obj_ref, dict, doc, width, height)?;
+        // The JBIG2 decoder expands straight to 8-bit gray, bypassing the packed-sample
+        // block below that otherwise applies /Decode (Table 90; Table 145 permits it on
+        // a soft-mask image). Scanners write [1 0] to normalise encoder polarity. ~keep
+        if decode_array_inverts_1bpc(dict.get("Decode")) {
+            decode_folded_in = true;
+            match decoded {
+                ImageData::Raw { mut pixels, format } => {
+                    for b in &mut pixels {
+                        *b = !*b;
+                    }
+                    ImageData::Raw { pixels, format }
+                }
+                other => other,
+            }
+        } else {
+            decoded
+        }
     } else if is_jpx {
-        decode_jpx_image(xobject, obj_ref, doc, &color_space)?
-    } else if is_jpeg_only || is_jpeg_chain {
+        let JpxDecoded {
+            data: jpx_data,
+            width: jpx_width,
+            height: jpx_height,
+            opacity,
+        } = decode_jpx_image(
+            xobject,
+            obj_ref,
+            doc,
+            &color_space,
+            jpx_color_space_is_placeholder,
+            (width, height),
+            indexed_resolution.as_ref(),
+            target,
+        )?;
+        // The codestream's size is authoritative for a /JPXDecode image (ISO 32000-1 §7.4.9,
+        // GH#1900); decode_jpx_image already warned if it disagreed with the dictionary's
+        // declared /Width and /Height. Adopt it unconditionally so the pixel buffer -- always
+        // sized to the codestream -- matches the dimensions `PdfImage` reports. ~keep
+        width = jpx_width;
+        height = jpx_height;
+        jpx_opacity = opacity;
+        // An `/Indexed` image decodes to one index byte per pixel, looked up in the
+        // dictionary's palette exactly as any other codec's index stream is below. (GH#1885) ~keep
+        match (indexed_resolution.as_ref(), jpx_data) {
+            (Some(ir), ImageData::Raw { pixels: indices, .. }) => {
+                samples_are_raw = false;
+                stored_bpc = 8;
+                let expanded = expand_indexed_image(&indices, ir, width, height, 8, rendering_intent, &icc_cache)?;
+                // A colour-key /Mask on an /Indexed image states its range in these indices, not in
+                // the RGB above, so the decoded index plane is moved alongside instead of cloned.
+                // (GH#1885) ~keep
+                if has_color_key_mask {
+                    raw_indexed_samples = Some(indices);
+                }
+                ImageData::Raw {
+                    pixels: expanded,
+                    format: PixelFormat::RGB,
+                }
+            }
+            (_, jpx_data) => {
+                // The placeholder colour space set above (dict named no /ColorSpace)
+                // was never the real one; replace it with what the codestream
+                // actually decoded to, so downstream consumers of `color_space` (the
+                // colour-key /Mask component count, in particular) see the real
+                // component count rather than the placeholder's. ~keep
+                if jpx_color_space_is_placeholder && let ImageData::Raw { format, .. } = &jpx_data {
+                    color_space = match format {
+                        PixelFormat::Grayscale => ColorSpace::DeviceGray,
+                        PixelFormat::RGB => ColorSpace::DeviceRGB,
+                        PixelFormat::CMYK => ColorSpace::DeviceCMYK,
+                    };
+                    // The ICC decision above ran against the placeholder, and `/DeviceRGB` takes
+                    // neither its ICCBased arm nor its DeviceCMYK one -- so the §14.11.5 OutputIntent
+                    // fallback was never consulted for a codestream that turns out to be
+                    // four-component, and the image reached its consumers with no profile at all.
+                    // Redo that one decision now the real colour space is known. Nothing is
+                    // overwritten: the placeholder provably yields `None`. (GH#1839) ~keep
+                    if color_space == ColorSpace::DeviceCMYK {
+                        direct_icc_profile = doc.and_then(|d| d.output_intent_cmyk_profile());
+                    }
+                }
+                jpx_data
+            }
+        }
+    } else if is_jpeg_chain {
+        let resolved = resolve_image_decode_parms(doc, xobject)?;
+        let decode_object = resolved.as_ref().unwrap_or(xobject);
+        ImageData::Jpeg(decode_dimension_bounded_image_stream(
+            doc,
+            decode_object,
+            obj_ref,
+            None,
+        )?)
+    } else if is_jpeg_only {
         let decoded = if let (Some(d), Some(ref_id)) = (doc.as_ref(), obj_ref) {
             d.decode_stream_with_encryption(xobject, ref_id)?
         } else {
@@ -1171,26 +1871,48 @@ pub fn extract_image_from_xobject(
             format: PixelFormat::Grayscale,
         }
     } else {
-        let expected_filter_output_size =
-            expected_image_filter_output_size(dict, width, height, color_space.components(), bits_per_component)?;
-        let decoded_data = decode_dimension_bounded_image_stream(doc, xobject, obj_ref, expected_filter_output_size)?;
+        let resolved = if bits_per_component == 8 && color_space.components() == 3 {
+            resolve_image_decode_parms(doc, xobject)?
+        } else {
+            None
+        };
+        let decode_object = resolved.as_ref().unwrap_or(xobject);
+        let decode_dict = decode_object.as_dict().unwrap_or(dict);
+        let expected_filter_output_size = expected_image_filter_output_size(
+            decode_dict,
+            width,
+            height,
+            color_space.components(),
+            bits_per_component,
+        )?;
+        let decoded_data =
+            decode_dimension_bounded_image_stream(doc, decode_object, obj_ref, expected_filter_output_size)?;
         if let Some(ir) = indexed_resolution.as_ref() {
-            let transform = ir
-                .base_profile
-                .clone()
-                .map(|p| crate::color::Transform::new_srgb_target(p, rendering_intent));
-            let expanded = expand_indexed_to_rgb_with_transform(
+            let expanded = expand_indexed_image(
                 &decoded_data,
-                &ir.palette,
-                ir.base_fmt,
+                ir,
                 width,
                 height,
                 bits_per_component,
-                transform.as_ref(),
+                rendering_intent,
+                &icc_cache,
             )?;
-            // Palette lookup replaces index samples with RGB, so the buffer
-            // is no longer in the space the dictionary's entries describe. ~keep
+            // Palette lookup replaces index samples with 8-bit RGB, so the buffer
+            // is no longer in the space or the depth the dictionary describes. ~keep
             samples_are_raw = false;
+            stored_bpc = 8;
+            // A colour-key /Mask on this image states its range in the raw
+            // index space, not the RGB above, so keep it too. An 8-bit stream already is
+            // the one-byte-per-pixel index plane: move it when its allocation matches,
+            // otherwise unpack a fresh plane. (GH#1899) ~keep
+            let reusable_decoded = bits_per_component == 8
+                && (width as usize).checked_mul(height as usize) == Some(decoded_data.len())
+                && decoded_data.capacity() == decoded_data.len();
+            raw_indexed_samples = Some(if reusable_decoded {
+                decoded_data
+            } else {
+                unpack_indexed_indices(&decoded_data, width, height, bits_per_component)?
+            });
             ImageData::Raw {
                 pixels: expanded,
                 format: PixelFormat::RGB,
@@ -1264,7 +1986,8 @@ pub fn extract_image_from_xobject(
             // 1/2/4/8 bpc on this raw-sample path (ISO 32000-1 §8.9.5.2).
             // DCT- and JPX-coded images keep their encoded stream and do
             // not pass through here, so /Decode is not applied to them. ~keep
-            let unpacked = if keep_raw || (bpc_after_reduce == 8 && ranges.is_none()) {
+            let attempted_unpack = !(keep_raw || (bpc_after_reduce == 8 && ranges.is_none()));
+            let unpacked = if !attempted_unpack {
                 None
             } else {
                 samples_to_decoded_bytes(&reduced, width, height, ncomp, bpc_after_reduce, ranges.as_deref())
@@ -1282,9 +2005,29 @@ pub fn extract_image_from_xobject(
                     // Plate routing applies /Decode itself, so it needs the
                     // narrower fact: only `ranges` actually folds one in. ~keep
                     decode_folded_in = ranges.is_some();
+                    // A 16-bit sample does not fit the kept byte plane, so its mask stays skipped. ~keep
+                    if has_color_key_mask && matches!(bits_per_component, 1 | 2 | 4 | 8) {
+                        color_key_samples =
+                            Some(unpack_raw_samples(&reduced, width, height, ncomp, bits_per_component));
+                    }
                     samples
                 }
-                None => reduced,
+                None => {
+                    // The unpack was refused (size cap, undefined bpc), leaving the buffer packed
+                    // and /Decode unapplied. A per-component [1 0] at 1 bpc is a pure inversion, a
+                    // byte-wise NOT needing no unpack; skipping it renders the exact negative. A
+                    // CCITT buffer never reaches here, so its polarity is not applied twice. ~keep
+                    let mut reduced = reduced;
+                    let inverts = ranges
+                        .as_deref()
+                        .is_some_and(|r| r.iter().all(|&(lo, hi)| lo == 1.0 && hi == 0.0));
+                    if attempted_unpack && bpc_after_reduce == 1 && inverts {
+                        invert_bytes(&mut reduced);
+                        samples_are_raw = false;
+                        decode_folded_in = true;
+                    }
+                    reduced
+                }
             };
             ImageData::Raw {
                 pixels,
@@ -1298,7 +2041,7 @@ pub fn extract_image_from_xobject(
     // collapsed to their high byte above (and an Indexed base always expands
     // to 8-bit RGB), so the stored pixels are 8-bit per component in those
     // cases too. ~keep
-    let effective_bpc = if is_jbig2 || is_ccitt || bits_per_component == 16 {
+    let stored_depth = if is_jbig2 || is_ccitt || bits_per_component == 16 {
         8
     } else {
         stored_bpc
@@ -1308,12 +2051,84 @@ pub fn extract_image_from_xobject(
     // reduce and the JBIG2 decoder's 8-bit output both land here. Cleared
     // centrally so a codec expansion cannot forget the flag — the JBIG2
     // branch did, and reported raw samples at 8 bpc against a declared 1. ~keep
-    if i64::from(effective_bpc) != i64::from(bits_per_component) {
+    if i64::from(stored_depth) != i64::from(bits_per_component) {
         samples_are_raw = false;
     }
+    // A JPEG 2000 decode yields 8-bit samples, and ISO 32000-1 Table 89 says a
+    // /JPXDecode image's /BitsPerComponent is ignored, so the reported depth is
+    // 8 whatever the dictionary declares (GH#1901). This is not a move out of
+    // the raw sample space, so it does not take part in the check above. ~keep
+    let effective_bpc = if is_jpx { 8 } else { stored_depth };
+    let separation_tints = match (doc, color_space) {
+        (Some(doc), ColorSpace::Separation) if with_tints => {
+            // A DCT or JPX stream, and a raw one whose unpack was refused, still owes its
+            // samples the /Decode map, so the table applies it. ~keep
+            let decode = (!decode_folded_in)
+                .then(|| decode_ranges(dict.get("Decode"), 1))
+                .flatten()
+                .and_then(|ranges| ranges.first().copied());
+            super::separation_tints::separation_tints(doc, &resolved_color_space, decode, rendering_intent)
+        }
+        _ => None,
+    };
+    let devicen_tints = match (doc, color_space, devicen_ink_count(&resolved_color_space)) {
+        (Some(doc), ColorSpace::DeviceN, Some(inks)) if with_tints => {
+            // A DCT stream is decoded only when it is painted, under the image budget, so its
+            // tuples are not known here and it maps through the lattice. ~keep
+            let stored = match &data {
+                ImageData::Jpeg(jpeg) => (jpeg_tuple_frame(jpeg) == Some((width, height, inks)))
+                    .then_some((None, 8))
+                    .ok_or(super::devicen_tints::Refusal::FrameMismatch),
+                ImageData::Raw { pixels, .. } => Ok((Some(pixels.as_slice()), effective_bpc)),
+            };
+            let tints = stored.and_then(|(stored, bits_per_component)| {
+                let samples = super::devicen_tints::DeviceNSamples {
+                    width,
+                    height,
+                    inks,
+                    bits_per_component,
+                    decode: (!decode_folded_in)
+                        .then(|| decode_ranges(dict.get("Decode"), inks))
+                        .flatten(),
+                    data: stored,
+                };
+                super::devicen_tints::devicen_tints(doc, &resolved_color_space, &samples, rendering_intent)
+            });
+            // An image PdfImageHandle::paints_through_tints reports as tinted must not hand on its
+            // tints as a picture, so any refusal but NotTinted fails the decode. ~keep
+            match tints {
+                Ok(tints) => Some(tints),
+                Err(super::devicen_tints::Refusal::NotTinted) => None,
+                Err(super::devicen_tints::Refusal::FrameMismatch)
+                    if !super::devicen_tints::space_paints_through_tints(doc, &resolved_color_space) =>
+                {
+                    None
+                }
+                Err(refusal) => {
+                    super::devicen_tints::warn_unmapped(doc, refusal);
+                    return Err(Error::Decode(
+                        "DeviceN image could not be mapped through its tint transform".to_string(),
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
     let mut image = PdfImage::new(width, height, color_space, effective_bpc, data);
+    image.separation_tints = separation_tints;
+    image.devicen_tints = devicen_tints;
     image.set_samples_are_raw(samples_are_raw);
     image.set_decode_folded_in(decode_folded_in);
+    if let Some(indices) = raw_indexed_samples {
+        image.set_raw_indexed_samples(indices);
+    }
+    image.color_key_samples = color_key_samples;
+    image.soft_mask_in_data = jpx_opacity
+        .zip(soft_mask_in_data)
+        .map(|(samples, value)| JpxSoftMaskInData {
+            samples,
+            premultiplied: value == 2,
+        });
 
     // Attach the ICC profile if we found one — prefer the direct ICCBased
     // profile, then fall back to an Indexed base's profile so the CMM has
@@ -1326,6 +2141,7 @@ pub fn extract_image_from_xobject(
         image.set_icc_profile(p);
     }
     image.set_rendering_intent(rendering_intent);
+    image.icc_cache = icc_cache;
 
     if let Some(ccitt_params) = ccitt_params {
         image.set_ccitt_params(ccitt_params);
@@ -1363,6 +2179,7 @@ pub(crate) fn resolve_icc_profile_from_obj(
         return None;
     }
 
+    let reference = arr[1].as_reference();
     let profile_obj = match (&arr[1], doc) {
         (Object::Stream { .. }, _) => arr[1].clone(),
         (Object::Reference(r), Some(d)) => match d.load_object(*r) {
@@ -1381,9 +2198,98 @@ pub(crate) fn resolve_icc_profile_from_obj(
         .and_then(|obj| obj.as_integer())
         .filter(|n| matches!(*n, 1 | 3 | 4))? as u8;
 
-    let bytes = profile_obj.decode_stream_data().ok()?;
-    let profile = crate::color::IccProfile::parse(bytes, n)?;
-    Some(std::sync::Arc::new(profile))
+    let parse = || {
+        let bytes = profile_obj.decode_stream_data().ok()?;
+        crate::color::IccProfile::parse(bytes, n)
+    };
+    match (doc, reference) {
+        (Some(doc), Some(reference)) => doc.icc_cache.profile(reference, i64::from(n), parse),
+        _ => parse().map(std::sync::Arc::new),
+    }
+}
+
+/// [`resolve_icc_profile_from_obj`] for an ICCBased array whose stream may have been inlined:
+/// `reference` is the one it was loaded from, under which the document caches the profile.
+fn resolve_iccbased_profile(
+    doc: Option<&crate::document::PdfDocument>,
+    cs_obj: &crate::object::Object,
+    reference: Option<ObjectRef>,
+) -> Option<std::sync::Arc<crate::color::IccProfile>> {
+    use crate::object::Object;
+
+    match reference {
+        Some(reference) => resolve_icc_profile_from_obj(
+            doc,
+            &Object::Array(vec![Object::Name("ICCBased".to_string()), Object::Reference(reference)]),
+        ),
+        None => resolve_icc_profile_from_obj(doc, cs_obj),
+    }
+}
+
+/// The frame size and component count a JPEG header declares, or `None` for a header that does
+/// not read or a depth other than 8 bits.
+fn jpeg_tuple_frame(jpeg: &[u8]) -> Option<(u32, u32, usize)> {
+    let mut decoder = jpeg_decoder::Decoder::new(jpeg);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let components = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        jpeg_decoder::PixelFormat::CMYK32 => 4,
+        jpeg_decoder::PixelFormat::L16 => return None,
+    };
+    Some((u32::from(info.width), u32::from(info.height), components))
+}
+
+/// The tuples of 8-bit tints a DCT-coded `/DeviceN` image of `inks` inks and `size` stores, a CMYK
+/// frame with its Adobe inversion undone. The header must declare that size and ink count, and the
+/// decoded samples fit the same 256 MiB bound a CMYK JPEG decode keeps.
+fn decode_devicen_jpeg(jpeg: &[u8], inks: usize, (width, height): (u32, u32)) -> Result<Vec<u8>> {
+    const MAX_TUPLE_BYTES: usize = 256 * 1024 * 1024;
+    let Some(frame) = jpeg_tuple_frame(jpeg) else {
+        return Err(Error::Decode("DeviceN JPEG header does not read".to_string()));
+    };
+    if frame != (width, height, inks) {
+        return Err(Error::Decode(format!(
+            "DeviceN JPEG frame {}x{} of {} components is not the {width}x{height} image of {inks} inks",
+            frame.0, frame.1, frame.2
+        )));
+    }
+    let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(inks);
+    if bytes > MAX_TUPLE_BYTES {
+        return Err(Error::Decode(format!(
+            "DeviceN JPEG would decode to {bytes} bytes, exceeds guard limit of {MAX_TUPLE_BYTES} bytes"
+        )));
+    }
+    if inks == 4 {
+        return decode_cmyk_jpeg_to_raw_cmyk(jpeg);
+    }
+    jpeg_decoder::Decoder::new(jpeg)
+        .decode()
+        .map_err(|e| Error::Decode(format!("Failed to decode DeviceN JPEG: {e}")))
+}
+
+/// `ir` with its palette mapped to the sRGB its `/Separation` or `/DeviceN` base paints, or as it
+/// is for any other base. `indexed_space` is the `[/Indexed base hival lookup]` array.
+fn with_tinted_palette(
+    doc: &crate::document::PdfDocument,
+    indexed_space: &crate::object::Object,
+    ir: IndexedResolution,
+    intent: crate::color::RenderingIntent,
+) -> IndexedResolution {
+    let base = indexed_space
+        .as_array()
+        .and_then(|array| array.get(1))
+        .and_then(|base| doc.resolve_object(base).ok());
+    match base.and_then(|base| super::devicen_tints::tinted_palette(doc, &base, &ir.palette, ir.components, intent)) {
+        Some(palette) => IndexedResolution {
+            base_fmt: PixelFormat::RGB,
+            components: 3,
+            palette,
+            base_profile: None,
+        },
+        None => ir,
+    }
 }
 
 /// Outcome of resolving an `[/Indexed base hival lookup]` colour space:
@@ -1391,11 +2297,23 @@ pub(crate) fn resolve_icc_profile_from_obj(
 /// when the base is `ICCBased`.
 pub(crate) struct IndexedResolution {
     pub base_fmt: PixelFormat,
+    /// The bytes in each palette entry: the base's component count, which for a `/DeviceN` base is
+    /// its colorant count rather than the four `base_fmt` holds. (GH#1913) ~keep
+    pub components: usize,
     pub palette: Vec<u8>,
     /// `None` for device-dependent bases or bases we already folded
     /// colourimetrically (e.g. Lab, whose palette is rewritten to RGB
     /// before being returned).
     pub base_profile: Option<std::sync::Arc<crate::color::IccProfile>>,
+}
+
+impl IndexedResolution {
+    /// The last index the palette holds an entry for: `hival`, or lower when the lookup is short.
+    /// The expander paints any index past it black.
+    fn highest_index(&self) -> u8 {
+        let entries = self.palette.len() / self.components;
+        u8::try_from(entries.saturating_sub(1)).unwrap_or(u8::MAX)
+    }
 }
 
 /// Resolve an Indexed color space's base color space and palette lookup bytes.
@@ -1416,9 +2334,62 @@ fn resolve_indexed_palette(
         return Ok(None);
     }
 
+    let base = resolve_indexed_base(doc, arr)?;
+    let hival = resolve_indexed_hival(doc, arr)?;
+    let n = devicen_ink_count(&base.base_obj).unwrap_or_else(|| base.base_fmt.bytes_per_pixel());
+    let Some(palette_bytes) = resolve_indexed_palette_bytes(doc, arr, hival, n)? else {
+        return Ok(None);
+    };
+
+    // Device-independent colour-space palettes must be converted to
+    // RGB before being handed to the expander, which assumes palette
+    // bytes are already in the output colour space. Without this step
+    // Lab triples are mis-interpreted as raw RGB and render with
+    // perceptually wrong colours. ~keep
+    if matches!(base.base_cs, ColorSpace::Lab) {
+        let white = extract_lab_whitepoint(&base.base_obj);
+        let rgb_palette = lab_palette_to_rgb(&palette_bytes, white);
+        // Lab palettes are now RGB; no base ICC profile to carry through. ~keep
+        return Ok(Some(IndexedResolution {
+            base_fmt: PixelFormat::RGB,
+            components: 3,
+            palette: rgb_palette,
+            base_profile: None,
+        }));
+    }
+
+    Ok(Some(IndexedResolution {
+        base_fmt: base.base_fmt,
+        components: n,
+        palette: palette_bytes,
+        base_profile: base.base_profile,
+    }))
+}
+
+/// The base color space resolved from an `[/Indexed base hival lookup]`
+/// array: its parsed [`ColorSpace`]/[`PixelFormat`], the resolved base object
+/// (needed again for a Lab whitepoint lookup), and its ICC profile when the
+/// base is `/ICCBased`.
+struct IndexedBase {
+    base_obj: crate::object::Object,
+    base_cs: ColorSpace,
+    base_fmt: PixelFormat,
+    base_profile: Option<std::sync::Arc<crate::color::IccProfile>>,
+}
+
+/// Resolve `arr[1]`, the base color space of an `[/Indexed base hival
+/// lookup]` array. See [`resolve_indexed_palette`].
+fn resolve_indexed_base(
+    doc: Option<&crate::document::PdfDocument>,
+    arr: &[crate::object::Object],
+) -> Result<IndexedBase> {
+    use crate::object::Object;
+
     // Resolve the base color-space object. When it's an array like
     // [/ICCBased <stream_ref>], resolve inner references so
-    // parse_color_space can read /N from the ICC stream dict. ~keep
+    // parse_color_space can read /N from the ICC stream dict. Inlining drops
+    // the reference an ICCBased profile is cached under, so keep it. ~keep
+    let mut profile_reference = None;
     let base_obj = if let Some(d) = doc {
         let outer = if let Some(r) = arr[1].as_reference() {
             d.load_object(r)?
@@ -1426,6 +2397,7 @@ fn resolve_indexed_palette(
             arr[1].clone()
         };
         if let Object::Array(mut inner) = outer {
+            profile_reference = inner.get(1).and_then(Object::as_reference);
             for item in inner.iter_mut() {
                 if let Some(r) = item.as_reference()
                     && let Ok(resolved) = d.load_object(r)
@@ -1442,20 +2414,33 @@ fn resolve_indexed_palette(
     };
     let base_cs = parse_color_space(&base_obj)?;
     let base_fmt = color_space_to_pixel_format(&base_cs);
-    let n = base_fmt.bytes_per_pixel();
 
     // When the base is `/ICCBased`, capture the profile bytes so the
     // extractor can later hand them to a CMM. Parse failures reduce to
     // `None` — the decoder then falls back to §10.3.5 CMYK→RGB math as
     // if no profile were present. ~keep
     let base_profile = if matches!(base_cs, ColorSpace::ICCBased(_)) {
-        resolve_icc_profile_from_obj(doc, &base_obj)
+        resolve_iccbased_profile(doc, &base_obj, profile_reference)
     } else {
         None
     };
 
-    // hival bounds the valid index range. Resolve via indirect reference if
-    // needed; treat invalid / missing values as "unknown" and skip truncation. ~keep
+    Ok(IndexedBase {
+        base_obj,
+        base_cs,
+        base_fmt,
+        base_profile,
+    })
+}
+
+/// Resolve `arr[2]`, the `hival` bound on valid palette indices, from an
+/// `[/Indexed base hival lookup]` array. Invalid or missing values resolve
+/// to `None` ("unknown"), which skips the palette-truncation step. See
+/// [`resolve_indexed_palette`].
+fn resolve_indexed_hival(
+    doc: Option<&crate::document::PdfDocument>,
+    arr: &[crate::object::Object],
+) -> Result<Option<usize>> {
     let hival_obj = if let Some(d) = doc {
         if let Some(r) = arr[2].as_reference() {
             d.load_object(r)?
@@ -1465,9 +2450,22 @@ fn resolve_indexed_palette(
     } else {
         arr[2].clone()
     };
-    let hival: Option<usize> = hival_obj
+    Ok(hival_obj
         .as_integer()
-        .and_then(|i| if (0..=255).contains(&i) { Some(i as usize) } else { None });
+        .and_then(|i| if (0..=255).contains(&i) { Some(i as usize) } else { None }))
+}
+
+/// Resolve `arr[3]`, the palette lookup bytes, from an `[/Indexed base hival
+/// lookup]` array, truncated to the logical length implied by `hival`. `None`
+/// when the lookup is neither a string nor a stream, or decodes empty. See
+/// [`resolve_indexed_palette`].
+fn resolve_indexed_palette_bytes(
+    doc: Option<&crate::document::PdfDocument>,
+    arr: &[crate::object::Object],
+    hival: Option<usize>,
+    n: usize,
+) -> Result<Option<Vec<u8>>> {
+    use crate::object::Object;
 
     let lookup_obj = if let Some(d) = doc {
         if let Some(r) = arr[3].as_reference() {
@@ -1498,27 +2496,7 @@ fn resolve_indexed_palette(
         }
     }
 
-    // Device-independent colour-space palettes must be converted to
-    // RGB before being handed to the expander, which assumes palette
-    // bytes are already in the output colour space. Without this step
-    // Lab triples are mis-interpreted as raw RGB and render with
-    // perceptually wrong colours. ~keep
-    if matches!(base_cs, ColorSpace::Lab) {
-        let white = extract_lab_whitepoint(&base_obj);
-        let rgb_palette = lab_palette_to_rgb(&palette_bytes, white);
-        // Lab palettes are now RGB; no base ICC profile to carry through. ~keep
-        return Ok(Some(IndexedResolution {
-            base_fmt: PixelFormat::RGB,
-            palette: rgb_palette,
-            base_profile: None,
-        }));
-    }
-
-    Ok(Some(IndexedResolution {
-        base_fmt,
-        palette: palette_bytes,
-        base_profile,
-    }))
+    Ok(Some(palette_bytes))
 }
 
 /// Reduce a big-endian 16-bit colour sample (`hi`, `lo` bytes) to 8 bits,
@@ -1552,30 +2530,67 @@ fn expand_indexed_to_rgb(
     height: u32,
     bpc: u8,
 ) -> Result<Vec<u8>> {
-    expand_indexed_to_rgb_with_transform(raw, palette, base_fmt, width, height, bpc, None)
+    expand_indexed_to_rgb_with_transform(IndexedExpandParams {
+        raw,
+        palette,
+        base_fmt,
+        components: base_fmt.bytes_per_pixel(),
+        width,
+        height,
+        bpc,
+        transform: None,
+    })
+}
+
+/// Parameters for [`expand_indexed_to_rgb_with_transform`]: an Indexed
+/// image's packed index stream, its resolved palette, and how to interpret
+/// both. Grouped into a struct purely to keep the entry function's own
+/// parameter list short; each field is exactly one of the prior positional
+/// arguments. ~keep
+struct IndexedExpandParams<'a> {
+    raw: &'a [u8],
+    palette: &'a [u8],
+    base_fmt: PixelFormat,
+    /// Bytes per palette entry; see [`IndexedResolution::components`].
+    components: usize,
+    width: u32,
+    height: u32,
+    bpc: u8,
+    transform: Option<&'a crate::color::Transform>,
+}
+
+/// Expand an `/Indexed` image's index samples to 8-bit RGB through its resolved palette, routing
+/// CMYK palette entries through the base colour space's ICC profile when it has one.
+fn expand_indexed_image(
+    raw: &[u8],
+    ir: &IndexedResolution,
+    width: u32,
+    height: u32,
+    bpc: u8,
+    rendering_intent: crate::color::RenderingIntent,
+    icc_cache: &ImageIccCache,
+) -> Result<Vec<u8>> {
+    let transform = ir
+        .base_profile
+        .as_ref()
+        .map(|p| icc_cache.transform(p, rendering_intent));
+    expand_indexed_to_rgb_with_transform(IndexedExpandParams {
+        raw,
+        palette: &ir.palette,
+        base_fmt: ir.base_fmt,
+        components: ir.components,
+        width,
+        height,
+        bpc,
+        transform: transform.as_deref(),
+    })
 }
 
 /// Like [`expand_indexed_to_rgb`] but routes CMYK palette entries
 /// through an ICC transform when one is supplied. Used during image
 /// extraction when the base colour space is `/ICCBased` with N=4.
-fn expand_indexed_to_rgb_with_transform(
-    raw: &[u8],
-    palette: &[u8],
-    base_fmt: PixelFormat,
-    width: u32,
-    height: u32,
-    bpc: u8,
-    transform: Option<&crate::color::Transform>,
-) -> Result<Vec<u8>> {
-    /// Hard cap on the decoded output buffer size (256 MiB). Legitimate
-    /// Indexed images in real PDFs are several orders of magnitude below
-    /// this — the cap only fires on pathological / adversarial inputs
-    /// where `width * height` is billions of pixels.
-    const MAX_INDEXED_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
-
-    let w = width as usize;
-    let h = height as usize;
-    let n = base_fmt.bytes_per_pixel();
+fn expand_indexed_to_rgb_with_transform(params: IndexedExpandParams<'_>) -> Result<Vec<u8>> {
+    let bpc = params.bpc;
 
     // ISO 32000-2 §8.9.5.1 mandates bpc ∈ {1, 2, 4, 8} for Indexed color
     // spaces. Anything else (0, 3, 5, 6, 7, 9, 12, 16, …) used to be
@@ -1590,15 +2605,38 @@ fn expand_indexed_to_rgb_with_transform(
         )));
     }
 
+    let w = params.width as usize;
+    let h = params.height as usize;
+    let n = params.components;
+    let (bytes_per_row, output_bytes) = indexed_expand_geometry(w, h, bpc, 3)?;
+    validate_indexed_input_len(params.raw, bytes_per_row, h)?;
+
+    let mut out = Vec::with_capacity(output_bytes);
+    decode_indexed_pixels(&params, w, h, bytes_per_row, n, &mut out);
+    Ok(out)
+}
+
+/// Row-byte stride for an Indexed image of size `w × h` at `bpc` bits per
+/// index, and the total output size for `n` bytes per decoded pixel, with the
+/// same overflow and 256 MiB output-size guard [`expand_indexed_to_rgb_with_transform`]
+/// always applied. `n` is 3 for the RGB expansion; [`expand_indexed_to_base_samples`]
+/// passes its base colour space's own byte count instead. (GH#1898)
+fn indexed_expand_geometry(w: usize, h: usize, bpc: u8, n: usize) -> Result<(usize, usize)> {
+    /// Hard cap on the decoded output buffer size (256 MiB). Legitimate
+    /// Indexed images in real PDFs are several orders of magnitude below
+    /// this — the cap only fires on pathological / adversarial inputs
+    /// where `width * height` is billions of pixels.
+    const MAX_INDEXED_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+
     let bytes_per_row = w.checked_mul(bpc as usize).map(|v| v.div_ceil(8)).ok_or_else(|| {
         Error::Image(format!(
             "Indexed image row width overflow: {w} × {bpc} bpc exceeds usize"
         ))
     })?;
 
-    let output_bytes = w.checked_mul(h).and_then(|v| v.checked_mul(3)).ok_or_else(|| {
+    let output_bytes = w.checked_mul(h).and_then(|v| v.checked_mul(n)).ok_or_else(|| {
         Error::Image(format!(
-            "Indexed image output size overflow: {w} × {h} × 3 exceeds usize"
+            "Indexed image output size overflow: {w} × {h} × {n} exceeds usize"
         ))
     })?;
 
@@ -1610,11 +2648,15 @@ fn expand_indexed_to_rgb_with_transform(
         )));
     }
 
-    // The decoded index stream must cover every row of the image.
-    // Truncated streams used to get silently zero-padded, which lets a
-    // malicious PDF pair a 10-byte stream with a 10 000 × 10 000 image
-    // and force a ~300 MiB allocation filled with default palette entry
-    // 0. Reject that shape up front. ~keep
+    Ok((bytes_per_row, output_bytes))
+}
+
+/// Reject an Indexed index stream too short to cover every row of `h` rows
+/// at `bytes_per_row` bytes each. Truncated streams used to be silently
+/// zero-padded, which lets a malicious PDF pair a 10-byte stream with a
+/// 10 000 × 10 000 image and force a ~300 MiB allocation filled with default
+/// palette entry 0. ~keep
+fn validate_indexed_input_len(raw: &[u8], bytes_per_row: usize, h: usize) -> Result<()> {
     let required_bytes = bytes_per_row.checked_mul(h).ok_or_else(|| {
         Error::Image(format!(
             "Indexed image required-input size overflow: {bytes_per_row} × {h} exceeds usize"
@@ -1630,69 +2672,104 @@ fn expand_indexed_to_rgb_with_transform(
             h
         )));
     }
+    Ok(())
+}
 
-    let mut out = Vec::with_capacity(output_bytes);
+/// One byte per sample from a packed sample stream of `ncomp` components at `bpc` bits (1, 2, 4
+/// or 8), with each row starting on a byte boundary. A short stream reads as zeros, as the
+/// unpacked samples do. Called only after the caller's own unpack accepted the geometry.
+fn unpack_raw_samples(raw: &[u8], width: u32, height: u32, ncomp: usize, bpc: u8) -> Vec<u8> {
+    let samples_per_row = width as usize * ncomp;
+    let bytes_per_row = (samples_per_row * usize::from(bpc)).div_ceil(8);
+    let mut out = Vec::with_capacity(samples_per_row * height as usize);
+    for y in 0..height as usize {
+        let row = raw.get(y * bytes_per_row..).unwrap_or(&[]);
+        let row = &row[..bytes_per_row.min(row.len())];
+        out.extend((0..samples_per_row).map(|i| read_indexed_pixel(row, i, bpc) as u8));
+    }
+    out
+}
 
-    let read_index = |row: &[u8], x: usize| -> usize {
-        match bpc {
-            8 => row.get(x).copied().unwrap_or(0) as usize,
-            4 => {
-                let byte_idx = x / 2;
-                let b = row.get(byte_idx).copied().unwrap_or(0);
-                if x.is_multiple_of(2) {
-                    (b >> 4) as usize
-                } else {
-                    (b & 0x0F) as usize
-                }
+/// Read one packed Indexed pixel from `row` at column `x`, given index depth
+/// `bpc` (validated to be in {1, 2, 4, 8} by the caller).
+fn read_indexed_pixel(row: &[u8], x: usize, bpc: u8) -> usize {
+    match bpc {
+        8 => row.get(x).copied().unwrap_or(0) as usize,
+        4 => {
+            let byte_idx = x / 2;
+            let b = row.get(byte_idx).copied().unwrap_or(0);
+            if x.is_multiple_of(2) {
+                (b >> 4) as usize
+            } else {
+                (b & 0x0F) as usize
             }
-            2 => {
-                let byte_idx = x / 4;
-                let b = row.get(byte_idx).copied().unwrap_or(0);
-                let shift = 6 - (x % 4) * 2;
-                ((b >> shift) & 0x03) as usize
-            }
-            1 => {
-                let byte_idx = x / 8;
-                let b = row.get(byte_idx).copied().unwrap_or(0);
-                let shift = 7 - (x % 8);
-                ((b >> shift) & 0x01) as usize
-            }
-            // Unreachable: bpc is validated to be in {1, 2, 4, 8} above
-            // before the closure is called, so this arm only exists to
-            // satisfy exhaustiveness on `u8`. ~keep
-            _ => unreachable!("bpc validated to {{1,2,4,8}} before read_index"),
         }
-    };
+        2 => {
+            let byte_idx = x / 4;
+            let b = row.get(byte_idx).copied().unwrap_or(0);
+            let shift = 6 - (x % 4) * 2;
+            ((b >> shift) & 0x03) as usize
+        }
+        1 => {
+            let byte_idx = x / 8;
+            let b = row.get(byte_idx).copied().unwrap_or(0);
+            let shift = 7 - (x % 8);
+            ((b >> shift) & 0x01) as usize
+        }
+        // Unreachable: bpc is validated to be in {1, 2, 4, 8} above
+        // before this is called, so this arm only exists to satisfy
+        // exhaustiveness on `u8`. ~keep
+        _ => unreachable!("bpc validated to {{1,2,4,8}} before read_indexed_pixel"),
+    }
+}
 
+/// Fill `out` with RGB bytes for every pixel of an Indexed image, mapping
+/// each packed index through `params.palette`.
+fn decode_indexed_pixels(
+    params: &IndexedExpandParams<'_>,
+    w: usize,
+    h: usize,
+    bytes_per_row: usize,
+    n: usize,
+    out: &mut Vec<u8>,
+) {
+    // The palette defines the valid index range: its last complete entry is `hival`.
+    let last_entry = params
+        .palette
+        .len()
+        .checked_div(n)
+        .map_or(0, |entries| entries.saturating_sub(1));
     for y in 0..h {
         let row_start = y * bytes_per_row;
-        let row_end = (row_start + bytes_per_row).min(raw.len());
-        let row: &[u8] = if row_start < raw.len() {
-            &raw[row_start..row_end]
+        let row_end = (row_start + bytes_per_row).min(params.raw.len());
+        let row: &[u8] = if row_start < params.raw.len() {
+            &params.raw[row_start..row_end]
         } else {
             &[]
         };
         for x in 0..w {
-            let idx = read_index(row, x);
+            // ISO 32000-1 §8.6.6.3: an index outside 0..hival "shall be adjusted to the
+            // nearest value within that range", not rendered as a colour the file never named. ~keep
+            let idx = read_indexed_pixel(row, x, params.bpc).min(last_entry);
             let off = idx * n;
-            if off + n > palette.len() {
+            if off + n > params.palette.len() {
                 out.extend_from_slice(&[0, 0, 0]);
                 continue;
             }
-            match base_fmt {
-                PixelFormat::RGB => out.extend_from_slice(&palette[off..off + 3]),
+            match params.base_fmt {
+                PixelFormat::RGB => out.extend_from_slice(&params.palette[off..off + 3]),
                 PixelFormat::Grayscale => {
-                    let g = palette[off];
+                    let g = params.palette[off];
                     out.push(g);
                     out.push(g);
                     out.push(g);
                 }
                 PixelFormat::CMYK => {
-                    let c = palette[off];
-                    let m = palette[off + 1];
-                    let y_c = palette[off + 2];
-                    let k = palette[off + 3];
-                    let [r, g, b] = if let Some(t) = transform {
+                    // A `/DeviceN` entry with other than four colorants is read as CMYK from its
+                    // first four, a missing one taken as no ink. (GH#1913) ~keep
+                    let ink = |i: usize| if i < n { params.palette[off + i] } else { 0 };
+                    let (c, m, y_c, k) = (ink(0), ink(1), ink(2), ink(3));
+                    let [r, g, b] = if let Some(t) = params.transform {
                         t.convert_cmyk_pixel(c, m, y_c, k)
                     } else {
                         cmyk_pixel_to_rgb(c, m, y_c, k)
@@ -1704,7 +2781,209 @@ fn expand_indexed_to_rgb_with_transform(
             }
         }
     }
+}
+
+/// Unpack an Indexed image's packed index stream to one byte per pixel
+/// (values `0..=2^bpc-1`), with no palette lookup. Used for colour-key
+/// `/Mask` on an Indexed image, whose range is stated in this raw index space
+/// rather than the palette-expanded RGB `expand_indexed_to_rgb_with_transform`
+/// produces for display (ISO 32000-1 §8.9.6.4). (GH#1899)
+fn unpack_indexed_indices(raw: &[u8], width: u32, height: u32, bpc: u8) -> Result<Vec<u8>> {
+    if !matches!(bpc, 1 | 2 | 4 | 8) {
+        return Err(Error::Image(format!(
+            "Indexed image has invalid /BitsPerComponent {bpc} \
+             (PDF spec requires 1, 2, 4, or 8)"
+        )));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let (bytes_per_row, output_bytes) = indexed_expand_geometry(w, h, bpc, 1)?;
+    validate_indexed_input_len(raw, bytes_per_row, h)?;
+
+    let mut out = Vec::with_capacity(output_bytes);
+    for y in 0..h {
+        let row_start = y * bytes_per_row;
+        let row_end = (row_start + bytes_per_row).min(raw.len());
+        let row: &[u8] = if row_start < raw.len() {
+            &raw[row_start..row_end]
+        } else {
+            &[]
+        };
+        for x in 0..w {
+            out.push(read_indexed_pixel(row, x, bpc) as u8);
+        }
+    }
     Ok(out)
+}
+
+/// Expand an Indexed image's packed index stream into its base colour
+/// space's own bytes per pixel — a straight palette lookup with no RGB
+/// conversion — for separation-plate routing. `extract_image_from_xobject`
+/// always expands an Indexed image to RGB for on-screen display, which would
+/// misattribute a CMYK/Separation/DeviceN base's ink if handed to plate
+/// routing directly (GH#1898). Shares bpc validation, row geometry, and
+/// out-of-range handling with [`expand_indexed_to_rgb_with_transform`]; the
+/// only difference is the per-pixel output width (`components`, the bytes in
+/// one palette entry, instead of a fixed 3) and that the looked-up bytes are copied verbatim.
+pub(crate) fn expand_indexed_to_base_samples(
+    raw: &[u8],
+    palette: &[u8],
+    components: usize,
+    width: u32,
+    height: u32,
+    bpc: u8,
+) -> Result<Vec<u8>> {
+    if !matches!(bpc, 1 | 2 | 4 | 8) {
+        return Err(Error::Image(format!(
+            "Indexed image has invalid /BitsPerComponent {bpc} \
+             (PDF spec requires 1, 2, 4, or 8)"
+        )));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let n = components;
+    let (bytes_per_row, output_bytes) = indexed_expand_geometry(w, h, bpc, n)?;
+    validate_indexed_input_len(raw, bytes_per_row, h)?;
+
+    let mut out = Vec::with_capacity(output_bytes);
+    let last_entry = palette
+        .len()
+        .checked_div(n)
+        .map_or(0, |entries| entries.saturating_sub(1));
+    for y in 0..h {
+        let row_start = y * bytes_per_row;
+        let row_end = (row_start + bytes_per_row).min(raw.len());
+        let row: &[u8] = if row_start < raw.len() {
+            &raw[row_start..row_end]
+        } else {
+            &[]
+        };
+        for x in 0..w {
+            let idx = read_indexed_pixel(row, x, bpc).min(last_entry);
+            let off = idx * n;
+            if off + n > palette.len() {
+                out.resize(out.len() + n, 0);
+                continue;
+            }
+            out.extend_from_slice(&palette[off..off + n]);
+        }
+    }
+    Ok(out)
+}
+
+/// An `/Indexed` image XObject's palette-expanded samples in its BASE colour
+/// space (e.g. raw C/M/Y/K bytes for an `/Indexed /DeviceCMYK` image), for a
+/// caller that routes ink to separation plates rather than rendering to
+/// screen.
+pub(crate) struct IndexedBaseSamples {
+    pub samples: Vec<u8>,
+    /// The bytes per pixel in `samples`, one per base component. (GH#1913) ~keep
+    pub components: usize,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decode an `/Indexed` image XObject's samples in its base colour space,
+/// bypassing the RGB conversion [`extract_image_from_xobject`] performs for
+/// on-screen rendering.
+///
+/// ISO 32000-1 §7.4.5 puts an Indexed image's ink intent in its base colour
+/// space; separation-plate routing needs the base's own component bytes, and
+/// converting to RGB first (as the extractor does for display) would throw
+/// that intent away before routing ever sees it. (GH#1898)
+///
+/// Returns `Ok(None)` when the XObject's colour space is not `/Indexed`, or
+/// when its stream is JBIG2-, DCT- or CCITT-coded — each of those decodes
+/// through its own dedicated path in `extract_image_from_xobject` and never
+/// reaches the raw index bytes this function expects. A JPX-coded stream
+/// decodes to its index plane at the codestream's own size and is looked up
+/// here like any other. (GH#1916)
+pub(crate) fn decode_indexed_image_in_base_space(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+) -> Result<Option<IndexedBaseSamples>> {
+    let dict = xobject
+        .as_dict()
+        .ok_or_else(|| Error::Image("XObject is not a stream".to_string()))?;
+
+    let ImageXObjectMetadata {
+        width,
+        height,
+        bits_per_component,
+        color_space,
+        indexed_resolution,
+        is_jbig2,
+        is_jpx,
+        jpx_color_space_is_placeholder,
+        is_jpeg_only,
+        is_jpeg_chain,
+        is_ccitt,
+        ..
+    } = resolve_image_xobject_metadata(doc, dict, color_space_map)?;
+
+    let Some(ir) = indexed_resolution else {
+        return Ok(None);
+    };
+    // A JPEG 2000 index plane is one byte per pixel at the codestream's own size, whatever the
+    // dictionary's /Width, /Height and /BitsPerComponent say (ISO 32000-1 §7.4.9). (GH#1916) ~keep
+    if is_jpx {
+        let JpxDecoded {
+            data, width, height, ..
+        } = decode_jpx_image(
+            xobject,
+            obj_ref,
+            doc,
+            &color_space,
+            jpx_color_space_is_placeholder,
+            (width, height),
+            Some(&ir),
+            None,
+        )?;
+        let ImageData::Raw { pixels: indices, .. } = data else {
+            return Ok(None);
+        };
+        let samples = expand_indexed_to_base_samples(&indices, &ir.palette, ir.components, width, height, 8)?;
+        return Ok(Some(IndexedBaseSamples {
+            samples,
+            components: ir.components,
+            width,
+            height,
+        }));
+    }
+    // `extract_image_from_xobject` only reaches the palette-expansion branch
+    // this mirrors when none of these codecs claims the stream first --
+    // JBIG2, DCT and CCITT each take their own decode branch there and
+    // never consult `indexed_resolution` at all, however the dictionary's
+    // `/ColorSpace` reads. Match that fallthrough exactly so this function
+    // never treats an encoded stream's bytes as a raw index plane. ~keep
+    if is_jbig2 || is_jpeg_only || is_jpeg_chain || is_ccitt {
+        return Ok(None);
+    }
+
+    let expected_size = expected_image_filter_output_size(
+        dict,
+        width,
+        height,
+        ColorSpace::Indexed.components(),
+        bits_per_component,
+    )?;
+    let decoded_data = decode_dimension_bounded_image_stream(doc, xobject, obj_ref, expected_size)?;
+    let samples = expand_indexed_to_base_samples(
+        &decoded_data,
+        &ir.palette,
+        ir.components,
+        width,
+        height,
+        bits_per_component,
+    )?;
+    Ok(Some(IndexedBaseSamples {
+        samples,
+        components: ir.components,
+        width,
+        height,
+    }))
 }
 
 /// Convert a single DeviceCMYK pixel to RGB.
@@ -1846,6 +3125,12 @@ pub fn cmyk_to_rgb(cmyk: &[u8]) -> Vec<u8> {
     cmyk_to_rgb_with_transform(cmyk, None)
 }
 
+fn gray_to_rgb(gray: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+    rgb.extend(gray.iter().flat_map(|&g| [g, g, g]));
+    rgb
+}
+
 /// Like [`cmyk_to_rgb`] but routes through an ICC transform when given,
 /// and falls through to §10.3.5 otherwise. Used by save_raw_as_* when
 /// the source image carries an ICC profile.
@@ -1863,11 +3148,59 @@ pub fn cmyk_to_rgb_with_transform(cmyk: &[u8], transform: Option<&crate::color::
     rgb
 }
 
+/// [`cmyk_to_rgb_with_transform`] for an owned CMYK buffer: without a transform the RGB samples are
+/// compacted into the same allocation (3 bytes per 4-byte pixel, so the write cursor never overtakes
+/// the read cursor), avoiding a second raster-sized allocation.
+fn cmyk_to_rgb_owned_with_transform(cmyk: Vec<u8>, transform: Option<&crate::color::Transform>) -> Vec<u8> {
+    if let Some(t) = transform {
+        return t.convert_cmyk_buffer(&cmyk);
+    }
+    cmyk_to_rgb_in_place(cmyk)
+}
+
+/// Compact an owned straight-CMYK buffer to RGB in place.
+fn cmyk_to_rgb_in_place(mut cmyk: Vec<u8>) -> Vec<u8> {
+    let chunks = cmyk.len() / 4;
+    for chunk in 0..chunks {
+        let input = chunk * 4;
+        let [c, m, y, k] = [cmyk[input], cmyk[input + 1], cmyk[input + 2], cmyk[input + 3]];
+        let [r, g, b] = cmyk_pixel_to_rgb(c, m, y, k);
+        let output = chunk * 3;
+        cmyk[output] = r;
+        cmyk[output + 1] = g;
+        cmyk[output + 2] = b;
+    }
+    cmyk.truncate(chunks * 3);
+    cmyk
+}
+
 /// Decode a CMYK-colourspace JPEG to straight RGB bytes, applying Adobe's
 /// Thin wrapper that falls back to the intent-less, profile-less
 /// variant — kept as the public, backwards-compatible entry point.
 pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
     decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, None)
+}
+
+/// Read the frame header and bound the 4-channel buffer a CMYK decode will allocate before decoding any scan
+/// data: a tiny file can declare a 65535 x 65535 frame. ~keep
+fn checked_cmyk_jpeg_pixel_count<R: std::io::Read>(decoder: &mut jpeg_decoder::Decoder<R>) -> Result<usize> {
+    const MAX_CMYK_JPEG_PIXEL_BYTES: usize = 256 * 1024 * 1024;
+    decoder
+        .read_info()
+        .map_err(|e| Error::Decode(format!("Failed to decode CMYK JPEG: {}", e)))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
+    let pixel_count = (info.width as usize) * (info.height as usize);
+    if pixel_count.saturating_mul(4) > MAX_CMYK_JPEG_PIXEL_BYTES {
+        return Err(Error::Decode(format!(
+            "CMYK JPEG {}x{} would decode to {} pixel bytes, exceeds guard limit of {MAX_CMYK_JPEG_PIXEL_BYTES} bytes",
+            info.width,
+            info.height,
+            pixel_count.saturating_mul(4)
+        )));
+    }
+    Ok(pixel_count)
 }
 
 /// Decode a DeviceCMYK JPEG to raw 8-bpc CMYK samples (W*H*4 bytes,
@@ -1888,8 +3221,9 @@ pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
 /// - `color_transform = 2` (YCCK, Adobe Illustrator default) - the decoder
 ///   ran YCbCr->RGB plus `255 - K`; the same `255 - x` on all four channels
 ///   recovers the raw CMYK plane.
-/// - no APP14 marker - the samples are used as-is (non-Adobe convention),
-///   left unchanged to avoid disturbing non-Adobe JPEG handling.
+/// - no APP14 marker - ISO 32000-1 Table 13 makes the default ColorTransform
+///   0 for four components, so the same undo applies; only an explicit marker
+///   declaring another transform opts out.
 ///
 /// The jpeg-decoder inversion contract is pinned by
 /// `tests/test_jpeg_decoder_cmyk_contract.rs`; the Adobe decode path is
@@ -1903,14 +3237,10 @@ pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
 /// without it the function would be dead code under `-D warnings`.
 pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    let pixel_count = checked_cmyk_jpeg_pixel_count(&mut decoder)?;
     let cmyk = decoder
         .decode()
         .map_err(|e| Error::Decode(format!("Failed to decode CMYK JPEG: {}", e)))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
-
-    let pixel_count = (info.width as usize) * (info.height as usize);
     let expected = pixel_count * 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
@@ -1922,12 +3252,20 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
 
     let mut raw = cmyk;
     raw.truncate(expected);
-    if matches!(scan_app14_color_transform(jpeg_data), Some(0) | Some(2)) {
+    if cmyk_jpeg_samples_are_inverted(jpeg_data) {
         for b in raw.iter_mut() {
             *b = 255 - *b;
         }
     }
     Ok(raw)
+}
+
+/// Whether `jpeg-decoder`'s output for this 4-component JPEG carries its
+/// `255 - x` inversion: true without an Adobe APP14 marker (Table 13 defaults
+/// ColorTransform to 0 for four components, and the decoder returns identical
+/// samples with and without the marker) and for transform 0 or 2.
+fn cmyk_jpeg_samples_are_inverted(jpeg_data: &[u8]) -> bool {
+    matches!(scan_app14_color_transform(jpeg_data), None | Some(0) | Some(2))
 }
 
 /// Like [`decode_cmyk_jpeg_to_rgb`] but applies the given ICC transform
@@ -1939,20 +3277,16 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
 /// APP14 handling matches `decode_cmyk_jpeg_to_raw_cmyk`: when an Adobe
 /// marker is present (CMYK transform 0 or YCCK transform 2), jpeg-decoder's
 /// `255 - x` inversion is undone to recover the raw DCT samples poppler
-/// treats as straight CMYK; without a marker the samples pass through.
+/// treats as straight CMYK; a missing marker counts as transform 0.
 pub fn decode_cmyk_jpeg_to_rgb_with_profile(
     jpeg_data: &[u8],
     transform: Option<&crate::color::Transform>,
 ) -> Result<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    let pixel_count = checked_cmyk_jpeg_pixel_count(&mut decoder)?;
     let cmyk = decoder
         .decode()
         .map_err(|e| Error::Decode(format!("Failed to decode CMYK JPEG: {}", e)))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
-
-    let pixel_count = (info.width as usize) * (info.height as usize);
     let expected = pixel_count * 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
@@ -1962,25 +3296,20 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
         )));
     }
 
-    let straight_cmyk: Vec<u8> = if matches!(scan_app14_color_transform(jpeg_data), Some(0) | Some(2)) {
-        cmyk[..expected].iter().map(|b| 255 - *b).collect()
-    } else {
-        cmyk[..expected].to_vec()
-    };
+    let mut straight_cmyk = cmyk;
+    straight_cmyk.truncate(expected);
+    if cmyk_jpeg_samples_are_inverted(jpeg_data) {
+        for b in &mut straight_cmyk {
+            *b = 255 - *b;
+        }
+    }
 
     if let Some(t) = transform {
         return Ok(t.convert_cmyk_buffer(&straight_cmyk));
     }
 
     // §10.3.5 additive-clamp fallback. ~keep
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for chunk in straight_cmyk.as_chunks::<4>().0 {
-        let [r, g, b] = cmyk_pixel_to_rgb(chunk[0], chunk[1], chunk[2], chunk[3]);
-        rgb.push(r);
-        rgb.push(g);
-        rgb.push(b);
-    }
-    Ok(rgb)
+    Ok(cmyk_to_rgb_in_place(straight_cmyk))
 }
 
 /// Walk the JPEG marker stream for an Adobe APP14 ("Adobe") segment and
@@ -2070,8 +3399,8 @@ fn save_raw_as_png(
             // gamut cameras) → convert to sRGB before writing. With no
             // profile the bytes are assumed sRGB already and passed through. ~keep
             let rgb = match icc_matches_format(transform, format) {
-                Some(t) => t.convert_rgb_buffer(pixels),
-                None => pixels.to_vec(),
+                Some(t) => Cow::Owned(t.convert_rgb_buffer(pixels)),
+                None => Cow::Borrowed(pixels),
             };
             let img = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, rgb)
                 .ok_or_else(|| Error::Image("Invalid RGB image dimensions".to_string()))?;
@@ -2088,7 +3417,7 @@ fn save_raw_as_png(
                 img.save_with_format(path, ImageFormat::Png)
                     .map_err(|e| Error::Image(format!("Failed to save PNG: {}", e)))
             } else {
-                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels.to_vec())
+                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels)
                     .ok_or_else(|| Error::Image("Invalid grayscale image dimensions".to_string()))?;
                 img.save_with_format(path, ImageFormat::Png)
                     .map_err(|e| Error::Image(format!("Failed to save PNG: {}", e)))
@@ -2117,8 +3446,8 @@ fn save_raw_as_jpeg(
     match format {
         PixelFormat::RGB => {
             let rgb = match icc_matches_format(transform, format) {
-                Some(t) => t.convert_rgb_buffer(pixels),
-                None => pixels.to_vec(),
+                Some(t) => Cow::Owned(t.convert_rgb_buffer(pixels)),
+                None => Cow::Borrowed(pixels),
             };
             let img = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, rgb)
                 .ok_or_else(|| Error::Image("Invalid RGB image dimensions".to_string()))?;
@@ -2133,7 +3462,7 @@ fn save_raw_as_jpeg(
                 img.save_with_format(path, ImageFormat::Jpeg)
                     .map_err(|e| Error::Image(format!("Failed to save JPEG: {}", e)))
             } else {
-                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels.to_vec())
+                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels)
                     .ok_or_else(|| Error::Image("Invalid grayscale image dimensions".to_string()))?;
                 img.save_with_format(path, ImageFormat::Jpeg)
                     .map_err(|e| Error::Image(format!("Failed to save JPEG: {}", e)))
@@ -2192,7 +3521,7 @@ fn decode_jbig2_image(
     // "successfully", after which nothing else in this function would have
     // caught the size before allocating. Fail fast on the dictionary values
     // alone rather than doing wasted decode work first. ~keep
-    let pixel_count = checked_jbig2_pixel_capacity(width, height)?;
+    checked_jbig2_pixel_capacity(width, height)?;
 
     // The Jbig2Decoder in src/decoders/jbig2.rs is a pass-through: it returns
     // the raw compressed bitstream unchanged, which is exactly what hayro-jbig2
@@ -2213,49 +3542,66 @@ fn decode_jbig2_image(
         d.decode_stream_with_encryption(&globals_obj, globals_ref).ok()
     })();
 
-    let image = hayro_jbig2::Image::new_embedded(&jbig2_bytes, globals.as_deref())
+    let settings = hayro_jbig2::DecodeSettings::default();
+    let globals = globals
+        .as_deref()
+        .map(|data| hayro_jbig2::Globals::new(data, &settings))
+        .transpose()
+        .map_err(|e| Error::Image(format!("JBIG2 decode error: {e}")))?;
+    let image = hayro_jbig2::Page::new_embedded(&jbig2_bytes, globals.as_ref(), &settings)
         .map_err(|e| Error::Image(format!("JBIG2 decode error: {e}")))?;
 
-    struct PixelCollector {
-        pixels: Vec<u8>,
-        row_buf: Vec<u8>,
-    }
+    // The codestream's page-information segment sizes the decoded page independently of the dictionary. ~keep
+    let page_pixel_count = checked_jbig2_pixel_capacity(image.width(), image.height())?;
 
-    impl hayro_jbig2::Decoder for PixelCollector {
-        fn push_pixel(&mut self, black: bool) {
-            self.row_buf.push(if black { 0 } else { 255 });
-        }
-
-        // chunk_count is the number of 8-pixel groups, not individual pixels. ~keep
-        fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-            let v = if black { 0u8 } else { 255u8 };
-            let n = chunk_count as usize * 8;
-            self.row_buf.extend(std::iter::repeat_n(v, n));
-        }
-
-        fn next_line(&mut self) {
-            self.pixels.append(&mut self.row_buf);
-        }
-    }
-
-    let mut collector = PixelCollector {
-        pixels: Vec::with_capacity(pixel_count),
-        row_buf: Vec::with_capacity(width as usize),
-    };
-
-    image
-        .decode(&mut collector)
+    let pixels = image
+        .decode()
+        .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?
+        .data_u8()
         .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?;
+    debug_assert_eq!(pixels.len(), page_pixel_count);
 
     Ok(ImageData::Raw {
-        pixels: collector.pixels,
+        pixels,
         format: PixelFormat::Grayscale,
     })
 }
 
 #[cfg(test)]
+mod cmyk_jpeg_budget_tests {
+    use super::{decode_cmyk_jpeg_to_raw_cmyk, decode_cmyk_jpeg_to_rgb_with_profile};
+
+    fn jpeg_with_oversized_cmyk_frame() -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x14, 8, 0xFF, 0xFF, 0xFF, 0xFF, 4];
+        for id in 1..=4u8 {
+            jpeg.extend_from_slice(&[id, 0x11, 0]);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0E, 4]);
+        for id in 1..=4u8 {
+            jpeg.extend_from_slice(&[id, 0x00]);
+        }
+        jpeg.extend_from_slice(&[0, 63, 0, 0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn oversized_cmyk_frame_is_rejected_before_decoding_scan_data() {
+        let jpeg = jpeg_with_oversized_cmyk_frame();
+
+        for error in [
+            decode_cmyk_jpeg_to_raw_cmyk(&jpeg).unwrap_err().to_string(),
+            decode_cmyk_jpeg_to_rgb_with_profile(&jpeg, None)
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(error.contains("pixel bytes"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod jbig2_pixel_capacity_tests {
-    use super::checked_jbig2_pixel_capacity;
+    use super::{checked_jbig2_pixel_capacity, decode_jbig2_image};
 
     #[test]
     fn should_accept_an_ordinary_scanned_page_size() {
@@ -2273,6 +3619,42 @@ mod jbig2_pixel_capacity_tests {
         let result = checked_jbig2_pixel_capacity(20_000, 20_000);
 
         assert!(result.is_err(), "oversized JBIG2 image must be rejected, not decoded");
+    }
+
+    #[test]
+    fn should_reject_a_codestream_page_larger_than_its_tiny_dictionary() {
+        let mut page_info = Vec::new();
+        page_info.extend_from_slice(&20_000u32.to_be_bytes());
+        page_info.extend_from_slice(&16_000u32.to_be_bytes());
+        page_info.extend_from_slice(&[0u8; 8]);
+        page_info.push(0);
+        page_info.extend_from_slice(&[0u8; 2]);
+        let mut codestream = Vec::new();
+        codestream.extend_from_slice(&1u32.to_be_bytes());
+        codestream.push(48);
+        codestream.push(0);
+        codestream.push(1);
+        codestream.extend_from_slice(&(page_info.len() as u32).to_be_bytes());
+        codestream.extend_from_slice(&page_info);
+
+        let dict = std::collections::HashMap::new();
+        let xobject = crate::object::Object::Stream {
+            dict: dict.clone(),
+            data: bytes::Bytes::from(codestream),
+        };
+
+        let result = decode_jbig2_image(&xobject, None, &dict, None, 8, 8);
+
+        // The page-information bound must reject the page before any pixel is decoded; the
+        // collector's own overflow error would mean the whole 320 Mpixel page was walked first.
+        let message = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("320 Mpixel codestream page decoded against an 8x8 dictionary"),
+        };
+        assert!(
+            message.contains("width=20000, height=16000"),
+            "rejected by something other than the page-size bound: {message}"
+        );
     }
 
     #[test]
@@ -2365,27 +3747,88 @@ fn pack_image_mask_rows(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8
 /// Decode a JPEG 2000 (`/JPXDecode`) image stream into raw interleaved samples.
 ///
 /// `JpxDecoder` is a pass-through, so `decode_stream_*` yields the raw JPEG 2000
-/// codestream, which OpenJPEG (`decoders::jpx::decode_jpx`) decodes to 8-bit
-/// component-interleaved samples.
+/// codestream, which `hayro-jpeg2000` (`decoders::jpx::decode_jpx`) decodes to
+/// 8-bit component-interleaved samples. An `/Indexed` image, given its resolved palette in
+/// `indexed`, decodes instead to one palette index per pixel.
+///
+/// Returns the decoded pixels alongside the width and height the codestream itself declares,
+/// which the caller must use in place of the dictionary's `declared_size` -- see the size check
+/// below (GH#1900).
 fn decode_jpx_image(
     xobject: &crate::object::Object,
     obj_ref: Option<ObjectRef>,
     doc: Option<&crate::document::PdfDocument>,
     color_space: &ColorSpace,
-) -> Result<ImageData> {
+    color_space_is_placeholder: bool,
+    declared_size: (u32, u32),
+    indexed: Option<&IndexedResolution>,
+    target: Option<(u32, u32)>,
+) -> Result<JpxDecoded> {
     let codestream: Vec<u8> = if let (Some(d), Some(ref_id)) = (doc.as_ref(), obj_ref) {
         d.decode_stream_with_encryption(xobject, ref_id)?
     } else {
         xobject.decode_stream_data()?
     };
 
-    let img = crate::decoders::jpx::decode_jpx(&codestream)?;
+    // ISO 32000-1 §7.4.9 puts the `/Indexed` palette in charge, so any `pclr` palette in the
+    // codestream is not applied; the caller looks the indices up. (GH#1885) ~keep
+    if let Some(highest_index) = indexed.map(IndexedResolution::highest_index) {
+        let indices = crate::decoders::jpx::decode_jpx_indices(&codestream, highest_index)?;
+        warn_on_jpx_size_mismatch(doc, declared_size, (indices.width, indices.height));
+        return Ok(JpxDecoded {
+            data: ImageData::Raw {
+                pixels: indices.samples,
+                format: PixelFormat::Grayscale,
+            },
+            width: indices.width,
+            height: indices.height,
+            opacity: indices.opacity,
+        });
+    }
+    // An explicit `/ColorSpace` is authoritative (ISO 32000-1 §7.4.9), so a codestream palette that
+    // resolves to a different component count is rejected rather than reinterpreted. ~keep
+    if !color_space_is_placeholder
+        && let Some(columns) = crate::decoders::jpx::codestream_palette_columns(&codestream)
+        && usize::from(columns) != color_space.components()
+    {
+        return Err(Error::UnsupportedFilter(format!(
+            "JPXDecode: codestream palette has {columns} components, but /ColorSpace has {}",
+            color_space.components()
+        )));
+    }
+    // ISO 32000-1 §7.4.9 makes the XObject's `/ColorSpace` authoritative over the codestream, and
+    // it is load-bearing rather than informational: for a BARE codestream hayro-jpeg2000 infers
+    // `Srgb` from the component count and then treats a 4th channel as alpha, so a CMYK image
+    // reports 3 colour components and loses its K plane unless the declared count contradicts it
+    // (GH#1850). `Pattern` reports 0 components and is filtered out as meaningless here.
+    //
+    // When the dictionary named no `/ColorSpace` at all, §7.4.9's authoritative entry does not
+    // exist and `color_space` is the `/DeviceRGB` placeholder resolve_image_xobject_metadata
+    // installed to let the rest of extraction run. Passing its 3 would assert a count the document
+    // never made, and for a bare four-component codestream that assertion is what dropped the K
+    // plane (GH#1883). `None` sends the decoder to the codestream's own `SIZ` header instead. ~keep
+    let declared_components = if color_space_is_placeholder {
+        None
+    } else {
+        u8::try_from(color_space.components()).ok().filter(|&n| n > 0)
+    };
+    let img = crate::decoders::jpx::decode_jpx_at(&codestream, declared_components, target)?;
 
-    // The decoded sample layout is fixed by the codestream's component count
-    // (ISO 32000-1 §7.4.9: a JPX stream carries its own colour space, which
-    // agrees with the component count). The XObject's /ColorSpace is reserved
-    // for future disambiguation (e.g. SMask/alpha handling). ~keep
-    let _ = color_space;
+    // ISO 32000-1 §7.4.9 says /Width and /Height are informative for a /JPXDecode image -- the
+    // codestream is authoritative for its own size, unlike the component count above, which has no
+    // codestream-only answer once a `/ColorSpace` is declared. A mismatch used to reach `PdfImage`
+    // as the DICTIONARY'S size paired with a buffer sized for the CODESTREAM'S: a consumer that
+    // trusts `width * height * components` either read a scrambled prefix at the wrong stride or
+    // rejected the buffer outright as the wrong length, and neither recorded why (GH#1900).
+    // Returning the codestream's own size keeps the two in agreement for every consumer. ~keep
+    // A reduced decode reports the reduced samples' size, which is not what the codestream declares.
+    let codestream_size = if target.is_some() {
+        crate::decoders::jpx::codestream_size(&codestream).unwrap_or((img.width, img.height))
+    } else {
+        (img.width, img.height)
+    };
+    warn_on_jpx_size_mismatch(doc, declared_size, codestream_size);
+
     let format = match img.num_components {
         1 => PixelFormat::Grayscale,
         3 => PixelFormat::RGB,
@@ -2397,10 +3840,50 @@ fn decode_jpx_image(
         }
     };
 
-    Ok(ImageData::Raw {
-        pixels: img.samples,
-        format,
+    Ok(JpxDecoded {
+        data: ImageData::Raw {
+            pixels: img.samples,
+            format,
+        },
+        width: img.width,
+        height: img.height,
+        opacity: img.opacity,
     })
+}
+
+/// Record a `JpxSizeMismatch` warning when a `/JPXDecode` image's dictionary declares a size other
+/// than its codestream's. The codestream's size is the one used (ISO 32000-1 §7.4.9, GH#1900).
+fn warn_on_jpx_size_mismatch(doc: Option<&crate::document::PdfDocument>, declared: (u32, u32), codestream: (u32, u32)) {
+    if declared == codestream {
+        return;
+    }
+    let ((declared_width, declared_height), (width, height)) = (declared, codestream);
+    let msg = format!(
+        "SPEC NOTE: /JPXDecode image dictionary declares {declared_width}x{declared_height}, but \
+         its codestream's SIZ marker segment declares {width}x{height}. ISO 32000-1:2008 Section 7.4.9 \
+         treats /Width and /Height as informative for JPEG 2000, so the codestream's size is used."
+    );
+    tracing::warn!("{}", msg);
+    let warning = crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::JpxSizeMismatch,
+        page: None,
+        message: msg,
+        spec_section: Some("7.4.9"),
+    };
+    if let Some(doc) = doc {
+        doc.push_structured_warning(warning);
+    } else {
+        crate::extractors::warnings::record_warning(warning);
+    }
+}
+
+/// A decoded `/JPXDecode` image: its samples, the codestream's own size, and its opacity channel
+/// when it carries one.
+struct JpxDecoded {
+    data: ImageData,
+    width: u32,
+    height: u32,
+    opacity: Option<Vec<u8>>,
 }
 
 /// Expand an inline image's abbreviated dictionary (ISO 32000-1 §8.9.7 Table 91)
@@ -2667,7 +4150,44 @@ mod indexed_tests {
         let palette = vec![10, 20, 30, 40, 50, 60];
         let raw = vec![0, 5];
         let out = expand_indexed_to_rgb(&raw, &palette, PixelFormat::RGB, 2, 1, 8).unwrap();
-        assert_eq!(out, vec![10, 20, 30, 0, 0, 0]);
+        assert_eq!(out, vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn expand_indexed_out_of_range_index_clamps_to_the_last_entry() {
+        // §8.6.6.3: an index past hival is adjusted to the nearest valid one, not zeroed.
+        let palette = vec![10, 20, 30, 40, 50, 60, 70, 80, 90];
+        let raw = vec![2, 3, 200];
+        let out = expand_indexed_to_rgb(&raw, &palette, PixelFormat::RGB, 3, 1, 8).unwrap();
+        assert_eq!(out, vec![70, 80, 90, 70, 80, 90, 70, 80, 90]);
+    }
+
+    /// The highest index is the last entry the lookup actually holds, the same boundary the
+    /// expander clamps to: `hival` for a full lookup, lower for a short one.
+    #[test]
+    fn highest_index_is_the_last_entry_the_palette_holds() {
+        use crate::object::Object;
+        let highest = |hival: i64, lookup: Vec<u8>| {
+            let cs = Object::Array(vec![
+                Object::Name("Indexed".to_string()),
+                Object::Name("DeviceRGB".to_string()),
+                Object::Integer(hival),
+                Object::String(lookup),
+            ]);
+            resolve_indexed_palette(None, &cs).unwrap().unwrap().highest_index()
+        };
+        assert_eq!(highest(15, vec![7; 16 * 3]), 15, "a full lookup ends at hival");
+        assert_eq!(
+            highest(255, vec![7; 256 * 3]),
+            255,
+            "a full 256-entry lookup ends at 255"
+        );
+        assert_eq!(
+            highest(255, vec![7; 4 * 3 + 2]),
+            3,
+            "a short lookup ends at its last whole entry"
+        );
+        assert_eq!(highest(255, vec![7; 2]), 0, "a lookup with no whole entry clamps to 0");
     }
 
     #[test]
@@ -2690,7 +4210,90 @@ mod indexed_tests {
 
         let raw = vec![0, 1, 2];
         let out = expand_indexed_to_rgb(&raw, &palette, fmt, 3, 1, 8).unwrap();
-        assert_eq!(out, vec![10, 20, 30, 40, 50, 60, 0, 0, 0]);
+        assert_eq!(out, vec![10, 20, 30, 40, 50, 60, 40, 50, 60]);
+    }
+
+    /// GH#1913: a palette over a `/DeviceN` base holds one byte per colorant in each entry, and the
+    /// composite reads a two-colorant entry as CMYK with no ink in the missing two.
+    #[test]
+    fn a_devicen_palette_is_read_one_byte_per_colorant() {
+        use crate::object::Object;
+        let cs = Object::Array(vec![
+            Object::Name("Indexed".to_string()),
+            Object::Array(vec![
+                Object::Name("DeviceN".to_string()),
+                Object::Array(vec![
+                    Object::Name("Spot-A".to_string()),
+                    Object::Name("Spot-B".to_string()),
+                ]),
+                Object::Name("DeviceCMYK".to_string()),
+                Object::Null,
+            ]),
+            Object::Integer(1),
+            Object::String(vec![0xFF, 0x00, 0x00, 0xFF]),
+        ]);
+        let ir = resolve_indexed_palette(None, &cs).unwrap().unwrap();
+        assert_eq!(ir.components, 2, "one byte per colorant");
+        assert_eq!(ir.highest_index(), 1, "two entries");
+        let rgb = expand_indexed_image(
+            &[0, 1],
+            &ir,
+            2,
+            1,
+            8,
+            crate::color::RenderingIntent::default(),
+            &ImageIccCache::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rgb[..3],
+            cmyk_pixel_to_rgb(0xFF, 0, 0, 0),
+            "entry 0 is the first colorant"
+        );
+        assert_eq!(
+            rgb[3..],
+            cmyk_pixel_to_rgb(0, 0xFF, 0, 0),
+            "entry 1 is the second colorant"
+        );
+        let base = expand_indexed_to_base_samples(&[0, 1], &ir.palette, ir.components, 2, 1, 8).unwrap();
+        assert_eq!(
+            base,
+            vec![0xFF, 0x00, 0x00, 0xFF],
+            "the plates see each entry's own two bytes"
+        );
+    }
+
+    /// A palette over a `/Lab` base is converted to RGB when it is resolved, and the expander steps
+    /// through the converted palette three bytes per entry.
+    #[test]
+    fn a_lab_palette_is_stepped_as_rgb_after_conversion() {
+        use crate::object::Object;
+        let (black, white) = ([0u8, 128, 128], [255u8, 128, 128]);
+        let cs = Object::Array(vec![
+            Object::Name("Indexed".to_string()),
+            Object::Array(vec![
+                Object::Name("Lab".to_string()),
+                Object::Dictionary(std::collections::HashMap::new()),
+            ]),
+            Object::Integer(1),
+            Object::String([black, white].concat()),
+        ]);
+        let ir = resolve_indexed_palette(None, &cs).unwrap().unwrap();
+        assert_eq!(ir.highest_index(), 1, "two entries");
+        let d65 = [0.9505, 1.0, 1.0890];
+        let rgb = expand_indexed_image(
+            &[0, 1],
+            &ir,
+            2,
+            1,
+            8,
+            crate::color::RenderingIntent::default(),
+            &ImageIccCache::default(),
+        )
+        .unwrap();
+        assert_eq!(rgb[..3], lab_palette_to_rgb(&black, d65)[..], "entry 0 is Lab black");
+        assert_eq!(rgb[3..], lab_palette_to_rgb(&white, d65)[..], "entry 1 is Lab white");
+        assert_ne!(rgb[..3], rgb[3..], "the two entries differ");
     }
 
     #[test]
@@ -3111,6 +4714,9 @@ pub struct PdfImageHandle<'doc> {
     /// Zero-based index of this image among all images painted on the page,
     /// in content-stream paint order.
     pub paint_order: usize,
+    pub(crate) referenced_mask: bool,
+    /// Listed because the image before it names it as its `/SMask`.
+    pub(crate) referenced_soft_mask: bool,
     /// Axis-aligned bounding box of this image in PDF user space, computed
     /// during Phase 1 by applying the current transformation matrix to the
     /// unit rectangle `[0,0,1,1]`.
@@ -3127,13 +4733,100 @@ pub struct PdfImageHandle<'doc> {
     /// `/ColorSpace` (e.g. `/CS0`) the same way the renderer does. Empty when the
     /// image's colour space needs no resource lookup (the common case), which
     /// preserves the original `color_space_map=None` decode path.
-    color_space_resources: std::collections::HashMap<String, crate::object::Object>,
+    /// Shared with every handle of the same page or Form: the map can hold large ICC and
+    /// Indexed lookups, and a page with thousands of inline images cloned it per handle.
+    pub(crate) color_space_resources: std::sync::Arc<std::collections::HashMap<String, crate::object::Object>>,
     /// For an Indexed image (`[/Indexed base hival lookup]`, §8.6.6.3), the
     /// resolved de-indexed *base* colour space; `None` for non-Indexed images.
     indexed_base: Option<ColorSpace>,
+    /// The page the handle was listed from, which warnings raised by [`Self::decode`] name.
+    pub(crate) page_index: Option<usize>,
 }
 
 impl<'doc> PdfImageHandle<'doc> {
+    /// Whether this image's samples are tints that display only through a tint transform, judged
+    /// from its colour space as [`PdfImage::paints_through_tints`] would report once decoded, so
+    /// its stored stream is not a picture on its own. An image whose colour space does not resolve
+    /// counts as tinted. (GH#3972, GH#3975)
+    pub fn paints_through_tints(&self) -> bool {
+        if !matches!(self.color_space, ColorSpace::Separation | ColorSpace::DeviceN) {
+            return false;
+        }
+        let loaded;
+        let object = match &self.source {
+            PdfImageSource::XObject(reference) => match self.doc.load_object(*reference) {
+                Ok(object) => {
+                    loaded = object;
+                    &loaded
+                }
+                Err(_) => return true,
+            },
+            PdfImageSource::Inline { stream_object, .. } => stream_object,
+        };
+        let Some(space) = object.as_dict().and_then(|dict| dict.get("ColorSpace")) else {
+            return true;
+        };
+        resolve_image_color_space_object(Some(self.doc), space, Some(&self.color_space_resources))
+            .map_or(true, |(space, _)| {
+                super::devicen_tints::space_paints_through_tints(self.doc, &space)
+            })
+    }
+
+    /// Whether this entry is listed because another image names it as its `/Mask` or `/SMask`,
+    /// not because the page paints it.
+    #[must_use]
+    pub fn is_mask(&self) -> bool {
+        self.referenced_mask
+    }
+
+    /// Whether this entry is the `/SMask` of the image listed before it.
+    #[must_use]
+    pub fn is_soft_mask(&self) -> bool {
+        self.referenced_soft_mask
+    }
+
+    /// Identity of an image XObject in this document.
+    #[doc(hidden)]
+    pub fn painted_object_reference(&self) -> Option<ObjectRef> {
+        if self.referenced_mask {
+            return None;
+        }
+        match self.source {
+            PdfImageSource::XObject(reference) => Some(reference),
+            PdfImageSource::Inline { .. } => None,
+        }
+    }
+
+    /// Width and height, in points, the image is painted at, when its placement is exactly known.
+    ///
+    /// Known means the transformation matrix is an unsheared quarter-turn multiple (the image
+    /// axes land on the page axes, possibly swapped or mirrored) with finite non-zero scale. Any
+    /// other matrix, such as a skew or an arbitrary rotation, gives `None` rather than an
+    /// estimate. The extents are those of the image's own width and height axes, so a
+    /// quarter-turned image still reports its width first.
+    #[must_use]
+    pub fn placed_extent_points(&self) -> Option<(f64, f64)> {
+        let (a, b, c, d) = (
+            f64::from(self.ctm.a),
+            f64::from(self.ctm.b),
+            f64::from(self.ctm.c),
+            f64::from(self.ctm.d),
+        );
+        if ![a, b, c, d].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+        let negligible = |v: f64| v.abs() <= scale * 1e-4;
+        let (width, height) = if negligible(b) && negligible(c) {
+            (a.abs(), d.abs())
+        } else if negligible(a) && negligible(d) {
+            (b.abs(), c.abs())
+        } else {
+            return None;
+        };
+        (width > 0.0 && height > 0.0).then_some((width, height))
+    }
+
     /// Decode this image into a [`PdfImage`].
     ///
     /// This is the expensive operation: it decompresses the image stream,
@@ -3144,6 +4837,7 @@ impl<'doc> PdfImageHandle<'doc> {
     /// `decode`) without re-enumerating the page.
     pub fn decode(&self) -> Result<PdfImage> {
         use crate::extractors::extract_image_from_xobject;
+        let _page = self.page_index.map(crate::extractors::warnings::page_scope);
 
         let xobject_for_extract;
         let (obj, obj_ref) = match &self.source {
@@ -3163,7 +4857,7 @@ impl<'doc> PdfImageHandle<'doc> {
         } else {
             Some(&self.color_space_resources)
         };
-        let mut image = extract_image_from_xobject(Some(self.doc), obj, obj_ref, cs_map)?;
+        let mut image = extract_image_from_xobject(Some(self.doc), obj, obj_ref, cs_map.map(|map| &**map))?;
 
         // Use pre-computed bbox and rotation from Phase 1 — no need to call
         // back into document.rs helpers here. ~keep
@@ -3196,6 +4890,110 @@ impl<'doc> PdfImageHandle<'doc> {
         }
     }
 
+    /// Share the stored payload for a plain JPEG that the legacy image extractor passes through.
+    ///
+    /// The returned identity is local to this PDF. Other streams still need the normal decoder.
+    #[doc(hidden)]
+    pub fn plain_stored_jpeg_for_ocr_recovery(&self) -> Option<(ObjectRef, bytes::Bytes)> {
+        use crate::object::Object;
+
+        let PdfImageSource::XObject(object_ref) = self.source else {
+            return None;
+        };
+        if self.doc.is_encrypted()
+            || self.filter_chain.as_slice() != [PdfFilter::DCTDecode]
+            || self.bits_per_component != 8
+        {
+            return None;
+        }
+
+        let Object::Stream { dict, data } = self.doc.load_object(object_ref).ok()? else {
+            return None;
+        };
+        let color = dict.get("ColorSpace").and_then(Object::as_name)?;
+        if !matches!(color, "DeviceGray" | "DeviceRGB") || self.color_space_resources.contains_key(color) {
+            return None;
+        }
+        let filter_name = match dict.get("Filter") {
+            Some(Object::Array(filters)) if filters.len() == 1 => filters[0].as_name(),
+            Some(filter) => filter.as_name(),
+            None => None,
+        };
+        if filter_name != Some("DCTDecode")
+            || ["Decode", "DecodeParms", "ImageMask", "Mask", "SMask", "SMaskInData"]
+                .iter()
+                .any(|key| dict.contains_key(*key))
+        {
+            return None;
+        }
+        crate::decoders::check_output_cap(
+            "DCTDecode",
+            data.len(),
+            crate::decoders::default_max_decompressed_size(),
+        )
+        .ok()?;
+        Some((object_ref, data))
+    }
+
+    /// Reserve the temporary filter buffers before the renderer reaches its JPEG pixel admission.
+    pub(crate) fn contrast_jpeg_filter_reservation(&self) -> Option<usize> {
+        if let Some((_, data)) = self.plain_stored_jpeg_for_ocr_recovery() {
+            // Stream input plus the unencrypted, filter-input and DCT passthrough copies.
+            return data.len().checked_mul(4);
+        }
+
+        let PdfImageSource::XObject(object_ref) = self.source else {
+            return None;
+        };
+        if self.doc.is_encrypted()
+            || self.filter_chain.as_slice() != [PdfFilter::ASCII85Decode, PdfFilter::DCTDecode]
+            || self.bits_per_component != 8
+        {
+            return None;
+        }
+        let crate::object::Object::Stream { dict, data } = self.doc.load_object(object_ref).ok()? else {
+            return None;
+        };
+        let color = dict.get("ColorSpace").and_then(crate::object::Object::as_name)?;
+        let filters = dict.get("Filter")?.as_array()?;
+        if !matches!(filters.as_slice(), [ascii, dct]
+            if ascii.as_name() == Some("ASCII85Decode") && dct.as_name() == Some("DCTDecode"))
+            || !matches!(color, "DeviceGray" | "DeviceRGB")
+            || self.color_space_resources.contains_key(color)
+            || ["Decode", "DecodeParms", "ImageMask", "Mask", "SMask", "SMaskInData"]
+                .iter()
+                .any(|key| dict.contains_key(*key))
+        {
+            return None;
+        }
+        // A 'z' can emit four bytes per input byte. Cover both allocations during
+        // Vec growth, the stream/filter copies and the DCT passthrough allocation.
+        data.len().checked_mul(16)
+    }
+
+    /// Return stored stream bytes subject to an inclusive allocation limit.
+    ///
+    /// A zero limit permits only an empty stream. Filters and pixel decoders are
+    /// not run; the limit applies to the actual stored bytes, not `/Length`.
+    pub fn raw_compressed_bytes_with_limit(&self, max_bytes: usize) -> Result<Vec<u8>> {
+        let bounded_copy = |data: &[u8]| {
+            if data.len() > max_bytes {
+                return Err(crate::error::Error::Image(format!(
+                    "stored image stream requires {} bytes, exceeding limit {max_bytes}",
+                    data.len()
+                )));
+            }
+            Ok(data.to_vec())
+        };
+        match &self.source {
+            PdfImageSource::XObject(obj_ref) => match self.doc.load_object(*obj_ref)? {
+                crate::object::Object::Stream { data, .. } => bounded_copy(&data),
+                _ => Err(crate::error::Error::Image("XObject is not a stream".to_string())),
+            },
+            PdfImageSource::Inline { compressed_bytes, .. } => bounded_copy(compressed_bytes),
+        }
+    }
+
     /// For an Indexed image, the de-indexed *base* colour space.
     ///
     /// When [`color_space`](Self::color_space) is [`ColorSpace::Indexed`] the
@@ -3208,6 +5006,14 @@ impl<'doc> PdfImageHandle<'doc> {
         self.indexed_base
     }
 }
+
+#[path = "soft_mask.rs"]
+mod soft_mask;
+pub use soft_mask::SoftMaskedImage;
+
+#[cfg(test)]
+#[path = "image_raw_bytes_limit_tests.rs"]
+mod raw_bytes_limit_tests;
 
 impl std::fmt::Debug for PdfImageHandle<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3330,27 +5136,7 @@ fn resolve_color_space_for_handle(
         // Resolve the base object, mirroring resolve_indexed_palette: an
         // indirect base ref, plus inner refs of an array base such as
         // [/ICCBased <stream_ref>] so parse_color_space can read /N. ~keep
-        let base_obj = if let Some(d) = doc {
-            let outer = if let Some(r) = arr[1].as_reference() {
-                d.load_object(r).unwrap_or_else(|_| arr[1].clone())
-            } else {
-                arr[1].clone()
-            };
-            if let Object::Array(mut inner) = outer {
-                for item in inner.iter_mut() {
-                    if let Some(r) = item.as_reference()
-                        && let Ok(resolved) = d.load_object(r)
-                    {
-                        *item = resolved;
-                    }
-                }
-                Object::Array(inner)
-            } else {
-                outer
-            }
-        } else {
-            arr[1].clone()
-        };
+        let base_obj = resolve_indexed_base_obj_for_handle(doc, arr);
         let base = parse_color_space(&base_obj).ok();
         return (ColorSpace::Indexed, base);
     }
@@ -3359,6 +5145,39 @@ fn resolve_color_space_for_handle(
         Ok(cs) => (cs, None),
         Err(_) => (ColorSpace::DeviceRGB, None),
     }
+}
+
+/// Resolve `arr[1]`, the base color-space object of an `[/Indexed base hival
+/// lookup]` array, for [`resolve_color_space_for_handle`]. Unlike
+/// [`resolve_indexed_base`], a `load_object` failure falls back to the
+/// unresolved reference rather than propagating an error, since this helper
+/// reports a best-effort `(ColorSpace, Option<ColorSpace>)` pair rather than
+/// a `Result`.
+fn resolve_indexed_base_obj_for_handle(
+    doc: Option<&crate::document::PdfDocument>,
+    arr: &[crate::object::Object],
+) -> crate::object::Object {
+    use crate::object::Object;
+
+    let Some(d) = doc else {
+        return arr[1].clone();
+    };
+    let outer = if let Some(r) = arr[1].as_reference() {
+        d.load_object(r).unwrap_or_else(|_| arr[1].clone())
+    } else {
+        arr[1].clone()
+    };
+    let Object::Array(mut inner) = outer else {
+        return outer;
+    };
+    for item in inner.iter_mut() {
+        if let Some(r) = item.as_reference()
+            && let Ok(resolved) = d.load_object(r)
+        {
+            *item = resolved;
+        }
+    }
+    Object::Array(inner)
 }
 
 /// Build a `PdfImageHandle` from an Image XObject dictionary entry.
@@ -3372,7 +5191,7 @@ pub(crate) fn image_handle_from_xobject<'doc>(
     xobject_dict: &std::collections::HashMap<String, crate::object::Object>,
     ctm: crate::content::Matrix,
     paint_order: usize,
-    color_space_resources: &std::collections::HashMap<String, crate::object::Object>,
+    color_space_resources: &std::sync::Arc<std::collections::HashMap<String, crate::object::Object>>,
 ) -> Option<PdfImageHandle<'doc>> {
     // /Width and /Height may be indirect references (ISO 32000-1 §7.3.10);
     // resolve them the same way `extract_image_from_xobject` does. ~keep
@@ -3386,12 +5205,12 @@ pub(crate) fn image_handle_from_xobject<'doc>(
         .get("Width")
         .and_then(resolve_int)
         .filter(|&n| n > 0)
-        .map(|n| n as u32)?;
+        .and_then(|n| u32::try_from(n).ok())?;
     let h = xobject_dict
         .get("Height")
         .and_then(resolve_int)
         .filter(|&n| n > 0)
-        .map(|n| n as u32)?;
+        .and_then(|n| u32::try_from(n).ok())?;
     // /BitsPerComponent and /Length are likewise permitted to be indirect
     // (§7.3.10); /Length in particular is routinely indirect in the wild
     // (issue #1444's fixture has `/Length 9 0 R`). ~keep
@@ -3412,11 +5231,19 @@ pub(crate) fn image_handle_from_xobject<'doc>(
 
     // Resolve the reported colour space via the shared helper: resource-name →
     // map entry, one indirect-ref hop, and `[/Indexed base ...]` (§8.6.6.3) →
-    // `Indexed` + de-indexed base. Default to DeviceRGB when `/ColorSpace` is
-    // absent. ~keep
+    // `Indexed` + de-indexed base. `/ColorSpace` is forbidden on an `/ImageMask`
+    // (§8.9.6.2), so route the same placeholder `resolve_image_xobject_metadata`
+    // uses through the helper when it is absent -- GH#1825: a plain DeviceRGB
+    // default here disagreed with the DeviceGray the extraction path reports for
+    // the same image. ~keep
+    let missing_color_space_default = if is_image_mask {
+        crate::object::Object::Name("DeviceGray".to_string())
+    } else {
+        crate::object::Object::Name("DeviceRGB".to_string())
+    };
     let (color_space, indexed_base) = match xobject_dict.get("ColorSpace") {
         Some(entry) => resolve_color_space_for_handle(entry, color_space_resources, Some(doc)),
-        None => (ColorSpace::DeviceRGB, None),
+        None => resolve_color_space_for_handle(&missing_color_space_default, color_space_resources, Some(doc)),
     };
 
     // Compute bbox and rotation in Phase 1 while the CTM is in scope. ~keep
@@ -3433,14 +5260,41 @@ pub(crate) fn image_handle_from_xobject<'doc>(
         filter_chain,
         is_inline: false,
         paint_order,
+        referenced_mask: false,
+        referenced_soft_mask: false,
         bbox,
         rotation_degrees,
         ctm,
         doc,
         source: PdfImageSource::XObject(obj_ref),
-        color_space_resources: color_space_resources.clone(),
+        color_space_resources: std::sync::Arc::clone(color_space_resources),
         indexed_base,
+        page_index: None,
     })
+}
+
+/// Read `/Width`, `/Height`, and `/BitsPerComponent` from an inline image's
+/// expanded dictionary. Per §8.9.7 these are direct objects, unlike the
+/// indirect-reference-tolerant XObject path. Returns `None` when `/Width` or
+/// `/Height` is missing or non-positive.
+fn inline_image_dimensions(
+    expanded: &std::collections::HashMap<String, crate::object::Object>,
+) -> Option<(u32, u32, u8)> {
+    let w = expanded
+        .get("Width")
+        .and_then(|o| o.as_integer())
+        .filter(|&n| n > 0)
+        .and_then(|n| u32::try_from(n).ok())?;
+    let h = expanded
+        .get("Height")
+        .and_then(|o| o.as_integer())
+        .filter(|&n| n > 0)
+        .and_then(|n| u32::try_from(n).ok())?;
+    let bpc = expanded
+        .get("BitsPerComponent")
+        .and_then(|o| o.as_integer())
+        .unwrap_or(8) as u8;
+    Some((w, h, bpc))
 }
 
 /// Build a `PdfImageHandle` from an inline image (`BI`/`ID`/`EI` sequence).
@@ -3450,7 +5304,7 @@ pub(crate) fn image_handle_from_inline<'doc>(
     data: Vec<u8>,
     ctm: crate::content::Matrix,
     paint_order: usize,
-    color_space_resources: &std::collections::HashMap<String, crate::object::Object>,
+    color_space_resources: &std::sync::Arc<std::collections::HashMap<String, crate::object::Object>>,
 ) -> Option<PdfImageHandle<'doc>> {
     use crate::object::Object;
 
@@ -3464,30 +5318,28 @@ pub(crate) fn image_handle_from_inline<'doc>(
     // These bare reads of `/Width`, `/Height` and `/BitsPerComponent` are
     // therefore deliberate, not an oversight of the indirect-reference sweep
     // applied to the XObject paths elsewhere in this file. ~keep
-    let w = expanded
-        .get("Width")
-        .and_then(|o| o.as_integer())
-        .filter(|&n| n > 0)
-        .map(|n| n as u32)?;
-    let h = expanded
-        .get("Height")
-        .and_then(|o| o.as_integer())
-        .filter(|&n| n > 0)
-        .map(|n| n as u32)?;
-    let bpc = expanded
-        .get("BitsPerComponent")
-        .and_then(|o| o.as_integer())
-        .unwrap_or(8) as u8;
+    let (w, h, bpc) = inline_image_dimensions(&expanded)?;
     let byte_size = data.len() as u64;
     let filter_chain = parse_filter_chain(&expanded);
 
     // Resolve the reported colour space via the same shared helper as the
     // XObject path so the two agree. For inline images a resource-name
     // `/ColorSpace` into `/Resources/ColorSpace` is explicitly legal (§8.9.7),
-    // and `[/Indexed base ...]` (§8.6.6.3) reports `Indexed` + de-indexed base. ~keep
+    // and `[/Indexed base ...]` (§8.6.6.3) reports `Indexed` + de-indexed base.
+    // `/ColorSpace` is forbidden on an `/ImageMask` (§8.9.6.2) just as it is for
+    // an XObject mask, so the missing-entry default mirrors that site's
+    // GH#1825 fix rather than defaulting to DeviceRGB unconditionally. ~keep
+    let is_image_mask = expanded
+        .get("ImageMask")
+        .is_some_and(|value| matches!(value, Object::Boolean(true)));
+    let missing_color_space_default = if is_image_mask {
+        Object::Name("DeviceGray".to_string())
+    } else {
+        Object::Name("DeviceRGB".to_string())
+    };
     let (color_space, indexed_base) = match expanded.get("ColorSpace") {
         Some(entry) => resolve_color_space_for_handle(entry, color_space_resources, Some(doc)),
-        None => (ColorSpace::DeviceRGB, None),
+        None => resolve_color_space_for_handle(&missing_color_space_default, color_space_resources, Some(doc)),
     };
 
     // Compute bbox and rotation in Phase 1 while the CTM is in scope. ~keep
@@ -3516,6 +5368,8 @@ pub(crate) fn image_handle_from_inline<'doc>(
         filter_chain,
         is_inline: true,
         paint_order,
+        referenced_mask: false,
+        referenced_soft_mask: false,
         bbox,
         rotation_degrees,
         ctm,
@@ -3524,8 +5378,9 @@ pub(crate) fn image_handle_from_inline<'doc>(
             stream_object,
             compressed_bytes,
         },
-        color_space_resources: color_space_resources.clone(),
+        color_space_resources: std::sync::Arc::clone(color_space_resources),
         indexed_base,
+        page_index: None,
     })
 }
 
@@ -3727,6 +5582,7 @@ mod handle_color_space_tests {
         let mut map = empty_map();
         map.insert("CS0".to_string(), Object::Name("DeviceGray".to_string()));
 
+        let map = std::sync::Arc::new(map);
         let handle = image_handle_from_xobject(&doc, obj_ref, &dict, crate::content::Matrix::identity(), 0, &map)
             .expect("handle builds");
 
@@ -3751,7 +5607,7 @@ mod handle_color_space_tests {
             &dict,
             crate::content::Matrix::identity(),
             0,
-            &empty_map(),
+            &std::sync::Arc::new(empty_map()),
         )
         .unwrap();
         assert_eq!(handle.color_space, ColorSpace::Indexed);
@@ -4274,5 +6130,654 @@ mod image_mask_packing_tests {
             result.is_err(),
             "overflowing row_bytes * height must be rejected, not panic"
         );
+    }
+}
+
+/// Palette resolution and reported depth of expanded palette images (GH#1901, GH#1903).
+#[cfg(test)]
+mod palette_expansion_tests {
+    use super::*;
+
+    fn jpx_xobject(color_space: Option<crate::object::Object>) -> crate::object::Object {
+        use crate::object::Object;
+        const PALETTE_CMYK_JP2: &[u8] = include_bytes!("../../tests/fixtures/jpx/gh1885_palette_cmyk.jp2");
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Subtype".to_string(), Object::Name("Image".to_string()));
+        dict.insert("Width".to_string(), Object::Integer(120));
+        dict.insert("Height".to_string(), Object::Integer(40));
+        // ISO 32000-1 Table 89: a JPXDecode image's /BitsPerComponent is ignored, so this stale
+        // depth must not reach the extracted image. (GH#1901)
+        dict.insert("BitsPerComponent".to_string(), Object::Integer(4));
+        dict.insert("Filter".to_string(), Object::Name("JPXDecode".to_string()));
+        if let Some(cs) = color_space {
+            dict.insert("ColorSpace".to_string(), cs);
+        }
+        Object::Stream {
+            dict,
+            data: bytes::Bytes::from_static(PALETTE_CMYK_JP2),
+        }
+    }
+
+    /// A lossy palette JPEG 2000 image that names no `/Indexed` decodes through the codestream's
+    /// own palette, clamped, to the same samples as the same palette given as an `/Indexed` lookup
+    /// in its base space. The samples stay in the palette's device space: a CMYK palette reports
+    /// CMYK, whether the dictionary declared `/DeviceCMYK` or named no space. (GH#1903)
+    #[test]
+    fn a_codestream_palette_without_indexed_keeps_the_palette_device_space() {
+        use crate::object::Object;
+        // The fixture's `pclr` entry `i` is CMYK `(0, 0, 0, 255 - i)`.
+        let palette = (0..=255u8).rev().flat_map(|k| [0, 0, 0, k]).collect();
+        let indexed = Object::Array(vec![
+            Object::Name("Indexed".to_string()),
+            Object::Name("DeviceCMYK".to_string()),
+            Object::Integer(255),
+            Object::String(palette),
+        ]);
+        let oracle = decode_indexed_image_in_base_space(None, &jpx_xobject(Some(indexed)), None, None)
+            .expect("the /Indexed image")
+            .expect("an /Indexed image has base-space samples");
+        assert_eq!(oracle.components, 4, "the oracle is a CMYK lookup");
+        for declared in [None, Some(Object::Name("DeviceCMYK".to_string()))] {
+            let label = format!("{declared:?}");
+            let image = extract_image_from_xobject(None, &jpx_xobject(declared), None, None)
+                .unwrap_or_else(|e| panic!("{label}: the codestream palette must resolve: {e:?}"));
+            let ImageData::Raw { pixels, format } = image.data() else {
+                panic!("{label}: raw pixels expected");
+            };
+            assert_eq!(*format, PixelFormat::CMYK, "{label}");
+            assert_eq!(
+                *pixels, oracle.samples,
+                "{label}: the samples must match the /Indexed lookup"
+            );
+            assert_eq!(*image.color_space(), ColorSpace::DeviceCMYK, "{label}");
+            assert_eq!(image.bits_per_component(), 8, "{label}");
+        }
+
+        // A declared space the palette does not fit stays authoritative. ~keep
+        let err = extract_image_from_xobject(
+            None,
+            &jpx_xobject(Some(Object::Name("DeviceRGB".to_string()))),
+            None,
+            None,
+        )
+        .expect_err("a four-column palette does not fit /DeviceRGB");
+        assert!(
+            format!("{err:?}").contains("codestream palette has 4 components, but /ColorSpace has 3"),
+            "unexpected failure: {err:?}"
+        );
+    }
+
+    /// An expanded `/Indexed` image reports the 8 bits per component its RGB samples have, not the
+    /// dictionary's packed index depth. (GH#1901)
+    #[test]
+    fn an_expanded_indexed_image_reports_8_bits_per_component() {
+        use crate::object::Object;
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Subtype".to_string(), Object::Name("Image".to_string()));
+        dict.insert("Width".to_string(), Object::Integer(2));
+        dict.insert("Height".to_string(), Object::Integer(1));
+        dict.insert("BitsPerComponent".to_string(), Object::Integer(4));
+        dict.insert(
+            "ColorSpace".to_string(),
+            Object::Array(vec![
+                Object::Name("Indexed".to_string()),
+                Object::Name("DeviceRGB".to_string()),
+                Object::Integer(1),
+                Object::String(vec![255, 0, 0, 0, 0, 255]),
+            ]),
+        );
+        let xobject = Object::Stream {
+            dict,
+            data: bytes::Bytes::from_static(&[0x01]),
+        };
+        let image = extract_image_from_xobject(None, &xobject, None, None).expect("a 4-bit indexed image");
+        let ImageData::Raw { pixels, format } = image.data() else {
+            panic!("raw pixels expected");
+        };
+        assert_eq!(
+            (*format, pixels.as_slice()),
+            (PixelFormat::RGB, &[255, 0, 0, 0, 0, 255][..])
+        );
+        assert_eq!(image.bits_per_component(), 8);
+    }
+
+    fn grey_jpx_xobject(
+        codestream: &'static [u8],
+        width: i64,
+        height: i64,
+        color_space: crate::object::Object,
+    ) -> crate::object::Object {
+        use crate::object::Object;
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Subtype".to_string(), Object::Name("Image".to_string()));
+        dict.insert("Width".to_string(), Object::Integer(width));
+        dict.insert("Height".to_string(), Object::Integer(height));
+        dict.insert("ColorSpace".to_string(), color_space);
+        dict.insert("Filter".to_string(), Object::Name("JPXDecode".to_string()));
+        Object::Stream {
+            dict,
+            data: bytes::Bytes::from_static(codestream),
+        }
+    }
+
+    /// Palette indices are not a quantity a lower resolution level may average, so an `/Indexed`
+    /// JPEG 2000 image decodes at the codestream's own size whatever the painted footprint.
+    #[test]
+    fn an_indexed_jpx_image_ignores_a_reduced_target() {
+        use crate::object::Object;
+        const SAMPLE_JP2: &[u8] = include_bytes!("../../tests/fixtures/jpx/sample_gray.jp2");
+        let palette = (0..=255u8).flat_map(|i| [i, i, i]).collect();
+        let indexed = Object::Array(vec![
+            Object::Name("Indexed".to_string()),
+            Object::Name("DeviceRGB".to_string()),
+            Object::Integer(255),
+            Object::String(palette),
+        ]);
+        let xobject = grey_jpx_xobject(SAMPLE_JP2, 816, 1056, indexed);
+        let image = extract_image_from_xobject_at(None, &xobject, None, None, Some((200, 260)))
+            .expect("an /Indexed JPEG 2000 image");
+        assert_eq!((image.width(), image.height()), (816, 1056));
+    }
+
+    /// A JPEG 2000 image with no palette reports the 8 bits per component its decoded samples have,
+    /// not a stale `/BitsPerComponent`, which ISO 32000-1 Table 89 says is ignored. (GH#1901)
+    #[test]
+    fn a_jpeg2000_image_reports_8_bits_per_component() {
+        use crate::object::Object;
+        const INDICES_GREY_JP2: &[u8] = include_bytes!("../../tests/fixtures/jpx/gh1885_indices_grey.jp2");
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Subtype".to_string(), Object::Name("Image".to_string()));
+        dict.insert("Width".to_string(), Object::Integer(120));
+        dict.insert("Height".to_string(), Object::Integer(40));
+        dict.insert("BitsPerComponent".to_string(), Object::Integer(4));
+        dict.insert("ColorSpace".to_string(), Object::Name("DeviceGray".to_string()));
+        dict.insert("Filter".to_string(), Object::Name("JPXDecode".to_string()));
+        let xobject = Object::Stream {
+            dict,
+            data: bytes::Bytes::from_static(INDICES_GREY_JP2),
+        };
+        let image = extract_image_from_xobject(None, &xobject, None, None).expect("a greyscale JPEG 2000 image");
+        let ImageData::Raw { pixels, format } = image.data() else {
+            panic!("raw pixels expected");
+        };
+        assert_eq!((*format, pixels.len()), (PixelFormat::Grayscale, 120 * 40));
+        assert_eq!(image.bits_per_component(), 8);
+        assert!(
+            image.samples_are_raw(),
+            "the decoded samples are the image's own samples, so a colour-key /Mask still applies"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dimension_range_tests {
+    use super::*;
+    use crate::object::Object;
+
+    fn dict(width: i64, height: i64) -> std::collections::HashMap<String, Object> {
+        let mut d = std::collections::HashMap::new();
+        d.insert("Width".to_string(), Object::Integer(width));
+        d.insert("Height".to_string(), Object::Integer(height));
+        d
+    }
+
+    #[test]
+    fn negative_width_or_height_is_an_error_not_a_giant_dimension() {
+        assert!(resolve_image_dimensions(None, &dict(-1, 10)).is_err());
+        assert!(resolve_image_dimensions(None, &dict(10, -1)).is_err());
+    }
+
+    #[test]
+    fn width_above_u32_is_an_error_not_truncated() {
+        assert!(resolve_image_dimensions(None, &dict(i64::from(u32::MAX) + 1 + 7, 10)).is_err());
+    }
+
+    #[test]
+    fn in_range_dimensions_resolve() {
+        let dims = resolve_image_dimensions(None, &dict(12, 34)).unwrap();
+        assert_eq!((dims.width, dims.height), (12, 34));
+    }
+
+    #[test]
+    fn inline_dimensions_above_u32_are_rejected() {
+        let mut d = std::collections::HashMap::new();
+        d.insert("Width".to_string(), Object::Integer(i64::from(u32::MAX) + 1 + 4));
+        d.insert("Height".to_string(), Object::Integer(4));
+        assert!(inline_image_dimensions(&d).is_none());
+    }
+}
+
+#[cfg(test)]
+mod gray_widening_tests {
+    use super::*;
+
+    #[test]
+    fn gray_to_rgb_repeats_each_sample_across_the_three_channels() {
+        assert_eq!(gray_to_rgb(&[0, 7, 255]), [0, 0, 0, 7, 7, 7, 255, 255, 255]);
+        assert!(gray_to_rgb(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_raw_gray_image_in_a_non_gray_color_space_widens_to_rgb() {
+        let img = PdfImage::new(
+            2,
+            1,
+            ColorSpace::DeviceRGB,
+            8,
+            ImageData::Raw {
+                pixels: vec![10, 200],
+                format: PixelFormat::Grayscale,
+            },
+        );
+
+        let rgb = img.to_dynamic_image().expect("decodes").into_rgb8();
+
+        assert_eq!(rgb.as_raw().as_slice(), [10, 10, 10, 200, 200, 200]);
+    }
+}
+
+#[cfg(test)]
+mod into_dynamic_image_tests {
+    use super::*;
+
+    fn raw(width: u32, height: u32, cs: ColorSpace, bpc: u8, pixels: Vec<u8>, format: PixelFormat) -> PdfImage {
+        PdfImage::new(width, height, cs, bpc, ImageData::Raw { pixels, format })
+    }
+
+    fn assert_same(img: PdfImage) {
+        let borrowed = img.to_dynamic_image().expect("borrowed decode");
+        let owned = img.into_dynamic_image().expect("owned decode");
+        assert_eq!(borrowed.color(), owned.color());
+        assert_eq!(borrowed.width(), owned.width());
+        assert_eq!(borrowed.height(), owned.height());
+        assert_eq!(borrowed.as_bytes(), owned.as_bytes());
+    }
+
+    #[test]
+    fn into_dynamic_image_matches_to_dynamic_image_for_every_raw_branch() {
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceRGB,
+            8,
+            vec![1, 2, 3, 4, 5, 6],
+            PixelFormat::RGB,
+        ));
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceGray,
+            8,
+            vec![9, 200],
+            PixelFormat::Grayscale,
+        ));
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceRGB,
+            8,
+            vec![10, 200],
+            PixelFormat::Grayscale,
+        ));
+        assert_same(raw(
+            1,
+            1,
+            ColorSpace::DeviceCMYK,
+            8,
+            vec![0, 128, 255, 10],
+            PixelFormat::CMYK,
+        ));
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceGray,
+            8,
+            vec![1, 2, 3, 4, 5, 6],
+            PixelFormat::RGB,
+        ));
+        assert_same(raw(
+            9,
+            2,
+            ColorSpace::DeviceGray,
+            1,
+            vec![0b1010_1010, 0x80, 0x55, 0x00],
+            PixelFormat::Grayscale,
+        ));
+    }
+
+    #[test]
+    fn into_dynamic_image_matches_to_dynamic_image_for_jpeg_data() {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        assert_same(PdfImage::new(4, 4, ColorSpace::DeviceRGB, 8, ImageData::Jpeg(jpeg)));
+    }
+
+    #[test]
+    fn into_dynamic_image_reports_the_same_error_for_a_short_buffer() {
+        let img = raw(4, 4, ColorSpace::DeviceRGB, 8, vec![0; 5], PixelFormat::RGB);
+        let borrowed = img.to_dynamic_image().unwrap_err().to_string();
+        let owned = img.into_dynamic_image().unwrap_err().to_string();
+        assert_eq!(borrowed, owned);
+    }
+
+    #[test]
+    fn into_dynamic_image_moves_the_pixel_buffer() {
+        let pixels = vec![7u8; 12];
+        let ptr = pixels.as_ptr();
+        let img = raw(2, 2, ColorSpace::DeviceRGB, 8, pixels, PixelFormat::RGB);
+        let out = img.into_dynamic_image().expect("decode");
+        assert_eq!(out.as_bytes().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn into_dynamic_image_moves_gray_iccbased_without_widening() {
+        let pixels = vec![10u8, 200, 30, 250];
+        let ptr = pixels.as_ptr();
+        let img = raw(2, 2, ColorSpace::ICCBased(1), 8, pixels, PixelFormat::Grayscale);
+        let out = img.into_dynamic_image().expect("decode");
+        assert!(matches!(out, image::DynamicImage::ImageLuma8(_)));
+        assert_eq!(out.as_bytes().as_ptr(), ptr, "gray raster moved, not widened");
+        assert_eq!(out.as_bytes(), &[10, 200, 30, 250]);
+    }
+
+    #[test]
+    fn into_dynamic_image_compacts_cmyk_in_place() {
+        let pixels = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
+        let expected = raw(2, 1, ColorSpace::DeviceCMYK, 8, pixels.clone(), PixelFormat::CMYK)
+            .to_dynamic_image()
+            .expect("borrowed decode");
+        let ptr = pixels.as_ptr();
+        let img = raw(2, 1, ColorSpace::DeviceCMYK, 8, pixels, PixelFormat::CMYK);
+        let out = img.into_dynamic_image().expect("owned decode");
+        assert_eq!(out.as_bytes(), expected.as_bytes());
+        assert_eq!(
+            out.as_bytes().as_ptr(),
+            ptr,
+            "CMYK->RGB conversion must reuse the owned sample allocation"
+        );
+    }
+
+    #[test]
+    fn owned_cmyk_conversion_matches_borrowed_for_every_remainder() {
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 9, 16, 31] {
+            let input: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
+            let expected = cmyk_to_rgb_with_transform(&input, None);
+            assert_eq!(
+                cmyk_to_rgb_owned_with_transform(input.clone(), None),
+                expected,
+                "owned transform, len {len}"
+            );
+            assert_eq!(cmyk_to_rgb_in_place(input), expected, "in-place transform, len {len}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod gray_png_encoding_tests {
+    use super::*;
+
+    /// PNG IHDR colour type: 0 is grayscale, 2 is truecolor RGB.
+    fn png_color_type(png: &[u8]) -> u8 {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        png[25]
+    }
+
+    fn assert_encodes_gray_as_l8(color_space: ColorSpace, label: &str) {
+        let pixels = vec![0u8, 64, 128, 255];
+        let img = PdfImage::new(
+            2,
+            2,
+            color_space,
+            8,
+            ImageData::Raw {
+                pixels: pixels.clone(),
+                format: PixelFormat::Grayscale,
+            },
+        );
+        let png = img.to_png_bytes().expect("encode PNG");
+        assert_eq!(png_color_type(&png), 0, "{label} encodes gray samples directly as L8");
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_luma8();
+        assert_eq!(decoded.as_raw(), &pixels, "{label} gray samples unchanged");
+        let rgb = image::load_from_memory(&png).expect("valid PNG").to_rgb8();
+        let expected: Vec<u8> = pixels.iter().flat_map(|&g| [g, g, g]).collect();
+        assert_eq!(
+            rgb.as_raw(),
+            &expected,
+            "{label} decoded RGB is byte-identical to the previous RGB8 PNG"
+        );
+    }
+
+    #[test]
+    fn gray_iccbased_encodes_as_l8() {
+        assert_encodes_gray_as_l8(ColorSpace::ICCBased(1), "Gray ICCBased");
+    }
+
+    #[test]
+    fn untinted_separation_encodes_as_l8() {
+        assert_encodes_gray_as_l8(ColorSpace::Separation, "Separation");
+    }
+
+    #[test]
+    fn untinted_devicen_encodes_as_l8() {
+        assert_encodes_gray_as_l8(ColorSpace::DeviceN, "DeviceN");
+    }
+
+    #[test]
+    fn device_gray_still_encodes_as_l8() {
+        assert_encodes_gray_as_l8(ColorSpace::DeviceGray, "DeviceGray");
+    }
+
+    /// An 8 x 8 image whose dictionary /ColorSpace is `color_space`, painted through `function`
+    /// (object 6), extracted as a `PdfImage`.
+    fn tinted_image(color_space: &str, function: &[u8], samples: &[u8]) -> PdfImage {
+        let stream = |dict: &str, data: &[u8]| {
+            let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\nendstream");
+            body
+        };
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Contents 4 0 R \
+              /Resources << /XObject << /Im0 5 0 R >> >> >>"
+                .to_vec(),
+            stream("", b"q 8 0 0 8 0 0 cm /Im0 Do Q"),
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 \
+                     /ColorSpace {color_space}"
+                ),
+                samples,
+            ),
+            function.to_vec(),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        let doc = crate::document::PdfDocument::from_bytes(pdf).expect("open synthetic PDF");
+        let mut images = doc.extract_images(0).expect("extract images");
+        assert_eq!(images.len(), 1, "one extracted image");
+        images.remove(0)
+    }
+
+    fn sample_row() -> Vec<u8> {
+        let mut row = Vec::with_capacity(64);
+        for _ in 0..8 {
+            row.extend_from_slice(&[0u8, 64, 128, 192, 255, 16, 240, 100]);
+        }
+        row
+    }
+
+    const GRAY_INVERT: &[u8] = b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    const GRAY_INVERT_TYPE4: &[u8] =
+        b"<< /FunctionType 4 /Domain [0 1] /Range [0 1] /Length 16 >>\nstream\n{ 1 exch sub }\nendstream";
+    const WHITE_TO_BLUE: &[u8] = b"<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0 1] /N 1 >>";
+
+    #[test]
+    fn neutral_separation_encodes_l8_with_transformed_tints() {
+        let image = tinted_image("[/Separation /Black /DeviceGray 6 0 R]", GRAY_INVERT, &sample_row());
+        assert!(image.paints_through_tints());
+        let dynamic = image.to_dynamic_image().expect("decode");
+        assert!(
+            matches!(dynamic, image::DynamicImage::ImageLuma8(_)),
+            "neutral tint transform keeps one gray channel"
+        );
+        let expected: Vec<u8> = sample_row().iter().map(|&sample| 255 - sample).collect();
+        assert_eq!(dynamic.to_luma8().as_raw().as_slice(), expected.as_slice());
+        let png = image.to_png_bytes().expect("encode PNG");
+        assert_eq!(png_color_type(&png), 0, "neutral Separation PNG is L8");
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_luma8();
+        assert_eq!(decoded.as_raw().as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn non_neutral_separation_stays_rgb8_with_tint_colours() {
+        let image = tinted_image("[/Separation /Blue /DeviceRGB 6 0 R]", WHITE_TO_BLUE, &sample_row());
+        let dynamic = image.to_dynamic_image().expect("decode");
+        assert!(
+            matches!(dynamic, image::DynamicImage::ImageRgb8(_)),
+            "non-neutral tint transform keeps RGB"
+        );
+        let expected: Vec<u8> = sample_row()
+            .iter()
+            .flat_map(|&sample| [255 - sample, 255 - sample, 255])
+            .collect();
+        assert_eq!(dynamic.into_rgb8().as_raw().as_slice(), expected.as_slice());
+        let png = image.to_png_bytes().expect("encode PNG");
+        assert_eq!(png_color_type(&png), 2, "non-neutral Separation PNG stays RGB8");
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_rgb8();
+        assert_eq!(
+            decoded.as_raw().as_slice(),
+            expected.as_slice(),
+            "blue tint channel preserved"
+        );
+    }
+
+    #[test]
+    fn neutral_devicen_encodes_l8_with_transformed_tints() {
+        let image = tinted_image("[/DeviceN [/Spot] /DeviceGray 6 0 R]", GRAY_INVERT_TYPE4, &sample_row());
+        assert!(image.paints_through_tints());
+        let dynamic = image.to_dynamic_image().expect("decode");
+        assert!(matches!(dynamic, image::DynamicImage::ImageLuma8(_)));
+        let expected: Vec<u8> = sample_row().iter().map(|&sample| 255 - sample).collect();
+        let png = image.to_png_bytes().expect("encode PNG");
+        assert_eq!(png_color_type(&png), 0, "neutral DeviceN PNG is L8");
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_luma8();
+        assert_eq!(decoded.as_raw().as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn grayscale_jpeg_encodes_as_l8() {
+        let pixels: Vec<u8> = (0..64u32).map(|i| ((i * 4) % 256) as u8).collect();
+        let gray = image::GrayImage::from_raw(8, 8, pixels).expect("gray raster");
+        let mut jpeg = Vec::new();
+        gray.write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .expect("encode JPEG");
+        let img = PdfImage::new(8, 8, ColorSpace::DeviceGray, 8, ImageData::Jpeg(jpeg));
+        let dynamic = img.to_dynamic_image().expect("decode");
+        assert!(matches!(dynamic, image::DynamicImage::ImageLuma8(_)));
+        let expected = dynamic.to_luma8();
+        let png = img.to_png_bytes().expect("encode PNG");
+        assert_eq!(png_color_type(&png), 0, "grayscale JPEG PNG is L8");
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_luma8();
+        assert_eq!(decoded.as_raw(), expected.as_raw());
+    }
+}
+
+#[cfg(test)]
+mod shared_icc_transform_tests {
+    use crate::rendering::{PageRenderer, RenderOptions};
+
+    /// Two pages that each fill in, and draw an image in, one shared `/ICCBased` CMYK space.
+    fn two_page_document() -> crate::document::PdfDocument {
+        let mut profile = vec![0u8; 128];
+        profile[8..12].copy_from_slice(&0x0400_0000u32.to_be_bytes());
+        profile[12..16].copy_from_slice(b"prtr");
+        profile[16..20].copy_from_slice(b"CMYK");
+        profile[20..24].copy_from_slice(b"Lab ");
+        profile[36..40].copy_from_slice(b"acsp");
+        let stream = |dict: &str, data: &[u8]| {
+            let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\nendstream");
+            body
+        };
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 5 0 R \
+                    /Resources << /ColorSpace << /CS0 [/ICCBased 6 0 R] >> /XObject << /Im0 7 0 R >> >> >>";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            page.as_bytes().to_vec(),
+            page.as_bytes().to_vec(),
+            stream(
+                "",
+                b"/CS0 cs 0.2 0.4 0.6 0.1 sc 0 0 20 20 re f q 16 0 0 16 20 20 cm /Im0 Do Q",
+            ),
+            stream("/N 4", &profile),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 16 /Height 16 /BitsPerComponent 8 \
+                 /ColorSpace [/ICCBased 6 0 R]",
+                &[64u8; 16 * 16 * 4],
+            ),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        let trailer = format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        pdf.extend_from_slice(trailer.as_bytes());
+        crate::document::PdfDocument::from_bytes(pdf).expect("open")
+    }
+
+    #[test]
+    fn extracted_images_of_one_document_share_one_compiled_transform() {
+        let doc = two_page_document();
+        let first = doc.extract_images(0).expect("page 1").remove(0);
+        let second = doc.extract_images(1).expect("page 2").remove(0);
+        let first = first.build_icc_transform().expect("ICC image");
+        let second = second.build_icc_transform().expect("ICC image");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_second_page_compiles_no_new_transform() {
+        let doc = two_page_document();
+        let mut renderer = PageRenderer::new(RenderOptions::default());
+        renderer.render_page(&doc, 0).expect("page 1");
+        assert!(renderer.icc_transform_cache_build_count() > 0);
+        renderer.render_page(&doc, 1).expect("page 2");
+        assert_eq!(renderer.icc_transform_cache_build_count(), 0);
     }
 }

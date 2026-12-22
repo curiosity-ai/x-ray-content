@@ -15,6 +15,7 @@ use super::annotation_utils::adjust_annotations_for_trim;
 use super::frontmatter_utils::{
     extract_frontmatter_with_warning, extract_metadata_from_yaml, extract_title_from_content,
 };
+use super::markdown_utils::{FootnoteRefHolder, PendingFootnoteRefs, PendingInlineImages};
 use crate::Result;
 use crate::core::config::ExtractionConfig;
 use crate::extractors::security::SecurityBudget;
@@ -24,9 +25,11 @@ use crate::types::internal_builder::InternalDocumentBuilder;
 use crate::types::uri::{ExtractedUri, UriKind, classify_uri};
 use crate::types::{Metadata, Table};
 use async_trait::async_trait;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Tag, TagEnd};
 #[cfg(not(feature = "notebook"))]
 use std::borrow::Cow;
+
+const MARKDOWN_WARNING_SOURCE: &str = "markdown";
 
 /// Annotation tracking entry: (kind_tag, byte_start, optional link data).
 ///
@@ -111,7 +114,7 @@ impl MarkdownExtractor {
     /// Kept as a 2-argument function for existing callers (e.g. the Jupyter notebook
     /// extractor's Markdown cell rendering) that have no JSX blocks to record. See
     /// [`Self::build_internal_document_with_jsx`] for the MDX entry point.
-    pub(crate) fn build_internal_document(events: &[Event], yaml: &Option<serde_yaml_ng::Value>) -> InternalDocument {
+    pub(crate) fn build_internal_document(events: &[Event], yaml: &Option<yaml_serde::Value>) -> InternalDocument {
         Self::build_internal_document_with_jsx(events, yaml, &[])
     }
 
@@ -125,20 +128,20 @@ impl MarkdownExtractor {
     /// (that's what [`Self::build_internal_document`] does).
     pub(crate) fn build_internal_document_with_jsx(
         events: &[Event],
-        yaml: &Option<serde_yaml_ng::Value>,
+        yaml: &Option<yaml_serde::Value>,
         raw_jsx_blocks: &[String],
     ) -> InternalDocument {
         use crate::types::builder;
         use crate::types::document_structure::TextAnnotation;
         let mut b = InternalDocumentBuilder::new("markdown");
 
-        if let Some(serde_yaml_ng::Value::Mapping(map)) = yaml {
+        if let Some(yaml_serde::Value::Mapping(map)) = yaml {
             let entries: Vec<(String, String)> = map
                 .iter()
                 .filter_map(|(k, v)| {
                     let key = k.as_str()?.to_string();
                     let val = match v {
-                        serde_yaml_ng::Value::String(s) => s.clone(),
+                        yaml_serde::Value::String(s) => s.clone(),
                         other => format!("{other:?}"),
                     };
                     Some((key, val))
@@ -166,6 +169,7 @@ impl MarkdownExtractor {
         let mut code_lang: Option<String> = None;
         let mut in_code_block = false;
         let mut table_rows: Vec<Vec<String>> = Vec::new();
+        let mut table_columns: Option<Vec<String>> = None;
         let mut current_row: Vec<String> = Vec::new();
         let mut current_cell = String::new();
         let mut in_table_cell = false;
@@ -178,6 +182,10 @@ impl MarkdownExtractor {
         // `End(Item)` let that trailing text fall through to the paragraph guard below
         // and be emitted as a bare paragraph instead of list-item content (GH#1459).
         let mut in_list_item: usize = 0;
+        // Per open item: whether a block (table, code, heading, formula) already follows its
+        // text. Text after that block continues the item as a paragraph; pushed as a list item
+        // it would render as an extra item (GH#3576). A sublist does not set it.
+        let mut item_holds_block: Vec<bool> = Vec::new();
         let mut in_image = false;
         let mut image_alt = String::new();
         let mut image_url: Option<String> = None;
@@ -189,6 +197,8 @@ impl MarkdownExtractor {
         let mut def_buf = String::new();
         let mut blockquote_stack: Vec<Option<u32>> = Vec::new();
         let mut pending_anchor: Option<String> = None;
+        let mut pending_footnote_refs = PendingFootnoteRefs::default();
+        let mut inline_images = PendingInlineImages::default();
 
         let mut annotation_starts: Vec<AnnotationEntry> = Vec::new();
 
@@ -207,9 +217,52 @@ impl MarkdownExtractor {
             }
         }
 
+        // Flush the text of the open list item. A block inside the item (a sublist, a code block,
+        // a table, a heading or a display formula) is pushed as it starts or ends, while the
+        // item's own text waits for `End(Item)`, so without this flush the block would land
+        // before the text of the item that holds it. See GH#1459. ~keep
+        macro_rules! flush_list_item_text {
+            (block) => {
+                flush_list_item_text!();
+                if let Some(holds_block) = item_holds_block.last_mut() {
+                    *holds_block = true;
+                }
+            };
+            () => {
+                if in_list_item > 0 {
+                    let trimmed = list_item_text.trim();
+                    if let Some(ordered) = list_stack.last().copied()
+                        && (!trimmed.is_empty() || inline_images.contains(FootnoteRefHolder::ListItem(in_list_item)))
+                    {
+                        let annotations = adjust_annotations_for_trim(
+                            std::mem::take(&mut list_item_annotations),
+                            &list_item_text,
+                            trimmed,
+                        );
+                        let idx = if item_holds_block.last() == Some(&true) {
+                            b.push_paragraph(trimmed, annotations, None, None)
+                        } else {
+                            b.push_list_item(trimmed, ordered, annotations, None, None)
+                        };
+                        inline_images.flush(
+                            &mut b,
+                            FootnoteRefHolder::ListItem(in_list_item),
+                            idx,
+                            &list_item_text,
+                        );
+                    }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::ListItem(in_list_item));
+                    list_item_text.clear();
+                    list_item_annotations.clear();
+                    annotation_starts.clear();
+                }
+            };
+        }
+
         for event in events {
             match event {
                 Event::Start(Tag::Heading { level, .. }) => {
+                    flush_list_item_text!(block);
                     heading_text.clear();
                     heading_annotations.clear();
                     annotation_starts.clear();
@@ -238,8 +291,12 @@ impl MarkdownExtractor {
                             b.set_annotations(idx, annotations);
                         }
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::Heading);
                     heading_text.clear();
                     heading_annotations.clear();
+                }
+                Event::Start(Tag::Paragraph) if in_list_item > 0 && !list_item_text.is_empty() => {
+                    list_item_text.push_str("\n\n");
                 }
                 Event::Start(Tag::Paragraph)
                     if !in_heading && in_list_item == 0 && footnote_def_label.is_none() && !in_def_desc =>
@@ -251,15 +308,17 @@ impl MarkdownExtractor {
                 Event::End(TagEnd::Paragraph) if in_paragraph => {
                     in_paragraph = false;
                     let trimmed = paragraph_text.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() || inline_images.contains(FootnoteRefHolder::Paragraph) {
                         let annotations = adjust_annotations_for_trim(
                             std::mem::take(&mut paragraph_annotations),
                             &paragraph_text,
                             trimmed,
                         );
                         let idx = b.push_paragraph(trimmed, annotations, None, None);
+                        inline_images.flush(&mut b, FootnoteRefHolder::Paragraph, idx, &paragraph_text);
                         apply_pending_anchor(&mut b, &mut pending_anchor, idx);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::Paragraph);
                     paragraph_text.clear();
                     paragraph_annotations.clear();
                 }
@@ -472,11 +531,13 @@ impl MarkdownExtractor {
                     }
                 }
                 Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(lang))) => {
+                    flush_list_item_text!(block);
                     code_text.clear();
                     code_lang = normalize_fence_lang(lang);
                     in_code_block = true;
                 }
                 Event::Start(Tag::CodeBlock(_)) => {
+                    flush_list_item_text!(block);
                     code_text.clear();
                     code_lang = None;
                     in_code_block = true;
@@ -523,22 +584,7 @@ impl MarkdownExtractor {
                     // across multiple events (emphasis/strong/strikethrough/link/code/math/soft-break/
                     // task marker all write into `list_item_text`). `list_stack.last()` is still the
                     // ENCLOSING list here — the sublist itself hasn't been pushed yet. See GH#1459.
-                    if in_list_item > 0 {
-                        let trimmed = list_item_text.trim();
-                        if let Some(ordered) = list_stack.last().copied()
-                            && !trimmed.is_empty()
-                        {
-                            let annotations = adjust_annotations_for_trim(
-                                std::mem::take(&mut list_item_annotations),
-                                &list_item_text,
-                                trimmed,
-                            );
-                            b.push_list_item(trimmed, ordered, annotations, None, None);
-                        }
-                        list_item_text.clear();
-                        list_item_annotations.clear();
-                        annotation_starts.clear();
-                    }
+                    flush_list_item_text!();
                     let ordered = start.is_some();
                     b.push_list(ordered);
                     list_stack.push(ordered);
@@ -551,32 +597,42 @@ impl MarkdownExtractor {
                     list_item_annotations.clear();
                     annotation_starts.clear();
                     in_list_item += 1;
+                    item_holds_block.push(false);
                 }
                 Event::End(TagEnd::Item) => {
+                    let item_depth = in_list_item;
                     in_list_item = in_list_item.saturating_sub(1);
                     let trimmed = list_item_text.trim();
                     if let Some(ordered) = list_stack.last().copied()
-                        && !trimmed.is_empty()
+                        && (!trimmed.is_empty() || inline_images.contains(FootnoteRefHolder::ListItem(item_depth)))
                     {
                         let annotations = adjust_annotations_for_trim(
                             std::mem::take(&mut list_item_annotations),
                             &list_item_text,
                             trimmed,
                         );
-                        b.push_list_item(trimmed, ordered, annotations, None, None);
+                        let idx = if item_holds_block.last() == Some(&true) {
+                            b.push_paragraph(trimmed, annotations, None, None)
+                        } else {
+                            b.push_list_item(trimmed, ordered, annotations, None, None)
+                        };
+                        inline_images.flush(&mut b, FootnoteRefHolder::ListItem(item_depth), idx, &list_item_text);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::ListItem(item_depth));
+                    item_holds_block.pop();
                     list_item_text.clear();
                     list_item_annotations.clear();
                 }
                 Event::Start(Tag::Table(_)) => {
+                    flush_list_item_text!(block);
                     table_rows.clear();
+                    table_columns = None;
                 }
                 Event::End(TagEnd::Table) => {
                     if !table_rows.is_empty() {
-                        let markdown = super::frontmatter_utils::cells_to_markdown(&table_rows);
                         let table = Table {
                             cells: std::mem::take(&mut table_rows),
-                            markdown,
+                            columns: table_columns.take(),
                             page_number: 1,
                             bounding_box: None,
                             ..Default::default()
@@ -584,12 +640,18 @@ impl MarkdownExtractor {
                         let idx = b.push_table(table, None, None);
                         apply_pending_anchor(&mut b, &mut pending_anchor, idx);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::Table);
                     table_rows.clear();
                 }
                 Event::Start(Tag::TableHead | Tag::TableRow) => {
                     current_row.clear();
                 }
-                Event::End(TagEnd::TableHead | TagEnd::TableRow) if !current_row.is_empty() => {
+                Event::End(TagEnd::TableHead) if !current_row.is_empty() => {
+                    // The delimiter row declares the row above it the header row. ~keep
+                    table_columns = Some(current_row.clone());
+                    table_rows.push(std::mem::take(&mut current_row));
+                }
+                Event::End(TagEnd::TableRow) if !current_row.is_empty() => {
                     table_rows.push(std::mem::take(&mut current_row));
                 }
                 Event::Start(Tag::TableCell) => {
@@ -622,10 +684,26 @@ impl MarkdownExtractor {
                     // Plain-URL images have no bytes to attach, and a placeholder element with an
                     // unresolvable index is silently dropped by every renderer, so their
                     // reference is preserved as visible text instead. ~keep
-                    if let Some(mut image) = decoded_image {
+                    let project_inline = !in_heading
+                        && !in_table_cell
+                        && !in_code_block
+                        && footnote_def_label.is_none()
+                        && !in_def_title
+                        && !in_def_desc;
+                    let holder = if project_inline && in_paragraph {
+                        Some((FootnoteRefHolder::Paragraph, paragraph_text.len()))
+                    } else if project_inline && in_list_item > 0 {
+                        Some((FootnoteRefHolder::ListItem(in_list_item), list_item_text.len()))
+                    } else {
+                        None
+                    };
+                    if let Some((holder, offset)) = holder {
+                        inline_images.hold(holder, offset, trimmed);
+                    }
+                    let image_element = if let Some(mut image) = decoded_image {
                         image_counter += 1;
                         image.description = desc.map(str::to_string);
-                        b.push_image(desc, image, None, None);
+                        Some(b.push_image(desc, image, None, None))
                     } else {
                         let display = match (&url, desc) {
                             (Some(u), Some(d)) => format!("[Image: {d} ({u})]"),
@@ -636,7 +714,19 @@ impl MarkdownExtractor {
                         if !display.is_empty() {
                             let idx = b.push_paragraph(&display, vec![], None, None);
                             apply_pending_anchor(&mut b, &mut pending_anchor, idx);
+                            Some(idx)
+                        } else {
+                            None
                         }
+                    };
+                    if holder.is_some()
+                        && let Some(index) = image_element
+                    {
+                        b.merge_attribute(
+                            index,
+                            crate::types::internal::MARKDOWN_IMAGE_REFERENCE_ATTRIBUTE,
+                            "true",
+                        );
                     }
 
                     if let Some(url) = url {
@@ -672,6 +762,7 @@ impl MarkdownExtractor {
                     if !trimmed.is_empty() {
                         b.push_definition_term(trimmed, None);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::DefinitionTerm);
                     def_buf.clear();
                 }
                 Event::Start(Tag::DefinitionListDefinition) => {
@@ -684,6 +775,7 @@ impl MarkdownExtractor {
                     if !trimmed.is_empty() {
                         b.push_definition_description(trimmed, None);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::DefinitionDescription);
                     def_buf.clear();
                 }
                 Event::Code(s) => {
@@ -778,6 +870,7 @@ impl MarkdownExtractor {
                     }
                 }
                 Event::DisplayMath(s) => {
+                    flush_list_item_text!(block);
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
                         let idx = b.push_formula(trimmed, None, None);
@@ -800,7 +893,31 @@ impl MarkdownExtractor {
                     }
                 }
                 Event::FootnoteReference(name) => {
-                    b.push_footnote_ref(name, name, None);
+                    // The holder is the block whose buffer takes the text around the
+                    // reference, in the same order as the `Event::Text` arm.
+                    let holder = if in_heading {
+                        Some(FootnoteRefHolder::Heading)
+                    } else if in_table_cell {
+                        Some(FootnoteRefHolder::Table)
+                    } else if in_list_item > 0 {
+                        Some(FootnoteRefHolder::ListItem(in_list_item))
+                    } else if footnote_def_label.is_some() {
+                        None
+                    } else if in_def_title {
+                        Some(FootnoteRefHolder::DefinitionTerm)
+                    } else if in_def_desc {
+                        Some(FootnoteRefHolder::DefinitionDescription)
+                    } else if in_paragraph {
+                        Some(FootnoteRefHolder::Paragraph)
+                    } else {
+                        None
+                    };
+                    match holder {
+                        Some(holder) => pending_footnote_refs.hold(holder, name),
+                        None => {
+                            b.push_footnote_ref(name, name, None);
+                        }
+                    }
                 }
                 Event::InlineHtml(s) => {
                     if let Some(target) = super::myst::myst_target_marker(s) {
@@ -855,6 +972,7 @@ impl MarkdownExtractor {
                 _ => {}
             }
         }
+        pending_footnote_refs.flush_all(&mut b);
 
         b.build()
     }
@@ -892,6 +1010,85 @@ impl Plugin for MarkdownExtractor {
     }
 }
 
+fn extract_markdown_sync(content: &[u8], mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+    tracing::debug!(format = "markdown", size_bytes = content.len(), "extraction starting");
+    let mut budget = SecurityBudget::from_config(config);
+    budget.account_text(content.len())?;
+    let decoded = crate::utils::decode_markup_source(content);
+    let decoded_lossily = decoded.replaced_characters;
+    let text = decoded.text;
+
+    let (yaml, remaining_content, frontmatter_warning) = extract_frontmatter_with_warning(&text);
+
+    let mut metadata = if let Some(ref yaml_value) = yaml {
+        extract_metadata_from_yaml(yaml_value)
+    } else {
+        Metadata::default()
+    };
+
+    if metadata.title.is_none()
+        && let Some(title) = extract_title_from_content(&remaining_content)
+    {
+        metadata.title = Some(title);
+    }
+
+    let text_notebook = super::myst::parse_myst_text_notebook(&text, &mut budget)?;
+    #[cfg(feature = "notebook")]
+    if let Some(notebook) = text_notebook {
+        let mut doc = super::jupyter::JupyterExtractor::render_text_notebook(notebook, mime_type, config, &mut budget)?;
+        let notebook_additional = std::mem::take(&mut doc.metadata.additional);
+        doc.metadata = metadata;
+        doc.metadata.additional.extend(notebook_additional);
+        doc.processing_warnings.extend(frontmatter_warning);
+        if decoded_lossily {
+            crate::core::diagnostics::push_lossy_decode_warning(
+                &mut doc.processing_warnings,
+                MARKDOWN_WARNING_SOURCE,
+                "Markdown source",
+            );
+        }
+        return Ok(doc);
+    }
+
+    let preprocessed_content = if super::myst::might_contain_myst_syntax(&remaining_content) {
+        Some(super::myst::preprocess_myst(&remaining_content, &mut budget)?)
+    } else {
+        None
+    };
+    let parser_content = preprocessed_content.as_deref().unwrap_or(&remaining_content);
+    let events = super::markdown_utils::markdown_events(parser_content);
+
+    // Images (including data-URI decoding) are handled in-line inside
+    // `build_internal_document`, which pushes a correctly-indexed image element for each
+    // one, so no separate extraction/push pass is needed here.
+    let mut doc = MarkdownExtractor::build_internal_document(&events, &None);
+    doc.metadata = metadata;
+    #[cfg(not(feature = "notebook"))]
+    if let Some(notebook) = text_notebook {
+        let cell_metadata = notebook.cell_metadata();
+        for (key, value) in notebook.metadata {
+            doc.metadata.additional.insert(Cow::Owned(key), value);
+        }
+        doc.metadata.additional.insert(Cow::Borrowed("cells"), cell_metadata);
+    }
+    doc.mime_type = mime_type.to_string();
+    doc.processing_warnings.extend(frontmatter_warning);
+    if decoded_lossily {
+        crate::core::diagnostics::push_lossy_decode_warning(
+            &mut doc.processing_warnings,
+            MARKDOWN_WARNING_SOURCE,
+            "Markdown source",
+        );
+    }
+
+    tracing::debug!(
+        element_count = doc.elements.len(),
+        format = "markdown",
+        "extraction complete"
+    );
+    Ok(doc)
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl InternalDocumentExtractor for MarkdownExtractor {
@@ -901,68 +1098,16 @@ impl InternalDocumentExtractor for MarkdownExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        tracing::debug!(format = "markdown", size_bytes = content.len(), "extraction starting");
-        let mut budget = SecurityBudget::from_config(config);
-        budget.account_text(content.len())?;
-        let text = String::from_utf8_lossy(content).into_owned();
+        crate::core::io::extract_bytes_offloaded(content, mime_type, config, extract_markdown_sync).await
+    }
 
-        let (yaml, remaining_content, frontmatter_warning) = extract_frontmatter_with_warning(&text);
-
-        let mut metadata = if let Some(ref yaml_value) = yaml {
-            extract_metadata_from_yaml(yaml_value)
-        } else {
-            Metadata::default()
-        };
-
-        if metadata.title.is_none()
-            && let Some(title) = extract_title_from_content(&remaining_content)
-        {
-            metadata.title = Some(title);
-        }
-
-        let text_notebook = super::myst::parse_myst_text_notebook(&text, &mut budget)?;
-        #[cfg(feature = "notebook")]
-        if let Some(notebook) = text_notebook {
-            let mut doc =
-                super::jupyter::JupyterExtractor::render_text_notebook(notebook, mime_type, config, &mut budget)?;
-            let notebook_additional = std::mem::take(&mut doc.metadata.additional);
-            doc.metadata = metadata;
-            doc.metadata.additional.extend(notebook_additional);
-            doc.processing_warnings.extend(frontmatter_warning);
-            return Ok(doc);
-        }
-
-        let preprocessed_content = if super::myst::might_contain_myst_syntax(&remaining_content) {
-            Some(super::myst::preprocess_myst(&remaining_content, &mut budget)?)
-        } else {
-            None
-        };
-        let parser_content = preprocessed_content.as_deref().unwrap_or(&remaining_content);
-        let parser = Parser::new_ext(parser_content, markdown_options());
-        let events: Vec<Event> = parser.collect();
-
-        // Images (including data-URI decoding) are handled in-line inside
-        // `build_internal_document`, which pushes a correctly-indexed image element for each
-        // one, so no separate extraction/push pass is needed here.
-        let mut doc = Self::build_internal_document(&events, &yaml);
-        doc.metadata = metadata;
-        #[cfg(not(feature = "notebook"))]
-        if let Some(notebook) = text_notebook {
-            let cell_metadata = notebook.cell_metadata();
-            for (key, value) in notebook.metadata {
-                doc.metadata.additional.insert(Cow::Owned(key), value);
-            }
-            doc.metadata.additional.insert(Cow::Borrowed("cells"), cell_metadata);
-        }
-        doc.mime_type = mime_type.to_string();
-        doc.processing_warnings.extend(frontmatter_warning);
-
-        tracing::debug!(
-            element_count = doc.elements.len(),
-            format = "markdown",
-            "extraction complete"
-        );
-        Ok(doc)
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_shared_offloaded(content, mime_type, config, extract_markdown_sync).await
     }
 
     async fn extract_path(
@@ -1003,7 +1148,8 @@ impl InternalDocumentExtractor for MarkdownExtractor {
 mod tests {
     use super::super::frontmatter_utils::{cells_to_markdown, extract_frontmatter, extract_metadata_from_yaml};
     use super::*;
-    use serde_yaml_ng::Value as YamlValue;
+    use crate::types::internal::ElementKind;
+    use yaml_serde::Value as YamlValue;
 
     #[test]
     fn test_can_extract_markdown_mime_types() {
@@ -1019,6 +1165,64 @@ mod tests {
         assert!(mime_types.contains(&"text/x-pandoc"));
         assert!(mime_types.contains(&"text/x-quarto"));
         assert!(mime_types.contains(&"text/x-r-markdown"));
+    }
+
+    /// For each footnote reference, the kind and text of the element it follows.
+    fn blocks_cited_by_footnote_refs(doc: &InternalDocument) -> Vec<(String, ElementKind, String)> {
+        let mut cited = Vec::new();
+        let mut last: Option<(ElementKind, String)> = None;
+        for element in &doc.elements {
+            if element.kind == ElementKind::FootnoteRef {
+                let (kind, text) = last.clone().expect("a reference follows a block");
+                cited.push((element.text.clone(), kind, text));
+            } else {
+                last = Some((element.kind, element.text.clone()));
+            }
+        }
+        cited
+    }
+
+    #[cfg(feature = "quality")]
+    #[tokio::test]
+    async fn should_read_a_cp949_markdown_file_in_its_encoding() {
+        let source = "# 건강검진 안내\n\n국민건강보험공단은 올해 건강검진 대상자에게 안내문을 보냈다. \
+검진은 가까운 지정 병원에서 받을 수 있으며, 비용은 공단이 부담한다.\n";
+        let (content, _, _) = encoding_rs::EUC_KR.encode(source);
+        let doc = MarkdownExtractor::new()
+            .extract_content(&content, "text/markdown", &ExtractionConfig::default())
+            .await
+            .expect("extraction should succeed");
+
+        assert_eq!(doc.metadata.title.as_deref(), Some("건강검진 안내"));
+    }
+
+    #[tokio::test]
+    async fn test_footnote_ref_follows_its_own_block_when_a_nested_block_closes_first() {
+        // A list item and a definition push their text when they close, after the heading,
+        // table and blockquote nested in them. Their references still follow them.
+        let content = b"- parent[^a]\n\n  # Nested heading\n\n  | x | y |\n  |---|---|\n  | 1 | 2 |\n\n  > quoted\n\n- second[^b]\n\nTerm\n: definition[^c]\n\n    # Definition heading\n\n[^a]: Note a.\n[^b]: Note b.\n[^c]: Note c.\n";
+        let doc = MarkdownExtractor::new()
+            .extract_content(content, "text/markdown", &ExtractionConfig::default())
+            .await
+            .expect("extraction should succeed");
+
+        let cited = blocks_cited_by_footnote_refs(&doc);
+        assert_eq!(cited.len(), 3, "{cited:?}");
+        let (ref name, kind, ref text) = cited[0];
+        assert!(
+            name == "a" && matches!(kind, ElementKind::ListItem { .. }) && text.starts_with("parent"),
+            "{cited:?}"
+        );
+        let (ref name, kind, ref text) = cited[1];
+        assert!(
+            name == "b" && matches!(kind, ElementKind::ListItem { .. }) && text == "second",
+            "{cited:?}"
+        );
+        let (ref name, kind, ref text) = cited[2];
+        assert!(
+            name == "c" && kind == ElementKind::DefinitionDescription && text == "definition",
+            "{cited:?}"
+        );
     }
 
     /// Render a document through the same path the extractor's callers use.
@@ -1109,7 +1313,38 @@ mod tests {
         let table = &result.tables[0];
         assert!(!table.cells.is_empty());
         assert_eq!(table.cells[0].len(), 2);
-        assert!(!table.markdown.is_empty());
+        assert!(!crate::table_to_markdown(table).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gfm_delimiter_row_declares_the_header_row() {
+        let content = b"| Name | Ort |\n| --- | --- |\n| Anna | Bonn |\n";
+
+        let result = MarkdownExtractor::new()
+            .extract_content(content, "text/markdown", &ExtractionConfig::default())
+            .await
+            .expect("Should extract markdown with a table");
+        let result =
+            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
+
+        assert_eq!(
+            result.tables[0].columns,
+            Some(vec!["Name".to_string(), "Ort".to_string()])
+        );
+        let grid = result
+            .document
+            .expect("document structure")
+            .nodes
+            .into_iter()
+            .find_map(|node| match node.content {
+                crate::types::NodeContent::Table { grid } => Some(grid),
+                _ => None,
+            })
+            .expect("table node");
+        assert_eq!(
+            grid.cells.iter().map(|cell| cell.is_header).collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
     }
 
     #[test]
@@ -1261,7 +1496,7 @@ nested:
     email: "test@example.com"
 "#;
 
-        let yaml: YamlValue = serde_yaml_ng::from_str(yaml_str).expect("Valid YAML");
+        let yaml: YamlValue = yaml_serde::from_str(yaml_str).expect("Valid YAML");
         let metadata = extract_metadata_from_yaml(&yaml);
 
         assert_eq!(metadata.created_at, Some("2024-01-15".to_string()));
@@ -1493,6 +1728,157 @@ nested:
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn should_preserve_annotations_after_list_item_paragraph_breaks() {
+        let doc = MarkdownExtractor::new()
+            .extract_content(
+                "- **café first**\n\n  *second paragraph*\n".as_bytes(),
+                "text/markdown",
+                &ExtractionConfig::default(),
+            )
+            .await
+            .expect("extraction should succeed");
+        let items: Vec<_> = doc
+            .elements
+            .iter()
+            .filter(|element| matches!(element.kind, ElementKind::ListItem { .. }))
+            .collect();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "café first\n\nsecond paragraph");
+        let spans: Vec<_> = items[0]
+            .annotations
+            .iter()
+            .map(|annotation| &items[0].text[annotation.start as usize..annotation.end as usize])
+            .collect();
+        assert_eq!(spans, ["café first", "second paragraph"]);
+    }
+
+    fn block_sequence(doc: &crate::types::internal::InternalDocument) -> Vec<String> {
+        use crate::types::internal::ElementKind;
+        doc.elements
+            .iter()
+            .filter_map(|e| match e.kind {
+                ElementKind::ListItem { .. } => Some(format!("item {}", e.text)),
+                ElementKind::Paragraph => Some(format!("paragraph {}", e.text)),
+                ElementKind::Code => Some(format!("code {}", e.text)),
+                ElementKind::Heading { .. } => Some(format!("heading {}", e.text)),
+                ElementKind::Formula => Some(format!("formula {}", e.text)),
+                ElementKind::Table { .. } => Some("table".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A code block, table, heading or display formula inside a list item is pushed when it
+    /// starts or ends, while the item's own text waits for `End(Item)`. The block used to land
+    /// before the text of the item that holds it. ~keep
+    #[tokio::test]
+    async fn test_list_item_text_precedes_the_blocks_inside_it() {
+        let cases: [(&[u8], &[&str]); 5] = [
+            (
+                b"1. Install:\n\n   ```\n   pip install x\n   ```\n2. Run it\n",
+                &["item Install:", "code pip install x", "item Run it"],
+            ),
+            (
+                b"- item\n\n      indented code\n- next\n",
+                &["item item", "code indented code", "item next"],
+            ),
+            (
+                b"- item\n\n  | a | b |\n  |---|---|\n  | one | two |\n- next\n",
+                &["item item", "table", "item next"],
+            ),
+            (
+                b"- Steps\n\n  # Heading in item\n- next\n",
+                &["item Steps", "heading Heading in item", "item next"],
+            ),
+            (
+                b"- Formula:\n\n  $$x^2$$\n- next\n",
+                &["item Formula:", "formula x^2", "item next"],
+            ),
+        ];
+        let extractor = MarkdownExtractor::new();
+        for (md, expected) in cases {
+            let doc = extractor
+                .extract_content(md, "text/markdown", &ExtractionConfig::default())
+                .await
+                .expect("extraction should succeed");
+            assert_eq!(
+                block_sequence(&doc),
+                expected,
+                "{:?}: the item's text must come before its blocks",
+                String::from_utf8_lossy(md)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn should_keep_text_after_a_table_in_the_same_list_item_gh3576() {
+        let md = b"1. Intro\n\n   | a |\n   |---|\n   | 1 |\n\n   Explanation.\n2. Next\n";
+        let doc = MarkdownExtractor::new()
+            .extract_content(md, "text/markdown", &ExtractionConfig::default())
+            .await
+            .expect("extraction should succeed");
+        let markdown = crate::rendering::render_markdown(&doc);
+        assert_eq!(
+            markdown,
+            "1. Intro\n   \n   | a |\n   | --- |\n   | 1 |\n   \n   Explanation.\n\n2. Next\n"
+        );
+        let mut options = comrak::Options::default();
+        options.extension.table = true;
+        let arena = comrak::Arena::new();
+        let root = comrak::parse_document(&arena, &markdown, &options);
+        let items = root
+            .descendants()
+            .filter(|node| matches!(node.data.borrow().value, comrak::nodes::NodeValue::Item(..)))
+            .count();
+        assert_eq!(items, 2, "the rendered list must read back as two items");
+    }
+
+    #[tokio::test]
+    async fn should_keep_text_after_a_block_in_the_same_list_item_gh3576() {
+        let cases: [(&[u8], &[&str]); 4] = [
+            (
+                b"1. | a |\n   |---|\n   | 1 |\n\n   Explanation.\n2. Next\n",
+                &["table", "paragraph Explanation.", "item Next"],
+            ),
+            (
+                b"- Install:\n\n  ```\n  pip install x\n  ```\n\n  Then run it.\n- next\n",
+                &[
+                    "item Install:",
+                    "code pip install x",
+                    "paragraph Then run it.",
+                    "item next",
+                ],
+            ),
+            (
+                b"- Formula:\n\n  $$x^2$$\n\n  where x is real.\n- next\n",
+                &[
+                    "item Formula:",
+                    "formula x^2",
+                    "paragraph where x is real.",
+                    "item next",
+                ],
+            ),
+            (
+                b"- Steps\n\n  # Heading in item\n\n  More text.\n- next\n",
+                &[
+                    "item Steps",
+                    "heading Heading in item",
+                    "paragraph More text.",
+                    "item next",
+                ],
+            ),
+        ];
+        for (md, expected) in cases {
+            let doc = MarkdownExtractor::new()
+                .extract_content(md, "text/markdown", &ExtractionConfig::default())
+                .await
+                .expect("extraction should succeed");
+            assert_eq!(block_sequence(&doc), expected, "{:?}", String::from_utf8_lossy(md));
+        }
     }
 
     /// Regression test for GH#1459: a nested list used to silently lose every ancestor
@@ -1778,5 +2164,35 @@ nested:
             text.contains('\u{2013}') || text.contains('\u{2014}'),
             "-- becomes en/em dash: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn should_keep_markdown_text_and_warn_when_one_stray_byte_is_not_utf8() {
+        use crate::plugins::InternalDocumentExtractor as _;
+        let mut content = "# 건강검진 안내\n\n".as_bytes().to_vec();
+        content.push(0xFF);
+        content.push(b'\n');
+
+        let doc = MarkdownExtractor::new()
+            .extract_content(
+                &content,
+                "text/markdown",
+                &crate::core::config::ExtractionConfig::default(),
+            )
+            .await
+            .expect("extraction should succeed");
+
+        assert!(
+            doc.elements.iter().any(|e| e.text == "건강검진 안내"),
+            "valid multi-byte text must not turn into mojibake: {:?}",
+            doc.elements
+        );
+        let warnings: Vec<_> = doc
+            .processing_warnings
+            .iter()
+            .filter(|w| w.source == "markdown")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("not valid UTF-8"), "{warnings:?}");
     }
 }

@@ -16,11 +16,10 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
-use std::sync::{Arc, LazyLock, RwLock};
-
-use ahash::AHashMap;
+use std::sync::{Arc, LazyLock};
 
 use crate::XbergError;
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
 
 /// Default model used by [`count_tokens`] when no model is specified.
 ///
@@ -92,8 +91,8 @@ fn cache_key(source: &TokenizerSource<'_>) -> String {
 ///
 /// Keyed by the string produced by [`cache_key`].  Once a tokenizer is parsed
 /// it is stored here to avoid re-parsing on subsequent calls.
-static TOKENIZER_CACHE: LazyLock<RwLock<AHashMap<String, Arc<tokenizers::Tokenizer>>>> =
-    LazyLock::new(|| RwLock::new(AHashMap::new()));
+static TOKENIZER_CACHE: LazyLock<EngineCache<String, tokenizers::Tokenizer>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Load a tokenizer from `source` without consulting the cache.
 fn load_tokenizer(source: &TokenizerSource<'_>) -> crate::Result<tokenizers::Tokenizer> {
@@ -141,8 +140,8 @@ fn load_tokenizer(source: &TokenizerSource<'_>) -> crate::Result<tokenizers::Tok
 
 /// Get a cached tokenizer, or load and cache it on the first call.
 ///
-/// Uses a two-phase locking strategy (read lock first, write lock on miss)
-/// following the same pattern as the embeddings model cache in `embeddings.rs`.
+/// Only callers of the same tokenizer wait on its load (including a Hugging Face
+/// download); loads and lookups of other tokenizers proceed.
 ///
 /// # Arguments
 ///
@@ -154,29 +153,23 @@ fn load_tokenizer(source: &TokenizerSource<'_>) -> crate::Result<tokenizers::Tok
 pub(crate) fn get_or_init_tokenizer_from_source(
     source: &TokenizerSource<'_>,
 ) -> crate::Result<Arc<tokenizers::Tokenizer>> {
-    let key = cache_key(source);
+    get_or_load_tokenizer(&TOKENIZER_CACHE, cache_key(source), || load_tokenizer(source))
+}
 
-    {
-        let cache = TOKENIZER_CACHE
-            .read()
-            .map_err(|e| XbergError::Other(format!("Tokenizer cache read lock poisoned: {e}")))?;
-        if let Some(tok) = cache.get(&key) {
-            return Ok(Arc::clone(tok));
-        }
-    }
-
-    let mut cache = TOKENIZER_CACHE
-        .write()
-        .map_err(|e| XbergError::Other(format!("Tokenizer cache write lock poisoned: {e}")))?;
-
-    if let Some(tok) = cache.get(&key) {
-        return Ok(Arc::clone(tok));
-    }
-
-    let tokenizer = load_tokenizer(source)?;
-    let arc = Arc::new(tokenizer);
-    cache.insert(key, Arc::clone(&arc));
-    Ok(arc)
+fn get_or_load_tokenizer(
+    cache: &EngineCache<String, tokenizers::Tokenizer>,
+    key: String,
+    load: impl FnOnce() -> crate::Result<tokenizers::Tokenizer>,
+) -> crate::Result<Arc<tokenizers::Tokenizer>> {
+    cache.get_or_try_init(key, || {
+        let mut tokenizer = load()?;
+        // Embedded truncation parameters would cap `encode` at the model's max length, so counts
+        // and chunk sizes must be taken from the untruncated encoding.
+        tokenizer
+            .with_truncation(None)
+            .map_err(|e| XbergError::validation(format!("Failed to disable tokenizer truncation: {e}")))?;
+        Ok(tokenizer)
+    })
 }
 
 /// Backwards-compatible helper: get a tokenizer by HuggingFace model ID.
@@ -310,9 +303,88 @@ fn whitespace_token_estimate(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
+/// Registers `tokenizer` under the cache key `model` resolves to, so offline tests can drive
+/// the `ChunkSizing::Tokenizer { model }` path without network access.
+#[cfg(test)]
+pub(crate) fn seed_pretrained_for_test(model: &str, tokenizer: Arc<tokenizers::Tokenizer>) {
+    TOKENIZER_CACHE.insert(cache_key(&TokenizerSource::Pretrained(model)), tokenizer);
+}
+
+/// Bound the resident engines of this module's cache, or lift the bound with `None`.
+pub(crate) fn set_resident_limit(max_resident: Option<std::num::NonZeroUsize>) {
+    TOKENIZER_CACHE.set_limit(max_resident);
+}
+
+#[cfg(test)]
+pub(crate) fn resident_limit() -> std::num::NonZeroUsize {
+    TOKENIZER_CACHE.limit()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BERT: &[u8] = include_bytes!("testdata/bert-base-uncased.tokenizer.json");
+
+    fn bert() -> tokenizers::Tokenizer {
+        tokenizers::Tokenizer::from_bytes(BERT).expect("bundled tokenizer parses")
+    }
+
+    #[test]
+    fn a_slow_tokenizer_load_does_not_block_another_tokenizer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = Arc::new(EngineCache::<String, tokenizers::Tokenizer>::unbounded());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let slow = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                get_or_load_tokenizer(&cache, "slow".to_string(), || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(bert())
+                })
+                .unwrap()
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("slow load started");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let fast = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let tokenizer = get_or_load_tokenizer(&cache, "fast".to_string(), || Ok(bert())).unwrap();
+                done_tx.send(()).unwrap();
+                tokenizer
+            })
+        };
+        let finished_while_slow_loads = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        release_tx.send(()).unwrap();
+        slow.join().unwrap();
+        fast.join().unwrap();
+        assert!(
+            finished_while_slow_loads,
+            "a load of another tokenizer waited on the slow one"
+        );
+    }
+
+    #[test]
+    fn a_cached_tokenizer_has_truncation_disabled() {
+        let cache = EngineCache::<String, tokenizers::Tokenizer>::unbounded();
+        let mut truncating = bert();
+        truncating
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: 4,
+                ..Default::default()
+            }))
+            .unwrap();
+        let tokenizer = get_or_load_tokenizer(&cache, "k".to_string(), || Ok(truncating)).unwrap();
+        assert!(tokenizer.get_truncation().is_none());
+    }
 
     #[test]
     fn test_cache_returns_same_instance() {
@@ -385,6 +457,22 @@ mod tests {
             "expected a non-trivial vocabulary, got {}",
             tok.get_vocab_size(true)
         );
+    }
+
+    /// A tokenizer.json that embeds truncation parameters must still count the whole text.
+    #[test]
+    fn test_embedded_truncation_does_not_cap_the_count() {
+        let mut json: serde_json::Value = serde_json::from_slice(BERT_TOKENIZER_BYTES).unwrap();
+        json["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 4,
+            "strategy": "LongestFirst",
+            "stride": 0,
+        });
+        let bytes = serde_json::to_vec(&json).unwrap();
+
+        let truncated = try_count_tokens("hello world and many more words here", TokenizerSource::Bytes(&bytes));
+        assert_eq!(truncated.unwrap(), 7);
     }
 
     /// Verify `try_count_tokens` with `Bytes` source returns a deterministic count.

@@ -121,6 +121,108 @@ setup_all_library_paths
 
 - `run-lint.sh` - Run all linting and validation checks via Task
 
+### Corpus word check (`corpus-baseline.py`)
+
+The nightly workflow `ci-corpus-baseline.yaml` reads every test document and compares its words with the reference.
+The `report` command of `corpus-baseline.py` files the losses as issues. Keep the format below when you change the
+reporter. The tests in `test_corpus_report_flow.py` check it.
+
+#### Which runs report
+
+- A `schedule` run on main reports.
+- A `workflow_dispatch` run on main reports when it does not rebaseline. It is a complete run, so it reconciles, files,
+  updates the bodies and closes like the nightly run. Use `gh workflow run ci-corpus-baseline.yaml --ref main` to start one.
+- A `workflow_dispatch` run with `rebaseline` compares nothing and files nothing.
+- A `push` run on main only adds new issues. Only a complete run changes or closes an issue.
+- A manual run and the nightly run of one day use the same summary issue for that night.
+
+#### Issue body
+
+The reporter writes the body again, in place, each time the group changes. The body always shows the current state:
+
+1. One summary line: the number of documents, the format, the first bad commit with its date, the real words lost
+   (with the number of numbers among them), the noise tokens lost, and the trend of the last change.
+   If no document of the group lost a real word, the title and the summary line say "lose only OCR noise" and
+   the line counts the noise tokens only.
+2. A table of the 10 worst documents: document, real words lost, noise lost, and at most 5 example words.
+   The table counts the other documents in a last row. A group of one document shows its full path; a larger group
+   shortens a long path in the middle. If a document lost the same words as a document above it, the example cell
+   ends with "(same as <path>)". The two rows stay separate.
+3. The full word lists in a collapsed `<details>` block, one line for each document.
+4. The steps to reproduce, with the document that lost the most real words, the last commit without the losses, the
+   commits between the two, and the run.
+
+The state of the group is in a hidden marker at the end of the body. The reporter reads it on the next run.
+
+#### Change comment
+
+A comment is one short note, never a list of words. It names the commit and the day, the documents that recovered,
+the documents that got worse or lost fewer words (at most 10 names for each group), and the size of the group now:
+
+> At a1431fc (17 Dec): 3 documents read all their words again: 10075815, 138102346 and nougat_047. None got worse.
+> Now 28 documents, 312 real words.
+
+The note says "1 document reads all its words again" for one document and "N documents read all their words again" for more.
+
+A run that changes nothing writes no comment. A group filed in an older form is rewritten once into this form,
+with no comment unless a document recovered.
+
+#### Real words and noise
+
+A lost token is a real word or noise, counted apart (`is_noise`). The rule needs no word list for any script but
+Latin, so a lost page in any language files:
+
+- A number is real, of any length. The summary line shows how many of the real words are numbers, as `(N numbers)`.
+- A token with a letter beside a digit is real: a part number (`PN1042`), unit (`H2O`, `mp3`) or identifier. A mixed-case
+  name (`GitHub`, `PostgreSQL`) is real too; case changes do not prove noise.
+- A run of Chinese, Japanese (with the prolonged sound mark), Thai, Lao, Khmer, Myanmar or Tibetan text is real at any
+  length, but only a run that holds at least one letter of the script: a detached combining mark (a lone Thai tone mark)
+  is noise. The tokenizer keeps the combining marks of Thai, Indic, Arabic and Hebrew text inside the token.
+- Any other token is noise when it holds an underscore or no letter or digit, repeats a character three times in a row,
+  or is a single Latin letter (a single letter of another script is a word).
+- A Latin token of 2 or 3 letters is also noise unless `zipf_frequency(token.lower(), language) >= 4.0` for one of
+  `en`, `de`, `fr`, `es`, `it`, `pt` and `nl`. Every longer Latin token, and every token of another script, is real.
+
+The package is pinned in `scripts/ci/corpus-baseline/python-requirements.txt`. On a workstation, run
+`python3 -m pip install -r scripts/ci/corpus-baseline/python-requirements.txt` before `corpus-baseline.py run`. The test
+job and the check job of the workflow install it. The tests that run in one process replace the lists with a small
+stand-in, so they need no package.
+
+A noise token is still counted and listed. The example words in the table are the most lost words of a document: words of 4 or more letters first, then shorter
+words, then numbers. `findings.json` keeps both counts for each document.
+
+#### Which losses reach an issue
+
+A document that lost words is filed, or kept in a group, only when it lost at least 1 counted token (`counted_weight`,
+`MIN_COUNTED_LOSS`). A lost token counts for each occurrence: a word lost 40 times is 40 counted tokens. A real token
+counts 1; a run of an unsegmented script counts `max(1, length // 4)` per occurrence, so even a short run counts 1.
+Noise never counts, so a document that lost only `Pe`, `ee`, `rrr` or `w_N` opens and grows no issue, though
+`findings.json` keeps them.
+
+A document that went through OCR (`ocr` in the manifest of the reference or of the run) also gets credit for the counted
+tokens it gained: OCR cuts and joins the same text differently from one build to the next (`Commer` against
+`Commercial`), so a gained token offsets a lost one only when it plausibly is the same word, pair by pair (a maximum matching, so each token is used once). Two tokens match when
+one is a prefix or suffix of the other and the shorter holds at least 3 letters, or when they are at most two edits
+apart and the shorter holds at least 4 letters (combining marks are not letters). Each pair is credited for at most the
+occurrences both sides hold, so one gained occurrence does not cancel a word the document lost many times (losing
+`invoice` 200 times against one `invoices` still files). These limits mean a shorter OCR loss (for example `Rate` read as
+`Ratify`) gets no credit and can still file. The matching does a bounded amount of work (`MAX_MATCH_WORK` comparisons and edges); past that bound, or if it fails, the document gets no credit and its loss files, so the shard is never lost to it. Other documents get no credit.
+
+A document that falls under the filter still fails the check, so an open issue that holds it keeps it and does not call
+it recovered; a group whose documents all fall under the filter stays open and makes no recovered claim. A document that does not read, times out or is removed is filed as before. The check itself fails on every
+lost word. The tokenizer keeps combining marks inside tokens, so a reference from before this change differs for Thai,
+Indic, Arabic and Hebrew documents.
+
+Rebaselining replaces the reference. The next complete report closes every open group tied to the old reference as
+`not_planned` (the keep-open behaviour above holds only while the reference is unchanged), and the new reference may
+already include the losses of those groups. Record the unresolved regression details of open issues before rebaselining.
+A reference records the tokenizer that built it (`# tokenizer N` in `manifest.tsv`, `TOKENIZER_VERSION` in the script).
+`run` refuses a reference with another number, or with none, and fails with a message to rebaseline, so a changed
+tokenizer, a rollback included, never reports its token differences as lost words. A reference written before the line
+existed is refused too: there is no safe migration, because the old tokens cannot be told from the new ones. The first
+run after this change fails until one manual run with `rebaseline` replaces the reference. Raise `TOKENIZER_VERSION`
+whenever a change alters what a token is.
+
 ## Features
 
 ### Error Handling

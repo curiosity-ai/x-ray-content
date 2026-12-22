@@ -18,7 +18,7 @@ cloud call, no data leaves your n8n instance.
 
 - Self-hosted n8n (native N-API addons are not available on n8n Cloud, so this node is
   self-hosted only).
-- Node.js 20.15+ on Linux (x64/arm64, glibc or musl), macOS (arm64), or Windows (x64/arm64) — the
+- Node.js 22+ on Linux (x64/arm64, glibc or musl), macOS (arm64), or Windows (x64/arm64) — the
   platforms for which `@xberg-io/xberg` ships prebuilt binaries.
 
 ## Installation
@@ -91,7 +91,7 @@ format-appropriate MIME type and extension.
 
 ## Supported formats
 
-Xberg extracts from 107 formats including PDF, DOCX, PPTX, XLSX, HTML, EPUB, images, and more. See
+Xberg extracts from 116 formats including PDF, DOCX, PPTX, XLSX, HTML, EPUB, images, and more. See
 the [Xberg documentation](https://docs.xberg.io) for the full list.
 
 ## Compatibility
@@ -100,8 +100,8 @@ Tested against n8n's `n8n-workflow` 2.x node API (`n8nNodesApiVersion` 1).
 
 ## Part of Xberg.io
 
-- [Xberg](https://github.com/xberg-io/xberg) — document intelligence: text, tables, metadata from 107 formats with optional OCR.
-- [Xberg Enterprise](https://github.com/xberg-io/xberg-enterprise) — managed extraction API with SDKs, dashboards, and observability.
+- [Xberg](https://github.com/xberg-io/xberg) — document intelligence: text, tables, metadata from 116 formats with optional OCR.
+- [Xberg Enterprise](https://pro.xberg.io) — managed extraction API with SDKs, dashboards, and observability.
 
 ## License
 

@@ -13,7 +13,8 @@ use crate::error::Result;
 pub struct DctDecoder;
 
 impl StreamDecoder for DctDecoder {
-    fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
+    fn decode(&self, input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
+        super::check_output_cap(self.name(), input.len(), max_output_bytes)?;
         Ok(input.to_vec())
     }
 
@@ -30,7 +31,7 @@ mod tests {
     fn test_dct_decode_passthrough() {
         let decoder = DctDecoder;
         let jpeg_data = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
-        let output = decoder.decode(jpeg_data).unwrap();
+        let output = decoder.decode(jpeg_data, 0).unwrap();
         assert_eq!(output, jpeg_data);
     }
 
@@ -38,7 +39,7 @@ mod tests {
     fn test_dct_decode_empty() {
         let decoder = DctDecoder;
         let input = b"";
-        let output = decoder.decode(input).unwrap();
+        let output = decoder.decode(input, 0).unwrap();
         assert_eq!(output, b"");
     }
 

@@ -11,6 +11,13 @@
 
 use super::*;
 
+// Baselines this thread compared against a bare page-number candidate's line, so a test can prove the
+// isolation check searches a window instead of scanning every baseline. ~keep
+#[cfg(test)]
+thread_local! {
+    pub(super) static PAGE_NUMBER_BASELINES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PdfDocument {
     /// Heuristic: does this page have two or more vertical text columns?
     ///
@@ -256,12 +263,10 @@ impl PdfDocument {
         // gutter is invisible under titles/abstracts/footers, so they must not
         // count toward straddle density. ~keep
         let band_w = 0.6 * content_w;
-        let cols: Vec<(f32, f32)> = body
-            .iter()
-            .filter(|s| s.bbox.width <= band_w)
-            .map(|s| (s.bbox.x, s.bbox.x + s.bbox.width))
+        let col_idx: Vec<usize> = (0..spans.len())
+            .filter(|&i| finite(&spans[i]) && spans[i].bbox.width <= band_w)
             .collect();
-        if cols.len() < 12 {
+        if col_idx.len() < 12 {
             return None;
         }
         // Scan the central band; "empty" tolerates ~1 % stray straddlers (a rare
@@ -269,8 +274,8 @@ impl PdfDocument {
         let lo = cmin + 0.30 * content_w;
         let hi = cmin + 0.70 * content_w;
         let step = (content_w / 400.0).clamp(0.5, 3.0);
-        let empty_max = (0.01 * cols.len() as f32).ceil() as usize;
-        let straddle_at = |x: f32| -> usize { cols.iter().filter(|(l, r)| *l + 2.0 < x && *r - 2.0 > x).count() };
+        let empty_max = (0.01 * col_idx.len() as f32).ceil() as usize;
+        let straddle_at = Self::straddle_counter(spans, &col_idx);
         // Find ALL near-empty corridors and the widest one; require EXACTLY ONE
         // (a 3-column grid has two, and must stay row-aware). ~keep
         let (mut corridors, mut best_w, mut best_mid) = (0usize, 0.0f32, f32::NAN);
@@ -306,16 +311,31 @@ impl PdfDocument {
         }
         // Balanced columns: each side carries a real share of the column spans
         // (rejects a single column beside a sparse margin rail). ~keep
-        let (mut left, mut right) = (0usize, 0usize);
-        for (l, r) in &cols {
-            if (l + r) * 0.5 < best_mid {
-                left += 1;
+        let (mut left_idx, mut right_idx): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for &i in &col_idx {
+            let s = &spans[i];
+            if s.bbox.x + s.bbox.width * 0.5 < best_mid {
+                left_idx.push(i);
             } else {
-                right += 1;
+                right_idx.push(i);
             }
         }
-        let n = left + right;
-        if n == 0 || (left * 4 < n) || (right * 4 < n) {
+        let n = left_idx.len() + right_idx.len();
+        if n == 0 || (left_idx.len() * 4 < n) || (right_idx.len() * 4 < n) {
+            return None;
+        }
+        // Class gate, mirroring `classifier_column_gutter`'s (load-bearing there
+        // too): a tight, balanced corridor is not by itself proof of a two-column
+        // PROSE body -- a label:value form (narrow label column, wide value
+        // column) reads exactly the same corridor shape. Reject when either side
+        // classifies as Table/Form; this probe has no reference-list/short-line
+        // carve-out to preserve, so unlike `prose_two_column_gutter` there is no
+        // balance-test fallback here. ~keep
+        use crate::layout::RegionClass;
+        let is_table_or_form = |c| matches!(c, RegionClass::Table | RegionClass::Form);
+        if is_table_or_form(crate::layout::classify_region(spans, &left_idx))
+            || is_table_or_form(crate::layout::classify_region(spans, &right_idx))
+        {
             return None;
         }
         Some(best_mid)
@@ -751,12 +771,7 @@ impl PdfDocument {
         let step = (content_w / 400.0).clamp(0.5, 3.0);
         // "Empty" tolerates a few stray straddlers (noise / a rare long token). ~keep
         let empty_max = (0.01 * col_idx.len() as f32).ceil() as usize;
-        let straddle_at = |x: f32| -> usize {
-            col_idx
-                .iter()
-                .filter(|&&i| spans[i].bbox.x + 2.0 < x && spans[i].bbox.x + spans[i].bbox.width - 2.0 > x)
-                .count()
-        };
+        let straddle_at = Self::straddle_counter(spans, &col_idx);
         let (mut best_lo, mut best_hi) = (f32::NAN, f32::NAN);
         let (mut run_start, mut in_run, mut best_w) = (lo, false, 0.0f32);
         let mut x = lo;
@@ -951,6 +966,86 @@ impl PdfDocument {
         *spans = out;
     }
 
+    /// Does the content outside the detected tables start at exactly TWO column
+    /// positions, the shape of a two-column body?
+    ///
+    /// `multicol_signal_is_tabular` cannot answer this: it reduces each Y band to
+    /// its MINIMUM left edge, and a band crosses the whole page, so on a balanced
+    /// two-column page the right column is recorded only where the left is empty
+    /// and the body measures as one dominant left edge. Walk each band left to
+    /// right instead and open a column start wherever the gap since the last ink
+    /// exceeds a column gutter (a horizontal show string is one unbroken interval
+    /// on the X axis, ISO 32000-1:2008 §9.4.4), then count the significant starts:
+    /// a two-column body has exactly two, an unruled numeric grid one per cell
+    /// column, an N-up spread one per page.
+    pub(super) fn two_column_starts_outside_tables(
+        spans: &[crate::layout::TextSpan],
+        tables: &[crate::structure::table_extractor::Table],
+    ) -> bool {
+        let in_table = |s: &crate::layout::TextSpan| -> bool {
+            let cx = s.bbox.x + s.bbox.width * 0.5;
+            let cy = s.bbox.y + s.bbox.height * 0.5;
+            tables.iter().any(|t| {
+                t.bbox.is_some_and(|b| {
+                    cx >= b.x - 2.0 && cx <= b.x + b.width + 2.0 && cy >= b.y - 2.0 && cy <= b.y + b.height + 14.0
+                })
+            })
+        };
+        let outside: Vec<&crate::layout::TextSpan> = spans
+            .iter()
+            .filter(|s| {
+                !s.text.trim().is_empty()
+                    && s.bbox.width > 0.0
+                    && s.bbox.x.is_finite()
+                    && s.bbox.width.is_finite()
+                    && s.bbox.y.is_finite()
+                    && !in_table(s)
+            })
+            .collect();
+        if outside.len() < 8 {
+            return false;
+        }
+        const COLUMN_GAP_PT: f32 = 10.0;
+        let mut by_band: std::collections::BTreeMap<i32, Vec<&crate::layout::TextSpan>> =
+            std::collections::BTreeMap::new();
+        for s in &outside {
+            by_band.entry((s.bbox.y / 2.0).round() as i32).or_default().push(s);
+        }
+        let mut lefts: Vec<f32> = Vec::new();
+        for band in by_band.values_mut() {
+            band.sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
+            let mut cover = f32::NEG_INFINITY;
+            for s in band.iter() {
+                if s.bbox.x - cover > COLUMN_GAP_PT {
+                    lefts.push(s.bbox.x);
+                }
+                cover = cover.max(s.bbox.x + s.bbox.width);
+            }
+        }
+        if lefts.len() < 6 {
+            return false;
+        }
+        lefts.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        // The same 12 pt (about one indent) clustering the sibling predicate
+        // uses, so a hanging indent folds into its column's start. ~keep
+        let mut clusters: Vec<usize> = Vec::new();
+        let mut run = 1usize;
+        let mut prev = lefts[0];
+        for &v in &lefts[1..] {
+            if v - prev > 12.0 {
+                clusters.push(run);
+                run = 0;
+            }
+            run += 1;
+            prev = v;
+        }
+        clusters.push(run);
+        let total = lefts.len();
+        // A significant start carries at least a sixth of the starts measured,
+        // so a stray indent, a centred folio or a caption is not a column.
+        clusters.iter().filter(|&&c| c as f32 >= total as f32 / 6.0).count() == 2
+    }
+
     /// True when the page's multi-column geometric signal is explained by a
     /// detected TABLE rather than a genuine two-column text body.
     ///
@@ -1023,6 +1118,224 @@ impl PdfDocument {
         // Strong single dominant left edge ⇒ single-column prose ⇒ the
         // multi-column signal came from the table. ~keep
         top as f32 >= 0.70 * total as f32
+    }
+
+    /// Mid-X of the page's column gutter, for callers that need the value and
+    /// not just `is_multi_column_page`'s yes/no.
+    ///
+    /// Tries the same three detectors, in the same order, that the text path
+    /// in `text_assembly.rs` uses, plus the density probe that finds the tight
+    /// (10-14 pt) gutters the cover scan misses, and last `line_corridor_gutter`
+    /// (GH#1809) for the lopsided pages all three decline on. Each returns `None` on
+    /// single-column, grid/form/table and off-centre pages (see the
+    /// `detect_column_gutter_rejects_*` tests), so a caller that gates on
+    /// `Some` is unchanged on all of those.
+    ///
+    /// This is a DIFFERENT question from `is_multi_column_page`'s, and the two are
+    /// NOT gated on each other: `page_reading_order_inner` (`pipeline/page_order.rs`)
+    /// calls this unconditionally and seeds the context with whatever it returns,
+    /// then hands the page to `StructureTreeStrategy`, whose default fallback for any
+    /// untagged page (no `/StructTreeRoot`, the common case) is `XYCutStrategy` --
+    /// regardless of what `is_multi_column_page` would have said. So this function's
+    /// 12pt corridor floor (`prose_two_column_gutter`) really is looser than
+    /// `is_multi_column_page`'s two gates (`has_clean_column_gutter`'s 18pt,
+    /// `has_bimodal_line_starts`'s 30pt) on a path that does not consult
+    /// `is_multi_column_page` at all first. This is accepted, not unified, for the
+    /// same reason `measure_single_central_gutter`'s doc comment gives for not
+    /// merging its own 18pt with this function's 12pt: the callers that consume
+    /// `Some` here act only through `same_line_span_belongs_to_other_column`, gated
+    /// on two spans' tops agreeing to 1pt (see `detect_column_gutter_rejects_*`
+    /// below for the None-contract this and the sub-detectors keep instead) -- a
+    /// false-positive 12-30pt gutter costs one heading-run merge decision on that
+    /// page, not a reordering of its content. ~keep
+    ///
+    /// Consumed by the XY-cut's heading-run pre-pass, which needs to tell a
+    /// heading opening the other column apart from a second `Tj` segment of
+    /// the same heading line (GH#1757). Every XY-cut entry point on an output
+    /// path must pass this, not `None`: `find_heading_runs` runs about a dozen
+    /// times per page from several call sites, and threading only one of them
+    /// leaves the defect reachable through the others. ~keep
+    pub(crate) fn detect_column_gutter(spans: &[crate::layout::TextSpan]) -> Option<f32> {
+        Self::prose_two_column_gutter(spans)
+            .or_else(|| Self::density_central_gutter(spans))
+            .or_else(|| Self::classifier_column_gutter(spans))
+            // GH#1809: a fourth question the three detectors above never ask. All three
+            // are MASS detectors: left-edge clusters each holding a share of the page's
+            // spans, central density mass, or a whole-page classifier verdict. A page
+            // whose right column fills only its top third presents none of that and gets
+            // `None` three times, although the corridor between its two columns is empty
+            // from the top of the page to the bottom. ~keep
+            .or_else(|| Self::line_corridor_gutter(spans))
+    }
+
+    /// The page's sole empty x-corridor with a real population of spans on each flank,
+    /// or `None`.
+    ///
+    /// GH#1809. Unlike the three detectors `detect_column_gutter` tries first, this asks
+    /// nothing about MASS -- how much of the page a side holds, or how its spans cluster
+    /// -- only whether an x-interval is empty of ink and how many spans flank it. It
+    /// declines on a single column (no corridor), on a grid or table (a census of the
+    /// page's own rows, below), and on a label/value form (its one corridor is wider
+    /// than a gutter can be relative to the content it splits). ~keep
+    pub(super) fn line_corridor_gutter(spans: &[crate::layout::TextSpan]) -> Option<f32> {
+        // Matches `prose_two_column_gutter`'s own 12pt corridor floor, and doubles as the
+        // gap width the grid-row census counts: `pdf::native::text::line_has_grid_row_gaps`
+        // resolves to 11.9pt at A4 width, so the two agree on every gap either would
+        // classify on a real page. ~keep
+        const MIN_GUTTER_PTS: f32 = 12.0;
+        // A corridor wider than this share of the content it splits is not a gutter but
+        // the space inside a label/value form -- the reporter's own corridor is 41pt of
+        // 521pt of content, a form's runs to ~230pt of the same width. ~keep
+        const MAX_GUTTER_CONTENT_FRACTION: f32 = 0.25;
+        // A span this wide relative to the content it sits in is full-width furniture (a
+        // running header, a banner) and straddles any real corridor by construction --
+        // the same bridge exclusion `prose_two_column_gutter` applies at its own 60%. ~keep
+        const FURNITURE_CONTENT_FRACTION: f32 = 0.6;
+        const MIN_SPANS_PER_SIDE: usize = 4;
+        // A line whose ink opens this many internal gaps is a multi-column TABLE ROW,
+        // never a body line -- `line_has_grid_row_gaps`' own threshold (GH#1742/#1756).
+        // One such line is a kerning accident; two that agree are a grid, and on a grid
+        // this detector declines OUTRIGHT rather than merely skipping those rows. Merely
+        // skipping them is not enough, measured: with GH#1756's 27 journal-table rows
+        // skipped, its page still leaves exactly one qualifying corridor (291.0..306.6,
+        // the genuine gutter) and the detector answers `Some(298.8)` where
+        // `detect_column_gutter_also_declines_on_the_sparse_table_rows_pages_gh1756`
+        // requires `None`. Declining on the census instead keeps every grid page -- that
+        // one, and the 38-row ACN financial table -- on the behaviour it has today. ~keep
+        const MIN_GRID_ROW_GAP_COUNT: usize = 4;
+        const MIN_GRID_ROWS_FOR_A_TABLE: usize = 2;
+
+        let lines = Self::corridor_lines(spans);
+        let grid_rows = lines
+            .iter()
+            .filter(|line| {
+                Self::corridor_line_gap_count(spans, line.as_slice(), MIN_GUTTER_PTS) >= MIN_GRID_ROW_GAP_COUNT
+            })
+            .count();
+        if grid_rows >= MIN_GRID_ROWS_FOR_A_TABLE {
+            return None;
+        }
+
+        let mut extents: Vec<(f32, f32)> = lines
+            .iter()
+            .flatten()
+            .map(|&index| (spans[index].bbox.left(), spans[index].bbox.right()))
+            .filter(|&(left, right)| left.is_finite() && right.is_finite() && right > left)
+            .collect();
+        if extents.len() < MIN_SPANS_PER_SIDE * 2 {
+            return None;
+        }
+        let content_min = extents.iter().map(|&(left, _)| left).fold(f32::INFINITY, f32::min);
+        let content_max = extents
+            .iter()
+            .map(|&(_, right)| right)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let content_width = content_max - content_min;
+        if !(content_width.is_finite() && content_width > 0.0) {
+            return None;
+        }
+        extents.retain(|&(left, right)| right - left < content_width * FURNITURE_CONTENT_FRACTION);
+        if extents.len() < MIN_SPANS_PER_SIDE * 2 {
+            return None;
+        }
+        Self::sole_corridor_midpoint(
+            &mut extents,
+            MIN_GUTTER_PTS,
+            content_width * MAX_GUTTER_CONTENT_FRACTION,
+            MIN_SPANS_PER_SIDE,
+        )
+    }
+
+    /// `spans`' non-blank indices grouped into baseline runs, each sorted left to right.
+    ///
+    /// Mirrors `pdf::native::text::group_into_lines`, tolerance included: a new line
+    /// opens when a span's `y` differs from its group's ANCHOR by more than the
+    /// tolerance, so gradual drift across a page does not chain into one line. ~keep
+    fn corridor_lines(spans: &[crate::layout::TextSpan]) -> Vec<Vec<usize>> {
+        const LINE_Y_TOLERANCE_PTS: f32 = 0.5;
+
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.retain(|&index| !spans[index].text.trim().is_empty());
+        order.sort_by(|&a, &b| {
+            spans[b]
+                .bbox
+                .y
+                .total_cmp(&spans[a].bbox.y)
+                .then_with(|| spans[a].bbox.x.total_cmp(&spans[b].bbox.x))
+        });
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut anchor_y = f32::NAN;
+        for index in order {
+            let y = spans[index].bbox.y;
+            if lines.is_empty() || (anchor_y - y).abs() > LINE_Y_TOLERANCE_PTS {
+                anchor_y = y;
+                lines.push(Vec::new());
+            }
+            lines.last_mut().expect("just pushed above").push(index);
+        }
+        for line in &mut lines {
+            line.sort_by(|&a, &b| spans[a].bbox.x.total_cmp(&spans[b].bbox.x));
+        }
+        lines
+    }
+
+    /// How many gaps of at least `min_gutter` `line`'s ink opens between its own spans.
+    ///
+    /// A zero-width span counts and holds its x: the empty cell of a table row is marked
+    /// with a U+200B, which `trim` does not remove, and dropping it would close the gap
+    /// that makes the row a grid row (GH#1756). ~keep
+    fn corridor_line_gap_count(spans: &[crate::layout::TextSpan], line: &[usize], min_gutter: f32) -> usize {
+        let mut gaps = 0usize;
+        let mut running_right = f32::NEG_INFINITY;
+        for &index in line {
+            let (left, right) = (spans[index].bbox.left(), spans[index].bbox.right());
+            if running_right.is_finite() && left - running_right >= min_gutter {
+                gaps += 1;
+            }
+            running_right = running_right.max(right);
+        }
+        gaps
+    }
+
+    /// The midpoint of the one corridor at least `min_gutter` and at most `max_gutter`
+    /// wide that `extents` leaves, when there is exactly one and both flanks carry at
+    /// least `min_per_side` spans.
+    ///
+    /// Exactly one is the discriminator, not the widest: a page with several qualifying
+    /// corridors is a form or a grid, and picking one of them would place a gutter inside
+    /// its content (GH#1809). ~keep
+    fn sole_corridor_midpoint(
+        extents: &mut [(f32, f32)],
+        min_gutter: f32,
+        max_gutter: f32,
+        min_per_side: usize,
+    ) -> Option<f32> {
+        extents.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut corridors: Vec<(f32, f32)> = Vec::new();
+        let mut running_right = extents.first()?.1;
+        for &(left, right) in &extents[1..] {
+            if left - running_right >= min_gutter {
+                corridors.push((running_right, left));
+            }
+            running_right = running_right.max(right);
+        }
+        // Every corridor counts toward the "exactly one" test, `max_gutter` is applied
+        // only afterwards: a second corridor is evidence of a form whatever its width, so
+        // measuring the width first would let a form through on its narrow corridor while
+        // its wide one was discarded unseen. ~keep
+        if corridors.len() != 1 {
+            return None;
+        }
+        let (left, right) = corridors[0];
+        if right - left > max_gutter {
+            return None;
+        }
+        let left_count = extents
+            .iter()
+            .filter(|&&(_, extent_right)| extent_right <= left)
+            .count();
+        let right_count = extents.iter().filter(|&&(extent_left, _)| extent_left >= right).count();
+        (left_count >= min_per_side && right_count >= min_per_side).then_some((left + right) / 2.0)
     }
 
     pub(super) fn is_multi_column_page(spans: &[crate::layout::TextSpan]) -> bool {
@@ -2203,6 +2516,31 @@ impl PdfDocument {
         total > 0 && vertical * 2 > total
     }
 
+    /// Number of runs of `idx` that straddle a given x: open left of it (by
+    /// more than 2 pt) and close right of it. Counting that by rescanning every
+    /// run at every step of a gutter scan costs the scan width times the run
+    /// count. For an interval whose open precedes its close, `open < x AND
+    /// close > x` is `#{open < x} - #{close <= x}`, so runs that close where
+    /// they open (they straddle nothing) are dropped and the two endpoint
+    /// lists binary-searched.
+    pub(super) fn straddle_counter(spans: &[crate::layout::TextSpan], idx: &[usize]) -> impl Fn(f32) -> usize {
+        let (mut opens, mut closes): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        for &i in idx {
+            let (o, c) = (spans[i].bbox.x + 2.0, spans[i].bbox.x + spans[i].bbox.width - 2.0);
+            if o < c {
+                opens.push(o);
+                closes.push(c);
+            }
+        }
+        opens.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        closes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        move |x: f32| {
+            let started = opens.partition_point(|&o| o < x);
+            let ended = closes.partition_point(|&c| c <= x);
+            started.saturating_sub(ended)
+        }
+    }
+
     /// Is `bbox` inside the candidate running-header/footer band for a page of
     /// the given dimensions? Horizontal pages use the top/bottom 12% strips.
     /// Vertical-writing (tategaki) pages *additionally* use the left/right 12%
@@ -2246,7 +2584,80 @@ impl PdfDocument {
         threads
     }
 
-    fn ensure_running_artifact_signatures(&self) -> Result<std::sync::Arc<std::collections::HashMap<String, usize>>> {
+    /// Greedily cluster `(page, bbox)` occurrences by position: an occurrence
+    /// joins a cluster if that keeps the cluster's own bbox spread within
+    /// `ARTIFACT_POS_TOL_X`/`Y`, otherwise it starts a new one. Chrome sits in
+    /// the same place on every page and clusters tightly; unrelated per-page
+    /// content that shares a signature lands in small scattered clusters.
+    fn cluster_by_position(positions: &[(usize, crate::geometry::Rect)]) -> Vec<Vec<usize>> {
+        let mut clusters: Vec<(f32, f32, f32, f32, Vec<usize>)> = Vec::new();
+        for (idx, &(_page, bbox)) in positions.iter().enumerate() {
+            let mut joined = false;
+            for (min_x, max_x, min_y, max_y, indices) in clusters.iter_mut() {
+                let new_min_x = min_x.min(bbox.x);
+                let new_max_x = max_x.max(bbox.x);
+                let new_min_y = min_y.min(bbox.y);
+                let new_max_y = max_y.max(bbox.y);
+                if (new_max_x - new_min_x) <= ARTIFACT_POS_TOL_X && (new_max_y - new_min_y) <= ARTIFACT_POS_TOL_Y {
+                    *min_x = new_min_x;
+                    *max_x = new_max_x;
+                    *min_y = new_min_y;
+                    *max_y = new_max_y;
+                    indices.push(idx);
+                    joined = true;
+                    break;
+                }
+            }
+            if !joined {
+                clusters.push((bbox.x, bbox.x, bbox.y, bbox.y, vec![idx]));
+            }
+        }
+        clusters.into_iter().map(|(.., indices)| indices).collect()
+    }
+
+    /// Narrow each signature's occurrences, literal variants and positions to
+    /// its single largest position-consistent cluster, so the admission filter
+    /// judges recurrence from spans that are actually co-located. A signature
+    /// with no cluster covering a body-content page is dropped. A signature
+    /// with two independently qualifying clusters (recto/verso running heads in
+    /// different corners) keeps only the larger one.
+    fn ensure_position_consistency(
+        occurrences: &mut std::collections::HashMap<String, (usize, usize)>,
+        literal_variants: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+        signature_positions: &mut std::collections::HashMap<String, Vec<(usize, crate::geometry::Rect, String)>>,
+        body_content_pages: &std::collections::HashSet<usize>,
+    ) {
+        occurrences.retain(|sig, (count, first_page)| {
+            let Some(occs) = signature_positions.get(sig).cloned() else {
+                return false;
+            };
+            let positions: Vec<(usize, crate::geometry::Rect)> = occs.iter().map(|&(pi, bbox, _)| (pi, bbox)).collect();
+            let Some(winning) = Self::cluster_by_position(&positions).into_iter().max_by_key(|cluster| {
+                let pages: std::collections::HashSet<usize> = cluster.iter().map(|&i| occs[i].0).collect();
+                (pages.intersection(body_content_pages).count(), cluster.len())
+            }) else {
+                return false;
+            };
+            let cluster_pages: std::collections::HashSet<usize> = winning.iter().map(|&i| occs[i].0).collect();
+            let counted = cluster_pages.intersection(body_content_pages).count();
+            if counted == 0 {
+                return false;
+            }
+            *count = counted;
+            *first_page = winning.iter().map(|&i| occs[i].0).min().unwrap_or(*first_page);
+            let winning_literals: std::collections::HashSet<String> =
+                winning.iter().map(|&i| occs[i].2.clone()).collect();
+            let winning_positions: Vec<(usize, crate::geometry::Rect, String)> =
+                winning.into_iter().map(|i| occs[i].clone()).collect();
+            literal_variants.insert(sig.clone(), winning_literals);
+            signature_positions.insert(sig.clone(), winning_positions);
+            true
+        });
+    }
+
+    fn ensure_running_artifact_signatures(
+        &self,
+    ) -> Result<std::sync::Arc<std::collections::HashMap<String, RunningArtifactSignature>>> {
         {
             let guard = self.running_artifact_signatures.lock_or_recover();
             if let Some(ref map) = *guard {
@@ -2262,13 +2673,9 @@ impl PdfDocument {
             return Ok(empty);
         }
 
-        // (count of distinct pages seeing the signature, first page it appeared on).
-        // `first_seen_any` tracks the earliest page a signature appeared on
-        // regardless of body-content — so if the cover page is all-chrome
-        // (no body text), it still registers as "first seen" and gets its
-        // title kept by the per-page mark_running_artifact_spans exemption. ~keep
+        // (count of distinct body-content pages seeing the signature, first
+        // page it appeared on). ~keep
         let mut occurrences: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
-        let mut first_seen_any: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         // Track distinct literal texts per signature. A signature whose digits
         // are stable across every page (i.e. the literal text never changes) is
         // NOT a page-number-containing header — it is substantive content that
@@ -2276,11 +2683,17 @@ impl PdfDocument {
         // varies (at least two distinct forms) meaning digits change per page. ~keep
         let mut literal_variants: std::collections::HashMap<String, std::collections::HashSet<String>> =
             std::collections::HashMap::new();
+        let mut body_content_pages: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        // Every (page, bbox, literal) each signature was seen at, narrowed to one
+        // position-consistent cluster by `ensure_position_consistency`. ~keep
+        let mut signature_positions: std::collections::HashMap<String, Vec<(usize, crate::geometry::Rect, String)>> =
+            std::collections::HashMap::new();
         for pi in 0..page_count {
-            let spans = match self.extract_spans_raw(pi) {
+            let mut spans = match self.extract_spans_raw(pi) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
+            self.map_spans_into_displayed_frame(pi, &mut spans);
             let (page_width, page_height) = match self.get_page_media_box(pi) {
                 Ok((_, _, w, h)) if h > 0.0 => (w, h),
                 _ => continue,
@@ -2294,9 +2707,12 @@ impl PdfDocument {
             let has_body_content = spans.iter().any(|s| {
                 !s.text.trim().is_empty() && !Self::in_chrome_band(&s.bbox, page_width, page_height, vertical)
             });
-            // Collect per-page unique signatures from the chrome bands.
-            // Runs even when there's no body content so `first_seen_any`
-            // registers the cover page even if it's all-chrome. ~keep
+            if has_body_content {
+                body_content_pages.insert(pi);
+            }
+            // Collect per-page unique signatures from the chrome bands. Runs
+            // even when there's no body content so an all-chrome cover page
+            // still registers as the signature's first appearance. ~keep
             let mut seen_this_page: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             for s in spans.iter() {
                 let trimmed = s.text.trim();
@@ -2310,11 +2726,11 @@ impl PdfDocument {
                 if sig.is_empty() || sig.chars().count() < 2 {
                     continue;
                 }
+                signature_positions
+                    .entry(sig.clone())
+                    .or_default()
+                    .push((pi, s.bbox, trimmed.to_string()));
                 seen_this_page.entry(sig).or_insert_with(|| trimmed.to_string());
-            }
-            // Track first-seen across ALL pages (even body-content-skipped) ~keep
-            for sig in seen_this_page.keys() {
-                first_seen_any.entry(sig.clone()).or_insert(pi);
             }
             // Track literal variants — if the literal text for a signature
             // differs across pages, the digits are varying (page numbers). ~keep
@@ -2333,8 +2749,15 @@ impl PdfDocument {
                 }
             }
         }
+        Self::ensure_position_consistency(
+            &mut occurrences,
+            &mut literal_variants,
+            &mut signature_positions,
+            &body_content_pages,
+        );
+
         let threshold = (page_count as f32 * 0.5).ceil() as usize;
-        let signatures: std::collections::HashMap<String, usize> = occurrences
+        let signatures: std::collections::HashMap<String, RunningArtifactSignature> = occurrences
             .into_iter()
             .filter(|(sig, (count, _))| {
                 let variants = literal_variants.get(sig).map(|s| s.len()).unwrap_or(0);
@@ -2349,23 +2772,27 @@ impl PdfDocument {
                 // recurrence AND the narrow citation/URL shape gate, so substantive
                 // repeated content (facility names, titles) is never suppressed. ~keep
                 let strict = (page_count as f32 * 0.6).ceil() as usize;
-                if *count >= strict.max(2)
+                *count >= strict.max(2)
                     && variants < 2
                     && literal_variants
                         .get(sig)
                         .and_then(|s| s.iter().next())
                         .is_some_and(|lit| Self::looks_like_stable_pagination(lit))
-                {
-                    return true;
-                }
-                false
             })
-            .map(|(sig, _)| {
-                // Use the earliest page the signature appeared on — which
-                // may be a body-content-skipped cover page that `occurrences`
-                // didn't count toward the threshold but `first_seen_any` did. ~keep
-                let first = first_seen_any.get(&sig).copied().unwrap_or(0);
-                (sig, first)
+            .map(|(sig, (_, first_seen_page))| {
+                let occurrences = signature_positions
+                    .remove(&sig)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(pi, bbox, _)| (pi, bbox))
+                    .collect();
+                (
+                    sig,
+                    RunningArtifactSignature {
+                        first_seen_page,
+                        occurrences,
+                    },
+                )
             })
             .collect();
         let signatures = std::sync::Arc::new(signatures);
@@ -2416,11 +2843,12 @@ impl PdfDocument {
         // rule can require a candidate to stand ALONE on its line: a
         // digit adjacent to other text — e.g. the "8" in "8th" — is content,
         // not a page number. ~keep
-        let occupied_baselines: Vec<f32> = spans
+        let mut occupied_baselines: Vec<f32> = spans
             .iter()
             .filter(|s| !s.text.trim().is_empty())
             .map(|s| s.bbox.y)
             .collect();
+        occupied_baselines.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
         // Signature set may be empty (no repeated headers/footers); the
         // bare-page-number rule below still runs. ~keep
         let signatures = self.ensure_running_artifact_signatures()?;
@@ -2441,10 +2869,16 @@ impl PdfDocument {
             // never dropped. ~keep ~keep
             if Self::is_bare_page_number_text(trimmed) {
                 let line_tol = s.font_size.max(6.0);
-                let on_line = occupied_baselines
-                    .iter()
-                    .filter(|&&oy| (oy - s.bbox.y).abs() < line_tol)
-                    .count();
+                let y = s.bbox.y;
+                let offset_from_line = |oy: f32| {
+                    #[cfg(test)]
+                    PAGE_NUMBER_BASELINES_COMPARED.set(PAGE_NUMBER_BASELINES_COMPARED.get() + 1);
+                    oy - y
+                };
+                // Sorted, so the baselines within `line_tol` form one window.
+                let lo = occupied_baselines.partition_point(|&oy| offset_from_line(oy) <= -line_tol);
+                let hi = occupied_baselines.partition_point(|&oy| offset_from_line(oy) < line_tol);
+                let on_line = hi.saturating_sub(lo);
                 if on_line <= 1 {
                     s.artifact_type = Some(crate::extractors::text::ArtifactType::Pagination(
                         crate::extractors::text::PaginationSubtype::PageNumber,
@@ -2456,11 +2890,25 @@ impl PdfDocument {
                 continue;
             }
             let sig = Self::normalize_artifact_signature(trimmed);
-            if let Some(&first_seen_on) = signatures.get(&sig) {
+            let Some(entry) = signatures.get(&sig) else {
+                continue;
+            };
+            // Text equality on a digit-collapsed signature (`#a`) does not
+            // separate a running page number from unrelated per-page content
+            // that normalizes the same way. `entry.occurrences` is one
+            // position-consistent cluster, so a recorded occurrence on ANOTHER
+            // page near this span confirms it belongs to that cluster; this
+            // page's own occurrence would trivially match itself. ~keep
+            let position_consistent = entry.occurrences.iter().any(|(pi, p)| {
+                *pi != page_index
+                    && (p.x - s.bbox.x).abs() <= ARTIFACT_POS_TOL_X
+                    && (p.y - s.bbox.y).abs() <= ARTIFACT_POS_TOL_Y
+            });
+            if position_consistent {
                 // Keep the first appearance — it's usually the document
                 // cover-page title that got classified as chrome only
-                // because later pages repeat it as a running header (B3). ~keep ~keep
-                if page_index == first_seen_on {
+                // because later pages repeat it as a running header (B3). ~keep
+                if page_index == entry.first_seen_page {
                     continue;
                 }
                 s.artifact_type = Some(crate::extractors::text::ArtifactType::Pagination(

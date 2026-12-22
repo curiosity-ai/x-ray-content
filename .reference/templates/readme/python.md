@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/xberg-io/assets@v1/banner/readme-banner-dark.svg">
+    <img alt="Xberg" width="420" src="https://cdn.jsdelivr.net/gh/xberg-io/assets@v1/banner/readme-banner-light.svg">
+  </picture>
+</p>
+
 # Xberg
 
 {% include 'partials/badges.html.jinja' %}
@@ -18,6 +25,17 @@ pip install xberg
 ```
 
 There are no optional extras to install. The wheel bundles the feature set for your platform — OCR (including PaddleOCR), layout detection, embeddings, chunking, and the rest — so `pip install xberg` is all you need.
+
+PyPI remains the primary package source. For archived versions or releases published through the storage fallback,
+add the permanent GitHub index:
+
+```bash
+pip install xberg --extra-index-url https://xberg-io.github.io/python-wheels/simple/
+```
+
+PyPI keeps every release in the current minor and the latest stable patch from each older minor. All wheels and
+source distributions remain permanently available under the
+[archive retention policy](https://github.com/xberg-io/python-wheels#pypi-retention-policy).
 
 ## Quick Start
 
@@ -71,7 +89,7 @@ from xberg import ExtractInput, ExtractionConfig, OcrConfig, extract
 
 config = ExtractionConfig(
     ocr=OcrConfig(backend="tesseract", language="eng"),
-    force_ocr=True,
+    ocr_mode="force",
 )
 
 output = await extract(ExtractInput(kind="uri", uri="scanned.pdf"), config)
@@ -96,7 +114,7 @@ document = output.results[0]
 ## Table Extraction
 
 ```python
-from xberg import ExtractInput, ExtractionConfig, OcrConfig, TesseractConfig, extract
+from xberg import ExtractInput, ExtractionConfig, OcrConfig, TesseractConfig, extract, table_to_markdown
 
 config = ExtractionConfig(
     ocr=OcrConfig(
@@ -111,7 +129,7 @@ output = await extract(ExtractInput(kind="uri", uri="invoice.pdf"), config)
 document = output.results[0]
 
 for table in document.tables:
-    print(table.markdown)
+    print(table_to_markdown(table))
     print(table.cells)
 ```
 
@@ -145,10 +163,10 @@ config = ExtractionConfig(
             min_confidence=50.0,
         ),
     ),
-    force_ocr=False,
+    ocr_mode="auto",
     chunking=ChunkingConfig(
-        max_chars=1000,
-        max_overlap=200,
+        max_size=1000,
+        overlap=200,
     ),
     images=ImageExtractionConfig(
         extract_images=True,
@@ -250,8 +268,8 @@ from xberg import ExtractInput, ExtractionConfig, ChunkingConfig, extract
 
 config = ExtractionConfig(
     chunking=ChunkingConfig(
-        max_chars=1000,
-        max_overlap=200,
+        max_size=1000,
+        overlap=200,
     )
 )
 
@@ -301,7 +319,7 @@ print(document.content)
 
 - `ExtractionResult` – Envelope with `results`, `errors`, and `summary`.
 - `ExtractedDocument` – Per-document item at `output.results[0]` with `content`, `metadata`, `tables`, and chunks.
-- `Table` – Table with `cells`, `markdown`, and `page_number`.
+- `Table` – Table with `cells`, `has_header`, `cell_annotations`, and `page_number`.
 - `Metadata` – Typed document metadata.
 
 ### Exceptions
@@ -431,7 +449,7 @@ Use streaming or enable chunking:
 
 ```python
 config = ExtractionConfig(
-    chunking=ChunkingConfig(max_chars=1000)
+    chunking=ChunkingConfig(max_size=1000)
 )
 ```
 
@@ -447,7 +465,6 @@ every supported platform.
 | -------------- | ------ | ------------------------- |
 | Linux x86_64   | ✅     | Pure Rust, no system deps  |
 | macOS ARM64    | ✅     | Pure Rust, no system deps  |
-| macOS x86_64   | ✅     | Pure Rust, no system deps  |
 | Windows x86_64 | ✅     | Pure Rust, no system deps  |
 
 An optional PDFium engine exists in the Rust crate behind the `pdf-pdfium` Cargo feature, but it is
@@ -461,9 +478,9 @@ For comprehensive documentation, visit [https://xberg.io](https://xberg.io)
 
 ## Part of Xberg.io
 
-- [Xberg](https://github.com/xberg-io/xberg) — the open-source content-intelligence engine: text, tables, and metadata from 107 formats (141 file extensions), with OCR, transcription, and code intelligence. MIT.
-- [Xberg Pro](https://xberg.io) — a complete self-hosted content-intelligence backend in a single container. Commercial.
-- [Xberg Enterprise](https://xberg.io) — the distributed, governed content-intelligence platform, scaled on Kubernetes with team governance and support. Commercial.
+- [Xberg](https://github.com/xberg-io/xberg) — the open-source content-intelligence engine: text, tables, and metadata from 116 formats (152 file extensions), with OCR, transcription, and code intelligence. MIT.
+- [Xberg Pro](https://pro.xberg.io) — a complete self-hosted content-intelligence backend in a single container. Commercial.
+- [Xberg Enterprise](https://pro.xberg.io) — the distributed, governed content-intelligence platform, scaled on Kubernetes with team governance and support. Commercial.
 - [crawlberg](https://github.com/xberg-io/crawlberg) — web crawling and scraping with HTML→Markdown and headless-Chrome fallback.
 - [html-to-markdown](https://github.com/xberg-io/html-to-markdown) — fast, lossless HTML→Markdown engine.
 - [liter-llm](https://github.com/xberg-io/liter-llm) — universal LLM API client with native bindings for 14 languages and 165 providers.

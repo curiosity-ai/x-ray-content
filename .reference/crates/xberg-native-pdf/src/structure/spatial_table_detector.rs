@@ -4,9 +4,20 @@
 //! Uses X and Y coordinate clustering to identify table structure in PDFs that lack explicit
 //! table markup in the structure tree.
 
+use crate::geometry::Rect;
+
 use crate::layout::text_block::TextSpan;
 use crate::structure::table_extractor::{Table, TableCell, TableRow, span_text_for_cell};
+use crate::text::cjk_ranges::{is_spatial_prose_cjk, suppress_table_cell_space};
 use std::collections::HashMap;
+
+mod fill_backgrounds;
+mod filled_cells;
+mod header_bands;
+mod painted_double_rule_grid;
+mod source_headers;
+mod source_spanned_rows;
+mod value_gutters;
 
 /// Disjoint-set (union-find) with path compression.
 struct UnionFind {
@@ -110,6 +121,9 @@ pub struct TableDetectionConfig {
     pub text_fallback: bool,
 }
 
+/// Column cap of the default and bordered detection configurations.
+pub const DEFAULT_MAX_TABLE_COLUMNS: usize = 15;
+
 impl Default for TableDetectionConfig {
     fn default() -> Self {
         Self {
@@ -121,7 +135,7 @@ impl Default for TableDetectionConfig {
             min_table_cells: 4,
             min_table_columns: 2,
             regular_row_ratio: 0.3,
-            max_table_columns: 15,
+            max_table_columns: DEFAULT_MAX_TABLE_COLUMNS,
             column_merge_threshold: 25.0,
             v_split_gap: 20.0,
             text_fallback: true,
@@ -182,6 +196,14 @@ impl TableDetectionConfig {
 ///   values (e.g. "Fax: ", "N/A" rows) are NOT rejected by this rule.
 fn is_valid_table(table: &Table) -> bool {
     if table.rows.is_empty() || table.col_count == 0 {
+        tracing::debug!(
+            check = "is_valid_table",
+            reason = "empty",
+            rows = table.rows.len(),
+            cols = table.col_count,
+            bbox = ?table.bbox,
+            "table candidate rejected"
+        );
         return false;
     }
 
@@ -195,15 +217,32 @@ fn is_valid_table(table: &Table) -> bool {
     let empty_ratio = empty_cells as f32 / total_cells.max(1) as f32;
 
     if empty_ratio > 0.6 {
+        tracing::debug!(
+            check = "is_valid_table",
+            reason = "empty_ratio",
+            empty_ratio,
+            limit = 0.6,
+            rows = table.rows.len(),
+            cols = table.col_count,
+            bbox = ?table.bbox,
+            "table candidate rejected"
+        );
         return false;
     }
 
     if table.col_count == 2 {
-        let has_continuation_row = table
-            .rows
-            .iter()
-            .any(|r| r.cells.len() == 2 && r.cells[0].text.trim().is_empty() && !r.cells[1].text.trim().is_empty());
-        if has_continuation_row {
+        let continuation_row = table.rows.iter().position(|r| {
+            r.cells.len() == 2 && r.cells[0].text.trim().is_empty() && !r.cells[1].text.trim().is_empty()
+        });
+        if let Some(row) = continuation_row {
+            tracing::debug!(
+                check = "is_valid_table",
+                reason = "two_column_continuation_row",
+                row,
+                rows = table.rows.len(),
+                bbox = ?table.bbox,
+                "table candidate rejected"
+            );
             return false;
         }
     }
@@ -403,21 +442,10 @@ fn looks_like_prose_paragraph(table: &Table) -> bool {
 /// consecutive CJK characters. Ruled / author-marked tables never reach here.
 fn looks_like_cjk_prose(table: &Table) -> bool {
     const MIN_CJK_RUN: usize = 12;
-    fn is_cjk(c: char) -> bool {
-        matches!(
-            c as u32,
-            0x3040..=0x30FF      // Hiragana + Katakana ~keep
-            | 0x3400..=0x4DBF    // CJK Ext A ~keep
-            | 0x4E00..=0x9FFF    // CJK Unified ~keep
-            | 0xF900..=0xFAFF    // CJK Compatibility ~keep
-            | 0xFF66..=0xFF9F    // Halfwidth Katakana ~keep
-            | 0xAC00..=0xD7AF    // Hangul Syllables ~keep
-        )
-    }
     table.rows.iter().flat_map(|r| &r.cells).any(|c| {
         let mut run = 0usize;
         for ch in c.text.chars() {
-            if is_cjk(ch) {
+            if is_spatial_prose_cjk(ch) {
                 run += 1;
                 if run >= MIN_CJK_RUN {
                     return true;
@@ -438,6 +466,11 @@ fn looks_like_cjk_prose(table: &Table) -> bool {
 /// grid. Ruled / author-marked tables never reach this path.
 fn looks_like_bulleted_list(table: &Table) -> bool {
     /// An unambiguous bullet glyph (never a legitimate data value).
+    ///
+    /// Deliberately a separate list from `xberg`'s `pdf::structure::list_marker::BULLET_GLYPHS`,
+    /// which lives in the dependent crate and cannot be imported here. Keep the two in step when
+    /// adding a glyph; the arrowheads were added for GH#1790, where an arrow-bullet list was read
+    /// as a table. Widening only ever stops a list becoming a table, never the reverse. ~keep
     fn is_bullet_glyph(c: char) -> bool {
         matches!(
             c,
@@ -450,6 +483,11 @@ fn looks_like_bulleted_list(table: &Table) -> bool {
                 | '\u{25E6}'
                 | '\u{00B7}'
                 | '\u{2024}'
+                | '\u{27A2}'
+                | '\u{27A4}'
+                | '\u{25BA}'
+                | '\u{25B6}'
+                | '\u{25CB}'
         )
     }
     fn is_list_item(t: &str) -> bool {
@@ -1424,7 +1462,7 @@ fn has_split_modal_column_groups(grid: &GridStructure, most_common_count: usize)
         active_columns |= mask;
         let mut bits = mask;
         while bits != 0 {
-            let bit = bits & bits.wrapping_neg();
+            let bit = bits.isolate_lowest_one();
             let col = bit.trailing_zeros() as usize;
             adjacency[col] |= mask;
             bits &= !bit;
@@ -1435,12 +1473,12 @@ fn has_split_modal_column_groups(grid: &GridStructure, most_common_count: usize)
     let mut significant_components = 0usize;
 
     while remaining != 0 {
-        let seed_bit = remaining & remaining.wrapping_neg();
+        let seed_bit = remaining.isolate_lowest_one();
         let mut component: u128 = 0;
         let mut frontier: u128 = seed_bit;
 
         while frontier != 0 {
-            let bit = frontier & frontier.wrapping_neg();
+            let bit = frontier.isolate_lowest_one();
             frontier &= !bit;
 
             if component & bit != 0 {
@@ -1768,6 +1806,128 @@ fn detect_header_row_above(spans: &[TextSpan], row_ys: &[f32], col_xs: &[f32]) -
     Some(header_max_top + 1.0)
 }
 
+fn record_cell_token(cell: &TableCell) -> &str {
+    if let [span] = cell.spans.as_slice()
+        && is_data_value(span.text.trim())
+    {
+        return span.text.trim();
+    }
+    cell.text.trim()
+}
+
+fn is_decimal_record(text: &str) -> bool {
+    text.contains('.') && is_data_value(text)
+}
+
+fn continues_decimal_records(row: &TableRow, next: &TableRow) -> bool {
+    if row.cells.len() != next.cells.len() {
+        return false;
+    }
+    let decimal_count = row
+        .cells
+        .iter()
+        .filter(|cell| is_decimal_record(record_cell_token(cell)))
+        .count();
+    if decimal_count <= row.cells.len() / 2 {
+        return false;
+    }
+    row.cells.iter().zip(&next.cells).all(|(cell, following)| {
+        let text = record_cell_token(cell);
+        let next_text = record_cell_token(following);
+        if text.is_empty()
+            || next_text.is_empty()
+            || is_data_value(text) != is_data_value(next_text)
+            || is_decimal_record(text) != is_decimal_record(next_text)
+            || cell.colspan != 1
+            || cell.rowspan != 1
+            || following.colspan != 1
+            || following.rowspan != 1
+            || following.spans.is_empty()
+        {
+            return false;
+        }
+        cell.spans.first().is_some_and(|style| {
+            let same_regular_style = cell.spans.iter().chain(&following.spans).all(|span| {
+                !span.font_weight.is_bold() && span.font_name == style.font_name && span.font_size == style.font_size
+            });
+            let bold_stub = !is_data_value(text)
+                && cell.spans.iter().all(|span| span.font_weight.is_bold())
+                && following.spans.iter().all(|span| !span.font_weight.is_bold());
+            same_regular_style || bold_stub
+        })
+    })
+}
+
+fn decimal_point_x(cell: &TableCell) -> Option<f32> {
+    let [span] = cell.spans.as_slice() else {
+        return None;
+    };
+    if span.rotation_degrees != 0.0 || span.wmode != 0 || span.char_x_offsets.len() != span.text.chars().count() {
+        return None;
+    }
+    let mut points = span.text.chars().enumerate().filter(|(_, glyph)| *glyph == '.');
+    let (index, _) = points.next()?;
+    let x = span.char_x_offsets[index];
+    (points.next().is_none() && (span.bbox.left()..=span.bbox.right()).contains(&x)).then_some(x)
+}
+
+fn group_covers_decimal_leaves(
+    group: &TableRow,
+    leaves: &TableRow,
+    owns: impl Fn(&TableCell, &[TableCell]) -> bool,
+) -> bool {
+    let mut start = 0;
+    for cell in &group.cells {
+        let end = start + cell.colspan as usize;
+        if cell.colspan > 1
+            && cell.rowspan == 1
+            && cell.text.chars().any(char::is_alphabetic)
+            && leaves.cells.get(start..end).is_some_and(|covered| {
+                covered.iter().all(|leaf| is_decimal_record(record_cell_token(leaf))) && owns(cell, covered)
+            })
+        {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn centered_decimal_labels(row: &TableRow, body: &TableRow, columns: &[ColumnCluster]) -> bool {
+    if row.cells.len() != columns.len() || body.cells.len() != columns.len() {
+        return false;
+    }
+    row.cells
+        .iter()
+        .zip(&body.cells)
+        .zip(columns)
+        .all(|((label, value), column)| centered_decimal_pair(label, value, column.x_min, column.x_max))
+}
+
+fn centered_decimal_pair(label: &TableCell, value: &TableCell, left: f32, right: f32) -> bool {
+    if !is_decimal_record(record_cell_token(label)) {
+        return true;
+    }
+    if !is_data_value(label.text.trim()) || !is_data_value(value.text.trim()) {
+        return false;
+    }
+    let (Some(label_point), Some(value_point)) = (decimal_point_x(label), decimal_point_x(value)) else {
+        return false;
+    };
+    let (label, value) = (label.spans[0].bbox, value.spans[0].bbox);
+    const ALIGNMENT_MARGIN: f32 = 0.12;
+    let margin = (right - left) * ALIGNMENT_MARGIN;
+    let center = (left + right) / 2.0;
+    (label.center().x - center).abs() <= margin
+        && label.left() - left > margin
+        && right - label.right() > margin
+        && (value.right() - right).abs() <= margin
+        && value.center().x > center + margin
+        && value.left() - label.left() > margin
+        && value.right() - label.right() > margin
+        && (label_point - value_point).abs() > margin
+}
+
 fn detect_tables_in_cluster(
     spans: &[TextSpan],
     all_lines: &[crate::elements::PathContent],
@@ -1813,6 +1973,16 @@ fn detect_tables_in_cluster(
     let num_rows = row_ys.len() - 1;
     let num_cols = col_xs.len() - 1;
     if num_cols < config.min_table_columns || num_cols > config.max_table_columns {
+        tracing::debug!(
+            check = "detect_tables_in_cluster",
+            reason = "column_count",
+            cols = num_cols,
+            min_cols = config.min_table_columns,
+            max_cols = config.max_table_columns,
+            rows = num_rows,
+            bbox = ?cluster.bbox,
+            "table candidate rejected"
+        );
         return Vec::new();
     }
     let mut cells: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); num_cols]; num_rows];
@@ -1907,15 +2077,59 @@ fn detect_tables_in_cluster(
                 ));
                 let mut header_rows_detected = 0;
                 let table_width = cluster.bbox.width;
-                for r in 0..table.rows.len().min(3) {
-                    let row_bottom = grid.rows[r].y_min;
-                    let has_separator = cluster.lines.iter().any(|&idx| {
-                        let path = &all_lines[idx];
+                let long_rules_at = |row_bottom: f32| {
+                    cluster.lines.iter().map(|&idx| &all_lines[idx]).filter(move |path| {
                         let rendered = path.rendered_bbox();
                         path.is_horizontal_line(LINE_AXIS_TOL)
                             && rendered.width > table_width * 0.8
                             && (rendered.center().y - row_bottom).abs() < config.row_tolerance
-                    });
+                    })
+                };
+                let solid_rule_weight = |row_bottom| {
+                    long_rules_at(row_bottom)
+                        .filter(|path| source_headers::dark_solid_stroke(path))
+                        .map(|path| path.stroke_width)
+                        .filter(|width| width.is_finite() && *width > 0.0)
+                        .max_by(f32::total_cmp)
+                };
+                for r in 0..table.rows.len().min(3) {
+                    let row_bottom = grid.rows[r].y_min;
+                    let has_separator = long_rules_at(row_bottom).next().is_some();
+                    // A spanning heading over centered decimal leaves can establish a header
+                    // band even when the rules below the leaves and records have equal weight. ~keep
+                    if r > 0
+                        && table
+                            .rows
+                            .get(r + 1)
+                            .is_some_and(|next| continues_decimal_records(&table.rows[r], next))
+                    {
+                        const HEADER_RULE_WEIGHT_CONTRAST: f32 = 0.5;
+                        let header_boundary = solid_rule_weight(row_bottom)
+                            .zip(solid_rule_weight(grid.rows[r + 1].y_min))
+                            .is_some_and(|(header, body)| {
+                                header - body >= HEADER_RULE_WEIGHT_CONTRAST
+                                    || (r == 1
+                                        && header == body
+                                        && group_covers_decimal_leaves(&table.rows[0], &table.rows[r], |_, _| true))
+                            });
+                        if r == 1
+                            && header_boundary
+                            && centered_decimal_labels(&table.rows[r], &table.rows[r + 1], &grid.columns)
+                            && let (Some(first), Some(last)) = (grid.columns.first(), grid.columns.last())
+                            && source_headers::has_painted_header_background(
+                                crate::geometry::Rect::new(
+                                    first.x_min,
+                                    row_bottom,
+                                    last.x_max - first.x_min,
+                                    grid.rows[0].y_max - row_bottom,
+                                ),
+                                all_lines.iter(),
+                            )
+                        {
+                            header_rows_detected = r + 1;
+                        }
+                        break;
+                    }
                     if has_separator {
                         header_rows_detected = r + 1;
                     } else if r == 0 && table.rows[r].has_colspan() {
@@ -2095,6 +2309,69 @@ struct Intersection {
     y: f32,
 }
 
+/// The box (left, bottom, right, top) that holds `group_cells`.
+fn group_box(group_cells: &[IntersectionCell]) -> [f32; 4] {
+    let left = group_cells.iter().map(|c| c.x1).fold(f32::INFINITY, f32::min);
+    let bottom = group_cells.iter().map(|c| c.y1).fold(f32::INFINITY, f32::min);
+    let right = group_cells.iter().map(|c| c.x2).fold(f32::NEG_INFINITY, f32::max);
+    let top = group_cells.iter().map(|c| c.y2).fold(f32::NEG_INFINITY, f32::max);
+    [left, bottom, right, top]
+}
+
+/// A row whose cell is exactly one closed-box cell wide and lies inside it is the label band of that box.
+/// Marked as a header row it skips the text-position row split, so the lines of one label stay one cell.
+/// When the band follows only rows that lie above the box (a title spanning the labels), those rows are
+/// header rows too. Left as body rows, they put the first header row below a body row, and the Markdown
+/// writer then emits an empty header row above the title.
+///
+/// A band with no body rows under it then stays a one-row, header-only grid, and `Table::is_real_grid`
+/// rejects it (a table needs two rows). That rejection keeps a box of bit fields, whose one closed-box
+/// cell is a data cell, out of the output as a table. ~keep
+fn mark_closed_box_label_rows(rows: &mut [TableRow], group_cells: &[IntersectionCell]) {
+    for boxed in group_cells.iter().filter(|cell| cell.closed_box) {
+        let above_box = |row: &TableRow| {
+            let mut boxes = row.cells.iter().filter_map(|cell| cell.bbox).peekable();
+            boxes.peek().is_some() && boxes.all(|b| b.y >= boxed.y2 - SNAP_TOL)
+        };
+        let is_band = |row: &TableRow| {
+            row.cells.iter().any(|cell| {
+                cell.bbox.is_some_and(|b| {
+                    (b.x - boxed.x1).abs() <= SNAP_TOL
+                        && (b.x + b.width - boxed.x2).abs() <= SNAP_TOL
+                        && b.y >= boxed.y1 - SNAP_TOL
+                        && b.y + b.height <= boxed.y2 + SNAP_TOL
+                })
+            })
+        };
+        let Some(band) = rows.iter().position(is_band) else {
+            continue;
+        };
+        let title_rows = if rows[..band].iter().all(above_box) { band } else { 0 };
+        for (index, row) in rows.iter_mut().enumerate() {
+            if index < title_rows || is_band(row) {
+                row.is_header = true;
+                for cell in &mut row.cells {
+                    cell.is_header = true;
+                }
+            }
+        }
+    }
+}
+
+/// Flag each table whose box shares at least half of the smaller area with the box of a closed-box group.
+fn mark_closed_box_tables(mut tables: Vec<Table>, closed_box_groups: &[[f32; 4]]) -> Vec<Table> {
+    for table in &mut tables {
+        let Some(bbox) = table.bbox else { continue };
+        let (left, bottom, right, top) = (bbox.x, bbox.y, bbox.x + bbox.width, bbox.y + bbox.height);
+        table.closed_box = closed_box_groups.iter().any(|&[l, b, r, t]| {
+            let (width, height) = (right.min(r) - left.max(l), top.min(t) - bottom.max(b));
+            let smaller = ((right - left) * (top - bottom)).min((r - l) * (t - b));
+            width > 0.0 && height > 0.0 && width * height >= 0.5 * smaller
+        });
+    }
+    tables
+}
+
 /// A rectangular cell defined by four corner intersections.
 #[derive(Debug, Clone, Copy)]
 struct IntersectionCell {
@@ -2102,6 +2379,8 @@ struct IntersectionCell {
     y1: f32,
     x2: f32,
     y2: f32,
+    /// The closed-box clause formed this cell: the base widening test would not have. ~keep
+    closed_box: bool,
 }
 
 /// Extract horizontal and vertical edges from path content, decomposing rectangles.
@@ -2110,8 +2389,8 @@ fn extract_edges(lines: &[crate::elements::PathContent]) -> (Vec<Edge>, Vec<Edge
     let mut h_edges: Vec<Edge> = Vec::new();
     let mut v_edges: Vec<Edge> = Vec::new();
 
+    let mut rectangles = Vec::new();
     for path in lines {
-        let bbox = &path.bbox;
         if path.is_horizontal_line(LINE_AXIS_TOL) {
             // Rendered extents so a stroke-width-encoded rule contributes
             // the edge its drawn bar covers, not its geometric speck
@@ -2130,28 +2409,80 @@ fn extract_edges(lines: &[crate::elements::PathContent]) -> (Vec<Edge>, Vec<Edge
                 end: rendered.bottom(),
             });
         } else if path.is_rectangle() {
-            let (l, r, t, b) = (bbox.left(), bbox.right(), bbox.top(), bbox.bottom());
-            h_edges.push(Edge {
-                coord: t,
-                start: l,
-                end: r,
-            });
-            h_edges.push(Edge {
-                coord: b,
-                start: l,
-                end: r,
-            });
-            v_edges.push(Edge {
-                coord: l,
-                start: t,
-                end: b,
-            });
-            v_edges.push(Edge {
-                coord: r,
-                start: t,
-                end: b,
-            });
+            rectangles.push(path);
         }
+    }
+
+    // Thin filled bars are rules too. Merge only these explicit rules before
+    // considering broad rectangles, so a background cannot justify itself. ~keep
+    let mut ruled_h = h_edges.clone();
+    let mut ruled_v = v_edges.clone();
+    snap_and_merge(&mut ruled_h);
+    snap_and_merge(&mut ruled_v);
+    for path in &rectangles {
+        let bbox = &path.bbox;
+        let (l, r, t, b) = (bbox.left(), bbox.right(), bbox.top(), bbox.bottom());
+        // Producers can paint both a cell background and an inset text background.
+        // Their sides are padding, not columns, when drawn rules already close
+        // this row band around them. Keep unruled fills (e.g. zebra tables). ~keep
+        let inset_background = path.has_fill()
+            && !path.has_stroke()
+            && rectangles.iter().any(|outer| {
+                outer.has_fill()
+                    && !outer.has_stroke()
+                    && outer.fill_color == path.fill_color
+                    && outer.bbox.left() < l - SNAP_TOL
+                    && outer.bbox.right() > r + SNAP_TOL
+                    && (outer.bbox.top() - t).abs() <= SNAP_TOL
+                    && (outer.bbox.bottom() - b).abs() <= SNAP_TOL
+            });
+        let inside_ruled_band = inset_background
+            && ruled_h.iter().any(|top| {
+                (top.coord - t).abs() <= SNAP_TOL
+                    && top.start <= l + SNAP_TOL
+                    && top.end >= r - SNAP_TOL
+                    && ruled_h.iter().any(|bottom| {
+                        (bottom.coord - b).abs() <= SNAP_TOL
+                            && bottom.start <= l + SNAP_TOL
+                            && bottom.end >= r - SNAP_TOL
+                            && [true, false].into_iter().all(|left| {
+                                ruled_v.iter().any(|side| {
+                                    side.start <= t + SNAP_TOL
+                                        && side.end >= b - SNAP_TOL
+                                        && if left {
+                                            side.coord <= l + SNAP_TOL
+                                                && side.coord >= top.start.max(bottom.start) - SNAP_TOL
+                                        } else {
+                                            side.coord >= r - SNAP_TOL
+                                                && side.coord <= top.end.min(bottom.end) + SNAP_TOL
+                                        }
+                                })
+                            })
+                    })
+            });
+        if inside_ruled_band || fill_backgrounds::nested_inside_ruled_fill(path, &rectangles, &ruled_h, &ruled_v) {
+            continue;
+        }
+        h_edges.push(Edge {
+            coord: t,
+            start: l,
+            end: r,
+        });
+        h_edges.push(Edge {
+            coord: b,
+            start: l,
+            end: r,
+        });
+        v_edges.push(Edge {
+            coord: l,
+            start: t,
+            end: b,
+        });
+        v_edges.push(Edge {
+            coord: r,
+            start: t,
+            end: b,
+        });
     }
     (h_edges, v_edges)
 }
@@ -2327,10 +2658,110 @@ fn find_intersections(h_edges: &[Edge], v_edges: &[Edge]) -> Vec<Intersection> {
     pts
 }
 
+/// Tolerance for judging whether a V edge spans a *candidate cell's* Y-range, at
+/// cell-construction time in `build_cells_from_intersections`.
+///
+/// This is deliberately a SEPARATE constant from `BAND_RULE_SPAN_TOL`, not a reuse of it, even
+/// though both answer the same shape of question ("does this edge actually run through the
+/// range?") on opposite axes. `BAND_RULE_SPAN_TOL` was tightened from 3.0 (`SNAP_TOL`) down to
+/// 1.0 specifically because on the X axis a too-LOOSE tolerance was the bug: it let a V rule that
+/// fell up to 3pt short *at each end* still count as dividing a row's columns, manufacturing a
+/// phantom column boundary the drawn rule did not justify (xberg-io/xberg#1588). The fix needed
+/// to be conservative in the direction of NOT crediting a short edge.
+///
+/// On the Y axis the failure direction is the opposite. A too-TIGHT tolerance here does not merely
+/// merge columns within a row that still exists — it can stop the row's cell from forming at all
+/// (xberg-io/xberg#1601), which is the more severe failure. A per-cell rule drawn a few points
+/// short of its own row's true top/bottom (ordinary visual padding) must still count as spanning
+/// that row, while a phantom cell bridging two physically separate ruled regions — tens of points
+/// apart (40pt in this file's `gh1601_graphics_free_gap_does_not_bridge_two_tables` fixture, 54pt
+/// in the reporter's carrier document) — must not. `BAND_RULE_SPAN_TOL`'s 1.0pt is too tight for
+/// the first case; reusing it would silently drop legitimate padded-rule tables' rows. 6.0pt sits
+/// roughly 1-3x above a "a few points" (2-5pt) legitimate inset and roughly 7x below the smallest
+/// observed phantom-cell gap in either direction (40 / 6 ≈ 6.7, 54 / 6 ≈ 9), so it separates the
+/// two classes with comfortable margin on both sides without conflating this axis's tolerance with
+/// the X axis's differently-motivated one. ~keep
+const CELL_RULE_SPAN_TOL: f32 = 6.0;
+
+/// Cap on how many widened candidate columns `build_cells_from_intersections` tries per
+/// starting corner once the nearest crossing cannot close a cell (`divider_ends_below`).
+/// Each extra candidate re-scans `v_edges`/`h_edges` inside `side_closes`/`band_is_ruled`,
+/// so an unbounded retry turns the outer O(nx*ny) loop into O(nx^2*ny*E) on input with a
+/// broken divider at every column — PR #1807's own description reports four large corpus
+/// files timing out from exactly this. Measured maximum candidate index actually needed:
+/// 2 across `pdf_grouped_table_headers` + `pdf_spanning_table_cells`, 3 across the full
+/// `spatial_table_detector` unit-test module (including
+/// `header_cell_search_skips_nonclosing_inner_corner`). 8 leaves comfortable headroom
+/// above both without reintroducing the unbounded scan. ~keep
+const MAX_HEADER_CELL_WIDENING_CANDIDATES: usize = 8;
+
+/// Widest horizontal span `build_cells_from_intersections` closes when no H rule crosses it.
+///
+/// Two ruled grids side by side on one sheet that share row bands put a crossing at each corner
+/// of the graphics-free strip between them, so the strip reads as one very wide cell and joins
+/// the grids into one table (xberg-io/xberg#3377). A cell's top and bottom are its H rules: a
+/// span wider than this with no rule across it is a gap between grids, not a cell. Narrower
+/// spans stay closed because a rule is often drawn a few points short of a cell edge; 60pt
+/// clears that slop and the widest ordinary column separation. A real bridging rule — a shared
+/// banded table's row rule or a merged cell's boundary — keeps its span at any width. ~keep
+const MAX_UNRULED_CELL_X_GAP: f32 = 60.0;
+
+/// Fewest distinct row bands that must hold text in an unruled strip for it to be a column.
+const MIN_TEXT_COLUMN_ROW_BANDS: usize = 2;
+
+/// Whether text centred strictly between `x1` and `x2` falls in at least
+/// `MIN_TEXT_COLUMN_ROW_BANDS` distinct row bands of `ys`. A single caption or margin note in a
+/// gutter is one band, and text of a neighbouring column (centred left or right of the strip)
+/// is not the strip's. A centre belongs to the band that contains it exactly; the snap
+/// tolerance only places a centre on a rule.
+fn strip_holds_text_column(x1: f32, x2: f32, ys: &[f32], text_centers: &[(f32, f32)]) -> bool {
+    let mut bands = std::collections::BTreeSet::new();
+    for &(cx, cy) in text_centers {
+        if cx <= x1 || cx >= x2 {
+            continue;
+        }
+        let band = ys
+            .windows(2)
+            .position(|pair| cy >= pair[0] && cy < pair[1])
+            .or_else(|| {
+                ys.windows(2)
+                    .position(|pair| cy >= pair[0] - SNAP_TOL && cy <= pair[1] + SNAP_TOL)
+            });
+        if let Some(band) = band {
+            bands.insert(band);
+            if bands.len() >= MIN_TEXT_COLUMN_ROW_BANDS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Centres of the unrotated horizontal spans: rotated or vertical text is not a table column
+/// in the page's row bands.
+fn horizontal_text_centers(spans: &[TextSpan]) -> Vec<(f32, f32)> {
+    spans
+        .iter()
+        .filter(|span| span.rotation_degrees == 0.0 && span.wmode == 0)
+        .map(|span| {
+            let center = span.bbox.center();
+            (center.x, center.y)
+        })
+        .collect()
+}
+
 /// Build cells from intersection points.
 /// A cell exists when all four corners (x1,y1), (x2,y1), (x1,y2), (x2,y2) are present
 /// and there is no intermediate intersection between them on either axis.
-fn build_cells_from_intersections(pts: &[Intersection]) -> Vec<IntersectionCell> {
+///
+/// `text_centers` are the centres of unrotated horizontal spans; they decide whether an
+/// over-wide unruled span is a text column (a cell) or an empty gap between grids.
+fn build_cells_from_intersections(
+    pts: &[Intersection],
+    h_edges: &[Edge],
+    v_edges: &[Edge],
+    text_centers: &[(f32, f32)],
+) -> Vec<IntersectionCell> {
     use std::collections::BTreeSet;
 
     let mut xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
@@ -2354,24 +2785,160 @@ fn build_cells_from_intersections(pts: &[Intersection]) -> Vec<IntersectionCell>
 
     let has = |xi: usize, yi: usize| -> bool { present.contains(&(yi * nx + xi)) };
 
+    // Four corners are not four sides. Two unrelated ruled grids that share column X-positions
+    // (the same field layout repeated after a section heading) put crossing points at all four
+    // corners of the graphics-free gap between them, and a cell there swallows whatever text
+    // sits in the gap (xberg-io/xberg#1601). So a cell forms only when each side is a drawn V
+    // edge spanning its Y-range, or when the band between the cell's own top and bottom H rules
+    // is part of a grid: a drawn rule crosses it strictly inside those rules' ends, or drawn
+    // rules close both ends. That keeps rows whose sides are not drawn in that row: merged cells
+    // and full-width section rows, and a zebra-shaded table's unshaded rows, where the only edges
+    // at the outer x are the shaded neighbours' fill sides. A rule at one end only (an enclosing
+    // table's column rule) or past them (a page frame) runs alongside a gap without closing it.
+    // `band_column_groups` (xberg-io/xberg#1580) then merges any boundary no rule divides.
+    // `CELL_RULE_SPAN_TOL`'s doc comment says why this axis does not share
+    // `BAND_RULE_SPAN_TOL`. ~keep
+    let spans_band = |edge: &Edge, y_lo: f32, y_hi: f32| -> bool {
+        edge.start <= y_lo + CELL_RULE_SPAN_TOL && edge.end >= y_hi - CELL_RULE_SPAN_TOL
+    };
+    let v_edge_spans = |x: f32, y_lo: f32, y_hi: f32| -> bool {
+        v_edges
+            .iter()
+            .any(|edge| (edge.coord - x).abs() <= SNAP_TOL && spans_band(edge, y_lo, y_hi))
+    };
+
+    let h_edge_across = |y: f32, x1: f32, x2: f32| -> Option<&Edge> {
+        h_edges
+            .iter()
+            .find(|edge| (edge.coord - y).abs() <= SNAP_TOL && edge.start <= x1 + SNAP_TOL && edge.end >= x2 - SNAP_TOL)
+    };
+
+    // An H rule drawn across both X ends of a candidate cell bounds one continuous row. ~keep
+    let h_rule_spans = |x1: f32, x2: f32, y_lo: f32, y_hi: f32| -> bool {
+        h_edges.iter().any(|edge| {
+            edge.coord >= y_lo - SNAP_TOL
+                && edge.coord <= y_hi + SNAP_TOL
+                && edge.start <= x1 + SNAP_TOL
+                && edge.end >= x2 - SNAP_TOL
+        })
+    };
+    let band_is_ruled = |x1: f32, x2: f32, y_lo: f32, y_hi: f32| -> bool {
+        let (Some(top), Some(bottom)) = (h_edge_across(y_lo, x1, x2), h_edge_across(y_hi, x1, x2)) else {
+            return false;
+        };
+        let (from, to) = (top.start.max(bottom.start), top.end.min(bottom.end));
+        (v_edge_spans(from, y_lo, y_hi) && v_edge_spans(to, y_lo, y_hi))
+            || v_edges
+                .iter()
+                .any(|edge| edge.coord > from + SNAP_TOL && edge.coord < to - SNAP_TOL && spans_band(edge, y_lo, y_hi))
+    };
+
     let mut cells = Vec::new();
     for yi in 0..ny {
         for xi in 0..nx {
             if !has(xi, yi) {
                 continue;
             }
-            let next_xi = ((xi + 1)..nx).find(|&nxi| has(nxi, yi));
-            let next_yi = ((yi + 1)..ny).find(|&nyi| has(xi, nyi));
+            // A divider may end at this row boundary. Try farther crossings
+            // when the nearest one cannot close a cell above it. ~keep
+            let nearest = ((xi + 1)..nx).find(|&next| has(next, yi));
+            let base_divider_ends_below = nearest.is_some_and(|next| {
+                v_edges.iter().any(|edge| {
+                    (edge.coord - xs[next]).abs() <= SNAP_TOL
+                        && edge.start < ys[yi] - SNAP_TOL
+                        && (edge.end - ys[yi]).abs() <= CELL_RULE_SPAN_TOL
+                })
+            });
+            // A box drawn as one closed cell holds dividers that rise from its lower rule and stop
+            // inside it. The nearest crossing then has nothing above it, and the cell widens past it
+            // as it does past a divider that ends below the rule. ~keep
+            let divider_ends_below =
+                base_divider_ends_below || nearest.is_some_and(|next| !((yi + 1)..ny).any(|above| has(next, above)));
+            for (candidate, nxi) in ((xi + 1)..nx).filter(|&nxi| has(nxi, yi)).enumerate() {
+                if candidate > 0 && (!divider_ends_below || candidate > MAX_HEADER_CELL_WIDENING_CANDIDATES) {
+                    break;
+                }
+                let side_closes = |x: f32, nyi: usize| -> bool {
+                    v_edge_spans(x, ys[yi], ys[nyi]) || band_is_ruled(xs[xi], xs[nxi], ys[yi], ys[nyi])
+                };
+                // A neighbouring row separator may end at just one side of a
+                // spanning cell. Find a closing boundary on both sides rather
+                // than abandoning the cell at that one-sided crossing. ~keep
+                let mut next_yi = None;
+                for (candidate_y, nyi) in ((yi + 1)..ny)
+                    .filter(|&nyi| has(xi, nyi) && side_closes(xs[xi], nyi))
+                    .enumerate()
+                {
+                    if has(nxi, nyi)
+                        && side_closes(xs[nxi], nyi)
+                        && (candidate_y == 0
+                            || (v_edge_spans(xs[xi], ys[yi], ys[nyi])
+                                && v_edge_spans(xs[nxi], ys[yi], ys[nyi])
+                                && h_edge_across(ys[yi], xs[xi], xs[nxi]).is_some()
+                                && h_edge_across(ys[nyi], xs[xi], xs[nxi]).is_some()))
+                    {
+                        next_yi = Some(nyi);
+                        break;
+                    }
+                    // Only skip crossings from a neighbouring cell. A rule
+                    // entering this cell is a real internal boundary, even if
+                    // it cannot close at the chosen right edge. ~keep
+                    if h_edges.iter().any(|edge| {
+                        (edge.coord - ys[nyi]).abs() <= SNAP_TOL
+                            && edge.end > xs[xi] + SNAP_TOL
+                            && edge.start < xs[nxi] - SNAP_TOL
+                    }) {
+                        break;
+                    }
+                }
 
-            if let (Some(nxi), Some(nyi)) = (next_xi, next_yi)
-                && has(nxi, nyi)
-            {
-                cells.push(IntersectionCell {
-                    x1: xs[xi],
-                    y1: ys[yi],
-                    x2: xs[nxi],
-                    y2: ys[nyi],
-                });
+                if let Some(nyi) = next_yi
+                    && (candidate == 0
+                        || (v_edge_spans(xs[xi], ys[yi], ys[nyi])
+                            && v_edge_spans(xs[nxi], ys[yi], ys[nyi])
+                            && h_edge_across(ys[yi], xs[xi], xs[nxi]).is_some()
+                            && h_edge_across(ys[nyi], xs[xi], xs[nxi]).is_some()))
+                    // An over-wide span with no H rule across it is the graphics-free gap between
+                    // two side-by-side grids, not a cell, unless text runs down it as a column: a
+                    // table's text column whose own rows are unruled (xberg-io/xberg#3429, SGS lab
+                    // reports). A caption or stray label in the gutter is one row band, not a
+                    // column. Callers that supply only crossings and V edges keep the corner-only
+                    // contract. ~keep
+                    && (h_edges.is_empty()
+                        || xs[nxi] - xs[xi] <= MAX_UNRULED_CELL_X_GAP
+                        || h_rule_spans(xs[xi], xs[nxi], ys[yi], ys[nyi])
+                        || {
+                            // Only the Y levels this strip crosses at both X ends count, walked
+                            // outward from the candidate cell. A level with no crossing at either
+                            // end belongs to an unrelated grid and is skipped; a level crossed at
+                            // one end only breaks the strip. ~keep
+                            let crossed_at_both = |k: usize| has(xi, k) && has(nxi, k);
+                            let crossed_at_either = |k: usize| has(xi, k) || has(nxi, k);
+                            let mut levels = vec![ys[yi], ys[nyi]];
+                            for k in (0..yi).rev().filter(|&k| crossed_at_either(k)) {
+                                if !crossed_at_both(k) {
+                                    break;
+                                }
+                                levels.insert(0, ys[k]);
+                            }
+                            for k in ((nyi + 1)..ny).filter(|&k| crossed_at_either(k)) {
+                                if !crossed_at_both(k) {
+                                    break;
+                                }
+                                levels.push(ys[k]);
+                            }
+                            strip_holds_text_column(xs[xi], xs[nxi], &levels, text_centers)
+                        })
+                {
+                    cells.push(IntersectionCell {
+                        x1: xs[xi],
+                        y1: ys[yi],
+                        x2: xs[nxi],
+                        y2: ys[nyi],
+                        closed_box: candidate > 0 && !base_divider_ends_below,
+                    });
+                    break;
+                }
             }
         }
     }
@@ -2405,10 +2972,36 @@ fn build_extended_grid_cells(h_edges: &[Edge], v_edges: &[Edge]) -> Vec<Intersec
                 y1: ys[yi],
                 x2: xs[xi + 1],
                 y2: ys[yi + 1],
+                closed_box: false,
             });
         }
     }
     cells
+}
+
+/// The V edges that may supply columns to a projected grid.
+///
+/// Projection exists for rules that stand beside the ruled rows without crossing them. A V edge
+/// runs through the horizontal rules it stands under (those whose extent contains its x position)
+/// when it overlaps their vertical span by more than `SNAP_TOL`; a rule that merely hangs from the
+/// span's edge does not. When some V edges run through, the others belong to a section beyond the
+/// span, and projecting them splits the ruled rows where nothing is drawn. When none does, every
+/// rule stands beside the rows and all are kept. ~keep
+fn projectable_v_edges(h_edges: &[Edge], v_edges: &[Edge]) -> Vec<Edge> {
+    let runs_through_rules = |v: &Edge| {
+        let (low, high) = h_edges
+            .iter()
+            .filter(|h| h.start - SNAP_TOL <= v.coord && v.coord <= h.end + SNAP_TOL)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), h| {
+                (low.min(h.coord), high.max(h.coord))
+            });
+        v.end.min(high) - v.start.max(low) > SNAP_TOL
+    };
+    if v_edges.iter().any(runs_through_rules) {
+        v_edges.iter().filter(|v| runs_through_rules(v)).copied().collect()
+    } else {
+        v_edges.to_vec()
+    }
 }
 
 /// Group cells that share edges into tables using union-find.
@@ -2466,6 +3059,71 @@ fn group_cells_into_tables(cells: &[IntersectionCell]) -> Vec<Vec<usize>> {
     groups
 }
 
+/// Attach a spanning header only to an independently established body grid.
+/// A few header boxes alone must not become a newly accepted table: that can
+/// suppress the fallback detector for the real body on the same page. ~keep
+fn attach_spanning_headers(cells: &[IntersectionCell], groups: Vec<Vec<usize>>, min_cells: usize) -> Vec<Vec<usize>> {
+    let mut uf = UnionFind::new(groups.len());
+    for (body_index, body) in groups.iter().enumerate() {
+        if body.len() < min_cells {
+            continue;
+        }
+        // One ruled row can be only a header above an unruled body. Attaching
+        // another heading must not make that fragment claim the whole page. ~keep
+        let first_y = cells[body[0]].y1;
+        if body.iter().all(|&i| (cells[i].y1 - first_y).abs() <= SNAP_TOL) {
+            continue;
+        }
+        let left = body.iter().map(|&i| cells[i].x1).fold(f32::INFINITY, f32::min);
+        let right = body.iter().map(|&i| cells[i].x2).fold(f32::NEG_INFINITY, f32::max);
+        let top = body.iter().map(|&i| cells[i].y2).fold(f32::NEG_INFINITY, f32::max);
+        // A body that holds a closed-box cell has a top edge that varies by column: a header
+        // clears the cells it overlaps in x, not the tallest cell of the body. ~keep
+        let boxed = body.iter().any(|&i| cells[i].closed_box);
+        for (header_index, header) in groups.iter().enumerate() {
+            if body_index == header_index
+                || !header.iter().all(|&i| {
+                    let c = cells[i];
+                    let floor = if boxed {
+                        let below_tops = body
+                            .iter()
+                            .map(|&b| cells[b])
+                            .filter(|b| c.x2.min(b.x2) - c.x1.max(b.x1) > SNAP_TOL)
+                            .map(|b| b.y2)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        if below_tops.is_finite() { below_tops } else { top }
+                    } else {
+                        top
+                    };
+                    c.y1 >= floor - SNAP_TOL && c.x1 >= left - SNAP_TOL && c.x2 <= right + SNAP_TOL
+                })
+            {
+                continue;
+            }
+            let shares_edge = header.iter().any(|&h| {
+                body.iter().any(|&b| {
+                    let (h, b) = (cells[h], cells[b]);
+                    (h.y1 - b.y2).abs() <= SNAP_TOL && h.x2.min(b.x2) - h.x1.max(b.x1) > SNAP_TOL
+                })
+            });
+            if shares_edge {
+                uf.union(body_index, header_index);
+            }
+        }
+    }
+    let mut joined: Vec<Vec<usize>> = uf
+        .groups()
+        .into_values()
+        .map(|indices| {
+            let mut members: Vec<_> = indices.into_iter().flat_map(|i| groups[i].iter().copied()).collect();
+            members.sort_unstable();
+            members
+        })
+        .collect();
+    joined.sort_by_key(|g| g.first().copied().unwrap_or(usize::MAX));
+    joined
+}
+
 /// Minimum number of distinct columns a Y-cluster must carry independent text
 /// evidence in for a row split to be credible. A cluster below this bar is a
 /// single wrapped cell's continuation line, not a second logical row
@@ -2484,6 +3142,7 @@ const MIN_ROW_SPLIT_EVIDENCE_COLUMNS: usize = 2;
 const MIN_EVIDENCED_CLUSTERS_FOR_SPLIT: usize = 2;
 
 /// Split table rows that contain text spans at multiple distinct Y positions into sub-rows.
+/// Also returns each output row's span indices per cell, for the value-gutter split that follows.
 ///
 /// This handles the hybrid case where column boundaries come from vertical lines but there
 /// are no horizontal lines between individual rows. In that scenario the intersection-based
@@ -2523,15 +3182,36 @@ const MIN_EVIDENCED_CLUSTERS_FOR_SPLIT: usize = 2;
 /// (e.g. a label/value pair). For `num_cols == 1` this restores the pre-#1555 behaviour of
 /// accepting any non-empty cluster as evidence; the #1555 guard itself only applies where
 /// it can be evaluated, at `num_cols >= 2`.
+///
+/// The span-index-free form [`split_rows_by_text_positions_with_indices`], kept for the tests that
+/// predate the span-index return value.
+#[cfg(test)]
 fn split_rows_by_text_positions(
     table_rows: Vec<TableRow>,
     row_cell_span_indices: &[Vec<Vec<usize>>],
     spans: &[TextSpan],
     config: &TableDetectionConfig,
 ) -> Vec<TableRow> {
+    split_rows_by_text_positions_with_indices(table_rows, row_cell_span_indices, spans, config).0
+}
+
+/// [`split_rows_by_text_positions`], also returning each output row's span indices per cell so a
+/// later step can cut its cells at text gutters.
+fn split_rows_by_text_positions_with_indices(
+    table_rows: Vec<TableRow>,
+    row_cell_span_indices: &[Vec<Vec<usize>>],
+    spans: &[TextSpan],
+    config: &TableDetectionConfig,
+) -> (Vec<TableRow>, Vec<Vec<Vec<usize>>>) {
     let mut result: Vec<TableRow> = Vec::new();
+    let mut result_indices: Vec<Vec<Vec<usize>>> = Vec::new();
 
     for (row_idx, row) in table_rows.into_iter().enumerate() {
+        if row.is_header {
+            result_indices.push(row_cell_span_indices[row_idx].clone());
+            result.push(row);
+            continue;
+        }
         let cell_indices = &row_cell_span_indices[row_idx];
 
         let mut all_ys: Vec<f32> = Vec::new();
@@ -2544,6 +3224,7 @@ fn split_rows_by_text_positions(
         }
 
         if all_ys.len() <= 1 {
+            result_indices.push(cell_indices.clone());
             result.push(row);
             continue;
         }
@@ -2563,6 +3244,7 @@ fn split_rows_by_text_positions(
         }
 
         if y_clusters.len() <= 1 {
+            result_indices.push(cell_indices.clone());
             result.push(row);
             continue;
         }
@@ -2607,6 +3289,25 @@ fn split_rows_by_text_positions(
         let evidenced_cluster_count = is_evidenced.iter().filter(|&&evidenced| evidenced).count();
 
         if evidenced_cluster_count < MIN_EVIDENCED_CLUSTERS_FOR_SPLIT {
+            result_indices.push(cell_indices.clone());
+            result.push(row);
+            continue;
+        }
+
+        // ~keep Several cells wrapping in one band stagger their lines: each evidenced line then
+        // populates columns its evidenced neighbour does not (name+amount on one baseline,
+        // certification+work on the next). Genuine rows, and bands of repeated multi-line cells,
+        // reuse a column from one evidenced line to the next (#2169).
+        let evidenced_columns: Vec<&Vec<bool>> = cluster_columns
+            .iter()
+            .zip(&is_evidenced)
+            .filter_map(|(columns, &evidenced)| evidenced.then_some(columns))
+            .collect();
+        let staggered_wrapping = evidenced_columns
+            .windows(2)
+            .all(|pair| !pair[0].iter().zip(pair[1].iter()).any(|(&here, &next)| here && next));
+        if staggered_wrapping {
+            result_indices.push(cell_indices.clone());
             result.push(row);
             continue;
         }
@@ -2654,6 +3355,7 @@ fn split_rows_by_text_positions(
         for group_idx in group_order {
             let members = &group_members[group_idx];
             let mut new_row = TableRow::new(row.is_header);
+            let mut new_indices: Vec<Vec<usize>> = Vec::with_capacity(num_cols);
             for ci in 0..num_cols {
                 let matching_indices: Vec<usize> = cell_indices[ci]
                     .iter()
@@ -2669,6 +3371,12 @@ fn split_rows_by_text_positions(
                     })
                     .collect();
 
+                #[cfg(test)]
+                header_source_diagnostic::event("intersection_split_membership", || {
+                    serde_json::json!({
+                        "source_row": row_idx, "output_row": result.len(), "column": ci, "source_span_ids": matching_indices,
+                    })
+                });
                 let cell_text = extract_cell_text(&matching_indices, spans);
                 let mcids: Vec<u32> = matching_indices
                     .iter()
@@ -2693,18 +3401,21 @@ fn split_rows_by_text_positions(
                 new_row.cells.push(TableCell {
                     text: cell_text,
                     spans: cell_spans,
-                    colspan: 1,
+                    // Splitting vertically must preserve horizontal occupancy, even for empty cells.
+                    colspan: row.cells[ci].colspan,
                     rowspan: 1,
                     mcids,
                     bbox: cell_bbox,
                     is_header: row.is_header,
                 });
+                new_indices.push(matching_indices);
             }
+            result_indices.push(new_indices);
             result.push(new_row);
         }
     }
 
-    result
+    (result, result_indices)
 }
 
 /// Strip form-template numbering artifacts and decorative separators from table rows.
@@ -2814,35 +3525,190 @@ fn strip_form_numbering_artifacts(table_rows: &mut Vec<TableRow>) {
 /// section-divider splitting — keeps operating on unmodified page-space
 /// tables exactly as before; only the caller-visible row/column labelling of
 /// the final tables changes for a confidently-rotated table. ~keep
+#[cfg(test)]
 fn detect_tables_from_intersections(
     spans: &[TextSpan],
     lines: &[crate::elements::PathContent],
     config: &TableDetectionConfig,
 ) -> Vec<Table> {
-    let (groups, v_edges, cells_are_intersections) = build_grid_from_lines(lines, config);
+    detect_intersections(
+        spans,
+        lines,
+        config,
+        &SharedLineGeometry::default(),
+        Some(&mut RecoveredIntersection::default()),
+    )
+}
+
+#[derive(Default)]
+struct RecoveredIntersection {
+    bounds: Option<Rect>,
+    double_rule: bool,
+}
+
+/// Geometry of one `(spans, lines)` pair that no `TableDetectionConfig` field affects, computed
+/// on first use and shared by detections of that pair that differ only in configuration.
+///
+/// A value must never be reused for other spans or lines.
+#[derive(Default)]
+pub(crate) struct SharedLineGeometry {
+    text_centers: std::cell::OnceCell<Vec<(f32, f32)>>,
+    edges: std::cell::OnceCell<(Vec<Edge>, Vec<Edge>)>,
+    divider_edges: std::cell::OnceCell<(Vec<Edge>, Vec<Edge>)>,
+    grid: std::cell::OnceCell<GridCells>,
+}
+
+impl SharedLineGeometry {
+    fn edges(&self, lines: &[crate::elements::PathContent]) -> &(Vec<Edge>, Vec<Edge>) {
+        self.edges.get_or_init(|| extract_edges(lines))
+    }
+
+    /// Merged H-edges (to detect full-width lines) and V-edges that are only snapped, NOT
+    /// joined — joining would merge separate per-section V-segments into a single long edge,
+    /// hiding the section boundary discontinuity. ~keep
+    fn divider_edges(&self, lines: &[crate::elements::PathContent]) -> &(Vec<Edge>, Vec<Edge>) {
+        self.divider_edges.get_or_init(|| {
+            let (mut h_edges, mut v_edges) = self.edges(lines).clone();
+            snap_and_merge(&mut h_edges);
+            snap_edges(&mut v_edges);
+            (h_edges, v_edges)
+        })
+    }
+
+    fn grid(&self, spans: &[TextSpan], lines: &[crate::elements::PathContent]) -> &GridCells {
+        self.grid.get_or_init(|| {
+            let (h_edges, v_edges) = self.edges(lines).clone();
+            let text_centers = self.text_centers.get_or_init(|| horizontal_text_centers(spans));
+            build_grid_cells(h_edges, v_edges, spans, text_centers)
+        })
+    }
+}
+
+/// The cells ruling lines form and their connected groups, before any configured bound applies.
+struct GridCells {
+    cells: Vec<IntersectionCell>,
+    groups: Vec<Vec<usize>>,
+    /// The V edges used to build `cells`.
+    v_edges: Vec<Edge>,
+    cells_are_intersections: bool,
+}
+
+fn detect_intersections(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+    shared: &SharedLineGeometry,
+    recovery: Option<&mut RecoveredIntersection>,
+) -> Vec<Table> {
+    let (tables, closed_box_groups) = detect_intersection_tables(spans, lines, config, shared, recovery);
+    mark_closed_box_tables(tables, &closed_box_groups)
+}
+
+/// The tables the ruling lines form and the box of every group that holds a closed-box cell.
+fn detect_intersection_tables(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+    shared: &SharedLineGeometry,
+    mut recovery: Option<&mut RecoveredIntersection>,
+) -> (Vec<Table>, Vec<[f32; 4]>) {
+    let grid = shared.grid(spans, lines);
+    let groups = table_groups_from_cells(grid, config);
+    let (v_edges, cells_are_intersections) = (grid.v_edges.as_slice(), grid.cells_are_intersections);
 
     let mut tables = Vec::new();
+    let mut closed_box_groups: Vec<[f32; 4]> = Vec::new();
     for (group_cells, xs, ys, num_cols) in &groups {
-        let Some((table_rows, row_cell_span_indices)) =
-            assign_spans_to_intersection_grid(group_cells, xs, ys, *num_cols, spans, &v_edges, cells_are_intersections)
+        #[cfg(test)]
+        header_source_diagnostic::grid(group_cells, xs, ys, v_edges, cells_are_intersections);
+        let Some((mut table_rows, mut row_cell_span_indices)) =
+            assign_spans_to_intersection_grid(group_cells, xs, ys, *num_cols, spans, v_edges, cells_are_intersections)
         else {
             continue;
         };
-        let sub_tables = finalize_intersection_tables(table_rows, &row_cell_span_indices, spans, config, *num_cols);
+        if cells_are_intersections {
+            header_bands::retain_drawn_header_bands(
+                &mut table_rows,
+                &mut row_cell_span_indices,
+                group_cells,
+                spans,
+                lines,
+                config.row_tolerance,
+            );
+        }
+        if group_cells.iter().any(|cell| cell.closed_box) {
+            closed_box_groups.push(group_box(group_cells));
+            mark_closed_box_label_rows(&mut table_rows, group_cells);
+        }
+        #[cfg(test)]
+        header_source_diagnostic::event("intersection_assigned", || {
+            serde_json::json!({
+                "rows": header_source_diagnostic::rows(&table_rows), "source_span_ids": row_cell_span_indices,
+            })
+        });
+        if cells_are_intersections
+            && groups.len() == 1
+            && let Some(evidence) = recovery.as_deref_mut()
+            && let Some(table) =
+                filled_cells::preserve_record_bands(&table_rows, &row_cell_span_indices, spans, lines, config)
+        {
+            evidence.bounds = table.bbox;
+            return (vec![table], closed_box_groups);
+        }
+        let mut sub_tables = finalize_intersection_tables(
+            table_rows,
+            &row_cell_span_indices,
+            spans,
+            config,
+            *num_cols,
+            cells_are_intersections.then_some(lines),
+        );
+        if cells_are_intersections
+            && let Some(evidence) = recovery.as_deref_mut()
+            && !sub_tables.iter().any(Table::is_real_grid)
+            && let Some(recovered) = painted_double_rule_grid::recover(group_cells, xs, ys, spans, lines, config)
+        {
+            if groups.len() == 1 {
+                evidence.bounds = recovered.bbox;
+                evidence.double_rule = true;
+            }
+            sub_tables = vec![recovered];
+        }
+        #[cfg(test)]
+        header_source_diagnostic::event("intersection_finalized", || {
+            header_source_diagnostic::tables(&sub_tables)
+        });
         tables.extend(sub_tables);
     }
 
-    merge_vertically_adjacent_tables(&mut tables);
-
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_before_merge", || {
+        header_source_diagnostic::tables(&tables)
+    });
+    if tables.is_empty() {
+        return (tables, closed_box_groups);
+    }
     // Post-merge: split tables at section dividers — full-width horizontal
-    // lines that indicate separate form sections within a single grid.
-    // Use merged H-edges (to detect full-width lines) but only snap (do NOT
-    // join) V-edges — joining would merge separate per-section V-segments
-    // into a single long edge, hiding the section boundary discontinuity. ~keep
-    let (mut h_edges, mut v_edges) = extract_edges(lines);
-    snap_and_merge(&mut h_edges);
-    snap_edges(&mut v_edges);
-    tables = split_tables_at_section_dividers(tables, &h_edges, &v_edges, config);
+    // lines that indicate separate form sections within a single grid. ~keep
+    let (h_edges, v_edges) = shared.divider_edges(lines);
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_divider_edges", || {
+        serde_json::json!({
+            "horizontal": h_edges.iter().map(|edge| [edge.coord, edge.start, edge.end]).collect::<Vec<_>>(),
+            "vertical": v_edges.iter().map(|edge| [edge.coord, edge.start, edge.end]).collect::<Vec<_>>(),
+        })
+    });
+    let (stacked_row_cuts, restart_members) = merge_vertically_adjacent_tables(&mut tables, h_edges, v_edges);
+    for table in &mut tables {
+        source_headers::infer_complete_leading_header(table, lines);
+    }
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_merged", || header_source_diagnostic::tables(&tables));
+    tables = split_tables_at_section_dividers(tables, stacked_row_cuts, &restart_members, h_edges, v_edges, config);
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_section_split", || {
+        header_source_diagnostic::tables(&tables)
+    });
 
     // GH#1358 fix, gated by `BUCKET_TABLE_GRID_IN_ROTATED_FRAME`: applied last
     // so every physical/page-space step above (grid building, row splitting,
@@ -2853,25 +3719,57 @@ fn detect_tables_from_intersections(
         tables = tables.into_iter().map(reorient_table_to_rotated_frame).collect();
     }
 
-    tables
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_final", || header_source_diagnostic::tables(&tables));
+    (tables, closed_box_groups)
 }
 
-/// Steps 1-4: extract edges, find intersections, build cells, and group them
-/// into per-table cell groups with their grid boundaries.
-///
-/// Returns one `(group_cells, xs, ys, num_cols)` tuple per table group, plus the V edges used
-/// to build the cells and whether they came from real crossings (`cells_are_intersections`) —
-/// both needed downstream by `band_column_groups` (xberg-io/xberg#1580).
+#[cfg(test)]
 fn build_grid_from_lines(
     lines: &[crate::elements::PathContent],
+    spans: &[TextSpan],
+    text_centers: &[(f32, f32)],
     config: &TableDetectionConfig,
 ) -> (Vec<(Vec<IntersectionCell>, Vec<f32>, Vec<f32>, usize)>, Vec<Edge>, bool) {
-    let (mut h_edges, mut v_edges) = extract_edges(lines);
+    let (h_edges, v_edges) = extract_edges(lines);
+    let grid = build_grid_cells(h_edges, v_edges, spans, text_centers);
+    (
+        table_groups_from_cells(&grid, config),
+        grid.v_edges,
+        grid.cells_are_intersections,
+    )
+}
+
+/// Steps 1-3 and the grouping of step 4: from the extracted edges, find intersections, build
+/// cells and connect them into groups. Nothing here reads a `TableDetectionConfig`.
+///
+/// Records the V edges used to build the cells and whether they came from real crossings
+/// (`cells_are_intersections`) — both needed downstream by `band_column_groups`
+/// (xberg-io/xberg#1580).
+///
+/// `spans` close the open outer columns of interior-ruled tables; `text_centers` are the
+/// centres of their unrotated horizontal spans (`horizontal_text_centers`), computed once by
+/// the caller, and keep an unruled text column inside a ruled table.
+fn build_grid_cells(
+    mut h_edges: Vec<Edge>,
+    mut v_edges: Vec<Edge>,
+    spans: &[TextSpan],
+    text_centers: &[(f32, f32)],
+) -> GridCells {
+    let no_cells = |v_edges, cells_are_intersections| GridCells {
+        cells: Vec::new(),
+        groups: Vec::new(),
+        v_edges,
+        cells_are_intersections,
+    };
     snap_and_merge(&mut h_edges);
     snap_and_merge(&mut v_edges);
+    run_inset_rules_on_to_crossed_frame(&mut h_edges, &v_edges);
+    let open_column_edges = open_outer_column_edges(&h_edges, &v_edges, spans);
+    v_edges.extend(open_column_edges);
 
     if h_edges.len() < 2 || v_edges.len() < 2 {
-        return (Vec::new(), v_edges, false);
+        return no_cells(v_edges, false);
     }
 
     let intersections = find_intersections(&h_edges, &v_edges);
@@ -2883,7 +3781,7 @@ fn build_grid_from_lines(
     if intersections.len() < 4 {
         filter_edges_by_coverage(&mut h_edges, &mut v_edges);
         if h_edges.len() < 2 || v_edges.len() < 2 {
-            return (Vec::new(), v_edges, false);
+            return no_cells(v_edges, false);
         }
     }
 
@@ -2893,10 +3791,13 @@ fn build_grid_from_lines(
     // (xberg-io/xberg#1580) — an extended grid has no V edge that ever spans any band, so
     // merging there would collapse every row to one cell instead of narrowing a phantom cut.
     let (cells, cells_are_intersections) = if intersections.len() >= 4 {
-        let c = build_cells_from_intersections(&intersections);
+        let c = build_cells_from_intersections(&intersections, &h_edges, &v_edges, text_centers);
         if c.is_empty() {
             // Lines exist but don't form real intersection cells — try extended grid. ~keep
-            (build_extended_grid_cells(&h_edges, &v_edges), false)
+            (
+                build_extended_grid_cells(&h_edges, &projectable_v_edges(&h_edges, &v_edges)),
+                false,
+            )
         } else {
             (c, true)
         }
@@ -2904,13 +3805,35 @@ fn build_grid_from_lines(
         // H and V lines don't physically cross (e.g. Census table: H-lines in
         // header area, V tick marks in data area). Build a virtual grid by
         // projecting all V-line X positions across all H-line Y positions. ~keep
-        (build_extended_grid_cells(&h_edges, &v_edges), false)
+        (
+            build_extended_grid_cells(&h_edges, &projectable_v_edges(&h_edges, &v_edges)),
+            false,
+        )
     };
     if cells.is_empty() {
-        return (Vec::new(), v_edges, cells_are_intersections);
+        return no_cells(v_edges, cells_are_intersections);
     }
 
-    let table_groups = group_cells_into_tables(&cells);
+    let groups = group_cells_into_tables(&cells);
+    GridCells {
+        cells,
+        groups,
+        v_edges,
+        cells_are_intersections,
+    }
+}
+
+/// Rest of step 4: the cell groups a configuration accepts, each as a
+/// `(group_cells, xs, ys, num_cols)` tuple with its grid boundaries.
+fn table_groups_from_cells(
+    grid: &GridCells,
+    config: &TableDetectionConfig,
+) -> Vec<(Vec<IntersectionCell>, Vec<f32>, Vec<f32>, usize)> {
+    let cells = &grid.cells;
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    let table_groups = attach_spanning_headers(cells, grid.groups.clone(), config.min_table_cells);
     let mut result = Vec::new();
     for group in &table_groups {
         let group_cells: Vec<IntersectionCell> = group.iter().map(|&i| cells[i]).collect();
@@ -2938,12 +3861,346 @@ fn build_grid_from_lines(
         }
 
         if num_cols < config.min_table_columns || num_cols > config.max_table_columns {
+            tracing::debug!(
+                check = "table_groups_from_cells",
+                reason = "column_count",
+                cols = num_cols,
+                min_cols = config.min_table_columns,
+                max_cols = config.max_table_columns,
+                rows = ys.len() - 1,
+                x = ?(xs.first(), xs.last()),
+                y = ?(ys.first(), ys.last()),
+                "table candidate rejected"
+            );
             continue;
         }
 
         result.push((group_cells, xs, ys, num_cols));
     }
-    (result, v_edges, cells_are_intersections)
+    result
+}
+
+/// Narrowest strip, in points, between a horizontal rule's end and the outermost vertical rule
+/// crossing it that is read as an undrawn outer column. Rules drawn a few points past a fully
+/// ruled table's frame stay well under it; the narrowest open column measured on the Federal
+/// Register tables (2026-14578's `PBR`) is 32pt. ~keep
+const MIN_OPEN_COLUMN_WIDTH: f32 = 20.0;
+
+/// Fewest distinct column rules crossing a run of horizontal rules for their overhang to be read as
+/// open outer columns without further evidence. With fewer, the strips beyond the rule are two halves
+/// that may each hold unruled value columns (the IRS Publication 15-T percentage tables), and the
+/// overhang is read as open columns only when no strip holds several text columns. ~keep
+const MIN_COLUMN_RULES_FOR_OPEN_COLUMNS: usize = 2;
+
+/// Smallest horizontal gap, in points, between two runs of text on one line for them to sit in
+/// different columns of an unruled strip. A phrase's word gaps stay under it.
+const MIN_TEXT_COLUMN_GAP: f32 = 10.0;
+
+/// Fewest gap-separated runs on one line for a strip to hold several text columns.
+const MIN_STRIP_TEXT_COLUMNS: usize = 3;
+
+/// A horizontal rule whose end lies beyond the outermost vertical rule crossing it on one side.
+struct OpenRuleEnd {
+    rule: Edge,
+    end: f32,
+    outermost: f32,
+    columns: Vec<f32>,
+}
+
+/// Vertical edges closing the outer columns of a table ruled only between its columns.
+///
+/// Federal Register tables, booktabs-style arXiv tables and zoning schedules draw horizontal
+/// rules across the whole table but vertical rules only between columns, so the grid's
+/// columns ran from the first vertical rule to the last: the stub column (`Stock`, `County
+/// subarea`) and the last value column fell outside the table and their text became a
+/// paragraph (2026-14578 tables 2, 3, 6 and 7; 2026-13845 tables 2 and 3). Where at least two
+/// rules joined by column rules run on past their outermost column rule by
+/// `MIN_OPEN_COLUMN_WIDTH` to a common end, and text lies wholly in that strip between them,
+/// the end is a column edge. A table whose frame is drawn, or whose rules overhang an empty
+/// margin, is unchanged, and so is one divided by a single column rule whose halves each hold
+/// several text columns. ~keep
+fn open_outer_column_edges(h_edges: &[Edge], v_edges: &[Edge], spans: &[TextSpan]) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    if spans.is_empty() {
+        return edges;
+    }
+    for left_side in [true, false] {
+        let mut groups: Vec<Vec<OpenRuleEnd>> = Vec::new();
+        for rule in h_edges {
+            let crossing_edges: Vec<Edge> = v_edges
+                .iter()
+                .filter(|v| {
+                    v.coord > rule.start + SNAP_TOL
+                        && v.coord < rule.end - SNAP_TOL
+                        && rule.coord >= v.start - SNAP_TOL
+                        && rule.coord <= v.end + SNAP_TOL
+                })
+                .copied()
+                .collect();
+            let mut crossing: Vec<f32> = crossing_edges.iter().map(|v| v.coord).collect();
+            crossing.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            crossing.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
+            let outermost = if left_side {
+                crossing.iter().copied().fold(f32::INFINITY, f32::min)
+            } else {
+                crossing.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            };
+            let end = if left_side { rule.start } else { rule.end };
+            if !outermost.is_finite() || (outermost - end).abs() < MIN_OPEN_COLUMN_WIDTH {
+                continue;
+            }
+            // A frame drawn at the end closes the strip. So does a frame the rule stops short of
+            // by less than an open column's width once another rule of the same table crosses it
+            // (a rule that also crosses one of this rule's column rules): the frame is then a grid
+            // boundary already, and an edge at this rule's end would cut a sliver column off it. A
+            // frame no rule of the table reaches, such as a page border, forms no crossing with
+            // it, so the rule's end stays the column edge. ~keep
+            let end_is_drawn = v_edges.iter().any(|v| {
+                let beyond_end = if left_side { end - v.coord } else { v.coord - end };
+                let spans_rule = rule.coord >= v.start - SNAP_TOL && rule.coord <= v.end + SNAP_TOL;
+                spans_rule
+                    && (beyond_end.abs() <= SNAP_TOL
+                        || ((0.0..MIN_OPEN_COLUMN_WIDTH).contains(&beyond_end)
+                            && frame_is_crossed_by_table(v, h_edges, &crossing_edges)))
+            });
+            if end_is_drawn {
+                continue;
+            }
+            let open_end = OpenRuleEnd {
+                rule: *rule,
+                end,
+                outermost,
+                columns: crossing,
+            };
+            match groups.iter_mut().find(|group| (group[0].end - end).abs() <= SNAP_TOL) {
+                Some(group) => group.push(open_end),
+                None => groups.push(vec![open_end]),
+            }
+        }
+        for mut group in groups {
+            group.sort_by(|a, b| crate::utils::safe_float_cmp(a.rule.coord, b.rule.coord));
+            let mut run_start = 0;
+            for index in 1..=group.len() {
+                // Consecutive rules belong to one table when a column rule runs between them.
+                let linked = index < group.len() && {
+                    let (lower, upper) = (&group[index - 1].rule, &group[index].rule);
+                    v_edges.iter().any(|v| {
+                        v.coord > lower.start.max(upper.start) + SNAP_TOL
+                            && v.coord < lower.end.min(upper.end) - SNAP_TOL
+                            && v.start <= lower.coord + SNAP_TOL
+                            && v.end >= upper.coord - SNAP_TOL
+                    })
+                };
+                if linked {
+                    continue;
+                }
+                let run = &group[run_start..index];
+                run_start = index;
+                let [first, .., last] = run else {
+                    continue;
+                };
+                // The strip beyond every band's outermost column rule.
+                let (low, high) = if left_side {
+                    let inner = run.iter().map(|open| open.outermost).fold(f32::INFINITY, f32::min);
+                    (first.end, inner)
+                } else {
+                    let inner = run.iter().map(|open| open.outermost).fold(f32::NEG_INFINITY, f32::max);
+                    (inner, first.end)
+                };
+                let mut columns: Vec<f32> = run.iter().flat_map(|open| open.columns.iter().copied()).collect();
+                columns.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+                columns.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
+                let (bottom, top) = (first.rule.coord, last.rule.coord);
+                let holds_text = spans.iter().any(|span| {
+                    let center_y = span.bbox.center().y;
+                    !span.text.trim().is_empty()
+                        && span.bbox.left() >= low - SNAP_TOL
+                        && span.bbox.right() <= high + SNAP_TOL
+                        && center_y > bottom
+                        && center_y < top
+                });
+                let halves_hold_columns = columns.len() < MIN_COLUMN_RULES_FOR_OPEN_COLUMNS
+                    && strip_holds_text_columns(spans, low, high, bottom, top);
+                if holds_text && !halves_hold_columns {
+                    edges.push(Edge {
+                        coord: first.end,
+                        start: bottom,
+                        end: top,
+                    });
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// The vertical rule spanning `rule` nearest its left (`left_side`) or right end, among those the
+/// end stops at most `MIN_OPEN_COLUMN_WIDTH` short of or runs at most that far past, with the
+/// end's inset (positive when the end stops short). A rule that stops short of one frame line can
+/// overhang the other.
+fn frame_near_rule_end(rule: &Edge, v_edges: &[Edge], left_side: bool) -> Option<(usize, f32)> {
+    v_edges
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| rule.coord >= v.start - SNAP_TOL && rule.coord <= v.end + SNAP_TOL)
+        .map(|(index, v)| {
+            let inset = if left_side {
+                rule.start - v.coord
+            } else {
+                v.coord - rule.end
+            };
+            (index, inset)
+        })
+        .filter(|(_, inset)| (-MIN_OPEN_COLUMN_WIDTH..MIN_OPEN_COLUMN_WIDTH).contains(inset))
+        .min_by(|a, b| crate::utils::safe_float_cmp(a.1.abs(), b.1.abs()))
+}
+
+/// Runs horizontal rules that stop just inside a drawn frame on to it, where a rule of the table
+/// crosses the frame.
+///
+/// A table can draw its frame and one rule across it (often the bottom rule) while its other rules
+/// start a few points inside the frame. Those rules form no corner with the frame within
+/// `SNAP_TOL`, so the grid kept only the ruled value columns, and the stub and last columns were
+/// lost (#3538). The ends are run on only when every rule between the two frame lines reaches
+/// both of them within `MIN_OPEN_COLUMN_WIDTH`, so the frame then closes every band. A table
+/// some of whose rules end far short of a frame line draws non-touching corners on purpose and
+/// keeps its line-cluster reading (the `pdf_mixed_ruled_tiers` header fixtures). ~keep
+fn run_inset_rules_on_to_crossed_frame(h_edges: &mut [Edge], v_edges: &[Edge]) {
+    let crosses = |rule: &Edge, v: &Edge| {
+        v.coord >= rule.start - SNAP_TOL
+            && v.coord <= rule.end + SNAP_TOL
+            && rule.coord >= v.start - SNAP_TOL
+            && rule.coord <= v.end + SNAP_TOL
+    };
+    // Each frame pair with the inset rules that reach it.
+    let mut frames: Vec<((usize, usize), usize)> = h_edges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            let (left, left_inset) = frame_near_rule_end(rule, v_edges, true)?;
+            let (right, right_inset) = frame_near_rule_end(rule, v_edges, false)?;
+            (left_inset > SNAP_TOL || right_inset > SNAP_TOL).then_some(((left, right), index))
+        })
+        .collect();
+    frames.sort_unstable_by_key(|&(pair, _)| pair);
+    let mut extensions: Vec<(usize, f32, f32)> = Vec::new();
+    for inset in frames.chunk_by(|a, b| a.0 == b.0) {
+        let (left, right) = inset[0].0;
+        let (left_frame, right_frame) = (&v_edges[left], &v_edges[right]);
+        // The table's column rules are the segments its inset rules cross, so a segment elsewhere
+        // on the page at a column's x is no evidence that a rule of this table crosses the frame.
+        let columns: Vec<Edge> = v_edges
+            .iter()
+            .filter(|v| {
+                v.coord > left_frame.coord + SNAP_TOL
+                    && v.coord < right_frame.coord - SNAP_TOL
+                    && inset.iter().any(|&(_, index)| crosses(&h_edges[index], v))
+            })
+            .copied()
+            .collect();
+        let (bottom, top) = (
+            left_frame.start.max(right_frame.start),
+            left_frame.end.min(right_frame.end),
+        );
+        let members: Vec<usize> = h_edges
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                rule.coord >= bottom - SNAP_TOL
+                    && rule.coord <= top + SNAP_TOL
+                    && rule.end > left_frame.coord + SNAP_TOL
+                    && rule.start < right_frame.coord - SNAP_TOL
+            })
+            .map(|(index, _)| index)
+            .collect();
+        // A rule reaches a frame line its end is on or past, even beside a nearer segment, or one
+        // it stops short of when that line is the vertical nearest its end.
+        let reaches = |rule: &Edge, left_side: bool| {
+            let (frame, index) = if left_side {
+                (left_frame, left)
+            } else {
+                (right_frame, right)
+            };
+            let inset = if left_side {
+                rule.start - frame.coord
+            } else {
+                frame.coord - rule.end
+            };
+            inset <= 0.0 || frame_near_rule_end(rule, v_edges, left_side).is_some_and(|(near, _)| near == index)
+        };
+        let closes_every_band = members
+            .iter()
+            .all(|&index| reaches(&h_edges[index], true) && reaches(&h_edges[index], false));
+        if !closes_every_band
+            || !frame_is_crossed_by_table(left_frame, h_edges, &columns)
+            || !frame_is_crossed_by_table(right_frame, h_edges, &columns)
+        {
+            continue;
+        }
+        extensions.extend(
+            members
+                .into_iter()
+                .map(|index| (index, left_frame.coord, right_frame.coord)),
+        );
+    }
+    for (index, left, right) in extensions {
+        let rule = &mut h_edges[index];
+        rule.start = rule.start.min(left);
+        rule.end = rule.end.max(right);
+    }
+}
+
+/// Whether a horizontal rule of the table whose column rules are `columns` reaches the vertical
+/// `frame`, giving it a grid crossing: the rule crosses the frame and one of those column rule
+/// segments, not merely another segment at a column's x.
+fn frame_is_crossed_by_table(frame: &Edge, h_edges: &[Edge], columns: &[Edge]) -> bool {
+    let crosses = |h: &Edge, v: &Edge| {
+        v.coord >= h.start - SNAP_TOL
+            && v.coord <= h.end + SNAP_TOL
+            && h.coord >= v.start - SNAP_TOL
+            && h.coord <= v.end + SNAP_TOL
+    };
+    h_edges
+        .iter()
+        .any(|h| crosses(h, frame) && columns.iter().any(|column| crosses(h, column)))
+}
+
+/// Whether the strip `low..high` between `bottom` and `top` holds a line of text in several columns:
+/// at least [`MIN_STRIP_TEXT_COLUMNS`] runs on one line, each [`MIN_TEXT_COLUMN_GAP`] apart.
+fn strip_holds_text_columns(spans: &[TextSpan], low: f32, high: f32, bottom: f32, top: f32) -> bool {
+    let mut inside: Vec<&TextSpan> = spans
+        .iter()
+        .filter(|span| {
+            let center_y = span.bbox.center().y;
+            !span.text.trim().is_empty()
+                && span.bbox.left() >= low - SNAP_TOL
+                && span.bbox.right() <= high + SNAP_TOL
+                && center_y > bottom
+                && center_y < top
+        })
+        .collect();
+    inside.sort_by(|a, b| {
+        crate::utils::safe_float_cmp(b.bbox.center().y, a.bbox.center().y)
+            .then(crate::utils::safe_float_cmp(a.bbox.left(), b.bbox.left()))
+    });
+    let mut line_start = 0;
+    while line_start < inside.len() {
+        let line_y = inside[line_start].bbox.center().y;
+        let line_end = inside[line_start..]
+            .iter()
+            .position(|span| (span.bbox.center().y - line_y).abs() > SNAP_TOL)
+            .map_or(inside.len(), |offset| line_start + offset);
+        let line = &inside[line_start..line_end];
+        let runs = 1 + line
+            .windows(2)
+            .filter(|pair| pair[1].bbox.left() - pair[0].bbox.right() >= MIN_TEXT_COLUMN_GAP)
+            .count();
+        if runs >= MIN_STRIP_TEXT_COLUMNS {
+            return true;
+        }
+        line_start = line_end;
+    }
+    false
 }
 
 /// Tolerance for judging whether a V edge spans a row band's full height.
@@ -3026,13 +4283,33 @@ fn assign_spans_to_intersection_grid(
         return None;
     };
 
-    let col_of = |x: f32| -> Option<usize> { (0..num_cols).find(|&c| (xs[c] - x).abs() <= SNAP_TOL) };
-    let row_of = |y: f32| -> Option<usize> { (0..num_rows).find(|&r| (ys[r] - y).abs() <= SNAP_TOL) };
+    let boundary_index = |value: f32, boundaries: &[f32]| {
+        boundaries
+            .iter()
+            .position(|&boundary| (boundary - value).abs() <= SNAP_TOL)
+    };
 
+    // A detected cell can cover several grid intervals when neighbouring cells
+    // introduce intermediate row or column boundaries. Mark its entire area;
+    // each span is still assigned to just one interval below. ~keep
     let mut grid_has_cell = vec![vec![false; num_cols]; num_rows];
-    for c in group_cells {
-        if let (Some(ci), Some(ri)) = (col_of(c.x1), row_of(c.y1)) {
-            grid_has_cell[ri][ci] = true;
+    for cell in group_cells {
+        if let (Some(left), Some(right), Some(bottom), Some(top)) = (
+            boundary_index(cell.x1, xs),
+            boundary_index(cell.x2, xs),
+            boundary_index(cell.y1, ys),
+            boundary_index(cell.y2, ys),
+        ) {
+            // `boundary_index` proves each boundary exists in `xs`/`ys`, not that the
+            // pair is ordered: two boundaries within SNAP_TOL of each other can snap to
+            // indices in either order. `arr[bottom..top]` panics unconditionally on
+            // bottom > top, so require ordering here and skip malformed geometry instead
+            // of aborting the whole extraction. ~keep
+            if bottom < top && left < right {
+                for row in &mut grid_has_cell[bottom..top] {
+                    row[left..right].fill(true);
+                }
+            }
         }
     }
 
@@ -3090,8 +4367,8 @@ fn assign_spans_to_intersection_grid(
             }
 
             // Concatenate columns left-to-right so spans on one visual line stay in reading
-            // order: `extract_cell_text` only re-sorts by Y, and each column's own span list
-            // is already confined to that column's X range. ~keep
+            // order: `extract_cell_text` re-sorts only by line (and by X within a left-to-right
+            // line), and each column's own span list is already confined to that column's X range. ~keep
             let group_span_indices: Vec<usize> = (first_col..=last_col)
                 .flat_map(|ci| grid_spans[ri][ci].iter().copied())
                 .collect();
@@ -3261,6 +4538,7 @@ fn reorient_table_to_rotated_frame(table: Table) -> Table {
         has_header: table.has_header,
         col_count,
         bbox: table.bbox,
+        closed_box: table.closed_box,
     }
 }
 
@@ -3316,15 +4594,39 @@ fn rotate_table_rows(rows: &[TableRow], rotation_degrees: f32) -> Option<(Vec<Ta
 /// Row splitting, form-artifact stripping, empty-row splitting, and bbox
 /// computation. Produces the final `Table` entries for one table group.
 fn finalize_intersection_tables(
-    table_rows: Vec<TableRow>,
+    mut table_rows: Vec<TableRow>,
     row_cell_span_indices: &[Vec<Vec<usize>>],
     spans: &[TextSpan],
     config: &TableDetectionConfig,
     num_cols: usize,
+    source_header_paths: Option<&[crate::elements::PathContent]>,
 ) -> Vec<Table> {
-    let mut table_rows = split_rows_by_text_positions(table_rows, row_cell_span_indices, spans, config);
-
+    if let Some(paths) = source_header_paths {
+        source_headers::retain_wrapped_leading_header(&mut table_rows, paths, config.row_tolerance);
+    }
+    let (table_rows, row_cell_span_indices) =
+        split_rows_by_text_positions_with_indices(table_rows, row_cell_span_indices, spans, config);
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_rows_split", || {
+        header_source_diagnostic::rows(&table_rows)
+    });
+    let (mut table_rows, num_cols) = value_gutters::split(
+        table_rows,
+        &row_cell_span_indices,
+        spans,
+        num_cols,
+        config.max_table_columns,
+    );
     strip_form_numbering_artifacts(&mut table_rows);
+    #[cfg(test)]
+    header_source_diagnostic::event("intersection_rows_stripped", || {
+        header_source_diagnostic::rows(&table_rows)
+    });
+    if let Some(paths) = source_header_paths {
+        for segment in table_rows.split_mut(|row| row.cells.iter().all(|cell| cell.text.is_empty())) {
+            source_headers::retain_grouped_leaf_header(segment, paths, num_cols);
+        }
+    }
 
     // Split on completely empty rows (same strategy as cluster-based approach). ~keep
     let mut tables = Vec::new();
@@ -3365,11 +4667,13 @@ fn finalize_intersection_tables(
             } else {
                 None
             };
+            let has_header = sub_rows.iter().any(|row| row.is_header);
             tables.push(Table {
                 rows: sub_rows,
-                has_header: false,
+                has_header,
                 col_count: num_cols,
                 bbox: sub_bbox,
+                closed_box: false,
             });
         }
         sub_start = sub_end;
@@ -3386,16 +4690,37 @@ const SECTION_DIVIDER_WIDTH_RATIO: f32 = 0.80;
 /// original table may have been broken into multiple smaller ones.
 fn split_tables_at_section_dividers(
     tables: Vec<Table>,
+    stacked_row_cuts: Vec<Option<Vec<usize>>>,
+    restart_members: &[bool],
     h_edges: &[Edge],
     v_edges: &[Edge],
     config: &TableDetectionConfig,
 ) -> Vec<Table> {
     let mut result = Vec::new();
-    for table in tables {
-        let parts = split_table_at_section_dividers(table, h_edges, v_edges, config);
+    for ((mut table, cuts), &restart_member) in tables.into_iter().zip(stacked_row_cuts).zip(restart_members) {
+        // Divider matching needs physically consecutive rows in a restart chain. ~keep
+        if restart_member && let Some(cuts) = &cuts {
+            order_stacked_fragments(&mut table.rows, cuts);
+        }
+        let mut parts = split_table_at_section_dividers(table, h_edges, v_edges, config, restart_member);
+        if !restart_member && let (Some(cuts), [table]) = (cuts, parts.as_mut_slice()) {
+            order_stacked_fragments(&mut table.rows, &cuts);
+        }
         result.extend(parts);
     }
     result
+}
+
+fn order_stacked_fragments(rows: &mut [TableRow], cuts: &[usize]) {
+    if cuts.last().is_none_or(|cut| *cut >= rows.len()) {
+        return;
+    }
+    let mut start = 0;
+    for end in cuts.iter().copied().chain(std::iter::once(rows.len())) {
+        rows[start..end].reverse();
+        start = end;
+    }
+    rows.reverse();
 }
 
 /// Split a single table at section divider lines.
@@ -3408,6 +4733,7 @@ fn split_table_at_section_dividers(
     h_edges: &[Edge],
     v_edges: &[Edge],
     config: &TableDetectionConfig,
+    descending_rows: bool,
 ) -> Vec<Table> {
     let Some(bbox) = table.bbox else {
         return vec![table];
@@ -3437,6 +4763,7 @@ fn split_table_at_section_dividers(
         .collect();
 
     let mut divider_ys: Vec<f32> = Vec::new();
+    let mut internal_rule_ys: Vec<f32> = Vec::new();
     for edge in h_edges {
         let overlap_start = edge.start.max(table_left);
         let overlap_end = edge.end.min(table_right);
@@ -3448,6 +4775,7 @@ fn split_table_at_section_dividers(
         if y <= top + margin || y >= bottom - margin {
             continue;
         }
+        internal_rule_ys.push(y);
         let cross_margin = SNAP_TOL + 1.0;
         let crossings = relevant_v_edges
             .iter()
@@ -3466,6 +4794,18 @@ fn split_table_at_section_dividers(
 
     divider_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
     divider_ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
+    internal_rule_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    internal_rule_ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
+
+    // A V rule stopping at an H rule is section evidence only when the other rules on the
+    // table behave differently. Word draws cell borders as one bar per cell with a corner
+    // square at each crossing, so every V rule terminates at every H rule and every internal
+    // rule qualifies above; splitting there turns a ruled table into one-row fragments that
+    // fall under `min_table_cells` and vanish (GH#1656). With a single internal rule there is
+    // nothing to compare against, so that case keeps the split. ~keep
+    if internal_rule_ys.len() >= 2 && divider_ys.len() == internal_rule_ys.len() {
+        return vec![table];
+    }
 
     let row_bounds: Vec<Option<(f32, f32)>> = table
         .rows
@@ -3486,6 +4826,12 @@ fn split_table_at_section_dividers(
     let mut split_after: Vec<usize> = Vec::new();
     let tol = SNAP_TOL + 2.0; // generous tolerance for matching divider to row boundary ~keep
     for &dy in &divider_ys {
+        if descending_rows {
+            if let Some(index) = nearest_descending_section_cut(&row_bounds, dy, tol) {
+                split_after.push(index);
+            }
+            continue;
+        }
         let mut best_idx: Option<usize> = None;
         let mut best_dist = f32::INFINITY;
         for (i, bounds) in row_bounds.iter().enumerate() {
@@ -3518,11 +4864,146 @@ fn split_table_at_section_dividers(
         return vec![table];
     }
 
+    let Some(legacy_sections) = build_table_sections(&table, &split_after, config.min_table_cells) else {
+        let exact = exact_section_cuts(&row_bounds, &divider_ys, &split_after);
+        return split_around_undersized_sections(
+            table,
+            exact.as_deref().unwrap_or(&split_after),
+            config.min_table_cells,
+        );
+    };
+    let Some(exact) = exact_section_cuts(&row_bounds, &divider_ys, &split_after) else {
+        return legacy_sections;
+    };
+
+    // The new cut can move a row only within an already admitted rectangular split. ~keep
+    if !has_complete_section_rows(&table)
+        || !passes_section_admission(&table)
+        || !legacy_sections.iter().all(passes_section_admission)
+    {
+        return legacy_sections;
+    }
+    build_table_sections(&table, &exact, config.min_table_cells)
+        .filter(|sections| sections.iter().all(passes_section_admission))
+        .unwrap_or(legacy_sections)
+}
+
+fn nearest_descending_section_cut(rows: &[Option<(f32, f32)>], divider: f32, tolerance: f32) -> Option<usize> {
+    rows.windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            let distance = pair[0]
+                .map_or(f32::INFINITY, |(low, _)| (divider - low).abs())
+                .min(pair[1].map_or(f32::INFINITY, |(_, high)| (divider - high).abs()));
+            (distance <= tolerance).then_some((index, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
+fn exact_section_cuts(row_bounds: &[Option<(f32, f32)>], divider_ys: &[f32], legacy: &[usize]) -> Option<Vec<usize>> {
+    let mut exact: Vec<_> = divider_ys
+        .iter()
+        .map(|divider| {
+            let mut hits = row_bounds.windows(2).enumerate().filter_map(|(index, pair)| {
+                let [Some((lo, hi)), Some((next_lo, next_hi))] = pair else {
+                    return None;
+                };
+                let upper_first = lo.total_cmp(divider).is_eq() && next_hi.total_cmp(divider).is_eq();
+                let lower_first = hi.total_cmp(divider).is_eq() && next_lo.total_cmp(divider).is_eq();
+                (divider.is_finite() && lo < hi && next_lo < next_hi && (upper_first || lower_first))
+                    .then_some((index, upper_first))
+            });
+            let (index, upper_first) = hits.next()?;
+            if hits.next().is_some() {
+                return None;
+            }
+            let (before, after) = row_bounds.split_at(index + 1);
+            let (upper, lower) = if upper_first { (before, after) } else { (after, before) };
+            let above = upper
+                .iter()
+                .all(|row| finite_section_row(*row).is_some_and(|(lo, _)| lo >= *divider));
+            let below = lower
+                .iter()
+                .all(|row| finite_section_row(*row).is_some_and(|(_, hi)| hi <= *divider));
+            (above && below).then_some(index)
+        })
+        .collect::<Option<_>>()?;
+    exact.sort_unstable();
+    exact.dedup();
+    (exact.len() == legacy.len() && exact != legacy).then_some(exact)
+}
+
+fn finite_section_row(row: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    row.filter(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo < hi)
+}
+
+fn has_complete_section_rows(table: &Table) -> bool {
+    table.rows.iter().all(|row| {
+        row.cells.len() == table.col_count
+            && row.cells.iter().all(|cell| {
+                !cell.text.trim().is_empty()
+                    && cell.rowspan == 1
+                    && cell.colspan == 1
+                    && cell
+                        .bbox
+                        .is_some_and(|bounds| bounds.top().is_finite() && bounds.bottom().is_finite())
+            })
+    })
+}
+
+fn passes_section_admission(table: &Table) -> bool {
+    is_valid_table(table) && table.is_real_grid() && !crate::document::looks_like_prose_table(table)
+}
+
+fn split_around_undersized_sections(table: Table, split_after: &[usize], min_cells: usize) -> Vec<Table> {
+    // This fallback can partition an admitted grid, but must not admit a previously rejected one. ~keep
+    if !has_complete_section_rows(&table) || !passes_section_admission(&table) {
+        return vec![table];
+    }
+    let cuts = coalesced_section_cuts(&table.rows, split_after, min_cells);
+    if cuts.is_empty() {
+        return vec![table];
+    }
+    build_table_sections(&table, &cuts, min_cells)
+        .filter(|sections| sections.iter().all(passes_section_admission))
+        .unwrap_or_else(|| vec![table])
+}
+
+fn coalesced_section_cuts(rows: &[TableRow], split_after: &[usize], min_cells: usize) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let mut start = 0;
+    let mut filled = 0;
+    for end in split_after
+        .iter()
+        .map(|index| index + 1)
+        .chain(std::iter::once(rows.len()))
+    {
+        filled += filled_section_cells(&rows[start..end]);
+        start = end;
+        if filled >= min_cells {
+            cuts.push(end - 1);
+            filled = 0;
+        }
+    }
+    // A trailing short range stays with the last admitted range. ~keep
+    cuts.pop();
+    cuts
+}
+
+fn filled_section_cells(rows: &[TableRow]) -> usize {
+    rows.iter()
+        .flat_map(|row| &row.cells)
+        .filter(|cell| !cell.text.is_empty())
+        .count()
+}
+
+fn build_table_sections(table: &Table, split_after: &[usize], min_cells: usize) -> Option<Vec<Table>> {
     let num_cols = table.col_count;
-    let all_rows = table.rows;
+    let all_rows = &table.rows;
     let mut sub_tables = Vec::new();
     let mut start = 0;
-    for &split_idx in &split_after {
+    for &split_idx in split_after {
         let end = split_idx + 1;
         if end > start {
             sub_tables.push(&all_rows[start..end]);
@@ -3533,17 +5014,14 @@ fn split_table_at_section_dividers(
         sub_tables.push(&all_rows[start..]);
     }
 
+    // Splitting is optional; keep the admitted table if any resulting section would disappear. ~keep
+    if sub_tables.iter().any(|rows| filled_section_cells(rows) < min_cells) {
+        return None;
+    }
+
     let mut result = Vec::new();
     for sub_rows_slice in sub_tables {
         let sub_rows: Vec<TableRow> = sub_rows_slice.to_vec();
-        let filled: usize = sub_rows
-            .iter()
-            .flat_map(|r| r.cells.iter())
-            .filter(|c| !c.text.is_empty())
-            .count();
-        if filled < config.min_table_cells {
-            continue;
-        }
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -3568,20 +5046,11 @@ fn split_table_at_section_dividers(
             has_header: false,
             col_count: num_cols,
             bbox: sub_bbox,
+            closed_box: false,
         });
     }
 
-    if result.is_empty() {
-        // Don't lose data; return original if all sub-tables were too small. ~keep
-        return vec![Table {
-            rows: all_rows,
-            has_header: false,
-            col_count: num_cols,
-            bbox: Some(bbox),
-        }];
-    }
-
-    result
+    (!result.is_empty()).then_some(result)
 }
 
 /// Maximum vertical gap (in points) between two table bboxes to consider them
@@ -3595,20 +5064,30 @@ const MERGE_COL_DIFF_TOLERANCE: usize = 2;
 /// Merge tables that are vertically adjacent (small gap between bottom of one
 /// and top of another) and have similar column counts (difference <= `MERGE_COL_DIFF_TOLERANCE`).
 /// When column counts differ, the narrower table's rows are padded with empty cells.
-fn merge_vertically_adjacent_tables(tables: &mut Vec<Table>) {
+/// Independently outlined grids with an open seam stay separate unless they stack as one schema.
+fn merge_vertically_adjacent_tables(
+    tables: &mut Vec<Table>,
+    h_edges: &[Edge],
+    v_edges: &[Edge],
+) -> (Vec<Option<Vec<usize>>>, Vec<bool>) {
     if tables.len() < 2 {
-        return;
+        return (vec![None; tables.len()], vec![false; tables.len()]);
     }
 
-    // Sort tables by the top-Y of their bbox (highest Y first in PDF coords). ~keep
+    // Keep the divider pass's input order, lowest PDF Y first. ~keep
     tables.sort_by(|a, b| {
-        let ay = a.bbox.map_or(f32::NEG_INFINITY, |bb| bb.top());
-        let by = b.bbox.map_or(f32::NEG_INFINITY, |bb| bb.top());
+        let ay = a.bbox.map_or(f32::NEG_INFINITY, |bbox| bbox.y);
+        let by = b.bbox.map_or(f32::NEG_INFINITY, |bbox| bbox.y);
         crate::utils::safe_float_cmp(ay, by)
     });
 
     let mut merged: Vec<Table> = Vec::new();
+    let mut stacked_row_cuts = Vec::new();
+    let mut restart_chain = None;
+    let mut fragment_cuts = Vec::new();
+    let mut restart_members = Vec::new();
     for table in tables.drain(..) {
+        let mut separated_restart = false;
         let should_merge = merged.last().is_some_and(|prev: &Table| {
             let col_diff = (prev.col_count as isize - table.col_count as isize).unsigned_abs();
             if col_diff > MERGE_COL_DIFF_TOLERANCE {
@@ -3617,14 +5096,35 @@ fn merge_vertically_adjacent_tables(tables: &mut Vec<Table>) {
             match (prev.bbox, table.bbox) {
                 (Some(pb), Some(tb)) => {
                     let gap = (tb.top() - pb.bottom()).abs().min((pb.top() - tb.bottom()).abs());
-                    gap <= ADJACENT_TABLE_MERGE_GAP
+                    if gap > ADJACENT_TABLE_MERGE_GAP {
+                        return false;
+                    }
+                    if separated_ruled_grids(prev, &table, (pb, tb), h_edges, v_edges) {
+                        separated_restart = true;
+                        return false;
+                    }
+                    true
                 }
                 _ => false,
             }
         });
 
+        if separated_restart {
+            restart_chain.get_or_insert(merged.len() - 1);
+        } else if !should_merge && let Some(start) = restart_chain.take() {
+            finish_restart_chain(
+                start,
+                &mut merged,
+                &mut stacked_row_cuts,
+                &mut fragment_cuts,
+                &mut restart_members,
+            );
+        }
+
         if should_merge {
             let prev = merged.last_mut().unwrap();
+            record_stacked_join(stacked_row_cuts.last_mut().unwrap(), prev, &table, h_edges, v_edges);
+            fragment_cuts.last_mut().unwrap().push(prev.rows.len());
             let target_cols = prev.col_count.max(table.col_count);
 
             if prev.col_count < target_cols {
@@ -3673,11 +5173,218 @@ fn merge_vertically_adjacent_tables(tables: &mut Vec<Table>) {
             }
             prev.has_header = prev.has_header || table.has_header;
         } else {
+            stacked_row_cuts.push(table_has_ruled_outline(&table, h_edges, v_edges).then(Vec::new));
             merged.push(table);
+            fragment_cuts.push(Vec::new());
+            restart_members.push(false);
         }
     }
 
+    if let Some(start) = restart_chain {
+        finish_restart_chain(
+            start,
+            &mut merged,
+            &mut stacked_row_cuts,
+            &mut fragment_cuts,
+            &mut restart_members,
+        );
+    }
     *tables = merged;
+    (stacked_row_cuts, restart_members)
+}
+
+fn finish_restart_chain(
+    start: usize,
+    tables: &mut [Table],
+    stacked_row_cuts: &mut [Option<Vec<usize>>],
+    fragment_cuts: &mut [Vec<usize>],
+    restart_members: &mut [bool],
+) {
+    // Keep the original row order through divider matching. A surviving
+    // aggregate in this chain still needs its original fragment boundaries. ~keep
+    for (cuts, fragments) in stacked_row_cuts[start..].iter_mut().zip(&mut fragment_cuts[start..]) {
+        if cuts.is_none() && !fragments.is_empty() {
+            *cuts = Some(std::mem::take(fragments));
+        }
+    }
+    restart_members[start..].fill(true);
+    tables[start..].reverse();
+    stacked_row_cuts[start..].reverse();
+    fragment_cuts[start..].reverse();
+}
+
+// Both separations need an open seam, so its scan runs at most once per pair. ~keep
+fn separated_ruled_grids(
+    lower: &Table,
+    upper: &Table,
+    (lower_bounds, upper_bounds): (Rect, Rect),
+    horizontal: &[Edge],
+    vertical: &[Edge],
+) -> bool {
+    let mut open_seam = None;
+    let mut has_open_seam_once =
+        || *open_seam.get_or_insert_with(|| has_open_seam(lower_bounds, upper_bounds, vertical));
+    (has_closed_restart_rules(lower_bounds, upper_bounds, horizontal)
+        && has_open_seam_once()
+        && aligned_table_restarts(lower, upper))
+        || independent_ruled_tables(lower, upper, horizontal, vertical, has_open_seam_once)
+}
+
+// Require a painted closing rule and opening rule; the caller also requires
+// that no vertical ruling connects the two grids across the gap. ~keep
+fn has_closed_restart_rules(lower: Rect, upper: Rect, horizontal: &[Edge]) -> bool {
+    let lower_end = lower.bottom();
+    let upper_start = upper.top();
+    let tol = BAND_RULE_SPAN_TOL;
+    let closed = |y: f32, bounds: Rect| {
+        horizontal.iter().any(|edge| {
+            (edge.coord - y).abs() <= tol && edge.start <= bounds.left() + tol && edge.end >= bounds.right() - tol
+        })
+    };
+    (lower.left() - upper.left()).abs() <= tol
+        && (lower.right() - upper.right()).abs() <= tol
+        && closed(lower_end, lower)
+        && closed(upper_start, upper)
+}
+
+// Each grid's own outline closes it, so the grids need not share outer edges.
+// Only a same-schema stack merges, because `record_stacked_join` can then
+// restore its fragments to top-down page order. ~keep
+fn independent_ruled_tables(
+    lower: &Table,
+    upper: &Table,
+    horizontal: &[Edge],
+    vertical: &[Edge],
+    mut open_seam: impl FnMut() -> bool,
+) -> bool {
+    !stacks_as_one_grid(lower, upper)
+        && open_seam()
+        && table_has_ruled_outline(lower, horizontal, vertical)
+        && table_has_ruled_outline(upper, horizontal, vertical)
+}
+
+// A blank gap between the grids that no vertical rule crosses. ~keep
+fn has_open_seam(lower: Rect, upper: Rect, vertical: &[Edge]) -> bool {
+    let tol = BAND_RULE_SPAN_TOL;
+    upper.top() - lower.bottom() > 2.0 * tol
+        && !has_vertical_seam_connector(
+            vertical,
+            lower.left().min(upper.left()) - tol,
+            lower.right().max(upper.right()) + tol,
+            lower.bottom() + tol,
+            upper.top() - tol,
+        )
+}
+
+/// Largest endpoint miss at which two snapped collinear seam segments still connect.
+/// Kept far below a deliberate blank gap; `JOIN_TOL` would bridge a narrow seam outright.
+const SEAM_CONNECTOR_JOIN_TOL: f32 = 0.1;
+
+fn has_vertical_seam_connector(vertical: &[Edge], left: f32, right: f32, bottom: f32, top: f32) -> bool {
+    let mut segments: Vec<_> = vertical
+        .iter()
+        .copied()
+        .filter(|edge| edge.coord >= left && edge.coord <= right && edge.end >= bottom && edge.start <= top)
+        .collect();
+    segments.sort_unstable_by(|a, b| a.coord.total_cmp(&b.coord).then_with(|| a.start.total_cmp(&b.start)));
+
+    // Coordinates are already snapped. A real gap between two segments must stay open. ~keep
+    let mut coverage: Option<Edge> = None;
+    for edge in segments {
+        let span = match coverage.as_mut() {
+            Some(span) if span.coord == edge.coord && edge.start <= span.end + SEAM_CONNECTOR_JOIN_TOL => {
+                span.end = span.end.max(edge.end);
+                *span
+            }
+            _ => *coverage.insert(edge),
+        };
+        if span.start <= bottom && span.end >= top {
+            return true;
+        }
+    }
+    false
+}
+
+// A separated grid that restarts the same two-band schema after populated
+// records owns its own rows, even when its columns align with the preceding grid. ~keep
+fn aligned_table_restarts(lower: &Table, upper: &Table) -> bool {
+    if lower.col_count != upper.col_count || lower.rows.len() < 4 || upper.rows.len() < 4 {
+        return false;
+    }
+    let populated_record = |row: &TableRow| {
+        row.cells
+            .first()
+            .is_some_and(|cell| cell.text.chars().any(char::is_alphabetic))
+            && row
+                .cells
+                .iter()
+                .skip(1)
+                .filter(|cell| {
+                    let value = cell.text.trim().replace([',', '$'], "");
+                    is_numeric_cell(&value)
+                })
+                .count()
+                >= 3
+    };
+    lower.rows[..2].iter().zip(&upper.rows[..2]).all(|(a, b)| {
+        a.cells.len() == b.cells.len()
+            && a.cells
+                .iter()
+                .filter(|cell| cell.text.chars().any(char::is_alphabetic))
+                .count()
+                >= 3
+            && a.cells
+                .iter()
+                .zip(&b.cells)
+                .all(|(a, b)| a.text.trim() == b.text.trim())
+    }) && populated_record(&lower.rows[2])
+        && populated_record(&upper.rows[2])
+        && populated_record(upper.rows.last().unwrap())
+}
+
+fn record_stacked_join(
+    cuts: &mut Option<Vec<usize>>,
+    lower: &Table,
+    upper: &Table,
+    h_edges: &[Edge],
+    v_edges: &[Edge],
+) {
+    let Some(row_cuts) = cuts else {
+        return;
+    };
+    if stacks_as_one_grid(lower, upper) && table_has_ruled_outline(upper, h_edges, v_edges) {
+        row_cuts.push(lower.rows.len());
+    } else {
+        *cuts = None;
+    }
+}
+
+fn stacks_as_one_grid(lower: &Table, upper: &Table) -> bool {
+    lower.col_count == upper.col_count
+        && lower.bbox.zip(upper.bbox).is_some_and(|(lower, upper)| {
+            lower.bottom() < upper.top()
+                && (lower.left() - upper.left()).abs() <= BAND_RULE_SPAN_TOL
+                && (lower.right() - upper.right()).abs() <= BAND_RULE_SPAN_TOL
+        })
+}
+
+fn table_has_ruled_outline(table: &Table, h_edges: &[Edge], v_edges: &[Edge]) -> bool {
+    let Some(bounds) = table.bbox else {
+        return false;
+    };
+    let has_edge = |edges: &[Edge], coordinate: f32, start: f32, end: f32| {
+        edges.iter().any(|edge| {
+            (edge.coord - coordinate).abs() <= BAND_RULE_SPAN_TOL
+                && edge.start <= start + BAND_RULE_SPAN_TOL
+                && edge.end >= end - BAND_RULE_SPAN_TOL
+        })
+    };
+    [bounds.top(), bounds.bottom()]
+        .into_iter()
+        .all(|y| has_edge(h_edges, y, bounds.left(), bounds.right()))
+        && [bounds.left(), bounds.right()]
+            .into_iter()
+            .all(|x| has_edge(v_edges, x, bounds.top(), bounds.bottom()))
 }
 
 /// True when the page carries vertical-ruling evidence that should route
@@ -3774,6 +5481,98 @@ fn x_coherent_rule_families<'a>(wide: &[&'a Edge]) -> Vec<Vec<&'a Edge>> {
     families.into_iter().map(|(_root, f)| f).collect()
 }
 
+/// Spans of one rule-bounded band that pass the containment and
+/// letter-spacing guards, or `None` when the band cannot hold a table.
+fn rule_band_spans(
+    spans: &[TextSpan],
+    y_top: f32,
+    y_bot: f32,
+    x_overlap_start: f32,
+    x_overlap_end: f32,
+) -> Option<Vec<TextSpan>> {
+    let pad = 2.0;
+    let mut region_spans: Vec<TextSpan> = Vec::new();
+    let mut outside_width = 0.0f32;
+    let mut inside_width = 0.0f32;
+    for s in spans {
+        let cy = s.bbox.center().y;
+        if cy > y_top + pad || cy < y_bot - pad {
+            continue;
+        }
+        let cx = s.bbox.center().x;
+        if cx >= x_overlap_start - pad && cx <= x_overlap_end + pad {
+            inside_width += s.bbox.width.max(0.0);
+            region_spans.push(s.clone());
+        } else {
+            outside_width += s.bbox.width.max(0.0);
+        }
+    }
+
+    if region_spans.is_empty() {
+        return None;
+    }
+
+    // A pair of rules bounds a table only if the band's text is
+    // horizontally CONTAINED by the rules: a table's boundary
+    // rules span the rows they rule, while a fraction bar floats
+    // inside surrounding math that continues to its left and
+    // right (relation symbols, equation numbers). X-range-coherent
+    // vinculums from an aligned multi-step derivation pass the
+    // family check above, but the text spilling past the bars
+    // gives them away — when a third of the band's text mass lies
+    // outside the rules, they don't bound anything. (Division-free
+    // so a band of zero-width spans compares 0 > 0 instead of
+    // taking a NaN branch.) ~keep
+    if outside_width > (outside_width + inside_width) * 0.3 {
+        return None;
+    }
+
+    // Letter-spaced monospace guard: framed code and console
+    // listings (zines, technical reports) draw each glyph on a
+    // terminal-font grid, so the band's "words" are mostly single
+    // characters whose aligned x positions look exactly like
+    // column boundaries — identifiers shatter into single letters
+    // (`s e g f a u l t`), addresses into single digits
+    // (`0 0 : 1 4`). A real table's cells are words and numbers:
+    // one-third single LETTERS or one-half single characters of
+    // any kind is spread-out text, not a grid. (The digit
+    // threshold is the looser of the two so genuine single-digit
+    // table columns, which sit among multi-char label cells, stay
+    // under it.) ~keep
+    let word_count = region_spans.len();
+    let mut single_any = 0usize;
+    let mut single_alpha = 0usize;
+    for rs in &region_spans {
+        let mut chars = rs.text.trim().chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            single_any += 1;
+            if c.is_alphabetic() {
+                single_alpha += 1;
+            }
+        }
+    }
+    if word_count > 0 && (single_alpha * 3 >= word_count || single_any * 2 >= word_count) {
+        return None;
+    }
+
+    Some(region_spans)
+}
+
+fn detect_rule_run(spans: &[TextSpan], run: Option<(f32, f32, f32, f32)>, config: &TableDetectionConfig) -> Vec<Table> {
+    run.and_then(|(top, bot, x0, x1)| rule_band_spans(spans, top, bot, x0, x1))
+        .map(|region| detect_tables_from_spans(&region, config))
+        .unwrap_or_default()
+}
+
+fn is_single_text_line(spans: &[TextSpan]) -> bool {
+    let line_h = spans.iter().map(|s| s.bbox.height).fold(0.0f32, f32::max);
+    let (lo, hi) = spans.iter().fold((f32::MAX, f32::MIN), |(lo, hi), s| {
+        let cy = s.bbox.center().y;
+        (lo.min(cy), hi.max(cy))
+    });
+    hi - lo <= line_h * 0.5
+}
+
 /// Detect tables in regions bounded by horizontal rules (H-lines) when no vertical
 /// lines are present.  Groups H-edges by Y-position to find horizontal table
 /// boundaries, then runs text-edge detection on the spans within each bounded
@@ -3826,85 +5625,45 @@ fn detect_tables_from_horizontal_rules(
             (min_x, max_x)
         };
 
+        // A band holding one text line is too short for a table on its own:
+        // a booktabs header above the midrule, or a table ruled under every
+        // row. Consecutive one-line bands join the band below them. ~keep
+        let mut run: Option<(f32, f32, f32, f32)> = None;
         for pair in y_coords.windows(2) {
             let y_top = pair[0];
             let y_bot = pair[1];
             let (x1_start, x1_end) = x_range_for_y(y_top);
             let (x2_start, x2_end) = x_range_for_y(y_bot);
-            let x_overlap_start = x1_start.max(x2_start);
-            let x_overlap_end = x1_end.min(x2_end);
-            if x_overlap_end - x_overlap_start < MIN_RULE_WIDTH {
+            let x_start = x1_start.max(x2_start);
+            let x_end = x1_end.min(x2_end);
+            if x_end - x_start < MIN_RULE_WIDTH {
+                tables.append(&mut detect_rule_run(spans, run.take(), config));
                 continue;
             }
-
-            let pad = 2.0;
-            let mut region_spans: Vec<TextSpan> = Vec::new();
-            let mut outside_width = 0.0f32;
-            let mut inside_width = 0.0f32;
-            for s in spans {
-                let cy = s.bbox.center().y;
-                if cy > y_top + pad || cy < y_bot - pad {
-                    continue;
-                }
-                let cx = s.bbox.center().x;
-                if cx >= x_overlap_start - pad && cx <= x_overlap_end + pad {
-                    inside_width += s.bbox.width.max(0.0);
-                    region_spans.push(s.clone());
-                } else {
-                    outside_width += s.bbox.width.max(0.0);
-                }
-            }
-
-            if region_spans.is_empty() {
+            let Some(band) = rule_band_spans(spans, y_top, y_bot, x_start, x_end) else {
+                tables.append(&mut detect_rule_run(spans, run.take(), config));
+                continue;
+            };
+            let joined = match run.take() {
+                Some((top, _, x0, x1)) => (top, y_bot, x0.min(x_start), x1.max(x_end)),
+                None => (y_top, y_bot, x_start, x_end),
+            };
+            if is_single_text_line(&band) {
+                run = Some(joined);
                 continue;
             }
-
-            // A pair of rules bounds a table only if the band's text is
-            // horizontally CONTAINED by the rules: a table's boundary
-            // rules span the rows they rule, while a fraction bar floats
-            // inside surrounding math that continues to its left and
-            // right (relation symbols, equation numbers). X-range-coherent
-            // vinculums from an aligned multi-step derivation pass the
-            // family check above, but the text spilling past the bars
-            // gives them away — when a third of the band's text mass lies
-            // outside the rules, they don't bound anything. (Division-free
-            // so a band of zero-width spans compares 0 > 0 instead of
-            // taking a NaN branch.) ~keep
-            if outside_width > (outside_width + inside_width) * 0.3 {
-                continue;
+            let mut detected = detect_rule_run(spans, Some(joined), config);
+            if detected.is_empty() && joined.0 != y_top {
+                tables.append(&mut detect_rule_run(
+                    spans,
+                    Some((joined.0, y_top, joined.2, joined.3)),
+                    config,
+                ));
+                detected = detect_tables_from_spans(&band, config);
             }
-
-            // Letter-spaced monospace guard: framed code and console
-            // listings (zines, technical reports) draw each glyph on a
-            // terminal-font grid, so the band's "words" are mostly single
-            // characters whose aligned x positions look exactly like
-            // column boundaries — identifiers shatter into single letters
-            // (`s e g f a u l t`), addresses into single digits
-            // (`0 0 : 1 4`). A real table's cells are words and numbers:
-            // one-third single LETTERS or one-half single characters of
-            // any kind is spread-out text, not a grid. (The digit
-            // threshold is the looser of the two so genuine single-digit
-            // table columns, which sit among multi-char label cells, stay
-            // under it.) ~keep
-            let word_count = region_spans.len();
-            let mut single_any = 0usize;
-            let mut single_alpha = 0usize;
-            for rs in &region_spans {
-                let mut chars = rs.text.trim().chars();
-                if let (Some(c), None) = (chars.next(), chars.next()) {
-                    single_any += 1;
-                    if c.is_alphabetic() {
-                        single_alpha += 1;
-                    }
-                }
-            }
-            if word_count > 0 && (single_alpha * 3 >= word_count || single_any * 2 >= word_count) {
-                continue;
-            }
-
-            let mut detected = detect_tables_from_spans(&region_spans, config);
             tables.append(&mut detected);
         }
+        tables.append(&mut detect_rule_run(spans, run, config));
     }
 
     // Two families can bracket the same text — a dash-bordered decorative
@@ -3944,36 +5703,248 @@ fn detect_tables_from_horizontal_rules(
     tables
 }
 
+/// H-rule bounded detection: horizontal lines bound the table regions and
+/// text edges define the columns. Pages with vertical ruling are left to the
+/// grid detectors.
+fn tables_from_horizontal_rules(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+) -> Vec<Table> {
+    tables_from_horizontal_edges(spans, lines, extract_edges(lines).0, config)
+}
+
+/// `h_edges` are the horizontal edges `extract_edges(lines)` yields.
+fn tables_from_horizontal_edges(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    mut h_edges: Vec<Edge>,
+    config: &TableDetectionConfig,
+) -> Vec<Table> {
+    if h_edges.is_empty() || has_vertical_ruling_evidence(lines, &h_edges) {
+        return Vec::new();
+    }
+    snap_and_merge(&mut h_edges);
+    let mut tables = detect_tables_from_horizontal_rules(spans, &h_edges, config);
+    // A logical table ruled between row *bands* (a rule under the
+    // header, or between groups of rows) is emitted here as one
+    // fragment per band. Merge vertically-adjacent same-column
+    // fragments BEFORE the min-row filter so a table cut into e.g. a
+    // [3, 2] pair rejoins into [5] instead of losing its short band to
+    // the guard below. Bands sit ~one inter-row pitch apart (the rule
+    // stroke + leading), so scale the vertical tolerance to the
+    // fragments' median row height rather than the abutting-fragment
+    // default. Safety rests on the unchanged column gating in
+    // `can_merge_tables` (equal col_count + matched X-start/width): a
+    // lone spurious 2-row prose strip has no same-column neighbour, so
+    // it stays short and is still dropped — the guard's intent holds. ~keep
+    let row_h = median_fragment_row_height(&tables);
+    let y_tol = (row_h * 1.5).max(3.0);
+    tables = consolidate_adjacent_table_fragments_with_tol(tables, 2.0, y_tol);
+    // H-rule bounded detection lacks vertical-line evidence —
+    // columns come from text-edge clustering alone (same shape as
+    // the text-only fallback in `detect_tables_with_lines`).  Two-row results are
+    // virtually always prose that happens to live between
+    // decorative rules (annotation underlines, page borders);
+    // require three rows of evidence before promoting. ~keep
+    tables.retain(|t| t.rows.len() >= 3);
+    tables
+}
+
+/// Runs H-rule detection on the rules no found table covers, so a rules-only
+/// table survives beside a gridded one on the same page.
+fn tables_from_leftover_rules(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    found: &[Table],
+    config: &TableDetectionConfig,
+) -> Vec<Table> {
+    let claimed: Option<Vec<crate::geometry::Rect>> = found.iter().map(|t| t.bbox).collect();
+    let Some(claimed) = claimed.filter(|c| !c.is_empty()) else {
+        return Vec::new();
+    };
+    let free = |r: &crate::geometry::Rect| !claimed.iter().any(|c| c.intersects(r));
+    let free_lines: Vec<_> = lines.iter().filter(|p| free(&p.rendered_bbox())).cloned().collect();
+    tables_from_horizontal_rules(spans, &free_lines, config)
+        .into_iter()
+        .filter(|t| is_valid_table(t) && t.bbox.as_ref().is_some_and(free))
+        .collect()
+}
+
+/// Source evidence from an accepted painted tiling.
+#[doc(hidden)]
+pub struct PaintedCellOwnership {
+    columns: usize,
+    words: Vec<Option<Rect>>,
+    recovered_bounds: Option<Rect>,
+    pub(crate) double_rule: bool,
+    pub(crate) replaces_empty_ruled_route: bool,
+}
+
+impl PaintedCellOwnership {
+    /// Whether this exact table came from the source-conserving painted row recovery.
+    pub fn certifies_recovered_rows(&self, bounds: Rect) -> bool {
+        self.recovered_bounds == Some(bounds)
+    }
+
+    /// Whether the accepted double-rule grid filled an empty legacy ruled route.
+    pub fn certifies_new_ruled_table(&self, bounds: Rect) -> bool {
+        self.replaces_empty_ruled_route && self.certifies_recovered_rows(bounds)
+    }
+
+    /// Check a single-cell word against the original accepted paint ownership.
+    pub fn certifies_word(&self, row: usize, column: usize, bounds: Rect) -> bool {
+        column < self.columns
+            && row
+                .checked_mul(self.columns)
+                .and_then(|index| index.checked_add(column))
+                .and_then(|index| self.words.get(index))
+                .is_some_and(|word| *word == Some(bounds))
+    }
+}
+
+pub(crate) fn certify_source_spanned_wide_table(
+    table: &Table,
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+) -> Option<PaintedCellOwnership> {
+    let bounds = source_spanned_rows::certify(table, spans, lines)?;
+    Some(PaintedCellOwnership {
+        columns: table.col_count,
+        words: Vec::new(),
+        recovered_bounds: Some(bounds),
+        double_rule: false,
+        replaces_empty_ruled_route: false,
+    })
+}
+
+#[cfg(test)]
+pub(crate) use source_spanned_rows::fixture as source_spanned_fixture;
+pub(crate) use source_spanned_rows::{
+    MAX_SOURCE_SPANNED_COLUMNS, every_cell_closed, is_dark_on_white, source_spanned_rules_present,
+    source_spanned_work_fits,
+};
+
 /// Detect tables using vector lines and text spans (main entry point for hybrid detection).
 pub fn detect_tables_with_lines(
     spans: &[TextSpan],
     lines: &[crate::elements::PathContent],
     config: &TableDetectionConfig,
 ) -> Vec<Table> {
+    detect_tables_with_line_ownership(spans, lines, config, &SharedLineGeometry::default()).0
+}
+
+/// `shared` must belong to these `spans` and `lines`.
+pub(crate) fn detect_tables_with_line_ownership(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+    shared: &SharedLineGeometry,
+) -> (Vec<Table>, Option<PaintedCellOwnership>) {
+    detect_with_recovery(spans, lines, config, true, shared)
+}
+
+/// `shared` must belong to these `spans` and `lines`.
+pub(crate) fn detect_tables_without_painted_recovery(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+    shared: &SharedLineGeometry,
+) -> Vec<Table> {
+    detect_with_recovery(spans, lines, config, false, shared).0
+}
+
+fn detect_with_recovery(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+    recover: bool,
+    shared: &SharedLineGeometry,
+) -> (Vec<Table>, Option<PaintedCellOwnership>) {
     if !config.enabled || spans.is_empty() {
+        return (Vec::new(), None);
+    }
+    if matches!(
+        (config.horizontal_strategy, config.vertical_strategy),
+        (TableStrategy::Text, TableStrategy::Text)
+    ) {
+        return (detect_tables_from_spans_column_aware(spans, config), None);
+    }
+    if let Some(mut prepared) = filled_cells::prepare(spans, lines, config) {
+        let mut evidence = RecoveredIntersection::default();
+        // The prepared paths are not `lines`, so they get geometry of their own. ~keep
+        let candidate = detect_with_unmodified_paths(
+            spans,
+            &prepared.paths,
+            config,
+            recover.then_some(&mut evidence),
+            &SharedLineGeometry::default(),
+        );
+        if prepared.accepts(&candidate) {
+            let ownership = prepared.overhang_ownership(&candidate[0]);
+            return (candidate, ownership);
+        }
+    }
+    let mut evidence = RecoveredIntersection::default();
+    let tables = detect_with_unmodified_paths(spans, lines, config, recover.then_some(&mut evidence), shared);
+    let ownership = match tables.as_slice() {
+        [table] if evidence.bounds.is_some() && table.bbox == evidence.bounds => Some(PaintedCellOwnership {
+            columns: table.col_count,
+            words: Vec::new(),
+            recovered_bounds: evidence.bounds,
+            double_rule: evidence.double_rule,
+            replaces_empty_ruled_route: false,
+        }),
+        _ => None,
+    };
+    (tables, ownership)
+}
+
+fn detect_with_unmodified_paths(
+    spans: &[TextSpan],
+    lines: &[crate::elements::PathContent],
+    config: &TableDetectionConfig,
+    recovery: Option<&mut RecoveredIntersection>,
+    shared: &SharedLineGeometry,
+) -> Vec<Table> {
+    let line_only = matches!(
+        (config.horizontal_strategy, config.vertical_strategy),
+        (TableStrategy::Lines, TableStrategy::Lines)
+    );
+    // Without a rule there is no intersection grid, no line cluster and no leftover rule. ~keep
+    if line_only && lines.is_empty() {
         return Vec::new();
     }
-    match (config.horizontal_strategy, config.vertical_strategy) {
-        (TableStrategy::Text, TableStrategy::Text) => {
-            return detect_tables_from_spans_column_aware(spans, config);
-        }
-        (TableStrategy::Lines, TableStrategy::Lines) => {
-            let tables = detect_tables_from_intersections(spans, lines, config);
-            if !tables.is_empty() {
-                return tables.into_iter().filter(is_valid_table).collect();
+    if line_only {
+        let mut tables = detect_intersections(spans, lines, config, shared, recovery);
+        // A grid of header rows alone is no table (`is_real_grid`), yet it would shadow the line
+        // cluster that reads the body under it: closing the open columns of a ruled header band
+        // left 2026-14578 table 7 as a one-row grid. The cluster read replaces it only where it
+        // stays within the column rules the band hangs from, so rules of the page's furniture
+        // beside a band whose body another reader recovers (the 2028 HCBS measure tables) are not
+        // read in with it. ~keep
+        if tables.iter().all(|table| table.rows.len() < 2) {
+            let mut clustered = Vec::new();
+            for cluster in group_lines_into_clusters(lines, config) {
+                clustered.append(&mut detect_tables_in_cluster(spans, lines, &cluster, config));
             }
-            let clusters = group_lines_into_clusters(lines, config);
-            let mut tables = Vec::new();
-            for cluster in clusters {
-                tables.append(&mut detect_tables_in_cluster(spans, lines, &cluster, config));
+            let body_bounds = header_only_body_bounds(&tables, &shared.edges(lines).1);
+            let within_body = |table: &Table| match (table.bbox, body_bounds) {
+                (Some(bbox), Some((low, high))) => bbox.y >= low && bbox.y + bbox.height <= high,
+                _ => tables.is_empty(),
+            };
+            if tables.is_empty() || (!clustered.is_empty() && clustered.iter().all(within_body)) {
+                tables = clustered;
             }
-            return tables.into_iter().filter(is_valid_table).collect();
         }
-        _ => {}
+        tables.retain(is_valid_table);
+        let leftover = tables_from_leftover_rules(spans, lines, &tables, config);
+        tables.extend(leftover);
+        return tables;
     }
     // Both / hybrid strategy: try intersection-based first, then cluster, then H-rule bounded,
     // then text fallback. ~keep
-    let mut final_tables = detect_tables_from_intersections(spans, lines, config);
+    let mut final_tables = detect_intersections(spans, lines, config, shared, recovery);
     if final_tables.is_empty() {
         let clusters = group_lines_into_clusters(lines, config);
         for cluster in clusters {
@@ -3983,33 +5954,7 @@ pub fn detect_tables_with_lines(
     // When intersection and cluster pipelines found nothing, try H-rule bounded detection:
     // use horizontal lines as table region boundaries with text-edge column detection. ~keep
     if final_tables.is_empty() {
-        let (mut h_edges, _) = extract_edges(lines);
-        if !h_edges.is_empty() && !has_vertical_ruling_evidence(lines, &h_edges) {
-            snap_and_merge(&mut h_edges);
-            final_tables = detect_tables_from_horizontal_rules(spans, &h_edges, config);
-            // A logical table ruled between row *bands* (a rule under the
-            // header, or between groups of rows) is emitted here as one
-            // fragment per band. Merge vertically-adjacent same-column
-            // fragments BEFORE the min-row filter so a table cut into e.g. a
-            // [3, 2] pair rejoins into [5] instead of losing its short band to
-            // the guard below. Bands sit ~one inter-row pitch apart (the rule
-            // stroke + leading), so scale the vertical tolerance to the
-            // fragments' median row height rather than the abutting-fragment
-            // default. Safety rests on the unchanged column gating in
-            // `can_merge_tables` (equal col_count + matched X-start/width): a
-            // lone spurious 2-row prose strip has no same-column neighbour, so
-            // it stays short and is still dropped — the guard's intent holds. ~keep
-            let row_h = median_fragment_row_height(&final_tables);
-            let y_tol = (row_h * 1.5).max(3.0);
-            final_tables = consolidate_adjacent_table_fragments_with_tol(final_tables, 2.0, y_tol);
-            // H-rule bounded detection lacks vertical-line evidence —
-            // columns come from text-edge clustering alone (same shape as
-            // the text-only fallback below).  Two-row results are
-            // virtually always prose that happens to live between
-            // decorative rules (annotation underlines, page borders);
-            // require three rows of evidence before promoting. ~keep
-            final_tables.retain(|t| t.rows.len() >= 3);
-        }
+        final_tables = tables_from_horizontal_edges(spans, lines, shared.edges(lines).0.clone(), config);
     }
     // Filter out invalid line-based tables BEFORE overlap checking so that
     // spurious line-based tables don't shadow valid text-based ones. ~keep
@@ -4061,6 +6006,91 @@ pub fn detect_tables_with_lines(
     final_tables
 }
 
+/// The vertical span, in points, within which a line cluster may replace header-only `tables`:
+/// the extent of the column rules under them, widened by `MIN_OPEN_COLUMN_WIDTH` for a body rule
+/// drawn just past where the column rules stop. `None` when no column rule runs under a table.
+fn header_only_body_bounds(tables: &[Table], v_edges: &[Edge]) -> Option<(f32, f32)> {
+    let mut extents: Vec<(f32, f32)> = Vec::new();
+    for bbox in tables.iter().filter_map(|table| table.bbox) {
+        let (left, right) = (bbox.x - SNAP_TOL, bbox.x + bbox.width + SNAP_TOL);
+        let columns: Vec<&Edge> = v_edges.iter().filter(|v| v.coord >= left && v.coord <= right).collect();
+        let mut span: Option<(f32, f32)> = None;
+        for v in &columns {
+            if v.start < bbox.y + bbox.height && v.end > bbox.y {
+                let (low, high) = span.unwrap_or((v.start, v.end));
+                span = Some((low.min(v.start), high.max(v.end)));
+            }
+        }
+        // A column rule drawn in several segments continues the span where each segment abuts it.
+        while let Some((low, high)) = span {
+            let grown = columns
+                .iter()
+                .filter(|v| v.start <= high + SNAP_TOL && v.end >= low - SNAP_TOL)
+                .fold((low, high), |(low, high), v| (low.min(v.start), high.max(v.end)));
+            if grown == (low, high) {
+                break;
+            }
+            span = Some(grown);
+        }
+        if let Some((low, high)) = span {
+            extents.push((low, high));
+        }
+    }
+    extents
+        .into_iter()
+        .fold(None, |bounds, (low, high)| match bounds {
+            Some((bottom, top)) => Some((f32::min(bottom, low), f32::max(top, high))),
+            None => Some((low, high)),
+        })
+        .map(|(low, high)| (low - MIN_OPEN_COLUMN_WIDTH, high + MIN_OPEN_COLUMN_WIDTH))
+}
+
+/// A declared merge owns its anchor and covered slots, never another independent anchor.
+/// Keep source indices in footprint order and consume a repeated source identity once. ~keep
+fn merged_grid_span_indices<'a>(
+    grid: &'a GridStructure,
+    merges: &[Vec<CellMergeInfo>],
+    row: usize,
+    column: usize,
+) -> std::borrow::Cow<'a, [usize]> {
+    let merge = &merges[row][column];
+    // Missing separators cannot let an empty inferred row anchor claim a later source
+    // occurrence; that can move a diagram label into an unrelated header (#2520). ~keep
+    if merge.rowspan > 1 && grid.cells[row][column].is_empty() {
+        return std::borrow::Cow::Borrowed(&grid.cells[row][column]);
+    }
+    if merge.rowspan <= 1 && merge.colspan <= 1 {
+        return std::borrow::Cow::Borrowed(&grid.cells[row][column]);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut indices = Vec::new();
+    for (r, cells) in grid
+        .cells
+        .iter()
+        .enumerate()
+        .skip(row)
+        .take(merge.rowspan.max(1) as usize)
+    {
+        for (c, source) in cells
+            .iter()
+            .enumerate()
+            .skip(column)
+            .take(merge.colspan.max(1) as usize)
+        {
+            if (r, c) != (row, column)
+                && !merges
+                    .get(r)
+                    .and_then(|row| row.get(c))
+                    .is_some_and(|cell| cell.covered)
+            {
+                continue;
+            }
+            indices.extend(source.iter().copied().filter(|index| seen.insert(*index)));
+        }
+    }
+    std::borrow::Cow::Owned(indices)
+}
+
 fn grid_to_table(
     grid: &GridStructure,
     spans: &[TextSpan],
@@ -4074,11 +6104,13 @@ fn grid_to_table(
     for (row_idx, row) in grid.cells.iter().enumerate() {
         let is_header = header_row_idx == Some(row_idx);
         let mut table_row = TableRow::new(is_header);
-        for (col_idx, cell_span_indices) in row.iter().enumerate() {
+        for (col_idx, _) in row.iter().enumerate() {
             let mi = &merge_info[row_idx][col_idx];
             if mi.covered {
                 continue;
             }
+            let source = merged_grid_span_indices(grid, &merge_info, row_idx, col_idx);
+            let cell_span_indices = source.as_ref();
             let cell_text = extract_cell_text(cell_span_indices, spans);
             let mut cell_bbox = None;
             if !cell_span_indices.is_empty() {
@@ -4135,7 +6167,31 @@ fn grid_to_table(
         has_header: header_row_idx.is_some(),
         col_count: num_cols,
         bbox,
+        closed_box: false,
     }
+}
+
+/// A run drawn at 180 degrees reads toward decreasing page x. A page `/Rotate` already folded
+/// into the span boxes means the box frame is the displayed one, where such a run reads upright. ~keep
+fn line_is_upside_down(line: &[(&TextSpan, String)]) -> bool {
+    line.iter()
+        .all(|(span, _)| span.page_rotation_applied == 0 && span.rotation_degrees.abs() > 135.0)
+}
+
+fn line_is_rtl_dominant(line: &[(&TextSpan, String)]) -> bool {
+    let (mut rtl, mut ltr) = (0usize, 0usize);
+    for c in line
+        .iter()
+        .flat_map(|(_, text)| text.chars())
+        .filter(|c| c.is_alphabetic())
+    {
+        if crate::text::is_rtl_text(c as u32) {
+            rtl += 1;
+        } else {
+            ltr += 1;
+        }
+    }
+    rtl > ltr
 }
 
 fn extract_cell_text(cell_span_indices: &[usize], spans: &[TextSpan]) -> String {
@@ -4157,7 +6213,10 @@ fn extract_cell_text(cell_span_indices: &[usize], spans: &[TextSpan]) -> String 
         return String::new();
     }
     if span_entries.len() == 1 {
-        return span_entries.remove(0).2;
+        // Trim the same source-space prefix the multi-span path trims (GH#1948):
+        // a single-word cell has no preceding word, so any leading space is an
+        // edge artifact, not a word separator.
+        return span_entries.remove(0).2.trim().to_string();
     }
     span_entries.sort_by(|a, b| crate::utils::safe_float_cmp(b.0, a.0));
 
@@ -4177,19 +6236,44 @@ fn extract_cell_text(cell_span_indices: &[usize], spans: &[TextSpan]) -> String 
     }
     lines.push(current_line);
 
+    // Lines are grouped on the centre-y above; reading order within one is by x,
+    // because a centre moves with font size and a raised marker in a smaller
+    // font would otherwise sort ahead of the text it follows. A right-to-left
+    // line keeps the span order it arrived in, which is logical, not by x. ~keep
+    for line in &mut lines {
+        if line_is_rtl_dominant(line) {
+            continue;
+        }
+        if line_is_upside_down(line) {
+            line.sort_by(|a, b| crate::utils::safe_float_cmp(b.0.bbox.x, a.0.bbox.x));
+        } else {
+            line.sort_by(|a, b| crate::utils::safe_float_cmp(a.0.bbox.x, b.0.bbox.x));
+        }
+    }
+
     lines
         .iter()
         .map(|line| {
             let mut out = String::new();
+            let upside_down = !line_is_rtl_dominant(line) && line_is_upside_down(line);
             for (i, (span, text)) in line.iter().enumerate() {
                 if i > 0 {
                     let (prev_span, _) = line[i - 1];
-                    let separator = cell_span_separator(prev_span, span);
+                    let separator = if upside_down {
+                        cell_span_separator_for_gap(prev_span, span, prev_span.bbox.x - (span.bbox.x + span.bbox.width))
+                    } else {
+                        cell_span_separator(prev_span, span)
+                    };
                     out.push_str(separator);
                 }
                 out.push_str(text);
             }
-            out
+            // A word can carry a leading space from `extract_table_word_spans`,
+            // which re-emits the source space between two words whose boxes abut
+            // (GH#1948). When such a word opens a cell or a wrapped line, that
+            // space is at an edge, not between two words; drop it here. Cell text
+            // never has meaningful leading/trailing whitespace. ~keep
+            out.trim().to_string()
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -4205,8 +6289,23 @@ fn cell_span_separator(prev: &TextSpan, current: &TextSpan) -> &'static str {
         return "";
     }
 
-    let prev_end_x = prev.bbox.x + prev.bbox.width;
-    let gap = current.bbox.x - prev_end_x;
+    // Locale-independent numeric punctuation stays attached when the PDF
+    // splits a number immediately before its decimal/grouping separator. The
+    // digit-only suffix avoids swallowing sentence punctuation. ~keep
+    let prev_ends_in_digit = prev.text.trim_end().chars().next_back().is_some_and(|c| c.is_numeric());
+    let mut current_chars = current.text.trim_start().chars();
+    let starts_numeric_group = matches!(current_chars.next(), Some('.' | ',' | '\u{066B}' | '\u{066C}'))
+        && current_chars.clone().next().is_some()
+        && current_chars.all(|c| c.is_numeric());
+    if prev_ends_in_digit && starts_numeric_group {
+        return "";
+    }
+
+    let gap = current.bbox.x - (prev.bbox.x + prev.bbox.width);
+    cell_span_separator_for_gap(prev, current, gap)
+}
+
+fn cell_span_separator_for_gap(prev: &TextSpan, current: &TextSpan, gap: f32) -> &'static str {
     let font_size = prev.font_size.max(current.font_size).max(1.0);
 
     let space_threshold = font_size * 0.15;
@@ -4221,39 +6320,14 @@ fn cell_span_separator(prev: &TextSpan, current: &TextSpan) -> &'static str {
     // gap above the inter-glyph threshold now gets at least a single
     // space. ~keep
 
-    // CJK / fullwidth-operator suppression — same rule as
-    // pipeline::converters::has_horizontal_gap.  pdftotext keeps an
-    // ideograph + adjacent fullwidth/math operator without a separator. ~keep
-    let is_cjk = |c: char| {
-        matches!(
-            c as u32,
-            0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0x4E00..=0x9FFF
-            | 0xAC00..=0xD7AF
-            | 0x3400..=0x4DBF
-            | 0x20000..=0x2A6DF
-        )
-    };
-    let is_fw_op = |c: char| {
-        matches!(
-            c as u32,
-            0xFF0B | 0xFF0D | 0xFF1A | 0xFF1B
-            | 0xFF1C..=0xFF1E
-            | 0x2260 | 0x2248
-            | 0x2264..=0x2265
-            | 0x00B5 | 0x03BC
-            | 0x00B1 | 0x00D7 | 0x00F7
-        )
-    };
-    let prev_tail = prev.text.chars().next_back();
-    let curr_head = current.text.chars().next();
-    if let (Some(p), Some(c)) = (prev_tail, curr_head) {
-        let p_cjk = is_cjk(p);
-        let c_cjk = is_cjk(c);
-        if (p_cjk || is_fw_op(p)) && (c_cjk || is_fw_op(c)) && (p_cjk || c_cjk) {
-            return "";
-        }
+    if prev
+        .text
+        .chars()
+        .next_back()
+        .zip(current.text.chars().next())
+        .is_some_and(|(left, right)| suppress_table_cell_space(left, right))
+    {
+        return "";
     }
 
     " "
@@ -4385,10 +6459,7 @@ fn can_merge_tables(upper: &Table, lower: &Table, x_tol: f32, y_tol: f32) -> boo
         return false;
     }
     let min_height = u_bbox.height.min(l_bbox.height);
-    if -gap > min_height * 0.5 {
-        return false;
-    }
-    true
+    (-gap).partial_cmp(&(min_height * 0.5)) != Some(std::cmp::Ordering::Greater)
 }
 
 fn merge_table_into(upper: &mut Table, lower: Table) {
@@ -4524,3649 +6595,20 @@ fn detect_header_row(grid: &GridStructure, spans: &[TextSpan]) -> Option<usize> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::geometry::Rect;
-    use crate::layout::text_block::{Color, FontWeight};
-
-    #[test]
-    fn test_is_numeric_cell() {
-        for ok in ["0.69", "100", "-1.2", "52%", "0", "1.00", "\u{2212}3.5"] {
-            assert!(is_numeric_cell(ok), "{ok:?} should be numeric");
-        }
-        for no in ["Ours", "GLUE", "v3", "1e9", "0.6.6", "", "12345678.9", "p<0.05"] {
-            assert!(!is_numeric_cell(no), "{no:?} should NOT be numeric");
-        }
-    }
-
-    fn col_at(x: f32) -> ColumnCluster {
-        ColumnCluster {
-            x_center: x,
-            x_min: x - 3.0,
-            x_max: x + 3.0,
-            span_indices: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn grid_interval_prefers_exact_side_near_internal_boundary() {
-        let boundaries = [0.0, 40.0, 70.0, 100.0];
-
-        assert_eq!(grid_interval_for_point(68.5, &boundaries), Some(1));
-        assert_eq!(grid_interval_for_point(71.0, &boundaries), Some(2));
-        assert_eq!(grid_interval_for_point(70.0, &boundaries), Some(2));
-        assert_eq!(grid_interval_for_point(-2.0, &boundaries), Some(0));
-        assert_eq!(grid_interval_for_point(102.0, &boundaries), Some(2));
-        assert_eq!(grid_interval_for_point(104.0, &boundaries), None);
-    }
-
-    #[test]
-    fn intersection_grid_keeps_superscripts_and_boundary_text_in_their_cells() {
-        let group_cells = [
-            IntersectionCell {
-                x1: 0.0,
-                y1: 0.0,
-                x2: 40.0,
-                y2: 20.0,
-            },
-            IntersectionCell {
-                x1: 40.0,
-                y1: 0.0,
-                x2: 70.0,
-                y2: 20.0,
-            },
-            IntersectionCell {
-                x1: 70.0,
-                y1: 0.0,
-                x2: 100.0,
-                y2: 20.0,
-            },
-        ];
-        let spans = vec![
-            create_test_span("273", 10.0, 5.0, 27.0, 10.0),
-            create_test_span("1", 37.0, 5.0, 2.0, 6.0),
-            create_test_span("83", 45.0, 5.0, 21.0, 10.0),
-            create_test_span("2", 66.0, 5.0, 2.0, 6.0),
-            create_test_span("Europe", 66.0, 5.0, 10.0, 10.0),
-        ];
-        // A real ruled grid: column dividers span the row's full height, so
-        // `band_column_groups` must not merge any of the three columns.
-        let v_edges = [
-            Edge {
-                coord: 40.0,
-                start: 0.0,
-                end: 20.0,
-            },
-            Edge {
-                coord: 70.0,
-                start: 0.0,
-                end: 20.0,
-            },
-        ];
-
-        let (rows, _) = assign_spans_to_intersection_grid(
-            &group_cells,
-            &[0.0, 40.0, 70.0, 100.0],
-            &[0.0, 20.0],
-            3,
-            &spans,
-            &v_edges,
-            true,
-        )
-        .expect("synthetic grid should be valid");
-
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].cells[0].text, "2731");
-        assert_eq!(rows[0].cells[1].text, "832");
-        assert_eq!(rows[0].cells[2].text, "Europe");
-    }
-
-    // xberg-io/xberg#1580: an unruled full-width strip (a section heading) stacked between
-    // two ruled 3-column bands is still cut at the ruled bands' column positions, because its
-    // four corners exist as crossings (the neighbours' V rules happen to end on the strip's own
-    // H rules) even though no V rule actually runs through the strip. Geometry matches the
-    // issue's own reproducer: `xs = [44.8, 289.2, 317.6, 551.5]`, unruled band `y[465.4, 525.9]`.
-    #[test]
-    fn unruled_band_between_ruled_bands_is_not_cut_at_phantom_columns() {
-        let group_cells = [
-            // Ruled band y[525.9, 585.9]: real column dividers at x=289.2 and x=317.6.
-            IntersectionCell {
-                x1: 44.8,
-                y1: 525.9,
-                x2: 289.2,
-                y2: 585.9,
-            },
-            IntersectionCell {
-                x1: 289.2,
-                y1: 525.9,
-                x2: 317.6,
-                y2: 585.9,
-            },
-            IntersectionCell {
-                x1: 317.6,
-                y1: 525.9,
-                x2: 551.5,
-                y2: 585.9,
-            },
-            // Unruled band y[465.4, 525.9]: same corner grid, but no V rule spans it — the
-            // corners only exist because the ruled band above terminates its dividers there.
-            IntersectionCell {
-                x1: 44.8,
-                y1: 465.4,
-                x2: 289.2,
-                y2: 525.9,
-            },
-            IntersectionCell {
-                x1: 289.2,
-                y1: 465.4,
-                x2: 317.6,
-                y2: 525.9,
-            },
-            IntersectionCell {
-                x1: 317.6,
-                y1: 465.4,
-                x2: 551.5,
-                y2: 525.9,
-            },
-        ];
-        let xs = [44.8, 289.2, 317.6, 551.5];
-        let ys = [465.4, 525.9, 585.9];
-
-        // Ruled-band control row: one short word per column.
-        let mut spans = vec![
-            create_test_span("A", 140.0, 545.0, 20.0, 15.0),
-            create_test_span("B", 295.0, 545.0, 15.0, 15.0),
-            create_test_span("C", 400.0, 545.0, 20.0, 15.0),
-        ];
-        // Unruled heading strip: one continuous line, but the source spans happen to land at
-        // the same X positions as the ruled band's columns above — exactly what the issue
-        // reports for "8.2.7 Geen warmwater (alleen bij toepassing indirect gestookte boiler)".
-        spans.extend([
-            create_test_span(
-                "8.2.7 Geen warmwater (alleen bij toepassing indirect",
-                60.0,
-                490.0,
-                220.0,
-                15.0,
-            ),
-            create_test_span("gest", 295.0, 490.0, 20.0, 15.0),
-            create_test_span("ookte boiler)", 400.0, 490.0, 60.0, 15.0),
-        ]);
-
-        // The internal column dividers (x=289.2, x=317.6) span only the ruled band's height
-        // [525.9, 585.9] — they terminate exactly where the unruled strip begins, which is
-        // the geometry the issue reports (`build_grid_from_lines` would produce edges shaped
-        // like this: rules that end on the strip's own H rules, never crossing the strip).
-        let v_edges = [
-            Edge {
-                coord: 289.2,
-                start: 525.9,
-                end: 585.9,
-            },
-            Edge {
-                coord: 317.6,
-                start: 525.9,
-                end: 585.9,
-            },
-        ];
-
-        let (rows, _) = assign_spans_to_intersection_grid(&group_cells, &xs, &ys, 3, &spans, &v_edges, true)
-            .expect("synthetic grid should be valid");
-
-        assert_eq!(rows.len(), 2);
-        let ruled_row = &rows[0];
-        let unruled_row = &rows[1];
-
-        // Control: the ruled band keeps its three columns.
-        assert_eq!(ruled_row.cells.len(), 3, "ruled band must keep its three columns");
-        assert_eq!(ruled_row.cells[0].text, "A");
-        assert_eq!(ruled_row.cells[1].text, "B");
-        assert_eq!(ruled_row.cells[2].text, "C");
-
-        // Fix target: the unruled strip is one cell, not cut at the ruled band's column x's.
-        let unruled_texts: Vec<&str> = unruled_row.cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(
-            unruled_texts.len(),
-            1,
-            "unruled band must not be split at phantom column positions, got {unruled_texts:?}"
-        );
-        assert!(
-            unruled_texts[0].contains("gest"),
-            "heading text should be reassembled as one run, got {unruled_texts:?}"
-        );
-    }
-
-    // xberg-io/xberg#1588: `BAND_RULE_SPAN_TOL` answers a CONTAINMENT question ("does this V
-    // edge actually run through the band?"), not the IDENTITY question `SNAP_TOL` answers
-    // ("are these two coordinates the same coordinate?"). Reusing `SNAP_TOL` (3.0) let an edge
-    // fall up to 3pt short of the band at each end and still count as a drawn boundary.
-    #[test]
-    fn should_not_count_a_rule_that_stops_short_of_the_band_as_a_boundary() {
-        let xs = [0.0, 40.0, 80.0];
-        let (y_lo, y_hi) = (0.0, 20.0);
-        let num_cols = 2;
-
-        // The divider at x=40.0 stops 2pt short of the band at each end: within the old
-        // `SNAP_TOL` (3.0) reuse, so it was wrongly counted as spanning; outside the fixed
-        // 1.0 containment tolerance, so it must no longer count.
-        let v_edges = [Edge {
-            coord: 40.0,
-            start: y_lo + 2.0,
-            end: y_hi - 2.0,
-        }];
-
-        let groups = band_column_groups(&xs, y_lo, y_hi, num_cols, &v_edges, true);
-
-        assert_eq!(
-            groups,
-            vec![(0, 1)],
-            "a rule that stops short of the band must not split it into separate column groups, got {groups:?}"
-        );
-    }
-
-    #[test]
-    fn test_is_regular_lattice() {
-        // Regular ~20pt pitch with one wider row-label gap on the left. ~keep
-        let regular: Vec<ColumnCluster> = [113.0, 150.0, 170.0, 190.0, 210.0, 230.0]
-            .iter()
-            .map(|&x| col_at(x))
-            .collect();
-        assert!(is_regular_lattice(&regular));
-
-        let small: Vec<ColumnCluster> = [100.0, 200.0, 300.0].iter().map(|&x| col_at(x)).collect();
-        assert!(!is_regular_lattice(&small));
-
-        // Irregular gaps (prose that happened to align) → rejected. ~keep
-        let irregular: Vec<ColumnCluster> = [100.0, 140.0, 320.0, 330.0, 500.0, 505.0]
-            .iter()
-            .map(|&x| col_at(x))
-            .collect();
-        assert!(!is_regular_lattice(&irregular));
-    }
-
-    #[test]
-    fn test_is_data_value() {
-        for v in ["5,012", "+2%", "240", "-1.5", "1,000.50", "67", "\u{2212}3"] {
-            assert!(is_data_value(v), "{v:?} should be a data value");
-        }
-        for w in ["FY22", "Mercury", "Body", "", "YoY", "$", "+", "Q1"] {
-            assert!(!is_data_value(w), "{w:?} should NOT be a data value");
-        }
-    }
-
-    #[test]
-    fn test_quality_gate_admits_numeric_table_rejects_prose_split() {
-        let row = |cells: &[&str]| TableRow {
-            cells: cells.iter().map(|c| prose_cell(c)).collect(),
-            is_header: false,
-        };
-        // A dense numeric metrics table: ~all single-token numeric cells. Must
-        // PASS (the prose ratio excludes data values). ~keep
-        let mut numeric = Table::new();
-        numeric.col_count = 8;
-        for r in [
-            ["Body", "FY22", "FY23", "FY24", "FY25", "YoY", "Plan", "Var"],
-            [
-                "Mercury Transits",
-                "5,012",
-                "5,210",
-                "5,488",
-                "5,612",
-                "+2%",
-                "5,600",
-                "+12",
-            ],
-            [
-                "Venus Phases",
-                "1,840",
-                "1,902",
-                "1,975",
-                "2,041",
-                "+3%",
-                "2,030",
-                "+11",
-            ],
-        ] {
-            numeric.rows.push(row(&r));
-        }
-        assert!(
-            passes_spatial_quality_gate(&numeric),
-            "dense numeric table must pass the spatial quality gate"
-        );
-
-        // Prose accidentally split into single-word columns must still be REJECTED. ~keep
-        let mut prose = Table::new();
-        prose.col_count = 6;
-        for _ in 0..3 {
-            prose.rows.push(row(&["the", "quick", "brown", "fox", "jumps", "over"]));
-        }
-        assert!(
-            !passes_spatial_quality_gate(&prose),
-            "word-dominated single-word split must still be rejected"
-        );
-    }
-
-    fn prose_cell(text: &str) -> TableCell {
-        TableCell {
-            text: text.to_string(),
-            spans: Vec::new(),
-            colspan: 1,
-            rowspan: 1,
-            mcids: Vec::new(),
-            bbox: None,
-            is_header: false,
-        }
-    }
-
-    #[test]
-    fn test_looks_like_cjk_prose() {
-        let row = |cells: &[&str]| TableRow {
-            cells: cells.iter().map(|c| prose_cell(c)).collect(),
-            is_header: false,
-        };
-        // CJK prose mis-split into columns: a long ideograph/kana run in a cell. ~keep
-        let mut prose = Table::new();
-        prose.col_count = 2;
-        prose.rows.push(row(&[
-            "\u{30CD}\u{30B3}",
-            "\u{72ED}\u{7FA9}\u{306B}\u{306F}\u{98DF}\u{8089}\u{76EE}\u{30CD}\u{30B3}\u{79D1}\u{30CD}\u{30B3}\u{5C5E}",
-        ]));
-        assert!(looks_like_cjk_prose(&prose));
-
-        // A genuine CJK data table — short label + number cells — is NOT prose. ~keep
-        let mut table = Table::new();
-        table.col_count = 2;
-        table.rows.push(row(&["\u{58F2}\u{4E0A}", "1,234"]));
-        table.rows.push(row(&["\u{5229}\u{76CA}", "567"]));
-        assert!(!looks_like_cjk_prose(&table));
-
-        // Latin prose has no long CJK run. ~keep
-        let mut latin = Table::new();
-        latin.col_count = 2;
-        latin.rows.push(row(&["Region", "North"]));
-        assert!(!looks_like_cjk_prose(&latin));
-    }
-
-    #[test]
-    fn test_looks_like_bulleted_list_rejects_bullet_cells() {
-        let row = |cells: &[&str]| TableRow {
-            cells: cells.iter().map(|c| prose_cell(c)).collect(),
-            is_header: false,
-        };
-        // A bulleted list mis-fused into two columns: lone bullet markers in
-        // the first column → recognise as a list, not a table. ~keep
-        let mut list = Table::new();
-        list.col_count = 2;
-        list.rows.push(row(&["\u{2022}", "Ship the API."]));
-        list.rows.push(row(&["\u{2022}", "Write the docs."]));
-        assert!(looks_like_bulleted_list(&list));
-
-        // A genuine two-column data table has no lone-bullet cell. ~keep
-        let mut table = Table::new();
-        table.col_count = 2;
-        table.rows.push(row(&["Region", "Q1"]));
-        table.rows.push(row(&["North", "120"]));
-        assert!(!looks_like_bulleted_list(&table));
-
-        // A cell that merely *starts* with a dash but carries text (a value or
-        // a negative number) is not a bullet marker. ~keep
-        let mut dash = Table::new();
-        dash.col_count = 2;
-        dash.rows.push(row(&["Delta", "-12"]));
-        assert!(!looks_like_bulleted_list(&dash));
-    }
-
-    /// Prose gate: a wrapped paragraph mis-split into a table — a row
-    /// crossing a sentence boundary ("...to 23,500. Stockout rate...") must
-    /// be recognised as prose and rejected.
-    #[test]
-    fn test_looks_like_prose_paragraph_detects_sentence_crossing_row() {
-        let mut t = Table::new();
-        t.col_count = 4;
-        t.rows.push(TableRow {
-            cells: vec![
-                prose_cell("Total SKU count grew 15%"),
-                prose_cell("quarter-over-quarter to"),
-                prose_cell("23,500."),
-                prose_cell("Stockout rate improved by 200 basis"),
-            ],
-            is_header: false,
-        });
-        assert!(looks_like_prose_paragraph(&t));
-    }
-
-    /// Caseless scripts (Bengali here) have no capital-letter signal at all,
-    /// so their sentence-final danda ('।') must be treated as a terminator
-    /// in its own right. Real-world PDFs sometimes render the danda with a
-    /// stray gap before it ("প্রাণী ।"), so the check must tolerate that.
-    #[test]
-    fn test_looks_like_prose_paragraph_detects_bengali_danda_crossing_row() {
-        let mut t = Table::new();
-        t.col_count = 4;
-        t.rows.push(TableRow {
-            cells: vec![
-                prose_cell("বিড়াল একটি গার্হস্থ্য প্রজাতি"),
-                prose_cell("স্তন্যপায়ী প্রাণী"),
-                prose_cell("। এটি"),
-                prose_cell("ফেলিডা পরিবারের একমাত্র গৃহপালিত প্রজাতি"),
-            ],
-            is_header: false,
-        });
-        assert!(looks_like_prose_paragraph(&t));
-    }
-
-    /// REGRESSION GUARD: a genuine data table (short value/label cells, no
-    /// sentence crossing a row) must NOT be flagged as prose.
-    #[test]
-    fn test_looks_like_prose_paragraph_keeps_real_table() {
-        let mut t = Table::new();
-        t.col_count = 4;
-        for cells in [
-            ["Zone", "Pallets stored", "11,100", "-2.5%"],
-            ["A", "Utilization", "87%", "-3pp"],
-            ["B", "Damage rate", "0.3%", "-0.2pp"],
-        ] {
-            t.rows.push(TableRow {
-                cells: cells.iter().map(|c| prose_cell(c)).collect(),
-                is_header: false,
-            });
-        }
-        assert!(!looks_like_prose_paragraph(&t));
-    }
-
-    #[test]
-    fn test_line_clustering_multiple_tables() {
-        let lines = vec![
-            make_rect_path(10.0, 100.0, 50.0, 20.0),
-            make_rect_path(10.0, 50.0, 50.0, 20.0), // Far away vertically ~keep
-        ];
-        let config = TableDetectionConfig::default();
-        let clusters = group_lines_into_clusters(&lines, &config);
-        assert_eq!(
-            clusters.len(),
-            2,
-            "Should find 2 separate table regions with optimized clustering"
-        );
-    }
-
-    #[test]
-    fn test_line_clustering_horizontal_separation() {
-        let lines = vec![
-            make_rect_path(10.0, 100.0, 50.0, 20.0), // Table 1: x=10..60 ~keep
-            make_rect_path(80.0, 100.0, 50.0, 20.0), // Table 2: x=80..130 (20pt gap) ~keep
-        ];
-        let config = TableDetectionConfig::default();
-        let clusters = group_lines_into_clusters(&lines, &config);
-        assert_eq!(
-            clusters.len(),
-            2,
-            "Should find 2 separate table regions even if nearby horizontally"
-        );
-    }
-
-    fn create_test_span(text: &str, x: f32, y: f32, width: f32, height: f32) -> TextSpan {
-        TextSpan {
-            provenance: None,
-            text_rise: 0.0,
-            artifact_type: None,
-            text: text.to_string(),
-            bbox: Rect::new(x, y, width, height),
-            font_name: "TestFont".to_string(),
-            font_size: 12.0,
-            font_weight: FontWeight::Normal,
-            is_italic: false,
-            is_monospace: false,
-            color: Color::black(),
-            mcid: None,
-            mcid_scope: None,
-            sequence: 0,
-            split_boundary_before: false,
-            offset_semantic: false,
-            char_spacing: 0.0,
-            word_spacing: 0.0,
-            horizontal_scaling: 1.0,
-            primary_detected: false,
-            char_widths: vec![],
-            char_x_offsets: Vec::new(),
-            heading_level: None,
-            rotation_degrees: 0.0,
-            wmode: 0,
-            rtl_draw_logical: false,
-            mirrored: false,
-            page_rotation_applied: 0,
-        }
-    }
-    fn make_h_line(x: f32, y: f32, width: f32) -> crate::elements::PathContent {
-        crate::elements::PathContent::line(x, y, x + width, y)
-    }
-    fn make_v_line(x: f32, y: f32, height: f32) -> crate::elements::PathContent {
-        crate::elements::PathContent::line(x, y, x, y + height)
-    }
-    fn make_line_path(x1: f32, y1: f32, x2: f32, y2: f32) -> crate::elements::PathContent {
-        crate::elements::PathContent::line(x1, y1, x2, y2)
-    }
-    fn make_rect_path(x: f32, y: f32, w: f32, h: f32) -> crate::elements::PathContent {
-        crate::elements::PathContent::rect(x, y, w, h)
-    }
-
-    /// An agenda-style table has 3 real columns (Time @72,
-    /// Activity @200, Team @420). The Activity cell holds multiple words
-    /// laid out with wide gaps ("Receiving Dock Inspection"), each at a
-    /// distinct X that occurs in only ONE row. Greedy column clustering
-    /// turns every word X into a column; the cross-row text-edge
-    /// detector must instead recover the 3 real columns whose edges
-    /// recur across rows. Asserts the detected table has 3 columns, not
-    /// one-per-word.
-    #[test]
-    fn test_issue6_agenda_words_not_split_into_columns() {
-        // y descending = rows top→bottom. 4 rows incl. header. ~keep
-        let spans = vec![
-            create_test_span("Time", 72.0, 638.6, 24.4, 12.0),
-            create_test_span("Activity", 200.0, 638.6, 34.8, 12.0),
-            create_test_span("Team", 420.0, 638.6, 28.1, 12.0),
-            create_test_span("06:00 - 07:00", 72.0, 610.6, 61.1, 12.0),
-            create_test_span("Receiving", 200.0, 610.6, 43.9, 12.0),
-            create_test_span("Dock", 249.9, 610.6, 22.8, 12.0),
-            create_test_span("Inspection", 278.7, 610.6, 45.6, 12.0),
-            create_test_span("Inbound Team", 420.0, 610.6, 65.7, 12.0),
-            create_test_span("07:00 - 09:00", 72.0, 582.6, 61.1, 12.0),
-            create_test_span("Bulk", 200.0, 582.6, 19.5, 12.0),
-            create_test_span("Putaway", 225.4, 582.6, 38.3, 12.0),
-            create_test_span("Slotting", 282.5, 582.6, 33.4, 12.0),
-            create_test_span("Warehouse Ops", 420.0, 582.6, 73.5, 12.0),
-            create_test_span("09:00 - 11:00", 72.0, 554.6, 61.1, 12.0),
-            create_test_span("Pick", 200.0, 554.6, 18.9, 12.0),
-            create_test_span("Wave", 230.0, 554.6, 24.0, 12.0),
-            create_test_span("Processing", 262.0, 554.6, 48.0, 12.0),
-            create_test_span("Fulfillment", 420.0, 554.6, 55.0, 12.0),
-        ];
-        let config = TableDetectionConfig::default();
-        let tables = detect_tables_from_spans(&spans, &config);
-        // Either no table (acceptable — agenda is borderline tabular) or
-        // a table with the 3 real columns. What must NOT happen: a table
-        // with one column per Activity word (>= 5 columns). ~keep
-        if let Some(t) = tables.first() {
-            let ncols = t.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
-            assert!(
-                ncols <= 4,
-                "agenda must not fragment Activity words into columns; got {} cols",
-                ncols
-            );
-        }
-    }
-
-    #[test]
-    fn test_lines_strategy_no_lines_returns_empty() {
-        let spans = vec![
-            create_test_span("A", 10.0, 100.0, 10.0, 10.0),
-            create_test_span("B", 50.0, 100.0, 10.0, 10.0),
-            create_test_span("C", 10.0, 80.0, 10.0, 10.0),
-            create_test_span("D", 50.0, 80.0, 10.0, 10.0),
-        ];
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            ..TableDetectionConfig::default()
-        };
-        assert!(detect_tables_with_lines(&spans, &[], &config).is_empty());
-    }
-
-    #[test]
-    fn test_horizontal_lines_only_strategy_no_false_positives() {
-        let spans = vec![
-            create_test_span("A", 10.0, 100.0, 10.0, 10.0),
-            create_test_span("B", 50.0, 100.0, 10.0, 10.0),
-            create_test_span("C", 10.0, 80.0, 10.0, 10.0),
-            create_test_span("D", 50.0, 80.0, 10.0, 10.0),
-        ];
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Both,
-            ..TableDetectionConfig::default()
-        };
-        assert!(detect_tables_with_lines(&spans, &[], &config).is_empty());
-    }
-
-    /// Text-only spatial fallback for line-less tables.
-    ///
-    /// `text_fallback = true` is now the default on `TableDetectionConfig` (the
-    /// prose-shape filter and ≥3-row guard suppress the false positives that
-    /// previously motivated a `false` default).  With the default and the `Both`
-    /// strategy, `detect_tables_with_lines` with an empty lines slice falls
-    /// through to the text-based path and detects the grid from span alignment
-    /// alone.  Callers that explicitly want the conservative
-    /// "no ruling lines → no tables" behaviour set `text_fallback = false` and
-    /// the `extract_page_tables` early-return guard in document.rs short-circuits
-    /// before this code is reached.
-    ///
-    /// This test directly calls `detect_tables_with_lines` with an empty lines
-    /// slice to verify that the text-based path inside it finds the table.
-    #[test]
-    fn test_text_fallback_detects_lineless_grid() {
-        let spans = vec![
-            create_test_span("Pos", 10.0, 200.0, 25.0, 10.0),
-            create_test_span("Boat", 50.0, 200.0, 25.0, 10.0),
-            create_test_span("Pts", 90.0, 200.0, 20.0, 10.0),
-            create_test_span("1", 10.0, 180.0, 25.0, 10.0),
-            create_test_span("Alpha", 50.0, 180.0, 25.0, 10.0),
-            create_test_span("14", 90.0, 180.0, 20.0, 10.0),
-            create_test_span("2", 10.0, 160.0, 25.0, 10.0),
-            create_test_span("Beta", 50.0, 160.0, 25.0, 10.0),
-            create_test_span("17", 90.0, 160.0, 20.0, 10.0),
-            create_test_span("3", 10.0, 140.0, 25.0, 10.0),
-            create_test_span("Gamma", 50.0, 140.0, 25.0, 10.0),
-            create_test_span("21", 90.0, 140.0, 20.0, 10.0),
-        ];
-
-        // With the Both strategy, NO lines, and text_fallback explicitly
-        // enabled, the text-based fallback inside detect_tables_with_lines
-        // fires and finds the grid.  The default no longer enables
-        // text_fallback to avoid spurious tables on report-style PDFs that
-        // would otherwise be double-emitted by extract_text. ~keep
-        let config = TableDetectionConfig {
-            text_fallback: true,
-            ..TableDetectionConfig::default()
-        };
-        let tables = detect_tables_with_lines(&spans, &[], &config);
-        assert_eq!(
-            tables.len(),
-            1,
-            "Text-only fallback in detect_tables_with_lines should detect the grid (got {:?} tables)",
-            tables.len()
-        );
-        let t = &tables[0];
-        assert_eq!(t.col_count, 3, "Should detect 3 columns");
-        assert_eq!(t.rows.len(), 4, "Should detect 4 rows");
-    }
-
-    /// Verify that when no lines are present and `text_fallback = false` (the default),
-    /// the guard in `extract_page_tables` (outside `detect_tables_with_lines`) would
-    /// prevent the text path from running.  We simulate this at the config level: using
-    /// a `Lines`-only strategy ensures `detect_tables_with_lines` returns nothing when
-    /// paths are empty — confirming the safety contract for the public API path.
-    #[test]
-    fn test_text_fallback_disabled_lines_strategy_returns_empty() {
-        let spans = vec![
-            create_test_span("Pos", 10.0, 200.0, 25.0, 10.0),
-            create_test_span("Boat", 50.0, 200.0, 25.0, 10.0),
-            create_test_span("Pts", 90.0, 200.0, 20.0, 10.0),
-            create_test_span("1", 10.0, 180.0, 25.0, 10.0),
-            create_test_span("Alpha", 50.0, 180.0, 25.0, 10.0),
-            create_test_span("14", 90.0, 180.0, 20.0, 10.0),
-        ];
-        // Lines-only strategy: no lines → no tables.  This is what the public
-        // extract_tables() API uses after the early-return guard fires. ~keep
-        let config = TableDetectionConfig::strict(); // strict() uses Lines/Lines ~keep
-        let tables = detect_tables_with_lines(&spans, &[], &config);
-        assert!(
-            tables.is_empty(),
-            "Lines-only strategy with no ruling lines should return no tables"
-        );
-    }
-
-    #[test]
-    fn test_table_splitting_on_empty_row() {
-        let spans = vec![
-            create_test_span("T1-11", 20.0, 115.0, 10.0, 10.0),
-            create_test_span("T1-12", 40.0, 115.0, 10.0, 10.0),
-            create_test_span("T1-21", 20.0, 95.0, 10.0, 10.0),
-            create_test_span("T1-22", 40.0, 95.0, 10.0, 10.0),
-            create_test_span("T2-11", 20.0, 35.0, 10.0, 10.0),
-            create_test_span("T2-12", 40.0, 35.0, 10.0, 10.0),
-            create_test_span("T2-21", 20.0, 15.0, 10.0, 10.0),
-            create_test_span("T2-22", 40.0, 15.0, 10.0, 10.0),
-        ];
-        let lines = vec![
-            make_h_line(10.0, 130.0, 50.0),
-            make_h_line(10.0, 110.0, 50.0),
-            make_h_line(10.0, 90.0, 50.0),
-            make_v_line(10.0, 90.0, 40.0),
-            make_v_line(30.0, 90.0, 40.0),
-            make_v_line(60.0, 90.0, 40.0),
-            make_h_line(10.0, 50.0, 50.0),
-            make_h_line(10.0, 30.0, 50.0),
-            make_h_line(10.0, 10.0, 50.0),
-            make_v_line(10.0, 10.0, 40.0),
-            make_v_line(30.0, 10.0, 40.0),
-            make_v_line(60.0, 10.0, 40.0),
-            make_v_line(10.0, 50.0, 40.0),
-        ];
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Both,
-            vertical_strategy: TableStrategy::Both,
-            ..TableDetectionConfig::default()
-        };
-        assert_eq!(detect_tables_with_lines(&spans, &lines, &config).len(), 2);
-    }
-
-    #[test]
-    fn test_detect_columns_invoice_4_columns() {
-        let spans = vec![
-            create_test_span("01/01", 50.0, 100.0, 50.0, 10.0),
-            create_test_span("Widget", 130.0, 100.0, 220.0, 10.0),
-            create_test_span("$100", 500.0, 100.0, 50.0, 10.0),
-            create_test_span("$0", 600.0, 100.0, 50.0, 10.0),
-            create_test_span("02/15", 50.0, 80.0, 50.0, 10.0),
-            create_test_span("Service fee", 130.0, 80.0, 220.0, 10.0),
-            create_test_span("$250", 500.0, 80.0, 50.0, 10.0),
-            create_test_span("$50", 600.0, 80.0, 50.0, 10.0),
-            create_test_span("03/20", 50.0, 60.0, 50.0, 10.0),
-            create_test_span("Consulting", 130.0, 60.0, 220.0, 10.0),
-            create_test_span("$500", 500.0, 60.0, 50.0, 10.0),
-            create_test_span("$100", 600.0, 60.0, 50.0, 10.0),
-        ];
-        let config = TableDetectionConfig::default();
-        let columns = detect_columns(&spans, config.column_tolerance, config.column_merge_threshold);
-        assert_eq!(
-            columns.len(),
-            4,
-            "Invoice with 4 distinct column groups should produce exactly 4 columns, got {}",
-            columns.len()
-        );
-    }
-
-    #[test]
-    fn test_detect_columns_merges_nearby_clusters() {
-        let spans = vec![
-            create_test_span("A", 50.0, 100.0, 30.0, 10.0),
-            create_test_span("B", 130.0, 100.0, 30.0, 10.0),
-            create_test_span("C", 50.0, 80.0, 30.0, 10.0),
-            create_test_span("D", 135.0, 80.0, 30.0, 10.0),
-            create_test_span("E", 50.0, 60.0, 30.0, 10.0),
-            create_test_span("F", 140.0, 60.0, 30.0, 10.0),
-        ];
-        let config = TableDetectionConfig::default();
-        let columns = detect_columns(&spans, config.column_tolerance, config.column_merge_threshold);
-        assert_eq!(
-            columns.len(),
-            2,
-            "Spans at x=130/135/140 should merge into 1 column, plus x=50 = 2 total, got {}",
-            columns.len()
-        );
-    }
-
-    #[test]
-    fn test_detect_columns_dense_pitch_stays_distinct() {
-        // A dense numeric table: 6 columns on a 20pt pitch, each column's
-        // spans sharing an exact left-x (so the *first* clustering pass,
-        // gated on column_tolerance=15, keeps every column separate — this
-        // isolates the merge-threshold pass specifically). Under the
-        // default config's *fixed* 25pt column_merge_threshold, every
-        // adjacent 20pt gap is below the threshold, so the old code fused
-        // all 6 into 1. The threshold must scale down with this table's own
-        // (much smaller than 25pt) pitch so the columns survive distinct. ~keep
-        let mut spans = Vec::new();
-        for row in 0..3 {
-            let y = 100.0 - row as f32 * 20.0;
-            for col in 0..6 {
-                let x = 20.0 + col as f32 * 20.0;
-                spans.push(create_test_span("9", x, y, 8.0, 10.0));
-            }
-        }
-        let config = TableDetectionConfig::default();
-        let columns = detect_columns(&spans, config.column_tolerance, config.column_merge_threshold);
-        assert_eq!(
-            columns.len(),
-            6,
-            "a 20pt-pitch dense table must keep all 6 columns distinct \
-             despite the 25pt fixed merge_threshold, got {}",
-            columns.len()
-        );
-    }
-
-    #[test]
-    fn test_detect_columns_order_independent() {
-        let spans_ordered = vec![
-            create_test_span("A", 50.0, 100.0, 30.0, 10.0),
-            create_test_span("B", 200.0, 100.0, 30.0, 10.0),
-            create_test_span("C", 400.0, 100.0, 30.0, 10.0),
-            create_test_span("D", 50.0, 80.0, 30.0, 10.0),
-            create_test_span("E", 200.0, 80.0, 30.0, 10.0),
-            create_test_span("F", 400.0, 80.0, 30.0, 10.0),
-        ];
-        let spans_reversed = vec![
-            create_test_span("F", 400.0, 80.0, 30.0, 10.0),
-            create_test_span("E", 200.0, 80.0, 30.0, 10.0),
-            create_test_span("D", 50.0, 80.0, 30.0, 10.0),
-            create_test_span("C", 400.0, 100.0, 30.0, 10.0),
-            create_test_span("B", 200.0, 100.0, 30.0, 10.0),
-            create_test_span("A", 50.0, 100.0, 30.0, 10.0),
-        ];
-        let config = TableDetectionConfig::default();
-        let cols_ordered = detect_columns(&spans_ordered, config.column_tolerance, config.column_merge_threshold);
-        let cols_reversed = detect_columns(&spans_reversed, config.column_tolerance, config.column_merge_threshold);
-        assert_eq!(
-            cols_ordered.len(),
-            cols_reversed.len(),
-            "Column count should be independent of span order"
-        );
-        let centers_ordered: Vec<f32> = cols_ordered.iter().map(|c| (c.x_center * 10.0).round()).collect();
-        let centers_reversed: Vec<f32> = cols_reversed.iter().map(|c| (c.x_center * 10.0).round()).collect();
-        assert_eq!(
-            centers_ordered, centers_reversed,
-            "Column centers should match regardless of input order"
-        );
-    }
-
-    #[test]
-    fn test_detect_header_row_returns_none_when_no_heuristic_matches() {
-        // All spans have same font size, none bold -- no header signal ~keep
-        let spans = vec![
-            create_test_span("A", 10.0, 100.0, 30.0, 10.0),
-            create_test_span("B", 50.0, 100.0, 30.0, 10.0),
-            create_test_span("C", 10.0, 80.0, 30.0, 10.0),
-            create_test_span("D", 50.0, 80.0, 30.0, 10.0),
-        ];
-        let columns = detect_columns(&spans, 15.0, 25.0);
-        let rows = detect_rows(&spans, 2.8);
-        let grid = assign_spans_to_cells(&spans, &columns, &rows);
-        let header = detect_header_row(&grid, &spans);
-        assert_eq!(header, None, "Should return None when no heuristic matches");
-    }
-
-    #[test]
-    fn test_hierarchical_header_with_visual_heuristic() {
-        let spans = vec![
-            create_test_span("H1", 10.0, 115.0, 35.0, 10.0),
-            create_test_span("H2", 55.0, 115.0, 35.0, 10.0),
-            create_test_span("Col 1", 10.0, 95.0, 35.0, 10.0),
-            create_test_span("Col 2", 55.0, 95.0, 35.0, 10.0),
-            create_test_span("Data 1", 10.0, 75.0, 35.0, 10.0),
-            create_test_span("Data 2", 55.0, 75.0, 35.0, 10.0),
-        ];
-        let lines = vec![
-            make_line_path(10.0, 130.0, 90.0, 130.0),
-            make_line_path(10.0, 110.0, 90.0, 110.0),
-            make_line_path(10.0, 90.0, 90.0, 90.0),
-            make_v_line(10.0, 70.0, 60.0),
-            make_v_line(50.0, 70.0, 20.0),
-            make_v_line(90.0, 70.0, 60.0),
-        ];
-        let config = TableDetectionConfig::default();
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert_eq!(tables.len(), 1);
-        assert!(tables[0].rows[0].is_header);
-        assert!(tables[0].rows[1].is_header);
-    }
-
-    #[test]
-    fn test_intersection_basic_2x2_table() {
-        let lines = vec![
-            make_h_line(50.0, 100.0, 350.0),
-            make_h_line(50.0, 200.0, 350.0),
-            make_h_line(50.0, 300.0, 350.0),
-            make_v_line(50.0, 100.0, 200.0),
-            make_v_line(200.0, 100.0, 200.0),
-            make_v_line(400.0, 100.0, 200.0),
-        ];
-        let spans = vec![
-            create_test_span("A1", 120.0, 145.0, 20.0, 10.0),
-            create_test_span("B1", 295.0, 145.0, 20.0, 10.0),
-            create_test_span("A2", 120.0, 245.0, 20.0, 10.0),
-            create_test_span("B2", 295.0, 245.0, 20.0, 10.0),
-        ];
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 4,
-            min_table_columns: 2,
-            ..TableDetectionConfig::default()
-        };
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert_eq!(tables.len(), 1, "Should detect exactly 1 table");
-        let table = &tables[0];
-        assert_eq!(table.rows.len(), 2, "Should have 2 rows");
-        assert_eq!(table.col_count, 2, "Should have 2 columns");
-
-        // Higher y = higher on page, so rows sorted descending by y.
-        // Row at y=[200,300] (higher) comes first in display order.
-        // Row at y=[100,200] (lower) comes second. ~keep
-        let r0_texts: Vec<&str> = table.rows[0].cells.iter().map(|c| c.text.as_str()).collect();
-        let r1_texts: Vec<&str> = table.rows[1].cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(r0_texts, vec!["A2", "B2"], "Top row (higher y) should be A2, B2");
-        assert_eq!(r1_texts, vec!["A1", "B1"], "Bottom row (lower y) should be A1, B1");
-    }
-
-    #[test]
-    fn test_intersection_snap_and_merge_edges() {
-        // Two H edges at y=100 and y=101.5 (within SNAP_TOL=3) should snap. ~keep
-        let mut edges = vec![
-            Edge {
-                coord: 100.0,
-                start: 0.0,
-                end: 50.0,
-            },
-            Edge {
-                coord: 101.5,
-                start: 0.0,
-                end: 50.0,
-            },
-        ];
-        snap_and_merge(&mut edges);
-        assert_eq!(edges.len(), 1, "Snapped edges should merge into 1");
-        assert!((edges[0].coord - 100.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_intersection_join_collinear_segments() {
-        // Two segments on same coord, gap of 2pt (within JOIN_TOL=3). ~keep
-        let mut edges = vec![
-            Edge {
-                coord: 100.0,
-                start: 0.0,
-                end: 50.0,
-            },
-            Edge {
-                coord: 100.0,
-                start: 52.0,
-                end: 100.0,
-            },
-        ];
-        snap_and_merge(&mut edges);
-        assert_eq!(edges.len(), 1, "Collinear segments within 3pt should join");
-        assert!((edges[0].start - 0.0).abs() < 0.01);
-        assert!((edges[0].end - 100.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_intersection_discard_short_edges() {
-        let mut edges = vec![
-            Edge {
-                coord: 100.0,
-                start: 0.0,
-                end: 4.0,
-            }, // 4pt < MIN_EDGE_LEN ~keep
-            Edge {
-                coord: 200.0,
-                start: 0.0,
-                end: 50.0,
-            },
-        ];
-        snap_and_merge(&mut edges);
-        assert_eq!(edges.len(), 1, "Short edge should be discarded");
-        assert!((edges[0].coord - 200.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_intersection_find_intersections_basic() {
-        let h = vec![
-            Edge {
-                coord: 100.0,
-                start: 0.0,
-                end: 200.0,
-            },
-            Edge {
-                coord: 200.0,
-                start: 0.0,
-                end: 200.0,
-            },
-        ];
-        let v = vec![
-            Edge {
-                coord: 50.0,
-                start: 50.0,
-                end: 250.0,
-            },
-            Edge {
-                coord: 150.0,
-                start: 50.0,
-                end: 250.0,
-            },
-        ];
-        let pts = find_intersections(&h, &v);
-        assert_eq!(pts.len(), 4, "2 H x 2 V = 4 intersections");
-    }
-
-    #[test]
-    fn test_intersection_no_crossing_means_no_intersection() {
-        let h = vec![Edge {
-            coord: 100.0,
-            start: 0.0,
-            end: 50.0,
-        }];
-        let v = vec![Edge {
-            coord: 100.0,
-            start: 0.0,
-            end: 200.0,
-        }];
-        let pts = find_intersections(&h, &v);
-        assert!(pts.is_empty(), "Non-crossing edges should produce no intersection");
-    }
-
-    #[test]
-    fn test_intersection_build_cells() {
-        let pts = vec![
-            Intersection { x: 0.0, y: 0.0 },
-            Intersection { x: 100.0, y: 0.0 },
-            Intersection { x: 0.0, y: 100.0 },
-            Intersection { x: 100.0, y: 100.0 },
-        ];
-        let cells = build_cells_from_intersections(&pts);
-        assert_eq!(cells.len(), 1, "4 corners should produce 1 cell");
-    }
-
-    #[test]
-    fn test_intersection_group_adjacent_cells() {
-        let cells = vec![
-            IntersectionCell {
-                x1: 0.0,
-                y1: 0.0,
-                x2: 100.0,
-                y2: 100.0,
-            },
-            IntersectionCell {
-                x1: 100.0,
-                y1: 0.0,
-                x2: 200.0,
-                y2: 100.0,
-            },
-        ];
-        let groups = group_cells_into_tables(&cells);
-        assert_eq!(groups.len(), 1, "Adjacent cells should be in 1 group");
-    }
-
-    #[test]
-    fn test_intersection_separate_tables() {
-        let cells = vec![
-            IntersectionCell {
-                x1: 0.0,
-                y1: 0.0,
-                x2: 100.0,
-                y2: 100.0,
-            },
-            IntersectionCell {
-                x1: 500.0,
-                y1: 500.0,
-                x2: 600.0,
-                y2: 600.0,
-            },
-        ];
-        let groups = group_cells_into_tables(&cells);
-        assert_eq!(groups.len(), 2, "Distant cells should be in separate groups");
-    }
-
-    #[test]
-    fn test_intersection_rect_decomposition() {
-        let lines = vec![crate::elements::PathContent::rect(10.0, 10.0, 100.0, 50.0)];
-        let (h, v) = extract_edges(&lines);
-        assert_eq!(h.len(), 2, "Rectangle should produce 2 horizontal edges");
-        assert_eq!(v.len(), 2, "Rectangle should produce 2 vertical edges");
-    }
-
-    #[test]
-    fn test_intersection_3x3_grid_produces_4_cells() {
-        let pts = vec![
-            Intersection { x: 0.0, y: 0.0 },
-            Intersection { x: 50.0, y: 0.0 },
-            Intersection { x: 100.0, y: 0.0 },
-            Intersection { x: 0.0, y: 50.0 },
-            Intersection { x: 50.0, y: 50.0 },
-            Intersection { x: 100.0, y: 50.0 },
-            Intersection { x: 0.0, y: 100.0 },
-            Intersection { x: 50.0, y: 100.0 },
-            Intersection { x: 100.0, y: 100.0 },
-        ];
-        let cells = build_cells_from_intersections(&pts);
-        assert_eq!(cells.len(), 4, "3x3 grid should produce 4 cells");
-        let groups = group_cells_into_tables(&cells);
-        assert_eq!(groups.len(), 1, "All 4 cells should form 1 table");
-    }
-
-    #[test]
-    fn test_dotted_line_reconstitution() {
-        // 10 short H segments at y=300, each 3pt wide, spanning x=50..350
-        // Each segment is below MIN_EDGE_LEN (5pt) so would normally be discarded.
-        // The reconstitution pass should merge them into one edge from x=50 to x=350. ~keep
-        let mut edges: Vec<Edge> = (0..10)
-            .map(|i| Edge {
-                coord: 300.0,
-                start: 50.0 + i as f32 * 30.0,
-                end: 53.0 + i as f32 * 30.0,
-            })
-            .collect();
-
-        snap_and_merge(&mut edges);
-
-        assert_eq!(edges.len(), 1, "Dotted segments should reconstitute into 1 edge");
-        assert!(
-            (edges[0].coord - 300.0).abs() < 0.01,
-            "Reconstituted edge should be at y=300"
-        );
-        assert!(
-            (edges[0].start - 50.0).abs() < 0.01,
-            "Reconstituted edge should start at x=50"
-        );
-        assert!(
-            (edges[0].end - 323.0).abs() < 0.01,
-            "Reconstituted edge should end at x=323"
-        );
-    }
-
-    #[test]
-    fn test_dotted_line_too_few_segments_discarded() {
-        // Only 2 short segments — below DOTTED_MIN_SEGMENTS threshold.
-        // Should be discarded entirely (not reconstituted, not kept individually). ~keep
-        let mut edges = vec![
-            Edge {
-                coord: 200.0,
-                start: 10.0,
-                end: 13.0,
-            },
-            Edge {
-                coord: 200.0,
-                start: 20.0,
-                end: 23.0,
-            },
-        ];
-        snap_and_merge(&mut edges);
-        assert!(
-            edges.is_empty(),
-            "Two short segments should not be reconstituted or kept"
-        );
-    }
-
-    #[test]
-    fn test_dotted_line_narrow_span_discarded() {
-        // 5 short segments at same coord but total span < DOTTED_MIN_SPAN (50pt).
-        // Gaps between segments are > JOIN_TOL (3pt) so they won't be joined. ~keep
-        let mut edges: Vec<Edge> = (0..5)
-            .map(|i| Edge {
-                coord: 400.0,
-                start: 10.0 + i as f32 * 8.0,
-                end: 13.0 + i as f32 * 8.0,
-            })
-            .collect();
-        snap_and_merge(&mut edges);
-        assert!(
-            edges.is_empty(),
-            "Short segments with narrow total span should be discarded"
-        );
-    }
-
-    #[test]
-    fn test_dotted_line_mixed_with_long_edges() {
-        let mut edges = vec![Edge {
-            coord: 100.0,
-            start: 0.0,
-            end: 200.0,
-        }];
-        for i in 0..10 {
-            edges.push(Edge {
-                coord: 300.0,
-                start: 50.0 + i as f32 * 30.0,
-                end: 53.0 + i as f32 * 30.0,
-            });
-        }
-        snap_and_merge(&mut edges);
-        assert_eq!(edges.len(), 2, "Long edge + reconstituted dotted line = 2 edges");
-    }
-
-    #[test]
-    fn test_join_chain_of_short_segments() {
-        let mut edges: Vec<Edge> = (0..10)
-            .map(|i| Edge {
-                coord: 100.0,
-                start: i as f32 * 25.0,
-                end: (i + 1) as f32 * 25.0,
-            })
-            .collect();
-
-        snap_and_merge(&mut edges);
-
-        assert_eq!(edges.len(), 1, "Chain of 10 touching H segments should join into 1");
-        assert!((edges[0].start - 0.0).abs() < 0.01, "Joined edge should start at 0");
-        assert!((edges[0].end - 250.0).abs() < 0.01, "Joined edge should end at 250");
-    }
-
-    #[test]
-    fn test_join_tiny_vertical_segments() {
-        let mut edges: Vec<Edge> = (0..10)
-            .map(|i| Edge {
-                coord: 50.0,
-                start: i as f32 * 6.0,
-                end: (i + 1) as f32 * 6.0,
-            })
-            .collect();
-
-        snap_and_merge(&mut edges);
-
-        assert_eq!(edges.len(), 1, "Chain of 10 touching V segments should join into 1");
-        assert!((edges[0].start - 0.0).abs() < 0.01, "Joined edge should start at 0");
-        assert!((edges[0].end - 60.0).abs() < 0.01, "Joined edge should end at 60");
-    }
-
-    #[test]
-    fn test_join_segments_with_slightly_different_coords() {
-        // Segments at very close but not identical coords (within SNAP_TOL)
-        // should snap to the same coord and then join. ~keep
-        let mut edges = vec![
-            Edge {
-                coord: 87.4,
-                start: 36.0,
-                end: 117.0,
-            },
-            Edge {
-                coord: 87.41,
-                start: 117.0,
-                end: 143.0,
-            },
-            Edge {
-                coord: 87.39,
-                start: 143.0,
-                end: 170.0,
-            },
-        ];
-
-        snap_and_merge(&mut edges);
-
-        assert_eq!(edges.len(), 1, "Segments at near-identical coords should snap and join");
-        assert!((edges[0].start - 36.0).abs() < 0.01, "Joined edge should start at 36");
-        assert!((edges[0].end - 170.0).abs() < 0.01, "Joined edge should end at 170");
-    }
-
-    #[test]
-    fn rule_families_tied_on_first_coord_emit_in_input_order() {
-        // Eight side-by-side families (disjoint x-ranges, so none unify),
-        // every family's first rule at the same y: `a[0].coord` ties across
-        // all of them, so only the root tiebreak orders the output. Under
-        // the pre-fix HashMap grouping this order was per-process hash
-        // order (8! arrangements), so this assertion fails on all but the
-        // seed that happens to sort. ~keep
-        let edges: Vec<Edge> = (0..8)
-            .flat_map(|k| {
-                let x0 = 200.0 * k as f32;
-                [
-                    Edge {
-                        coord: 700.0,
-                        start: x0,
-                        end: x0 + 150.0,
-                    },
-                    Edge {
-                        coord: 600.0,
-                        start: x0,
-                        end: x0 + 150.0,
-                    },
-                ]
-            })
-            .collect();
-        let wide: Vec<&Edge> = edges.iter().collect();
-
-        let families = x_coherent_rule_families(&wide);
-
-        assert_eq!(families.len(), 8, "Disjoint x-ranges should stay separate families");
-        for (k, family) in families.iter().enumerate() {
-            assert_eq!(family.len(), 2);
-            assert!(
-                (family[0].coord - 700.0).abs() < 0.01,
-                "First rule should be the top rule"
-            );
-            assert!(
-                (family[0].start - 200.0 * k as f32).abs() < 0.01,
-                "Tied families should emit in input order, family {k} out of place"
-            );
-        }
-    }
-
-    #[test]
-    fn rule_families_with_distinct_first_coords_order_by_coord() {
-        // Distinct `a[0].coord` values: the coord key alone decides, so the
-        // input (and root) order must NOT leak through — the family given
-        // second sorts first because its top rule has the smaller y. ~keep
-        let edges = [
-            Edge {
-                coord: 500.0,
-                start: 0.0,
-                end: 150.0,
-            },
-            Edge {
-                coord: 400.0,
-                start: 0.0,
-                end: 150.0,
-            },
-            Edge {
-                coord: 300.0,
-                start: 300.0,
-                end: 450.0,
-            },
-            Edge {
-                coord: 200.0,
-                start: 300.0,
-                end: 450.0,
-            },
-        ];
-        let wide: Vec<&Edge> = edges.iter().collect();
-
-        let families = x_coherent_rule_families(&wide);
-
-        assert_eq!(families.len(), 2);
-        assert!((families[0][0].coord - 300.0).abs() < 0.01);
-        assert!((families[1][0].coord - 500.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_hybrid_line_cols_text_rows() {
-        // V lines at x=50, 200, 400 (2 columns) spanning y=100..300
-        // H lines at y=100 and y=300 only (top and bottom, NO middle rows)
-        // This creates a single intersection-based row, but text lives at 3 Y positions. ~keep
-        let lines = vec![
-            make_h_line(50.0, 100.0, 350.0),
-            make_h_line(50.0, 300.0, 350.0),
-            make_v_line(50.0, 100.0, 200.0),
-            make_v_line(200.0, 100.0, 200.0),
-            make_v_line(400.0, 100.0, 200.0),
-        ];
-        let spans = vec![
-            create_test_span("A", 60.0, 265.0, 20.0, 10.0),
-            create_test_span("B", 210.0, 265.0, 20.0, 10.0),
-            create_test_span("C", 60.0, 205.0, 20.0, 10.0),
-            create_test_span("D", 210.0, 205.0, 20.0, 10.0),
-            create_test_span("E", 60.0, 145.0, 20.0, 10.0),
-            create_test_span("F", 210.0, 145.0, 20.0, 10.0),
-        ];
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 4,
-            min_table_columns: 2,
-            ..TableDetectionConfig::default()
-        };
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert_eq!(tables.len(), 1, "Should detect exactly 1 table");
-        let table = &tables[0];
-        assert_eq!(
-            table.rows.len(),
-            3,
-            "Should have 3 rows (split from text Y positions), got {}",
-            table.rows.len()
-        );
-        assert_eq!(table.col_count, 2, "Should have 2 columns");
-
-        // Rows sorted top-to-bottom (descending Y in PDF coords). ~keep
-        let r0: Vec<&str> = table.rows[0].cells.iter().map(|c| c.text.as_str()).collect();
-        let r1: Vec<&str> = table.rows[1].cells.iter().map(|c| c.text.as_str()).collect();
-        let r2: Vec<&str> = table.rows[2].cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(r0, vec!["A", "B"], "Top row should be A, B");
-        assert_eq!(r1, vec!["C", "D"], "Middle row should be C, D");
-        assert_eq!(r2, vec!["E", "F"], "Bottom row should be E, F");
-    }
-
-    #[test]
-    fn test_strip_form_numbering_artifacts() {
-        use crate::structure::table_extractor::{TableCell, TableRow};
-
-        let make_cell = |text: &str| TableCell {
-            text: text.to_string(),
-            spans: Vec::new(),
-            colspan: 1,
-            rowspan: 1,
-            mcids: Vec::new(),
-            bbox: None,
-            is_header: false,
-        };
-
-        let mut rows = vec![
-            // Row 0: all single-digit -> should be removed entirely ~keep
-            TableRow {
-                cells: vec![make_cell("5"), make_cell(""), make_cell(""), make_cell("")],
-                is_header: false,
-            },
-            // Row 1: digit prefix artifacts -> should be stripped ~keep
-            TableRow {
-                cells: vec![
-                    make_cell("1 Apr 11, 2025"),
-                    make_cell("1 12111 - Rinse-Fluoride Treatment"),
-                    make_cell("1 $14.60"),
-                    make_cell("1"),
-                ],
-                is_header: false,
-            },
-            // Row 2: no artifacts -> unchanged ~keep
-            TableRow {
-                cells: vec![
-                    make_cell("Apr 11, 2025"),
-                    make_cell("11101 - One unit of time"),
-                    make_cell("$47.60"),
-                    make_cell(""),
-                ],
-                is_header: false,
-            },
-            // Row 3: digit prefix but remainder starts with digit -> NOT stripped ~keep
-            TableRow {
-                cells: vec![make_cell("3 items"), make_cell(""), make_cell(""), make_cell("")],
-                is_header: false,
-            },
-        ];
-
-        strip_form_numbering_artifacts(&mut rows);
-
-        assert_eq!(rows.len(), 3, "Single-digit-only row should be removed");
-
-        let r0: Vec<&str> = rows[0].cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(r0[0], "Apr 11, 2025", "Leading '1 ' should be stripped");
-        assert_eq!(
-            r0[1], "12111 - Rinse-Fluoride Treatment",
-            "Leading '1 ' stripped, rest starts with digit but contains '-'"
-        );
-        assert_eq!(r0[2], "$14.60", "Leading '1 ' stripped, rest starts with '$'");
-        // "1" alone is cleared in Phase 3 because other cells in this row were stripped. ~keep
-        assert_eq!(r0[3], "", "Lone '1' cleared when other cells in row were stripped");
-
-        let r1: Vec<&str> = rows[1].cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(r1[0], "Apr 11, 2025");
-        assert_eq!(r1[1], "11101 - One unit of time");
-        assert_eq!(r1[2], "$47.60");
-
-        // Former row 3 is now row 2: "3 items" should NOT be stripped because
-        // the remainder ("items") is a plain word with no date/code indicators. ~keep
-        let r2: Vec<&str> = rows[2].cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(
-            r2[0], "3 items",
-            "'3 items' should NOT be stripped (plain word, no date/code/currency)"
-        );
-    }
-
-    #[test]
-    fn test_strip_dash_separator_cells() {
-        // T5 summary table: "------" appears as a decorative line separator
-        // in a cell. After stripping, that cell should be empty. ~keep
-        use crate::structure::table_extractor::{TableCell, TableRow};
-
-        let make_cell = |text: &str| TableCell {
-            text: text.to_string(),
-            spans: Vec::new(),
-            colspan: 1,
-            rowspan: 1,
-            mcids: Vec::new(),
-            bbox: None,
-            is_header: false,
-        };
-
-        let mut rows = vec![
-            TableRow {
-                cells: vec![make_cell("------"), make_cell("Total"), make_cell("$500.00")],
-                is_header: false,
-            },
-            TableRow {
-                cells: vec![make_cell("____"), make_cell("Subtotal"), make_cell("$200.00")],
-                is_header: false,
-            },
-            TableRow {
-                cells: vec![make_cell("--__--"), make_cell("Tax"), make_cell("$10.00")],
-                is_header: false,
-            },
-            TableRow {
-                cells: vec![make_cell("------"), make_cell("---"), make_cell("------")],
-                is_header: false,
-            },
-            TableRow {
-                cells: vec![make_cell("2025-01-01"), make_cell("Payment"), make_cell("$100.00")],
-                is_header: false,
-            },
-        ];
-
-        strip_form_numbering_artifacts(&mut rows);
-
-        assert_eq!(rows[0].cells[0].text.trim(), "", "Dash-only cell should be cleared");
-        assert_eq!(rows[0].cells[1].text, "Total");
-        assert_eq!(rows[0].cells[2].text, "$500.00");
-
-        assert_eq!(
-            rows[1].cells[0].text.trim(),
-            "",
-            "Underscore-only cell should be cleared"
-        );
-
-        assert_eq!(
-            rows[2].cells[0].text.trim(),
-            "",
-            "Mixed dash/underscore cell should be cleared"
-        );
-
-        // Row with all-dash cells becomes all-empty (kept for downstream
-        // empty-row splitting, which uses empty rows as table separators). ~keep
-        assert_eq!(rows.len(), 5, "All-dash row kept as empty separator");
-        assert!(
-            rows[3].cells.iter().all(|c| c.text.trim().is_empty()),
-            "All-dash row should now be all-empty"
-        );
-
-        assert_eq!(rows[4].cells[0].text, "2025-01-01");
-    }
-
-    #[test]
-    fn test_separate_small_and_large_table_clusters() {
-        let lines = vec![
-            make_rect_path(409.0, 83.0, 125.0, 0.5),
-            make_rect_path(409.0, 142.0, 125.0, 0.5),
-            make_rect_path(409.0, 71.0, 0.5, 72.0),
-            make_rect_path(534.0, 71.0, 0.5, 72.0),
-            make_rect_path(22.0, 150.0, 567.0, 0.5),
-            make_rect_path(22.0, 553.0, 567.0, 0.5),
-            make_rect_path(22.0, 150.0, 0.5, 403.0),
-            make_rect_path(490.0, 150.0, 0.5, 403.0),
-            make_rect_path(589.0, 150.0, 0.5, 403.0),
-        ];
-
-        let config = TableDetectionConfig::default();
-        let clusters = group_lines_into_clusters(&lines, &config);
-        assert!(
-            clusters.len() >= 2,
-            "Expected at least 2 clusters (header table + main table), got {}",
-            clusters.len()
-        );
-
-        for cluster in &clusters {
-            let mut has_header_vline = false;
-            let mut has_main_vline = false;
-            for &idx in &cluster.lines {
-                let bbox = &lines[idx].bbox;
-                if bbox.width.abs() < 2.0 && bbox.height.abs() > 5.0 {
-                    let y_max = bbox.y + bbox.height;
-                    if y_max < 145.0 {
-                        has_header_vline = true;
-                    }
-                    if bbox.y >= 149.0 {
-                        has_main_vline = true;
-                    }
-                }
-            }
-            assert!(
-                !(has_header_vline && has_main_vline),
-                "A single cluster should not contain both header V-lines (y<145) and main V-lines (y>149)"
-            );
-        }
-    }
-
-    /// (C) A ruled 3-column grid whose header text row sits just ABOVE the top
-    /// ruling (unruled header). Its three labels align to the three detected
-    /// columns and span the table width, so the row must be pulled in as the
-    /// table's header (cells preserved, not merged, marked as header).
-    #[test]
-    fn test_ws03b_header_row_above_included() {
-        let lines = vec![
-            make_h_line(100.0, 560.0, 300.0),
-            make_h_line(100.0, 530.0, 300.0),
-            make_h_line(100.0, 500.0, 300.0),
-            make_v_line(100.0, 500.0, 60.0),
-            make_v_line(200.0, 500.0, 60.0),
-            make_v_line(300.0, 500.0, 60.0),
-            make_v_line(400.0, 500.0, 60.0),
-        ];
-        let spans = vec![
-            create_test_span("Name", 140.0, 568.0, 20.0, 10.0),
-            create_test_span("Age", 240.0, 568.0, 20.0, 10.0),
-            create_test_span("City", 340.0, 568.0, 20.0, 10.0),
-            create_test_span("Ann", 145.0, 545.0, 10.0, 10.0),
-            create_test_span("30", 245.0, 545.0, 10.0, 10.0),
-            create_test_span("NYC", 345.0, 545.0, 10.0, 10.0),
-            create_test_span("Bob", 145.0, 515.0, 10.0, 10.0),
-            create_test_span("41", 245.0, 515.0, 10.0, 10.0),
-            create_test_span("LA", 345.0, 515.0, 10.0, 10.0),
-        ];
-        let config = TableDetectionConfig::default();
-        let clusters = group_lines_into_clusters(&lines, &config);
-        assert_eq!(clusters.len(), 1, "single ruled grid → one cluster");
-        let tables = detect_tables_in_cluster(&spans, &lines, &clusters[0], &config);
-        assert_eq!(tables.len(), 1, "one table expected");
-        let table = &tables[0];
-        assert_eq!(
-            table.rows.len(),
-            3,
-            "header row above the top ruling must be included (2 body + 1 header)"
-        );
-        assert!(table.has_header, "table must be flagged as having a header");
-        assert!(table.rows[0].is_header, "row 0 must be the header row");
-        let header_text: String = table.rows[0]
-            .cells
-            .iter()
-            .map(|c| c.text.trim())
-            .collect::<Vec<_>>()
-            .join("|");
-        for label in ["Name", "Age", "City"] {
-            assert!(
-                header_text.contains(label),
-                "header row must contain {label:?}, got {header_text:?}"
-            );
-        }
-    }
-
-    /// (C-negative) Unrelated text above the same grid at an x OUTSIDE the column
-    /// extent does NOT align to any column, so no header row is added and the
-    /// stray text is left out of the table (table unchanged: 2 body rows only).
-    #[test]
-    fn test_ws03b_unaligned_text_above_not_header() {
-        let lines = vec![
-            make_h_line(100.0, 560.0, 300.0),
-            make_h_line(100.0, 530.0, 300.0),
-            make_h_line(100.0, 500.0, 300.0),
-            make_v_line(100.0, 500.0, 60.0),
-            make_v_line(200.0, 500.0, 60.0),
-            make_v_line(300.0, 500.0, 60.0),
-            make_v_line(400.0, 500.0, 60.0),
-        ];
-        let spans = vec![
-            create_test_span("Table", 520.0, 568.0, 20.0, 10.0),
-            create_test_span("caption", 560.0, 568.0, 40.0, 10.0),
-            create_test_span("Ann", 145.0, 545.0, 10.0, 10.0),
-            create_test_span("30", 245.0, 545.0, 10.0, 10.0),
-            create_test_span("NYC", 345.0, 545.0, 10.0, 10.0),
-            create_test_span("Bob", 145.0, 515.0, 10.0, 10.0),
-            create_test_span("41", 245.0, 515.0, 10.0, 10.0),
-            create_test_span("LA", 345.0, 515.0, 10.0, 10.0),
-        ];
-        let config = TableDetectionConfig::default();
-
-        let mut row_ys = vec![560.0_f32, 530.0, 500.0];
-        row_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
-        let col_xs = vec![100.0_f32, 200.0, 300.0, 400.0];
-        assert!(
-            detect_header_row_above(&spans, &row_ys, &col_xs).is_none(),
-            "text outside the column extent must not be treated as a header row"
-        );
-
-        let clusters = group_lines_into_clusters(&lines, &config);
-        let tables = detect_tables_in_cluster(&spans, &lines, &clusters[0], &config);
-        assert_eq!(tables.len(), 1);
-        assert_eq!(
-            tables[0].rows.len(),
-            2,
-            "no header row must be added for unaligned text above the grid"
-        );
-        let all_text: String = tables[0]
-            .rows
-            .iter()
-            .flat_map(|r| r.cells.iter())
-            .map(|c| c.text.clone())
-            .collect();
-        assert!(
-            !all_text.contains("caption"),
-            "unaligned caption text must stay out of the table, got {all_text:?}"
-        );
-    }
-
-    #[test]
-    fn test_text_edge_columns_form_layout() {
-        // Simulate a form layout: text aligns to specific X positions across
-        // many rows, but each row may only use a subset of columns.
-        //
-        // Column 1 (employer info):  left edge ~48
-        // Column 2 (box codes):      left edge ~210
-        // Column 3 (values):         left edge ~382
-        // Column 4 (values):         left edge ~516
-        //
-        // We place 5+ spans at each column's X across different Y rows. ~keep
-
-        let mut spans = Vec::new();
-        let col_xs = [48.0_f32, 210.0, 382.0, 516.0];
-        let row_ys = [700.0_f32, 680.0, 660.0, 640.0, 620.0, 600.0];
-
-        for &cx in &col_xs {
-            for &ry in &row_ys {
-                spans.push(create_test_span("val", cx, ry, 40.0, 10.0));
-            }
-        }
-
-        // Add some "noise" spans that only appear in 1-2 rows (should NOT
-        // create extra columns). ~keep
-        spans.push(create_test_span("noise", 130.0, 700.0, 20.0, 10.0));
-        spans.push(create_test_span("noise", 132.0, 680.0, 20.0, 10.0));
-
-        let config = TableDetectionConfig::default();
-        let columns = detect_text_edge_columns(&spans, &config);
-
-        // We expect roughly 4 column clusters (one per alignment edge),
-        // possibly a few more for right-edges that also recur, but definitely
-        // not 8+ as greedy clustering would produce. ~keep
-        assert!(
-            columns.len() >= 3 && columns.len() <= 6,
-            "Expected 3-6 text-edge columns, got {}",
-            columns.len()
-        );
-
-        let centres: Vec<f32> = columns.iter().map(|c| c.x_center).collect();
-        for &expected_x in &col_xs {
-            assert!(
-                centres
-                    .iter()
-                    .any(|&cx| (cx - expected_x).abs() < config.column_tolerance
-                        || (cx - (expected_x + 40.0)).abs() < config.column_tolerance),
-                "Expected a column near x={expected_x} (or its right edge), centres={centres:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_text_edge_columns_noise_filtered() {
-        let spans = vec![
-            // Only 1 span at x=100 — below the min_row_count=3 threshold ~keep
-            create_test_span("a", 100.0, 500.0, 30.0, 10.0),
-            create_test_span("c", 300.0, 500.0, 30.0, 10.0),
-            create_test_span("d", 300.0, 480.0, 30.0, 10.0),
-            create_test_span("e", 300.0, 460.0, 30.0, 10.0),
-            create_test_span("f", 300.0, 440.0, 30.0, 10.0),
-        ];
-
-        let config = TableDetectionConfig::default();
-        let columns = detect_text_edge_columns(&spans, &config);
-
-        assert!(!columns.is_empty(), "Should produce at least one column from x=300");
-        for c in &columns {
-            assert!(
-                (c.x_center - 100.0).abs() > 15.0,
-                "x=100 edge should have been filtered (only 1 row), but got column at {}",
-                c.x_center
-            );
-        }
-    }
-
-    #[test]
-    fn test_text_edge_fallback_integration() {
-        // When greedy detect_columns produces >6 columns, detect_tables_from_spans
-        // should fall back to text-edge detection and produce fewer columns.
-        //
-        // Build a layout with 4 true alignment columns but noisy X offsets
-        // that cause greedy clustering (tolerance=15) to split them. ~keep
-        let mut spans = Vec::new();
-        let true_cols = [50.0_f32, 200.0, 350.0, 500.0];
-        let row_ys = [700.0_f32, 680.0, 660.0, 640.0, 620.0];
-
-        for (ci, &cx) in true_cols.iter().enumerate() {
-            for (ri, &ry) in row_ys.iter().enumerate() {
-                // Add slight jitter that stays within snap_tolerance but could
-                // push greedy clustering into creating extra columns when
-                // combined with different-width spans. ~keep
-                let jitter = ((ci + ri) % 3) as f32 * 2.0;
-                spans.push(create_test_span("v", cx + jitter, ry, 30.0, 10.0));
-            }
-        }
-
-        // Also add extra scattered spans at unique X positions (each only in
-        // 1 row) to bloat the greedy column count past 6. ~keep
-        for i in 0..10 {
-            let x = 80.0 + i as f32 * 30.0;
-            spans.push(create_test_span("x", x, 700.0, 15.0, 10.0));
-        }
-
-        let config = TableDetectionConfig {
-            column_tolerance: 8.0, // tight tolerance to force many greedy columns ~keep
-            ..TableDetectionConfig::default()
-        };
-
-        let greedy_cols = detect_columns(&spans, config.column_tolerance, config.column_merge_threshold);
-        assert!(
-            greedy_cols.len() > 6,
-            "Precondition: greedy should produce >6 columns, got {}",
-            greedy_cols.len()
-        );
-
-        let te_cols = detect_text_edge_columns(&spans, &config);
-        assert!(
-            te_cols.len() < greedy_cols.len(),
-            "Text-edge should produce fewer columns ({}) than greedy ({})",
-            te_cols.len(),
-            greedy_cols.len()
-        );
-    }
-
-    #[test]
-    fn test_reject_table_with_too_many_empty_cells() {
-        use crate::structure::table_extractor::{Table, TableCell, TableRow};
-        let col_count = 12;
-        let mut rows = Vec::new();
-        let mut header = TableRow::new(true);
-        for c in 0..col_count {
-            header.cells.push(TableCell {
-                text: if c < 3 { format!("H{c}") } else { String::new() },
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: true,
-            });
-        }
-        rows.push(header);
-        for r in 0..4 {
-            let mut row = TableRow::new(false);
-            for c in 0..col_count {
-                row.cells.push(TableCell {
-                    text: if c < 2 { format!("R{r}C{c}") } else { String::new() },
-                    spans: Vec::new(),
-                    colspan: 1,
-                    rowspan: 1,
-                    mcids: vec![],
-                    bbox: None,
-                    is_header: false,
-                });
-            }
-            rows.push(row);
-        }
-        let table = Table {
-            rows,
-            has_header: true,
-            col_count,
-            bbox: None,
-        };
-        // 5 rows * 12 cols = 60 total, 3 + 4*2 = 11 filled, 49 empty → 81.7% empty ~keep
-        assert!(
-            !is_valid_table(&table),
-            "Table with >60% empty cells should be rejected"
-        );
-    }
-
-    #[test]
-    fn test_valid_table_passes_validation() {
-        use crate::structure::table_extractor::{Table, TableCell, TableRow};
-        let col_count = 3;
-        let mut rows = Vec::new();
-        for r in 0..4 {
-            let mut row = TableRow::new(r == 0);
-            for c in 0..col_count {
-                row.cells.push(TableCell {
-                    text: format!("R{r}C{c}"),
-                    spans: Vec::new(),
-                    colspan: 1,
-                    rowspan: 1,
-                    mcids: vec![],
-                    bbox: None,
-                    is_header: r == 0,
-                });
-            }
-            rows.push(row);
-        }
-        let table = Table {
-            rows,
-            has_header: true,
-            col_count,
-            bbox: None,
-        };
-        assert!(is_valid_table(&table), "Well-populated table should pass validation");
-    }
-
-    /// Product data sheets have label/value rows that look like 2-column
-    /// tables to the spatial detector (key text on the left, value on
-    /// the right, with faint cell backgrounds). When the right-hand
-    /// value wraps, the detector emits a continuation row whose left
-    /// cell is empty — the hallmark of this false positive. Such tables
-    /// must be rejected so their rows remain in the flow text.
-    #[test]
-    fn test_narrow_shallow_table_rejected_as_false_positive() {
-        use crate::structure::table_extractor::{Table, TableCell, TableRow};
-        let col_count = 2;
-        let rows_data: Vec<(&str, &str)> = vec![
-            ("Temperature resistance", "adhered to aluminium, -56° C to +82° C"),
-            (
-                "Resistance to cleaning agents",
-                "adhered to aluminium, 8 h in solution (0.5% household",
-            ),
-            // Wrapping continuation → empty left cell. ~keep
-            ("", "cleaning agents) at room temperature and 65° C, no"),
-        ];
-        let mut rows = Vec::new();
-        for (label, value) in &rows_data {
-            let mut row = TableRow::new(false);
-            row.cells.push(TableCell {
-                text: label.to_string(),
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: false,
-            });
-            row.cells.push(TableCell {
-                text: value.to_string(),
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: false,
-            });
-            rows.push(row);
-        }
-        let table = Table {
-            rows,
-            has_header: false,
-            col_count,
-            bbox: None,
-        };
-        assert!(
-            !is_valid_table(&table),
-            "Narrow 2-column 'table' with an empty continuation cell must \
-             be rejected so its rows stay in the flow text"
-        );
-    }
-
-    /// A 2-column data table with enough filled rows is a real table
-    /// and must continue to pass validation. Pins the threshold so the
-    /// narrow-table guard does not regress genuine two-column tables.
-    #[test]
-    fn test_narrow_deep_table_still_accepted() {
-        use crate::structure::table_extractor::{Table, TableCell, TableRow};
-        let col_count = 2;
-        let mut rows = Vec::new();
-        for i in 0..6 {
-            let mut row = TableRow::new(i == 0);
-            row.cells.push(TableCell {
-                text: format!("Key {i}"),
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: i == 0,
-            });
-            row.cells.push(TableCell {
-                text: format!("Value {i}"),
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: i == 0,
-            });
-            rows.push(row);
-        }
-        let table = Table {
-            rows,
-            has_header: true,
-            col_count,
-            bbox: None,
-        };
-        assert!(
-            is_valid_table(&table),
-            "A 2-col × 6-row data table should still be accepted"
-        );
-    }
-
-    /// A sparse 2-column table with a missing value on the right is a
-    /// legitimate pattern (key/value lists, form layouts, "N/A" rows) and
-    /// must NOT match the narrow-table false-positive signature, which
-    /// targets empty-LEFT / filled-RIGHT continuation rows specifically.
-    #[test]
-    fn test_narrow_sparse_table_with_missing_right_value_accepted() {
-        use crate::structure::table_extractor::{Table, TableCell, TableRow};
-        let col_count = 2;
-        let rows_data: Vec<(&str, &str)> = vec![
-            ("Name", "ACME Corp"),
-            ("Registration", "12345"),
-            ("Fax", ""),
-            ("Email", "info@example.com"),
-        ];
-        let mut rows = Vec::new();
-        for (label, value) in &rows_data {
-            let mut row = TableRow::new(false);
-            row.cells.push(TableCell {
-                text: label.to_string(),
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: false,
-            });
-            row.cells.push(TableCell {
-                text: value.to_string(),
-                spans: Vec::new(),
-                colspan: 1,
-                rowspan: 1,
-                mcids: vec![],
-                bbox: None,
-                is_header: false,
-            });
-            rows.push(row);
-        }
-        let table = Table {
-            rows,
-            has_header: false,
-            col_count,
-            bbox: None,
-        };
-        assert!(
-            is_valid_table(&table),
-            "A 2-col table with a missing right-hand value but no empty-left \
-             continuation row must still validate"
-        );
-    }
-
-    #[test]
-    fn test_text_only_tables_capped_at_max_columns() {
-        let mut spans = Vec::new();
-        let col_xs = [50.0_f32, 100.0, 150.0, 200.0, 250.0, 300.0, 350.0, 400.0];
-        let row_ys = [700.0_f32, 680.0, 660.0, 640.0, 620.0];
-
-        for &cx in &col_xs {
-            for &ry in &row_ys {
-                spans.push(create_test_span("val", cx, ry, 30.0, 10.0));
-            }
-        }
-
-        // Use tight tolerance so each X position becomes its own column,
-        // and cap at 6 columns via config. ~keep
-        let config = TableDetectionConfig {
-            column_tolerance: 5.0,
-            column_merge_threshold: 8.0,
-            max_table_columns: 6,
-            ..TableDetectionConfig::default()
-        };
-
-        let tables = detect_tables_from_spans(&spans, &config);
-        assert!(
-            tables.is_empty(),
-            "Text-only table with 8 columns should be rejected (max_table_columns=6), got {} table(s)",
-            tables.len()
-        );
-    }
-
-    #[test]
-    fn test_extended_grid_when_lines_dont_cross() {
-        // H-lines at y=100 and y=50 spanning full width x=0..500
-        // V-lines at y=300..350 at x=0, x=100, x=200
-        // These lines don't physically cross but should produce
-        // a 1-row x 2-col grid via extended intersections. ~keep
-        let lines = vec![
-            make_h_line(0.0, 100.0, 500.0),
-            make_h_line(0.0, 50.0, 500.0),
-            make_v_line(0.0, 300.0, 50.0),
-            make_v_line(100.0, 300.0, 50.0),
-            make_v_line(200.0, 300.0, 50.0),
-        ];
-
-        let spans = vec![
-            create_test_span("A", 30.0, 70.0, 20.0, 10.0),
-            create_test_span("B", 130.0, 70.0, 20.0, 10.0),
-        ];
-
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 2,
-            min_table_columns: 2,
-            ..TableDetectionConfig::default()
-        };
-
-        let tables = detect_tables_from_intersections(&spans, &lines, &config);
-        assert!(
-            !tables.is_empty(),
-            "Extended grid should produce at least one table when H and V lines don't cross"
-        );
-        let table = &tables[0];
-        assert!(
-            table.col_count >= 2,
-            "Extended grid table should have at least 2 columns, got {}",
-            table.col_count
-        );
-    }
-
-    // ========================================================================
-    // GH#1358: sideways table grid re-orientation
-    // ======================================================================== ~keep
-
-    /// Builds the ruled lines and text spans for a 2-physical-row x
-    /// 3-physical-column grid: 3 H-lines at y=0/20/40 (each spanning the full
-    /// x=0..90 width) crossed by 4 V-lines at x=0/30/60/90 (each spanning the
-    /// full y=0..40 height), with one span per cell whose text encodes its
-    /// *physical* (page-space) row/col as `"R{row}C{col}"` (row 0 = physical
-    /// top, i.e. the y=20..40 band; col 0 = physical left, i.e. x=0..30).
-    /// Every span gets `rotation_degrees` set to `rotation`.
-    fn rotated_grid_fixture(rotation: f32) -> (Vec<crate::elements::PathContent>, Vec<TextSpan>) {
-        let lines = vec![
-            make_h_line(0.0, 0.0, 90.0),
-            make_h_line(0.0, 20.0, 90.0),
-            make_h_line(0.0, 40.0, 90.0),
-            make_v_line(0.0, 0.0, 40.0),
-            make_v_line(30.0, 0.0, 40.0),
-            make_v_line(60.0, 0.0, 40.0),
-            make_v_line(90.0, 0.0, 40.0),
-        ];
-        // Column centres 15/45/75 (30pt-wide columns), row centres 30 (top
-        // band y=20..40) / 10 (bottom band y=0..20); 10x10 spans centred on
-        // each. ~keep
-        let col_left_x = [10.0_f32, 40.0, 70.0];
-        let row_bottom_y = [25.0_f32, 5.0]; // row 0 (top) then row 1 (bottom) ~keep
-        let mut spans = Vec::new();
-        for (row, &y) in row_bottom_y.iter().enumerate() {
-            for (col, &x) in col_left_x.iter().enumerate() {
-                let text = format!("R{row}C{col}");
-                spans.push(TextSpan {
-                    rotation_degrees: rotation,
-                    ..create_test_span(&text, x, y, 10.0, 10.0)
-                });
-            }
-        }
-        (lines, spans)
-    }
-
-    fn rotated_grid_config() -> TableDetectionConfig {
-        TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 2,
-            min_table_columns: 2,
-            ..TableDetectionConfig::default()
-        }
-    }
-
-    /// GH#1358 positive case: a ruled table whose spans are uniformly rotated
-    /// 90° must have its row/column axes transposed into the table's own
-    /// frame, not left bucketed on the page's physical top-to-bottom /
-    /// left-to-right axes.
-    ///
-    /// Against unfixed code (`BUCKET_TABLE_GRID_IN_ROTATED_FRAME = false`,
-    /// or equivalently deleting the `reorient_table_to_rotated_frame` call),
-    /// this table comes out as the physical 2-row x 3-col grid — row 0 is
-    /// `["R0C0", "R0C1", "R0C2"]` and `col_count` is `3` — so the first
-    /// assertion (`col_count == 2`) fails with `col_count == 3`, and the
-    /// second (row 0 is `["R1C0", "R0C0"]`) fails with row 0 actually being
-    /// `["R0C0", "R0C1", "R0C2"]`.
-    #[test]
-    fn detect_tables_from_intersections_transposes_90_degree_rotated_table_grid() {
-        let (lines, spans) = rotated_grid_fixture(90.0);
-        let config = rotated_grid_config();
-
-        let tables = detect_tables_from_intersections(&spans, &lines, &config);
-        assert_eq!(tables.len(), 1, "expected exactly one detected table");
-        let table = &tables[0];
-
-        assert_eq!(
-            table.col_count, 2,
-            "a 90-degree table's 3 physical columns must become 2 table columns \
-             (the physical row count), got {}",
-            table.col_count
-        );
-        assert_eq!(
-            table.rows.len(),
-            3,
-            "expected 3 rows after transposing 2 physical rows into 3"
-        );
-
-        let row_texts: Vec<Vec<&str>> = table
-            .rows
-            .iter()
-            .map(|r| r.cells.iter().map(|c| c.text.as_str()).collect())
-            .collect();
-        assert_eq!(
-            row_texts,
-            vec![vec!["R1C0", "R0C0"], vec!["R1C1", "R0C1"], vec!["R1C2", "R0C2"],],
-            "90-degree rotation must rotate the grid 90 degrees clockwise \
-             (new row = old column ascending, new column = old row reversed); got {row_texts:?}"
-        );
-    }
-
-    /// GH#1358 regression case: an ordinary upright table (spans at the
-    /// default `rotation_degrees = 0.0`) must produce the exact physical
-    /// grid it always did — this is the "0-degree path is bit-for-bit
-    /// unchanged" guarantee, exercised through the same fixture geometry as
-    /// the 90-degree test above so the only variable is rotation.
-    #[test]
-    fn detect_tables_from_intersections_leaves_upright_table_grid_unchanged() {
-        let (lines, spans) = rotated_grid_fixture(0.0);
-        let config = rotated_grid_config();
-
-        let tables = detect_tables_from_intersections(&spans, &lines, &config);
-        assert_eq!(tables.len(), 1, "expected exactly one detected table");
-        let table = &tables[0];
-
-        assert_eq!(table.col_count, 3, "an upright table's column count must not change");
-        assert_eq!(table.rows.len(), 2, "an upright table's row count must not change");
-
-        let row_texts: Vec<Vec<&str>> = table
-            .rows
-            .iter()
-            .map(|r| r.cells.iter().map(|c| c.text.as_str()).collect())
-            .collect();
-        assert_eq!(
-            row_texts,
-            vec![vec!["R0C0", "R0C1", "R0C2"], vec!["R1C0", "R1C1", "R1C2"]],
-            "an upright table must keep its physical top-to-bottom, \
-             left-to-right row/column order; got {row_texts:?}"
-        );
-    }
-
-    /// GH#1358: `dominant_table_rotation_quadrant` must require a *strict*
-    /// majority, not merely a plurality — a table whose spans split evenly
-    /// between two quadrants has no confident rotation and must fall back to
-    /// `0.0` (upright) rather than guess. This directly exercises the
-    /// "mixed case" requirement: disagreement is treated honestly (upright
-    /// fallback), not resolved by silently picking whichever quadrant sorts
-    /// first.
-    ///
-    /// Against a naive plurality-vote implementation (`count >= total / 2`
-    /// or `max_by_key` alone, no strict-majority check), the tied case below
-    /// would return `90.0` (quadrant index 1 beats index 0 on the
-    /// `Reverse(index)` tie-break used for genuine ties within one count),
-    /// not `0.0`.
-    #[test]
-    fn dominant_table_rotation_quadrant_requires_strict_majority_not_plurality() {
-        let cell = |texts_and_rotations: &[(&str, f32)]| TableCell {
-            text: String::new(),
-            spans: texts_and_rotations
-                .iter()
-                .map(|&(text, rotation)| TextSpan {
-                    rotation_degrees: rotation,
-                    ..create_test_span(text, 0.0, 0.0, 10.0, 10.0)
-                })
-                .collect(),
-            colspan: 1,
-            rowspan: 1,
-            mcids: Vec::new(),
-            bbox: None,
-            is_header: false,
-        };
-
-        // Exactly 2 spans at 0 degrees and 2 at 90 degrees: a tie, no strict
-        // majority. Must fall back to upright. ~keep
-        let tied = Table {
-            rows: vec![TableRow {
-                cells: vec![cell(&[("a", 0.0), ("b", 0.0)]), cell(&[("c", 90.0), ("d", 90.0)])],
-                is_header: false,
-            }],
-            has_header: false,
-            col_count: 2,
-            bbox: None,
-        };
-        assert_eq!(
-            dominant_table_rotation_quadrant(&tied),
-            0.0,
-            "a 2-vs-2 tie between quadrants must not be resolved into a rotation"
-        );
-
-        // 3 spans at 90 degrees vs 1 at 0 degrees: a strict majority (75%). ~keep
-        let majority = Table {
-            rows: vec![TableRow {
-                cells: vec![cell(&[("a", 90.0), ("b", 90.0)]), cell(&[("c", 90.0), ("d", 0.0)])],
-                is_header: false,
-            }],
-            has_header: false,
-            col_count: 2,
-            bbox: None,
-        };
-        assert_eq!(
-            dominant_table_rotation_quadrant(&majority),
-            90.0,
-            "a 3-vs-1 strict majority must select the majority quadrant"
-        );
-    }
-
-    // ========================================================================
-    // Borderless (text-clustering) counterpart of the GH#1358 sideways-table
-    // fix: `detect_tables_from_spans` has no ruling lines to define grid
-    // geometry, so its columns/rows come from `detect_columns`/`detect_rows`
-    // tolerance-clustering on physical page X/Y directly -- but the same
-    // "physical bucketing is right, axis labelling is wrong for a rotated
-    // table" defect applies, and is fixed the same way: a post-process
-    // reorientation of the finished `Table`. ~keep
-    // ======================================================================== ~keep
-
-    /// Same physical layout as `rotated_grid_fixture` (2 physical rows x 3
-    /// physical columns, one span per cell named by its *physical*
-    /// `"R{row}C{col}"` position) but with no ruling lines at all, so it
-    /// exercises the text-clustering path (`detect_tables_from_spans`)
-    /// instead of the intersection path. Every span gets `rotation_degrees`
-    /// set to `rotation`.
-    fn borderless_rotated_grid_fixture(rotation: f32) -> Vec<TextSpan> {
-        let col_left_x = [10.0_f32, 40.0, 70.0];
-        let row_bottom_y = [25.0_f32, 5.0]; // row 0 (top) then row 1 (bottom) ~keep
-        let mut spans = Vec::new();
-        for (row, &y) in row_bottom_y.iter().enumerate() {
-            for (col, &x) in col_left_x.iter().enumerate() {
-                let text = format!("R{row}C{col}");
-                spans.push(TextSpan {
-                    rotation_degrees: rotation,
-                    ..create_test_span(&text, x, y, 10.0, 10.0)
-                });
-            }
-        }
-        spans
-    }
-
-    /// Borderless positive case: a text-clustered table whose spans are
-    /// uniformly rotated 90° must have its row/column axes transposed into
-    /// the table's own frame, exactly like the ruled-line case in
-    /// `detect_tables_from_intersections_transposes_90_degree_rotated_table_grid`.
-    ///
-    /// Against unfixed code (`BUCKET_BORDERLESS_TABLE_GRID_IN_ROTATED_FRAME =
-    /// false`, or equivalently deleting the `reorient_table_to_rotated_frame`
-    /// call in `detect_tables_from_spans`), this table comes out as the
-    /// physical 2-row x 3-col grid -- `col_count == 3` (fails the first
-    /// assertion, which expects `2`) and row 0 is
-    /// `["R0C0", "R0C1", "R0C2"]` (fails the second assertion, which expects
-    /// `["R1C0", "R0C0"]`).
-    #[test]
-    fn detect_tables_from_spans_transposes_90_degree_rotated_borderless_grid() {
-        let spans = borderless_rotated_grid_fixture(90.0);
-        let config = TableDetectionConfig::default();
-
-        let tables = detect_tables_from_spans(&spans, &config);
-        assert_eq!(tables.len(), 1, "expected exactly one detected table");
-        let table = &tables[0];
-
-        assert_eq!(
-            table.col_count, 2,
-            "a 90-degree borderless table's 3 physical columns must become 2 table \
-             columns (the physical row count), got {}",
-            table.col_count
-        );
-        assert_eq!(
-            table.rows.len(),
-            3,
-            "expected 3 rows after transposing 2 physical rows into 3"
-        );
-
-        let row_texts: Vec<Vec<&str>> = table
-            .rows
-            .iter()
-            .map(|r| r.cells.iter().map(|c| c.text.as_str()).collect())
-            .collect();
-        assert_eq!(
-            row_texts,
-            vec![vec!["R1C0", "R0C0"], vec!["R1C1", "R0C1"], vec!["R1C2", "R0C2"],],
-            "90-degree rotation must rotate the borderless grid 90 degrees clockwise \
-             (new row = old column ascending, new column = old row reversed); got {row_texts:?}"
-        );
-    }
-
-    /// Borderless positive case for the opposite quadrant: 270° transposes
-    /// the grid the other way round from 90° (new row = old column
-    /// *reversed*, new column = old row ascending), pinning down the
-    /// rotation direction rather than just "some transpose happened".
-    ///
-    /// Against unfixed code, this comes out identically to the 90-degree
-    /// case above: `col_count == 3` (fails the first assertion, expects
-    /// `2`) with row 0 `["R0C0", "R0C1", "R0C2"]` (fails the second
-    /// assertion, which expects `["R0C2", "R1C2"]`).
-    #[test]
-    fn detect_tables_from_spans_transposes_270_degree_rotated_borderless_grid() {
-        let spans = borderless_rotated_grid_fixture(270.0);
-        let config = TableDetectionConfig::default();
-
-        let tables = detect_tables_from_spans(&spans, &config);
-        assert_eq!(tables.len(), 1, "expected exactly one detected table");
-        let table = &tables[0];
-
-        assert_eq!(
-            table.col_count, 2,
-            "a 270-degree borderless table's 3 physical columns must become 2 table \
-             columns, got {}",
-            table.col_count
-        );
-        assert_eq!(
-            table.rows.len(),
-            3,
-            "expected 3 rows after transposing 2 physical rows into 3"
-        );
-
-        let row_texts: Vec<Vec<&str>> = table
-            .rows
-            .iter()
-            .map(|r| r.cells.iter().map(|c| c.text.as_str()).collect())
-            .collect();
-        assert_eq!(
-            row_texts,
-            vec![vec!["R0C2", "R1C2"], vec!["R0C1", "R1C1"], vec!["R0C0", "R1C0"],],
-            "270-degree rotation must rotate the borderless grid the opposite way \
-             round from 90 degrees (new row = old column reversed, new column = old \
-             row ascending); got {row_texts:?}"
-        );
-    }
-
-    #[test]
-    fn test_merge_vertically_adjacent_tables() {
-        // Two tables with 3 columns each, bboxes separated by 5pt (< ADJACENT_TABLE_MERGE_GAP).
-        // ~keep
-        let table1 = Table {
-            rows: vec![TableRow {
-                cells: vec![
-                    TableCell {
-                        text: "A".into(),
-                        spans: Vec::new(),
-                        colspan: 1,
-                        rowspan: 1,
-                        mcids: vec![],
-                        bbox: None,
-                        is_header: false,
-                    },
-                    TableCell {
-                        text: "B".into(),
-                        spans: Vec::new(),
-                        colspan: 1,
-                        rowspan: 1,
-                        mcids: vec![],
-                        bbox: None,
-                        is_header: false,
-                    },
-                    TableCell {
-                        text: "C".into(),
-                        spans: Vec::new(),
-                        colspan: 1,
-                        rowspan: 1,
-                        mcids: vec![],
-                        bbox: None,
-                        is_header: false,
-                    },
-                ],
-                is_header: false,
-            }],
-            has_header: false,
-            col_count: 3,
-            bbox: Some(Rect::new(0.0, 100.0, 300.0, 50.0)),
-        };
-        let table2 = Table {
-            rows: vec![TableRow {
-                cells: vec![
-                    TableCell {
-                        text: "D".into(),
-                        spans: Vec::new(),
-                        colspan: 1,
-                        rowspan: 1,
-                        mcids: vec![],
-                        bbox: None,
-                        is_header: false,
-                    },
-                    TableCell {
-                        text: "E".into(),
-                        spans: Vec::new(),
-                        colspan: 1,
-                        rowspan: 1,
-                        mcids: vec![],
-                        bbox: None,
-                        is_header: false,
-                    },
-                    TableCell {
-                        text: "F".into(),
-                        spans: Vec::new(),
-                        colspan: 1,
-                        rowspan: 1,
-                        mcids: vec![],
-                        bbox: None,
-                        is_header: false,
-                    },
-                ],
-                is_header: false,
-            }],
-            has_header: false,
-            col_count: 3,
-            bbox: Some(Rect::new(0.0, 155.0, 300.0, 50.0)),
-        };
-
-        let mut tables = vec![table1, table2];
-        merge_vertically_adjacent_tables(&mut tables);
-        assert_eq!(tables.len(), 1, "Adjacent tables should be merged into one");
-        assert_eq!(tables[0].rows.len(), 2, "Merged table should have 2 rows");
-        assert_eq!(tables[0].col_count, 3);
-    }
-
-    #[test]
-    fn test_no_merge_when_gap_too_large() {
-        let table1 = Table {
-            rows: vec![TableRow {
-                cells: vec![TableCell {
-                    text: "A".into(),
-                    spans: Vec::new(),
-                    colspan: 1,
-                    rowspan: 1,
-                    mcids: vec![],
-                    bbox: None,
-                    is_header: false,
-                }],
-                is_header: false,
-            }],
-            has_header: false,
-            col_count: 1,
-            bbox: Some(Rect::new(0.0, 100.0, 300.0, 50.0)),
-        };
-        let table2 = Table {
-            rows: vec![TableRow {
-                cells: vec![TableCell {
-                    text: "B".into(),
-                    spans: Vec::new(),
-                    colspan: 1,
-                    rowspan: 1,
-                    mcids: vec![],
-                    bbox: None,
-                    is_header: false,
-                }],
-                is_header: false,
-            }],
-            has_header: false,
-            col_count: 1,
-            // Top at 200, gap = 200 - 150 = 50pt >> ADJACENT_TABLE_MERGE_GAP ~keep
-            bbox: Some(Rect::new(0.0, 200.0, 300.0, 50.0)),
-        };
-
-        let mut tables = vec![table1, table2];
-        merge_vertically_adjacent_tables(&mut tables);
-        assert_eq!(tables.len(), 2, "Tables with large gap should NOT be merged");
-    }
-
-    #[test]
-    fn test_census_h_and_v_in_different_regions() {
-        // Census-style layout: H-lines at y=100, y=50 spanning full width (x=36..576)
-        // V-lines at y=500..550 at positions x=36, 117, 197, 277, 357, 437, 517, 576
-        // The H and V lines DON'T physically cross (different Y regions)
-        // But they should produce a table via extended grid. ~keep
-        let lines = vec![
-            make_h_line(36.0, 100.0, 540.0),
-            make_h_line(36.0, 50.0, 540.0),
-            make_v_line(36.0, 500.0, 50.0),
-            make_v_line(117.0, 500.0, 50.0),
-            make_v_line(197.0, 500.0, 50.0),
-            make_v_line(277.0, 500.0, 50.0),
-            make_v_line(357.0, 500.0, 50.0),
-            make_v_line(437.0, 500.0, 50.0),
-            make_v_line(517.0, 500.0, 50.0),
-            make_v_line(576.0, 500.0, 50.0),
-        ];
-
-        let spans = vec![
-            create_test_span("A", 60.0, 70.0, 20.0, 10.0),
-            create_test_span("B", 140.0, 70.0, 20.0, 10.0),
-            create_test_span("C", 220.0, 70.0, 20.0, 10.0),
-            create_test_span("D", 300.0, 70.0, 20.0, 10.0),
-            create_test_span("E", 380.0, 70.0, 20.0, 10.0),
-            create_test_span("F", 460.0, 70.0, 20.0, 10.0),
-            create_test_span("G", 540.0, 70.0, 20.0, 10.0),
-        ];
-
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 2,
-            min_table_columns: 2,
-            ..TableDetectionConfig::default()
-        };
-
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert!(
-            !tables.is_empty(),
-            "Census layout with H/V in different Y regions should produce at least 1 table"
-        );
-        let table = &tables[0];
-        // Should have ~7 columns (8 V-lines = 7 column spans) and 1 row (2 H-lines = 1 row) ~keep
-        assert!(
-            table.col_count >= 5,
-            "Census table should have at least 5 columns, got {}",
-            table.col_count
-        );
-    }
-
-    #[test]
-    fn test_w2_grid_not_fragmented() {
-        // W-2 style: V-lines at x=100,200,300 spanning y=100..700 (full form)
-        // V-lines at x=350,450 spanning y=300..500 (sub-section only)
-        // H-lines at y=100,200,300,400,500,600,700
-        // Should produce 1 table (or a few that merge), not 5+ fragments. ~keep
-        let lines = vec![
-            make_v_line(100.0, 100.0, 600.0),
-            make_v_line(200.0, 100.0, 600.0),
-            make_v_line(300.0, 100.0, 600.0),
-            make_v_line(350.0, 300.0, 200.0),
-            make_v_line(450.0, 300.0, 200.0),
-            make_h_line(100.0, 100.0, 350.0),
-            make_h_line(100.0, 200.0, 350.0),
-            make_h_line(100.0, 300.0, 350.0),
-            make_h_line(100.0, 400.0, 350.0),
-            make_h_line(100.0, 500.0, 350.0),
-            make_h_line(100.0, 600.0, 350.0),
-            make_h_line(100.0, 700.0, 350.0),
-        ];
-
-        let spans = vec![
-            create_test_span("R1C1", 120.0, 150.0, 30.0, 10.0),
-            create_test_span("R1C2", 220.0, 150.0, 30.0, 10.0),
-            create_test_span("R2C1", 120.0, 250.0, 30.0, 10.0),
-            create_test_span("R2C2", 220.0, 250.0, 30.0, 10.0),
-            create_test_span("R3C1", 120.0, 350.0, 30.0, 10.0),
-            create_test_span("R3C2", 220.0, 350.0, 30.0, 10.0),
-            create_test_span("R4C1", 120.0, 450.0, 30.0, 10.0),
-            create_test_span("R4C2", 220.0, 450.0, 30.0, 10.0),
-            create_test_span("R5C1", 120.0, 550.0, 30.0, 10.0),
-            create_test_span("R5C2", 220.0, 550.0, 30.0, 10.0),
-            create_test_span("R6C1", 120.0, 650.0, 30.0, 10.0),
-            create_test_span("R6C2", 220.0, 650.0, 30.0, 10.0),
-        ];
-
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 4,
-            min_table_columns: 2,
-            ..TableDetectionConfig::default()
-        };
-
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert!(
-            tables.len() <= 2,
-            "W-2 grid should produce at most 2 tables (not fragmented into {})",
-            tables.len()
-        );
-        let total_filled: usize = tables
-            .iter()
-            .flat_map(|t| &t.rows)
-            .flat_map(|r| &r.cells)
-            .filter(|c| !c.text.is_empty())
-            .count();
-        assert!(
-            total_filled >= 8,
-            "W-2 tables should capture most text spans, got {}",
-            total_filled
-        );
-    }
-
-    #[test]
-    fn test_invoice_still_separate_tables() {
-        let lines = vec![
-            make_h_line(410.0, 83.0, 125.0),
-            make_h_line(410.0, 142.0, 125.0),
-            make_v_line(410.0, 71.0, 72.0),
-            make_v_line(535.0, 71.0, 72.0),
-            make_h_line(22.0, 150.0, 567.0),
-            make_h_line(22.0, 553.0, 567.0),
-            make_v_line(22.0, 150.0, 403.0),
-            make_v_line(103.0, 150.0, 403.0),
-            make_v_line(490.0, 150.0, 403.0),
-            make_v_line(541.0, 150.0, 403.0),
-            make_v_line(589.0, 150.0, 403.0),
-        ];
-
-        let mut spans = vec![
-            create_test_span("Balance Due", 420.0, 100.0, 80.0, 10.0),
-            create_test_span("$500.00", 420.0, 120.0, 60.0, 10.0),
-        ];
-        for i in 0..6 {
-            let y = 160.0 + i as f32 * 60.0;
-            spans.push(create_test_span("Date", 30.0, y, 40.0, 10.0));
-            spans.push(create_test_span("Code", 110.0, y, 40.0, 10.0));
-            spans.push(create_test_span("Desc", 200.0, y, 200.0, 10.0));
-            spans.push(create_test_span("$100", 500.0, y, 30.0, 10.0));
-        }
-
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            min_table_cells: 2,
-            min_table_columns: 1,
-            ..TableDetectionConfig::default()
-        };
-
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert!(
-            tables.len() >= 2,
-            "Invoice should produce at least 2 separate tables (header + main), got {}",
-            tables.len()
-        );
-    }
-
-    #[test]
-    fn test_two_column_table_detection() {
-        let mut spans = vec![
-            create_test_span("Abstract", 50.0, 700.0, 60.0, 12.0),
-            create_test_span("We present a novel approach to language", 50.0, 680.0, 230.0, 12.0),
-            create_test_span("Results show improvements across all", 50.0, 660.0, 230.0, 12.0),
-            create_test_span("benchmarks with significant gains on", 50.0, 640.0, 230.0, 12.0),
-            create_test_span("standard evaluation metrics.", 50.0, 620.0, 180.0, 12.0),
-        ];
-
-        spans.push(create_test_span("Model", 320.0, 700.0, 40.0, 12.0));
-        spans.push(create_test_span("F1", 420.0, 700.0, 15.0, 12.0));
-        spans.push(create_test_span("Acc", 500.0, 700.0, 20.0, 12.0));
-        spans.push(create_test_span("BERT", 320.0, 680.0, 30.0, 12.0));
-        spans.push(create_test_span("92.4", 420.0, 680.0, 25.0, 12.0));
-        spans.push(create_test_span("89.1", 500.0, 680.0, 25.0, 12.0));
-        spans.push(create_test_span("GPT", 320.0, 660.0, 25.0, 12.0));
-        spans.push(create_test_span("91.2", 420.0, 660.0, 25.0, 12.0));
-        spans.push(create_test_span("88.3", 500.0, 660.0, 25.0, 12.0));
-
-        let config = TableDetectionConfig::default();
-        let tables = detect_tables_from_spans_column_aware(&spans, &config);
-
-        assert_eq!(
-            tables.len(),
-            1,
-            "Should detect exactly 1 table in the right column, got {}",
-            tables.len()
-        );
-        assert_eq!(
-            tables[0].col_count, 3,
-            "Table should have 3 columns, got {}",
-            tables[0].col_count
-        );
-    }
-
-    #[test]
-    fn test_single_column_no_regression() {
-        let spans = vec![
-            create_test_span("Introduction", 50.0, 700.0, 80.0, 14.0),
-            create_test_span(
-                "This paper presents a comprehensive study of natural language",
-                50.0,
-                680.0,
-                450.0,
-                12.0,
-            ),
-            create_test_span(
-                "processing techniques applied to large-scale document analysis.",
-                50.0,
-                660.0,
-                430.0,
-                12.0,
-            ),
-            create_test_span(
-                "Our approach builds on recent advances in transformer architectures",
-                50.0,
-                640.0,
-                460.0,
-                12.0,
-            ),
-            create_test_span(
-                "and demonstrates improvements across multiple benchmarks.",
-                50.0,
-                620.0,
-                400.0,
-                12.0,
-            ),
-            create_test_span(
-                "We evaluate our method on standard datasets and report results.",
-                50.0,
-                600.0,
-                420.0,
-                12.0,
-            ),
-        ];
-
-        let config = TableDetectionConfig::default();
-        let tables = detect_tables_from_spans_column_aware(&spans, &config);
-        assert!(
-            tables.is_empty(),
-            "Single-column paragraph text should not be detected as a table, got {} table(s)",
-            tables.len()
-        );
-    }
-
-    #[test]
-    fn test_h_rule_bounded_text_table() {
-        let lines = vec![make_h_line(50.0, 750.0, 350.0), make_h_line(50.0, 700.0, 350.0)];
-
-        let spans = vec![
-            create_test_span("Model", 60.0, 740.0, 50.0, 10.0),
-            create_test_span("Acc", 180.0, 740.0, 30.0, 10.0),
-            create_test_span("F1", 280.0, 740.0, 20.0, 10.0),
-            create_test_span("BERT", 60.0, 728.0, 40.0, 10.0),
-            create_test_span("84.6", 180.0, 728.0, 30.0, 10.0),
-            create_test_span("83.4", 280.0, 728.0, 30.0, 10.0),
-            create_test_span("GPT", 60.0, 716.0, 35.0, 10.0),
-            create_test_span("82.1", 180.0, 716.0, 30.0, 10.0),
-            create_test_span("81.0", 280.0, 716.0, 30.0, 10.0),
-            create_test_span("XLNet", 60.0, 704.0, 45.0, 10.0),
-            create_test_span("85.2", 180.0, 704.0, 30.0, 10.0),
-            create_test_span("84.1", 280.0, 704.0, 30.0, 10.0),
-        ];
-
-        let config = TableDetectionConfig::default();
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-        assert!(
-            !tables.is_empty(),
-            "Should detect at least 1 table from text within H-line boundaries"
-        );
-        let table = &tables[0];
-        assert!(
-            table.col_count >= 3,
-            "Expected at least 3 columns, got {}",
-            table.col_count
-        );
-        assert!(
-            table.rows.len() >= 3,
-            "Expected at least 3 rows, got {}",
-            table.rows.len()
-        );
-    }
-
-    #[test]
-    fn test_split_table_at_section_dividers() {
-        // Simulate a multi-section form with 3 sections separated by
-        // full-width H-lines.  Each section has its OWN vertical grid lines
-        // (they don't span across section boundaries).
-        //
-        // Section 1: y=10..40   (3 rows, H-lines at y=10,20,30,40)
-        // Section 2: y=40..70   (3 rows, H-lines at y=40,50,60,70)
-        // Section 3: y=70..100  (3 rows, H-lines at y=70,80,90,100)
-        //
-        // V-lines per section: x=10,40,70,100 but only within each section's
-        // Y-range, so no V-edge crosses y=40 or y=70. ~keep
-
-        let mut lines: Vec<crate::elements::PathContent> = Vec::new();
-
-        for i in 0..=9 {
-            let y = 10.0 + i as f32 * 10.0;
-            lines.push(make_h_line(10.0, y, 90.0));
-        }
-
-        for &x in &[10.0, 40.0, 70.0, 100.0] {
-            lines.push(make_v_line(x, 10.0, 30.0));
-        }
-        for &x in &[10.0, 40.0, 70.0, 100.0] {
-            lines.push(make_v_line(x, 40.0, 30.0));
-        }
-        for &x in &[10.0, 40.0, 70.0, 100.0] {
-            lines.push(make_v_line(x, 70.0, 30.0));
-        }
-
-        let mut spans = Vec::new();
-        for row in 0..9 {
-            let y = 15.0 + row as f32 * 10.0;
-            for col in 0..3 {
-                let x = 15.0 + col as f32 * 30.0;
-                let label = format!("S{}-R{}-C{}", row / 3 + 1, row % 3 + 1, col + 1);
-                spans.push(create_test_span(&label, x, y, 20.0, 8.0));
-            }
-        }
-
-        let config = TableDetectionConfig {
-            horizontal_strategy: TableStrategy::Lines,
-            vertical_strategy: TableStrategy::Lines,
-            ..TableDetectionConfig::default()
-        };
-
-        let tables = detect_tables_with_lines(&spans, &lines, &config);
-
-        // The full-width H-lines at y=40 and y=70 have no V-edges crossing
-        // through them, so they should be detected as section dividers.
-        // We expect 3 tables (one per section). ~keep
-        assert!(
-            tables.len() >= 3,
-            "Expected at least 3 tables after section-divider splitting, got {}",
-            tables.len()
-        );
-        for (i, t) in tables.iter().enumerate() {
-            assert_eq!(t.col_count, 3, "Table {} should have 3 columns, got {}", i, t.col_count);
-        }
-    }
-
-    // -----------------------------------------------------------------
-    // validate_table_structure_internal: split-column-group tests
-    //
-    // These exercise has_split_modal_column_groups, the structural
-    // check that replaced the row-density gate. The detector rejects
-    // grids whose modal rows partition into two or more disconnected
-    // column-co-occurrence components. make_split_grid models the
-    // false-positive shape (two prose flows mis-clustered into one
-    // grid); make_grouped_grid models the sparse grouped-row-header
-    // shape from the scientific-table regression class; the real
-    // failure may also involve upstream column over-counting, while
-    // this unit fixture pins the validator-level property that sparse
-    // modal rows with connected populated columns are accepted.
-    // ----------------------------------------------------------------- ~keep
-
-    /// Build a minimal GridStructure with `num_rows` rows and
-    /// `num_cols` columns, where every row populates exactly
-    /// `populated_per_row` cells (the first N columns). Numeric
-    /// fields of `ColumnCluster` / `RowCluster` are arbitrary —
-    /// `validate_table_structure_internal` reads only
-    /// `grid.columns.len()` and the emptiness of each cell.
-    fn make_uniform_grid(num_cols: usize, num_rows: usize, populated_per_row: usize) -> GridStructure {
-        let columns = (0..num_cols)
-            .map(|_| ColumnCluster {
-                x_center: 0.0,
-                x_min: 0.0,
-                x_max: 0.0,
-                span_indices: vec![],
-            })
-            .collect();
-        let rows = (0..num_rows)
-            .map(|_| RowCluster {
-                y_center: 0.0,
-                y_min: 0.0,
-                y_max: 0.0,
-                span_indices: vec![],
-            })
-            .collect();
-        let cells = (0..num_rows)
-            .map(|_| {
-                (0..num_cols)
-                    .map(|c| if c < populated_per_row { vec![0usize] } else { vec![] })
-                    .collect()
-            })
-            .collect();
-        GridStructure { columns, rows, cells }
-    }
-
-    /// Build a GridStructure modelling two adjacent text flows
-    /// mis-clustered into one candidate grid. The first `num_cols / 2`
-    /// columns form the "left flow"; the remaining columns form the
-    /// "right flow". Rows alternate between populating only the left
-    /// flow and only the right flow. All rows have the same populated
-    /// cardinality (`num_cols / 2`), so the regular-row-ratio gate
-    /// passes at 1.00. `num_cols` must be even.
-    fn make_split_grid(num_cols: usize, num_rows: usize) -> GridStructure {
-        assert!(num_cols.is_multiple_of(2), "make_split_grid requires even num_cols");
-        let half = num_cols / 2;
-        let columns = (0..num_cols)
-            .map(|_| ColumnCluster {
-                x_center: 0.0,
-                x_min: 0.0,
-                x_max: 0.0,
-                span_indices: vec![],
-            })
-            .collect();
-        let rows = (0..num_rows)
-            .map(|_| RowCluster {
-                y_center: 0.0,
-                y_min: 0.0,
-                y_max: 0.0,
-                span_indices: vec![],
-            })
-            .collect();
-        let cells = (0..num_rows)
-            .map(|r| {
-                let left_row = r % 2 == 0;
-                (0..num_cols)
-                    .map(|c| {
-                        let in_left_half = c < half;
-                        if left_row == in_left_half { vec![0usize] } else { vec![] }
-                    })
-                    .collect()
-            })
-            .collect();
-        GridStructure { columns, rows, cells }
-    }
-
-    /// Build a GridStructure modelling a hierarchical scientific table.
-    /// `total_cols` columns; the first `group_cols` are populated only
-    /// in the first row of each group of `group_size` consecutive rows;
-    /// the remaining columns are populated in every row. Models the
-    /// failure shape from arxiv_2510.24670v2: grouped row-headers above
-    /// dense data columns. The over-counting that the maintainer
-    /// described occurs upstream of this fixture; here we model the
-    /// post-clustering grid the validator actually sees. Numeric
-    /// cluster fields are arbitrary, matching the convention used by
-    /// `make_uniform_grid` and `make_split_grid`.
-    fn make_grouped_grid(total_cols: usize, num_rows: usize, group_cols: usize, group_size: usize) -> GridStructure {
-        assert!(group_cols < total_cols, "group_cols must be < total_cols");
-        assert!(group_size > 0, "group_size must be positive");
-        let columns = (0..total_cols)
-            .map(|_| ColumnCluster {
-                x_center: 0.0,
-                x_min: 0.0,
-                x_max: 0.0,
-                span_indices: vec![],
-            })
-            .collect();
-        let rows = (0..num_rows)
-            .map(|_| RowCluster {
-                y_center: 0.0,
-                y_min: 0.0,
-                y_max: 0.0,
-                span_indices: vec![],
-            })
-            .collect();
-        let cells = (0..num_rows)
-            .map(|r| {
-                let is_group_header = r % group_size == 0;
-                (0..total_cols)
-                    .map(|c| {
-                        let populated = if c < group_cols { is_group_header } else { true };
-                        if populated { vec![0usize] } else { vec![] }
-                    })
-                    .collect()
-            })
-            .collect();
-        GridStructure { columns, rows, cells }
-    }
-
-    /// 6 columns, 6 rows, modal rows alternate between {0,1,2} and
-    /// {3,4,5}. Two disconnected components of 3 columns each, each
-    /// with 3 modal rows of support. Default profile.
-    #[test]
-    fn validate_rejects_split_column_groups() {
-        let grid = make_split_grid(6, 6);
-        let config = TableDetectionConfig::default();
-        assert!(!validate_table_structure_internal(&grid, &config));
-    }
-
-    /// Same fixture, strict profile. The strict profile's stronger
-    /// regular_row_ratio (0.8) does not catch this; the split-column
-    /// detector does.
-    #[test]
-    fn validate_rejects_split_column_groups_under_strict_profile() {
-        let grid = make_split_grid(6, 6);
-        let config = TableDetectionConfig::strict();
-        assert!(!validate_table_structure_internal(&grid, &config));
-    }
-
-    /// 11 columns, 5 rows, every row populates every column. One
-    /// component spanning all columns → accepted.
-    #[test]
-    fn validate_accepts_dense_table() {
-        let grid = make_uniform_grid(11, 5, 11);
-        let config = TableDetectionConfig::default();
-        assert!(validate_table_structure_internal(&grid, &config));
-    }
-
-    /// 6 columns, 5 rows, every row populates the first 4 columns.
-    /// The old density gate would have admitted this at the boundary
-    /// (4/6 = 2/3). One connected component of 4 columns → accepted.
-    #[test]
-    fn validate_accepts_sparse_connected_table() {
-        let grid = make_uniform_grid(6, 5, 4);
-        let config = TableDetectionConfig::default();
-        assert!(validate_table_structure_internal(&grid, &config));
-    }
-
-    /// 8 columns, 12 rows, grouped row-headers occupy the first 2
-    /// columns and are populated only in the first row of each group
-    /// of 4. Models arxiv_2510.24670v2's failure shape (post-
-    /// clustering): 9 modal data rows populate columns 2..8, six data
-    /// columns all connected, one component → accepted. The real
-    /// failure may also involve upstream column over-counting; this
-    /// fixture pins the validator-level property we care about:
-    /// sparse modal rows whose populated columns form one connected
-    /// component must be accepted.
-    #[test]
-    fn validate_accepts_hierarchical_grouped_table() {
-        let grid = make_grouped_grid(8, 12, 2, 4);
-        let config = TableDetectionConfig::default();
-        assert!(validate_table_structure_internal(&grid, &config));
-    }
-
-    /// num_cols = 3 short-circuits has_split_modal_column_groups
-    /// (num_cols < 4), so a small dense grid passes. Documents the
-    /// boundary.
-    #[test]
-    fn validate_accepts_three_column_grid() {
-        let grid = make_uniform_grid(3, 4, 3);
-        let config = TableDetectionConfig::default();
-        assert!(validate_table_structure_internal(&grid, &config));
-    }
-
-    // ========================================================================
-    // consolidate_adjacent_table_fragments regression tests
-    // ======================================================================== ~keep
-
-    /// Build a minimal Table with a bbox and col_count for consolidation tests.
-    fn make_fragment(x: f32, y: f32, width: f32, height: f32, cols: u32) -> Table {
-        let mut t = Table::new();
-        t.bbox = Some(Rect::new(x, y, width, height));
-        t.col_count = cols as usize;
-        // Push one empty row so consolidation has something to extend; the
-        // row count grows as fragments get merged. ~keep
-        t.rows.push(TableRow::new(false));
-        t
-    }
-
-    /// Two vertically-adjacent fragments with identical column structure
-    /// merge into a single multi-row table.  Models the fragmented-table
-    /// pattern where every horizontal ruling line produces a
-    /// separate 1-row Table.
-    #[test]
-    fn consolidate_merges_adjacent_aligned_fragments() {
-        let upper = make_fragment(90.0, 480.0, 420.0, 16.0, 8);
-        let lower = make_fragment(90.0, 464.0, 420.0, 16.0, 8);
-        // ~keep
-        let merged = consolidate_adjacent_table_fragments(vec![upper, lower]);
-        assert_eq!(merged.len(), 1, "two aligned adjacent fragments must merge");
-        assert_eq!(merged[0].rows.len(), 2, "merged rows are concatenated");
-        let bb = merged[0].bbox.expect("merged bbox preserved");
-        assert!((bb.x - 90.0).abs() < 0.1);
-        assert!((bb.width - 420.0).abs() < 0.1);
-        assert!((bb.height - 32.0).abs() < 0.1);
-    }
-
-    /// Fragments separated by more than `Y_TOLERANCE = 3pt` must NOT merge —
-    /// they represent two distinct tables (e.g. two unrelated grids on the
-    /// same page).
-    #[test]
-    fn consolidate_does_not_merge_non_adjacent_fragments() {
-        let upper = make_fragment(90.0, 600.0, 420.0, 16.0, 8);
-        let lower = make_fragment(90.0, 400.0, 420.0, 16.0, 8); // 200pt gap ~keep
-        let result = consolidate_adjacent_table_fragments(vec![upper, lower]);
-        assert_eq!(result.len(), 2, "well-separated fragments stay distinct");
-    }
-
-    /// A table ruled between row *bands* (not every row) emits fragments
-    /// separated by a full inter-row pitch, not abutting. The default 3pt
-    /// tolerance leaves them split (dropping the short band to the >=3-row
-    /// guard); the row-height-scaled tolerance rejoins them. Models the
-    /// PMC8103272 Table-1 [3, 2] → [5] recovery.
-    #[test]
-    fn consolidate_with_tol_merges_row_pitch_separated_bands() {
-        // Fragment with `extra` additional empty rows beyond make_fragment's one. ~keep
-        let frag = |x, y, cols, rows: usize| {
-            let mut t = make_fragment(x, y, 420.0, 16.0, cols);
-            for _ in 1..rows {
-                t.rows.push(TableRow::new(false));
-            }
-            t
-        };
-        // upper.bottom = 480; lower.top = 452 + 16 = 468 → 12pt gap (one pitch). ~keep
-        let upper = frag(90.0, 480.0, 6, 3);
-        let lower = frag(90.0, 452.0, 6, 2);
-        // Default tolerance: bands stay split (this is the pre-fix behaviour). ~keep
-        let split = consolidate_adjacent_table_fragments(vec![upper.clone(), lower.clone()]);
-        assert_eq!(split.len(), 2, "3pt tolerance leaves row-pitch bands split");
-        // Row-height-scaled tolerance (1.5 * ~16pt row height = 24 > 12pt gap): merge. ~keep
-        let merged = consolidate_adjacent_table_fragments_with_tol(vec![upper, lower], 2.0, 24.0);
-        assert_eq!(merged.len(), 1, "row-pitch bands rejoin under scaled tolerance");
-        assert_eq!(merged[0].rows.len(), 5, "[3,2] bands rejoin into a 5-row table");
-    }
-
-    /// The scaled tolerance still refuses fragments that are farther apart
-    /// than a plausible single row pitch — two genuinely distinct grids.
-    #[test]
-    fn consolidate_with_tol_still_rejects_far_bands() {
-        let upper = make_fragment(90.0, 600.0, 420.0, 16.0, 6);
-        let lower = make_fragment(90.0, 400.0, 420.0, 16.0, 6);
-        let merged = consolidate_adjacent_table_fragments_with_tol(vec![upper, lower], 2.0, 24.0);
-        assert_eq!(merged.len(), 2, "a scaled tolerance is not an unbounded merge");
-    }
-
-    /// Fragments with different column counts must NOT merge even if
-    /// they sit adjacent vertically — they aren't a single logical table.
-    #[test]
-    fn consolidate_does_not_merge_different_col_counts() {
-        let upper = make_fragment(90.0, 480.0, 420.0, 16.0, 8);
-        let lower = make_fragment(90.0, 464.0, 420.0, 16.0, 5);
-        let result = consolidate_adjacent_table_fragments(vec![upper, lower]);
-        assert_eq!(result.len(), 2, "different col_count blocks merging");
-    }
-
-    /// Fragments at different x-positions must NOT merge — they're in
-    /// different columns of the page even if their Y ranges are adjacent.
-    #[test]
-    fn consolidate_does_not_merge_misaligned_x() {
-        let upper = make_fragment(90.0, 480.0, 420.0, 16.0, 8);
-        let lower = make_fragment(50.0, 464.0, 420.0, 16.0, 8);
-        let result = consolidate_adjacent_table_fragments(vec![upper, lower]);
-        assert_eq!(result.len(), 2, "misaligned-x blocks merging");
-    }
-
-    /// A chain of three+ adjacent fragments should chain-merge into one
-    /// multi-row table.  This chains 8 column-aligned
-    /// fragments → one 18-row table after consolidation.
-    #[test]
-    fn consolidate_chains_multiple_adjacent_fragments() {
-        let f1 = make_fragment(90.0, 480.0, 420.0, 16.0, 8);
-        let f2 = make_fragment(90.0, 464.0, 420.0, 16.0, 8);
-        let f3 = make_fragment(90.0, 448.0, 420.0, 16.0, 8);
-        let f4 = make_fragment(90.0, 432.0, 420.0, 16.0, 8);
-        let merged = consolidate_adjacent_table_fragments(vec![f1, f2, f3, f4]);
-        assert_eq!(merged.len(), 1, "chain of 4 adjacent fragments → 1 table");
-        assert_eq!(merged[0].rows.len(), 4, "all rows preserved in chain merge");
-    }
-
-    /// Small vertical overlap (line-detector quirk) up to half the
-    /// smaller fragment's height is still considered adjacent.
-    #[test]
-    fn consolidate_tolerates_small_overlap() {
-        // upper bottom = 480, lower top = 484 (4pt overlap, smaller_h = 16, half = 8) ~keep
-        let upper = make_fragment(90.0, 480.0, 420.0, 16.0, 8);
-        let lower = make_fragment(90.0, 468.0, 420.0, 16.0, 8);
-        let merged = consolidate_adjacent_table_fragments(vec![upper, lower]);
-        assert_eq!(merged.len(), 1, "small overlap (< ½ row) still merges");
-    }
-
-    /// Empty input passes through unchanged.
-    #[test]
-    fn consolidate_empty_input() {
-        let merged = consolidate_adjacent_table_fragments(vec![]);
-        assert!(merged.is_empty());
-    }
-
-    /// Single-table input passes through unchanged (nothing to merge).
-    #[test]
-    fn consolidate_single_table_passthrough() {
-        let t = make_fragment(90.0, 480.0, 420.0, 16.0, 8);
-        let merged = consolidate_adjacent_table_fragments(vec![t]);
-        assert_eq!(merged.len(), 1);
-    }
-
-    // ========================================================================
-    // cell_span_separator regression tests
-    // ======================================================================== ~keep
-
-    /// Helper to construct a TextSpan with just the fields the separator
-    /// rule actually reads: bbox, font_size, and text.
-    fn ts(text: &str, x: f32, y: f32, width: f32, fs: f32) -> TextSpan {
-        TextSpan {
-            provenance: None,
-            text_rise: 0.0,
-            artifact_type: None,
-            text: text.to_string(),
-            bbox: Rect::new(x, y, width, fs),
-            font_size: fs,
-            font_name: String::new(),
-            font_weight: crate::layout::text_block::FontWeight::Normal,
-            color: Color::black(),
-            mcid: None,
-            mcid_scope: None,
-            sequence: 0,
-            split_boundary_before: false,
-            offset_semantic: false,
-            is_italic: false,
-            is_monospace: false,
-            char_spacing: 0.0,
-            word_spacing: 0.0,
-            horizontal_scaling: 100.0,
-            primary_detected: false,
-            char_widths: vec![],
-            char_x_offsets: Vec::new(),
-            heading_level: None,
-            rotation_degrees: 0.0,
-            wmode: 0,
-            rtl_draw_logical: false,
-            mirrored: false,
-            page_rotation_applied: 0,
-        }
-    }
-
-    /// Adjacent spans with a sub-em gap must NOT have a separator
-    /// inserted.  Models `60000` + `≤` + `Q` + `＜` + `80000`
-    /// where the operator glyphs touch / slightly overlap the digit
-    /// glyphs and must be rendered as a single compound token.
-    #[test]
-    fn cell_span_separator_no_space_for_tight_glyphs() {
-        let prev = ts("60000≤Q", 100.0, 200.0, 39.8, 10.6);
-        let curr = ts("＜", 139.8, 200.0, 10.6, 10.6);
-        assert_eq!(cell_span_separator(&prev, &curr), "");
-    }
-
-    /// Adjacent spans with a real gap (clear word boundary) get a
-    /// single space separator inserted.
-    #[test]
-    fn cell_span_separator_inserts_space_for_real_gap() {
-        let prev = ts("Quarter", 100.0, 200.0, 30.0, 10.0);
-        let curr = ts("Total", 140.0, 200.0, 25.0, 10.0); // gap = 10pt = 1em ~keep
-        assert_eq!(cell_span_separator(&prev, &curr), " ");
-    }
-
-    /// CJK ↔ fullwidth-operator boundary suppresses separator even when
-    /// the geometric gap would otherwise warrant a space.
-    #[test]
-    fn cell_span_separator_suppresses_cjk_fullwidth_boundary() {
-        let prev = ts("中", 100.0, 200.0, 12.0, 12.0);
-        let curr = ts("＜", 115.0, 200.0, 12.0, 12.0); // gap = 3pt = 0.25 em ~keep
-        assert_eq!(cell_span_separator(&prev, &curr), "");
-    }
-
-    /// Trailing whitespace on the preceding span suppresses separator
-    /// (no double-space).
-    #[test]
-    fn cell_span_separator_suppresses_on_existing_trailing_space() {
-        let prev = ts("Quarter ", 100.0, 200.0, 35.0, 10.0);
-        let curr = ts("Total", 140.0, 200.0, 25.0, 10.0);
-        assert_eq!(cell_span_separator(&prev, &curr), "");
-    }
-
-    /// Reproduces xberg-io/xberg#1555: a drawn row band whose baselines are
-    /// 288.7 (col0), 294.7/282.7 (col1, wraps to 2 lines) and
-    /// 300.7/288.7/276.7 (col2, wraps to 3 lines). Clustering naively at
-    /// `strict()`'s `row_tolerance` of 1.0 yields 5 Y-clusters, and only the
-    /// 288.7 cluster (col0 + col2's middle line) has evidence in >= 2
-    /// columns. The split must be rejected in full and the drawn band must
-    /// survive as the single row it was already built as. ~keep
-    #[test]
-    fn split_rows_by_text_positions_keeps_drawn_band_as_one_row_when_only_one_cell_wraps() {
-        let spans = vec![
-            create_test_span("1", 90.2, 288.7, 5.0, 0.0),
-            create_test_span("Versterking van het", 118.6, 294.7, 60.0, 0.0),
-            create_test_span("MKB-segment", 118.6, 282.7, 40.0, 0.0),
-            create_test_span("Ontwikkel gerichte campagnes", 246.1, 300.7, 90.0, 0.0),
-            create_test_span("een vereenvoudigde waardepropositie", 246.1, 288.7, 100.0, 0.0),
-            create_test_span("om de conversie te verhogen.", 246.1, 276.7, 90.0, 0.0),
-        ];
-
-        let row = TableRow {
-            cells: vec![
-                prose_cell("1"),
-                prose_cell("Versterking van het MKB-segment"),
-                prose_cell(
-                    "Ontwikkel gerichte campagnes een vereenvoudigde waardepropositie \
-                     om de conversie te verhogen.",
-                ),
-            ],
-            is_header: false,
-        };
-
-        let row_cell_span_indices = vec![vec![vec![0], vec![1, 2], vec![3, 4, 5]]];
-        let config = TableDetectionConfig::strict();
-
-        let result = split_rows_by_text_positions(vec![row], &row_cell_span_indices, &spans, &config);
-
-        assert_eq!(
-            result.len(),
-            1,
-            "one wrapped cell must not fracture the drawn band into extra rows"
-        );
-        assert_eq!(result[0].cells[0].text, "1");
-        assert_eq!(result[0].cells[1].text, "Versterking van het MKB-segment");
-    }
-
-    #[test]
-    fn split_rows_by_text_positions_keeps_single_column_split_behavior() {
-        let spans = vec![
-            create_test_span("Label", 10.0, 200.0, 30.0, 0.0),
-            create_test_span("Value", 10.0, 180.0, 30.0, 0.0),
-        ];
-        let row = TableRow {
-            cells: vec![prose_cell("Label Value")],
-            is_header: false,
-        };
-        let row_cell_span_indices = vec![vec![vec![0, 1]]];
-
-        let result = split_rows_by_text_positions(
-            vec![row],
-            &row_cell_span_indices,
-            &spans,
-            &TableDetectionConfig::strict(),
-        );
-
-        assert_eq!(
-            result.len(),
-            2,
-            "the two-column evidence floor must be capped for one-column bands"
-        );
-        assert_eq!(result[0].cells[0].text, "Label");
-        assert_eq!(result[1].cells[0].text, "Value");
-    }
-
-    /// Page-3-shaped downstream regression for #1555: one header band and three
-    /// data bands each contain 1/2/3-line cells on staggered baselines. Keeping
-    /// every drawn band whole must leave a four-row, three-column table that
-    /// clears the real-grid gate; the old sixteen-row expansion failed it at 4/16.
-    #[test]
-    fn wrapped_drawn_bands_remain_a_real_four_row_grid() {
-        let mut spans = vec![
-            create_test_span("#", 90.2, 330.0, 5.0, 0.0),
-            create_test_span("Aanbeveling", 118.6, 330.0, 60.0, 0.0),
-            create_test_span("Toelichting", 246.1, 330.0, 90.0, 0.0),
-        ];
-        let mut rows = vec![TableRow {
-            cells: vec![prose_cell("#"), prose_cell("Aanbeveling"), prose_cell("Toelichting")],
-            is_header: true,
-        }];
-        let mut row_cell_span_indices = vec![vec![vec![0], vec![1], vec![2]]];
-
-        for (row_number, baseline) in [(1, 288.7), (2, 242.7), (3, 196.7)] {
-            let start = spans.len();
-            spans.extend([
-                create_test_span(&row_number.to_string(), 90.2, baseline, 5.0, 0.0),
-                create_test_span("Versterking van het", 118.6, baseline + 6.0, 60.0, 0.0),
-                create_test_span("MKB-segment", 118.6, baseline - 6.0, 40.0, 0.0),
-                create_test_span("Ontwikkel gerichte campagnes", 246.1, baseline + 12.0, 90.0, 0.0),
-                create_test_span("een vereenvoudigde waardepropositie", 246.1, baseline, 100.0, 0.0),
-                create_test_span("om de conversie te verhogen.", 246.1, baseline - 12.0, 90.0, 0.0),
-            ]);
-            rows.push(TableRow {
-                cells: vec![
-                    prose_cell(&row_number.to_string()),
-                    prose_cell("Versterking van het MKB-segment"),
-                    prose_cell(
-                        "Ontwikkel gerichte campagnes een vereenvoudigde waardepropositie \
-                         om de conversie te verhogen.",
-                    ),
-                ],
-                is_header: false,
-            });
-            row_cell_span_indices.push(vec![
-                vec![start],
-                vec![start + 1, start + 2],
-                vec![start + 3, start + 4, start + 5],
-            ]);
-        }
-
-        let rows = split_rows_by_text_positions(rows, &row_cell_span_indices, &spans, &TableDetectionConfig::strict());
-        let table = Table {
-            rows,
-            has_header: true,
-            col_count: 3,
-            bbox: None,
-        };
-
-        assert_eq!(table.rows.len(), 4, "four producer-drawn bands must remain four rows");
-        assert!(
-            table.is_real_grid(),
-            "the repaired table must survive the downstream real-grid gate"
-        );
-        assert_eq!(table.rows[1].cells[0].text, "1");
-        assert_eq!(table.rows[1].cells[1].text, "Versterking van het MKB-segment");
-        assert_eq!(table.rows[3].cells[0].text, "3");
-        assert_eq!(table.rows[3].cells[1].text, "Versterking van het MKB-segment");
-    }
-
-    /// The hybrid case `split_rows_by_text_positions` exists for: vertical
-    /// column lines exist but no horizontal rule separates two real rows
-    /// crammed into one intersection cell. Each candidate row has
-    /// independent text in both columns, so this split must be kept intact
-    /// and produce exactly 2 rows in page order. ~keep
-    #[test]
-    fn split_rows_by_text_positions_splits_genuine_multi_row_band_with_two_column_evidence() {
-        let spans = vec![
-            create_test_span("Alice", 10.0, 200.0, 30.0, 0.0),
-            create_test_span("30", 60.0, 200.0, 10.0, 0.0),
-            create_test_span("Bob", 10.0, 180.0, 30.0, 0.0),
-            create_test_span("25", 60.0, 180.0, 10.0, 0.0),
-        ];
-
-        let row = TableRow {
-            cells: vec![prose_cell("Alice Bob"), prose_cell("30 25")],
-            is_header: false,
-        };
-
-        let row_cell_span_indices = vec![vec![vec![0, 2], vec![1, 3]]];
-        let config = TableDetectionConfig::strict();
-
-        let result = split_rows_by_text_positions(vec![row], &row_cell_span_indices, &spans, &config);
-
-        assert_eq!(result.len(), 2, "two genuinely distinct rows must survive the split");
-        assert_eq!(result[0].cells[0].text, "Alice");
-        assert_eq!(result[0].cells[1].text, "30");
-        assert_eq!(result[1].cells[0].text, "Bob");
-        assert_eq!(result[1].cells[1].text, "25");
-    }
-
-    /// REGRESSION xberg-io/xberg#1565: a producer-drawn band mixing genuine multi-column data
-    /// rows with a single-column section lead-in ("Mogelijke oorzaken:") must not collapse
-    /// back into one mega-row just because the lead-in itself lacks two-column evidence. The
-    /// two data rows are independently evidenced, so the split is accepted; the lead-in shares
-    /// no column with anything to its left/right that it doesn't already have on its own — it
-    /// is the topmost cluster and has no cluster above it to fold into — so it must survive as
-    /// its own one-cell-wide row instead of being fused into a data row's cell. ~keep
-    #[test]
-    fn split_rows_by_text_positions_keeps_heading_line_separate_amid_multi_column_rows() {
-        let spans = vec![
-            create_test_span("Mogelijke oorzaken:", 10.0, 220.0, 100.0, 0.0),
-            create_test_span("Symptom A", 10.0, 200.0, 40.0, 0.0),
-            create_test_span("Cause A", 60.0, 200.0, 40.0, 0.0),
-            create_test_span("Symptom B", 10.0, 180.0, 40.0, 0.0),
-            create_test_span("Cause B", 60.0, 180.0, 40.0, 0.0),
-        ];
-
-        let row = TableRow {
-            cells: vec![
-                prose_cell("Mogelijke oorzaken: Symptom A Symptom B"),
-                prose_cell("Cause A Cause B"),
-            ],
-            is_header: false,
-        };
-
-        let row_cell_span_indices = vec![vec![vec![0, 1, 3], vec![2, 4]]];
-        let config = TableDetectionConfig::strict();
-
-        let result = split_rows_by_text_positions(vec![row], &row_cell_span_indices, &spans, &config);
-
-        assert_eq!(
-            result.len(),
-            3,
-            "the heading and both genuine data rows must each survive as their own row"
-        );
-        assert_eq!(result[0].cells[0].text, "Mogelijke oorzaken:");
-        assert_eq!(
-            result[0].cells[1].text, "",
-            "the heading must not be fused into a data row's cell text"
-        );
-        assert_eq!(result[1].cells[0].text, "Symptom A");
-        assert_eq!(result[1].cells[1].text, "Cause A");
-        assert_eq!(result[2].cells[0].text, "Symptom B");
-        assert_eq!(result[2].cells[1].text, "Cause B");
-    }
-
-    /// FINDING 2 (adversarial review): does the #1565 row-split fix create a new
-    /// single-cell-wide row shaped exactly like `strip_form_numbering_artifacts`'s Phase 1
-    /// numbering-artifact signature (every cell empty or a lone digit 1-9, with at least one
-    /// lone digit) out of what used to be a non-foldable single-column lead-in? Runs the
-    /// *whole* `finalize_intersection_tables` pipeline (split, then artifact-strip, then
-    /// empty-row table segmentation) rather than just `split_rows_by_text_positions`, since
-    /// that is the real caller order and Phase 1 runs immediately after the split.
-    ///
-    /// `min_table_cells` is deliberately set to 1 so the outer table-emission gate cannot
-    /// mask what happens to this one row -- the question under test is row-level survival,
-    /// not table-level acceptance.
-    #[test]
-    fn finalize_intersection_tables_deletes_lone_digit_lead_in_row() {
-        let spans = vec![
-            create_test_span("5", 10.0, 220.0, 5.0, 0.0),
-            create_test_span("Symptom A", 10.0, 200.0, 40.0, 0.0),
-            create_test_span("Cause A", 60.0, 200.0, 40.0, 0.0),
-            create_test_span("Symptom B", 10.0, 180.0, 40.0, 0.0),
-            create_test_span("Cause B", 60.0, 180.0, 40.0, 0.0),
-        ];
-
-        let row = TableRow {
-            cells: vec![prose_cell("5 Symptom A Symptom B"), prose_cell("Cause A Cause B")],
-            is_header: false,
-        };
-
-        let row_cell_span_indices = vec![vec![vec![0, 1, 3], vec![2, 4]]];
-        let config = TableDetectionConfig {
-            min_table_cells: 1,
-            ..TableDetectionConfig::strict()
-        };
-
-        // Confirm, as a checkpoint, that the split itself still isolates "5" into its own
-        // one-cell-wide row -- the same shape as the heading test above, just digit-shaped
-        // instead of alphabetic. If this checkpoint ever stops holding the rest of this test
-        // is testing a different mechanism than the one under review.
-        let split_only = split_rows_by_text_positions(vec![row.clone()], &row_cell_span_indices, &spans, &config);
-        assert_eq!(
-            split_only.len(),
-            3,
-            "checkpoint: split must isolate the lead-in as its own row"
-        );
-        assert_eq!(split_only[0].cells[0].text, "5");
-        assert_eq!(split_only[0].cells[1].text, "");
-
-        let tables = finalize_intersection_tables(vec![row], &row_cell_span_indices, &spans, &config, 2);
-
-        assert_eq!(tables.len(), 1, "the two evidenced data rows must still form one table");
-        let surviving_rows: Vec<Vec<&str>> = tables[0]
-            .rows
-            .iter()
-            .map(|r| r.cells.iter().map(|c| c.text.as_str()).collect())
-            .collect();
-
-        // Documents observed behavior: Phase 1 of `strip_form_numbering_artifacts` deletes
-        // this row whole. This is the same rule the module already pins for a row that was
-        // ALWAYS a standalone lone-digit row (`test_strip_form_numbering_artifacts` row 0):
-        // that rule is not new, and reachable-from-a-real-band content shaped exactly like a
-        // classic form row-number (a bare digit, sharing no column with any neighboring data)
-        // is indistinguishable, by any signal Phase 1 has, from the artifact it exists to
-        // remove. Judgment call: NOT a regression fix here -- see the finding-2 report for
-        // why a content-preserving change is not being made.
-        assert_eq!(
-            surviving_rows,
-            vec![vec!["Symptom A", "Cause A"], vec!["Symptom B", "Cause B"]],
-            "lone-digit lead-in row is removed by Phase 1, same as a pre-existing standalone artifact row"
-        );
-    }
-
-    /// "CLEARED" CLAIM 1 (adversarial review): a multi-hop fold chain must not manufacture
-    /// column evidence that was never actually present. Three-cluster band: the topmost and
-    /// bottommost clusters are each independently evidenced (2 columns), and a middle
-    /// deficient cluster carries text in only ONE of those two columns. The deficient
-    /// cluster's own column footprint ({0}) is a subset of the cluster above it ({0, 1}), so
-    /// it is allowed to fold -- but the emitted rows must still reflect only the columns each
-    /// physical cluster actually had text in; folding must never cause a group's rendered
-    /// column count, or the per-column text, to exceed what the real spans support.
-    #[test]
-    fn split_rows_by_text_positions_fold_chain_does_not_fabricate_column_evidence() {
-        let spans = vec![
-            // Bottom cluster (y=180): evidenced, both columns. ~keep
-            create_test_span("Alice", 10.0, 180.0, 30.0, 0.0),
-            create_test_span("30", 60.0, 180.0, 10.0, 0.0),
-            // Middle cluster (y=200): deficient, column 0 only -- a wrapped continuation of
-            // the row above it (y=220), not of the row below. ~keep
-            create_test_span("continued", 10.0, 200.0, 40.0, 0.0),
-            // Top cluster (y=220): evidenced, both columns. ~keep
-            create_test_span("Bob", 10.0, 220.0, 30.0, 0.0),
-            create_test_span("25", 60.0, 220.0, 10.0, 0.0),
-        ];
-
-        let row = TableRow {
-            cells: vec![prose_cell("Alice continued Bob"), prose_cell("30 25")],
-            is_header: false,
-        };
-
-        let row_cell_span_indices = vec![vec![vec![0, 2, 3], vec![1, 4]]];
-        let config = TableDetectionConfig::strict();
-
-        let result = split_rows_by_text_positions(vec![row], &row_cell_span_indices, &spans, &config);
-
-        assert_eq!(
-            result.len(),
-            2,
-            "the deficient middle cluster must fold, not survive alone"
-        );
-        // Top group (y=220 anchor with y=200 folded in): column 0 gets both lines, column 1
-        // only ever had "25" -- folding must not invent a "25 continued" or duplicate value. ~keep
-        assert_eq!(result[0].cells[0].text, "Bob\ncontinued");
-        assert_eq!(
-            result[0].cells[1].text, "25",
-            "folding a column-0-only cluster must not fabricate evidence in column 1"
-        );
-        assert_eq!(result[1].cells[0].text, "Alice");
-        assert_eq!(result[1].cells[1].text, "30");
-    }
-
-    /// "CLEARED" CLAIM 2 (adversarial review): every span fed into a deficient-cluster-heavy
-    /// band must land in exactly one output cell -- never duplicated across two groups, and
-    /// never silently dropped by the `members.iter().any(...)` filter in the final
-    /// cell-assembly pass. Uses the same fold-chain fixture as claim 1 and checks span
-    /// accounting by content rather than by trusting row/column counts alone.
-    #[test]
-    fn split_rows_by_text_positions_fold_chain_drops_no_span_and_duplicates_none() {
-        let spans = vec![
-            create_test_span("Alice", 10.0, 180.0, 30.0, 0.0),
-            create_test_span("30", 60.0, 180.0, 10.0, 0.0),
-            create_test_span("continued", 10.0, 200.0, 40.0, 0.0),
-            create_test_span("Bob", 10.0, 220.0, 30.0, 0.0),
-            create_test_span("25", 60.0, 220.0, 10.0, 0.0),
-        ];
-
-        let row = TableRow {
-            cells: vec![prose_cell("Alice continued Bob"), prose_cell("30 25")],
-            is_header: false,
-        };
-
-        let row_cell_span_indices = vec![vec![vec![0, 2, 3], vec![1, 4]]];
-        let config = TableDetectionConfig::strict();
-
-        let result = split_rows_by_text_positions(vec![row], &row_cell_span_indices, &spans, &config);
-
-        let mut seen_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for r in &result {
-            for c in &r.cells {
-                for word in c.text.split_whitespace() {
-                    *seen_counts.entry(word).or_insert(0) += 1;
-                }
-            }
-        }
-        for expected in ["Alice", "30", "continued", "Bob", "25"] {
-            assert_eq!(
-                seen_counts.get(expected).copied().unwrap_or(0),
-                1,
-                "span text {expected:?} must appear exactly once across all output cells, got {:?}",
-                seen_counts.get(expected)
-            );
-        }
-    }
-}
+mod tests;
+
+#[cfg(test)]
+#[path = "spatial_table_detector/header_source_diagnostic.rs"]
+pub(crate) mod header_source_diagnostic;
+
+#[cfg(test)]
+#[path = "spatial_table_detector/section_conservation_tests.rs"]
+mod section_conservation_tests;
+
+#[cfg(test)]
+#[path = "spatial_table_detector/merged_span_source_tests.rs"]
+mod merged_span_source_tests;
+
+#[cfg(test)]
+#[path = "spatial_table_detector/value_gutters_tests.rs"]
+mod value_gutters_tests;

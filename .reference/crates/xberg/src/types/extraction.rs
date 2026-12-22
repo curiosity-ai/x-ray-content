@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::djot::DjotContent;
 use super::document_structure::DocumentStructure;
@@ -108,6 +109,25 @@ pub struct LanguageConfidence {
     pub reliable: bool,
 }
 
+/// A page whose OCR failed while extraction of the document continued.
+///
+/// The warning in `ExtractedDocument::processing_warnings` stays available. One warning
+/// can cover several pages: when an automatic OCR run of selected pages fails as a whole,
+/// it adds one warning and one record for each selected page. When the OCR fallback for the
+/// whole document fails, it adds one warning and one record for each page that has no native
+/// text. Repeated failures on one page make one record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "alef-meta", alef(since = "1.3.7"))]
+pub struct OcrPageFailure {
+    /// One-based page number in the source document.
+    pub page: u32,
+    /// OCR backend error text.
+    pub error: String,
+    /// Whether content for this page was retained or recovered through another route.
+    pub recovered: bool,
+}
+
 /// Document extracted by the core extraction pipeline.
 ///
 /// `extract` and `extract_batch` return an `ExtractionResult` envelope whose
@@ -129,9 +149,14 @@ pub struct ExtractedDocument {
     /// OCR-only extraction, or mixed native/OCR output.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub extraction_method: Option<ExtractionMethod>,
     /// Tables extracted from the document, each with structured cell data.
-    pub tables: Vec<Table>,
+    // Held as `Arc<Table>` so the same allocation is shared with `PageContent::tables`;
+    // serializes as a plain array of tables. ~keep
+    #[serde(with = "super::serde_helpers::serde_vec_arc")]
+    #[cfg_attr(feature = "api", schema(value_type = Vec<Table>))]
+    pub tables: Vec<Arc<Table>>,
 
     /// Cheap structural counts (pages, tables, images).
     ///
@@ -177,6 +202,28 @@ pub struct ExtractedDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<Vec<PageContent>>,
 
+    /// Typed per-page PDF coordinate frames in raw MediaBox user space.
+    ///
+    /// One record per page whose MediaBox yields a valid extent and whose `/Rotate` is absent
+    /// or malformed-free. Each record carries the MediaBox lower-left origin, unswapped extent
+    /// and clockwise rotation; the same records are dual-written to
+    /// `metadata.additional["pdf_page_coordinate_frames"]` through 2.0. `None` when the
+    /// document has no PDF pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
+    pub pdf_page_coordinate_frames: Option<Vec<super::PdfPageCoordinateFrame>>,
+
+    /// Typed per-page OCR processed-raster coordinate frames.
+    ///
+    /// One record per OCR page with public elements, sorted by page number. Each record names
+    /// the pixel dimensions a consumer joins to `ocr_elements` through each element's
+    /// `page_number`; the same records are dual-written to
+    /// `metadata.additional["ocr_page_coordinate_frames"]` through 2.0. `None` when no OCR
+    /// page exposes a frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
+    pub ocr_page_coordinate_frames: Option<Vec<super::OcrPageCoordinateFrame>>,
+
     /// Semantic elements when element-based result format is enabled.
     ///
     /// When result_format is set to ElementBased, this field contains semantic
@@ -200,6 +247,12 @@ pub struct ExtractedDocument {
     /// Always `None` for non-Djot documents.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    // utoipa types every `Option<T>` as `oneOf[$ref, null]`, which is wrong for a field that
+    // `skip_serializing_if` omits rather than nulls, and buries the description on a union
+    // branch. `nullable = false` is the documented opt-out and does not add the field to
+    // `required`. Every omission-only optional reference in this crate carries it (GH#1841);
+    // the four that genuinely serialise `null` deliberately do not. ~keep
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub djot_content: Option<DjotContent>,
 
     /// OCR elements with full spatial and confidence metadata.
@@ -213,6 +266,9 @@ pub struct ExtractedDocument {
     ///
     /// This field preserves all metadata that would otherwise be lost when
     /// converting to plain text or markdown output formats.
+    ///
+    /// PDF OCR elements report backend recognitions, including occurrences that
+    /// document text pruning can omit from rendered content.
     ///
     /// Only populated when `OcrElementConfig.include_elements` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +288,7 @@ pub struct ExtractedDocument {
     /// Independent of `result_format` — can be combined with Unified or ElementBased.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub document: Option<DocumentStructure>,
 
     /// Extracted keywords when keyword extraction is enabled.
@@ -250,6 +307,11 @@ pub struct ExtractedDocument {
     /// retained. This is not a completeness or recall score: clean text can score
     /// highly even when an extractor omitted or rejected other content. Inspect
     /// `processing_warnings` separately for known degraded or partial extraction.
+    ///
+    /// When the text came from OCR and the result carries enough recognized words to
+    /// judge, this score is additionally capped by the mean OCR recognition confidence.
+    /// Text that looks clean but that OCR itself had little confidence in therefore
+    /// cannot score high. A native, non-OCR extraction is not capped.
     /// Previously stored in `metadata.additional["quality_score"]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
@@ -354,6 +416,7 @@ pub struct ExtractedDocument {
     /// liter-llm-driven abstractive backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub summary: Option<super::summary::DocumentSummary>,
 
     /// Confidence score computed by the heuristics pipeline.
@@ -367,6 +430,7 @@ pub struct ExtractedDocument {
     #[cfg(feature = "heuristics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub extraction_confidence: Option<crate::heuristics::confidence::ExtractionConfidence>,
 
     /// Translation of `content` produced by the translation post-processor.
@@ -374,6 +438,7 @@ pub struct ExtractedDocument {
     /// `None` when translation is not configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub translation: Option<super::translation::Translation>,
 
     /// Per-page classifications produced by the page-classification post-processor.
@@ -391,6 +456,7 @@ pub struct ExtractedDocument {
     /// was replaced. `None` when redaction is not configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub redaction_report: Option<super::redaction::RedactionReport>,
 
     /// Mathematical formulas recognized in the document.
@@ -408,6 +474,16 @@ pub struct ExtractedDocument {
     /// enabled (default) and the document is a fillable form. Empty otherwise.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub form_fields: Vec<super::form_field::PdfFormField>,
+
+    /// Pages whose OCR failed while extraction continued, in the order the failures were reported.
+    ///
+    /// A record with `recovered` set means the document still has content for that page
+    /// from native text or from embedded images. Xberg-produced results use `None` when
+    /// no page failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[cfg_attr(feature = "alef-meta", alef(since = "1.3.7"))]
+    pub ocr_page_failures: Option<Vec<OcrPageFailure>>,
 
     /// Pre-rendered content in the requested output format.
     ///
@@ -436,6 +512,17 @@ pub struct ExtractedDocument {
     #[allow(dead_code)]
     #[cfg_attr(alef, alef(skip))]
     pub(crate) ocr_internal_document: Option<super::internal::InternalDocument>,
+    #[serde(skip)]
+    #[allow(dead_code)]
+    #[cfg_attr(alef, alef(skip))]
+    pub(crate) raw_ocr_source_frame: Option<super::formats::RawOcrSourceFrame>,
+    #[serde(skip)]
+    #[cfg_attr(alef, alef(skip))]
+    #[cfg_attr(
+        not(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline"))),
+        allow(dead_code)
+    )]
+    pub(crate) retained_hocr_read: Option<super::formats::RetainedHocrRead>,
 
     /// The original `InternalDocument` from the extractor, preserved before derivation.
     ///
@@ -599,6 +686,7 @@ pub struct Chunk {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     #[cfg_attr(feature = "alef-meta", alef(since = "1.1.0"))]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub sparse_embedding: Option<crate::SparseEmbedding>,
 
     /// Optional ColBERT-style multi-vector (late-interaction) embedding for this chunk.
@@ -612,6 +700,7 @@ pub struct Chunk {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     #[cfg_attr(feature = "alef-meta", alef(since = "1.1.0"))]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub late_interaction: Option<crate::MultiVectorEmbedding>,
 
     /// Metadata about this chunk's position and properties.
@@ -679,6 +768,7 @@ pub struct ChunkMetadata {
     /// Only populated when `ChunkerType::Markdown` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub heading_context: Option<HeadingContext>,
 
     /// Flattened heading trail from document root to this chunk's section.
@@ -742,6 +832,7 @@ pub struct PageSpan {
 
     /// Bounding box on this page, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub bbox: Option<BoundingBox>,
 }
 
@@ -786,7 +877,11 @@ pub enum ImageKind {
 pub struct ExtractedImage {
     /// Raw image data (PNG, JPEG, WebP, etc. bytes).
     /// Uses `bytes::Bytes` for cheap cloning of large buffers.
-    #[cfg_attr(feature = "api", schema(value_type = Vec<u8>, format = "binary"))]
+    ///
+    /// In JSON this is a standard padded Base64 string. Deserialization also accepts
+    /// the 1.x integer-array shape.
+    #[serde(with = "super::serde_helpers::base64_bytes")]
+    #[cfg_attr(feature = "api", schema(value_type = String, format = "byte", required = false))]
     pub data: Bytes,
 
     /// Image format (e.g., "jpeg", "png", "webp")
@@ -830,13 +925,14 @@ pub struct ExtractedImage {
     /// When OCR is performed on this image, the result is embedded here
     /// rather than in a separate collection, making the relationship explicit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "api", schema(value_type = Option<ExtractedDocument>))]
+    #[cfg_attr(feature = "api", schema(value_type = Option<ExtractedDocument>, nullable = false))]
     pub ocr_result: Option<Box<ExtractedDocument>>,
 
     /// Bounding box of the image on the page (PDF coordinates: x0=left, y0=bottom, x1=right, y1=top).
     /// Only populated for PDF-extracted images when position data is available from the PDF extractor.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub bounding_box: Option<BoundingBox>,
 
     /// Original source path of the image within the document archive (e.g., "media/image1.png" in DOCX).
@@ -848,6 +944,7 @@ pub struct ExtractedImage {
     /// Heuristic classification of what this image likely depicts.
     /// `None` if classification was disabled or inconclusive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "api", schema(nullable = false))]
     pub image_kind: Option<ImageKind>,
 
     /// Confidence score for `image_kind`, in the range 0.0 to 1.0.
@@ -875,11 +972,6 @@ pub struct ExtractedImage {
     /// `Some(vec![])` when detection ran but found nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qr_codes: Option<Vec<super::qr::QrCode>>,
-
-    /// Base64-encoded copy of `data`; populated when `ImageExtractionConfig::include_data_base64`
-    /// is `true`. Omitted from JSON by default; use instead of `data` in JSON-only clients.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_base64: Option<String>,
 }
 
 /// Result-shape selection for extraction results.
@@ -987,7 +1079,11 @@ impl ExtractedDocument {
             content: ocr.content,
             mime_type: Cow::Owned(ocr.mime_type),
             extraction_method: Some(ExtractionMethod::Ocr),
-            tables: ocr.tables.into_iter().map(super::tables::Table::from_ocr).collect(),
+            tables: ocr
+                .tables
+                .into_iter()
+                .map(|table| Arc::new(super::tables::Table::from_ocr(table)))
+                .collect(),
             ocr_elements: ocr.ocr_elements,
             ..Default::default()
         }
@@ -999,7 +1095,6 @@ impl super::tables::Table {
     pub fn from_ocr(ocr: super::formats::OcrTable) -> Self {
         Self {
             cells: ocr.cells,
-            markdown: ocr.markdown,
             page_number: ocr.page_number,
             bounding_box: ocr.bounding_box.map(|b| super::extraction::BoundingBox {
                 x0: b.left as f64,
@@ -1085,6 +1180,62 @@ mod tests {
             DocumentCounts::default(),
             "omitted counts must default to all-zero DocumentCounts"
         );
+    }
+
+    #[test]
+    fn extraction_result_ocr_page_failures_are_omitted_when_empty_and_round_trip_when_present() {
+        let json = r#"{
+            "content": "hello",
+            "mime_type": "text/plain",
+            "metadata": {},
+            "tables": []
+        }"#;
+        let omitted: ExtractedDocument = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            omitted.ocr_page_failures, None,
+            "omitted ocr_page_failures must default to None"
+        );
+        let serialized_empty = serde_json::to_value(&omitted).unwrap();
+        assert!(
+            serialized_empty.get("content").is_some(),
+            "the serialized result must carry its other fields"
+        );
+        assert!(
+            serialized_empty.get("ocr_page_failures").is_none(),
+            "absent ocr_page_failures must not be serialized"
+        );
+
+        let failures = vec![
+            OcrPageFailure {
+                page: 2,
+                error: "backend unavailable".to_string(),
+                recovered: true,
+            },
+            OcrPageFailure {
+                page: 4,
+                error: "recognition failed".to_string(),
+                recovered: false,
+            },
+        ];
+        let result = ExtractedDocument {
+            content: "hello".to_string(),
+            ocr_page_failures: Some(failures.clone()),
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            serialized["ocr_page_failures"],
+            serde_json::json!([
+                {"page": 2, "error": "backend unavailable", "recovered": true},
+                {"page": 4, "error": "recognition failed", "recovered": false}
+            ])
+        );
+        assert!(
+            !result.metadata.additional.contains_key("ocr_page_failures"),
+            "the records live in the typed field only"
+        );
+        let round_tripped: ExtractedDocument = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_tripped.ocr_page_failures, Some(failures));
     }
 
     #[test]

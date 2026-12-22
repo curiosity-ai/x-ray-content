@@ -93,6 +93,16 @@ impl LatexExtractor {
     ///
     /// Handles: `\textbf`, `\emph`, `\textit`, `\underline`, `\texttt`, `\href`.
     fn strip_inline_commands(input: &str) -> (String, Vec<TextAnnotation>) {
+        Self::strip_inline_commands_with_symbols(input, true)
+    }
+
+    fn strip_inline_commands_with_symbols(input: &str, decode_symbols: bool) -> (String, Vec<TextAnnotation>) {
+        let resolved = if decode_symbols {
+            utilities::resolve_text_symbols(input)
+        } else {
+            input.to_string()
+        };
+        let input = resolved.as_str();
         let mut output = String::with_capacity(input.len());
         let mut annotations = Vec::new();
         let bytes = input.as_bytes();
@@ -103,7 +113,13 @@ impl LatexExtractor {
             if bytes[pos] == b'\\' {
                 if let Some((kind, content, new_pos)) = Self::try_parse_inline_command(&input[pos..]) {
                     let start = output.len() as u32;
-                    let (inner_text, inner_anns) = Self::strip_inline_commands(&content);
+                    // `\verb` contents are literal; the other commands hold more markup. ~keep
+                    let (inner_text, inner_anns) = if input[pos..].starts_with("\\verb") {
+                        (content, Vec::new())
+                    } else {
+                        let decode_inner = decode_symbols && !input[pos..].starts_with("\\url{");
+                        Self::strip_inline_commands_with_symbols(&content, decode_inner)
+                    };
                     output.push_str(&inner_text);
                     let end = output.len() as u32;
                     for mut ann in inner_anns {
@@ -126,7 +142,7 @@ impl LatexExtractor {
 
                 if let Some((plain, consumed)) = Self::try_skip_unknown_command(&input[pos..]) {
                     if !plain.is_empty() {
-                        let (inner_text, inner_anns) = Self::strip_inline_commands(&plain);
+                        let (inner_text, inner_anns) = Self::strip_inline_commands_with_symbols(&plain, decode_symbols);
                         let start = output.len() as u32;
                         output.push_str(&inner_text);
                         for mut ann in inner_anns {
@@ -165,6 +181,9 @@ impl LatexExtractor {
             } else if bytes[pos] == b'\'' && pos + 1 < len && bytes[pos + 1] == b'\'' {
                 output.push('\u{201D}');
                 pos += 2;
+            } else if bytes[pos] == b'~' {
+                output.push('\u{a0}');
+                pos += 1;
             } else if bytes[pos] == b'`' {
                 output.push('\u{2018}');
                 pos += 1;
@@ -357,6 +376,14 @@ impl LatexExtractor {
             let ch = input[pos..].chars().next()?;
             let ch_len = ch.len_utf8();
             match ch {
+                '\\' => {
+                    content.push(ch);
+                    let escaped = input[pos + ch_len..].chars().next();
+                    if let Some(escaped) = escaped {
+                        content.push(escaped);
+                        pos += escaped.len_utf8();
+                    }
+                }
                 '{' => {
                     depth += 1;
                     content.push(ch);
@@ -373,6 +400,87 @@ impl LatexExtractor {
             pos += ch_len;
         }
         None
+    }
+
+    /// The text of a `\title`, `\author` or `\date` argument, read like a heading.
+    ///
+    /// Inline commands keep their text, a `\thanks` or `\footnote` note is dropped, `\texorpdfstring`
+    /// keeps its plain-text argument, `\and` (or `\And`, `\AND`) separates the authors and a `\\` line
+    /// break, with its optional `*` and `[2ex]` length, becomes a space.
+    pub(crate) fn metadata_text(raw: &str) -> String {
+        const AUTHOR_SEPARATOR: char = '\u{1}';
+        let mut source = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(pos) = rest.find('\\') {
+            source.push_str(&rest[..pos]);
+            rest = &rest[pos..];
+            let name_len = rest[1..]
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len() - 1);
+            let after = &rest[1 + name_len..];
+            match &rest[1..1 + name_len] {
+                "and" | "And" | "AND" => {
+                    source.push(AUTHOR_SEPARATOR);
+                    rest = after.trim_start();
+                }
+                "thanks" | "footnote" => {
+                    let after = after.trim_start();
+                    rest = after
+                        .strip_prefix('{')
+                        .and_then(Self::read_braced_content)
+                        .map_or(after, |(_, consumed)| &after[1 + consumed..]);
+                }
+                "texorpdfstring" => {
+                    if let Some((plain, tail)) = Self::read_texorpdfstring(after) {
+                        source.push_str(&plain);
+                        rest = tail;
+                    } else {
+                        source.push_str(&rest[..1 + name_len]);
+                        rest = after;
+                    }
+                }
+                _ => {
+                    // Keep the command, or both characters of an escape such as `\\` or `\&`.
+                    let keep = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                    source.push_str(&rest[..keep]);
+                    rest = &rest[keep..];
+                    // A `\\[2ex]` line break takes an optional `*` and length, which are not text.
+                    if source.ends_with("\\\\") {
+                        rest = rest.strip_prefix('*').unwrap_or(rest);
+                        if let Some(length) = rest.strip_prefix('[')
+                            && let Some(end) = length.find(']')
+                        {
+                            rest = &length[end + 1..];
+                        }
+                    }
+                }
+            }
+        }
+        source.push_str(rest);
+        let (text, _) = Self::strip_inline_commands(&source);
+        // Separators are judged on the stripped text, so an entry that formats to nothing adds none.
+        let mut joined = String::new();
+        for entry in text.split(AUTHOR_SEPARATOR) {
+            let entry = entry.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            if entry.is_empty() {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push_str(if joined.ends_with(',') { " " } else { ", " });
+            }
+            joined.push_str(&entry);
+        }
+        joined
+    }
+
+    /// The plain-text argument of `\texorpdfstring{typeset}{plain}` and the input after it, given
+    /// the input after the command name.
+    fn read_texorpdfstring(after: &str) -> Option<(String, &str)> {
+        let after = after.trim_start().strip_prefix('{')?;
+        let (_, first) = Self::read_braced_content(after)?;
+        let after = after[first..].trim_start().strip_prefix('{')?;
+        let (plain, second) = Self::read_braced_content(after)?;
+        Some((plain, &after[second..]))
     }
 
     /// Extract the path from `\includegraphics[opts]{path}` or `\includegraphics{path}`.
@@ -425,7 +533,8 @@ impl LatexExtractor {
 
         let mut metadata_entries: Vec<(String, String)> = Vec::new();
         for &cmd in &["title", "author", "date"] {
-            if let Some(value) = utilities::extract_braced(source, cmd)
+            if let Some(raw) = utilities::extract_braced_raw(source, cmd)
+                && let value = Self::metadata_text(&raw)
                 && !value.is_empty()
             {
                 metadata_entries.push((cmd.to_string(), value));
@@ -723,6 +832,55 @@ impl LatexExtractor {
         }
     }
 
+    /// Unescaped comments suppress their line break; source wrapping alone is not a paragraph boundary. ~keep
+    fn join_paragraph_lines(
+        first: &str,
+        lines: &[&str],
+        i: &mut usize,
+        heading_map: &ahash::AHashMap<&'static str, u8>,
+    ) -> String {
+        let mut text = first.to_string();
+        let mut comments = utilities::CommentState::default();
+        let mut glued = comments.strip_new_comment(&mut text, 0);
+        while *i + 1 < lines.len() {
+            let next = lines[*i + 1].trim();
+            if next.starts_with('%') {
+                *i += 1;
+                continue;
+            }
+            // Match the outer document parser's terminators before adding continuation text. ~keep
+            if next.is_empty()
+                || next.contains("\\bye")
+                || next.contains("\\end{document}")
+                || Self::starts_block(next, heading_map)
+            {
+                break;
+            }
+            let start = text.len();
+            if !glued {
+                text.push(' ');
+            }
+            text.push_str(next);
+            glued = comments.strip_new_comment(&mut text, start);
+            *i += 1;
+        }
+        text
+    }
+
+    fn starts_block(line: &str, heading_map: &ahash::AHashMap<&'static str, u8>) -> bool {
+        if line.starts_with("\\[") || line.starts_with("$$") || Self::is_skip_command(line) {
+            return true;
+        }
+        let Some(after_backslash) = line.strip_prefix('\\') else {
+            return false;
+        };
+        let cmd_end = after_backslash
+            .find(|c: char| !c.is_ascii_alphabetic() && c != '*')
+            .unwrap_or(after_backslash.len());
+        let cmd = after_backslash[..cmd_end].trim_end_matches('*');
+        matches!(cmd, "begin" | "end" | "item" | "includegraphics" | "par") || heading_map.contains_key(cmd)
+    }
+
     /// Commands that should be silently skipped (no text output).
     const SKIP_COMMANDS: &[&str] = &[
         "maketitle",
@@ -802,6 +960,61 @@ impl LatexExtractor {
         Self::SKIP_COMMANDS.contains(&cmd)
     }
 
+    fn collect_heading_source(
+        first_line: &str,
+        lines: &[&str],
+        start_index: usize,
+        command: &str,
+    ) -> Option<(String, usize)> {
+        let prefix = format!("\\{}", command);
+        let command_start = first_line.find(&prefix)?;
+        let after_start = command_start + prefix.len();
+        let after = &first_line[after_start..];
+        let brace_offset = if after.starts_with('[') {
+            after.find(']')? + 1
+        } else {
+            0
+        };
+        let opening = after_start + brace_offset;
+        if first_line.as_bytes().get(opening) != Some(&b'{') {
+            return None;
+        }
+
+        let mut source = first_line.to_string();
+        let mut depth = 0_u32;
+        for ch in first_line[opening..].chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((source, start_index));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (line_index, line) in lines.iter().enumerate().skip(start_index + 1) {
+            let trimmed = line.trim();
+            source.push(' ');
+            source.push_str(trimmed);
+            for ch in trimmed.chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some((source, line_index));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     /// Process a single content line (heading, image, math, or paragraph).
     fn process_content_line(
         trimmed: &str,
@@ -837,8 +1050,11 @@ impl LatexExtractor {
             let cmd_name = &after_backslash[..cmd_end];
             if let Some(&level) = heading_map.get(cmd_name) {
                 let rest = &after_backslash[cmd_end..].trim_start();
-                if rest.starts_with('{') || rest.starts_with('[') {
-                    if let Some(title) = extract_heading_title(trimmed, cmd_name) {
+                if (rest.starts_with('{') || rest.starts_with('['))
+                    && let Some((heading_source, end_index)) =
+                        Self::collect_heading_source(trimmed, lines, *i, cmd_name)
+                {
+                    if let Some(title) = extract_heading_title(&heading_source, cmd_name) {
                         let (title_text, title_anns) = Self::strip_inline_commands(&title);
                         let idx = b.push_heading(level, &title_text, None, None);
                         if !title_anns.is_empty() {
@@ -853,9 +1069,10 @@ impl LatexExtractor {
                                 }
                             }
                         }
-                        if let Some(lbl) = Self::extract_label(trimmed) {
+                        if let Some(lbl) = Self::extract_label(&heading_source) {
                             b.set_anchor(idx, &lbl);
                         }
+                        *i = end_index;
                     }
                     return;
                 }
@@ -872,8 +1089,12 @@ impl LatexExtractor {
             return;
         }
 
-        Self::extract_refs(trimmed, b, "\\ref{", RelationshipKind::CrossReference);
-        Self::extract_refs(trimmed, b, "\\cite{", RelationshipKind::CitationReference);
+        let joined = if trimmed.starts_with("\\[") {
+            trimmed.to_string()
+        } else {
+            Self::join_paragraph_lines(trimmed, lines, i, heading_map)
+        };
+        let trimmed = joined.as_str();
 
         if trimmed.starts_with("\\[") {
             let mut math_content = trimmed.to_string();
@@ -890,20 +1111,23 @@ impl LatexExtractor {
             }
             let formula = math_content.trim_start_matches("\\[").trim_end_matches("\\]").trim();
             if !formula.is_empty() {
-                b.push_formula(formula, None, None);
+                let idx = b.push_formula(formula, None, None);
+                Self::extract_refs(&math_content, idx, b);
             }
             return;
         }
 
         let mut line_text = trimmed.to_string();
+        // Pushed after the line's paragraph: renderers attach a `FootnoteRef` to the block it
+        // follows, so a reference pushed first showed up on the previous paragraph.
+        let mut notes: Vec<(String, String, String)> = Vec::new();
         while let Some(fn_start) = line_text.find("\\footnote{") {
             let after = &line_text[fn_start + "\\footnote{".len()..];
             if let Some((fn_text, consumed)) = Self::read_braced_content(after) {
                 let fn_stripped = utilities::clean_text(&fn_text);
                 if !fn_stripped.is_empty() {
                     let fn_key = format!("fn:{}", fn_stripped.chars().take(20).collect::<String>());
-                    b.push_footnote_ref(&fn_stripped, &fn_key, None);
-                    b.push_footnote_definition(&fn_stripped, &fn_key, None);
+                    notes.push((fn_stripped, fn_key, fn_text));
                 }
                 let end = fn_start + "\\footnote{".len() + consumed;
                 line_text = format!("{}{}", &line_text[..fn_start], &line_text[end..]);
@@ -929,7 +1153,16 @@ impl LatexExtractor {
                 if let Some(lbl) = Self::extract_label(line_text) {
                     b.set_anchor(idx, &lbl);
                 }
+                Self::extract_refs(line_text, idx, b);
             }
+        }
+
+        // A reference inside a footnote belongs to the footnote, also on a line that holds
+        // nothing but the footnote and so pushes no paragraph. ~keep
+        for (note, key, source) in &notes {
+            b.push_footnote_ref(note, key, None);
+            let idx = b.push_footnote_definition(note, key, None);
+            Self::extract_refs(source, idx, b);
         }
     }
 
@@ -941,24 +1174,25 @@ impl LatexExtractor {
         Self::read_braced_content(after).map(|(content, _)| content)
     }
 
-    /// Extract `\ref{key}` or `\cite{key}` references and emit relationships.
-    fn extract_refs(text: &str, b: &mut InternalDocumentBuilder, prefix: &str, kind: RelationshipKind) {
-        let mut search_from = 0;
-        while let Some(pos) = text[search_from..].find(prefix) {
-            let abs_pos = search_from + pos;
-            let after = &text[abs_pos + prefix.len()..];
-            if let Some((key, consumed)) = Self::read_braced_content(after) {
-                let keys: Vec<&str> = key.split(',').map(|k| k.trim()).collect();
-                for k in keys {
-                    if !k.is_empty() {
-                        let ref_text = format!("[{}]", k);
-                        let idx = b.push_paragraph(&ref_text, vec![], None, None);
-                        b.push_relationship(idx, RelationshipTarget::Key(k.to_string()), kind);
+    /// Emit a relationship from the element at `source_idx` for every `\ref{key}` and
+    /// `\cite{key}` in its source text, as the RST and Org extractors attach theirs. ~keep
+    fn extract_refs(text: &str, source_idx: u32, b: &mut InternalDocumentBuilder) {
+        for (prefix, kind) in [
+            ("\\ref{", RelationshipKind::CrossReference),
+            ("\\cite{", RelationshipKind::CitationReference),
+        ] {
+            let mut search_from = 0;
+            while let Some(pos) = text[search_from..].find(prefix) {
+                let abs_pos = search_from + pos;
+                let after = &text[abs_pos + prefix.len()..];
+                if let Some((key, consumed)) = Self::read_braced_content(after) {
+                    for k in key.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                        b.push_relationship(source_idx, RelationshipTarget::Key(k.to_string()), kind);
                     }
+                    search_from = abs_pos + prefix.len() + consumed;
+                } else {
+                    break;
                 }
-                search_from = abs_pos + prefix.len() + consumed;
-            } else {
-                break;
             }
         }
     }
@@ -1198,6 +1432,107 @@ mod tests {
     }
 
     #[test]
+    fn should_attach_references_to_the_paragraph_that_cites_them() {
+        let latex = "\\begin{document}\nFirst paragraph.\n\nSee Section~\\ref{sec:a} and \\cite{knuth, lamport}.\n\\end{document}";
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["First paragraph.", "See Section\u{a0}sec:a and knuth, lamport."]
+        );
+        let relationships: Vec<(u32, RelationshipKind)> = document
+            .relationships
+            .iter()
+            .map(|relationship| (relationship.source, relationship.kind))
+            .collect();
+        assert_eq!(
+            relationships,
+            [
+                (1, RelationshipKind::CrossReference),
+                (1, RelationshipKind::CitationReference),
+                (1, RelationshipKind::CitationReference),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_attach_the_references_in_a_footnote_to_the_footnote() {
+        use crate::types::internal::ElementKind;
+
+        let latex = "\\begin{document}\nSee \\ref{sec:a}.\\footnote{Compare \\cite{knuth}.}\n\n\
+                     \\footnote{As in \\ref{sec:b} and \\cite{lamport}.}\n\\end{document}";
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let references: Vec<(ElementKind, &str, RelationshipKind, &str)> = document
+            .relationships
+            .iter()
+            .filter(|relationship| {
+                matches!(
+                    relationship.kind,
+                    RelationshipKind::CrossReference | RelationshipKind::CitationReference
+                )
+            })
+            .map(|relationship| {
+                let RelationshipTarget::Key(key) = &relationship.target else {
+                    panic!("unresolved reference expected, got {relationship:?}");
+                };
+                let source = &document.elements[relationship.source as usize];
+                let first_word = source.text.split_whitespace().next().unwrap_or_default();
+                (source.kind, first_word, relationship.kind, key.as_str())
+            })
+            .collect();
+        assert_eq!(
+            references,
+            [
+                (ElementKind::Paragraph, "See", RelationshipKind::CrossReference, "sec:a"),
+                (
+                    ElementKind::FootnoteDefinition,
+                    "Compare",
+                    RelationshipKind::CitationReference,
+                    "knuth"
+                ),
+                (
+                    ElementKind::FootnoteDefinition,
+                    "As",
+                    RelationshipKind::CrossReference,
+                    "sec:b"
+                ),
+                (
+                    ElementKind::FootnoteDefinition,
+                    "As",
+                    RelationshipKind::CitationReference,
+                    "lamport"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_preserve_multiline_section_title_and_label() {
+        let latex = r#"\begin{document}
+\section{Cache Layer 4.2 Release
+Notes}\label{cache-layer-4.2-release-notes}
+Body text.
+\end{document}"#;
+        let document = LatexExtractor::build_internal_document(latex, false);
+
+        assert_eq!(document.elements.len(), 2);
+        assert_eq!(
+            document.elements[0].kind,
+            crate::types::internal::ElementKind::Heading { level: 1 }
+        );
+        assert_eq!(document.elements[0].text, "Cache Layer 4.2 Release Notes");
+        assert_eq!(
+            document.elements[0].anchor.as_deref(),
+            Some("cache-layer-4.2-release-notes")
+        );
+        assert_eq!(
+            document.elements[1].kind,
+            crate::types::internal::ElementKind::Paragraph
+        );
+        assert_eq!(document.elements[1].text, "Body text.");
+    }
+
+    #[test]
     fn test_strip_inline_bold() {
         let (text, anns) = LatexExtractor::strip_inline_commands("hello \\textbf{world} end");
         assert_eq!(text, "hello world end");
@@ -1420,6 +1755,277 @@ Plain body text.
             latex_warnings(&doc).is_empty(),
             "a figure with \\includegraphics must not warn, got {:?}",
             latex_warnings(&doc)
+        );
+    }
+
+    #[test]
+    fn should_join_wrapped_source_lines_into_one_paragraph() {
+        let latex = "\\begin{document}\nThis sentence is wrapped\nacross two source lines.\n\nSecond paragraph\nalso wrapped.\n\\section{Next}\nBody\n\\begin{itemize}\n\\item one\n\\end{itemize}\nAfter list\n\\end{document}";
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+
+        assert_eq!(
+            texts,
+            [
+                "This sentence is wrapped across two source lines.",
+                "Second paragraph also wrapped.",
+                "Next",
+                "Body",
+                "",
+                "one",
+                "",
+                "After list"
+            ]
+        );
+    }
+
+    #[test]
+    fn should_read_a_footnote_that_spans_two_source_lines() {
+        let latex = "\\begin{document}\nStart\\footnote{split\nacross lines} end.\n\\end{document}";
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+
+        assert_eq!(texts[0], "Start end.");
+        assert!(texts.contains(&"split across lines"), "got: {texts:?}");
+    }
+
+    #[test]
+    fn should_follow_latex_comments_and_ties_when_joining_lines() {
+        let latex = "\\begin{document}\nDr.~Smith keeps % a comment\ngoing on%\nand glued.\n% a full comment line\nSee \\url{https://example.com/a%20b} here.\n\\end{document}";
+        let document = LatexExtractor::build_internal_document(latex, false);
+
+        assert_eq!(
+            document.elements[0].text,
+            "Dr.\u{a0}Smith keeps going onand glued. See https://example.com/a%20b here."
+        );
+    }
+
+    #[test]
+    fn should_keep_verb_contents_literal_when_joining_lines() {
+        let latex = "\\begin{document}\nBody \\verb|a%b~c| tail\nnext line.\n\\end{document}";
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+
+        assert_eq!(texts, ["Body a%b~c tail next line."]);
+    }
+
+    #[test]
+    fn should_stop_a_paragraph_at_the_end_of_the_document() {
+        let plain = "Body\n\\bye\nIgnored after document end";
+        let document = LatexExtractor::build_internal_document(plain, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["Body"]);
+
+        let latex = "\\begin{document}\nBody\nLast words. \\end{document}\nIgnored";
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["Body"]);
+    }
+
+    #[test]
+    fn should_preserve_comment_context_across_wrapped_url_arguments() {
+        let lines = [
+            r"See \url{https://example.com/first",
+            r"next%20piece} and \verb|a%b~c| end% discarded",
+            "glued.",
+        ];
+        let mut index = 0;
+        let joined = LatexExtractor::join_paragraph_lines(lines[0], &lines, &mut index, &ahash::AHashMap::default());
+        assert_eq!(index, 2);
+        assert_eq!(
+            joined,
+            r"See \url{https://example.com/first next%20piece} and \verb|a%b~c| endglued."
+        );
+    }
+
+    #[test]
+    fn should_print_accent_and_letter_commands_as_their_characters() {
+        let latex = r#"\begin{document}
+Schr\"odinger, \'Ecole, na\"{\i}ve, \c{c}a, Gro\ss e, Garc\'\i a, Erd\H{o}s, Dvo\v{r}\'ak, \L{}\'od\'z, \c c.
+
+Schr{\"o}dinger and {\o}ster, \~n\^o\=a\.z\u{g}\k{a}\r{u}, Mr.\ Smith.
+\end{document}"#;
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let texts: Vec<&str> = document.elements.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Schrödinger, École, naïve, ça, Große, García, Erdős, Dvořák, Łódź, ç.",
+                "Schrödinger and øster, ñôāżğąů, Mr. Smith."
+            ]
+        );
+    }
+
+    #[test]
+    fn should_print_accents_in_headings_and_list_items() {
+        let latex = "\\begin{document}\n\\section{\\\"Uber M\\\"unchen}\n\\begin{itemize}\n\\item Caf\\'e \\`a la cr\\`eme\n\\end{itemize}\n\\end{document}";
+        let (content, _, _) = LatexExtractor::extract_from_latex(latex);
+        assert!(content.contains("Über München"), "{content:?}");
+        assert!(content.contains("Café à la crème"), "{content:?}");
+    }
+
+    #[test]
+    fn should_leave_math_verbatim_and_other_commands_to_the_command_parser() {
+        assert_eq!(
+            utilities::resolve_text_symbols(r#"$\"o$ \verb|\"o| a\\b \$5 \'{ab} \'{} \textbf{x} {grouped}"#),
+            r#"$\"o$ \verb|\"o| a\\b \$5 \'{ab} \'{} \textbf{x} {grouped}"#
+        );
+    }
+
+    #[test]
+    fn should_read_repeated_unclosed_accent_groups_in_linear_time() {
+        // Looking for a closing brace through the rest of the text per occurrence would take
+        // millions of steps ~keep
+        for unit in ["{\\'{", "\\\"{", "{\\o", "\\c "] {
+            let text = unit.repeat(20_000);
+            assert!(!utilities::resolve_text_symbols(&text).is_empty());
+        }
+    }
+
+    #[test]
+    fn should_preserve_text_symbols_inside_math_delimiters() {
+        for input in [
+            r#"$$\"o$$"#,
+            r#"$x + \$ + \"o$"#,
+            r#"$$x + \$ + \"o$$"#,
+            r#"\[\"o + \o\]"#,
+            r#"\(\~x + \o\)"#,
+            r#"$\text{caf\'e}$"#,
+        ] {
+            assert_eq!(utilities::resolve_text_symbols(input), input);
+        }
+    }
+
+    #[test]
+    fn should_preserve_link_targets_while_decoding_visible_accents() {
+        for (body, expected_text) in [
+            (r#"\href{https://example.org/\~user}{Caf\'e}"#, "Café"),
+            (
+                r#"\url{https://example.org/\~user} Caf\'e"#,
+                "https://example.org/~user Café",
+            ),
+        ] {
+            let input = format!("\\begin{{document}}\n{body}\n\\end{{document}}");
+            let document = LatexExtractor::build_internal_document(&input, false);
+            assert_eq!(document.uris.len(), 1);
+            assert_eq!(document.uris[0].url, r"https://example.org/\~user");
+            assert_eq!(document.elements.len(), 1);
+            assert_eq!(document.elements[0].text, expected_text);
+        }
+    }
+
+    #[test]
+    fn should_keep_required_command_braces_around_a_single_accent() {
+        for (body, expected) in [
+            (r#"\textbf{\'e}"#, AnnotationKind::Bold),
+            (
+                r#"\href{https://example.org}{\'e}"#,
+                AnnotationKind::Link {
+                    url: "https://example.org".to_string(),
+                    title: None,
+                },
+            ),
+        ] {
+            let input = format!("\\begin{{document}}\n{body}\n\\end{{document}}");
+            let document = LatexExtractor::build_internal_document(&input, false);
+            assert_eq!(document.elements.len(), 1);
+            assert_eq!(document.elements[0].text, "é");
+            let annotations = &document.elements[0].annotations;
+            assert_eq!(annotations.len(), 1);
+            assert_eq!(annotations[0].kind, expected);
+            assert_eq!((annotations[0].start, annotations[0].end), (0, 2));
+        }
+    }
+
+    #[test]
+    fn should_keep_references_on_a_standalone_footnote_definition() {
+        let latex = concat!(
+            "\\begin{document}\n",
+            "\\section{Target}\\label{sec:a}\n",
+            "\\footnote{See \\ref{sec:a} and \\cite{inside}.}\n",
+            "\\end{document}",
+        );
+        let document = LatexExtractor::build_internal_document(latex, false);
+        let kinds: Vec<_> = document.elements.iter().map(|element| element.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                crate::types::internal::ElementKind::Heading { level: 1 },
+                crate::types::internal::ElementKind::FootnoteRef,
+                crate::types::internal::ElementKind::FootnoteDefinition,
+            ]
+        );
+        let references: Vec<_> = document
+            .relationships
+            .iter()
+            .map(|relationship| (relationship.source, relationship.target.clone(), relationship.kind))
+            .collect();
+        assert_eq!(
+            references,
+            [
+                (
+                    1,
+                    RelationshipTarget::Key(document.elements[2].anchor.clone().unwrap()),
+                    RelationshipKind::FootnoteReference
+                ),
+                (
+                    2,
+                    RelationshipTarget::Key("sec:a".into()),
+                    RelationshipKind::CrossReference
+                ),
+                (
+                    2,
+                    RelationshipTarget::Key("inside".into()),
+                    RelationshipKind::CitationReference
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_paragraph_and_footnote_reference_owners_separate() {
+        let latex = concat!(
+            "\\begin{document}\n",
+            "\\section{Target}\\label{sec:a}\n",
+            "Host \\ref{sec:a}\\footnote{See \\ref{sec:a} and \\cite{inside}.}.\n",
+            "\\end{document}",
+        );
+        let document = LatexExtractor::build_internal_document(latex, false);
+        assert_eq!(document.elements.len(), 4);
+        assert_eq!(document.elements[1].text, "Host sec:a.");
+        assert_eq!(
+            document.elements[3].kind,
+            crate::types::internal::ElementKind::FootnoteDefinition
+        );
+        let references: Vec<_> = document
+            .relationships
+            .iter()
+            .map(|relationship| (relationship.source, relationship.target.clone(), relationship.kind))
+            .collect();
+        assert_eq!(
+            references,
+            [
+                (
+                    1,
+                    RelationshipTarget::Key("sec:a".into()),
+                    RelationshipKind::CrossReference
+                ),
+                (
+                    2,
+                    RelationshipTarget::Key(document.elements[3].anchor.clone().unwrap()),
+                    RelationshipKind::FootnoteReference
+                ),
+                (
+                    3,
+                    RelationshipTarget::Key("sec:a".into()),
+                    RelationshipKind::CrossReference
+                ),
+                (
+                    3,
+                    RelationshipTarget::Key("inside".into()),
+                    RelationshipKind::CitationReference
+                ),
+            ]
         );
     }
 }

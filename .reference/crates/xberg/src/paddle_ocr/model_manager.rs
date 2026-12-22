@@ -25,10 +25,10 @@ use crate::model_download;
 
 /// HuggingFace repository containing PaddleOCR ONNX models.
 #[cfg(paddle_ocr)]
-const HF_REPO_ID: &str = "xberg-io/paddleocr-onnx-models";
+const HF_REPO_ID: &str = model_download::PADDLE_MODELS_REPO_ID;
 /// Immutable Hub revision containing the checksummed PaddleOCR model set.
 #[cfg(paddle_ocr)]
-pub(crate) const HF_REPO_REVISION: &str = "bc5ec866cf0e798e667808dfa51b0ba8ad0dafc8";
+pub(crate) const HF_REPO_REVISION: &str = model_download::PADDLE_MODELS_REVISION;
 
 /// Shared model definition (detection and classification).
 #[cfg(paddle_ocr)]
@@ -257,12 +257,22 @@ const V6_REC_MODELS: &[V6RecModelDefinition] = &[
 #[cfg(paddle_ocr)]
 const V6_UNIFIED_FAMILIES: &[&str] = &["english", "chinese", "latin"];
 
-/// Maps a configured tier to an effective PP-OCRv6 tier. Legacy v5 tiers (`server`/`mobile`)
-/// and any unknown value fall back to `medium`, the v6 default.
+/// Maps a configured tier to an effective PP-OCRv6 tier.
+///
+/// `mobile` maps to `small`, not `medium`. `mobile` is the v5 name for the lightweight tier
+/// (4.7MB detection) and is this config's default, so resolving it to v6 `medium` (62MB) handed
+/// every caller who never set `model_tier` the heaviest available model under a name that
+/// promises the lightest — the cause of GH#1602, where a 21-page document took over ten minutes.
+/// `small` (9.9MB detection) is the nearest v6 analogue and, unlike `tiny`, keeps the full
+/// 18,708-char CJK+Latin+JA/KO recognition dictionary, so the remap cannot silently narrow which
+/// scripts a caller can read. `server` keeps mapping to `medium`: it is the v5 name for the
+/// high-accuracy tier, so the largest v6 model is what it asks for. Unknown values also resolve
+/// to `medium` rather than guessing. ~keep
 #[cfg(paddle_ocr)]
 fn effective_v6_tier(tier: &str) -> &str {
     match tier {
         "medium" | "small" | "tiny" => tier,
+        "mobile" => "small",
         _ => "medium",
     }
 }
@@ -281,6 +291,9 @@ pub struct ResolvedRecModel {
 }
 
 /// Paths to shared models (detection + classification).
+///
+/// The PaddleOCR backend no longer builds this: it resolves the classifier only for reads that
+/// run it. The type stays for callers that name it.
 #[cfg_attr(alef, alef(skip))]
 #[derive(Debug, Clone)]
 pub struct SharedModelPaths {
@@ -326,6 +339,20 @@ pub struct ModelManifestEntry {
     pub size_bytes: u64,
     /// HuggingFace source URL for downloading.
     pub source_url: String,
+}
+
+#[cfg(paddle_ocr)]
+#[cfg_attr(not(any(sceptre_ocr, test)), allow(dead_code))]
+/// Internal stable coordinates for one Paddle artifact in the classic OCR catalog.
+pub(crate) struct PaddleCatalogEntry {
+    /// Logical model identifier shared by companion artifacts.
+    pub(crate) catalog_id: String,
+    /// Pipeline role: detector, classifier, or recognizer.
+    pub(crate) role: String,
+    /// Artifact kind: model or dictionary.
+    pub(crate) artifact_kind: String,
+    /// Existing public download manifest entry.
+    pub(crate) manifest: ModelManifestEntry,
 }
 #[cfg_attr(alef, alef(skip))]
 /// Statistics about the PaddleOCR model cache.
@@ -406,12 +433,23 @@ fn artifact_size(remote_filename: &str) -> u64 {
 }
 
 #[cfg(paddle_ocr)]
-fn manifest_entry(remote_filename: String, sha256: &str) -> ModelManifestEntry {
-    ModelManifestEntry {
-        size_bytes: artifact_size(&remote_filename),
-        source_url: format!("https://huggingface.co/{HF_REPO_ID}/resolve/{HF_REPO_REVISION}/{remote_filename}"),
-        relative_path: remote_filename,
-        sha256: sha256.to_string(),
+fn catalog_entry(
+    catalog_id: String,
+    role: &str,
+    artifact_kind: &str,
+    remote_filename: String,
+    sha256: &str,
+) -> PaddleCatalogEntry {
+    PaddleCatalogEntry {
+        catalog_id,
+        role: role.to_string(),
+        artifact_kind: artifact_kind.to_string(),
+        manifest: ModelManifestEntry {
+            size_bytes: artifact_size(&remote_filename),
+            source_url: format!("https://huggingface.co/{HF_REPO_ID}/resolve/{HF_REPO_REVISION}/{remote_filename}"),
+            relative_path: remote_filename,
+            sha256: sha256.to_string(),
+        },
     }
 }
 
@@ -423,13 +461,13 @@ impl ModelManager {
     }
 
     /// Gets the cache directory path.
-    #[cfg(test)]
+    #[cfg(any(test, all(paddle_ocr, feature = "ocr", feature = "pdf", not(target_arch = "wasm32"))))]
     pub(crate) fn cache_dir(&self) -> &PathBuf {
         &self.cache_dir
     }
 
     #[cfg(paddle_ocr)]
-    fn manifest_cache_path(&self, relative_path: &str) -> PathBuf {
+    pub(crate) fn manifest_cache_path(&self, relative_path: &str) -> PathBuf {
         self.cache_dir
             .join("models--xberg-io--paddleocr-onnx-models")
             .join("snapshots")
@@ -546,10 +584,17 @@ impl ModelManager {
         HF_REPO_REVISION
     }
 
+    /// Resolve one catalog entry through the same pinned, checksum-verifying path
+    /// used by runtime model initialization.
+    #[cfg_attr(not(sceptre_ocr), allow(dead_code))]
+    pub(crate) fn resolve_manifest_entry(&self, entry: &ModelManifestEntry) -> Result<PathBuf, XbergError> {
+        self.hf_download(&entry.relative_path, &entry.sha256)
+    }
+
     /// Cache status of every artifact a run with the given version, script
     /// family, and tier would need — WITHOUT downloading.
     ///
-    /// Mirrors the resolution arms of [`Self::ensure_shared_models_versioned`]
+    /// Mirrors the resolution arms of [`Self::ensure_det_model_versioned`]
     /// and [`Self::resolve_rec_model_versioned`] so doctor reports on exactly
     /// the files the runtime would request. Invalid version/tier/family
     /// combinations error the same way the runtime would.
@@ -560,8 +605,61 @@ impl ModelManager {
         family: &str,
         tier: &str,
         include_doc_ori: bool,
+        include_cls: bool,
     ) -> Result<Vec<(String, bool)>, XbergError> {
-        let mut artifacts: Vec<(String, String, &str)> = Vec::new();
+        Ok(
+            Self::required_artifacts(version, family, tier, include_doc_ori, include_cls)?
+                .into_iter()
+                .map(|(label, remote, sha)| (label, self.cached_artifact_ok(&remote, sha)))
+                .collect(),
+        )
+    }
+
+    /// Where every artifact [`Self::check_models_cached`] lists lives in the local cache: the
+    /// pinned snapshot path ([`Self::manifest_cache_path`]), whether or not it exists.
+    #[cfg(all(paddle_ocr, feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn model_file_paths(
+        &self,
+        version: &str,
+        family: &str,
+        tier: &str,
+        include_doc_ori: bool,
+        include_cls: bool,
+    ) -> Result<Vec<PathBuf>, XbergError> {
+        Ok(
+            Self::required_artifacts(version, family, tier, include_doc_ori, include_cls)?
+                .iter()
+                .map(|(_, remote, _)| self.manifest_cache_path(remote))
+                .collect(),
+        )
+    }
+
+    /// The local paths of every artifact [`Self::check_models_cached`] lists, or `None` when any
+    /// is not a file. Stats the pinned snapshot paths only: no client, no checksum, no download.
+    #[cfg(all(paddle_ocr, feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn cached_model_files(
+        &self,
+        version: &str,
+        family: &str,
+        tier: &str,
+        include_doc_ori: bool,
+        include_cls: bool,
+    ) -> Result<Option<Vec<PathBuf>>, XbergError> {
+        let paths = self.model_file_paths(version, family, tier, include_doc_ori, include_cls)?;
+        Ok(paths.iter().all(|path| path.is_file()).then_some(paths))
+    }
+
+    /// The `(label, remote file, sha256)` of every artifact a run with the given version,
+    /// script family and tier loads.
+    #[cfg(paddle_ocr)]
+    fn required_artifacts(
+        version: &str,
+        family: &str,
+        tier: &str,
+        include_doc_ori: bool,
+        include_cls: bool,
+    ) -> Result<Vec<(String, String, &'static str)>, XbergError> {
+        let mut artifacts: Vec<(String, String, &'static str)> = Vec::new();
 
         let invalid_tier = |tier: &str| XbergError::Plugin {
             message: format!("Invalid model_tier \"{tier}\". Valid values: \"server\", \"mobile\""),
@@ -590,11 +688,13 @@ impl ModelManager {
                 det.sha256_checksum,
             ));
         }
-        artifacts.push((
-            "cls (PP-LCNet textline_ori)".to_string(),
-            V2_CLS_MODEL.remote_filename.to_string(),
-            V2_CLS_MODEL.sha256_checksum,
-        ));
+        if include_cls {
+            artifacts.push((
+                "cls (PP-LCNet textline_ori)".to_string(),
+                V2_CLS_MODEL.remote_filename.to_string(),
+                V2_CLS_MODEL.sha256_checksum,
+            ));
+        }
 
         if version == "pp-ocrv6" && V6_UNIFIED_FAMILIES.contains(&family) {
             let tier = effective_v6_tier(tier);
@@ -663,23 +763,26 @@ impl ModelManager {
             ));
         }
 
-        Ok(artifacts
-            .into_iter()
-            .map(|(label, remote, sha)| (label, self.cached_artifact_ok(&remote, sha)))
-            .collect())
+        Ok(artifacts)
     }
 
     /// Whether a pinned artifact is present in the local HF cache and passes
     /// its checksum. Never downloads.
     #[cfg(paddle_ocr)]
     fn cached_artifact_ok(&self, remote_filename: &str, sha256: &str) -> bool {
-        let Ok(api) = model_download::hf_client(Some(&self.cache_dir)) else {
-            return false;
-        };
+        self.cached_artifact_path(remote_filename)
+            .is_some_and(|path| model_download::verify_sha256(&path, sha256, remote_filename).is_ok())
+    }
+
+    /// The local path of a pinned artifact's cache entry, without checking its contents. Never
+    /// downloads.
+    #[cfg(paddle_ocr)]
+    fn cached_artifact_path(&self, remote_filename: &str) -> Option<PathBuf> {
+        let api = model_download::hf_client(Some(&self.cache_dir)).ok()?;
         model_download::hf_cached_revision_with_client(&api, HF_REPO_ID, remote_filename, Some(HF_REPO_REVISION))
             .ok()
             .flatten()
-            .is_some_and(|path| model_download::verify_sha256(&path, sha256, remote_filename).is_ok())
+            .filter(|path| path.is_file())
     }
 
     /// Returns the manifest of all PaddleOCR model files with checksums and sizes.
@@ -687,36 +790,100 @@ impl ModelManager {
     /// Entries are the exact pinned Hub artifacts used by the runtime. Paths are
     /// repository-relative paths within the immutable Hugging Face snapshot.
     pub fn manifest() -> Vec<ModelManifestEntry> {
+        Self::classic_ocr_catalog()
+            .into_iter()
+            .map(|entry| entry.manifest)
+            .collect()
+    }
+
+    /// Returns canonical classic-OCR metadata without changing the public manifest shape.
+    pub(crate) fn classic_ocr_catalog() -> Vec<PaddleCatalogEntry> {
         let mut entries = Vec::new();
 
         for det in V2_DET_MODELS {
-            entries.push(manifest_entry(det.remote_filename.to_string(), det.sha256_checksum));
+            entries.push(catalog_entry(
+                format!("paddle-v2-det-{}", det.tier),
+                "detector",
+                "model",
+                det.remote_filename.to_string(),
+                det.sha256_checksum,
+            ));
         }
-        for model in [&V2_CLS_MODEL, &V2_DOC_ORI_MODEL] {
-            entries.push(manifest_entry(model.remote_filename.to_string(), model.sha256_checksum));
-        }
+        entries.push(catalog_entry(
+            "paddle-v2-cls-textline-orientation".to_string(),
+            "classifier",
+            "model",
+            V2_CLS_MODEL.remote_filename.to_string(),
+            V2_CLS_MODEL.sha256_checksum,
+        ));
+        entries.push(catalog_entry(
+            "paddle-v2-cls-document-orientation".to_string(),
+            "classifier",
+            "model",
+            V2_DOC_ORI_MODEL.remote_filename.to_string(),
+            V2_DOC_ORI_MODEL.sha256_checksum,
+        ));
         for rec in V2_REC_MODELS {
-            entries.push(manifest_entry(rec.remote_model.to_string(), rec.model_sha256));
-            entries.push(manifest_entry(rec.remote_dict.to_string(), rec.dict_sha256));
+            let catalog_id = format!("paddle-v2-rec-{}", rec.model_key);
+            entries.push(catalog_entry(
+                catalog_id.clone(),
+                "recognizer",
+                "model",
+                rec.remote_model.to_string(),
+                rec.model_sha256,
+            ));
+            entries.push(catalog_entry(
+                catalog_id,
+                "recognizer",
+                "dictionary",
+                rec.remote_dict.to_string(),
+                rec.dict_sha256,
+            ));
         }
 
         for rec in REC_MODELS {
-            entries.push(manifest_entry(
+            let catalog_id = format!("paddle-v5-rec-{}", rec.script_family);
+            entries.push(catalog_entry(
+                catalog_id.clone(),
+                "recognizer",
+                "model",
                 format!("rec/{}/model.onnx", rec.script_family),
                 rec.model_sha256,
             ));
-            entries.push(manifest_entry(
+            entries.push(catalog_entry(
+                catalog_id,
+                "recognizer",
+                "dictionary",
                 format!("rec/{}/dict.txt", rec.script_family),
                 rec.dict_sha256,
             ));
         }
 
         for det in V6_DET_MODELS {
-            entries.push(manifest_entry(det.remote_filename.to_string(), det.sha256_checksum));
+            entries.push(catalog_entry(
+                format!("paddle-v6-det-{}", det.tier),
+                "detector",
+                "model",
+                det.remote_filename.to_string(),
+                det.sha256_checksum,
+            ));
         }
         for rec in V6_REC_MODELS {
-            entries.push(manifest_entry(rec.remote_model.to_string(), rec.model_sha256));
-            entries.push(manifest_entry(rec.remote_dict.to_string(), rec.dict_sha256));
+            let catalog_id = format!("paddle-v6-rec-{}", rec.tier);
+            entries.push(catalog_entry(
+                catalog_id.clone(),
+                "recognizer",
+                "model",
+                rec.remote_model.to_string(),
+                rec.model_sha256,
+            ));
+            entries.push(catalog_entry(
+                catalog_id,
+                "recognizer",
+                "dictionary",
+                rec.remote_dict.to_string(),
+                rec.dict_sha256,
+            ));
         }
 
         entries
@@ -798,13 +965,6 @@ impl ModelManager {
     /// Used for page-level auto_rotate when PaddleOCR backend is active.
     pub(crate) fn ensure_doc_ori_model(&self) -> Result<PathBuf, XbergError> {
         self.hf_download(V2_DOC_ORI_MODEL.remote_filename, V2_DOC_ORI_MODEL.sha256_checksum)
-    }
-
-    /// Ensures shared models (det + cls) are cached for the given tier.
-    pub(crate) fn ensure_shared_models(&self, tier: &str) -> Result<SharedModelPaths, XbergError> {
-        let det_model = self.ensure_v2_det_model(tier)?;
-        let cls_model = self.ensure_v2_cls_model()?;
-        Ok(SharedModelPaths { det_model, cls_model })
     }
 
     /// Resolves the recognition model for a script family and tier.
@@ -893,23 +1053,27 @@ impl ModelManager {
         })
     }
 
-    /// Ensures shared models (det + cls) for the given model version and tier.
+    /// Ensures the detection model for the given model version and tier is cached locally.
     ///
-    /// For `pp-ocrv6` the detector comes from the v6 tree (`medium`/`small`/`tiny`) while the
-    /// classifier reuses the PP-LCNet textline-orientation model (v6 ships no dedicated cls).
-    /// Any other version resolves to the PP-OCRv5 shared models.
-    pub(crate) fn ensure_shared_models_versioned(
-        &self,
-        version: &str,
-        tier: &str,
-    ) -> Result<SharedModelPaths, XbergError> {
+    /// For `pp-ocrv6` the detector comes from the v6 tree (`medium`/`small`/`tiny`); any other
+    /// version resolves to the PP-OCRv5 detector. Reads that never run the angle classifier stop
+    /// here, so they neither download nor hash it (see [`Self::ensure_v2_cls_model`]; v6 ships no
+    /// dedicated classifier and reuses the PP-LCNet textline-orientation model).
+    pub(crate) fn ensure_det_model_versioned(&self, version: &str, tier: &str) -> Result<PathBuf, XbergError> {
         if version == "pp-ocrv6" {
-            let det_model = self.ensure_v6_det_model(tier)?;
-            let cls_model = self.ensure_v2_cls_model()?;
-            Ok(SharedModelPaths { det_model, cls_model })
+            self.ensure_v6_det_model(tier)
         } else {
-            self.ensure_shared_models(tier)
+            self.ensure_v2_det_model(tier)
         }
+    }
+
+    /// The pinned SHA-256 of the catalog artifact stored at `path`, found by the logical path the
+    /// artifact has below the Hub snapshot.
+    pub(crate) fn pinned_sha256(path: &std::path::Path) -> Option<String> {
+        Self::manifest()
+            .into_iter()
+            .find(|entry| path.ends_with(&entry.relative_path))
+            .map(|entry| entry.sha256)
     }
 
     /// Resolves the recognition model for a script family, model version, and tier.
@@ -935,6 +1099,118 @@ impl ModelManager {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(paddle_ocr)]
+    const ORIENTATION_CACHE_ROOT: &str = "XBERG_PADDLE_ORIENTATION_CACHE_ROOT";
+    #[cfg(paddle_ocr)]
+    const TEXTLINE_ORIENTATION: &str = "v2/classifiers/PP-LCNet_x1_0_textline_ori.onnx";
+    #[cfg(paddle_ocr)]
+    const DOCUMENT_ORIENTATION: &str = "v2/classifiers/PP-LCNet_x1_0_doc_ori.onnx";
+
+    #[cfg(paddle_ocr)]
+    #[test]
+    fn should_read_both_orientation_models_where_the_manifest_writes_them() {
+        let cache = TempDir::new().unwrap();
+        let manager = ModelManager::new(cache.path().to_path_buf());
+        for file in [TEXTLINE_ORIENTATION, DOCUMENT_ORIENTATION] {
+            let entry = ModelManager::manifest()
+                .into_iter()
+                .find(|entry| entry.relative_path == file)
+                .unwrap_or_else(|| panic!("the manifest lists {file}"));
+            assert!(entry.source_url.contains(HF_REPO_REVISION), "{}", entry.source_url);
+            let written = manager.manifest_cache_path(&entry.relative_path);
+            std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+            std::fs::write(&written, b"cached orientation model").unwrap();
+        }
+
+        crate::utils::test_support::run_child_test(
+            "paddle_ocr::model_manager::tests::orientation_reads_find_the_manifest_files_child",
+            ORIENTATION_CACHE_ROOT,
+            cache.path(),
+            |command| {
+                command.env("HF_HUB_OFFLINE", "1").env_remove("HUGGINGFACE_HUB_OFFLINE");
+            },
+        );
+    }
+
+    /// Runs the manager's own readers for the text line and document orientation models, offline,
+    /// against stand-in files at the manifest paths. A lookup at the manifest's revision finds a file
+    /// and rejects its content; a lookup at any other revision finds nothing. ~keep
+    #[cfg(paddle_ocr)]
+    #[test]
+    #[ignore = "run in an isolated subprocess by should_read_both_orientation_models_where_the_manifest_writes_them"]
+    fn orientation_reads_find_the_manifest_files_child() {
+        let Some(cache) = crate::utils::test_support::child_test_root(ORIENTATION_CACHE_ROOT) else {
+            return;
+        };
+        let manager = ModelManager::new(cache);
+        let revision = ModelManager::pinned_revision();
+
+        let empty = TempDir::new().unwrap();
+        let blank = ModelManager::new(empty.path().to_path_buf());
+        let miss = blank.ensure_v2_cls_model().unwrap_err().to_string();
+        assert!(miss.contains("not available in the local cache"), "{miss}");
+        assert!(miss.contains(&format!("@{revision}")), "{miss}");
+
+        let readers = [
+            ("textline", manager.ensure_v2_cls_model()),
+            ("document", manager.ensure_doc_ori_model()),
+        ];
+        for (name, result) in readers {
+            let hit = result.unwrap_err().to_string();
+            assert!(hit.contains("failed checksum verification"), "{name}: {hit}");
+            assert!(hit.contains(&format!("@{revision}")), "{name}: {hit}");
+        }
+    }
+
+    #[test]
+    fn no_catalog_path_ends_with_another_catalog_path() {
+        let entries = ModelManager::manifest();
+        for entry in &entries {
+            for other in &entries {
+                if entry.relative_path != other.relative_path {
+                    assert!(
+                        !Path::new(&entry.relative_path).ends_with(&other.relative_path),
+                        "{} would match the suffix lookup of {}",
+                        entry.relative_path,
+                        other.relative_path
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_classifier_is_required_only_for_reads_that_load_it() {
+        let labels = |include_cls| -> Vec<String> {
+            ModelManager::required_artifacts("pp-ocrv6", "english", "small", false, include_cls)
+                .unwrap()
+                .into_iter()
+                .map(|(label, _, _)| label)
+                .collect()
+        };
+        assert!(labels(true).iter().any(|label| label.starts_with("cls")));
+        assert!(!labels(false).iter().any(|label| label.starts_with("cls")));
+    }
+
+    #[test]
+    fn a_catalog_artifact_path_resolves_to_its_pinned_checksum() {
+        let det = ModelManager::new(PathBuf::from("/cache")).manifest_cache_path("v6/det/small/model.onnx");
+        assert_eq!(
+            ModelManager::pinned_sha256(&det).as_deref(),
+            Some(
+                V6_DET_MODELS
+                    .iter()
+                    .find(|d| d.tier == "small")
+                    .unwrap()
+                    .sha256_checksum
+            )
+        );
+        assert_eq!(
+            ModelManager::pinned_sha256(Path::new("/cache/unlisted/model.onnx")),
+            None
+        );
+    }
 
     #[test]
     fn test_model_manager_creation() {
@@ -1116,6 +1392,75 @@ mod tests {
     }
 
     #[test]
+    fn manifest_has_the_exact_stable_catalog_and_artifact_census() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let entries = ModelManager::classic_ocr_catalog();
+        let expected_ids = BTreeSet::from([
+            "paddle-v2-cls-document-orientation",
+            "paddle-v2-cls-textline-orientation",
+            "paddle-v2-det-mobile",
+            "paddle-v2-det-server",
+            "paddle-v2-rec-en_mobile",
+            "paddle-v2-rec-unified_mobile",
+            "paddle-v2-rec-unified_server",
+            "paddle-v5-rec-arabic",
+            "paddle-v5-rec-devanagari",
+            "paddle-v5-rec-eslav",
+            "paddle-v5-rec-greek",
+            "paddle-v5-rec-korean",
+            "paddle-v5-rec-latin",
+            "paddle-v5-rec-tamil",
+            "paddle-v5-rec-telugu",
+            "paddle-v5-rec-thai",
+            "paddle-v6-det-medium",
+            "paddle-v6-det-small",
+            "paddle-v6-det-tiny",
+            "paddle-v6-rec-medium",
+            "paddle-v6-rec-small",
+            "paddle-v6-rec-tiny",
+        ]);
+        let actual_ids: BTreeSet<_> = entries.iter().map(|entry| entry.catalog_id.as_str()).collect();
+        assert_eq!(actual_ids, expected_ids);
+
+        let mut artifacts_by_id: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
+        for entry in &entries {
+            let grouped = artifacts_by_id
+                .entry(&entry.catalog_id)
+                .or_insert((&entry.role, BTreeSet::new()));
+            assert_eq!(grouped.0, entry.role.as_str());
+            assert!(grouped.1.insert(&entry.artifact_kind));
+        }
+        assert_eq!(artifacts_by_id.len(), 22);
+        assert_eq!(
+            artifacts_by_id.values().filter(|(role, _)| *role == "detector").count(),
+            5
+        );
+        assert_eq!(
+            artifacts_by_id
+                .values()
+                .filter(|(role, _)| *role == "classifier")
+                .count(),
+            2
+        );
+        assert_eq!(
+            artifacts_by_id
+                .values()
+                .filter(|(role, _)| *role == "recognizer")
+                .count(),
+            15
+        );
+        for (role, artifact_kinds) in artifacts_by_id.values() {
+            if *role == "recognizer" {
+                assert_eq!(artifact_kinds, &BTreeSet::from(["dictionary", "model"]));
+            } else {
+                assert_eq!(artifact_kinds, &BTreeSet::from(["model"]));
+            }
+        }
+        assert_eq!(entries.len(), 37);
+    }
+
+    #[test]
     fn test_manifest_entries_have_valid_fields() {
         let entries = ModelManager::manifest();
 
@@ -1164,7 +1509,10 @@ mod tests {
         assert_eq!(effective_v6_tier("medium"), "medium");
         assert_eq!(effective_v6_tier("small"), "small");
         assert_eq!(effective_v6_tier("tiny"), "tiny");
-        assert_eq!(effective_v6_tier("mobile"), "medium");
+        // GH#1602: `mobile` is the DEFAULT model_tier and the v5 name for the lightweight
+        // tier, so it must not resolve to the heaviest v6 model. `small` keeps the full
+        // recognition dictionary; `tiny` would narrow it to ~zh/en. ~keep
+        assert_eq!(effective_v6_tier("mobile"), "small");
         assert_eq!(effective_v6_tier("server"), "medium");
         assert_eq!(effective_v6_tier("bogus"), "medium");
     }
@@ -1212,7 +1560,7 @@ mod check_cached_tests {
         let temp = TempDir::new().unwrap();
         let manager = ModelManager::new(temp.path().to_path_buf());
         let artifacts = manager
-            .check_models_cached("pp-ocrv6", "english", "server", false)
+            .check_models_cached("pp-ocrv6", "english", "server", false, true)
             .unwrap();
         assert!(artifacts.len() >= 4, "det + cls + rec + dict, got {artifacts:?}");
         assert!(artifacts.iter().all(|(_, cached)| !cached));
@@ -1254,7 +1602,7 @@ mod check_cached_tests {
         let temp = TempDir::new().unwrap();
         let manager = ModelManager::new(temp.path().to_path_buf());
         let artifacts = manager
-            .check_models_cached("pp-ocrv5", "eslav", "server", false)
+            .check_models_cached("pp-ocrv5", "eslav", "server", false, true)
             .unwrap();
         assert!(artifacts.iter().any(|(label, _)| label.contains("eslav")));
     }
@@ -1265,12 +1613,12 @@ mod check_cached_tests {
         let manager = ModelManager::new(temp.path().to_path_buf());
         assert!(
             manager
-                .check_models_cached("pp-ocrv5", "english", "huge", false)
+                .check_models_cached("pp-ocrv5", "english", "huge", false, true)
                 .is_err()
         );
         assert!(
             manager
-                .check_models_cached("pp-ocrv5", "klingon", "server", false)
+                .check_models_cached("pp-ocrv5", "klingon", "server", false, true)
                 .is_err()
         );
     }

@@ -18,6 +18,12 @@ use std::path::Path;
 /// Supports: .pptx, .pptm, .ppsx
 pub struct PptxExtractor;
 
+struct PptxMarkdownContext<'a> {
+    forms: &'a [(String, String)],
+    formulas: &'a [(String, bool)],
+    plain_output: bool,
+}
+
 impl Default for PptxExtractor {
     fn default() -> Self {
         Self::new()
@@ -140,110 +146,92 @@ impl PptxExtractor {
         Ok(())
     }
 
+    /// Add the OCR text anchor of a picture that gets no placeholder.
+    ///
+    /// Only the pipeline step that follows OCR of the embedded pictures turns an anchor into
+    /// text, so a build without that step adds none. ~keep
+    #[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
+    fn push_image_ocr_text_anchor(builder: &mut InternalDocumentBuilder, image_index: u32, slide_number: u32) {
+        builder.push_element(crate::types::internal::InternalElement::image_ocr_text_anchor(
+            image_index,
+            Some(slide_number),
+        ));
+    }
+
+    #[cfg(not(all(feature = "ocr", feature = "tokio-runtime")))]
+    fn push_image_ocr_text_anchor(_builder: &mut InternalDocumentBuilder, _image_index: u32, _slide_number: u32) {}
+
     fn build_internal_document(
-        slide_contents: &[(u32, String)],
+        slide_contents: &[crate::extraction::pptx::PptxInternalSlide],
         slide_count: u32,
         formulas: &[(String, bool)],
         plain_output: bool,
+        ocr_text_anchors: bool,
         budget: &mut SecurityBudget,
     ) -> Result<InternalDocument> {
         let mut builder = InternalDocumentBuilder::new("pptx");
         let mut saw_title = false;
         let forms = Self::math_forms(formulas);
+        let markdown_context = PptxMarkdownContext {
+            forms: &forms,
+            formulas,
+            plain_output,
+        };
 
-        for (slide_num, content) in slide_contents {
-            let mut in_notes = false;
-
-            for block in content.split("\n\n") {
-                budget.step()?;
-                let trimmed = block.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                if trimmed.starts_with("### Notes:") || trimmed == "Notes:" {
-                    in_notes = true;
-                    continue;
-                }
-
-                if let Some(title_text) = trimmed.strip_prefix("# ") {
-                    in_notes = false;
-                    saw_title = true;
-                    let (title_text, title_formulas) =
-                        Self::split_line_math(title_text, &forms, formulas, plain_output);
-                    Self::push_line_formulas(&mut builder, &title_formulas, *slide_num, budget)?;
-                    let title = title_text.trim();
-                    if !title.is_empty() {
-                        budget.account_text(title.len())?;
-                        builder.push_heading(2, title, Some(*slide_num), None);
+        for slide in slide_contents {
+            for element in &slide.elements {
+                match element {
+                    crate::extraction::pptx::PptxInternalSlideElement::Table {
+                        cells,
+                        first_row_is_header,
+                    } => {
+                        Self::push_table_content(
+                            &mut builder,
+                            cells,
+                            *first_row_is_header,
+                            slide.slide_number,
+                            budget,
+                        )?;
                     }
-                    continue;
-                }
-
-                if in_notes {
-                    in_notes = false;
-                }
-
-                if trimmed.starts_with('|') {
-                    let cells = Self::parse_markdown_table(trimmed);
-                    if !cells.is_empty() {
-                        builder.push_table_from_cells(&cells, Some(*slide_num), None);
+                    crate::extraction::pptx::PptxInternalSlideElement::Markdown(content) => {
+                        Self::push_markdown_content(
+                            &mut builder,
+                            content,
+                            slide.slide_number,
+                            &markdown_context,
+                            &mut saw_title,
+                            budget,
+                        )?;
                     }
-                    continue;
-                }
-
-                let mut in_list: Option<bool> = None;
-
-                for line in trimmed.lines() {
-                    let (line_text, line_formulas) = Self::split_line_math(line, &forms, formulas, plain_output);
-                    let lt = line_text.trim();
-                    if lt.is_empty() && line_formulas.is_empty() {
-                        if in_list.is_some() {
-                            builder.end_list();
-                            in_list = None;
-                        }
-                        continue;
-                    }
-
-                    let list_match = if let Some(item_text) = lt.strip_prefix("- ") {
-                        Some((false, item_text))
-                    } else {
-                        Self::strip_ordered_prefix(lt).map(|item_text| (true, item_text))
-                    };
-
-                    if let Some((ordered, item_text)) = list_match {
-                        match in_list {
-                            Some(prev_ordered) if prev_ordered != ordered => {
-                                builder.end_list();
-                                builder.push_list(ordered);
-                                in_list = Some(ordered);
-                            }
-                            None => {
-                                builder.push_list(ordered);
-                                in_list = Some(ordered);
-                            }
-                            _ => {}
-                        }
-                        // A list item's math becomes its own element ahead of the
-                        // item, the order DOCX uses for math runs in a paragraph.
-                        Self::push_line_formulas(&mut builder, &line_formulas, *slide_num, budget)?;
-                        budget.account_text(item_text.len())?;
-                        builder.push_list_item(item_text, ordered, vec![], Some(*slide_num), None);
-                    } else {
-                        if in_list.is_some() {
-                            builder.end_list();
-                            in_list = None;
-                        }
-                        Self::push_line_formulas(&mut builder, &line_formulas, *slide_num, budget)?;
-                        if !lt.is_empty() {
-                            budget.account_text(lt.len())?;
-                            builder.push_paragraph(lt, vec![], Some(*slide_num), None);
+                    crate::extraction::pptx::PptxInternalSlideElement::Image {
+                        alt_text,
+                        target,
+                        image_index,
+                    } => {
+                        budget.step()?;
+                        if let Some(image_index) = image_index {
+                            budget.account_text(alt_text.len())?;
+                            let element = crate::types::internal::InternalElement::text(
+                                crate::types::internal::ElementKind::Image {
+                                    image_index: *image_index,
+                                },
+                                alt_text,
+                                0,
+                            )
+                            .with_page(slide.slide_number);
+                            builder.push_element(element);
+                        } else {
+                            let placeholder = format!("![{alt_text}]({target})");
+                            budget.account_text(placeholder.len())?;
+                            builder.push_paragraph(&placeholder, vec![], Some(slide.slide_number), None);
                         }
                     }
-                }
-
-                if in_list.is_some() {
-                    builder.end_list();
+                    crate::extraction::pptx::PptxInternalSlideElement::ImageOcrTextAnchor { image_index } => {
+                        budget.step()?;
+                        if ocr_text_anchors {
+                            Self::push_image_ocr_text_anchor(&mut builder, *image_index, slide.slide_number);
+                        }
+                    }
                 }
             }
         }
@@ -254,7 +242,116 @@ impl PptxExtractor {
             builder.push_slide(1, None, Some(1));
         }
 
-        Ok(builder.build())
+        let mut document = builder.build();
+        // Every slide of the source, not only those that parsed: a slide that failed to
+        // parse has no elements but still gets its marker.
+        document.page_numbers = (1..=slide_count).collect();
+        Ok(document)
+    }
+
+    fn push_table_content(
+        builder: &mut InternalDocumentBuilder,
+        cells: &[Vec<String>],
+        first_row_is_header: bool,
+        slide_num: u32,
+        budget: &mut SecurityBudget,
+    ) -> Result<()> {
+        for row in cells {
+            budget.step()?;
+            budget.add_cells(row.len())?;
+            for cell in row {
+                budget.account_text(cell.len())?;
+            }
+        }
+        let columns = first_row_is_header.then(|| cells.first().cloned()).flatten();
+        builder.push_table_from_cells_with_columns(cells, columns, Some(slide_num), None);
+        Ok(())
+    }
+
+    fn push_markdown_content(
+        builder: &mut InternalDocumentBuilder,
+        content: &str,
+        slide_num: u32,
+        context: &PptxMarkdownContext<'_>,
+        saw_title: &mut bool,
+        budget: &mut SecurityBudget,
+    ) -> Result<()> {
+        for block in content.split("\n\n") {
+            budget.step()?;
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(title_text) = trimmed.strip_prefix("# ") {
+                *saw_title = true;
+                let (title_text, title_formulas) =
+                    Self::split_line_math(title_text, context.forms, context.formulas, context.plain_output);
+                Self::push_line_formulas(builder, &title_formulas, slide_num, budget)?;
+                let title = title_text.trim();
+                if !title.is_empty() {
+                    budget.account_text(title.len())?;
+                    builder.push_heading(2, title, Some(slide_num), None);
+                }
+                continue;
+            }
+            if trimmed.starts_with('|') {
+                let cells = Self::parse_markdown_table(trimmed);
+                if !cells.is_empty() {
+                    builder.push_table_from_cells(&cells, Some(slide_num), None);
+                }
+                continue;
+            }
+
+            let mut in_list: Option<bool> = None;
+            for line in trimmed.lines() {
+                let (line_text, line_formulas) =
+                    Self::split_line_math(line, context.forms, context.formulas, context.plain_output);
+                let lt = line_text.trim();
+                if lt.is_empty() && line_formulas.is_empty() {
+                    if in_list.is_some() {
+                        builder.end_list();
+                        in_list = None;
+                    }
+                    continue;
+                }
+                let list_match = if let Some(item_text) = lt.strip_prefix("- ") {
+                    Some((false, item_text))
+                } else {
+                    Self::strip_ordered_prefix(lt).map(|item_text| (true, item_text))
+                };
+                if let Some((ordered, item_text)) = list_match {
+                    match in_list {
+                        Some(previous) if previous != ordered => {
+                            builder.end_list();
+                            builder.push_list(ordered);
+                            in_list = Some(ordered);
+                        }
+                        None => {
+                            builder.push_list(ordered);
+                            in_list = Some(ordered);
+                        }
+                        _ => {}
+                    }
+                    Self::push_line_formulas(builder, &line_formulas, slide_num, budget)?;
+                    budget.account_text(item_text.len())?;
+                    builder.push_list_item(item_text, ordered, vec![], Some(slide_num), None);
+                } else {
+                    if in_list.is_some() {
+                        builder.end_list();
+                        in_list = None;
+                    }
+                    Self::push_line_formulas(builder, &line_formulas, slide_num, budget)?;
+                    if !lt.is_empty() {
+                        budget.account_text(lt.len())?;
+                        builder.push_paragraph(lt, vec![], Some(slide_num), None);
+                    }
+                }
+            }
+            if in_list.is_some() {
+                builder.end_list();
+            }
+        }
+        Ok(())
     }
 
     /// Parse a markdown table block into a 2D cell grid.
@@ -287,15 +384,23 @@ impl PptxExtractor {
     ///
     /// `budget` is threaded into the internal document builder to enforce
     /// hostile-input limits on the extracted content.
+    ///
+    /// `ocr_text_anchors` is `ExtractionConfig::runs_ocr_on_embedded_images`, the one OCR
+    /// gate: a picture with no placeholder gets an anchor for its OCR text only when the
+    /// pictures go to OCR. ~keep
     fn build_document_from_result(
-        pptx_result: crate::types::PptxExtractionResult,
-        slide_contents: &[(u32, String)],
-        formulas: &[(String, bool)],
-        plain_output: bool,
+        pptx_internal: crate::extraction::pptx::PptxInternalExtraction,
         mime_type: &str,
         extract_images: bool,
+        ocr_text_anchors: bool,
         budget: &mut SecurityBudget,
     ) -> Result<InternalDocument> {
+        let crate::extraction::pptx::PptxInternalExtraction {
+            result: pptx_result,
+            slide_contents,
+            formulas,
+            plain_output,
+        } = pptx_internal;
         let mut additional: AHashMap<Cow<'static, str>, serde_json::Value> = AHashMap::new();
 
         let mut pptx_metadata = pptx_result.metadata;
@@ -336,10 +441,11 @@ impl PptxExtractor {
         }
 
         let mut doc = Self::build_internal_document(
-            slide_contents,
+            &slide_contents,
             pptx_result.slide_count as u32,
-            formulas,
+            &formulas,
             plain_output,
+            ocr_text_anchors,
             budget,
         )?;
         doc.mime_type = mime_type.to_string();
@@ -398,12 +504,14 @@ impl Plugin for PptxExtractor {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-impl InternalDocumentExtractor for PptxExtractor {
-    async fn extract_content(
+impl PptxExtractor {
+    /// Shared body of `extract_content` and `extract_shared`: `owned` is the caller's buffer when it
+    /// already has one, which a blocking task takes by handle instead of a copy.
+    #[cfg_attr(not(feature = "tokio-runtime"), allow(unused_variables))]
+    async fn extract_with_owner(
         &self,
         content: &[u8],
+        owned: Option<bytes::Bytes>,
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
@@ -427,7 +535,7 @@ impl InternalDocumentExtractor for PptxExtractor {
                     if config.cancel_token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
                         return Err(crate::error::XbergError::Cancelled);
                     }
-                    let content_owned = content.to_vec();
+                    let content_owned = crate::core::io::owned_or_copy(owned, content);
                     let options = crate::extraction::pptx::PptxExtractionOptions {
                         extract_images,
                         page_config: config.pages.clone(),
@@ -437,14 +545,16 @@ impl InternalDocumentExtractor for PptxExtractor {
                         security_limits: security_limits.clone(),
                         max_pages,
                     };
+                    let cancel = config.cancel_token.clone();
                     let span = tracing::Span::current();
                     let (result, warnings) = tokio::task::spawn_blocking(move || {
                         let _guard = span.entered();
                         let mut warnings = Vec::new();
-                        let result = crate::extraction::pptx::extract_pptx_from_bytes_with_slide_contents(
+                        let result = crate::extraction::pptx::extract_pptx_from_bytes_for_document(
                             &content_owned,
                             &options,
                             &mut warnings,
+                            cancel.as_ref(),
                         );
                         (result, warnings)
                     })
@@ -462,10 +572,11 @@ impl InternalDocumentExtractor for PptxExtractor {
                         security_limits: security_limits.clone(),
                         max_pages,
                     };
-                    crate::extraction::pptx::extract_pptx_from_bytes_with_slide_contents(
+                    crate::extraction::pptx::extract_pptx_from_bytes_for_document(
                         content,
                         &options,
                         &mut pptx_warnings,
+                        config.cancel_token.as_ref(),
                     )?
                 }
             }
@@ -481,22 +592,21 @@ impl InternalDocumentExtractor for PptxExtractor {
                     security_limits: security_limits.clone(),
                     max_pages,
                 };
-                crate::extraction::pptx::extract_pptx_from_bytes_with_slide_contents(
+                crate::extraction::pptx::extract_pptx_from_bytes_for_document(
                     content,
                     &options,
                     &mut pptx_warnings,
+                    config.cancel_token.as_ref(),
                 )?
             }
         };
 
         let mut budget = SecurityBudget::from_config(config);
         let mut doc = Self::build_document_from_result(
-            pptx_internal.result,
-            &pptx_internal.slide_contents,
-            &pptx_internal.formulas,
-            pptx_internal.plain_output,
+            pptx_internal,
             mime_type,
             extract_images,
+            config.runs_ocr_on_embedded_images(),
             &mut budget,
         )?;
         doc.processing_warnings.extend(pptx_warnings);
@@ -521,6 +631,29 @@ impl InternalDocumentExtractor for PptxExtractor {
             "extraction complete"
         );
         Ok(doc)
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl InternalDocumentExtractor for PptxExtractor {
+    async fn extract_content(
+        &self,
+        content: &[u8],
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        self.extract_with_owner(content, None, mime_type, config).await
+    }
+
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        self.extract_with_owner(&content, Some(content.clone()), mime_type, config)
+            .await
     }
 
     #[cfg_attr(feature = "otel", tracing::instrument(
@@ -553,20 +686,19 @@ impl InternalDocumentExtractor for PptxExtractor {
             max_pages: security_limits.max_pages,
         };
         let mut pptx_warnings: Vec<crate::types::ProcessingWarning> = Vec::new();
-        let pptx_internal = crate::extraction::pptx::extract_pptx_from_path_with_slide_contents(
+        let pptx_internal = crate::extraction::pptx::extract_pptx_from_path_for_document(
             path_str,
             &options,
             &mut pptx_warnings,
+            config.cancel_token.as_ref(),
         )?;
 
         let mut budget = SecurityBudget::from_config(config);
         let mut doc = Self::build_document_from_result(
-            pptx_internal.result,
-            &pptx_internal.slide_contents,
-            &pptx_internal.formulas,
-            pptx_internal.plain_output,
+            pptx_internal,
             mime_type,
             extract_images,
+            config.runs_ocr_on_embedded_images(),
             &mut budget,
         )?;
         doc.processing_warnings.extend(pptx_warnings);
@@ -591,6 +723,155 @@ impl InternalDocumentExtractor for PptxExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn markdown_slides(contents: Vec<(u32, String)>) -> Vec<crate::extraction::pptx::PptxInternalSlide> {
+        contents
+            .into_iter()
+            .map(|(slide_number, markdown)| crate::extraction::pptx::PptxInternalSlide {
+                slide_number,
+                elements: vec![crate::extraction::pptx::PptxInternalSlideElement::Markdown(markdown)],
+            })
+            .collect()
+    }
+
+    /// REV-CB regression for GH#1687 (shares the GH#1662/GH#1686 fix): an OCR-only
+    /// `ExtractionConfig` (no `images.extract_images`, no captioning, no QR codes) must
+    /// still read a slide's embedded raster image bytes out of the PPTX archive, not
+    /// skip it. `needs_image_data` gained the OCR disjunct that makes this true (#1662);
+    /// PPTX shares that predicate with DOCX and HTML through
+    /// `PptxExtractor::extract_content`'s `config.needs_image_data()` call, but until now
+    /// nothing exercised that call site directly for PPTX. Before the fix, `extract_images`
+    /// stayed `false` for an OCR-only config, so the slide-image loop in
+    /// `extraction::pptx::extract_pptx_from_bytes_with_slide_contents` never ran at all and
+    /// `doc.images` stayed empty, silently, with no warning.
+    #[tokio::test]
+    async fn test_pptx_ocr_only_config_reads_real_embedded_image_bytes() {
+        use crate::core::config::ExtractionConfig;
+        use crate::plugins::InternalDocumentExtractor;
+
+        let payload = "PNGPAYLOAD".repeat(64);
+        let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+    <p:cSld><p:spTree>
+        <p:pic>
+            <p:nvPicPr><p:cNvPr id="2" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+        </p:pic>
+    </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide_rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
+            slide_xml,
+            Some(slide_rels_xml),
+            &[("ppt/media/image1.png", payload.as_bytes())],
+        );
+
+        let config = ExtractionConfig {
+            ocr: Some(crate::core::config::OcrConfig::default()),
+            output_format: crate::core::config::OutputFormat::Markdown,
+            ..Default::default()
+        };
+
+        let extractor = PptxExtractor::new();
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        let internal_doc = extractor
+            .extract_content(&pptx, mime, &config)
+            .await
+            .expect("a pptx with one embedded image must extract");
+
+        assert_eq!(internal_doc.images.len(), 1, "the single picture must yield one image");
+        assert_eq!(
+            internal_doc.images[0].data.as_ref(),
+            payload.as_bytes(),
+            "an OCR-only config must still read the real embedded-image bytes, not skip the image entirely"
+        );
+        assert!(internal_doc.elements.iter().any(|element| {
+            matches!(
+                element.kind,
+                crate::types::internal::ElementKind::Image { image_index: 0 }
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_image_placeholders_follow_visual_order_not_xml_order() {
+        use crate::core::config::{ExtractionConfig, ImageExtractionConfig, OutputFormat};
+        use crate::plugins::InternalDocumentExtractor;
+        use crate::types::internal::ElementKind;
+
+        let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+    <p:cSld><p:spTree>
+        <p:pic>
+            <p:nvPicPr><p:cNvPr id="2" name="Bottom" descr="Bottom alt"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="2000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+        </p:pic>
+        <p:pic>
+            <p:nvPicPr><p:cNvPr id="3" name="Top" descr="Top alt"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rId3"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+        </p:pic>
+    </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide_rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/bottom.png"/>
+    <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/top.png"/>
+</Relationships>"#;
+        let bottom_bytes = b"bottom image bytes";
+        let top_bytes = b"top image bytes";
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
+            slide_xml,
+            Some(slide_rels_xml),
+            &[("ppt/media/bottom.png", bottom_bytes), ("ppt/media/top.png", top_bytes)],
+        );
+        let config = ExtractionConfig {
+            images: Some(ImageExtractionConfig::default()),
+            output_format: OutputFormat::Markdown,
+            ..Default::default()
+        };
+
+        let extractor = PptxExtractor::new();
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        let mut document = extractor
+            .extract_content(&pptx, mime, &config)
+            .await
+            .expect("two-image PPTX should extract");
+
+        assert_eq!(document.images.len(), 2);
+        assert_eq!(document.images[0].data.as_ref(), top_bytes);
+        assert_eq!(document.images[0].description.as_deref(), Some("Top alt"));
+        assert_eq!(document.images[1].data.as_ref(), bottom_bytes);
+        assert_eq!(document.images[1].description.as_deref(), Some("Bottom alt"));
+        let image_indices: Vec<u32> = document
+            .elements
+            .iter()
+            .filter_map(|element| match element.kind {
+                ElementKind::Image { image_index } => Some(image_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(image_indices, vec![0, 1]);
+
+        document.images[0].description = Some("Top caption".to_string());
+        document.images[1].description = Some("Bottom caption".to_string());
+        let markdown = crate::rendering::render_markdown(&document);
+        let top = markdown.find("Top caption").expect("top image caption should render");
+        let bottom = markdown
+            .find("Bottom caption")
+            .expect("bottom image caption should render");
+        assert!(top < bottom, "captions must stay attached in visual order: {markdown}");
+    }
 
     /// A slide with math: the LaTeX must reach `ExtractedDocument.formulas`, not
     /// only the text. The deck holds display math in its own shape, inline math
@@ -883,8 +1164,8 @@ mod tests {
         let content = "# Growth is $$g^{2}$$\n\n- Rate $r$ per year\n- Plain bullet\n";
         let formulas = vec![("g^{2}".to_string(), true), ("r".to_string(), false)];
         let mut budget = SecurityBudget::with_defaults();
-        let doc = PptxExtractor::build_internal_document(&[(1, content.to_string())], 1, &formulas, false, &mut budget)
-            .unwrap();
+        let slides = markdown_slides(vec![(1, content.to_string())]);
+        let doc = PptxExtractor::build_internal_document(&slides, 1, &formulas, false, false, &mut budget).unwrap();
 
         let math: Vec<&str> = doc
             .elements
@@ -909,6 +1190,161 @@ mod tests {
             .map(|e| e.text.as_str())
             .collect();
         assert_eq!(headings, vec!["Growth is"], "the heading keeps its words");
+    }
+
+    #[test]
+    fn test_build_internal_document_keeps_image_placeholder_linked_to_extracted_image() {
+        use crate::types::internal::ElementKind;
+
+        let slide_contents = vec![crate::extraction::pptx::PptxInternalSlide {
+            slide_number: 1,
+            elements: vec![
+                crate::extraction::pptx::PptxInternalSlideElement::Markdown("Text before.".to_string()),
+                crate::extraction::pptx::PptxInternalSlideElement::Image {
+                    alt_text: "chart.png".to_string(),
+                    target: "../media/image1.png".to_string(),
+                    image_index: Some(0),
+                },
+            ],
+        }];
+        let mut budget = SecurityBudget::with_defaults();
+
+        let mut document = PptxExtractor::build_internal_document(&slide_contents, 1, &[], false, false, &mut budget)
+            .expect("internal PPTX document should build");
+
+        let image = document
+            .elements
+            .iter()
+            .find(|element| matches!(element.kind, ElementKind::Image { .. }))
+            .expect("PPTX placeholder should become an image element");
+        assert_eq!(image.text, "chart.png");
+        assert!(matches!(image.kind, ElementKind::Image { image_index: 0 }));
+        assert!(
+            !document
+                .elements
+                .iter()
+                .any(|element| { matches!(element.kind, ElementKind::Paragraph) && element.text.starts_with("![") })
+        );
+
+        document.images.push(crate::types::ExtractedImage {
+            format: Cow::Borrowed("png"),
+            description: Some("chart.png".to_string()),
+            ..Default::default()
+        });
+        assert!(crate::rendering::render_markdown(&document).contains("![chart.png](image_0.bin)"));
+
+        document.images[0].description = Some("Quarterly revenue chart".to_string());
+        assert!(crate::rendering::render_markdown(&document).contains("![Quarterly revenue chart](image_0.bin)"));
+    }
+
+    #[tokio::test]
+    async fn test_authored_markdown_cannot_consume_a_structural_image() {
+        use crate::core::config::{ExtractionConfig, ImageExtractionConfig, OutputFormat};
+        use crate::plugins::InternalDocumentExtractor;
+        use crate::types::internal::ElementKind;
+
+        let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+    <p:cSld><p:spTree>
+        <p:sp>
+            <p:nvSpPr><p:cNvPr id="1" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+            <p:txBody><a:p><a:r><a:t>Title</a:t></a:r></a:p></p:txBody>
+        </p:sp>
+        <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+            <p:txBody><a:p><a:r><a:t>![forged](../media/image1.png)</a:t></a:r></a:p></p:txBody>
+        </p:sp>
+        <p:pic>
+            <p:nvPicPr><p:cNvPr id="2" name="Picture" descr="real"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="2000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+        </p:pic>
+    </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide_rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
+            slide_xml,
+            Some(slide_rels_xml),
+            &[("ppt/media/image1.png", b"image bytes")],
+        );
+        let config = ExtractionConfig {
+            images: Some(ImageExtractionConfig::default()),
+            output_format: OutputFormat::Markdown,
+            ..Default::default()
+        };
+        let document = PptxExtractor::new()
+            .extract_content(
+                &pptx,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                &config,
+            )
+            .await
+            .expect("PPTX should extract");
+
+        assert!(document.elements.iter().any(|element| {
+            matches!(element.kind, ElementKind::Paragraph) && element.text == "![forged](../media/image1.png)"
+        }));
+        let images: Vec<_> = document
+            .elements
+            .iter()
+            .filter(|element| matches!(element.kind, ElementKind::Image { .. }))
+            .collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].text, "real");
+        assert!(matches!(images[0].kind, ElementKind::Image { image_index: 0 }));
+    }
+
+    #[tokio::test]
+    async fn test_structural_image_alt_text_may_contain_markdown_delimiters() {
+        use crate::core::config::{ExtractionConfig, ImageExtractionConfig, OutputFormat};
+        use crate::plugins::InternalDocumentExtractor;
+        use crate::types::internal::ElementKind;
+
+        let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+    <p:cSld><p:spTree><p:pic>
+        <p:nvPicPr><p:cNvPr id="2" name="Picture" descr="sales ](2026"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+    </p:pic></p:spTree></p:cSld>
+</p:sld>"#;
+        let slide_rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
+            slide_xml,
+            Some(slide_rels_xml),
+            &[("ppt/media/image1.png", b"image bytes")],
+        );
+        let config = ExtractionConfig {
+            images: Some(ImageExtractionConfig::default()),
+            output_format: OutputFormat::Markdown,
+            ..Default::default()
+        };
+        let document = PptxExtractor::new()
+            .extract_content(
+                &pptx,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                &config,
+            )
+            .await
+            .expect("PPTX should extract");
+
+        let image = document
+            .elements
+            .iter()
+            .find(|element| matches!(element.kind, ElementKind::Image { .. }))
+            .expect("structural image should not depend on parsing its rendered markdown");
+        assert_eq!(image.text, "sales ](2026");
+        assert!(matches!(image.kind, ElementKind::Image { image_index: 0 }));
     }
 
     #[test]
@@ -954,7 +1390,8 @@ mod tests {
         ];
         let mut budget = SecurityBudget::with_defaults();
 
-        let document = PptxExtractor::build_internal_document(&slide_contents, 3, &[], false, &mut budget)
+        let slide_contents = markdown_slides(slide_contents);
+        let document = PptxExtractor::build_internal_document(&slide_contents, 3, &[], false, false, &mut budget)
             .expect("internal PPTX document should build");
 
         assert_eq!(document.tables.len(), 1);
@@ -993,7 +1430,8 @@ mod tests {
         ];
         let mut budget = SecurityBudget::with_defaults();
 
-        let document = PptxExtractor::build_internal_document(&slide_contents, 2, &[], false, &mut budget)
+        let slide_contents = markdown_slides(slide_contents);
+        let document = PptxExtractor::build_internal_document(&slide_contents, 2, &[], false, false, &mut budget)
             .expect("marker-like user text should remain ordinary slide content");
 
         assert_eq!(document.tables.len(), 1);
@@ -1061,6 +1499,89 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn tbl_pr_first_row_declares_the_header_row() {
+        use crate::plugins::InternalDocumentExtractor;
+
+        let table = |tbl_pr: &str, rows: [[&str; 2]; 2]| {
+            let rows: String = rows
+                .iter()
+                .map(|row| {
+                    let cells: String = row
+                        .iter()
+                        .map(|cell| {
+                            format!("<a:tc><a:txBody><a:p><a:r><a:t>{cell}</a:t></a:r></a:p></a:txBody></a:tc>")
+                        })
+                        .collect();
+                    format!("<a:tr>{cells}</a:tr>")
+                })
+                .collect();
+            format!(
+                r#"<p:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl>{tbl_pr}{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+            )
+        };
+        let slide_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+    <p:cSld><p:spTree>{}{}{}{}</p:spTree></p:cSld>
+</p:sld>"#,
+            table(
+                r#"<a:tblPr firstRow="1" bandRow="1"/>"#,
+                [["Name", "Ort"], ["Anna", "Bonn"]]
+            ),
+            table(r#"<a:tblPr bandRow="1"/>"#, [["Ben", "Kiel"], ["Cleo", "Jena"]]),
+            table(r#"<a:tblPr firstRow="0"/>"#, [["Dora", "Ulm"], ["Emil", "Hof"]]),
+            table(r#"<a:tblPr firstRow="false"/>"#, [["Finn", "Gera"], ["Gina", "Bad"]]),
+        );
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(&slide_xml, None, &[]);
+        let config = ExtractionConfig {
+            include_document_structure: true,
+            ..Default::default()
+        };
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        let document = PptxExtractor::new()
+            .extract_content(&pptx, mime, &config)
+            .await
+            .expect("real PPTX extraction should succeed");
+        let result = crate::extraction::derive::derive_extraction_result(
+            document,
+            true,
+            crate::core::config::OutputFormat::Plain,
+        );
+
+        assert_eq!(
+            result
+                .tables
+                .iter()
+                .map(|table| table.columns.clone())
+                .collect::<Vec<_>>(),
+            [Some(vec!["Name".to_string(), "Ort".to_string()]), None, None, None]
+        );
+        let header_flags: Vec<Vec<bool>> = result
+            .document
+            .expect("document structure")
+            .nodes
+            .into_iter()
+            .filter_map(|node| match node.content {
+                crate::types::NodeContent::Table { grid } => {
+                    Some(grid.cells.iter().map(|cell| cell.is_header).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        let headerless = vec![false; 4];
+        assert_eq!(
+            header_flags,
+            [
+                vec![true, true, false, false],
+                headerless.clone(),
+                headerless.clone(),
+                headerless
+            ]
+        );
+    }
+
     /// Full round-trip through PptxExtractor::extract_bytes → derive_extraction_result →
     /// ExtractedDocument.pages, asserting that speaker_notes and section_name are present.
     #[tokio::test]
@@ -1105,6 +1626,61 @@ mod tests {
 
         assert!(pages[2].speaker_notes.is_none());
         assert_eq!(pages[2].section_name.as_deref(), Some("Chapter 2"));
+    }
+
+    /// Speaker notes belong to `pages[].speaker_notes`; plain content must leave them out
+    /// exactly as markdown content does.
+    #[tokio::test]
+    async fn test_plain_content_leaves_out_speaker_notes_like_markdown() {
+        use crate::core::config::{ExtractionConfig, OutputFormat, PageConfig};
+        use crate::extraction::derive::derive_extraction_result;
+        use crate::plugins::InternalDocumentExtractor;
+
+        let pptx = crate::extraction::pptx::tests::create_pptx_with_sections_and_notes(
+            &[("Title", Some("Intro notes."))],
+            &[("Chapter 1", &[1])],
+        );
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+        for output_format in [OutputFormat::Plain, OutputFormat::Markdown] {
+            let config = ExtractionConfig {
+                pages: Some(PageConfig::default()),
+                output_format: output_format.clone(),
+                ..Default::default()
+            };
+            let internal_doc = PptxExtractor::new()
+                .extract_content(&pptx, mime, &config)
+                .await
+                .expect("extraction failed");
+            let result = derive_extraction_result(internal_doc, true, output_format);
+
+            assert!(!result.content.contains("Intro notes."), "{:?}", result.content);
+            assert!(!result.content.contains("Notes:"), "{:?}", result.content);
+            let pages = result.pages.as_ref().expect("pages should be populated");
+            assert_eq!(pages[0].speaker_notes.as_deref(), Some("Intro notes."));
+        }
+    }
+
+    /// Slide text that begins with "Notes:" is authored content, not speaker notes.
+    #[test]
+    fn test_build_internal_document_keeps_authored_text_starting_with_notes() {
+        let content = "# Agenda\n\nNotes:\nBring the signed forms.\n\n### Notes: on scope\n";
+        for plain_output in [true, false] {
+            let mut budget = SecurityBudget::with_defaults();
+            let slides = markdown_slides(vec![(1, content.to_string())]);
+            let doc =
+                PptxExtractor::build_internal_document(&slides, 1, &[], plain_output, false, &mut budget).unwrap();
+            let texts: Vec<&str> = doc.elements.iter().map(|e| e.text.as_str()).collect();
+            assert!(texts.contains(&"Notes:"), "plain_output={plain_output}: {texts:?}");
+            assert!(
+                texts.contains(&"Bring the signed forms."),
+                "plain_output={plain_output}: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Notes: on scope")),
+                "plain_output={plain_output}: {texts:?}"
+            );
+        }
     }
 
     /// GH#639: PPTX had no top-level archive entry-count check at all, so this fails
@@ -1207,6 +1783,36 @@ mod tests {
         );
     }
 
+    /// GH#3416: a chart drawing of a few MiB deflating past the default ratio, in a
+    /// presentation far too small to exhaust memory, must not reject the presentation.
+    #[tokio::test]
+    async fn test_pptx_extract_content_accepts_highly_compressible_media_below_ratio_floor() {
+        use crate::core::config::ExtractionConfig;
+
+        let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+    <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Chart slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#;
+        let drawing = vec![b'A'; 2 * 1024 * 1024];
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
+            slide_xml,
+            None,
+            &[("ppt/media/image1.emf", &drawing)],
+        );
+
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        let result = PptxExtractor::new()
+            .extract_content(&pptx, mime, &ExtractionConfig::default())
+            .await;
+        let document = result.expect("a 2 MiB media member must not reject the presentation");
+        assert!(
+            document.content().contains("Chart slide"),
+            "slide text must survive, got: {:?}",
+            document.content()
+        );
+    }
+
     /// Gap: PPTX had `check_entry_count` (file count only) but no `ZipBombValidator`
     /// at all, so nothing ever checked aggregate declared uncompressed size or
     /// compression ratio -- unlike ODT/ODP (see `extractors::odt`/`extractors::odp`).
@@ -1223,10 +1829,9 @@ mod tests {
        xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
     <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
 </p:sld>"#;
-        // 64 KiB of a single repeated byte, deflated: compresses far past any sane
-        // ratio in a few hundred bytes, so the archive stays tiny while the ratio
-        // comparison still fires.
-        let bomb_payload = vec![0u8; 64 * 1024];
+        // 32 MiB of a single repeated byte, deflated: the smallest member the ratio
+        // cap applies to (GH#3416), compressed far past the lowered limit.
+        let bomb_payload = vec![0u8; 32 * 1024 * 1024];
         let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
             slide_xml,
             None,
@@ -1444,5 +2049,104 @@ mod tests {
             err_msg.contains(&default_limit.to_string()),
             "error should mention the default limit ({default_limit}), got: {err_msg}"
         );
+    }
+
+    /// A picture with no placeholder keeps an anchor for its OCR text, and only when the
+    /// embedded pictures go to OCR.
+    #[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
+    #[tokio::test]
+    async fn test_plain_picture_gets_an_ocr_text_anchor_only_when_embedded_image_ocr_runs() {
+        use crate::core::config::{ExtractionConfig, ImageExtractionConfig, OcrConfig, OutputFormat};
+        use crate::plugins::InternalDocumentExtractor;
+
+        let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+    <p:cSld><p:spTree>
+        <p:sp><p:txBody><a:p><a:r><a:t>Stock list</a:t></a:r></a:p></p:txBody></p:sp>
+        <p:pic>
+            <p:nvPicPr><p:cNvPr id="2" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="2000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>
+        </p:pic>
+    </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide_rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+        let pptx = crate::extraction::pptx::tests::build_single_slide_pptx(
+            slide_xml,
+            Some(slide_rels_xml),
+            &[("ppt/media/image1.png", b"picture bytes")],
+        );
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        let anchors = |document: &InternalDocument| -> Vec<(Option<u32>, Option<u32>)> {
+            document
+                .elements
+                .iter()
+                .filter_map(|element| {
+                    element
+                        .image_ocr_text_anchor_index()
+                        .map(|image_index| (Some(image_index), element.page))
+                })
+                .collect()
+        };
+
+        let with_ocr = ExtractionConfig {
+            ocr: Some(OcrConfig::default()),
+            output_format: OutputFormat::Plain,
+            ..Default::default()
+        };
+        let document = PptxExtractor::new()
+            .extract_content(&pptx, mime, &with_ocr)
+            .await
+            .expect("the deck extracts");
+        assert_eq!(document.images.len(), 1);
+        assert_eq!(anchors(&document), vec![(Some(0), Some(1))]);
+
+        let without_ocr = ExtractionConfig {
+            images: Some(ImageExtractionConfig::default()),
+            output_format: OutputFormat::Plain,
+            ..Default::default()
+        };
+        let reference = PptxExtractor::new()
+            .extract_content(&pptx, mime, &without_ocr)
+            .await
+            .expect("the deck extracts");
+        assert_eq!(reference.images.len(), 1, "the picture is read without OCR too");
+        assert_eq!(anchors(&reference), vec![]);
+        assert_eq!(reference.elements.len() + 1, document.elements.len());
+    }
+
+    /// A picture with no placeholder is one step of the iteration limit, the same as a
+    /// picture with a placeholder, also when it gets no anchor.
+    #[test]
+    fn test_a_picture_with_no_placeholder_counts_against_the_iteration_limit() {
+        let slide_contents = vec![crate::extraction::pptx::PptxInternalSlide {
+            slide_number: 1,
+            elements: vec![
+                crate::extraction::pptx::PptxInternalSlideElement::ImageOcrTextAnchor { image_index: 0 },
+                crate::extraction::pptx::PptxInternalSlideElement::ImageOcrTextAnchor { image_index: 1 },
+            ],
+        }];
+        let budget_of = |max_iterations: usize| {
+            SecurityBudget::from_limits(&crate::extractors::security::SecurityLimits {
+                max_iterations,
+                ..Default::default()
+            })
+        };
+
+        let mut budget = budget_of(2);
+        let document = PptxExtractor::build_internal_document(&slide_contents, 1, &[], true, false, &mut budget)
+            .expect("two pictures fit a limit of two steps");
+        assert_eq!(document.images.len(), 0);
+
+        let mut budget = budget_of(1);
+        let error = PptxExtractor::build_internal_document(&slide_contents, 1, &[], true, false, &mut budget)
+            .expect_err("the second picture is over a limit of one step")
+            .to_string();
+        assert!(error.contains("Too many iterations"), "{error}");
     }
 }

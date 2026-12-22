@@ -70,7 +70,7 @@ fn prepend_overlap(group_text: &str, prev_tail: &str, overlap: usize, ceiling: u
 /// * `segments` – ordered text segments (subslices of `source_text`).
 /// * `boundaries` – parallel bool slice; `true` at index `i` means segment `i`
 ///   starts a new topic group.
-/// * `max_characters` – maximum characters per output chunk.
+/// * `max_size` – maximum characters per output chunk.
 /// * `overlap` – number of characters from the tail of the previous group to
 ///   prepend to the next group's first chunk.
 ///
@@ -81,7 +81,7 @@ pub(crate) fn merge_segments(
     source_text: &str,
     segments: &[Segment<'_>],
     boundaries: &[bool],
-    max_characters: usize,
+    max_size: usize,
     overlap: usize,
 ) -> Vec<MergedChunk> {
     if segments.is_empty() {
@@ -115,9 +115,9 @@ pub(crate) fn merge_segments(
 
         let group_text = &source_text[group_byte_start..group_byte_end];
 
-        if group_text.chars().count() <= max_characters {
+        if group_text.chars().count() <= max_size {
             let text = match (overlap > 0, &prev_group_tail) {
-                (true, Some(prev_tail)) => prepend_overlap(group_text, prev_tail, overlap, max_characters),
+                (true, Some(prev_tail)) => prepend_overlap(group_text, prev_tail, overlap, max_size),
                 _ => group_text.to_string(),
             };
 
@@ -127,19 +127,18 @@ pub(crate) fn merge_segments(
                 byte_end: group_byte_end,
             });
         } else {
-            let splitter = TextSplitter::new(max_characters);
-            let sub_chunks: Vec<&str> = splitter.chunks(group_text).collect();
-            let num_sub = sub_chunks.len();
-            let span = group_byte_end.saturating_sub(group_byte_start);
+            let splitter = TextSplitter::new(max_size);
+            let group_origin = group_text.as_ptr() as usize;
 
-            for (idx, chunk_text) in sub_chunks.iter().enumerate() {
-                let approx_start = group_byte_start + (span as f64 * idx as f64 / num_sub as f64) as usize;
-                let approx_end = group_byte_start + (span as f64 * (idx + 1) as f64 / num_sub as f64) as usize;
+            for chunk_text in splitter.chunks(group_text) {
+                // The splitter yields subslices of `group_text`, so pointer distance is the exact
+                // byte offset; the trimmed chunk's own span is what the offsets must describe.
+                let byte_start = group_byte_start + (chunk_text.as_ptr() as usize - group_origin);
 
                 result.push(MergedChunk {
-                    text: (*chunk_text).to_string(),
-                    byte_start: approx_start,
-                    byte_end: approx_end,
+                    text: chunk_text.to_string(),
+                    byte_start,
+                    byte_end: byte_start + chunk_text.len(),
                 });
             }
         }
@@ -328,7 +327,26 @@ mod tests {
     }
 
     #[test]
-    fn single_segment_exceeds_max_characters() {
+    fn oversized_group_chunks_report_the_exact_span_of_their_text() {
+        let source = format!("preamble  {}", "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} word ".repeat(40));
+        let body = source.trim_end();
+        let segments = [Segment {
+            text: &body[10..],
+            byte_start: 10,
+        }];
+        let chunks = merge_segments(body, &segments, &[true], 30, 0);
+        assert!(chunks.len() > 2, "oversized group must be re-split");
+        for chunk in &chunks {
+            assert_eq!(
+                body.get(chunk.byte_start..chunk.byte_end),
+                Some(chunk.text.as_str()),
+                "offsets must locate the chunk text on char boundaries"
+            );
+        }
+    }
+
+    #[test]
+    fn single_segment_exceeds_max_size() {
         let big = "word ".repeat(200);
         let trimmed = big.trim_end();
         let segments = [Segment {

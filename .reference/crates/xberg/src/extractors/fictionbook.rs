@@ -516,7 +516,15 @@ impl FictionBookExtractor {
                             let description = if id.is_empty() { None } else { Some(id) };
 
                             let (image_kind, kind_confidence) = crate::extraction::image_kind::classify(
-                                &decoded, &format, None, None, None, None, false,
+                                crate::extraction::image_kind::ImageClassifyInput {
+                                    bytes: &decoded,
+                                    format: &format,
+                                    width: None,
+                                    height: None,
+                                    colorspace: None,
+                                    bits_per_component: None,
+                                    is_mask: false,
+                                },
                             );
 
                             images.push(ExtractedImage {
@@ -538,7 +546,6 @@ impl FictionBookExtractor {
                                 cluster_id: None,
                                 caption: None,
                                 qr_codes: None,
-                                data_base64: None,
                             });
                             image_index += 1;
                         }
@@ -671,6 +678,8 @@ impl FictionBookExtractor {
         let mut is_notes_body = false;
         let mut section_depth: u8 = 0;
         let mut footnote_counter: u32 = 0;
+        // Note id -> the marker its reference shows, to recognize a note title that repeats it ~keep
+        let mut note_markers: ahash::AHashMap<String, String> = ahash::AHashMap::new();
 
         loop {
             budget.step()?;
@@ -716,7 +725,16 @@ impl FictionBookExtractor {
                             _ => {}
                         }
                     } else if (tag == "p" || tag == "v") && in_body && !is_notes_body {
-                        let _ = Self::extract_paragraph_with_annotations(&mut reader, budget, &mut builder);
+                        if let Err(error @ crate::error::XbergError::Security { .. }) =
+                            Self::extract_paragraph_with_annotations(
+                                &mut reader,
+                                budget,
+                                &mut builder,
+                                &mut note_markers,
+                            )
+                        {
+                            return Err(error);
+                        }
                     } else if tag == "subtitle" && in_body && !is_notes_body {
                         match Self::extract_text_content(&mut reader, budget) {
                             Ok(text) if !text.is_empty() => {
@@ -759,7 +777,17 @@ impl FictionBookExtractor {
                             }
                         }
                         match Self::extract_footnote_text(&mut reader, budget) {
-                            Ok(text) if !text.is_empty() => {
+                            Ok((title, body)) if !title.is_empty() || !body.is_empty() => {
+                                // The note's own title is left out only when it repeats the ~keep
+                                // marker its reference shows (`1`); any other title is content ~keep
+                                let repeats_marker = !title.is_empty() && note_markers.get(&note_id) == Some(&title);
+                                let text = if repeats_marker || title.is_empty() {
+                                    body
+                                } else if body.is_empty() {
+                                    title
+                                } else {
+                                    format!("{title} {body}")
+                                };
                                 // Prefer the note section's own `id` so this definition can be
                                 // matched to its `<a href="#id">` reference in the body (#141).
                                 // Fall back to a synthetic key only when the source document
@@ -827,14 +855,16 @@ impl FictionBookExtractor {
     /// `<a xlink:href="#id">marker</a>`) are resolved by `id` and pushed as their own
     /// `FootnoteRef` element via `builder`, so the renderer can later link them to the
     /// matching `FootnoteDefinition` pushed from the `<body name="notes">` section (see
-    /// `build_internal_document`). Any text collected before the reference is flushed as
-    /// a paragraph fragment first, preserving reading order. References whose `href` does
-    /// not start with `#` (regular hyperlinks) are left untouched and their label text
+    /// `build_internal_document`). The references are pushed after the paragraph, as the
+    /// Markdown extractor does: pushing the text before each one as a paragraph of its own
+    /// split the sentence around it (`brown fox[^1]` / `jumps.`). References whose `href`
+    /// does not start with `#` (regular hyperlinks) are left untouched and their label text
     /// flows into the surrounding paragraph as before.
     fn extract_paragraph_with_annotations(
         reader: &mut EntityReader<'_>,
         budget: &mut SecurityBudget,
         builder: &mut InternalDocumentBuilder,
+        note_markers: &mut ahash::AHashMap<String, String>,
     ) -> Result<()> {
         use crate::types::document_structure::{AnnotationKind, TextAnnotation};
 
@@ -842,6 +872,8 @@ impl FictionBookExtractor {
         let mut annotations = Vec::new();
         let mut depth = 0;
         let mut format_stack: Vec<(String, u32)> = Vec::new();
+        // (marker, key) of each note reference, pushed once the paragraph is complete ~keep
+        let mut note_refs: Vec<(String, String)> = Vec::new();
 
         loop {
             budget.step()?;
@@ -863,12 +895,8 @@ impl FictionBookExtractor {
                         }
                         if let Some(key) = href.strip_prefix('#').filter(|k| !k.is_empty()) {
                             let key = key.to_string();
-                            if !text.is_empty() {
-                                builder.push_paragraph(&text, std::mem::take(&mut annotations), None, None);
-                                text.clear();
-                            }
                             let marker = Self::extract_inline_label(reader, budget)?;
-                            builder.push_footnote_ref(&marker, &key, None);
+                            note_refs.push((marker, key));
                             continue;
                         }
                     }
@@ -950,6 +978,10 @@ impl FictionBookExtractor {
         if !trimmed.is_empty() {
             builder.push_paragraph(trimmed, annotations, None, None);
         }
+        for (marker, key) in note_refs {
+            builder.push_footnote_ref(&marker, &key, None);
+            note_markers.entry(key).or_insert(marker);
+        }
 
         Ok(())
     }
@@ -998,10 +1030,15 @@ impl FictionBookExtractor {
         Ok(label.trim().to_string())
     }
 
-    /// Extract footnote text from a notes-body section.
-    fn extract_footnote_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudget) -> Result<String> {
+    /// Extract footnote text from a notes-body section: the text of the section's own
+    /// `<title>` (a direct child, usually the note's number) and the rest of its text.
+    fn extract_footnote_text(reader: &mut EntityReader<'_>, budget: &mut SecurityBudget) -> Result<(String, String)> {
+        let mut title = String::new();
         let mut text = String::new();
         let mut section_depth = 1;
+        // Elements open inside the note section, and the depth of its own `<title>` if open ~keep
+        let mut depth = 0_u32;
+        let mut own_title_depth: Option<u32> = None;
 
         loop {
             budget.step()?;
@@ -1012,17 +1049,23 @@ impl FictionBookExtractor {
                     let tag = crate::utils::xml_tag_name(name.as_ref());
                     if tag == "section" {
                         section_depth += 1;
+                    } else if tag == "title" && depth == 0 && section_depth == 1 && title.is_empty() {
+                        own_title_depth = Some(depth);
                     }
+                    depth += 1;
                 }
                 Ok(Event::End(e)) => {
                     budget.leave();
                     let name = e.name();
                     let tag = crate::utils::xml_tag_name(name.as_ref());
+                    depth = depth.saturating_sub(1);
                     if tag == "section" {
                         section_depth -= 1;
                         if section_depth == 0 {
                             break;
                         }
+                    } else if own_title_depth == Some(depth) {
+                        own_title_depth = None;
                     }
                 }
                 Ok(Event::Text(t)) => {
@@ -1031,10 +1074,15 @@ impl FictionBookExtractor {
                     budget.account_text(decoded.len())?;
                     let trimmed = decoded.trim();
                     if !trimmed.is_empty() {
-                        if !text.is_empty() {
-                            text.push(' ');
+                        let target = if own_title_depth.is_some() {
+                            &mut title
+                        } else {
+                            &mut text
+                        };
+                        if !target.is_empty() {
+                            target.push(' ');
                         }
-                        text.push_str(trimmed);
+                        target.push_str(trimmed);
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -1043,7 +1091,7 @@ impl FictionBookExtractor {
             }
         }
 
-        Ok(text.trim().to_string())
+        Ok((title.trim().to_string(), text.trim().to_string()))
     }
 }
 
@@ -1114,6 +1162,10 @@ impl InternalDocumentExtractor for FictionBookExtractor {
         if config.output_format == OutputFormat::Markdown {
             doc.pre_rendered_content = Some(crate::rendering::render_markdown(&doc));
             doc.metadata.output_format = Some("markdown".to_string());
+        }
+        if config.runs_ocr_on_embedded_images() && !doc.images.is_empty() {
+            doc.pre_rendered_content = None;
+            doc.metadata.output_format = None;
         }
 
         Ok(doc)
@@ -1545,6 +1597,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn should_not_cache_markdown_before_binary_image_ocr_runs() {
+        let png_b64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwADhQGAWjR9awAAAABJRU5ErkJggg==";
+        let fb2 = format!(
+            r##"<FictionBook><body><section><p>Stock list</p><image l:href="#label.png"/></section></body><binary id="label.png" content-type="image/png">{png_b64}</binary></FictionBook>"##
+        );
+        let config = ExtractionConfig {
+            output_format: OutputFormat::Markdown,
+            ocr: Some(crate::core::config::OcrConfig::default()),
+            ..Default::default()
+        };
+
+        let doc = FictionBookExtractor::new()
+            .extract_content(fb2.as_bytes(), "application/x-fictionbook+xml", &config)
+            .await
+            .expect("FictionBook extraction must succeed");
+
+        assert!(doc.pre_rendered_content.is_none());
+        assert_eq!(doc.images.len(), 1);
+    }
+
     /// A FictionBook declaring `windows-1251` must still extract its Cyrillic text.
     ///
     /// FB2 is predominantly a Russian format and windows-1251 is its most common
@@ -1594,6 +1668,28 @@ mod tests {
             doc.metadata.title.as_deref(),
             Some("Проверка"),
             "title must be decoded from windows-1251"
+        );
+    }
+
+    /// A security-limit breach inside a paragraph must fail the extraction, not be dropped.
+    #[tokio::test]
+    async fn should_reject_a_fictionbook_paragraph_exceeding_security_limits() {
+        let fb2 = "<FictionBook><body><section><p>this paragraph text is longer than the entity limit</p></section></body></FictionBook>";
+        let config = ExtractionConfig {
+            security_limits: Some(crate::extractors::security::SecurityLimits {
+                max_entity_length: 8,
+                ..crate::extractors::security::SecurityLimits::default()
+            }),
+            ..Default::default()
+        };
+
+        let result = FictionBookExtractor::new()
+            .extract_content(fb2.as_bytes(), "application/x-fictionbook+xml", &config)
+            .await;
+
+        assert!(
+            result.is_err(),
+            "an over-limit paragraph must surface the security error"
         );
     }
 }

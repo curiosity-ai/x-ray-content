@@ -3,6 +3,7 @@
 //! Implements the DocumentExtractor and Plugin traits for Djot markup files.
 
 use super::super::annotation_utils::adjust_annotations_for_trim;
+use super::super::markdown_utils::{FootnoteRefHolder, PendingFootnoteRefs};
 use crate::Result;
 use crate::core::config::ExtractionConfig;
 use crate::plugins::{InternalDocumentExtractor, Plugin};
@@ -13,6 +14,8 @@ use crate::types::internal_builder::InternalDocumentBuilder;
 use crate::types::uri::{ExtractedUri, classify_uri};
 use async_trait::async_trait;
 use jotdown::{Container, Event, Parser};
+
+const DJOT_WARNING_SOURCE: &str = "djot";
 #[cfg_attr(alef, alef(skip))]
 /// Djot markup extractor with metadata and table support.
 ///
@@ -74,6 +77,8 @@ impl DjotExtractor {
         let mut table_row: Vec<String> = Vec::new();
         let mut table_cell = String::new();
         let mut in_table_cell = false;
+        let mut table_caption = String::new();
+        let mut in_table_caption = false;
         let mut in_description_term = false;
         let mut description_term_text = String::new();
         let mut in_description_details = false;
@@ -83,10 +88,22 @@ impl DjotExtractor {
         // pattern: an image followed immediately (no blank line) by text.
         let mut figure_image_index: Option<u32> = None;
         let mut figure_disqualified = false;
+        let mut pending_footnote_refs = PendingFootnoteRefs::default();
 
         let mut annotation_starts: Vec<(u8, u32, Option<String>)> = Vec::new();
 
         for event in events {
+            let typographic;
+            let event = match typographic_text(event) {
+                Some(text) => {
+                    typographic = Event::Str(text);
+                    &typographic
+                }
+                None => event,
+            };
+            if in_footnote {
+                separate_footnote_block(event, &mut footnote_text);
+            }
             match event {
                 Event::Start(Container::Heading { level, .. }, _) => {
                     heading_text.clear();
@@ -106,8 +123,16 @@ impl DjotExtractor {
                             b.set_annotations(idx, annotations);
                         }
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::Heading);
                     heading_text.clear();
                     heading_annotations.clear();
+                }
+                // A list item's paragraphs share its text: a space keeps the last word of one
+                // from running into the first word of the next, as in the Markdown extractor. ~keep
+                Event::Start(Container::Paragraph, _) if in_list_item > 0 => {
+                    if !list_item_text.is_empty() && !list_item_text.ends_with(char::is_whitespace) {
+                        list_item_text.push(' ');
+                    }
                 }
                 Event::Start(Container::Paragraph, _)
                     if !in_heading && in_list_item == 0 && !in_description_term && !in_description_details =>
@@ -139,6 +164,7 @@ impl DjotExtractor {
                                 );
                             }
                         }
+                        pending_footnote_refs.flush(&mut b, FootnoteRefHolder::Paragraph);
                         paragraph_text.clear();
                         paragraph_annotations.clear();
                         figure_image_index = None;
@@ -374,6 +400,7 @@ impl DjotExtractor {
                     if !text.is_empty() {
                         b.push_definition_term(&text, None);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::DefinitionTerm);
                     description_term_text.clear();
                 }
                 Event::Start(Container::DescriptionDetails, _) => {
@@ -386,6 +413,7 @@ impl DjotExtractor {
                     if !text.is_empty() {
                         b.push_definition_description(&text, None);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::DefinitionDescription);
                     description_details_text.clear();
                 }
                 Event::Start(Container::List { kind, .. }, _) => {
@@ -411,6 +439,7 @@ impl DjotExtractor {
                             );
                             b.push_list_item(&text, ordered, annotations, None, None);
                         }
+                        pending_footnote_refs.flush(&mut b, FootnoteRefHolder::ListItem(in_list_item));
                         list_item_text.clear();
                         list_item_annotations.clear();
                         annotation_starts.clear();
@@ -429,6 +458,7 @@ impl DjotExtractor {
                     in_list_item += 1;
                 }
                 Event::End(Container::ListItem | Container::TaskListItem { .. }) => {
+                    let item_depth = in_list_item;
                     in_list_item = in_list_item.saturating_sub(1);
                     let text = list_item_text.trim().to_string();
                     if let Some(ordered) = list_stack.last().copied()
@@ -441,6 +471,7 @@ impl DjotExtractor {
                         );
                         b.push_list_item(&text, ordered, annotations, None, None);
                     }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::ListItem(item_depth));
                     list_item_text.clear();
                     list_item_annotations.clear();
                 }
@@ -503,6 +534,7 @@ impl DjotExtractor {
                         attributes: None,
                         anchor: None,
                         ocr_geometry: None,
+                        ocr_source_spans: Vec::new(),
                         ocr_confidence: None,
                         ocr_rotation: None,
                     });
@@ -543,10 +575,42 @@ impl DjotExtractor {
                     footnote_label.clear();
                 }
                 Event::FootnoteReference(name) => {
-                    b.push_footnote_ref(name, name, None);
+                    // The holder is the block whose buffer takes the text around the
+                    // reference, in the same order as the `Event::Str` arm.
+                    let holder = if in_table_caption {
+                        Some(FootnoteRefHolder::TableCaption)
+                    } else if in_table_cell {
+                        Some(FootnoteRefHolder::Table)
+                    } else if in_footnote {
+                        None
+                    } else if in_heading {
+                        Some(FootnoteRefHolder::Heading)
+                    } else if in_list_item > 0 {
+                        Some(FootnoteRefHolder::ListItem(in_list_item))
+                    } else if in_description_term {
+                        Some(FootnoteRefHolder::DefinitionTerm)
+                    } else if in_description_details {
+                        Some(FootnoteRefHolder::DefinitionDescription)
+                    } else if in_paragraph {
+                        Some(FootnoteRefHolder::Paragraph)
+                    } else {
+                        None
+                    };
+                    match holder {
+                        Some(holder) => pending_footnote_refs.hold(holder, name),
+                        None => {
+                            b.push_footnote_ref(name, name, None);
+                        }
+                    }
                 }
-                Event::Start(Container::Table, _) => {
-                    table_rows.clear();
+                Event::Start(Container::Caption, _) => {
+                    in_table_caption = true;
+                }
+                Event::End(Container::Caption) => {
+                    in_table_caption = false;
+                    if in_footnote {
+                        footnote_text.push_str(std::mem::take(&mut table_caption).trim());
+                    }
                 }
                 Event::Start(Container::TableRow { .. }, _) => {
                     table_row.clear();
@@ -563,10 +627,33 @@ impl DjotExtractor {
                     table_rows.push(std::mem::take(&mut table_row));
                 }
                 Event::End(Container::Table) if !table_rows.is_empty() => {
-                    b.push_table_from_cells(&std::mem::take(&mut table_rows), None, None);
+                    let table_idx = b.push_table_from_cells(&std::mem::take(&mut table_rows), None, None);
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::Table);
+                    let caption = std::mem::take(&mut table_caption);
+                    if !caption.trim().is_empty() {
+                        let caption_idx = b.push_paragraph(caption.trim(), vec![], None, None);
+                        b.push_relationship(
+                            caption_idx,
+                            RelationshipTarget::Index(table_idx),
+                            RelationshipKind::Caption,
+                        );
+                    }
+                    pending_footnote_refs.flush(&mut b, FootnoteRefHolder::TableCaption);
+                }
+                Event::End(Container::Table) => {
+                    // A table without rows, such as a lone `|---|` line, is not pushed. Its caption
+                    // and the references in that caption are dropped, so the next table takes neither. ~keep
+                    table_caption.clear();
+                    pending_footnote_refs.discard(FootnoteRefHolder::TableCaption);
                 }
                 Event::Str(s) => {
-                    if in_table_cell {
+                    // An image in a caption or cell keeps its alt text there and in its metadata. ~keep
+                    if in_image && (in_table_caption || in_table_cell) {
+                        image_alt.push_str(s);
+                    }
+                    if in_table_caption {
+                        table_caption.push_str(s);
+                    } else if in_table_cell {
                         table_cell.push_str(s);
                     } else if in_image {
                         image_alt.push_str(s);
@@ -593,6 +680,15 @@ impl DjotExtractor {
                 Event::Softbreak => {
                     if in_code_block {
                         code_text.push('\n');
+                    } else if in_table_caption {
+                        table_caption.push(' ');
+                        if in_image {
+                            image_alt.push(' ');
+                        }
+                    } else if in_image {
+                        image_alt.push(' ');
+                    } else if in_footnote {
+                        footnote_text.push(' ');
                     } else if in_heading {
                         heading_text.push(' ');
                     } else if in_list_item > 0 {
@@ -608,6 +704,23 @@ impl DjotExtractor {
                 Event::Hardbreak => {
                     if in_code_block {
                         code_text.push('\n');
+                    } else if in_table_caption {
+                        table_caption.push('\n');
+                        if in_image {
+                            image_alt.push('\n');
+                        }
+                    } else if in_image {
+                        image_alt.push('\n');
+                    } else if in_footnote {
+                        footnote_text.push('\n');
+                    } else if in_heading {
+                        heading_text.push('\n');
+                    } else if in_list_item > 0 {
+                        list_item_text.push('\n');
+                    } else if in_description_term {
+                        description_term_text.push('\n');
+                    } else if in_description_details {
+                        description_details_text.push('\n');
                     } else if in_paragraph {
                         paragraph_text.push('\n');
                     }
@@ -615,9 +728,54 @@ impl DjotExtractor {
                 _ => {}
             }
         }
+        pending_footnote_refs.flush_all(&mut b);
 
         b.build()
     }
+}
+
+/// The characters jotdown's own HTML renderer writes for the events that stand for one: smart
+/// quotes, dashes, the ellipsis, a non-breaking space and a `:symbol:`. jotdown reports them as
+/// events of their own, between the `Str` events around them, so the text needs them to keep an
+/// apostrophe, a quote or a dash (`Here's`, not `Heres`). ~keep
+fn typographic_text<'s>(event: &Event<'s>) -> Option<std::borrow::Cow<'s, str>> {
+    Some(match event {
+        Event::LeftSingleQuote => "\u{2018}".into(),
+        Event::RightSingleQuote => "\u{2019}".into(),
+        Event::LeftDoubleQuote => "\u{201C}".into(),
+        Event::RightDoubleQuote => "\u{201D}".into(),
+        Event::Ellipsis => "\u{2026}".into(),
+        Event::EnDash => "\u{2013}".into(),
+        Event::EmDash => "\u{2014}".into(),
+        Event::NonBreakingSpace => "\u{A0}".into(),
+        Event::Symbol(symbol) => format!(":{symbol}:").into(),
+        _ => return None,
+    })
+}
+
+fn separate_footnote_block(event: &Event<'_>, text: &mut String) {
+    let Event::Start(container, _) = event else {
+        return;
+    };
+    if text.is_empty()
+        || !matches!(
+            container,
+            Container::Paragraph
+                | Container::Heading { .. }
+                | Container::ListItem
+                | Container::TaskListItem { .. }
+                | Container::DescriptionTerm
+                | Container::DescriptionDetails
+                | Container::Caption
+        )
+        || text.ends_with("\n\n")
+    {
+        return;
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push('\n');
 }
 
 impl Default for DjotExtractor {
@@ -672,7 +830,9 @@ impl InternalDocumentExtractor for DjotExtractor {
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
         let _ = config;
-        let text = String::from_utf8_lossy(content).into_owned();
+        let decoded = crate::utils::decode_markup_source(content);
+        let decoded_lossily = decoded.replaced_characters;
+        let text = decoded.text;
 
         let (yaml, remaining_content, frontmatter_warning) =
             crate::extractors::frontmatter_utils::extract_frontmatter_with_warning(&text);
@@ -696,6 +856,13 @@ impl InternalDocumentExtractor for DjotExtractor {
         doc.mime_type = mime_type.to_string();
         doc.metadata = metadata;
         doc.processing_warnings.extend(frontmatter_warning);
+        if decoded_lossily {
+            crate::core::diagnostics::push_lossy_decode_warning(
+                &mut doc.processing_warnings,
+                DJOT_WARNING_SOURCE,
+                "Djot source",
+            );
+        }
 
         Ok(doc)
     }
@@ -719,299 +886,4 @@ impl InternalDocumentExtractor for DjotExtractor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_djot_extractor_creation() {
-        let extractor = DjotExtractor::new();
-        assert_eq!(extractor.name(), "djot-extractor");
-    }
-
-    #[test]
-    fn test_can_extract_djot_mime_types() {
-        let extractor = DjotExtractor::new();
-        let mime_types = extractor.supported_mime_types();
-
-        assert!(mime_types.contains(&"text/djot"));
-        assert!(mime_types.contains(&"text/x-djot"));
-    }
-
-    #[test]
-    fn test_plugin_interface() {
-        let extractor = DjotExtractor::new();
-        assert_eq!(extractor.author(), "Xberg Team");
-        assert!(!extractor.version().is_empty());
-        assert!(!extractor.description().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_extract_simple_djot() {
-        let content =
-            b"# Header\n\nThis is a paragraph with *bold* and _italic_ text.\n\n## Subheading\n\nMore content here.";
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let result = extractor.extract_content(content, "text/djot", &config).await;
-        assert!(result.is_ok());
-
-        let result = result.unwrap();
-        let result =
-            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
-        assert!(result.content.contains("Header"));
-        assert!(result.content.contains("This is a paragraph"));
-        assert!(result.content.contains("bold"));
-        assert!(result.content.contains("italic"));
-    }
-
-    /// Regression test for the bug where extracted tables never reached rendered output:
-    /// `extract_content` used to extract tables via a separate `extract_tables_from_events`
-    /// pass and re-push them with the raw, element-less `InternalDocument::push_table`, which
-    /// only records the table data without creating a matching `ElementKind::Table` element.
-    /// Since every renderer walks `doc.elements`, the table content was silently dropped. Tables
-    /// are now parsed in place inside `build_internal_document`, preserving both their document
-    /// position and producing a proper element.
-    #[tokio::test]
-    async fn test_djot_tables_render_in_output() {
-        let content = b"Intro paragraph.\n\n| Name | Age |\n|------|-----|\n| Alice | 30 |\n\nOutro paragraph.";
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let doc = extractor
-            .extract_content(content, "text/djot", &config)
-            .await
-            .expect("extraction should succeed");
-
-        assert_eq!(doc.tables.len(), 1);
-        assert_eq!(doc.tables[0].cells[0], vec!["Name", "Age"]);
-        assert_eq!(doc.tables[0].cells[1], vec!["Alice", "30"]);
-
-        let table_element_count = doc
-            .elements
-            .iter()
-            .filter(|e| matches!(e.kind, crate::types::internal::ElementKind::Table { .. }))
-            .count();
-        assert_eq!(
-            table_element_count, 1,
-            "expected exactly one Table element in {:?}",
-            doc.elements
-        );
-
-        let result =
-            crate::extraction::derive::derive_extraction_result(doc, true, crate::core::config::OutputFormat::Markdown);
-        assert!(
-            result.content.contains("Alice") && result.content.contains("30"),
-            "table content missing from rendered output: {}",
-            result.content
-        );
-        let intro_pos = result.content.find("Intro paragraph").expect("intro present");
-        let table_pos = result.content.find("Alice").expect("table content present");
-        let outro_pos = result.content.find("Outro paragraph").expect("outro present");
-        assert!(
-            intro_pos < table_pos && table_pos < outro_pos,
-            "table should be positioned in document flow: {}",
-            result.content
-        );
-    }
-
-    #[tokio::test]
-    async fn test_trimmed_paragraph_with_emoji_djot() {
-        let djot = "  *bold* \u{1F389} text  ".as_bytes();
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(djot, "text/djot", &config)
-            .await
-            .expect("Should handle emoji in trimmed djot paragraph");
-        let result =
-            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
-
-        assert!(result.content.contains("bold"), "Bold text preserved");
-        assert!(result.content.contains("\u{1F389}"), "Emoji preserved after trim");
-    }
-
-    #[tokio::test]
-    async fn test_cjk_paragraph_with_formatting_djot() {
-        let djot = "# CJK\n\nこれは*太字*テスト".as_bytes();
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(djot, "text/djot", &config)
-            .await
-            .expect("Should handle CJK with bold formatting");
-        let result =
-            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
-
-        assert!(result.content.contains("太字"), "Bold CJK content present");
-        assert!(result.content.contains("これは"), "Leading CJK preserved");
-    }
-
-    #[tokio::test]
-    async fn test_image_uri_extraction_djot() {
-        let djot = b"![A diagram](https://example.com/diagram.png)\n\nSome text.";
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let doc = extractor
-            .extract_content(djot, "text/djot", &config)
-            .await
-            .expect("image djot should extract");
-
-        let has_image_uri = doc.uris.iter().any(|u| u.url.contains("diagram.png"));
-        assert!(has_image_uri, "image URI should be captured from Djot image node");
-    }
-
-    /// Collect `(text, ordered, depth)` for every `ListItem` element, in document order.
-    fn list_items(doc: &crate::types::internal::InternalDocument) -> Vec<(String, bool, u16)> {
-        use crate::types::internal::ElementKind;
-        doc.elements
-            .iter()
-            .filter_map(|e| match e.kind {
-                ElementKind::ListItem { ordered } => Some((e.text.clone(), ordered, e.depth)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Regression test for GH#1459 (Djot's own copy of the same bug): a nested list used
-    /// to silently lose every ancestor item's text. Only the deepest item ("L3") survived
-    /// because `Start(Container::ListItem)` unconditionally clears `list_item_text` with
-    /// no flush of the enclosing item's buffer at `Start(Container::List)`.
-    ///
-    /// Against the unfixed code this assertion fails: `list_items(&doc).len()` is `1`
-    /// (only `[("L3", false, 3)]`) instead of the expected 3 levels.
-    #[tokio::test]
-    async fn test_nested_list_preserves_all_ancestor_text_djot() {
-        // Djot requires a blank line between a list item's own content and a nested
-        // sublist marker (unlike CommonMark, where it's optional) — see jotdown's
-        // `parse_list_nest` test fixture, which this mirrors.
-        let djot = b"- L1\n\n  - L2\n\n    - L3\n";
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let doc = extractor
-            .extract_content(djot, "text/djot", &config)
-            .await
-            .expect("nested djot list should extract");
-
-        let items = list_items(&doc);
-        assert_eq!(
-            items,
-            vec![
-                ("L1".to_string(), false, 1),
-                ("L2".to_string(), false, 2),
-                ("L3".to_string(), false, 3),
-            ],
-            "all three nesting levels must survive with increasing depth, got {items:?}"
-        );
-    }
-
-    /// Regression test for GH#1459 (Djot): the parent item's text can arrive across
-    /// multiple jotdown events (a `Strong` span plus a soft-break-joined continuation
-    /// line) before the sublist starts. The flush at `Start(Container::List)` must carry
-    /// the whole accumulated buffer and its annotations, not just the most recent `Str`
-    /// event.
-    ///
-    /// Against the unfixed code this assertion fails: `list_items(&doc)` contains only
-    /// `[("Child", false, 2)]` — the parent's text and its bold annotation are discarded
-    /// entirely when `Start(Container::ListItem)` for "Child" clears `list_item_text`.
-    #[tokio::test]
-    async fn test_nested_list_flushes_full_multi_event_parent_buffer_djot() {
-        use crate::types::document_structure::AnnotationKind;
-
-        // No lazy soft-break continuation line here (unlike the Markdown counterpart of
-        // this test): jotdown's list-item paragraph continuation indentation rules are
-        // not the same as CommonMark's, so this sticks to the single-line item content
-        // that jotdown's own test fixtures use. The `Strong` span alone is enough to
-        // prove the flush carries multiple events, not just the last `Str`.
-        let djot = b"- Parent *bold* line\n\n  - Child\n";
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let doc = extractor
-            .extract_content(djot, "text/djot", &config)
-            .await
-            .expect("nested djot list with formatting should extract");
-
-        let items = list_items(&doc);
-        assert_eq!(
-            items,
-            vec![
-                ("Parent bold line".to_string(), false, 1),
-                ("Child".to_string(), false, 2),
-            ],
-            "the parent's multi-event text (leading Str + Strong span + trailing Str) must \
-             be flushed whole before descending into the sublist, got {items:?}"
-        );
-
-        let parent = doc
-            .elements
-            .iter()
-            .find(|e| e.text == "Parent bold line")
-            .expect("flushed parent item must be present");
-        assert_eq!(
-            parent.annotations.len(),
-            1,
-            "the bold annotation on \"bold\" must survive the flush, got {:?}",
-            parent.annotations
-        );
-        let annotation = &parent.annotations[0];
-        assert_eq!(annotation.kind, AnnotationKind::Bold);
-        assert_eq!(
-            &parent.text[annotation.start as usize..annotation.end as usize],
-            "bold",
-            "annotation byte range must still point at \"bold\" after the flush"
-        );
-    }
-
-    /// Regression test for GH#1459 (Djot): trailing text after a sublist used to be
-    /// emitted as a bare `Paragraph` element instead of staying list-item content,
-    /// because `End(Container::ListItem)` for the inner item set the old boolean
-    /// `in_list_item` back to `false` while the outer item was still open, so the outer
-    /// item's trailing text hit the `Paragraph` start guard.
-    ///
-    /// Against the unfixed code this assertion fails: `list_items(&doc)` contains only
-    /// `[("Child", false, 2)]` (the parent's own text is *also* lost, per the flush
-    /// defect above), and a `Paragraph` element with text `"Trailing"` exists in
-    /// `doc.elements` where none should.
-    #[tokio::test]
-    async fn test_trailing_text_after_sublist_stays_list_item_djot() {
-        use crate::types::internal::ElementKind;
-
-        // Blank line before the nested marker (djot requirement, see the earlier test's
-        // comment); "Trailing" is indented to the OUTER item's content column (2), which
-        // is less than the nested item's (4), so it closes the sublist and continues the
-        // outer item rather than the inner one.
-        let djot = b"- Parent\n\n  - Child\n\n  Trailing\n";
-        let extractor = DjotExtractor::new();
-        let config = ExtractionConfig::default();
-
-        let doc = extractor
-            .extract_content(djot, "text/djot", &config)
-            .await
-            .expect("djot list with trailing text should extract");
-
-        let items = list_items(&doc);
-        assert_eq!(
-            items,
-            vec![
-                ("Parent".to_string(), false, 1),
-                ("Child".to_string(), false, 2),
-                ("Trailing".to_string(), false, 1),
-            ],
-            "trailing text after the sublist must become a sibling list item at the \
-             parent's depth, got {items:?}"
-        );
-
-        let stray_paragraph = doc
-            .elements
-            .iter()
-            .any(|e| matches!(e.kind, ElementKind::Paragraph) && e.text == "Trailing");
-        assert!(
-            !stray_paragraph,
-            "trailing list-item text must not be emitted as a bare Paragraph element"
-        );
-    }
-}
+mod tests;

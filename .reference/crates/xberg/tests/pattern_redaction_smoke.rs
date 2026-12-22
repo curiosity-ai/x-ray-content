@@ -214,6 +214,58 @@ fn redacts_user_supplied_literal_term_case_insensitive() {
     );
 }
 
+#[tokio::test]
+async fn large_literal_sets_keep_overlap_priority_and_unicode_matches_in_metadata() {
+    use xberg::core::config::redaction::{RedactionPattern, RedactionTerm};
+
+    let mut terms = vec![
+        RedactionTerm::labeled("earlier", "xabc"),
+        RedactionTerm::labeled("later", "abcde"),
+        RedactionTerm::labeled("code", "kilo"),
+        RedactionTerm::labeled("language", "c++"),
+    ];
+    terms.extend((0..16).map(|index| RedactionTerm::literal(format!("Project-{index:04}"))));
+    let config = RedactionConfig {
+        categories: [PiiCategory::Custom("requested".into())].into_iter().collect(),
+        custom_terms: terms,
+        custom_patterns: vec![RedactionPattern::labeled("pattern", "kilo")],
+        ..Default::default()
+    };
+    let mut doc = ExtractedDocument::default();
+    doc.content = "xabcde KILO C++".into();
+    doc.metadata.title = Some("Kilo".into());
+
+    let mut regex_control = doc.clone();
+    let mut regex_config = config.clone();
+    regex_config.custom_terms.push(RedactionTerm::literal("çontrol-only"));
+    xberg::text::redaction::redact(&mut regex_control, &regex_config)
+        .await
+        .expect("Unicode term keeps the regex path");
+    xberg::text::redaction::redact(&mut doc, &config)
+        .await
+        .expect("literal redaction");
+    assert_eq!(doc.content, "[REDACTED]de [REDACTED] [REDACTED]");
+    assert_eq!(doc.metadata.title.as_deref(), Some("[REDACTED]"));
+    assert_eq!(doc.content, regex_control.content);
+    assert_eq!(doc.metadata.title, regex_control.metadata.title);
+    assert_eq!(doc.redaction_report, regex_control.redaction_report);
+    let report = doc.redaction_report.expect("redaction report");
+    let spans = report
+        .findings
+        .iter()
+        .map(|finding| (finding.start, finding.end, finding.category.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        [
+            (0, 4, PiiCategory::Custom("earlier".into())),
+            (7, 11, PiiCategory::Custom("code".into())),
+            (12, 15, PiiCategory::Custom("language".into())),
+            (0, 6, PiiCategory::Custom("code".into())),
+        ],
+    );
+}
+
 #[test]
 fn case_sensitive_literal_term_only_matches_exact() {
     use xberg::core::config::redaction::RedactionTerm;
@@ -267,4 +319,61 @@ fn invalid_user_regex_pattern_is_rejected_at_validation() {
         ..RedactionConfig::default()
     };
     assert!(bad.validate().is_err(), "invalid regex must fail validation");
+}
+
+#[test]
+fn redacts_german_tax_ids_with_country_and_identifier_in_the_report() {
+    let redaction = RedactionConfig {
+        strategy: RedactionStrategy::TokenReplace,
+        categories: std::iter::once(PiiCategory::TaxId).collect(),
+        countries: vec!["de".to_string()],
+        ..RedactionConfig::default()
+    };
+    redaction.validate().expect("DE has national identifier detectors");
+    // The bare tax ID on the last line is valid but more than 48 bytes from any keyword. ~keep
+    let result = run_with_config(
+        "Steuer-ID: 65938214002 und 27 253 248 901.\nBestellungen dieser Woche wurden heute verschickt.\n65938214002",
+        redaction,
+    );
+    assert_eq!(
+        result.content,
+        "Steuer-ID: [TAX_ID_1] und [TAX_ID_2].\nBestellungen dieser Woche wurden heute verschickt.\n65938214002"
+    );
+    let report = result.redaction_report.expect("report");
+    let findings = report
+        .findings
+        .iter()
+        .map(|f| {
+            (
+                f.start,
+                f.end,
+                f.category.clone(),
+                f.country.as_deref(),
+                f.identifier.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        findings,
+        vec![
+            (11, 22, PiiCategory::TaxId, Some("DE"), Some("de.tax_id")),
+            (27, 41, PiiCategory::TaxId, Some("DE"), Some("de.tax_id")),
+        ]
+    );
+}
+
+#[test]
+fn country_without_detectors_fails_validation_and_lists_supported_codes() {
+    let redaction = RedactionConfig {
+        strategy: RedactionStrategy::Mask,
+        categories: std::iter::once(PiiCategory::TaxId).collect(),
+        countries: vec!["IS".to_string()],
+        ..RedactionConfig::default()
+    };
+    let err = redaction.validate().expect_err("IS has no detectors yet");
+    assert!(
+        err.to_string()
+            .contains("`IS` has no country-specific detectors; supported: AR, AT, AU, BE, BG, BR, CA, CH, CL, CN, CO, CY, CZ, DE, DK, EE, ES, FI, FR, GB, GR, HK, HR, HU, IE, IL, IN, IT, JP, KR, LT, LU, LV, MT, MX, NL, NO, NZ, PL, PT, RO, RU, SE, SG, SI, SK, TR, TW, US, ZA"),
+        "{err}"
+    );
 }

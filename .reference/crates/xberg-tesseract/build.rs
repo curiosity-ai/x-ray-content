@@ -2,8 +2,23 @@
 //! enabled, downloads and builds vendored Leptonica and Tesseract via CMake, resolving
 //! a per-platform cache directory for the compiled artifacts.
 
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "build scripts report to cargo on stdout and stderr"
+)]
 #![allow(clippy::uninlined_format_args)]
+#![allow(
+    unsafe_code,
+    reason = "the build script clears MACOSX_DEPLOYMENT_TARGET before invoking CMake"
+)]
 
+#[cfg(any(
+    feature = "build-tesseract-wasm",
+    all(feature = "build-tesseract", not(feature = "dynamic-linking"))
+))]
+#[path = "build_support/output.rs"]
+mod output;
 #[cfg(any(
     feature = "build-tesseract-wasm",
     all(feature = "build-tesseract", not(feature = "dynamic-linking"))
@@ -17,11 +32,22 @@ mod source_archive;
 #[path = "build_support/source_cache.rs"]
 mod source_cache;
 
+// `dynamic-linking` compiles out the vendored download and build path, the only user of these
+// build dependencies, while `build-tesseract` still enables them. ~keep
+#[cfg(all(feature = "dynamic-linking", not(feature = "build-tesseract-wasm")))]
+use {reqwest as _, sha2 as _, tempfile as _, zip as _};
+
+// A workspace build unifies `build-tesseract-wasm` with `dynamic-linking`, which compiles out the
+// system shim, the only user of these build dependencies. ~keep
+#[cfg(all(feature = "dynamic-linking", feature = "build-tesseract-wasm"))]
+use {pkg_config as _, vcpkg as _};
+
 #[cfg(any(
     feature = "build-tesseract-wasm",
     all(feature = "build-tesseract", not(feature = "dynamic-linking"))
 ))]
 mod build_tesseract {
+    use crate::output;
     use crate::source_archive::{ArchiveLimits, extract_source_archive};
     use crate::source_cache::{
         PreparedSourceTree, SourceArtifact, canonicalize_trusted_build_root, cmake_source_path, copy_verified_artifact,
@@ -40,11 +66,11 @@ mod build_tesseract {
     const LEPTONICA_ARCHIVE_SIZE: u64 = 14_348_280;
     const LEPTONICA_ARCHIVE_ROOT: &str = "leptonica-13275a278eb55b5746e33f95fbf5a2c8f604b3ab";
     const LEPTONICA_LICENSE_FILE: &str = "leptonica-license.txt";
-    const TESSERACT_VERSION: &str = "5.5.3";
-    const TESSERACT_REVISION: &str = "db0ec62f81b0737fbbe184d8fea40af5738f8eef";
-    const TESSERACT_SHA256: &str = "d2470cc33ee34deeae6fc47809d0b33a3623a4343d92ff317ac3b9903c507bad";
-    const TESSERACT_ARCHIVE_SIZE: u64 = 2_533_335;
-    const TESSERACT_ARCHIVE_ROOT: &str = "tesseract-db0ec62f81b0737fbbe184d8fea40af5738f8eef";
+    const TESSERACT_VERSION: &str = "5.5.5";
+    const TESSERACT_REVISION: &str = "4292f6890aa86ef64eba32090358f40f69dd6d28";
+    const TESSERACT_SHA256: &str = "d590ac276138238eb80e4d5833f65cb057cb90d02088d78a05027190a5318e41";
+    const TESSERACT_ARCHIVE_SIZE: u64 = 2_752_925;
+    const TESSERACT_ARCHIVE_ROOT: &str = "tesseract-4292f6890aa86ef64eba32090358f40f69dd6d28";
     const TESSERACT_LICENSE_FILE: &str = "LICENSE";
     const TESSDATA_FAST_REVISION: &str = "87416418657359cb625c412a48b6e1d6d41c29bd";
     const ENG_TRAINEDDATA_SHA256: &str = "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2";
@@ -492,10 +518,10 @@ mod build_tesseract {
     fn find_wasi_pthread_toolchain(wasi_sdk_dir: &Path) -> PathBuf {
         let candidate = wasi_sdk_dir.join("share/cmake/wasi-sdk-pthread.cmake");
         if candidate.exists() {
-            println!(
-                "cargo:warning=Found WASI SDK pthread toolchain: {}",
+            output::status(format_args!(
+                "Found WASI SDK pthread toolchain: {}",
                 candidate.display()
-            );
+            ));
             return candidate;
         }
         panic!(
@@ -522,10 +548,10 @@ mod build_tesseract {
         let target = target_triple();
 
         if is_wasm_target(&target) {
-            println!(
-                "cargo:warning=Detected WASM target: {}, routing to build_wasm()",
+            output::status(format_args!(
+                "Detected WASM target: {}, routing to build_wasm()",
                 target
-            );
+            ));
             return build_wasm();
         }
 
@@ -743,6 +769,8 @@ mod build_tesseract {
             );
 
             std::fs::write(&cmakelists_path, cmakelists).expect("Failed to write CMakeLists.txt");
+            skip_legacy_tables_in_lstm_only_init(&tesseract_dir);
+            drop_dropout_exception(&tesseract_dir);
 
             let mut tesseract_config = Config::new(
                 cmake_source_path(&tesseract_dir)
@@ -762,6 +790,11 @@ mod build_tesseract {
             if env::var("CI").is_err() && env::var("RUSTC_WRAPPER").unwrap_or_default() == "sccache" {
                 tesseract_config.env("CC", "sccache cc").env("CXX", "sccache c++");
             }
+            let tesseract_cxx_flags = if mingw_target {
+                format!("{cmake_cxx_flags} -D_USE_MATH_DEFINES")
+            } else {
+                cmake_cxx_flags.clone()
+            };
             tesseract_config
                 .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
                 .define("CMAKE_BUILD_TYPE", "Release")
@@ -803,7 +836,7 @@ mod build_tesseract {
                 .define("LEPT_TIFF_RESULT", "FALSE")
                 .define("INSTALL_CONFIGS", "ON")
                 .define("USE_SYSTEM_ICU", "ON")
-                .define("CMAKE_CXX_FLAGS", &cmake_cxx_flags)
+                .define("CMAKE_CXX_FLAGS", &tesseract_cxx_flags)
                 .define("CMAKE_C_FLAGS", &cmake_c_flags);
 
             if is_zigbuild() {
@@ -847,16 +880,8 @@ mod build_tesseract {
         #[cfg(not(feature = "dynamic-linking"))]
         let link_type = "static";
 
-        println!("cargo:rustc-link-lib={}={}", link_type, tesseract_link_name);
-        println!(
-            "cargo:warning=Linking with tesseract ({} linking): {}",
-            link_type, tesseract_link_name
-        );
-        println!("cargo:rustc-link-lib={}={}", link_type, leptonica_link_name);
-        println!(
-            "cargo:warning=Linking with leptonica ({} linking): {}",
-            link_type, leptonica_link_name
-        );
+        output::link_library("tesseract", link_type, &tesseract_link_name);
+        output::link_library("leptonica", link_type, &leptonica_link_name);
 
         set_os_specific_link_flags();
 
@@ -1251,6 +1276,63 @@ mod build_tesseract {
         }
     }
 
+    /// Marker the patched `tessedit.cpp` carries, so a re-run over an already patched tree is a no-op.
+    const LSTM_ONLY_INIT_MARKER: &str = "xberg: LSTM-only engines skip the legacy tables";
+
+    /// Make an LSTM-only engine skip the legacy engine's unichar ambiguity tables and params model.
+    ///
+    /// `init_tesseract_lang_data` loads them whenever the legacy engine is compiled in, also for
+    /// `OEM_LSTM_ONLY`. Only the legacy recognizer reads them: `Dict::NoDangerousAmbig` (from
+    /// `LanguageModel::UpdateBestChoice`, the segmentation search), `Classify::AmbigsForAdaption`
+    /// (adaptive learning) and `applybox.cpp` (training), none of which `classify_word_pass1`
+    /// reaches for `OEM_LSTM_ONLY`. The LSTM recognizer has its own `Dict` and unicharset. The
+    /// universal ambigs also add their n-grams to the engine's unicharset, which sizes the adapted
+    /// templates `program_editup` allocates: 25 MB and 15 MB of each engine's 49 MB. A build with
+    /// `DISABLED_LEGACY_ENGINE` skips the same block, so LSTM output is unchanged. ~keep
+    fn skip_legacy_tables_in_lstm_only_init(tesseract_dir: &Path) {
+        let path = tesseract_dir.join("src/ccmain/tessedit.cpp");
+        let source = fs::read_to_string(&path).expect("Failed to read tessedit.cpp");
+        if source.contains(LSTM_ONLY_INIT_MARKER) {
+            return;
+        }
+        let anchor =
+            "#ifndef DISABLED_LEGACY_ENGINE\n\n  // Setup initial unichar ambigs table and read universal ambigs.\n";
+        assert_eq!(
+            source.matches(anchor).count(),
+            1,
+            "tessedit.cpp no longer has the universal ambigs block this build patches"
+        );
+        let patched = source.replace(
+            anchor,
+            &format!(
+                "#ifndef DISABLED_LEGACY_ENGINE\n  // {LSTM_ONLY_INIT_MARKER}.\n  if (tessedit_ocr_engine_mode == OEM_LSTM_ONLY) {{\n    return true;\n  }}\n\n  // Setup initial unichar ambigs table and read universal ambigs.\n"
+            ),
+        );
+        fs::write(&path, patched).expect("Failed to write tessedit.cpp");
+    }
+
+    /// Tesseract 5.5.5 throws from the `Dropout` constructor, which `-fno-exceptions` rejects.
+    /// Every caller passes a valid rate and dimension (deserialization validates before constructing
+    /// the layer), so the throw is unreachable and becomes an abort. Idempotent.
+    fn drop_dropout_exception(tesseract_dir: &Path) {
+        let path = tesseract_dir.join("src/lstm/dropout.cpp");
+        let source = fs::read_to_string(&path).expect("Failed to read dropout.cpp");
+        if !source.contains("throw std::invalid_argument(") {
+            return;
+        }
+        let include = "#include <stdexcept> // for std::invalid_argument";
+        let throw_stmt = "    throw std::invalid_argument(\n        \"Invalid dropout layer. The rate must be in [0, 1), the dimension 0, 1 or 2.\");";
+        assert!(
+            source.matches(include).count() == 1 && source.matches(throw_stmt).count() == 1,
+            "dropout.cpp no longer has the throw this build patches"
+        );
+        let patched = source.replace(include, "#include <cstdlib>   // for std::abort").replace(
+            throw_stmt,
+            "    tprintf(\"Invalid dropout layer. The rate must be in [0, 1), the dimension 0, 1 or 2.\\n\");\n    std::abort();",
+        );
+        fs::write(&path, patched).expect("Failed to write dropout.cpp");
+    }
+
     /// Apply C++ source fixups programmatically when the diff patch fails.
     /// These are the same changes from patches/tesseract.diff applied via string replacement.
     /// All replacements are idempotent (no-op if already applied).
@@ -1506,6 +1588,20 @@ namespace this_thread {
         config.build();
     }
 
+    fn build_wasm_posix_compat(wasi_sdk_dir: &Path) {
+        println!("cargo:rerun-if-changed=src/wasm_compat.c");
+        cc::Build::new()
+            .file("src/wasm_compat.c")
+            .compiler(tool_argument_path(&wasi_sdk_dir.join("bin/clang")))
+            .archiver(tool_argument_path(&wasi_sdk_dir.join("bin/llvm-ar")))
+            .target("wasm32-wasip1")
+            .flag(format!(
+                "--sysroot={}",
+                tool_argument_path(&wasi_sdk_dir.join("share/wasi-sysroot")).display()
+            ))
+            .compile("xberg_wasm_posix_compat");
+    }
+
     fn build_wasm() {
         eprintln!("Building for WASM target with WASI SDK");
 
@@ -1533,6 +1629,8 @@ Installation instructions:
             }
         };
 
+        build_wasm_posix_compat(&wasi_sdk_dir);
+
         let leptonica_dir = get_or_download_source(
             &artifact_cache_dir,
             &third_party_dir,
@@ -1548,6 +1646,7 @@ Installation instructions:
             &tesseract_url(),
         );
         apply_tesseract_wasm_patch(&tesseract_source.path);
+        drop_dropout_exception(&tesseract_source.path);
         apply_wasm_noop_mutex_patch(&tesseract_source.path);
         let tesseract_dir = tesseract_source.path;
 
@@ -1824,10 +1923,7 @@ Installation instructions:
 
             if let Some((lib_path, link_name)) = found_lib_name {
                 if out_path.exists() {
-                    println!(
-                        "cargo:warning=Library already available at expected location: {}",
-                        out_path.display()
-                    );
+                    output::available_library(&out_path);
                 } else if let Err(e) = fs::copy(&lib_path, &out_path) {
                     eprintln!("Failed to copy library to standard location: {}", e);
                 }
@@ -1917,6 +2013,19 @@ fn build_system_shim() {
 }
 
 fn main() {
+    // docs.rs only needs Rust declarations; native downloads and linking are unavailable. ~keep
+    if std::env::var_os("DOCS_RS").is_some() {
+        return;
+    }
+
+    // A release workflow exports `MACOSX_DEPLOYMENT_TARGET` for its macOS legs, and cmake then
+    // configures an iOS target as macOS: the static libraries come out with platform MACOS and
+    // the final iOS link fails. iOS takes `IPHONEOS_DEPLOYMENT_TARGET` instead. ~keep
+    if std::env::var("TARGET").is_ok_and(|target| target.contains("apple-ios")) {
+        // SAFETY: a build script is single-threaded at this point; nothing else reads the env.
+        unsafe { std::env::remove_var("MACOSX_DEPLOYMENT_TARGET") };
+    }
+
     // `dynamic-linking` is an explicit opt out of the vendored build, so it outranks the
     // default `build-tesseract` rather than being ignored beside it. Cargo features are
     // additive and a dependent cannot switch off a dependency's defaults, so precedence here

@@ -15,7 +15,7 @@ use benchmark_harness::provenance::{
 use benchmark_harness::system_load::SystemLoad;
 use benchmark_harness::types::{
     BatchCapability, BatchEntryPoint, BatchTimingScope, BenchmarkResult, ErrorKind, FrameworkCapabilities,
-    IterationResult, OcrStatus, OutputFormat, PdfMetadata, PerformanceMetrics, QualityMetrics,
+    IterationResult, MemoryMethod, OcrStatus, OutputFormat, PdfMetadata, PerformanceMetrics, QualityMetrics,
 };
 use benchmark_harness::{
     aggregate_new_format, load_run_provenance, load_run_results, write_json, write_run_provenance,
@@ -28,6 +28,8 @@ fn sample_metrics() -> PerformanceMetrics {
     PerformanceMetrics {
         baseline_memory_bytes: 12_582_912,
         peak_memory_bytes: 188_743_680,
+        memory_method: MemoryMethod::RusageMaxRss,
+        self_reported_peak_memory_bytes: Some(180_000_000),
         peak_memory_delta_bytes: 176_160_768,
         avg_cpu_percent: 42.1,
         cpu_seconds: 0.31,
@@ -56,6 +58,14 @@ fn successful_result() -> BenchmarkResult {
             f1_score_numeric: 0.85,
             f1_score_layout: Some(0.78),
             reading_order_score: Some(0.61),
+            f1_score_text_excluding_ignorable: None,
+            table_teds: None,
+            table_teds_structure: None,
+            table_count: None,
+            formula_edit_distance_hungarian: None,
+            formula_count: None,
+            cer: None,
+            wer: None,
             quality_score: 0.85,
             missing_tokens: vec![("invoice".to_string(), 2)],
             extra_tokens: vec![("garble".to_string(), 1)],
@@ -63,14 +73,21 @@ fn successful_result() -> BenchmarkResult {
         }),
         iterations: vec![IterationResult {
             iteration: 0,
+            success: Some(true),
+            error_kind: Some(ErrorKind::None),
             duration: Duration::from_millis(125),
             extraction_duration: Some(Duration::from_millis(98)),
+            subprocess_overhead: Some(Duration::from_millis(27)),
             metrics: sample_metrics(),
+            batch_sample_id: Some("batch-sample".to_string()),
+            batch_performance_sample: Some(true),
         }],
         statistics: None,
         cold_start_duration: Some(Duration::from_millis(210)),
         file_extension: "pdf".to_string(),
         framework_capabilities: FrameworkCapabilities {
+            timing_regime: benchmark_harness::types::TimingRegime::ColdProcess,
+            resource_measurement_scope: benchmark_harness::types::ResourceMeasurementScope::IsolatedProcess,
             supported_extensions: vec!["pdf".to_string(), "docx".to_string()],
             ocr_support: true,
             batch_support: true,
@@ -102,6 +119,7 @@ fn successful_result() -> BenchmarkResult {
             logical_cores: 8,
             physical_cores: 4,
         }),
+        fixture_family: None,
     }
 }
 
@@ -118,7 +136,7 @@ fn failed_result() -> BenchmarkResult {
 
 fn sample_provenance() -> RunProvenance {
     RunProvenance {
-        schema_version: 2,
+        schema_version: 3,
         harness_version: "1.0.0-rc.41".to_string(),
         repository: RepositoryProvenance {
             commit: Some("ea739f5ed845a8f787af203e1f8f7b1f3e0a436e".to_string()),
@@ -138,11 +156,14 @@ fn sample_provenance() -> RunProvenance {
         },
         frameworks: vec![FrameworkProvenance {
             name: "framework-x".to_string(),
+            timing_regime: benchmark_harness::types::TimingRegime::ColdProcess,
+            resource_measurement_scope: benchmark_harness::types::ResourceMeasurementScope::IsolatedProcess,
             version: "9.9.9".to_string(),
             executable: Some(ExecutableProvenance {
                 name: "framework-x-cli".to_string(),
                 blake3: Some("a".repeat(64)),
                 invocation_blake3: "b".repeat(64),
+                build_id: None,
             }),
             models: vec!["org/model@rev#deadbeef".to_string()],
             batch_capability: Some(BatchCapability {
@@ -153,6 +174,8 @@ fn sample_provenance() -> RunProvenance {
             requested_workers: Some(4),
             effective_workers: Some(4),
             configured_thread_budget: Some(8),
+            tessdata_model: None,
+            xberg_env: None,
             worker_semantics: "configured document concurrency cap; Xberg thread budget is recorded separately"
                 .to_string(),
             effective_warmup_iterations: 1,
@@ -169,6 +192,7 @@ fn sample_provenance() -> RunProvenance {
         },
         fixed_batch_size: Some(8),
         coverage: None,
+        tessdata: None,
     }
 }
 
@@ -277,6 +301,8 @@ fn consolidate_pipeline_preserves_every_per_fixture_field_for_a_successful_resul
     assert_eq!(row.cpu_seconds, 0.31);
     assert_eq!(row.baseline_memory_bytes, 12_582_912);
     assert_eq!(row.peak_memory_delta_bytes, 176_160_768);
+    assert_eq!(row.memory_method, MemoryMethod::RusageMaxRss);
+    assert_eq!(row.self_reported_peak_memory_bytes, Some(180_000_000));
     assert_eq!(row.p50_memory_bytes, 150_000_000);
     assert_eq!(row.p95_memory_bytes, 175_000_000);
     assert_eq!(row.p99_memory_bytes, 189_000_000);

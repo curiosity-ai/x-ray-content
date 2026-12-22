@@ -7,7 +7,6 @@ if ([string]::IsNullOrWhiteSpace($target)) { throw "TARGET not set" }
 
 switch ($target) {
 	"aarch64-apple-darwin" { $platformDir = "darwin-arm64"; $nodeFile = "xberg-node.darwin-arm64.node"; break }
-	"x86_64-apple-darwin" { $platformDir = "darwin-x64"; $nodeFile = "xberg-node.darwin-x64.node"; break }
 	"x86_64-pc-windows-msvc" { $platformDir = "win32-x64-msvc"; $nodeFile = "xberg-node.win32-x64-msvc.node"; break }
 	"aarch64-pc-windows-msvc" { $platformDir = "win32-arm64-msvc"; $nodeFile = "xberg-node.win32-arm64-msvc.node"; break }
 	"x86_64-unknown-linux-gnu" { $platformDir = "linux-x64-gnu"; $nodeFile = "xberg-node.linux-x64-gnu.node"; break }
@@ -44,7 +43,6 @@ Copy-Item -Force $src $dest
 $pdfiumFile = $null
 switch ($target) {
 	"aarch64-apple-darwin" { $pdfiumFile = "libpdfium.dylib"; break }
-	"x86_64-apple-darwin" { $pdfiumFile = "libpdfium.dylib"; break }
 	"x86_64-pc-windows-msvc" { $pdfiumFile = "pdfium.dll"; break }
 	"aarch64-pc-windows-msvc" { $pdfiumFile = "pdfium.dll"; break }
 	"x86_64-unknown-linux-gnu" { $pdfiumFile = "libpdfium.so"; break }
@@ -84,6 +82,13 @@ if ($null -ne $pdfiumFile) {
 	}
 }
 
+$noticeTool = Join-Path $PSScriptRoot "../../ci/package-notices.py"
+& python3 $noticeTool stage $destDir
+if ($LASTEXITCODE -ne 0) { throw "Canonical notice staging failed" }
+
 Get-ChildItem -Path $destDir | Out-Host
 
 tar -czf ("node-bindings-" + $env:TARGET + ".tar.gz") -C "crates/xberg-node/npm" $platformDir
+
+& python3 $noticeTool verify ("node-bindings-" + $env:TARGET + ".tar.gz") $platformDir
+if ($LASTEXITCODE -ne 0) { throw "Canonical archive notice verification failed" }

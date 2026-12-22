@@ -26,7 +26,7 @@ fn create_test_span(text: &str, x: f32, y: f32, width: f32, height: f32, _tj_spa
         artifact_type: None,
         text: text.to_string(),
         bbox: Rect::new(x, y, width, height),
-        font_name: "TimesRoman".to_string(),
+        font_name: "TimesRoman".into(),
         font_size: height,
         font_weight: FontWeight::Normal,
         is_italic: false,
@@ -43,13 +43,17 @@ fn create_test_span(text: &str, x: f32, y: f32, width: f32, height: f32, _tj_spa
         primary_detected: false,
         char_widths: vec![],
         char_x_offsets: Vec::new(),
+        inferred_space_offsets: Vec::new(),
         heading_level: None,
         rotation_degrees: 0.0,
         wmode: 0,
         text_rise: 0.0,
         rtl_draw_logical: false,
+        ligature_glyph: false,
+        sheared: false,
         mirrored: false,
         page_rotation_applied: 0,
+        ink_extent: None,
     }
 }
 

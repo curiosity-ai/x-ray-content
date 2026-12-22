@@ -9,19 +9,46 @@ use crate::pdf::error::{PdfError, Result};
 use crate::pdf::metadata::{CommonPdfMetadata, PdfExtractionMetadata, PdfMetadata};
 use crate::types::{PageBoundary, PageInfo, PageStructure, PageUnitType};
 
+const NO_READABLE_PAGES: &str = "the page tree is damaged or empty; no pages could be read";
+
+/// Maps a failed page count: a page tree the reader rejects, such as a catalog without `/Pages`,
+/// is the same damaged-or-empty document as one whose tree yields no page (#3949). Any other
+/// failure, such as a broken trailer, keeps `other`'s message.
+pub(crate) fn page_count_error(
+    error: xberg_native_pdf::Error,
+    other: impl FnOnce(xberg_native_pdf::Error) -> PdfError,
+) -> PdfError {
+    match error {
+        xberg_native_pdf::Error::InvalidPageTree(detail) => {
+            PdfError::InvalidPdf(format!("{NO_READABLE_PAGES} ({detail})"))
+        }
+        error => other(error),
+    }
+}
+
+/// What grading a document's pages for OCR routing needs: the grade reads every page again.
+pub(crate) struct ScanGrading<'a> {
+    pub(crate) min_confidence: f64,
+    pub(crate) quality_thresholds: &'a crate::core::config::OcrQualityThresholds,
+    pub(crate) provenance_counts: Option<&'a [(usize, usize)]>,
+}
+
 /// Extract complete PDF metadata from a native document.
 ///
 /// Combines common metadata (title, authors, dates, etc.) with PDF-specific
 /// metadata (version, encryption, dimensions) and optional page structure.
 /// This is the native equivalent of `extract_metadata_from_document_impl`.
+///
+/// `scan_grading` is `None` for a text loop the time limit cut short: grading re-reads every
+/// page, which outlasts the grace period, and the OCR routes that would use the grade are
+/// skipped. ~keep
 pub(crate) fn extract_metadata_from_native_document(
     doc: &mut NativeDocument,
     page_boundaries: Option<&[PageBoundary]>,
     content: &str,
-    scanned_min_confidence: f64,
-    ocr_quality_thresholds: &crate::core::config::OcrQualityThresholds,
+    scan_grading: Option<ScanGrading<'_>>,
 ) -> Result<PdfExtractionMetadata> {
-    let pdf_specific = extract_pdf_specific_metadata(doc, scanned_min_confidence, ocr_quality_thresholds)?;
+    let pdf_specific = extract_pdf_specific_metadata(doc, scan_grading)?;
     let common = extract_common_metadata(doc)?;
 
     let page_structure = if let Some(boundaries) = page_boundaries {
@@ -46,8 +73,7 @@ pub(crate) fn extract_metadata_from_native_document(
 /// Extract only PDF-specific metadata (version, producer, encryption, dimensions, page count).
 fn extract_pdf_specific_metadata(
     doc: &mut NativeDocument,
-    scanned_min_confidence: f64,
-    ocr_quality_thresholds: &crate::core::config::OcrQualityThresholds,
+    scan_grading: Option<ScanGrading<'_>>,
 ) -> Result<PdfMetadata> {
     let (major, minor) = doc.doc.version();
     let pdf_version = if major > 0 {
@@ -58,10 +84,11 @@ fn extract_pdf_specific_metadata(
 
     let is_encrypted = Some(doc.doc.is_encrypted());
 
-    let page_count = doc
-        .doc
-        .page_count()
-        .map_err(|e| PdfError::MetadataExtractionFailed(format!("Failed to get page count: {}", e)))?;
+    let page_count = doc.doc.page_count().map_err(|e| {
+        page_count_error(e, |e| {
+            PdfError::MetadataExtractionFailed(format!("Failed to get page count: {}", e))
+        })
+    })?;
 
     let (width, height) = if page_count > 0 {
         match doc.doc.get_page_media_box(0) {
@@ -78,33 +105,15 @@ fn extract_pdf_specific_metadata(
 
     let producer = get_info_string(&mut doc.doc, "Producer");
 
-    // Advisory: a document we cannot grade reports no scan evidence. ~keep
-    let detection = crate::pdf::scan_detect::detect(&doc.doc);
-    let scanned_confidence = detection.as_ref().map(|d| d.confidence);
-    let mut scanned_pages: Option<Vec<u32>> = detection.as_ref().map(|d| {
-        d.scanned_page_indices(scanned_min_confidence as f32)
-            .into_iter()
-            .map(|index| index as u32 + 1)
-            .collect()
-    });
-
-    // A page whose text layer xberg_native_pdf could not read from the file (issue
-    // #1254) has low image coverage and is never selected by `detect` above, so
-    // it is unioned in separately here. ~keep
-    if ocr_quality_thresholds.enable_provenance_ocr_routing {
-        let fabricated_pages = crate::pdf::scan_detect::fabricated_provenance_page_indices(
+    let (scanned_confidence, scanned_pages, fabricated_text_pages) = match scan_grading {
+        Some(grading) => ocr_routing_pages(
             &doc.doc,
-            ocr_quality_thresholds.min_provenance_fallback_ratio,
-            ocr_quality_thresholds.min_total_non_whitespace,
-        );
-        if !fabricated_pages.is_empty() {
-            let mut merged = scanned_pages.unwrap_or_default();
-            merged.extend(fabricated_pages.into_iter().map(|index| index as u32 + 1));
-            merged.sort_unstable();
-            merged.dedup();
-            scanned_pages = Some(merged);
-        }
-    }
+            grading.min_confidence,
+            grading.quality_thresholds,
+            grading.provenance_counts,
+        ),
+        None => (None, None, None),
+    };
 
     Ok(PdfMetadata {
         pdf_version,
@@ -115,11 +124,77 @@ fn extract_pdf_specific_metadata(
         page_count: Some(page_count as u32),
         scanned_confidence,
         scanned_pages,
+        fabricated_text_pages,
+        // Filled by the extractor after the language-plausibility pass runs, not here:
+        // unlike `fabricated_text_pages`, this signal needs decoded page text and
+        // boundaries, which metadata extraction does not have (issue #1696). ~keep
+        implausible_text_pages: None,
         // Filled by the extractor after the layout pass runs, not here:
         // metadata extraction never runs the layout gate itself. ~keep
         layout_gated_pages: None,
         layout_gate_reasons: None,
     })
+}
+
+/// Compute the raster scan-confidence/page-list pair and the separate fabricated-mapping
+/// page list that the `Auto` OCR strategy consults (issue #1667).
+///
+/// A page whose text layer xberg_native_pdf could not read from the file (issue #1254) has
+/// low image coverage and is never selected by `scan_detect::detect`, so it is unioned into
+/// `scanned_pages` separately here. It is also kept separately in the returned
+/// `fabricated_text_pages` list (not just merged into `scanned_pages`): `scanned_pages` also
+/// carries raster-detected scans, which the `Auto` OCR strategy deliberately leaves native
+/// when they carry a good invisible-text sidecar (see `OcrStrategy::Auto`'s doc comment), so
+/// `Auto` must not treat every `scanned_pages` entry as a failure. A fabricated mapping is
+/// not a raster judgment call, though: it is a fact about how the text was derived, so `Auto`
+/// consults this list on its own regardless of `ocr_strategy` (issue #1667). ~keep
+fn ocr_routing_pages(
+    doc: &xberg_native_pdf::PdfDocument,
+    scanned_min_confidence: f64,
+    ocr_quality_thresholds: &crate::core::config::OcrQualityThresholds,
+    provenance_counts: Option<&[(usize, usize)]>,
+) -> (Option<f32>, Option<Vec<u32>>, Option<Vec<u32>>) {
+    // Advisory: a document we cannot grade reports no scan evidence. ~keep
+    let detection = crate::pdf::scan_detect::detect(doc);
+    let scanned_confidence = detection.as_ref().map(|d| d.confidence);
+    let mut scanned_pages: Option<Vec<u32>> = detection.as_ref().map(|d| {
+        d.scanned_page_indices(scanned_min_confidence as f32)
+            .into_iter()
+            .map(|index| index as u32 + 1)
+            .collect()
+    });
+
+    let mut fabricated_text_pages: Option<Vec<u32>> = None;
+    if ocr_quality_thresholds.enable_provenance_ocr_routing {
+        // The common case: the text pass already read every page's raw spans and handed us
+        // their fabricated-mapping counts, so no second per-page read is needed (issue
+        // #1744). `provenance_counts` is only `None` when the document excluded
+        // optional-content layers, in which case the text pass read filtered spans and
+        // provenance must fall back to reading the unfiltered spans itself.
+        let fabricated_pages = match provenance_counts {
+            Some(counts) => crate::pdf::scan_detect::fabricated_provenance_page_indices_from_counts(
+                counts,
+                ocr_quality_thresholds.min_provenance_fallback_ratio,
+                ocr_quality_thresholds.min_total_non_whitespace,
+            ),
+            None => crate::pdf::scan_detect::fabricated_provenance_page_indices(
+                doc,
+                ocr_quality_thresholds.min_provenance_fallback_ratio,
+                ocr_quality_thresholds.min_total_non_whitespace,
+            ),
+        };
+        let one_indexed: Vec<u32> = fabricated_pages.iter().map(|index| *index as u32 + 1).collect();
+        if !fabricated_pages.is_empty() {
+            let mut merged = scanned_pages.unwrap_or_default();
+            merged.extend(one_indexed.iter().copied());
+            merged.sort_unstable();
+            merged.dedup();
+            scanned_pages = Some(merged);
+        }
+        fabricated_text_pages = Some(one_indexed);
+    }
+
+    (scanned_confidence, scanned_pages, fabricated_text_pages)
 }
 
 /// Extract common document metadata (title, author, keywords, dates, creator)
@@ -202,10 +277,11 @@ fn extract_xmp_metadata(doc: &xberg_native_pdf::PdfDocument) -> Option<xberg_nat
 /// case), in which case every page uses its plain 1-based number, which
 /// callers already have via `page_count`/`PageBoundary::page_number`.
 pub(crate) fn extract_page_labels_all(doc: &mut NativeDocument) -> Result<Option<Vec<String>>> {
-    let page_count = doc
-        .doc
-        .page_count()
-        .map_err(|e| PdfError::MetadataExtractionFailed(format!("Failed to get page count for page labels: {}", e)))?;
+    let page_count = doc.doc.page_count().map_err(|e| {
+        page_count_error(e, |e| {
+            PdfError::MetadataExtractionFailed(format!("Failed to get page count for page labels: {}", e))
+        })
+    })?;
 
     let ranges = match xberg_native_pdf::extractors::page_labels::PageLabelExtractor::extract(&doc.doc) {
         Ok(ranges) => ranges,
@@ -266,7 +342,9 @@ pub(crate) fn decode_pdf_string(bytes: &[u8]) -> Option<String> {
 
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let utf16: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
             .collect();
         let decoded = String::from_utf16_lossy(&utf16);
@@ -297,10 +375,16 @@ pub(crate) fn decode_pdf_string(bytes: &[u8]) -> Option<String> {
 /// boundary count against page count, collects per-page dimensions from
 /// MediaBox, and determines blank status from content slices.
 fn build_page_structure(doc: &mut NativeDocument, boundaries: &[PageBoundary], content: &str) -> Result<PageStructure> {
-    let total_count = doc
-        .doc
-        .page_count()
-        .map_err(|e| PdfError::MetadataExtractionFailed(format!("Failed to get page count: {}", e)))?;
+    let total_count = doc.doc.page_count().map_err(|e| {
+        page_count_error(e, |e| {
+            PdfError::MetadataExtractionFailed(format!("Failed to get page count: {}", e))
+        })
+    })?;
+
+    // Tracking writes one boundary per page, so none means the document has no page to read. ~keep
+    if total_count == 0 {
+        return Err(PdfError::InvalidPdf(NO_READABLE_PAGES.to_string()));
+    }
 
     if boundaries.is_empty() {
         return Err(PdfError::MetadataExtractionFailed(
@@ -356,7 +440,7 @@ fn build_page_structure(doc: &mut NativeDocument, boundaries: &[PageBoundary], c
     })
 }
 
-fn parse_authors(author_str: &str) -> Vec<String> {
+pub(crate) fn parse_authors(author_str: &str) -> Vec<String> {
     let author_str = author_str.replace(" and ", ", ");
     let mut authors = Vec::new();
 
@@ -372,7 +456,7 @@ fn parse_authors(author_str: &str) -> Vec<String> {
     authors
 }
 
-fn parse_keywords(keywords_str: &str) -> Vec<String> {
+pub(crate) fn parse_keywords(keywords_str: &str) -> Vec<String> {
     keywords_str
         .replace(';', ",")
         .split(',')
@@ -408,7 +492,7 @@ fn parse_keywords(keywords_str: &str) -> Vec<String> {
 ///
 /// On malformed or non-ASCII-in-range input the original string is returned
 /// unchanged, matching the pre-existing fallback for short input.
-fn parse_pdf_date(date_str: &str) -> String {
+pub(crate) fn parse_pdf_date(date_str: &str) -> String {
     let cleaned = date_str.trim();
     let ascii_prefix_len = cleaned.as_bytes().iter().take_while(|byte| byte.is_ascii()).count();
 
@@ -530,5 +614,31 @@ mod tests {
     #[test]
     fn test_decode_pdf_string_whitespace_only() {
         assert_eq!(decode_pdf_string(b"   "), None);
+    }
+
+    #[test]
+    fn page_count_error_names_only_a_damaged_page_tree() {
+        let other =
+            |e: xberg_native_pdf::Error| PdfError::MetadataExtractionFailed(format!("Failed to get page count: {e}"));
+
+        let tree = page_count_error(
+            xberg_native_pdf::Error::InvalidPageTree("Catalog missing /Pages entry".to_string()),
+            other,
+        );
+        assert_eq!(
+            tree.to_string(),
+            "Invalid PDF: the page tree is damaged or empty; no pages could be read (Catalog missing /Pages entry)"
+        );
+
+        let trailer = page_count_error(
+            xberg_native_pdf::Error::InvalidPdf("Trailer is not a dictionary".to_string()),
+            other,
+        );
+        assert!(matches!(trailer, PdfError::MetadataExtractionFailed(_)), "{trailer:?}");
+        assert!(
+            trailer
+                .to_string()
+                .contains("Failed to get page count: Invalid PDF: Trailer is not a dictionary")
+        );
     }
 }

@@ -21,8 +21,6 @@ static DATE_RE_ISO: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
 static DATE_RE_US: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\d{1,2}/\d{1,2}/\d{2,4}").unwrap());
 static DATE_RE_EU: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\d{1,2}\.\d{1,2}\.\d{2,4}").unwrap());
 
-/// `ProcessingWarning::source` for every warning this extractor emits (#171).
-const CSV_WARNING_SOURCE: &str = "csv";
 #[cfg_attr(alef, alef(skip))]
 /// CSV/TSV extractor with proper field parsing.
 ///
@@ -33,6 +31,35 @@ pub struct CsvExtractor;
 impl CsvExtractor {
     pub(crate) fn new() -> Self {
         Self
+    }
+
+    /// Shared body of `extract_content` and `extract_shared`: `owned` is the caller's buffer when it
+    /// already has one, which the blocking task takes by handle instead of a copy.
+    #[cfg_attr(
+        not(all(feature = "tokio-runtime", not(target_arch = "wasm32"))),
+        allow(unused_variables)
+    )]
+    async fn extract_with_owner(
+        &self,
+        content: &[u8],
+        owned: Option<bytes::Bytes>,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+        if content.len() >= INLINE_PARSE_LIMIT
+            && let Some(runtime) = crate::core::runtime::current_global_runtime()
+        {
+            let content = crate::core::io::owned_or_copy(owned, content);
+            let mime_type = mime_type.to_string();
+            let config = config.clone();
+            return crate::core::runtime::run_blocking(&runtime, config.cancel_token.clone().as_ref(), move |_| {
+                extract_csv_document(&content, &mime_type, &config)
+            })
+            .await;
+        }
+
+        extract_csv_document(content, mime_type, config)
     }
 }
 
@@ -77,115 +104,29 @@ impl InternalDocumentExtractor for CsvExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        tracing::debug!(format = "csv", size_bytes = content.len(), "extraction starting");
-        let mut budget = SecurityBudget::from_config(config);
-        let text = decode_csv_bytes(content);
-        let csv_config = config.csv.as_ref();
-        let comment_prefixes: &[String] = csv_config.map(|c| c.comment_prefixes.as_slice()).unwrap_or(&[]);
-        let configured_delimiter = csv_config
-            .and_then(|c| c.delimiter.as_deref())
-            .and_then(|d| d.chars().next());
+        self.extract_with_owner(content, None, mime_type, config).await
+    }
 
-        let filtered_text = strip_comment_lines(&text, comment_prefixes);
+    async fn extract_shared(
+        &self,
+        content: bytes::Bytes,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        self.extract_with_owner(&content, Some(content.clone()), mime_type, config)
+            .await
+    }
 
-        let delimiter = if mime_type == "text/tab-separated-values" {
-            '\t'
-        } else if let Some(delimiter) = configured_delimiter {
-            delimiter
-        } else {
-            detect_delimiter(&filtered_text)
-        };
-
-        let rows = parse_csv(&filtered_text, delimiter);
-
-        for row in &rows {
-            budget.step()?;
-            budget.add_cells(row.len())?;
-            for cell in row {
-                budget.check_entity(cell)?;
-                budget.account_text(cell.len())?;
-            }
-        }
-
-        let row_count = rows.len();
-        let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        let has_header = detect_header(&rows);
-        let column_types = infer_column_types(&rows, has_header);
-
-        let markdown = build_markdown_table(&rows, has_header);
-        let columns = has_header.then(|| rows.first().cloned()).flatten();
-
-        let table = Table {
-            cells: rows,
-            markdown,
-            page_number: 1,
-            bounding_box: None,
-            columns,
-            ..Default::default()
-        };
-
-        let csv_metadata = CsvMetadata {
-            row_count: row_count as u32,
-            column_count: col_count as u32,
-            delimiter: if delimiter != ',' {
-                Some(delimiter.to_string())
-            } else {
-                None
-            },
-            has_header,
-            column_types: if column_types.is_empty() {
-                None
-            } else {
-                Some(column_types)
-            },
-        };
-
-        let mut builder = InternalDocumentBuilder::new("csv");
-
-        // Unlike the plain `from_utf8_lossy` used by html/rtf/text, `decode_csv_bytes`
-        // cannot leave a detectable "genuinely undecodable" signal in either build (#171):
-        // without `quality`, `decode_csv_bytes_fallback`'s encoding list ends in
-        // windows-1252/iso-8859-1, which the WHATWG Encoding Standard defines a mapping
-        // for every byte 0x00-0xFF, so it always succeeds -- the bytes are reinterpreted
-        // under a (possibly wrong) encoding, never dropped, and the trailing
-        // `String::from_utf8_lossy` fallback is unreachable dead code. With `quality`,
-        // `crate::utils::safe_decode` returns a string that has already had every
-        // replacement character stripped by its internal mojibake cleanup, so no
-        // marker of the loss survives to check for here either. Neither build can be
-        // told apart from a clean decode without changing that shared helper (out of
-        // this extractor's scope), so no lossy-decode warning is emitted for CSV. ~keep
-
-        if table
-            .cells
-            .iter()
-            .any(|row| row.iter().any(|cell| cell.contains('|') || cell.contains('\n')))
-        {
-            builder.add_warning(crate::core::diagnostics::warning(
-                CSV_WARNING_SOURCE,
-                "A cell contains a '|' or newline character, which is not escaped in the generated \
-                 Markdown table; the rendered table may have misaligned or split columns even though \
-                 the underlying cell data is intact",
-            ));
-        }
-
-        let content_text = render_plain_text(&table.cells);
-        let table_element = builder.push_table(table, None, None);
-        builder.set_text(table_element, &content_text);
-
-        let mut doc = builder.build();
-        doc.mime_type = mime_type.to_string();
-
-        doc.metadata = Metadata {
-            format: Some(FormatMetadata::Csv(csv_metadata)),
-            ..Default::default()
-        };
-
-        tracing::debug!(
-            element_count = doc.elements.len(),
-            format = "csv",
-            "extraction complete"
-        );
-        Ok(doc)
+    /// Reads and parses the file inside one blocking task: a large file is memory-mapped, never
+    /// copied for the hop, and an async worker waits on neither the read nor the parse.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    async fn extract_path(
+        &self,
+        path: &std::path::Path,
+        mime_type: &str,
+        config: &ExtractionConfig,
+    ) -> Result<InternalDocument> {
+        crate::core::io::extract_path_blocking(path, mime_type, config, extract_csv_document).await
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -195,6 +136,140 @@ impl InternalDocumentExtractor for CsvExtractor {
     fn priority(&self) -> i32 {
         60
     }
+}
+
+/// Inputs at or above this size are parsed on the blocking pool so a large table does not hold an
+/// async worker; smaller ones are cheaper inline than a copy plus a thread hop.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+const INLINE_PARSE_LIMIT: usize = 256 * 1024;
+
+fn extract_csv_document(content: &[u8], mime_type: &str, config: &ExtractionConfig) -> Result<InternalDocument> {
+    tracing::debug!(format = "csv", size_bytes = content.len(), "extraction starting");
+    let mut budget = SecurityBudget::from_config(config);
+    let (rows, delimiter) = parse_budgeted_csv(content, mime_type, config, &mut budget)?;
+    let (table, csv_metadata, content_text) = build_csv_table_and_metadata(rows, delimiter);
+
+    let mut builder = InternalDocumentBuilder::new("csv");
+
+    // Unlike the plain `from_utf8_lossy` used by html/rtf/text, `decode_csv_bytes`
+    // cannot leave a detectable "genuinely undecodable" signal in either build (#171):
+    // without `quality`, `decode_csv_bytes_fallback`'s encoding list ends in
+    // windows-1252/iso-8859-1, which the WHATWG Encoding Standard defines a mapping
+    // for every byte 0x00-0xFF, so it always succeeds -- the bytes are reinterpreted
+    // under a (possibly wrong) encoding, never dropped, and the trailing
+    // `String::from_utf8_lossy` fallback is unreachable dead code. With `quality`,
+    // `crate::utils::safe_decode` returns a string that has already had every
+    // replacement character stripped by its internal mojibake cleanup, so no
+    // marker of the loss survives to check for here either. Neither build can be
+    // told apart from a clean decode without changing that shared helper (out of
+    // this extractor's scope), so no lossy-decode warning is emitted for CSV. ~keep
+
+    let table_element = builder.push_table(table, None, None);
+    builder.set_owned_text(table_element, content_text);
+
+    let mut doc = builder.build();
+    doc.mime_type = mime_type.to_string();
+
+    doc.metadata = Metadata {
+        format: Some(FormatMetadata::Csv(csv_metadata)),
+        ..Default::default()
+    };
+
+    tracing::debug!(
+        element_count = doc.elements.len(),
+        format = "csv",
+        "extraction complete"
+    );
+    Ok(doc)
+}
+
+/// Decodes, strips comment lines, resolves the delimiter, parses the CSV rows, and
+/// accounts every row/cell against `budget`. Split out of
+/// [`CsvExtractor::extract_content`] purely to shorten that method.
+fn parse_budgeted_csv(
+    content: &[u8],
+    mime_type: &str,
+    config: &ExtractionConfig,
+    budget: &mut SecurityBudget,
+) -> Result<(FlatRows, char)> {
+    let text = decode_csv_bytes(content);
+    let csv_config = config.csv.as_ref();
+    let comment_prefixes: &[String] = csv_config.map(|c| c.comment_prefixes.as_slice()).unwrap_or(&[]);
+    let configured_delimiter = csv_config
+        .and_then(|c| c.delimiter.as_deref())
+        .and_then(|d| d.chars().next());
+
+    let filtered_text = strip_comment_lines(&text, comment_prefixes);
+
+    let delimiter = if mime_type == "text/tab-separated-values" {
+        '\t'
+    } else if let Some(delimiter) = configured_delimiter {
+        delimiter
+    } else {
+        detect_delimiter(&filtered_text)
+    };
+
+    let mut widest_row = 0usize;
+    let mut charged_cells = 0usize;
+    let rows = parse_csv_rows(&filtered_text, delimiter, |rows| {
+        budget.step()?;
+        let row_count = rows.row_count();
+        let row = rows.last_row_cells();
+        widest_row = widest_row.max(rows.row_len(row_count - 1));
+        let rectangular_cells = row_count.checked_mul(widest_row).ok_or_else(|| {
+            crate::XbergError::validation("CSV table dimensions overflow the supported size".to_string())
+        })?;
+        // ~keep Markdown pads every prior row when a wider row appears; charge that growth before retaining it (#2296).
+        budget.add_cells(rectangular_cells - charged_cells)?;
+        charged_cells = rectangular_cells;
+        for cell in row {
+            budget.check_entity(cell)?;
+            budget.account_text(cell.len())?;
+        }
+        Ok(())
+    })?;
+
+    Ok((rows, delimiter))
+}
+
+/// Builds the rendered [`Table`] and [`CsvMetadata`] from parsed rows. Split out of
+/// [`CsvExtractor::extract_content`] purely to shorten that method.
+fn build_csv_table_and_metadata(rows: FlatRows, delimiter: char) -> (Table, CsvMetadata, String) {
+    let row_count = rows.row_count();
+    let col_count = rows.max_row_len();
+    let has_header = detect_header(&rows);
+    let column_types = infer_column_types(&rows, has_header);
+
+    let content_text = render_plain_text(&rows);
+    let cells = rows.into_rows();
+    let columns = has_header.then(|| cells.first().cloned()).flatten();
+
+    let table = Table {
+        cells,
+        page_number: 1,
+        bounding_box: None,
+        columns,
+        has_header,
+        ..Default::default()
+    };
+
+    let csv_metadata = CsvMetadata {
+        row_count: row_count as u32,
+        column_count: col_count as u32,
+        delimiter: if delimiter != ',' {
+            Some(delimiter.to_string())
+        } else {
+            None
+        },
+        has_header,
+        column_types: if column_types.is_empty() {
+            None
+        } else {
+            Some(column_types)
+        },
+    };
+
+    (table, csv_metadata, content_text)
 }
 
 /// Maximum number of non-blank lines sampled by [`detect_delimiter`].
@@ -227,11 +302,11 @@ fn detect_delimiter(text: &str) -> char {
         .join("\n");
 
     for &candidate in CANDIDATES {
-        let rows = parse_csv(&sample, candidate);
-        if rows.len() < 2 {
+        let rows = parse_csv_flat(&sample, candidate);
+        if rows.row_count() < 2 {
             continue;
         }
-        let col_counts: Vec<usize> = rows.iter().map(|r| r.len()).collect();
+        let col_counts: Vec<usize> = (0..rows.row_count()).map(|r| rows.row_len(r)).collect();
         let first_count = col_counts[0];
         if first_count <= 1 {
             continue;
@@ -272,65 +347,207 @@ fn strip_comment_lines<'a>(text: &'a str, prefixes: &[String]) -> Cow<'a, str> {
     Cow::Owned(result)
 }
 
+/// Parsed CSV cells held in one text buffer: `ends[i]` is the end offset of field `i` in `data`
+/// (a field starts where the previous one ends) and `row_ends[r]` is the field count up to and
+/// including row `r`. Parsing allocates nothing per cell; owned cells are built once by
+/// [`FlatRows::into_rows`].
+#[derive(Debug, Default)]
+struct FlatRows {
+    data: String,
+    ends: Vec<usize>,
+    row_ends: Vec<usize>,
+}
+
+impl FlatRows {
+    fn row_count(&self) -> usize {
+        self.row_ends.len()
+    }
+
+    fn row_field_range(&self, row: usize) -> std::ops::Range<usize> {
+        let start = if row == 0 { 0 } else { self.row_ends[row - 1] };
+        start..self.row_ends[row]
+    }
+
+    fn row_len(&self, row: usize) -> usize {
+        let range = self.row_field_range(row);
+        range.end - range.start
+    }
+
+    fn max_row_len(&self) -> usize {
+        (0..self.row_count()).map(|row| self.row_len(row)).max().unwrap_or(0)
+    }
+
+    fn field(&self, index: usize) -> &str {
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        &self.data[start..self.ends[index]]
+    }
+
+    fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        let range = self.row_field_range(row);
+        (col < range.end - range.start).then(|| self.field(range.start + col))
+    }
+
+    fn row_cells(&self, row: usize) -> impl Iterator<Item = &str> {
+        self.row_field_range(row).map(|index| self.field(index))
+    }
+
+    fn last_row_cells(&self) -> impl Iterator<Item = &str> {
+        self.row_cells(self.row_count() - 1)
+    }
+
+    /// Builds the owned rows from the last row to the first, cutting each row off the text buffer
+    /// once it is copied and returning the buffer's spare capacity as it empties, so the flat text
+    /// and the owned cells are not both held in full.
+    fn into_rows(mut self) -> Vec<Vec<String>> {
+        let row_count = self.row_count();
+        let mut rows = Vec::with_capacity(row_count);
+        for row in (0..row_count).rev() {
+            let range = self.row_field_range(row);
+            let row_start = if range.start == 0 {
+                0
+            } else {
+                self.ends[range.start - 1]
+            };
+            let cells: Vec<String> = range.map(|index| self.field(index).to_owned()).collect();
+            self.data.truncate(row_start);
+            if self.data.capacity() > SHRINK_FLOOR && self.data.capacity() >= 2 * self.data.len() {
+                self.data.shrink_to_fit();
+            }
+            rows.push(cells);
+        }
+        rows.reverse();
+        rows
+    }
+}
+
+/// Spare text capacity below this is not worth a reallocation while the flat buffer drains.
+const SHRINK_FLOOR: usize = 64 * 1024;
+
+/// Row access shared by the flat parse buffer and owned rows.
+trait CsvRows {
+    fn row_count(&self) -> usize;
+    fn row_len(&self, row: usize) -> usize;
+    fn cell(&self, row: usize, col: usize) -> Option<&str>;
+
+    fn max_row_len(&self) -> usize {
+        (0..self.row_count()).map(|row| self.row_len(row)).max().unwrap_or(0)
+    }
+
+    fn row_cells(&self, row: usize) -> impl Iterator<Item = &str> {
+        (0..self.row_len(row)).filter_map(move |col| self.cell(row, col))
+    }
+}
+
+impl CsvRows for FlatRows {
+    fn row_count(&self) -> usize {
+        FlatRows::row_count(self)
+    }
+
+    fn row_len(&self, row: usize) -> usize {
+        FlatRows::row_len(self, row)
+    }
+
+    fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        FlatRows::cell(self, row, col)
+    }
+}
+
+impl CsvRows for Vec<Vec<String>> {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    fn row_len(&self, row: usize) -> usize {
+        self[row].len()
+    }
+
+    fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        self[row].get(col).map(String::as_str)
+    }
+}
+
 /// Parse CSV text into rows of fields, handling RFC 4180 quoted fields.
+#[cfg(test)]
 fn parse_csv(text: &str, delimiter: char) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_field = String::new();
+    parse_csv_flat(text, delimiter).into_rows()
+}
+
+fn parse_csv_flat(text: &str, delimiter: char) -> FlatRows {
+    parse_csv_rows(text, delimiter, |_| Ok(())).expect("unbudgeted CSV parsing cannot fail")
+}
+
+/// Parses `text` into a [`FlatRows`], calling `account_row` after each row is complete (the row
+/// is then the last one in the buffer).
+fn parse_csv_rows(
+    text: &str,
+    delimiter: char,
+    mut account_row: impl FnMut(&FlatRows) -> Result<()>,
+) -> Result<FlatRows> {
+    let mut rows = FlatRows {
+        data: String::with_capacity(text.len()),
+        ..Default::default()
+    };
+    let mut field_start = 0usize;
+    let mut row_start_fields = 0usize;
     let mut in_quotes = false;
     let mut chars = text.chars().peekable();
+
+    macro_rules! end_field {
+        () => {{
+            rows.ends.push(rows.data.len());
+            field_start = rows.data.len();
+        }};
+    }
+    macro_rules! end_row {
+        () => {{
+            end_field!();
+            rows.row_ends.push(rows.ends.len());
+            row_start_fields = rows.ends.len();
+            account_row(&rows)?;
+        }};
+    }
 
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
-                    current_field.push('"');
+                    rows.data.push('"');
                     chars.next();
                 } else {
                     in_quotes = false;
                 }
             } else {
-                current_field.push(c);
+                rows.data.push(c);
             }
         } else {
             match c {
-                '"' if current_field.is_empty() => {
+                '"' if rows.data.len() == field_start => {
                     in_quotes = true;
                 }
-                c if c == delimiter => {
-                    current_row.push(current_field.clone());
-                    current_field.clear();
-                }
+                c if c == delimiter => end_field!(),
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    current_row.push(current_field.clone());
-                    current_field.clear();
                     // A genuinely blank line (e.g. a spacer row mid-file) must be kept as its
                     // own row so subsequent row indices don't shift (xberg-io/xberg#164).
-                    rows.push(current_row);
-                    current_row = Vec::new();
+                    end_row!();
                 }
-                '\n' => {
-                    current_row.push(current_field.clone());
-                    current_field.clear();
-                    rows.push(current_row);
-                    current_row = Vec::new();
-                }
+                '\n' => end_row!(),
                 _ => {
-                    current_field.push(c);
+                    rows.data.push(c);
                 }
             }
         }
     }
 
-    if !current_field.is_empty() || !current_row.is_empty() {
-        current_row.push(current_field);
-        rows.push(current_row);
+    if rows.data.len() > field_start || rows.ends.len() > row_start_fields {
+        rows.ends.push(rows.data.len());
+        rows.row_ends.push(rows.ends.len());
+        account_row(&rows)?;
     }
 
-    rows
+    Ok(rows)
 }
 
 /// Decode raw CSV bytes with encoding detection.
@@ -341,19 +558,23 @@ fn parse_csv(text: &str, delimiter: char) -> Vec<Vec<String>> {
 ///
 /// When the `quality` feature is enabled, uses chardetng for more sophisticated
 /// encoding detection. Without it, tries common encodings in order.
-fn decode_csv_bytes(content: &[u8]) -> String {
+fn decode_csv_bytes(content: &[u8]) -> Cow<'_, str> {
     if let Ok(s) = utf8_validation::from_utf8(content) {
-        return crate::utils::strip_bom(s).to_string();
+        return Cow::Borrowed(crate::utils::strip_bom(s));
     }
 
     #[cfg(feature = "quality")]
     {
-        crate::utils::strip_bom(&crate::utils::safe_decode(content, None)).to_string()
+        let mut decoded = crate::utils::safe_decode(content, None);
+        if decoded.starts_with('\u{FEFF}') {
+            decoded.drain(..'\u{FEFF}'.len_utf8());
+        }
+        Cow::Owned(decoded)
     }
 
     #[cfg(not(feature = "quality"))]
     {
-        decode_csv_bytes_fallback(content)
+        Cow::Owned(decode_csv_bytes_fallback(content))
     }
 }
 
@@ -418,39 +639,33 @@ fn is_csv_number(cell: &str) -> bool {
 /// required at least one numeric data cell — misclassified all-text tables such
 /// as `Name,City / Alice,NYC` as headerless, rendering a broken blank header row
 /// (xberg-io/xberg#1369).
-fn detect_header(rows: &[Vec<String>]) -> bool {
-    if rows.len() < 2 {
+fn detect_header(rows: &impl CsvRows) -> bool {
+    if rows.row_count() < 2 || rows.row_len(0) < 2 {
         return false;
     }
 
-    let first_row = &rows[0];
-    if first_row.len() < 2 {
-        return false;
-    }
-
-    !first_row.iter().any(|cell| is_csv_number(cell))
+    !rows.row_cells(0).any(is_csv_number)
 }
 
 /// Infer column types by scanning the first N data rows.
 ///
 /// Returns a vector of type strings: "numeric", "text", or "date" per column.
-fn infer_column_types(rows: &[Vec<String>], has_header: bool) -> Vec<String> {
-    if rows.is_empty() {
+fn infer_column_types(rows: &impl CsvRows, has_header: bool) -> Vec<String> {
+    let row_count = rows.row_count();
+    if row_count == 0 {
         return Vec::new();
     }
 
-    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let col_count = rows.max_row_len();
     if col_count == 0 {
         return Vec::new();
     }
 
     let data_start = if has_header { 1 } else { 0 };
-    let scan_end = rows.len().min(data_start + 20);
+    let scan_end = row_count.min(data_start + 20);
     if data_start >= scan_end {
         return vec!["text".to_string(); col_count];
     }
-
-    let data_rows = &rows[data_start..scan_end];
 
     let date_patterns: &[&regex::Regex] = &[&DATE_RE_ISO, &DATE_RE_US, &DATE_RE_EU];
 
@@ -460,8 +675,8 @@ fn infer_column_types(rows: &[Vec<String>], has_header: bool) -> Vec<String> {
             let mut date_count = 0usize;
             let mut non_empty_count = 0usize;
 
-            for row in data_rows {
-                let cell = row.get(col_idx).map(|s| s.trim()).unwrap_or("");
+            for row in data_start..scan_end {
+                let cell = rows.cell(row, col_idx).map(str::trim).unwrap_or("");
                 if cell.is_empty() {
                     continue;
                 }
@@ -498,25 +713,31 @@ fn infer_column_types(rows: &[Vec<String>], has_header: bool) -> Vec<String> {
 /// cell is empty after trimming are omitted entirely, rather than surviving as a
 /// blank-looking line of bare separators. The Markdown table and `result.tables`
 /// keep such rows, since they still convey real structure there.
-fn render_plain_text(cells: &[Vec<String>]) -> String {
+fn render_plain_text(rows: &impl CsvRows) -> String {
     let mut out = String::new();
-    for row in cells {
-        if row.iter().all(|cell| cell.trim().is_empty()) {
+    for row in 0..rows.row_count() {
+        if rows.row_cells(row).all(|cell| cell.trim().is_empty()) {
             continue;
         }
-        out.push_str(&row.join(" "));
+        for (col, cell) in rows.row_cells(row).enumerate() {
+            if col > 0 {
+                out.push(' ');
+            }
+            out.push_str(cell);
+        }
         out.push('\n');
     }
     out
 }
 
 /// Build a Markdown table from parsed rows.
-fn build_markdown_table(rows: &[Vec<String>], has_header: bool) -> String {
-    if rows.is_empty() {
+#[cfg(test)]
+fn build_markdown_table(rows: &impl CsvRows, has_header: bool) -> String {
+    if rows.row_count() == 0 {
         return String::new();
     }
 
-    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let col_count = rows.max_row_len();
     if col_count == 0 {
         return String::new();
     }
@@ -535,12 +756,12 @@ fn build_markdown_table(rows: &[Vec<String>], has_header: bool) -> String {
         markdown.push('\n');
     }
 
-    for (i, row) in rows.iter().enumerate() {
+    for i in 0..rows.row_count() {
         markdown.push('|');
         for j in 0..col_count {
-            let cell = row.get(j).map(|s| s.trim()).unwrap_or("");
+            let cell = rows.cell(i, j).map(str::trim).unwrap_or("");
             markdown.push(' ');
-            markdown.push_str(cell);
+            crate::rendering::common::push_escaped_cell(&mut markdown, cell);
             markdown.push_str(" |");
         }
         markdown.push('\n');
@@ -558,516 +779,4 @@ fn build_markdown_table(rows: &[Vec<String>], has_header: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_csv_simple() {
-        let rows = parse_csv("a,b,c\n1,2,3\n", ',');
-        assert_eq!(rows, vec![vec!["a", "b", "c"], vec!["1", "2", "3"]]);
-    }
-
-    #[test]
-    fn test_parse_csv_quoted() {
-        let rows = parse_csv("\"hello, world\",b,c\n", ',');
-        assert_eq!(rows, vec![vec!["hello, world", "b", "c"]]);
-    }
-
-    #[test]
-    fn test_parse_csv_escaped_quotes() {
-        let rows = parse_csv("\"say \"\"hello\"\"\",b\n", ',');
-        assert_eq!(rows, vec![vec!["say \"hello\"", "b"]]);
-    }
-
-    #[test]
-    fn test_parse_tsv() {
-        let rows = parse_csv("a\tb\tc\n1\t2\t3\n", '\t');
-        assert_eq!(rows, vec![vec!["a", "b", "c"], vec!["1", "2", "3"]]);
-    }
-
-    #[test]
-    fn test_parse_csv_crlf() {
-        let rows = parse_csv("a,b\r\n1,2\r\n", ',');
-        assert_eq!(rows, vec![vec!["a", "b"], vec!["1", "2"]]);
-    }
-
-    #[test]
-    fn test_parse_csv_empty_fields() {
-        let rows = parse_csv("a,,c\n", ',');
-        assert_eq!(rows, vec![vec!["a", "", "c"]]);
-    }
-
-    #[test]
-    fn test_build_markdown_table() {
-        let rows = vec![
-            vec!["Name".to_string(), "Age".to_string()],
-            vec!["Alice".to_string(), "30".to_string()],
-        ];
-        let md = build_markdown_table(&rows, true);
-        assert!(md.contains("| Name | Age |"));
-        assert!(md.contains("| --- | --- |"));
-        assert!(md.contains("| Alice | 30 |"));
-    }
-
-    #[test]
-    fn should_build_markdown_with_empty_header_for_headerless_rows() {
-        let rows = vec![
-            vec!["Alice".to_string(), "NYC".to_string()],
-            vec!["Bob".to_string(), "LA".to_string()],
-        ];
-
-        let markdown = build_markdown_table(&rows, false);
-
-        assert!(markdown.starts_with("|  |  |\n| --- | --- |\n"));
-        assert!(markdown.contains("| Alice | NYC |"));
-        assert!(markdown.contains("| Bob | LA |"));
-    }
-
-    #[tokio::test]
-    async fn test_csv_extractor_plugin_interface() {
-        let extractor = CsvExtractor::new();
-        assert_eq!(extractor.name(), "csv-extractor");
-        assert_eq!(extractor.version(), env!("CARGO_PKG_VERSION"));
-        assert_eq!(extractor.priority(), 60);
-        assert_eq!(
-            extractor.supported_mime_types(),
-            &["text/csv", "text/tab-separated-values"]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_csv_extractor_output() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"Name,Age,City\nAlice,30,NYC\nBob,25,LA\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction should succeed");
-
-        assert!(!result.tables.is_empty());
-        assert!(matches!(
-            result.elements.as_slice(),
-            [crate::types::internal::InternalElement {
-                kind: crate::types::internal::ElementKind::Table { table_index: 0 },
-                ..
-            }]
-        ));
-        let markdown = crate::rendering::render_markdown(&result);
-        assert!(markdown.contains("| Name | Age | City |"));
-        assert!(markdown.contains("| Alice | 30 | NYC |"));
-        assert!(!markdown.contains("Row 1:"));
-
-        let plain = crate::rendering::render_plain(&result);
-        assert_eq!(plain, "Name Age City\nAlice 30 NYC\nBob 25 LA");
-        assert!(!plain.contains('|'));
-
-        if let Some(FormatMetadata::Csv(csv_meta)) = &result.metadata.format {
-            assert!(csv_meta.has_header);
-        } else {
-            panic!("Expected FormatMetadata::Csv");
-        }
-    }
-
-    #[tokio::test]
-    async fn should_render_headerless_csv_without_promoting_first_data_row() {
-        // A numeric first row is unambiguously data, so it stays headerless and
-        // the first row is not promoted into the header. (An all-text first row
-        // is treated as a header instead — see xberg-io/xberg#1369.)
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"1,2,3\n4,5,6\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction should succeed");
-
-        let markdown = crate::rendering::render_markdown(&result);
-        assert!(markdown.starts_with("|  |  |  |\n| --- | --- | --- |\n"));
-        assert!(markdown.contains("| 1 | 2 | 3 |"));
-        assert!(markdown.contains("| 4 | 5 | 6 |"));
-
-        let plain = crate::rendering::render_plain(&result);
-        assert_eq!(plain, "1 2 3\n4 5 6");
-    }
-
-    #[tokio::test]
-    async fn test_csv_extractor_quoted_fields() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"Name,Description\n\"Smith, John\",\"Has a comma, inside\"\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction with quoted fields should succeed");
-
-        assert!(!result.tables.is_empty());
-    }
-
-    #[test]
-    fn test_detect_delimiter_comma() {
-        assert_eq!(detect_delimiter("a,b,c\n1,2,3\n4,5,6"), ',');
-    }
-
-    #[test]
-    fn test_detect_delimiter_semicolon() {
-        assert_eq!(detect_delimiter("a;b;c\n1;2;3\n4;5;6"), ';');
-    }
-
-    #[test]
-    fn test_detect_delimiter_pipe() {
-        assert_eq!(detect_delimiter("a|b|c\n1|2|3\n4|5|6"), '|');
-    }
-
-    #[test]
-    fn test_detect_delimiter_tab() {
-        assert_eq!(detect_delimiter("a\tb\tc\n1\t2\t3\n4\t5\t6"), '\t');
-    }
-
-    #[test]
-    fn test_detect_delimiter_semicolons_with_commas_in_values() {
-        assert_eq!(
-            detect_delimiter("\"last, first\";age;city\n\"doe, john\";30;NYC\n\"smith, jane\";25;LA"),
-            ';'
-        );
-    }
-
-    #[test]
-    fn test_decode_csv_bytes_shift_jis() {
-        let shift_jis_data = vec![
-            0x96u8, 0xbc, 0x91, 0x4f, 0x2c, 0x94, 0x4e, 0x97, 0xee, 0x2c, 0x8f, 0x5a, 0x8f, 0x8a,
-        ];
-
-        let decoded = decode_csv_bytes(&shift_jis_data);
-
-        assert!(decoded.contains("名前"), "Should contain '名前' (Name)");
-        assert!(decoded.contains("年齢"), "Should contain '年齢' (Age)");
-        assert!(decoded.contains("住所"), "Should contain '住所' (Address)");
-
-        assert!(
-            !decoded.contains("□"),
-            "Should not contain mojibake replacement characters"
-        );
-        assert!(
-            !decoded.contains("\u{FFFD}"),
-            "Should not contain Unicode replacement characters"
-        );
-    }
-
-    #[test]
-    fn test_decode_csv_bytes_utf8() {
-        let utf8_data = "名前,年齢,住所".as_bytes();
-        let decoded = decode_csv_bytes(utf8_data);
-        assert_eq!(decoded, "名前,年齢,住所");
-    }
-
-    #[test]
-    fn test_detect_header_with_numeric_data() {
-        let rows = vec![
-            vec!["Name".to_string(), "Age".to_string(), "Score".to_string()],
-            vec!["Alice".to_string(), "30".to_string(), "95.5".to_string()],
-            vec!["Bob".to_string(), "25".to_string(), "88.0".to_string()],
-        ];
-        assert!(detect_header(&rows), "Should detect header when data rows have numbers");
-    }
-
-    #[test]
-    fn test_detect_header_all_text() {
-        let rows = vec![
-            vec!["Name".to_string(), "City".to_string()],
-            vec!["Alice".to_string(), "NYC".to_string()],
-            vec!["Bob".to_string(), "LA".to_string()],
-        ];
-        assert!(
-            detect_header(&rows),
-            "an all-text first row is the header by CSV convention, not a blank synthetic header (#1369)"
-        );
-    }
-
-    #[test]
-    fn all_text_csv_renders_first_row_as_header_not_blank() {
-        // Regression for xberg-io/xberg#1369: an all-text table must render its
-        // first row as the header, not a synthetic blank header with the real
-        // header pushed down into the data.
-        let rows = vec![
-            vec!["Name".to_string(), "City".to_string()],
-            vec!["Alice".to_string(), "NYC".to_string()],
-            vec!["Bob".to_string(), "LA".to_string()],
-        ];
-        let has_header = detect_header(&rows);
-        let markdown = build_markdown_table(&rows, has_header);
-
-        assert!(has_header);
-        assert!(
-            !markdown.contains("|  |  |"),
-            "must not emit a blank synthetic header row"
-        );
-        assert!(markdown.starts_with("| Name | City |\n| --- | --- |\n"));
-        assert!(markdown.contains("| Alice | NYC |"));
-    }
-
-    #[test]
-    fn test_detect_header_numeric_first_row() {
-        let rows = vec![
-            vec!["1".to_string(), "2".to_string(), "3".to_string()],
-            vec!["4".to_string(), "5".to_string(), "6".to_string()],
-        ];
-        assert!(
-            !detect_header(&rows),
-            "Should not detect header when first row has numbers"
-        );
-    }
-
-    #[test]
-    fn nan_inf_are_not_numeric() {
-        assert!(!is_csv_number("NaN"));
-        assert!(!is_csv_number("inf"));
-        assert!(!is_csv_number("-Infinity"));
-        assert!(!is_csv_number("nan"));
-        assert!(is_csv_number("42"));
-        assert!(is_csv_number("-3.14"));
-        assert!(is_csv_number("1e6"));
-    }
-
-    #[test]
-    fn header_row_of_nan_inf_labels_still_detected_as_header() {
-        let rows = vec![
-            vec!["NaN".to_string(), "inf".to_string(), "label".to_string()],
-            vec!["1".to_string(), "2".to_string(), "x".to_string()],
-        ];
-        assert!(
-            detect_header(&rows),
-            "header of NaN/inf/label words must be treated as a header, not numeric data"
-        );
-    }
-
-    #[test]
-    fn test_infer_column_types_basic() {
-        let rows = vec![
-            vec!["Name".to_string(), "Age".to_string(), "Date".to_string()],
-            vec!["Alice".to_string(), "30".to_string(), "2024-01-15".to_string()],
-            vec!["Bob".to_string(), "25".to_string(), "2024-02-20".to_string()],
-        ];
-        let types = infer_column_types(&rows, true);
-        assert_eq!(types.len(), 3);
-        assert_eq!(types[0], "text");
-        assert_eq!(types[1], "numeric");
-        assert_eq!(types[2], "date");
-    }
-
-    #[tokio::test]
-    async fn test_csv_extractor_header_detection_metadata() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"Name,Age,City\nAlice,30,NYC\nBob,25,LA\n";
-
-        let result = extractor.extract_content(csv_data, "text/csv", &config).await.unwrap();
-
-        if let Some(FormatMetadata::Csv(csv_meta)) = &result.metadata.format {
-            assert!(csv_meta.has_header);
-            assert!(csv_meta.column_types.is_some(), "Should have column_types metadata");
-        } else {
-            panic!("Expected FormatMetadata::Csv");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_csv_extractor_real_file() {
-        let test_file =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_documents/csv/data_table.csv");
-        if !test_file.exists() {
-            return;
-        }
-        let content = std::fs::read(&test_file).expect("Failed to read test CSV");
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let result = extractor.extract_content(&content, "text/csv", &config).await.unwrap();
-
-        assert!(!result.tables.is_empty());
-    }
-
-    #[tokio::test]
-    async fn plain_comma_csv_parses_identically_with_no_csv_config_set() {
-        // Regression guard: introducing `ExtractionConfig::csv` must not change
-        // default behavior when it is left `None`. ~keep
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        assert!(config.csv.is_none());
-        let csv_data = b"Name,Age,City\nAlice,30,NYC\nBob,25,LA\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction should succeed");
-
-        assert_eq!(
-            result.tables[0].cells,
-            vec![
-                vec!["Name".to_string(), "Age".to_string(), "City".to_string()],
-                vec!["Alice".to_string(), "30".to_string(), "NYC".to_string()],
-                vec!["Bob".to_string(), "25".to_string(), "LA".to_string()],
-            ]
-        );
-
-        let plain = crate::rendering::render_plain(&result);
-        assert_eq!(plain, "Name Age City\nAlice 30 NYC\nBob 25 LA");
-    }
-
-    #[tokio::test]
-    async fn configured_semicolon_delimiter_is_used_instead_of_auto_detection() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig {
-            csv: Some(crate::core::config::CsvConfig {
-                delimiter: Some(";".to_string()),
-                comment_prefixes: vec![],
-            }),
-            ..Default::default()
-        };
-        // A single-row, single-delimiter-occurrence sample defeats consistency-based
-        // auto-detection (`detect_delimiter` needs >= 2 rows to score a candidate),
-        // so this only parses correctly when the configured delimiter is honored. ~keep
-        let csv_data = b"Name;Age;City\nAlice;30;NYC\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction with configured delimiter should succeed");
-
-        assert_eq!(
-            result.tables[0].cells,
-            vec![
-                vec!["Name".to_string(), "Age".to_string(), "City".to_string()],
-                vec!["Alice".to_string(), "30".to_string(), "NYC".to_string()],
-            ]
-        );
-
-        if let Some(FormatMetadata::Csv(csv_meta)) = &result.metadata.format {
-            assert_eq!(csv_meta.delimiter.as_deref(), Some(";"));
-        } else {
-            panic!("Expected FormatMetadata::Csv");
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_comment_prefix_skips_matching_lines() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig {
-            csv: Some(crate::core::config::CsvConfig {
-                delimiter: None,
-                comment_prefixes: vec!["#".to_string()],
-            }),
-            ..Default::default()
-        };
-        let csv_data = b"# this is a comment\nName,Age,City\n# another comment\nAlice,30,NYC\nBob,25,LA\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction with comment prefix should succeed");
-
-        assert_eq!(
-            result.tables[0].cells,
-            vec![
-                vec!["Name".to_string(), "Age".to_string(), "City".to_string()],
-                vec!["Alice".to_string(), "30".to_string(), "NYC".to_string()],
-                vec!["Bob".to_string(), "25".to_string(), "LA".to_string()],
-            ]
-        );
-
-        let plain = crate::rendering::render_plain(&result);
-        assert_eq!(plain, "Name Age City\nAlice 30 NYC\nBob 25 LA");
-        assert!(!plain.contains('#'));
-    }
-
-    #[test]
-    fn strip_comment_lines_is_a_no_op_when_no_prefixes_are_configured() {
-        let text = "a,b\n#c,d\n";
-        assert_eq!(strip_comment_lines(text, &[]), Cow::Borrowed(text));
-    }
-
-    #[test]
-    fn strip_comment_lines_drops_lines_whose_trimmed_start_matches_a_prefix() {
-        let text = "# header comment\na,b,c\n  # indented comment\n1,2,3\n";
-        let filtered = strip_comment_lines(text, &["#".to_string()]);
-        assert_eq!(filtered, "a,b,c\n1,2,3\n");
-    }
-
-    fn csv_warnings(doc: &crate::types::internal::InternalDocument) -> Vec<String> {
-        doc.processing_warnings
-            .iter()
-            .filter(|w| w.source == CSV_WARNING_SOURCE)
-            .map(|w| w.message.to_string())
-            .collect()
-    }
-
-    /// #171: `build_markdown_table` interpolates cell text into `| ... |` rows
-    /// with no escaping. A cell containing a literal `|` inserts a phantom
-    /// column boundary into the rendered Markdown, even though `Table::cells`
-    /// (the underlying data) is untouched.
-    #[tokio::test]
-    async fn should_warn_when_a_cell_contains_an_unescaped_pipe() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"Name,Note\nAlice,\"a | b\"\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction should succeed");
-
-        let warnings = csv_warnings(&result);
-        assert_eq!(warnings.len(), 1, "expected exactly one csv warning, got {warnings:?}");
-        assert!(
-            warnings[0].contains("'|'") && warnings[0].contains("misaligned"),
-            "warning must describe the unescaped pipe corruption, got {warnings:?}"
-        );
-        // The underlying cell data is untouched -- only the rendered Markdown is at risk.
-        assert_eq!(
-            result.tables[0].cells,
-            vec![
-                vec!["Name".to_string(), "Note".to_string()],
-                vec!["Alice".to_string(), "a | b".to_string()],
-            ]
-        );
-    }
-
-    /// #171: a cell containing an embedded newline (RFC 4180 permits this inside a
-    /// quoted field) breaks the one-row-per-line Markdown table structure the same
-    /// way an unescaped `|` does.
-    #[tokio::test]
-    async fn should_warn_when_a_cell_contains_an_embedded_newline() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"Name,Note\nAlice,\"line one\nline two\"\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction should succeed");
-
-        let warnings = csv_warnings(&result);
-        assert_eq!(warnings.len(), 1, "expected exactly one csv warning, got {warnings:?}");
-    }
-
-    /// An ordinary CSV file with no pipes or embedded newlines in any cell must not warn.
-    #[tokio::test]
-    async fn plain_csv_with_no_pipes_or_newlines_produces_zero_warnings() {
-        let extractor = CsvExtractor::new();
-        let config = ExtractionConfig::default();
-        let csv_data = b"Name,Age,City\nAlice,30,NYC\nBob,25,LA\n";
-
-        let result = extractor
-            .extract_content(csv_data, "text/csv", &config)
-            .await
-            .expect("CSV extraction should succeed");
-
-        assert!(
-            csv_warnings(&result).is_empty(),
-            "an ordinary CSV file must not warn, got {:?}",
-            csv_warnings(&result)
-        );
-    }
-}
+mod tests;

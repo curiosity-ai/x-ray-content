@@ -1,7 +1,16 @@
 ---
-description: "Chunking, embeddings, and RAG pipeline integration"
-name: chunking-embeddings
-priority: critical
+type: Playbook
+title: Chunking Embeddings
+description: "Change text chunking, embeddings or RAG configuration and code."
+paths:
+  - "crates/xberg/src/chunking/**"
+  - "crates/xberg/src/embeddings/**"
+x-ai-rulez:
+  kind: skill
+  id: chunking-embeddings
+  metadata:
+    priority: critical
+    name: chunking-embeddings
 ---
 
 # Chunking & Embeddings
@@ -106,4 +115,4 @@ WASM-safe.
 
 - **extraction-pipeline-patterns** — text extraction preceding chunking
 - **config-loading-precedence** — how `ChunkingConfig` is resolved and why typos are silent
-- **feature-flag-policy** — `embeddings` vs `static-embeddings` vs `embedding-presets`
+- **feature-flag-conventions** — `embeddings` vs `static-embeddings` vs `embedding-presets`

@@ -3,22 +3,23 @@ name: Benchmarks
 on:
   workflow_dispatch:
     inputs:
-      branch:
-        description: "Optional branch or commit (defaults to the dispatched revision)"
-        required: false
-        default: ""
-        type: string
       timeout:
         description: "Timeout per document in seconds"
         required: false
         default: "900"
         type: string
+      profile:
+        description: "full: every release cell, then publish. smoke: setup plus one cell per benchmark job type, validated and aggregated, never published"
+        required: false
+        default: full
+        type: choice
+        options: [full, smoke]
 
 env:
   ITERATIONS: "3"
   TIKA_VERSION: "3.3.1"
   TIKA_SHA256: "0e8ee9795ac4244feab466f4a5a9c3b94675af392848243842cb6e1e69d27103"
-  ORT_VERSION: "1.24.2"
+  ORT_VERSION: "1.32.0"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -33,7 +34,7 @@ env:
 
 concurrency:
   group: benchmarks-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -44,24 +45,24 @@ defaults:
 
 jobs:
   setup:
+    if: github.ref == 'refs/heads/main'
     name: Build harness + native libs
     runs-on: ubuntu-24.04-arm
+    env:
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
       id-token: write
     outputs:
       artifact-name: benchmarks-target
-      source-sha: ${{ steps.source-revision.outputs.sha }}
+      source-sha: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.inputs.branch || github.sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
-      - name: Pin benchmark source revision
-        id: source-revision
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
 
@@ -78,6 +79,9 @@ jobs:
           use-sccache: "false"
           disable-cache: "false"
           report-stats: "true"
+          # No job in this workflow measures coverage, and the cargo-llvm-cov asset download
+          # fails its checksum intermittently on the arm64 runners. ~keep
+          install-llvm-cov: "false"
 
       - name: Setup ONNX Runtime
         uses: ./.github/actions/setup-onnx-runtime
@@ -87,19 +91,47 @@ jobs:
       - name: Setup Layout Models
         uses: ./.github/actions/setup-layout-models
 
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      - name: Install Python and uv for benchmark dependency contracts
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
 
       - name: Validate benchmark scripts
-        run: task benchmark:validate:scripts
+        run: mise run benchmark:validate:scripts
+
+      # Three fat-LTO all-feature links run in this job (harness, instrumented CLI, CLI); a run with
+      # no swap was OOM-killed (exit 143). Take 32 GiB when the disk allows, never less than 16. ~keep
+      - name: Provision swap for fat-LTO release links
+        env:
+          SWAP_SIZE_GIB: "32"
+          SWAP_MIN_GIB: "16"
+        run: mise run benchmark:setup:swap
 
       - name: Cache benchmark harness
         uses: ./.github/actions/cache-benchmark-harness
         with:
           build-profile: release
 
+      # `ort-dynamic` matches the released CLI: ONNX Runtime is not linked and loads on first
+      # model use, from the ORT_DYLIB_PATH each benchmark job's setup-onnx-runtime exports.
+      # No linker order file here: every job in this workflow runs on aarch64, and publish.yaml
+      # ships the aarch64-gnu CLI without one -- its thin-LTO link renames promoted local
+      # functions per module, so the training-run names would not match. Generating one anyway
+      # failed the instrumented fat-LTO link outright (R_AARCH64_CALL26 against __llvm_profile_*),
+      # so the benchmark measures the same layout the release ships. ~keep
       - name: Build xberg-cli (release, all features + Sceptre tract diagnostic)
-        run: cargo build --locked --release -p xberg-cli --features all,xberg/sceptre-ocr-tract
+        run: cargo build --locked --release -p xberg-cli --features all,ort-dynamic,xberg/sceptre-ocr-tract
 
       # Bench cohorts span pdf/office/markup/ebook/email/data/images across the
       # xberg + 6 competitor jobs -- no glob subset is safe here. ~keep
@@ -112,6 +144,7 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_BENCHMARK_SA }}
 
+      # gcloud stays on its setup action: it consumes the auth step's workload-identity credentials. ~keep
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
 
@@ -123,35 +156,36 @@ jobs:
           GCP_BENCHMARK_BUCKET: ${{ secrets.GCP_BENCHMARK_BUCKET }}
         run: scripts/benchmarks/restore-corpus-cache.sh
 
+      # CI Rust cannot fetch the license-restricted `.corpus-cache/` pages, so the xberg tests that
+      # read them skip there; this job has the cache, so it runs them with the requirement on. ~keep
+      - name: Run the xberg tests that read the reference corpus cache
+        env:
+          XBERG_REQUIRE_TEST_FIXTURES: "1"
+          XBERG_REQUIRE_CORPUS_CACHE: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p xberg --features pdf --lib -- pdf::native::text::tests
+          cargo test --locked --release -p xberg --features pdf --test pdf_parsebench_table_assembly
+
       - name: Validate ground truth
         run: >-
           cargo run --locked --release -p benchmark-harness -- validate-gt
           --fixtures tools/benchmark-harness/fixtures --strict
 
-      - name: Validate benchmark cohorts
+      - name: Validate workflow matrix against harness contracts
         run: |
           set -euo pipefail
-          cargo test --locked --release -p benchmark-harness 'cohort::tests::' 2>&1 | tee /tmp/cohort-tests.log
-          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' /tmp/cohort-tests.log; then
-            echo "::error::'cohort::tests::' matched 0 tests -- benchmark cohort validation silently stopped executing" >&2
-            exit 1
-          fi
+          scripts/ci/benchmarks/validate-workflow-matrix.py --profile full
+          scripts/ci/benchmarks/validate-workflow-matrix.py --profile smoke
 
-      - name: Validate benchmark harness contracts
-        # --no-fail-fast: cargo stops after the first failing test BINARY, so a
-        # single broken contract hides the other targets entirely. Run 31632507453
-        # reported results for only two of these four because fixture_validation
-        # failed; whether the remaining two also failed was unknowable from the log.
-        run: >-
-          cargo test --locked --release -p benchmark-harness --no-fail-fast
-          --test validate_artifacts --test lossless_aggregation
-          --test fixture_validation --test aggregate_schema
-
-      - name: Validate workflow matrix against harness contracts
-        run: scripts/ci/benchmarks/validate-workflow-matrix.py
+      - name: Validate OmniDocBench cohort fixtures resolve
+        run: scripts/ci/benchmarks/validate-cohort-fixtures.py
 
       - name: Package reference corpus cache
-        run: tar -C test_documents -cf corpus-cache.tar .corpus-cache/pdf .corpus-cache/ground_truth
+        run: >-
+          tar -C test_documents -cf corpus-cache.tar
+          --exclude='.reference-ocr-cache/omnidocbench/corpus.lock.fragment.json'
+          .corpus-cache/pdf .corpus-cache/ground_truth .reference-ocr-cache/omnidocbench
 
       - name: Upload reference corpus cache
         uses: actions/upload-artifact@v7
@@ -184,7 +218,82 @@ jobs:
       - name: Log disk space after artifact upload
         run: scripts/ci/validate/show-disk-space.sh "Disk space after artifact upload"
 
+  validate-harness:
+    if: github.ref == 'refs/heads/main'
+    name: Validate benchmark harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+
+      - name: Free disk space
+        uses: xberg-io/actions/free-disk-space-linux@v1
+
+      - name: Install system dependencies
+        uses: ./.github/actions/install-system-deps
+
+      - name: Setup Rust
+        uses: xberg-io/actions/setup-rust@v1
+        with:
+          cache-key-prefix: benchmarks-validate-harness
+          install-llvm-cov: "false"
+
+      - name: Setup ONNX Runtime
+        uses: ./.github/actions/setup-onnx-runtime
+        with:
+          ort-version: ${{ env.ORT_VERSION }}
+
+      - name: Fetch test_documents fixtures
+        uses: xberg-io/actions/fetch-test-documents@v1
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_BENCHMARK_SA }}
+
+      # gcloud stays on its setup action: it consumes the auth step's workload-identity credentials. ~keep
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Install zstd (corpus cache decompression)
+        run: sudo apt-get install -y zstd
+
+      - name: Restore reference corpus cache
+        env:
+          GCP_BENCHMARK_BUCKET: ${{ secrets.GCP_BENCHMARK_BUCKET }}
+        run: scripts/benchmarks/restore-corpus-cache.sh
+
+      - name: Validate OmniDocBench cohort fixtures resolve
+        run: scripts/ci/benchmarks/validate-cohort-fixtures.py
+
+      # ~keep These deterministic tests validate configuration and artifact contracts; they do
+      # ~keep not measure the release binaries built by setup and must not trigger another fat-LTO link.
+      - name: Validate benchmark cohorts
+        run: |
+          set -euo pipefail
+          cargo test --locked -p benchmark-harness --lib 'cohort::tests::' 2>&1 | tee /tmp/cohort-tests.log
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' /tmp/cohort-tests.log; then
+            echo "::error::'cohort::tests::' matched 0 tests -- benchmark cohort validation silently stopped executing" >&2
+            exit 1
+          fi
+
+      - name: Validate benchmark harness contracts
+        # ~keep --no-fail-fast runs every named test binary, so one broken contract does not hide
+        # ~keep failures in the other targets (observed in run 31632507453).
+        run: >-
+          cargo test --locked -p benchmark-harness --no-fail-fast
+          --test validate_artifacts --test lossless_aggregation
+          --test fixture_validation --test aggregate_schema
+
   prefetch-tika:
+    if: github.ref == 'refs/heads/main' && inputs.profile != 'smoke'
     name: Prefetch Apache Tika
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
@@ -208,6 +317,7 @@ jobs:
           retention-days: 7
 
   bench-rust:
+    if: github.ref == 'refs/heads/main'
     name: bench-rust (${{ matrix.pipeline }}, ${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: setup
     # Previously split heavy pipelines (layout/paddle/sceptre) onto runner-large-arm64 and
@@ -215,6 +325,11 @@ jobs:
     # leg now runs on the same hosted arm64 machine — figures need re-baselining before they
     # are compared against numbers published from the old runners.
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
@@ -229,6 +344,8 @@ jobs:
           - sceptre-ort
           - sceptre-ort-layout
           - sceptre-ort-autorotate
+          - auto-ocr
+          - auto-ocr-paddle
         output_format: [markdown, plaintext]
         mode: [single-file, batch]
         cohort:
@@ -240,12 +357,23 @@ jobs:
           - native-email-fast
           - native-data-fast
           - ocr-images-fast
+          - omnidocbench-native-v1
+          - omnidocbench-ocr-v1
+        # One value per run; `exclude` entries keyed on `profile: smoke` trim a smoke run to the
+        # cells in bench_matrix's SMOKE_ARTIFACTS (validate-workflow-matrix.py --profile smoke). ~keep
+        profile: ["${{ inputs.profile || 'full' }}"]
         # The layout pipeline only benefits rendered-page formats (PDF, images); for the other
         # families a layout run would merely duplicate baseline, so drop those cells.
         # The PaddleOCR-engine variants (baseline-paddle, layout-paddle) force OCR, so they run ONLY
         # on the OCR cohorts (ocr-pdf-fast-b4, ocr-images-fast); drop them from every non-OCR cohort.
         # Sceptre ORT remains a release comparison for OCR PDFs. Its image coverage runs against the
         # bounded structured-image diagnostic cohort below, outside the published release contract.
+        # Layout pipelines run markdown only (plain output discards layout structure). The auto-OCR
+        # variants leave force_ocr unset and run only on the OCR PDF cohort (image fixtures are OCR'd
+        # regardless, so an image cell would duplicate the baseline); they are optional cells.
+        # OmniDocBench is a 100/50-page reference corpus (test_documents/.reference-ocr-cache):
+        # run it markdown/single-file only, the native pages on baseline+layout and the scans on
+        # auto-ocr+sceptre-ort, so the matrix stays bounded. Smoke never runs it.
         # NOTE: keep this block a clean list of `- {...}` entries — the validate-workflow-matrix.py
         # exclude parser stops at the first non-entry line, so do not intersperse comments here.
         exclude:
@@ -287,11 +415,63 @@ jobs:
           - { pipeline: sceptre-ort-autorotate, cohort: native-email-fast }
           - { pipeline: sceptre-ort-autorotate, cohort: native-data-fast }
           - { pipeline: sceptre-ort-autorotate, cohort: ocr-images-fast }
+          - { pipeline: layout, output_format: plaintext }
+          - { pipeline: layout-paddle, output_format: plaintext }
+          - { pipeline: sceptre-ort-layout, output_format: plaintext }
+          - { pipeline: auto-ocr, cohort: native-pdf-fast-b8 }
+          - { pipeline: auto-ocr, cohort: native-office-fast }
+          - { pipeline: auto-ocr, cohort: native-markup-fast }
+          - { pipeline: auto-ocr, cohort: native-ebook-fast }
+          - { pipeline: auto-ocr, cohort: native-email-fast }
+          - { pipeline: auto-ocr, cohort: native-data-fast }
+          - { pipeline: auto-ocr-paddle, cohort: native-pdf-fast-b8 }
+          - { pipeline: auto-ocr-paddle, cohort: native-office-fast }
+          - { pipeline: auto-ocr-paddle, cohort: native-markup-fast }
+          - { pipeline: auto-ocr-paddle, cohort: native-ebook-fast }
+          - { pipeline: auto-ocr-paddle, cohort: native-email-fast }
+          - { pipeline: auto-ocr-paddle, cohort: native-data-fast }
+          - { pipeline: auto-ocr, cohort: ocr-images-fast }
+          - { pipeline: auto-ocr-paddle, cohort: ocr-images-fast }
+          - { profile: smoke, pipeline: layout }
+          - { profile: smoke, pipeline: baseline-paddle }
+          - { profile: smoke, pipeline: layout-paddle }
+          - { profile: smoke, pipeline: sceptre-ort }
+          - { profile: smoke, pipeline: sceptre-ort-layout }
+          - { profile: smoke, pipeline: sceptre-ort-autorotate }
+          - { profile: smoke, pipeline: auto-ocr }
+          - { profile: smoke, pipeline: auto-ocr-paddle }
+          - { profile: smoke, output_format: plaintext }
+          - { profile: smoke, cohort: native-office-fast }
+          - { profile: smoke, cohort: native-markup-fast }
+          - { profile: smoke, cohort: native-ebook-fast }
+          - { profile: smoke, cohort: native-email-fast }
+          - { profile: smoke, cohort: native-data-fast }
+          - { profile: smoke, mode: batch, cohort: ocr-pdf-fast-b4 }
+          - { profile: smoke, mode: batch, cohort: ocr-images-fast }
+          - { cohort: omnidocbench-native-v1, pipeline: baseline-paddle }
+          - { cohort: omnidocbench-native-v1, pipeline: layout-paddle }
+          - { cohort: omnidocbench-native-v1, pipeline: sceptre-ort }
+          - { cohort: omnidocbench-native-v1, pipeline: sceptre-ort-layout }
+          - { cohort: omnidocbench-native-v1, pipeline: sceptre-ort-autorotate }
+          - { cohort: omnidocbench-native-v1, pipeline: auto-ocr }
+          - { cohort: omnidocbench-native-v1, pipeline: auto-ocr-paddle }
+          - { cohort: omnidocbench-native-v1, output_format: plaintext }
+          - { cohort: omnidocbench-native-v1, mode: batch }
+          - { cohort: omnidocbench-ocr-v1, pipeline: baseline }
+          - { cohort: omnidocbench-ocr-v1, pipeline: layout }
+          - { cohort: omnidocbench-ocr-v1, pipeline: baseline-paddle }
+          - { cohort: omnidocbench-ocr-v1, pipeline: layout-paddle }
+          - { cohort: omnidocbench-ocr-v1, pipeline: sceptre-ort-layout }
+          - { cohort: omnidocbench-ocr-v1, pipeline: sceptre-ort-autorotate }
+          - { cohort: omnidocbench-ocr-v1, pipeline: auto-ocr-paddle }
+          - { cohort: omnidocbench-ocr-v1, output_format: plaintext }
+          - { cohort: omnidocbench-ocr-v1, mode: batch }
+          - { profile: smoke, cohort: omnidocbench-native-v1 }
+          - { profile: smoke, cohort: omnidocbench-ocr-v1 }
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -305,6 +485,7 @@ jobs:
           cache-key-prefix: benchmarks-rust-${{ matrix.pipeline }}
           use-sccache: "true"
           report-stats: "true"
+          install-llvm-cov: "false"
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -344,15 +525,79 @@ jobs:
       # Python with pip (matching the competitor jobs) before the model download.
       - name: Setup Python (PaddleOCR model download)
         if: contains(matrix.pipeline, 'paddle')
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-paddle-hf
-          install-command: "python -m pip install --disable-pip-version-check 'huggingface_hub>=0.34,<2'"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        if: contains(matrix.pipeline, 'paddle')
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        if: contains(matrix.pipeline, 'paddle')
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-paddle-hf-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-paddle-hf-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        if: contains(matrix.pipeline, 'paddle')
+        run: python -m pip install --disable-pip-version-check 'huggingface_hub>=0.34,<2'
+      - name: Add the virtualenv to PATH
+        if: contains(matrix.pipeline, 'paddle')
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Setup PaddleOCR Models
         if: contains(matrix.pipeline, 'paddle')
         uses: ./.github/actions/setup-paddle-ocr-models
+
+      # ~keep The default Tesseract image route re-reads an unreliable photo with PaddleOCR only
+      # when the default PaddleOCR models (pp-ocrv6 det, rec and dict, textline classifier) are
+      # already cached (`OcrConfig::image_paddle_fallback`); it never downloads them itself. One
+      # PaddleOCR extraction fetches exactly the set the fallback probes. The key hashes the pinned
+      # model list (model_manager.rs) and the default version and tier (config.rs).
+      # Layout legs never take the fallback (layout detection makes a request ineligible).
+      - name: Cache default PaddleOCR models (image fallback)
+        if: matrix.cohort == 'ocr-images-fast' && matrix.pipeline == 'baseline'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface/hub
+          key: paddle-ocr-v6-default-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/xberg/src/paddle_ocr/model_manager.rs', 'crates/xberg/src/paddle_ocr/config.rs') }}
+      - name: Pre-warm default PaddleOCR models (image fallback)
+        if: matrix.cohort == 'ocr-images-fast' && matrix.pipeline == 'baseline'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ./target/release/xberg extract test_documents/images/test_hello_world.png \
+              --ocr true --force-ocr true --ocr-backend paddle-ocr --ocr-language eng \
+              --no-cache true --format json >/dev/null; then
+              exit 0
+            fi
+            echo "::warning::PaddleOCR model pre-warm attempt $attempt failed" >&2
+            sleep $((attempt * 20))
+          done
+          echo "::error::PaddleOCR models could not be fetched for the image fallback" >&2
+          exit 1
+
+      # ~keep Runs before the benchmark: a missing model, a changed gate or a build without
+      # PaddleOCR would let every image row silently keep Tesseract's read. cord_receipt_02 is an
+      # ocr-images-fast photo the fallback must replace; failing here leaves this cell without
+      # results, so validate-artifacts blocks publication instead of publishing a zero-fire run.
+      - name: Assert the PaddleOCR image fallback fires
+        if: matrix.cohort == 'ocr-images-fast' && matrix.pipeline == 'baseline'
+        run: |
+          set -euo pipefail
+          result="$(./target/release/xberg extract test_documents/images/cord_receipt_02.jpg \
+            --ocr-language eng --no-cache true --format json)"
+          page_backend="$(jq -r '.result.pages[0].ocr_confidence.backend // "none"' <<<"$result")"
+          fallback_backend="$(jq -r '.result.metadata.ocr_fallback_backend // "none"' <<<"$result")"
+          if [ "$page_backend" != "paddle-ocr" ] && [ "$fallback_backend" != "paddle-ocr" ]; then
+            echo "::error::PaddleOCR image fallback did not fire on cord_receipt_02.jpg (pages[0].ocr_confidence.backend: $page_backend, metadata.ocr_fallback_backend: $fallback_backend)" >&2
+            exit 1
+          fi
+          echo "PaddleOCR image fallback fired (pages[0].ocr_confidence.backend: $page_backend, metadata.ocr_fallback_backend: $fallback_backend)"
 
       - name: Pre-warm Sceptre ORT models
         if: contains(matrix.pipeline, 'sceptre-ort')
@@ -385,6 +630,11 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          # OmniDocBench descriptors live beside the committed corpus, not under fixtures/. ~keep
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
+          # One locked text-layer page has a known native extraction gap (99/100), and its cells
+          # are contractually optional; every other xberg cohort keeps the strict 1.0 default. ~keep
+          MIN_SUCCESS_RATE: ${{ matrix.cohort == 'omnidocbench-native-v1' && '0.99' || '' }}
         run: scripts/benchmarks/run-benchmark.sh
 
       - name: Upload artifacts
@@ -412,6 +662,7 @@ jobs:
   # Pdfium is part of the native cohort's pinned release contract, so the `bench-` prefix keeps
   # these required cells visible to the workflow/contract validator and aggregation gate. ~keep
   bench-pdfium:
+    if: github.ref == 'refs/heads/main' && inputs.profile != 'smoke'
     name: pdfium-benchmark (baseline, ${{ matrix.output_format }}, ${{ matrix.mode }})
     needs: setup
     runs-on: ubuntu-24.04-arm
@@ -426,8 +677,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -441,6 +691,7 @@ jobs:
           cache-key-prefix: benchmarks-rust-pdfium
           use-sccache: "true"
           report-stats: "true"
+          install-llvm-cov: "false"
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -476,10 +727,8 @@ jobs:
         with:
           ort-version: ${{ env.ORT_VERSION }}
 
-      - name: Download Pdfium runtime (pinned to the checked-in bindings' release)
+      - name: Download Pdfium runtime (pinned by scripts/pdfium-version)
         uses: ./.github/actions/download-pdfium
-        with:
-          pdfium-version: "7678"
 
       - name: Run benchmark
         env:
@@ -503,6 +752,7 @@ jobs:
           retention-days: 30
 
   sceptre-structured-diagnostic:
+    if: github.ref == 'refs/heads/main' && inputs.profile != 'smoke'
     name: sceptre structured-image diagnostic (${{ matrix.pipeline }}, ${{ matrix.mode }})
     needs: setup
     runs-on: ubuntu-24.04-arm
@@ -517,7 +767,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
+          ref: ${{ github.sha }}
           submodules: recursive
 
       - name: Free disk space
@@ -594,8 +844,14 @@ jobs:
   bench-docling:
     name: docling (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust]
-    if: ${{ needs.setup.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (needs.setup.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
@@ -605,7 +861,7 @@ jobs:
         mode: [single-file, batch]
         output_format: [markdown, plaintext]
         # Docling supports the multi-format families it has native readers for (office,
-        # markup, data) plus images; ebook/email are xberg-only. Cells for formats Docling
+        # markup, data) plus images; it has no ebook or email reader. Cells for formats Docling
         # cannot read are best-effort in the release contract, so partial coverage is fine.
         cohort:
           - native-pdf-fast-b8
@@ -614,11 +870,29 @@ jobs:
           - native-markup-fast
           - native-data-fast
           - ocr-images-fast
+          - omnidocbench-native-v1
+          - omnidocbench-ocr-v1
+        # One value per run; `exclude` entries keyed on `profile: smoke` trim a smoke run to the
+        # cells in bench_matrix's SMOKE_ARTIFACTS (validate-workflow-matrix.py --profile smoke). ~keep
+        profile: ["${{ inputs.profile || 'full' }}"]
+        exclude:
+          - { profile: smoke, mode: batch }
+          - { profile: smoke, output_format: plaintext }
+          - { profile: smoke, cohort: ocr-pdf-fast-b4 }
+          - { profile: smoke, cohort: native-office-fast }
+          - { profile: smoke, cohort: native-markup-fast }
+          - { profile: smoke, cohort: native-data-fast }
+          - { profile: smoke, cohort: ocr-images-fast }
+          - { profile: smoke, cohort: omnidocbench-native-v1 }
+          - { profile: smoke, cohort: omnidocbench-ocr-v1 }
+          - { cohort: omnidocbench-native-v1, mode: batch }
+          - { cohort: omnidocbench-native-v1, output_format: plaintext }
+          - { cohort: omnidocbench-ocr-v1, mode: batch }
+          - { cohort: omnidocbench-ocr-v1, output_format: plaintext }
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -646,7 +920,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -655,11 +929,25 @@ jobs:
           ort-version: ${{ env.ORT_VERSION }}
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-docling
-          install-command: "uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-docling"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-docling-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-docling-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-docling
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Install system dependencies
         run: |
@@ -671,21 +959,32 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.EasyOCR
-          key: docling-easyocr-en-ko-ja-v1-${{ runner.os }}-${{ runner.arch }}
+          key: docling-easyocr-en-latin-ko-ja-ch_sim-v3-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Prefetch EasyOCR language models (en, ko, ja)
+      - name: Prefetch EasyOCR language models (en, latin, ko, ja, ch_sim)
         if: steps.easyocr-cache.outputs.cache-hit != 'true'
         env:
           UV_NO_SYNC: "1"
         run: |
           set -euo pipefail
-          # Docling's default OCR engine is EasyOCR; the image OCR cohort forwards
-          # Korean/Japanese, so prefetch those recognition models (plus the shared
-          # detection model) into ~/.EasyOCR to keep the download out of the timed run.
+          # docling_extract.py pins EasyOCR (Docling's own default is auto-selection, which varies by
+          # host) and maps `eng` to ["en"]
+          # (english_g2), `kor`/`jpn_vert` to Korean/Japanese, `chi_sim`/`chi_sim+eng` to
+          # Simplified Chinese (zh_sim_g2; omnidocbench-ocr-v1), and leaves unmapped languages
+          # such as `deu` on Docling's default ["fr", "de", "es", "en"] (latin_g2).
+          # Prefetch each recognition model (plus the shared detection model) into ~/.EasyOCR
+          # to keep the download out of the timed run.
           uv run --no-sync python - <<'PY'
           import easyocr
 
-          for langs in (["en", "ko"], ["ja", "en"]):
+          for langs in (
+              ["en"],
+              ["fr", "de", "es", "en"],
+              ["en", "ko"],
+              ["ja", "en"],
+              ["ch_sim"],
+              ["ch_sim", "en"],
+          ):
               easyocr.Reader(langs, gpu=False, verbose=False)
           PY
 
@@ -697,6 +996,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
           UV_NO_SYNC: "1"
         run: scripts/benchmarks/run-benchmark.sh
 
@@ -711,8 +1011,14 @@ jobs:
   bench-markitdown:
     name: markitdown (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust]
-    if: ${{ needs.setup.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && inputs.profile != 'smoke' && (needs.setup.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
@@ -721,15 +1027,23 @@ jobs:
       matrix:
         mode: [single-file]
         output_format: [markdown, plaintext]
-        # MarkItDown emits markdown; run it over PDF plus the office/markup/data families it supports.
-        cohort: [native-pdf-fast-b8, native-office-fast, native-markup-fast, native-data-fast]
+        # MarkItDown emits markdown; run it over PDF plus the office/markup/ebook/data families it
+        # supports (EPUB only within ebook).
+        cohort:
+          [
+            native-pdf-fast-b8,
+            native-office-fast,
+            native-markup-fast,
+            native-ebook-fast,
+            native-data-fast,
+            omnidocbench-native-v1,
+          ]
         exclude:
           - output_format: plaintext
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -757,7 +1071,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -766,11 +1080,25 @@ jobs:
           ort-version: ${{ env.ORT_VERSION }}
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-markitdown
-          install-command: "uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-markitdown --prerelease=allow"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-markitdown-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-markitdown-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-markitdown --prerelease=allow
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Run benchmark
         env:
@@ -780,6 +1108,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
           UV_NO_SYNC: "1"
         run: scripts/benchmarks/run-benchmark.sh
 
@@ -794,8 +1123,14 @@ jobs:
   bench-unstructured:
     name: unstructured (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust]
-    if: ${{ needs.setup.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && inputs.profile != 'smoke' && (needs.setup.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
@@ -804,21 +1139,25 @@ jobs:
       matrix:
         mode: [single-file]
         output_format: [plaintext]
-        # Unstructured emits plaintext; run it over PDF plus the office/markup/email/data families.
-        cohort: [
-          native-pdf-fast-b8,
-          native-office-fast,
-          native-markup-fast,
-          native-email-fast,
-          native-data-fast,
-          ocr-pdf-fast-b4,
-          ocr-images-fast,
-        ]
+        # Unstructured emits plaintext; run it over PDF plus the office/markup/ebook/email/data
+        # families (EPUB only within ebook).
+        cohort:
+          [
+            native-pdf-fast-b8,
+            native-office-fast,
+            native-markup-fast,
+            native-ebook-fast,
+            native-email-fast,
+            native-data-fast,
+            ocr-pdf-fast-b4,
+            ocr-images-fast,
+            omnidocbench-native-v1,
+            omnidocbench-ocr-v1,
+          ]
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -846,7 +1185,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -860,11 +1199,25 @@ jobs:
           sudo apt-get install -y tesseract-ocr tesseract-ocr-eng libmagic-dev poppler-utils libreoffice pandoc
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-unstructured
-          install-command: "uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-unstructured"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-unstructured-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-unstructured-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-unstructured
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Run benchmark
         env:
@@ -874,6 +1227,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
           UV_NO_SYNC: "1"
         run: scripts/benchmarks/run-benchmark.sh
 
@@ -888,7 +1242,8 @@ jobs:
   bench-tika:
     name: tika (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust, prefetch-tika]
-    if: ${{ needs.setup.result == 'success' && needs.prefetch-tika.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && inputs.profile != 'smoke' && (needs.setup.result == 'success' && needs.prefetch-tika.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     permissions:
@@ -908,13 +1263,14 @@ jobs:
           - native-data-fast
           - ocr-pdf-fast-b4
           - ocr-images-fast
+          - omnidocbench-native-v1
+          - omnidocbench-ocr-v1
         exclude:
           - output_format: markdown
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -942,7 +1298,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -951,11 +1307,10 @@ jobs:
           ort-version: ${{ env.ORT_VERSION }}
 
       - name: Setup Java
-        uses: actions/setup-java@v6
-        id: setup-java
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          distribution: "temurin"
-          java-version: "25"
+          install-args: java
+          config-ref: ${{ github.sha }}
 
       - name: Download Apache Tika artifact
         uses: actions/download-artifact@v8
@@ -971,6 +1326,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
         run: scripts/benchmarks/run-benchmark.sh
 
       - name: Upload artifacts
@@ -984,8 +1340,14 @@ jobs:
   bench-pymupdf4llm:
     name: pymupdf4llm (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust]
-    if: ${{ needs.setup.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && inputs.profile != 'smoke' && (needs.setup.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
@@ -995,15 +1357,15 @@ jobs:
         mode: [single-file]
         output_format: [markdown, plaintext]
         # This comparison measures PyMuPDF4LLM's text-layer path, so it runs the PDF and ebook
-        # families and explicitly keeps its optional OCR path disabled.
-        cohort: [native-pdf-fast-b8, native-ebook-fast]
+        # families plus the OmniDocBench text-layer cohort (reference-only, hence the separate
+        # fixtures root below) and explicitly keeps its optional OCR path disabled.
+        cohort: [native-pdf-fast-b8, native-ebook-fast, omnidocbench-native-v1]
         exclude:
           - output_format: plaintext
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -1031,7 +1393,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -1045,11 +1407,25 @@ jobs:
           sudo apt-get install -y tesseract-ocr tesseract-ocr-eng libjpeg-dev libpng-dev libtiff-dev
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-pymupdf4llm
-          install-command: "uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-pymupdf4llm"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-pymupdf4llm-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-pymupdf4llm-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-pymupdf4llm
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Test PyMuPDF4LLM adapter
         run: .venv/bin/pytest -q scripts/ci/benchmarks/test_pymupdf4llm_extract.py
@@ -1063,6 +1439,7 @@ jobs:
           TIMEOUT: ${{ github.event.inputs.timeout }}
           TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
           UV_NO_SYNC: "1"
         run: scripts/benchmarks/run-benchmark.sh
 
@@ -1079,17 +1456,21 @@ jobs:
     # Intentionally NOT `needs: setup`: prefetching MinerU weights only needs the
     # repo (scripts + fixtures), not the built harness, so it runs concurrently
     # with the FFI/harness build from the first stage instead of waiting for it.
-    # Checks out the same ref setup resolves (its later source-sha pin is only
-    # needed by jobs that must match the benchmarked binary's exact revision).
-    if: ${{ !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && inputs.profile != 'smoke' && (!cancelled()) }}
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 120
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.inputs.branch || github.sha }}
+          ref: ${{ github.sha }}
           submodules: recursive
 
       - name: Free disk space
@@ -1101,11 +1482,25 @@ jobs:
         uses: xberg-io/actions/fetch-test-documents@v1
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-mineru
-          install-command: "uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-mineru"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-mineru-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-mineru-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-mineru
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Install system dependencies (libgl1 + libglib2.0-0 for mineru)
         run: |
@@ -1125,68 +1520,53 @@ jobs:
         id: mineru-model-cache
         uses: actions/cache@v6
         with:
-          path: |
-            ~/.cache/huggingface/hub
-            ~/mineru.json
-          key: mineru-models-3.4.4-cfg-v5-kor-jpn-${{ runner.os }}-${{ runner.arch }}
+          path: ~/.mineru/models
+          # MinerU 4 basic uses a new ONNX model repository and local model registry. ~keep
+          key: mineru4-basic-onnx-gen1-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Warm MinerU model weights (native + OCR pipelines)
+      - name: Warm MinerU basic CPU model weights
         if: steps.mineru-model-cache.outputs.cache-hit != 'true'
         env:
           UV_NO_SYNC: "1"
+          MINERU_MODEL_SMALL_BACKEND: onnx
         run: |
           set -euo pipefail
-          txt_fixture="test_documents/pdf/fake_memo.pdf"
-          ocr_fixture="test_documents/pdf/non_searchable.pdf"
-          echo "Warming MinerU pipeline weights (txt path) on ${txt_fixture}..."
+          uv run --no-sync python - <<'PYTHON'
+          from mineru.model.download import download_model_repo
+          from mineru.model.registry import model_repos_for_tier
+          repos = model_repos_for_tier("basic", small_backend="onnx")
+          assert len(repos) == 1, f"Unexpected basic model repository count: {len(repos)}"
+          for repo in repos:
+              download_model_repo(repo, source="huggingface")
+          PYTHON
           uv run --no-sync python tools/benchmark-harness/scripts/mineru_extract.py \
-            --no-ocr --format=markdown sync "$txt_fixture" > /dev/null
-          echo "Warming MinerU OCR weights (ocr path) on ${ocr_fixture}..."
+            --no-ocr --format=markdown sync test_documents/pdf/fake_memo.pdf > /dev/null
           uv run --no-sync python tools/benchmark-harness/scripts/mineru_extract.py \
-            --ocr --format=markdown sync "$ocr_fixture" > /dev/null
-          echo "Warming MinerU Korean + Japanese PaddleOCR weights..."
-          # The image OCR cohort forwards non-English languages; PaddleOCR downloads the
-          # per-language model on first use, so warm korean/japan here (content is
-          # irrelevant to which model is fetched) to keep it out of the timed run.
-          uv run --no-sync python tools/benchmark-harness/scripts/mineru_extract.py \
-            --ocr --ocr-lang=eng+kor --format=markdown sync "$ocr_fixture" > /dev/null
-          uv run --no-sync python tools/benchmark-harness/scripts/mineru_extract.py \
-            --ocr --ocr-lang=jpn_vert --format=markdown sync "$ocr_fixture" > /dev/null
-          echo "MinerU model cache populated at $HF_HUB_CACHE"
-          du -sh "$HF_HUB_CACHE" || true
+            --ocr --format=markdown sync test_documents/pdf/non_searchable.pdf > /dev/null
 
-      - name: Ensure MinerU config (mineru.json) present
+      - name: Verify MinerU basic model completeness
         env:
           UV_NO_SYNC: "1"
+          MINERU_MODEL_SMALL_BACKEND: onnx
+          MINERU_MODEL_SOURCE: local
         run: |
           set -euo pipefail
-          # MinerU's persist_downloaded_model_config fetches a config template from
-          # gcore.jsdelivr.net (bare requests.get, no timeout) on the first model
-          # resolution whenever ~/mineru.json is absent -- ungoverned by HF_HUB_OFFLINE,
-          # so on the egress-restricted bench runner it hangs the full timeout. Packaging
-          # a valid ~/mineru.json makes get_existing_configured_model_root short-circuit
-          # the download entirely. The warm step above writes it as a side effect; on a
-          # cache hit it is restored by actions/cache. Regenerate online if still missing.
-          if [ ! -f "$HOME/mineru.json" ]; then
-            echo "mineru.json missing after warm/cache-restore; generating online..."
-            uv run --no-sync python tools/benchmark-harness/scripts/mineru_extract.py \
-              --no-ocr --format=markdown sync test_documents/pdf/fake_memo.pdf > /dev/null
-          fi
-          uv run --no-sync python - <<'PY'
-          import json, os
-          cfg = os.path.expanduser("~/mineru.json")
-          data = json.load(open(cfg))
-          models_dir = data.get("models-dir") or {}
-          assert models_dir.get("pipeline"), f"mineru.json missing models-dir.pipeline: {data}"
-          print(f"mineru.json OK: config_version={data.get('config_version')} models-dir={models_dir}")
-          PY
+          uv run --no-sync python - <<'PYTHON'
+          from mineru.model.download import verify_model_repo
+          from mineru.model.registry import model_repos_for_tier
+          repos = model_repos_for_tier("basic", small_backend="onnx")
+          assert len(repos) == 1, f"Unexpected basic model repository count: {len(repos)}"
+          for repo in repos:
+              result = verify_model_repo(repo)
+              assert result.ready, f"Incomplete model repository: {result.missing_paths}"
+              print(f"Verified {repo.name}: {result.root}")
+          PYTHON
 
       - name: Package MinerU model cache
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/mineru-model-cache"
-          tar -C "$HOME" -cf "$RUNNER_TEMP/mineru-model-cache/mineru-models.tar" \
-            .cache/huggingface/hub mineru.json
+          tar -C "$HOME" -cf "$RUNNER_TEMP/mineru-model-cache/mineru-models.tar" .mineru/models
           ls -lh "$RUNNER_TEMP/mineru-model-cache/mineru-models.tar"
 
       - name: Upload MinerU model cache
@@ -1200,8 +1580,14 @@ jobs:
   bench-mineru:
     name: mineru (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust, prefetch-mineru-models]
-    if: ${{ needs.setup.result == 'success' && needs.prefetch-mineru-models.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && inputs.profile != 'smoke' && (needs.setup.result == 'success' && needs.prefetch-mineru-models.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     timeout-minutes: 360
     permissions:
       contents: read
@@ -1211,14 +1597,13 @@ jobs:
         mode: [single-file]
         output_format: [markdown, plaintext]
         # MinerU handles PDF (native + OCR) and document images.
-        cohort: [native-pdf-fast-b8, ocr-pdf-fast-b4, ocr-images-fast]
+        cohort: [native-pdf-fast-b8, ocr-pdf-fast-b4, ocr-images-fast, omnidocbench-native-v1, omnidocbench-ocr-v1]
         exclude:
           - output_format: plaintext
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -1246,7 +1631,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -1255,11 +1640,25 @@ jobs:
           ort-version: ${{ env.ORT_VERSION }}
 
       - name: Setup Python
-        uses: xberg-io/actions/setup-python-env@v1
+        uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.11"
-          cache-prefix: benchmark-mineru
-          install-command: "uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-mineru"
+          install-args: python uv
+          config-ref: ${{ github.sha }}
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: benchmark-mineru-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: benchmark-mineru-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      - name: Install Python dependencies
+        run: uv sync --frozen --no-install-project --no-install-workspace --group dev --group bench-mineru
+      - name: Add the virtualenv to PATH
+        shell: bash
+        run: if [ -d .venv/bin ]; then echo "$PWD/.venv/bin" >> "$GITHUB_PATH"; fi
 
       - name: Install system dependencies (libgl1 + libglib2.0-0 for mineru)
         run: |
@@ -1272,7 +1671,8 @@ jobs:
           {
             echo "HF_HOME=$HOME/.cache/huggingface"
             echo "HF_HUB_CACHE=$HOME/.cache/huggingface/hub"
-            echo "MINERU_MODEL_SOURCE=huggingface"
+            echo "MINERU_MODEL_SOURCE=local"
+            echo "MINERU_MODEL_SMALL_BACKEND=onnx"
             echo "HF_HUB_OFFLINE=1"
             echo "TRANSFORMERS_OFFLINE=1"
           } >> "$GITHUB_ENV"
@@ -1288,8 +1688,16 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.cache/huggingface"
           tar -C "$HOME" -xf "$RUNNER_TEMP/mineru-model-cache/mineru-models.tar"
-          test -f "$HOME/mineru.json" || { echo "mineru.json not restored from cache artifact"; exit 1; }
-          du -sh "$HOME/.cache/huggingface/hub" || true
+          uv run --no-sync python - <<'PYTHON'
+          from mineru.model.download import verify_model_repo
+          from mineru.model.registry import model_repos_for_tier
+          repos = model_repos_for_tier("basic", small_backend="onnx")
+          assert len(repos) == 1, f"Unexpected basic model repository count: {len(repos)}"
+          for repo in repos:
+              result = verify_model_repo(repo)
+              assert result.ready, f"Restored model repository is incomplete: {result.missing_paths}"
+          PYTHON
+          du -sh "$HOME/.mineru/models"
 
       - name: Log MinerU offline env and restored cache state
         if: always()
@@ -1301,11 +1709,10 @@ jobs:
           echo "HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-<unset>}"
           echo "TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE:-<unset>}"
           echo "MINERU_MODEL_SOURCE=${MINERU_MODEL_SOURCE:-<unset>}"
-          echo "=== ~/mineru.json (drives the offline model short-circuit; absence => gcore fetch hang) ==="
-          cat "$HOME/mineru.json" || echo "!! mineru.json absent"
-          echo "=== HF hub cache contents ==="
-          ls -1 "$HOME/.cache/huggingface/hub" 2>/dev/null || echo "!! hub dir absent"
-          du -sh "$HOME/.cache/huggingface/hub" 2>/dev/null || true
+          echo "MINERU_MODEL_SMALL_BACKEND=${MINERU_MODEL_SMALL_BACKEND:-<unset>}"
+          echo "=== MinerU local model repositories ==="
+          ls -1 "$HOME/.mineru/models" 2>/dev/null || echo "!! model directory absent"
+          du -sh "$HOME/.mineru/models" 2>/dev/null || true
 
       - name: Run benchmark
         env:
@@ -1315,6 +1722,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
           UV_NO_SYNC: "1"
           # Belt-and-suspenders: cap any stray unbounded network call (offline) so it
           # fails fast and loud instead of hanging the full timeout. Bench-only, so the
@@ -1333,7 +1741,8 @@ jobs:
   bench-liteparse:
     name: liteparse (${{ matrix.output_format }}, ${{ matrix.mode }}, ${{ matrix.cohort }})
     needs: [setup, bench-rust]
-    if: ${{ needs.setup.result == 'success' && !cancelled() }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (needs.setup.result == 'success' && !cancelled()) }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     permissions:
@@ -1343,12 +1752,38 @@ jobs:
       matrix:
         mode: [single-file, batch]
         output_format: [markdown, plaintext]
-        cohort: [native-pdf-fast-b8, ocr-pdf-fast-b4]
+        # lit converts office, csv and tsv through LibreOffice (installed below) and rasterizes
+        # images itself. Markup, ebook and email hold no format lit accepts. ~keep
+        cohort:
+          [
+            native-pdf-fast-b8,
+            ocr-pdf-fast-b4,
+            native-office-fast,
+            native-data-fast,
+            ocr-images-fast,
+            omnidocbench-native-v1,
+            omnidocbench-ocr-v1,
+          ]
+        # One value per run; `exclude` entries keyed on `profile: smoke` trim a smoke run to the
+        # cells in bench_matrix's SMOKE_ARTIFACTS (validate-workflow-matrix.py --profile smoke). ~keep
+        profile: ["${{ inputs.profile || 'full' }}"]
+        exclude:
+          - { profile: smoke, mode: batch }
+          - { profile: smoke, output_format: plaintext }
+          - { profile: smoke, cohort: ocr-pdf-fast-b4 }
+          - { profile: smoke, cohort: native-office-fast }
+          - { profile: smoke, cohort: native-data-fast }
+          - { profile: smoke, cohort: ocr-images-fast }
+          - { profile: smoke, cohort: omnidocbench-native-v1 }
+          - { profile: smoke, cohort: omnidocbench-ocr-v1 }
+          - { cohort: omnidocbench-native-v1, mode: batch }
+          - { cohort: omnidocbench-native-v1, output_format: plaintext }
+          - { cohort: omnidocbench-ocr-v1, mode: batch }
+          - { cohort: omnidocbench-ocr-v1, output_format: plaintext }
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha }}
-
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Free disk space
         uses: xberg-io/actions/free-disk-space-linux@v1
@@ -1376,7 +1811,7 @@ jobs:
       - name: Unpack reference corpus cache
         run: tar -C test_documents -xf "${RUNNER_TEMP}/benchmark-corpus-cache/corpus-cache.tar"
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         uses: ./.github/actions/install-system-deps
 
       - name: Setup ONNX Runtime
@@ -1389,16 +1824,52 @@ jobs:
         with:
           cache-key-prefix: benchmarks-liteparse
           use-sccache: "true"
+          install-llvm-cov: "false"
 
-      - name: Install system tesseract (liteparse default feature)
+      # The harness declares liteparse's office formats only when a LibreOffice binary is
+      # discoverable, as lit needs one to convert them. ~keep
+      - name: Install system tesseract (liteparse default feature) and LibreOffice
         run: |
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr tesseract-ocr-eng libtesseract-dev libleptonica-dev
+          sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress
+          command -v soffice
 
       - name: Install liteparse CLI (lit)
         run: |
-          cargo install liteparse --version 2.9.0 --locked
+          cargo install liteparse --version 2.21.2 --locked
           lit --version
+
+      # lit links the system libtesseract, so its OCR results depend on the apt Tesseract build;
+      # record which one in the run log and the job summary. ~keep
+      - name: Log liteparse OCR provenance
+        run: |
+          set -euo pipefail
+          lit_path="$(command -v lit)"
+          tesseract_version="$(tesseract --version 2>&1)"
+          linked="$(ldd "$lit_path" | grep -E 'lib(tesseract|leptonica|lept)' || echo "no dynamic libtesseract/leptonica link")"
+          printf 'lit: %s (%s)\n%s\nlinked:\n%s\n' "$(lit --version)" "$lit_path" "$tesseract_version" "$linked"
+          {
+            echo "### liteparse OCR provenance"
+            echo '```'
+            echo "lit: $(lit --version) ($lit_path)"
+            echo "$tesseract_version"
+            echo "linked:"
+            echo "$linked"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # lit downloads tessdata for a language on first use; fetch every language the OCR cohorts
+      # declare (ocr-pdf-fast-b4 deu, ocr-images-fast eng/jpn_vert, omnidocbench-ocr-v1
+      # chi_sim/chi_sim+eng) before the timed run, so no download is measured as extraction
+      # time. ~keep
+      - name: Pre-warm liteparse OCR languages
+        run: |
+          set -euo pipefail
+          for language in eng deu jpn_vert chi_sim chi_sim+eng; do
+            lit parse test_documents/pdf/non_searchable.pdf --format text --ocr-backend tesseract \
+              --ocr-language "$language" --quiet > /dev/null
+          done
 
       - name: Run benchmark
         env:
@@ -1408,6 +1879,7 @@ jobs:
           ITERATIONS: ${{ env.ITERATIONS }}
           TIMEOUT: ${{ github.event.inputs.timeout }}
           COHORT: tools/benchmark-harness/cohorts/${{ matrix.cohort }}.json
+          FIXTURES_DIR: ${{ contains(matrix.cohort, 'omnidocbench') && 'tools/benchmark-harness/fixtures-reference' || 'tools/benchmark-harness/fixtures' }}
         run: scripts/benchmarks/run-benchmark.sh
 
       - name: Upload artifacts
@@ -1437,11 +1909,23 @@ jobs:
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
-    # MinerU prefetch is a HARD gate: if it fails, do not publish a partial
+    # MinerU prefetch is a HARD gate for a full run: if it fails, do not publish a partial
     # baseline -- skip aggregation so the whole run fails. Other frameworks stay
-    # soft (always() tolerates their failures); only prefetch is mandatory.
-    if: ${{ always() && !cancelled() && needs.prefetch-mineru-models.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
+    # soft (always() tolerates their failures); only prefetch is mandatory. A smoke run
+    # skips MinerU entirely and never publishes.
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (always() && !cancelled() && (needs.prefetch-mineru-models.result == 'success' || inputs.profile == 'smoke')) }}
+    env:
+      MATRIX_PROFILE: ${{ inputs.profile || 'full' }}
+      # The cohorts this profile produces cells for (bench_matrix's contract_for). ~keep
+      PROFILE_COHORTS: ${{ inputs.profile == 'smoke' && 'native ocr images' || 'native ocr office markup ebook email data images omnidocbench-native omnidocbench-ocr' }}
     steps:
+      - name: Require the setup job
+        if: needs.setup.result != 'success'
+        run: |
+          echo "::error::setup job result is '${{ needs.setup.result }}': the benchmark harness was never built, so results cannot be validated or aggregated"
+          exit 1
+
       - name: Create GitHub App token (if credentials available)
         id: app-token
         # Optional: BOT_APP_ID/BOT_APP_PRIVATE_KEY may be unset (e.g. forked runs), and the
@@ -1456,7 +1940,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.setup.outputs.source-sha || github.sha }}
+          ref: ${{ github.sha }}
           submodules: recursive
 
       # validate-artifacts/consolidate resolve each fixture's ground_truth_file, which
@@ -1491,7 +1975,7 @@ jobs:
         if: needs.setup.result == 'success'
         run: scripts/benchmarks/restore-binary-permissions.sh
 
-      - name: Install system dependencies (libheif + native libs for harness binary)
+      - name: Install system dependencies (native libs for harness binary)
         if: needs.setup.result == 'success'
         uses: ./.github/actions/install-system-deps
 
@@ -1531,6 +2015,8 @@ jobs:
             [email]=native-email-fast
             [data]=native-data-fast
             [images]=ocr-images-fast
+            [omnidocbench-native]=omnidocbench-native-v1
+            [omnidocbench-ocr]=omnidocbench-ocr-v1
           )
           shopt -s nullglob
           for dir in benchmark-artifacts/_all/*/; do
@@ -1550,7 +2036,7 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
-          for cohort in native ocr office markup ebook email data images; do
+          for cohort in $PROFILE_COHORTS; do
             root="benchmark-artifacts/${cohort}"
             echo "=== ${cohort} artifacts (${root}) ==="
             if [ ! -d "$root" ]; then
@@ -1578,9 +2064,16 @@ jobs:
             [email]=native-email-fast
             [data]=native-data-fast
             [images]=ocr-images-fast
+            [omnidocbench-native]=omnidocbench-native-v1
+            [omnidocbench-ocr]=omnidocbench-ocr-v1
           )
-          for clicohort in native ocr office markup ebook email data images; do
+          for clicohort in $PROFILE_COHORTS; do
             base="${COHORT_BASENAME[$clicohort]}"
+            # OmniDocBench descriptors live in fixtures-reference/; everything else in fixtures/. ~keep
+            fixtures_root="tools/benchmark-harness/fixtures"
+            if [[ "$base" == omnidocbench-* ]]; then
+              fixtures_root="tools/benchmark-harness/fixtures-reference"
+            fi
             # mkdir so a cohort whose required producer emitted nothing yields the validator's
             # "missing artifacts" contract error rather than an opaque read_dir failure.
             mkdir -p "benchmark-artifacts/$clicohort"
@@ -1589,17 +2082,38 @@ jobs:
               --cohort "$clicohort" \
               --artifacts-dir "benchmark-artifacts/$clicohort" \
               --cohort-manifest "tools/benchmark-harness/cohorts/$base.json" \
-              --fixtures-root tools/benchmark-harness/fixtures \
+              --fixtures-root "$fixtures_root" \
               --source-sha '${{ needs.setup.outputs.source-sha }}' \
               --run-id '${{ github.run_id }}' \
-              --iterations '${{ env.ITERATIONS }}'
+              --iterations '${{ env.ITERATIONS }}' \
+              --profile "$MATRIX_PROFILE"
           done
+
+      # A cohort that produced no artifacts at all is an optional cell that legitimately did not
+      # run, so consolidation, aggregate validation and release-asset preparation walk only the
+      # cohorts that did produce artifacts. The raw-artifact validator above is the gate that
+      # decides whether an absent cohort is allowed (all-optional OmniDocBench-native: yes; a
+      # required cohort: it already failed). A cohort with artifacts but no aggregate is still
+      # selected here, so its missing `aggregated.json` fails the aggregate validator. ~keep
+      - name: Select cohorts with artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          selected=""
+          for clicohort in $PROFILE_COHORTS; do
+            if [ -n "$(find "benchmark-artifacts/$clicohort" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]; then
+              selected="${selected:+$selected }$clicohort"
+            else
+              echo "::warning::no ${clicohort} artifacts; skipping its consolidation, aggregate validation and release assets"
+            fi
+          done
+          echo "COHORTS_WITH_ARTIFACTS=${selected}" >>"$GITHUB_ENV"
 
       - name: Consolidate results (all cohorts)
         if: ${{ always() && steps.validate-artifacts.outcome == 'success' }}
         run: |
           set -euo pipefail
-          for clicohort in native ocr office markup ebook email data images; do
+          for clicohort in $COHORTS_WITH_ARTIFACTS; do
             INPUTS=$(find "benchmark-artifacts/$clicohort" -mindepth 1 -maxdepth 1 -type d | sort | paste -sd, -)
             ./target/release/benchmark-harness consolidate \
               --inputs "$INPUTS" \
@@ -1611,19 +2125,24 @@ jobs:
         if: ${{ always() && steps.validate-artifacts.outcome == 'success' }}
         run: |
           set -euo pipefail
-          for clicohort in native ocr office markup ebook email data images; do
+          for clicohort in $COHORTS_WITH_ARTIFACTS; do
+            fixtures_root="tools/benchmark-harness/fixtures"
+            if [[ "$clicohort" == omnidocbench-* ]]; then
+              fixtures_root="tools/benchmark-harness/fixtures-reference"
+            fi
             # Pass --fixtures-root explicitly (as the raw-artifact step above does): without it the
             # binary falls back to a compile-time env!("CARGO_MANIFEST_DIR") path baked on the
             # bench-rust build runner (/home/runner/_work/...), which does not exist on this runner.
             ./target/release/benchmark-harness validate-artifacts \
               --cohort "$clicohort" \
-              --fixtures-root tools/benchmark-harness/fixtures \
-              --aggregated-file "consolidated-output/$clicohort/aggregated.json"
+              --fixtures-root "$fixtures_root" \
+              --aggregated-file "consolidated-output/$clicohort/aggregated.json" \
+              --profile "$MATRIX_PROFILE"
           done
 
       - name: Prepare cohort release assets
         id: prepare-release-assets
-        if: ${{ always() && steps.validate-aggregates.outcome == 'success' }}
+        if: ${{ always() && steps.validate-aggregates.outcome == 'success' && inputs.profile != 'smoke' }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -1635,7 +2154,7 @@ jobs:
           # straight from the pinned bench_matrix contract via `cohort-contract`, so the release
           # metadata can never drift from the validator (no hand-copied hashes/counts here).
           index_cohorts='{}'
-          for clicohort in native ocr office markup ebook email data images; do
+          for clicohort in $COHORTS_WITH_ARTIFACTS; do
             cp "consolidated-output/$clicohort/aggregated.json" "release-assets/benchmarks-$clicohort-aggregated.json"
             contract="$(./target/release/benchmark-harness cohort-contract --cohort "$clicohort")"
             jq -n \
@@ -1666,7 +2185,10 @@ jobs:
 
       - name: Log aggregation gate status
         if: always()
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
+          echo "profile=$MATRIX_PROFILE"
           echo "=== Upstream job results ==="
           echo "setup=${{ needs.setup.result }}"
           echo "bench-rust=${{ needs.bench-rust.result }}"
@@ -1682,17 +2204,34 @@ jobs:
           echo "validate-artifacts=${{ steps.validate-artifacts.outcome }}"
           echo "validate-aggregates=${{ steps.validate-aggregates.outcome }}"
           echo "prepare-release-assets=${{ steps.prepare-release-assets.outcome }}"
+          {
+            echo "### Benchmark aggregation (profile: ${MATRIX_PROFILE})"
+            echo
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            for job in setup bench-rust bench-pdfium bench-docling bench-markitdown bench-unstructured bench-tika bench-pymupdf4llm bench-mineru bench-liteparse; do
+              result="$(jq -r --arg j "$job" '.[$j].result // "n/a"' <<<"$NEEDS_JSON")"
+              echo "| ${job} | ${result} |"
+            done
+            echo
+            echo "validate-artifacts: ${{ steps.validate-artifacts.outcome }}, validate-aggregates: ${{ steps.validate-aggregates.outcome }}, prepare-release-assets: ${{ steps.prepare-release-assets.outcome }}"
+            if [ "${{ steps.prepare-release-assets.outcome }}" = "success" ] && [ "$MATRIX_PROFILE" != "smoke" ]; then
+              echo
+              echo "Release assets validated; the release step below publishes them. A failed upstream job listed above was an optional cell, since validate-artifacts enforces every required cell."
+            else
+              echo
+              echo "No release is published: a validation step did not succeed (or this is a smoke run). Failed upstream jobs are not necessarily the cause; read the first failed validation step."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release with benchmark results
-        # Publication gates on the required producer jobs (setup + bench-rust; xberg is required in
-        # every cohort) AND on validate-artifacts, which enforces the full contract. The validator
-        # is the real gate for competitors: the PDF cohorts' competitor cells (docling, liteparse,
-        # tika, markitdown, unstructured, pymupdf4llm) are REQUIRED, so a missing one fails
-        # validate-artifacts and blocks the release even though we dropped the per-competitor
-        # `needs.*.result` gates. Only the competitor cells on the heterogeneous family cohorts are
-        # best-effort (optional in the contract): a framework that cannot read one member format of
-        # a family fails its own job without blocking the baseline, and its partial results still
-        # flow into the aggregate as non-gating data.
+        # Publication gates on setup and on validate-artifacts, which enforces the full contract:
+        # every required cell (all xberg pipelines except auto-ocr, and the PDF cohorts' docling,
+        # liteparse, tika, markitdown, unstructured and pymupdf4llm cells) must be present with no
+        # failed document, or the release is blocked. No producer job's `needs.*.result` is a gate,
+        # bench-rust's included: it also runs the optional auto-ocr legs, so its result would let a
+        # best-effort cell block publication. Optional cells' partial results still flow into the
+        # aggregate as non-gating data.
         if: >-
           ${{
             always() &&
@@ -1700,7 +2239,7 @@ jobs:
             steps.validate-aggregates.outcome == 'success' &&
             steps.prepare-release-assets.outcome == 'success' &&
             needs.setup.result == 'success' &&
-            needs.bench-rust.result == 'success'
+            inputs.profile != 'smoke'
           }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
@@ -1710,17 +2249,19 @@ jobs:
           echo "=== Creating GitHub Release with benchmark results ==="
 
           SOURCE_SHA="${{ needs.setup.outputs.source-sha }}"
-          SHORT_SHA="${SOURCE_SHA}"
-          SHORT_SHA="${SHORT_SHA:0:7}"
+          SHORT_SHA="${SOURCE_SHA:0:7}"
           TAG="benchmark-run-${{ github.run_id }}"
           DATE=$(date -u +"%Y-%m-%d")
+
+          # Run date, hardware and per-tool versions come from the validated aggregates. ~keep
+          RUN_ID="${{ github.run_id }}" \
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+          SOURCE_SHA="${SOURCE_SHA}" \
+            scripts/benchmarks/release-notes.sh >release-notes.md
 
           gh release create "$TAG" \
             --prerelease \
             --target "${SOURCE_SHA}" \
             --title "Benchmark Results ${DATE} (${SHORT_SHA})" \
-            --notes "Comparative benchmark results from workflow run [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}).
-
-          **Commit:** ${SOURCE_SHA}
-          **Date:** ${DATE}" \
+            --notes-file release-notes.md \
             release-assets/*.json

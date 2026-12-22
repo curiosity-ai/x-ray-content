@@ -23,7 +23,7 @@
 //!
 //! The CLI supports configuration files in TOML, YAML, or JSON formats:
 //! - Explicit: `--config path/to/config.toml`
-//! - Auto-discovery: Searches for `xberg.{toml,yaml,json}` in current and parent directories
+//! - Auto-discovery: Searches for `xberg.{toml,yaml,yml,json}` in current and parent directories
 //! - Inline JSON: `--config-json '{"ocr": {"backend": "tesseract"}}'`
 //! - Command-line flags override config file settings
 //!
@@ -61,6 +61,8 @@
 
 mod commands;
 mod input;
+#[cfg(any(target_os = "macos", test))]
+mod large_blocks;
 mod logging;
 mod output;
 mod peak_memory;
@@ -68,9 +70,40 @@ mod style;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(any(
+    feature = "embeddings",
+    feature = "layout-detection",
+    feature = "paddle-ocr",
+    feature = "tree-sitter",
+    feature = "ner-onnx",
+    feature = "classification-onnx",
+    feature = "captioning-onnx"
+))]
+use commands::cache::WarmOptions;
 #[cfg(feature = "embeddings")]
 use commands::embed_command;
+#[cfg(any(
+    feature = "api",
+    feature = "mcp",
+    feature = "core-cli",
+    all(test, feature = "ocr-surface")
+))]
+use commands::load_config;
 use commands::overrides::ExtractionOverrides;
+#[cfg(all(
+    unix,
+    any(
+        feature = "embeddings",
+        feature = "layout-detection",
+        feature = "paddle-ocr",
+        feature = "ner-onnx",
+        feature = "classification-onnx",
+        feature = "captioning-onnx"
+    )
+))]
+use commands::seal_model_store_command;
+#[cfg(all(feature = "paddle-ocr", feature = "sceptre-ocr"))]
+use commands::seed_classic_ocr_command;
 #[cfg(feature = "api")]
 use commands::serve_command;
 #[cfg(any(
@@ -78,11 +111,13 @@ use commands::serve_command;
     feature = "layout-detection",
     feature = "paddle-ocr",
     feature = "tree-sitter",
-    feature = "ner-onnx"
+    feature = "ner-onnx",
+    feature = "classification-onnx",
+    feature = "captioning-onnx"
 ))]
 use commands::warm_command;
 use commands::{
-    BatchInputFormat, batch_command, clear_command, compiled_in_formats, doctor_command, extract_command, load_config,
+    BatchInputFormat, batch_command, clear_command, compiled_in_formats, doctor_command, extract_command,
     manifest_command, stats_command, validate_file_exists, validate_output_dir,
 };
 #[cfg(feature = "tree-sitter")]
@@ -92,14 +127,30 @@ use commands::{chunk_command, validate_chunk_params};
 #[cfg(feature = "mcp")]
 use commands::{mcp_command, resolve_mcp_allowed_hosts};
 use input::{
-    apply_json_overrides, resolve_batch_inputs, resolve_extract_input, validate_batch_input_uris,
-    validate_extract_input,
+    extraction_config, resolve_batch_inputs, resolve_extract_input, validate_batch_input_uris, validate_extract_input,
 };
 use serde_json::json;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use xberg::{OutputFormat as ContentOutputFormat, detect_mime_type};
+
+#[cfg(all(feature = "mimalloc", target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: large_blocks::MappedLargeBlocks = large_blocks::MappedLargeBlocks;
+
+fn version_json() -> serde_json::Value {
+    json!({
+        "name": env!("CARGO_PKG_NAME"),
+        "version": env!("CARGO_PKG_VERSION"),
+        "build_id": xberg::embedded_build_id(),
+    })
+}
 
 /// Xberg document intelligence CLI
 #[derive(Parser)]
@@ -142,7 +193,7 @@ enum Commands {
         #[cfg_attr(not(feature = "url-surface"), arg(long, conflicts_with = "uri"))]
         stdin: bool,
 
-        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/json in current and parent directories.
+        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/yml/json in current and parent directories.
         #[arg(short, long)]
         config: Option<PathBuf>,
 
@@ -152,7 +203,7 @@ enum Commands {
 
         /// Inline JSON configuration. Applied after config file but before individual flags.
         ///
-        /// Example: --config-json '{"ocr":{"backend":"tesseract"},"chunking":{"max_chars":1000}}'
+        /// Example: --config-json '{"ocr":{"backend":"tesseract"},"chunking":{"max_size":1000}}'
         #[arg(long)]
         config_json: Option<String>,
 
@@ -172,6 +223,10 @@ enum Commands {
         #[arg(short, long, default_value = "text")]
         format: WireFormat,
 
+        /// Process only the first N pages of a PDF, including blank pages. Omit to process all pages.
+        #[arg(long, value_name = "N")]
+        pdf_page_limit: Option<NonZeroUsize>,
+
         /// Directory where extracted image files are written (text/toon output only).
         ///
         /// When `--extract-images true` is used with text or toon format, the markdown content
@@ -181,6 +236,12 @@ enum Commands {
         /// The directory must already exist.
         #[arg(long)]
         output_dir: Option<PathBuf>,
+
+        /// Write extracted content to this file instead of stdout.
+        ///
+        /// The destination's parent directory must exist. Existing files are never overwritten.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
 
         /// Extraction configuration overrides
         #[command(flatten)]
@@ -200,7 +261,7 @@ enum Commands {
         #[arg(long, value_enum)]
         input_format: Option<BatchInputFormat>,
 
-        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/json in current and parent directories.
+        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/yml/json in current and parent directories.
         #[arg(short, long)]
         config: Option<PathBuf>,
 
@@ -210,7 +271,7 @@ enum Commands {
 
         /// Inline JSON configuration. Applied after config file but before individual flags.
         ///
-        /// Example: --config-json '{"ocr":{"backend":"tesseract"},"chunking":{"max_chars":1000}}'
+        /// Example: --config-json '{"ocr":{"backend":"tesseract"},"chunking":{"max_size":1000}}'
         #[arg(long)]
         config_json: Option<String>,
 
@@ -236,13 +297,29 @@ enum Commands {
         #[arg(long)]
         output_dir: Option<PathBuf>,
 
+        /// Write each extracted document to this directory.
+        ///
+        /// Output names are derived from input names and the content format. The directory must
+        /// already exist; existing files and colliding input names are rejected.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Write results as they finish instead of after the whole batch; URL inputs arrive in windows.
+        ///
+        /// With `--format json` the output is JSON Lines: one `{"result": ...}` or `{"error": ...}`
+        /// object per line in completion order (URL inputs and recursive document-URL following deliver in
+        /// windows), then a final `{"summary": ...}` line. With `--format text`
+        /// documents print as they finish. Peak memory is bounded by the inputs in flight; TOON is not supported.
+        #[arg(long)]
+        stream: bool,
+
         /// Extraction configuration overrides
         #[command(flatten)]
         overrides: ExtractionOverrides,
 
         /// Path to a JSON file mapping file paths to per-file extraction config overrides.
         /// The JSON should be an object where keys are file paths and values are FileExtractionConfig objects.
-        /// Example: {"doc1.pdf": {"force_ocr": true}, "doc2.pdf": {"output_format": "markdown"}}
+        /// Example: {"doc1.pdf": {"ocr_mode": {"mode": "force"}}, "doc2.pdf": {"output_format": "markdown"}}
         #[arg(long)]
         file_configs: Option<PathBuf>,
     },
@@ -286,7 +363,7 @@ enum Commands {
 
     /// Probe configured backends and report what will actually execute on this host
     Doctor {
-        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/json in current and parent directories.
+        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/yml/json in current and parent directories.
         #[arg(short, long)]
         config: Option<PathBuf>,
 
@@ -301,13 +378,48 @@ enum Commands {
         /// Delete stray files reported in xberg-owned cache directories after probing
         #[arg(long)]
         clean: bool,
+
+        /// Hugging Face cache root to inspect for staged experimental candidates
+        #[cfg(any(feature = "captioning-onnx", feature = "classification-onnx"))]
+        #[arg(long, value_name = "DIR")]
+        cache_dir: Option<PathBuf>,
+
+        /// Inspect this experimental captioning candidate instead of every candidate
+        #[cfg(feature = "captioning-onnx")]
+        #[arg(long, value_name = "ID")]
+        captioning_model: Option<String>,
+
+        /// Captioning graph quantization: quantized (default) or fp32
+        #[cfg(feature = "captioning-onnx")]
+        #[arg(long, value_name = "PRECISION")]
+        captioning_precision: Option<String>,
+
+        /// Captioning backend; only onnx_cpu is implemented
+        #[cfg(feature = "captioning-onnx")]
+        #[arg(long, value_name = "BACKEND")]
+        captioning_backend: Option<String>,
+
+        /// Inspect this experimental classification candidate instead of every candidate
+        #[cfg(feature = "classification-onnx")]
+        #[arg(long, value_name = "ID")]
+        classification_model: Option<String>,
+
+        /// Classification graph quantization; only quantized is usable on this host
+        #[cfg(feature = "classification-onnx")]
+        #[arg(long, value_name = "PRECISION")]
+        classification_precision: Option<String>,
+
+        /// Classification backend; only onnx_cpu is implemented
+        #[cfg(feature = "classification-onnx")]
+        #[arg(long, value_name = "BACKEND")]
+        classification_backend: Option<String>,
     },
 
     /// Start the API server
     ///
     /// Configuration is loaded with the following precedence (highest to lowest):
-    /// 1. CLI arguments (--host, --port)
-    /// 2. Environment variables (XBERG_HOST, XBERG_PORT)
+    /// 1. CLI arguments (--host, --port, --warm)
+    /// 2. Environment variables (XBERG_HOST, XBERG_PORT, XBERG_WARM)
     /// 3. Config file (TOML, YAML, or JSON)
     /// 4. Built-in defaults (127.0.0.1:8000)
     ///
@@ -322,7 +434,11 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
 
-        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/json in current and parent directories.
+        /// Model families to build before GET /ready answers 200, comma-separated: layout, embeddings. Equivalent to XBERG_WARM and overrides it; an empty value disables startup warming.
+        #[arg(long, value_name = "FAMILIES")]
+        warm: Option<String>,
+
+        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/yml/json in current and parent directories.
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
@@ -330,7 +446,7 @@ enum Commands {
     /// Start the MCP (Model Context Protocol) server
     #[cfg(feature = "mcp")]
     Mcp {
-        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/json in current and parent directories.
+        /// Path to config file (TOML, YAML, or JSON). If not specified, searches for xberg.toml/yaml/yml/json in current and parent directories.
         #[arg(short, long)]
         config: Option<PathBuf>,
 
@@ -464,6 +580,7 @@ enum ApiCommands {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per process; boxing would only reshape the clap derive
 enum CacheCommands {
     /// Show cache statistics
     Stats {
@@ -498,6 +615,43 @@ enum CacheCommands {
         format: WireFormat,
     },
 
+    #[cfg(all(
+        unix,
+        any(
+            feature = "embeddings",
+            feature = "layout-detection",
+            feature = "paddle-ocr",
+            feature = "ner-onnx",
+            feature = "classification-onnx",
+            feature = "captioning-onnx"
+        )
+    ))]
+    /// Record the SHA-256 identity of every file in a read-only model store
+    ///
+    /// Writes `.xberg-store-manifest` in the store root so processes that find the
+    /// store through XBERG_MODEL_PATH can skip re-hashing files. Run as root against
+    /// a store the runtime user cannot write; the manifest is ignored otherwise.
+    SealModelStore {
+        /// Model store root (a Hugging Face cache root listed in XBERG_MODEL_PATH)
+        root: PathBuf,
+
+        /// Output format (text or json)
+        #[arg(short, long, default_value = "text")]
+        format: WireFormat,
+    },
+
+    /// Seed the complete pinned PaddleOCR and Sceptre model catalog
+    #[cfg(all(feature = "paddle-ocr", feature = "sceptre-ocr"))]
+    SeedClassicOcr {
+        /// Dedicated Hugging Face cache root to populate
+        #[arg(long, value_parser = commands::cache::parse_nonempty_cache_dir)]
+        cache_dir: PathBuf,
+
+        /// Output format
+        #[arg(short, long, default_value = "json")]
+        format: WireFormat,
+    },
+
     /// Download model artifacts eagerly
     ///
     /// Downloads model artifacts for offline/container use. Unlike normal
@@ -519,7 +673,9 @@ enum CacheCommands {
         feature = "layout-detection",
         feature = "paddle-ocr",
         feature = "tree-sitter",
-        feature = "ner-onnx"
+        feature = "ner-onnx",
+        feature = "classification-onnx",
+        feature = "captioning-onnx"
     ))]
     Warm {
         /// Xberg cache directory; for HF models, an explicit HF cache root
@@ -535,51 +691,120 @@ enum CacheCommands {
 
         /// Download all embedding model presets (fast, balanced, quality, multilingual)
         #[cfg(feature = "embeddings")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long)]
         all_embeddings: bool,
 
         /// Download a specific embedding model preset
         #[cfg(feature = "embeddings")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long, value_name = "PRESET")]
         embedding_model: Option<String>,
 
         /// Download all table structure models including SLANeXT variants (~730MB)
         #[cfg(feature = "layout-detection")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(
             long,
             help = "Download all table structure models including SLANeXT variants (~730MB)"
         )]
         all_table_models: bool,
 
+        /// Also download the weights of this layout model: rt_detr (always included), pp_doc_layout_v3 (~131MB) or pp_doc_layout_v4 (~137MB)
+        #[cfg(feature = "layout-detection")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(
+            long,
+            help = "Also download the weights of this layout model: rt_detr (always included), pp_doc_layout_v3 (~131MB) or pp_doc_layout_v4 (~137MB)"
+        )]
+        layout_model: Option<String>,
+
         /// Download all tree-sitter grammar parsers
         #[cfg(feature = "tree-sitter")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long)]
         all_grammars: bool,
 
         /// Download specific tree-sitter grammar groups (comma-separated: web,systems,scripting,data,jvm,functional)
         #[cfg(feature = "tree-sitter")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long, value_name = "GROUPS", value_delimiter = ',')]
         grammar_groups: Option<Vec<String>>,
 
         /// Download specific tree-sitter grammars by language name (comma-separated)
         #[cfg(feature = "tree-sitter")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long, value_name = "LANGUAGES", value_delimiter = ',')]
         grammars: Option<Vec<String>>,
 
         /// Download the default xberg GLiNER NER model alias
         #[cfg(feature = "ner-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long)]
         ner: bool,
 
         /// Download a specific xberg GLiNER NER model alias or catalog id
         #[cfg(feature = "ner-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long, value_name = "MODEL")]
         ner_model: Option<String>,
 
         /// Download every GLiNER NER model variant xberg knows about
         #[cfg(feature = "ner-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
         #[arg(long)]
         all_ner_models: bool,
+
+        /// Stage an experimental local captioning candidate so its first request needs no network
+        #[cfg(feature = "captioning-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(long, value_name = "ID")]
+        captioning_model: Option<String>,
+
+        /// Captioning graph quantization: quantized (default) or fp32
+        #[cfg(feature = "captioning-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(long, value_name = "PRECISION")]
+        captioning_precision: Option<String>,
+
+        /// Captioning backend; only onnx_cpu is implemented
+        #[cfg(feature = "captioning-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(long, value_name = "BACKEND")]
+        captioning_backend: Option<String>,
+
+        /// Stage an experimental local classification candidate so its first request needs no network
+        #[cfg(feature = "classification-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(long, value_name = "ID")]
+        classification_model: Option<String>,
+
+        /// Classification graph quantization; only quantized is usable on this host
+        #[cfg(feature = "classification-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(long, value_name = "PRECISION")]
+        classification_precision: Option<String>,
+
+        /// Classification backend; only onnx_cpu is implemented
+        #[cfg(feature = "classification-onnx")]
+        #[cfg_attr(any(feature = "ocr", feature = "paddle-ocr"), arg(conflicts_with = "tessdata_only"))]
+        #[arg(long, value_name = "BACKEND")]
+        classification_backend: Option<String>,
+
+        /// Tesseract model sets to download (comma-separated: fast,best); default: the default set
+        #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+        #[arg(long, value_name = "SETS", value_delimiter = ',')]
+        tessdata_model: Vec<commands::overrides::TessdataModelArg>,
+
+        /// Tesseract languages to download (comma-separated, e.g. eng,deu); default: all 126 pinned
+        #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+        #[arg(long, value_name = "LANGUAGES", value_delimiter = ',')]
+        tessdata_languages: Vec<String>,
+
+        /// Download only Tesseract models, skipping PaddleOCR and every other model family
+        #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+        #[arg(long)]
+        tessdata_only: bool,
     },
 }
 
@@ -672,9 +897,9 @@ impl std::str::FromStr for WireFormat {
 /// Controls the format of the extracted content (not the CLI output format).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum ContentOutputFormatArg {
-    /// Plain text (default)
+    /// Plain text
     Plain,
-    /// Markdown format
+    /// Markdown format (default)
     Markdown,
     /// Djot markup format
     Djot,
@@ -684,6 +909,10 @@ enum ContentOutputFormatArg {
     Json,
     /// Docling DocTags tag-stream format (tables as OTSL)
     DocTags,
+    /// Office Open XML document, written to stdout as binary
+    Docx,
+    /// PDF document, written to stdout as binary
+    Pdf,
 }
 
 impl From<ContentOutputFormatArg> for ContentOutputFormat {
@@ -695,15 +924,101 @@ impl From<ContentOutputFormatArg> for ContentOutputFormat {
             ContentOutputFormatArg::Html => ContentOutputFormat::Html,
             ContentOutputFormatArg::Json => ContentOutputFormat::Json,
             ContentOutputFormatArg::DocTags => ContentOutputFormat::DocTags,
+            ContentOutputFormatArg::Docx => {
+                ContentOutputFormat::Custom(commands::extract::DOCX_CONTENT_FORMAT.to_string())
+            }
+            ContentOutputFormatArg::Pdf => {
+                ContentOutputFormat::Custom(commands::extract::PDF_CONTENT_FORMAT.to_string())
+            }
         }
     }
 }
 
 #[expect(
     clippy::print_stdout,
-    reason = "detect/formats/version/api-schema results are the CLI's stdout output contract"
+    reason = "the detected MIME type is the command's stdout result output"
+)]
+fn detect_command(path: PathBuf, format: WireFormat) -> Result<()> {
+    validate_file_exists(&path)?;
+
+    let path_str = path.to_string_lossy().to_string();
+    let mime_type = detect_mime_type(path_str.clone(), true).with_context(|| {
+        format!(
+            "Failed to detect MIME type for file '{}'. Ensure the file is readable.",
+            path.display()
+        )
+    })?;
+
+    match format {
+        WireFormat::Text => {
+            println!("{}", style::success(&mime_type));
+        }
+        WireFormat::Json => {
+            let output = json!({
+                "path": path_str,
+                "mime_type": mime_type,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize MIME type detection result to JSON")?
+            );
+        }
+        WireFormat::Toon => {
+            let output = json!({
+                "path": path_str,
+                "mime_type": mime_type,
+            });
+            println!(
+                "{}",
+                serde_toon::to_string(&output).context("Failed to serialize MIME type detection result to TOON")?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "version information is the command's stdout result output"
+)]
+fn version_command(format: WireFormat) -> Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    let name = env!("CARGO_PKG_NAME");
+
+    match format {
+        WireFormat::Text => {
+            println!("{} {}", style::label(name), style::success(version));
+        }
+        WireFormat::Json => {
+            let output = version_json();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output).context("Failed to serialize version information to JSON")?
+            );
+        }
+        WireFormat::Toon => {
+            let output = json!({
+                "name": name,
+                "version": version,
+            });
+            println!(
+                "{}",
+                serde_toon::to_string(&output).context("Failed to serialize version information to TOON")?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "formats/api-schema results are the CLI's stdout output contract"
 )]
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "ocr"))]
+    large_blocks::map_large_pix_data();
+
     // Captured as early as feasible for the optional per-stage cold-start timing breakdown (see
     // `commands::extract::stage_timing_requested`). Gated on the env var so the timing path is
     // fully zero-cost (no `Instant::now()` call, no state) when stage timing isn't requested. ~keep
@@ -744,7 +1059,9 @@ fn main() -> Result<()> {
             config_json_base64,
             mime_type,
             format,
+            pdf_page_limit,
             output_dir,
+            output,
             overrides,
         } => {
             let input = resolve_extract_input(
@@ -758,12 +1075,26 @@ fn main() -> Result<()> {
                 validate_output_dir(dir)?;
             }
             overrides.validate()?;
+            #[cfg(feature = "redaction")]
+            let overrides = overrides.read_redaction_findings_stdin(stdin)?;
 
-            let mut config = load_config(config_path, !no_config_discovery)?;
-            apply_json_overrides(&mut config, config_json, config_json_base64)?;
-            overrides.apply(&mut config);
+            let config = extraction_config(
+                config_path,
+                !no_config_discovery,
+                config_json,
+                config_json_base64,
+                overrides,
+            )?;
 
-            extract_command(input, config, mime_type, format, output_dir, process_start)?;
+            extract_command(
+                input,
+                config,
+                mime_type,
+                format,
+                commands::extract::ExtractDestinations { output_dir, output },
+                pdf_page_limit,
+                process_start,
+            )?;
         }
 
         Commands::Batch {
@@ -776,6 +1107,8 @@ fn main() -> Result<()> {
             config_json_base64,
             format,
             output_dir,
+            output,
+            stream,
             overrides,
             file_configs,
         } => {
@@ -784,11 +1117,20 @@ fn main() -> Result<()> {
             if let Some(ref dir) = output_dir {
                 validate_output_dir(dir)?;
             }
+            if let Some(ref dir) = output {
+                validate_output_dir(dir)?;
+            }
             overrides.validate()?;
+            #[cfg(feature = "redaction")]
+            let overrides = overrides.read_redaction_findings_stdin(false)?;
 
-            let mut config = load_config(config_path, !no_config_discovery)?;
-            apply_json_overrides(&mut config, config_json, config_json_base64)?;
-            overrides.apply(&mut config);
+            let config = extraction_config(
+                config_path,
+                !no_config_discovery,
+                config_json,
+                config_json_base64,
+                overrides,
+            )?;
 
             let file_configs_map = if let Some(file_configs_path) = file_configs {
                 let file_configs_json = std::fs::read_to_string(&file_configs_path)
@@ -804,48 +1146,10 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            batch_command(input_uris, file_configs_map, config, format, output_dir)?;
+            batch_command(input_uris, file_configs_map, config, format, output_dir, output, stream)?;
         }
 
-        Commands::Detect { path, format } => {
-            validate_file_exists(&path)?;
-
-            let path_str = path.to_string_lossy().to_string();
-            let mime_type = detect_mime_type(path_str.clone(), true).with_context(|| {
-                format!(
-                    "Failed to detect MIME type for file '{}'. Ensure the file is readable.",
-                    path.display()
-                )
-            })?;
-
-            match format {
-                WireFormat::Text => {
-                    println!("{}", style::success(&mime_type));
-                }
-                WireFormat::Json => {
-                    let output = json!({
-                        "path": path_str,
-                        "mime_type": mime_type,
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&output)
-                            .context("Failed to serialize MIME type detection result to JSON")?
-                    );
-                }
-                WireFormat::Toon => {
-                    let output = json!({
-                        "path": path_str,
-                        "mime_type": mime_type,
-                    });
-                    println!(
-                        "{}",
-                        serde_toon::to_string(&output)
-                            .context("Failed to serialize MIME type detection result to TOON")?
-                    );
-                }
-            }
-        }
+        Commands::Detect { path, format } => detect_command(path, format)?,
 
         Commands::Formats { format } => {
             // Resolved against the extractor registry rather than the core's static catalogue,
@@ -874,47 +1178,18 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Version { format } => {
-            let version = env!("CARGO_PKG_VERSION");
-            let name = env!("CARGO_PKG_NAME");
-
-            match format {
-                WireFormat::Text => {
-                    println!("{} {}", style::label(name), style::success(version));
-                }
-                WireFormat::Json => {
-                    let output = json!({
-                        "name": name,
-                        "version": version,
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&output)
-                            .context("Failed to serialize version information to JSON")?
-                    );
-                }
-                WireFormat::Toon => {
-                    let output = json!({
-                        "name": name,
-                        "version": version,
-                    });
-                    println!(
-                        "{}",
-                        serde_toon::to_string(&output).context("Failed to serialize version information to TOON")?
-                    );
-                }
-            }
-        }
+        Commands::Version { format } => version_command(format)?,
 
         #[cfg(feature = "api")]
         Commands::Serve {
             host: cli_host,
             port: cli_port,
+            warm: cli_warm,
             config: config_path,
         } => {
             let mut extraction_config = load_config(config_path.clone(), true)?;
             extraction_config.apply_env_overrides()?;
-            serve_command(cli_host, cli_port, extraction_config, config_path)?;
+            serve_command(cli_host, cli_port, cli_warm, extraction_config, config_path)?;
         }
 
         #[cfg(feature = "mcp")]
@@ -934,7 +1209,12 @@ fn main() -> Result<()> {
             let allowed_hosts = resolve_mcp_allowed_hosts(&allowed_host, config_path.as_deref())?;
             let mut config = load_config(config_path, true)?;
             config.apply_env_overrides()?;
-            mcp_command(config, transport, host, port, allowed_hosts)?;
+            let http_options = commands::server::McpTransportOptions {
+                host,
+                port,
+                allowed_hosts,
+            };
+            mcp_command(config, transport, http_options)?;
         }
 
         Commands::Cache { command } => match command {
@@ -947,12 +1227,32 @@ fn main() -> Result<()> {
             CacheCommands::Manifest { format } => {
                 manifest_command(format)?;
             }
+            #[cfg(all(
+                unix,
+                any(
+                    feature = "embeddings",
+                    feature = "layout-detection",
+                    feature = "paddle-ocr",
+                    feature = "ner-onnx",
+                    feature = "classification-onnx",
+                    feature = "captioning-onnx"
+                )
+            ))]
+            CacheCommands::SealModelStore { root, format } => {
+                seal_model_store_command(root, format)?;
+            }
+            #[cfg(all(feature = "paddle-ocr", feature = "sceptre-ocr"))]
+            CacheCommands::SeedClassicOcr { cache_dir, format } => {
+                seed_classic_ocr_command(cache_dir, format)?;
+            }
             #[cfg(any(
                 feature = "embeddings",
                 feature = "layout-detection",
                 feature = "paddle-ocr",
                 feature = "tree-sitter",
-                feature = "ner-onnx"
+                feature = "ner-onnx",
+                feature = "classification-onnx",
+                feature = "captioning-onnx"
             ))]
             CacheCommands::Warm {
                 cache_dir,
@@ -963,6 +1263,8 @@ fn main() -> Result<()> {
                 embedding_model,
                 #[cfg(feature = "layout-detection")]
                 all_table_models,
+                #[cfg(feature = "layout-detection")]
+                layout_model,
                 #[cfg(feature = "tree-sitter")]
                 all_grammars,
                 #[cfg(feature = "tree-sitter")]
@@ -975,16 +1277,34 @@ fn main() -> Result<()> {
                 ner_model,
                 #[cfg(feature = "ner-onnx")]
                 all_ner_models,
+                #[cfg(feature = "captioning-onnx")]
+                captioning_model,
+                #[cfg(feature = "captioning-onnx")]
+                captioning_precision,
+                #[cfg(feature = "captioning-onnx")]
+                captioning_backend,
+                #[cfg(feature = "classification-onnx")]
+                classification_model,
+                #[cfg(feature = "classification-onnx")]
+                classification_precision,
+                #[cfg(feature = "classification-onnx")]
+                classification_backend,
+                #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+                tessdata_model,
+                #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+                tessdata_languages,
+                #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+                tessdata_only,
             } => {
-                warm_command(
-                    cache_dir.clone(),
-                    format,
+                let options = WarmOptions {
                     #[cfg(feature = "embeddings")]
                     all_embeddings,
                     #[cfg(feature = "embeddings")]
                     embedding_model,
                     #[cfg(feature = "layout-detection")]
                     all_table_models,
+                    #[cfg(feature = "layout-detection")]
+                    layout_model,
                     #[cfg(feature = "tree-sitter")]
                     all_grammars,
                     #[cfg(feature = "tree-sitter")]
@@ -997,7 +1317,29 @@ fn main() -> Result<()> {
                     ner_model,
                     #[cfg(feature = "ner-onnx")]
                     all_ner_models,
-                )?;
+                    #[cfg(any(feature = "captioning-onnx", feature = "classification-onnx"))]
+                    onnx: commands::onnx_candidates::StageSelection {
+                        #[cfg(feature = "captioning-onnx")]
+                        captioning_model,
+                        #[cfg(feature = "captioning-onnx")]
+                        captioning_precision,
+                        #[cfg(feature = "captioning-onnx")]
+                        captioning_backend,
+                        #[cfg(feature = "classification-onnx")]
+                        classification_model,
+                        #[cfg(feature = "classification-onnx")]
+                        classification_precision,
+                        #[cfg(feature = "classification-onnx")]
+                        classification_backend,
+                    },
+                    #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+                    tessdata_models: tessdata_model.into_iter().map(Into::into).collect(),
+                    #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+                    tessdata_languages,
+                    #[cfg(any(feature = "ocr", feature = "paddle-ocr"))]
+                    tessdata_only,
+                };
+                warm_command(cache_dir.clone(), format, options)?;
             }
         },
 
@@ -1033,8 +1375,38 @@ fn main() -> Result<()> {
             no_config_discovery,
             format,
             clean,
+            #[cfg(any(feature = "captioning-onnx", feature = "classification-onnx"))]
+            cache_dir,
+            #[cfg(feature = "captioning-onnx")]
+            captioning_model,
+            #[cfg(feature = "captioning-onnx")]
+            captioning_precision,
+            #[cfg(feature = "captioning-onnx")]
+            captioning_backend,
+            #[cfg(feature = "classification-onnx")]
+            classification_model,
+            #[cfg(feature = "classification-onnx")]
+            classification_precision,
+            #[cfg(feature = "classification-onnx")]
+            classification_backend,
         } => {
-            doctor_command(config, no_config_discovery, format, clean)?;
+            let candidates = commands::doctor::OnnxCandidateOptions {
+                #[cfg(any(feature = "captioning-onnx", feature = "classification-onnx"))]
+                cache_dir,
+                #[cfg(feature = "captioning-onnx")]
+                captioning_model,
+                #[cfg(feature = "captioning-onnx")]
+                captioning_precision,
+                #[cfg(feature = "captioning-onnx")]
+                captioning_backend,
+                #[cfg(feature = "classification-onnx")]
+                classification_model,
+                #[cfg(feature = "classification-onnx")]
+                classification_precision,
+                #[cfg(feature = "classification-onnx")]
+                classification_backend,
+            };
+            doctor_command(config, no_config_discovery, format, clean, &candidates)?;
         }
 
         #[cfg(feature = "api")]
@@ -1059,7 +1431,14 @@ fn main() -> Result<()> {
             } else {
                 text
             };
-            embed_command(texts, &preset, &provider, model, api_key, plugin, format)?;
+            let options = commands::embed::EmbedProviderOptions {
+                preset,
+                provider,
+                llm_model: model,
+                llm_api_key: api_key,
+                plugin_name: plugin,
+            };
+            embed_command(texts, options, format)?;
         }
 
         #[cfg(feature = "core-cli")]
@@ -1084,7 +1463,7 @@ fn main() -> Result<()> {
             let mut chunking_config = base_config.chunking.unwrap_or_default();
 
             if let Some(size) = chunk_size {
-                chunking_config.max_characters = size;
+                chunking_config.max_size = size;
                 if chunk_overlap.is_none() && chunking_config.overlap >= size {
                     chunking_config.overlap = size / 4;
                 }
@@ -1129,6 +1508,31 @@ fn main() -> Result<()> {
 mod feature_profile_tests {
     use super::*;
 
+    #[cfg(feature = "api")]
+    #[test]
+    fn should_parse_serve_warm_flag() {
+        let parse = |args: &[&str]| {
+            let args = ["xberg", "serve"].into_iter().chain(args.iter().copied());
+            match Cli::try_parse_from(args).expect("clap should parse serve").command {
+                Commands::Serve { warm, .. } => warm,
+                _ => panic!("expected Commands::Serve"),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--warm", "layout,embeddings"]),
+            Some("layout,embeddings".to_string())
+        );
+        assert_eq!(parse(&["--warm", ""]), Some(String::new()));
+    }
+
+    #[test]
+    fn version_json_includes_embedded_build_id() {
+        let output = version_json();
+        assert_eq!(output["build_id"], xberg::embedded_build_id());
+        assert_eq!(output["version"], env!("CARGO_PKG_VERSION"));
+    }
+
     fn command_arg_ids(command: &str) -> Vec<String> {
         Cli::command()
             .find_subcommand(command)
@@ -1170,6 +1574,23 @@ mod feature_profile_tests {
         assert!(command_arg_ids("extract").iter().any(|id| id == "url"));
     }
 
+    #[cfg(feature = "redaction")]
+    #[test]
+    fn redaction_exposes_redaction_findings_flag() {
+        for command in ["extract", "batch"] {
+            assert!(
+                command_arg_ids(command).iter().any(|id| id == "redaction_findings"),
+                "missing --redaction-findings on {command}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "redaction"))]
+    #[test]
+    fn lean_profile_omits_redaction_findings_flag() {
+        assert!(!command_arg_ids("extract").iter().any(|id| id == "redaction_findings"));
+    }
+
     #[cfg(not(feature = "ocr-surface"))]
     #[test]
     fn lean_profile_omits_ocr_overrides() {
@@ -1186,6 +1607,36 @@ mod feature_profile_tests {
         for required in ["ocr", "ocr_backend", "force_ocr"] {
             assert!(args.iter().any(|id| id == required));
         }
+    }
+
+    #[test]
+    fn spreadsheet_final_view_flag_does_not_consume_the_document_path() {
+        let cli = Cli::try_parse_from([
+            "xberg",
+            "extract",
+            "--spreadsheet-final-view",
+            "book.xlsx",
+            "--no-config-discovery",
+        ])
+        .expect("a bare --spreadsheet-final-view must leave the path as the positional argument");
+        let Commands::Extract { uri, overrides, .. } = cli.command else {
+            panic!("expected Commands::Extract");
+        };
+        assert_eq!(uri.as_deref(), Some("book.xlsx"));
+        assert_eq!(overrides.spreadsheet_final_view, Some(true));
+
+        let cli = Cli::try_parse_from([
+            "xberg",
+            "extract",
+            "book.xlsx",
+            "--spreadsheet-final-view=false",
+            "--no-config-discovery",
+        ])
+        .expect("the explicit equals form must still parse");
+        let Commands::Extract { overrides, .. } = cli.command else {
+            panic!("expected Commands::Extract");
+        };
+        assert_eq!(overrides.spreadsheet_final_view, Some(false));
     }
 
     #[cfg(feature = "ocr-surface")]
@@ -1215,10 +1666,45 @@ mod feature_profile_tests {
         overrides.apply(&mut config);
 
         assert!(
-            config.disable_ocr,
+            config.ocr_mode.is_disabled(),
             "--ocr false should hard-disable implicit OCR fallback"
         );
         assert!(config.ocr.is_none(), "--ocr false should clear OCR backend settings");
+    }
+
+    #[cfg(feature = "ocr-surface")]
+    #[test]
+    fn should_map_ocr_tessdata_model_flag_onto_the_ocr_config() {
+        let parse = |value: &str| {
+            Cli::try_parse_from([
+                "xberg",
+                "extract",
+                "scan.pdf",
+                "--ocr",
+                "true",
+                "--ocr-tessdata-model",
+                value,
+                "--no-config-discovery",
+            ])
+        };
+        let cli = parse("best").expect("clap should parse --ocr-tessdata-model best");
+        let Commands::Extract {
+            config: config_path,
+            no_config_discovery,
+            overrides,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Commands::Extract");
+        };
+        let mut config = load_config(config_path, !no_config_discovery)
+            .expect("built-in extraction config should load without discovery");
+        overrides.apply(&mut config);
+
+        assert_eq!(config.effective_tessdata_model(), xberg::TessdataModel::Best);
+        assert!(parse("fast").is_ok());
+        assert!(parse("medium").is_err(), "an unknown model set must be rejected");
+        assert!(parse("Best").is_err(), "values are lowercase, as in config files");
     }
 
     #[cfg(not(feature = "pdf-surface"))]
@@ -1279,7 +1765,9 @@ mod feature_profile_tests {
         feature = "layout-detection",
         feature = "paddle-ocr",
         feature = "tree-sitter",
-        feature = "ner-onnx"
+        feature = "ner-onnx",
+        feature = "classification-onnx",
+        feature = "captioning-onnx"
     )))]
     #[test]
     fn lean_profile_omits_warm_command() {
@@ -1293,13 +1781,29 @@ mod feature_profile_tests {
         feature = "layout-detection",
         feature = "paddle-ocr",
         feature = "tree-sitter",
-        feature = "ner-onnx"
+        feature = "ner-onnx",
+        feature = "classification-onnx",
+        feature = "captioning-onnx"
     ))]
     #[test]
     fn warm_capable_profile_exposes_warm_command() {
         let command = Cli::command();
         let cache = command.find_subcommand("cache").expect("cache command should exist");
         assert!(cache.find_subcommand("warm").is_some());
+    }
+
+    #[cfg(all(feature = "paddle-ocr", feature = "sceptre-ocr"))]
+    #[test]
+    fn classic_ocr_profile_exposes_seed_command_and_requires_a_nonempty_directory() {
+        let command = Cli::command();
+        let cache = command.find_subcommand("cache").expect("cache command should exist");
+        assert!(cache.find_subcommand("seed-classic-ocr").is_some());
+
+        let error = match Cli::try_parse_from(["xberg", "cache", "seed-classic-ocr", "--cache-dir", ""]) {
+            Ok(_) => panic!("empty path must fail clap validation"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 }
 
@@ -1381,6 +1885,126 @@ mod tree_sitter_cli_tests {
         assert!(!all);
         assert_eq!(groups, None);
         assert_eq!(format, WireFormat::Text);
+    }
+
+    #[cfg(feature = "paddle-ocr")]
+    #[test]
+    fn should_parse_cache_warm_tessdata_model_and_language_filters() {
+        let cli = Cli::try_parse_from([
+            "xberg",
+            "cache",
+            "warm",
+            "--tessdata-model",
+            "fast,best",
+            "--tessdata-languages",
+            "eng,deu",
+        ])
+        .expect("clap should parse cache warm tessdata filters");
+
+        let Commands::Cache {
+            command:
+                CacheCommands::Warm {
+                    tessdata_model,
+                    tessdata_languages,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected CacheCommands::Warm");
+        };
+
+        assert_eq!(
+            tessdata_model,
+            [
+                commands::overrides::TessdataModelArg::Fast,
+                commands::overrides::TessdataModelArg::Best
+            ]
+        );
+        assert_eq!(tessdata_languages, ["eng", "deu"]);
+    }
+
+    #[cfg(all(
+        any(feature = "ocr", feature = "paddle-ocr"),
+        any(
+            feature = "embeddings",
+            feature = "layout-detection",
+            feature = "paddle-ocr",
+            feature = "tree-sitter"
+        )
+    ))]
+    #[test]
+    fn should_parse_cache_warm_tessdata_only_flag() {
+        let parse = |extra: &[&str]| {
+            let args = ["xberg", "cache", "warm"].into_iter().chain(extra.iter().copied());
+            match Cli::try_parse_from(args).expect("clap should parse cache warm").command {
+                Commands::Cache {
+                    command: CacheCommands::Warm { tessdata_only, .. },
+                } => tessdata_only,
+                _ => panic!("expected CacheCommands::Warm"),
+            }
+        };
+        assert!(parse(&["--tessdata-only", "--tessdata-languages", "deu,deu_latf"]));
+        assert!(!parse(&["--tessdata-languages", "deu"]));
+    }
+
+    /// `--tessdata-only` skips every model family, so a flag that selects one is a mistake clap
+    /// must reject rather than let the run succeed without fetching it.
+    macro_rules! tessdata_only_conflicts_with {
+        ($($name:ident: $feature:literal => [$($arg:literal),+]),+ $(,)?) => {$(
+            #[cfg(all(any(feature = "ocr", feature = "paddle-ocr"), feature = $feature))]
+            #[test]
+            fn $name() {
+                let args = ["xberg", "cache", "warm", "--tessdata-only", $($arg),+];
+                let error = Cli::try_parse_from(args)
+                    .err()
+                    .expect("--tessdata-only with a model-selecting flag must be rejected");
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+                assert!(error.to_string().contains("--tessdata-only"), "{error}");
+            }
+        )+};
+    }
+
+    tessdata_only_conflicts_with! {
+        should_reject_tessdata_only_with_all_embeddings: "embeddings" => ["--all-embeddings"],
+        should_reject_tessdata_only_with_embedding_model: "embeddings" => ["--embedding-model", "balanced"],
+        should_reject_tessdata_only_with_all_table_models: "layout-detection" => ["--all-table-models"],
+        should_reject_tessdata_only_with_layout_model: "layout-detection" => ["--layout-model", "pp_doc_layout_v3"],
+        should_reject_tessdata_only_with_all_grammars: "tree-sitter" => ["--all-grammars"],
+        should_reject_tessdata_only_with_grammar_groups: "tree-sitter" => ["--grammar-groups", "web"],
+        should_reject_tessdata_only_with_grammars: "tree-sitter" => ["--grammars", "go"],
+        should_reject_tessdata_only_with_ner: "ner-onnx" => ["--ner"],
+        should_reject_tessdata_only_with_ner_model: "ner-onnx" => ["--ner-model", "x"],
+        should_reject_tessdata_only_with_all_ner_models: "ner-onnx" => ["--all-ner-models"],
+        should_reject_tessdata_only_with_captioning_model: "captioning-onnx" => ["--captioning-model", "x"],
+        should_reject_tessdata_only_with_captioning_precision: "captioning-onnx" => ["--captioning-precision", "fp32"],
+        should_reject_tessdata_only_with_captioning_backend: "captioning-onnx" => ["--captioning-backend", "onnx_cpu"],
+        should_reject_tessdata_only_with_classification_model: "classification-onnx" => ["--classification-model", "x"],
+        should_reject_tessdata_only_with_classification_precision: "classification-onnx" => ["--classification-precision", "quantized"],
+        should_reject_tessdata_only_with_classification_backend: "classification-onnx" => ["--classification-backend", "onnx_cpu"],
+    }
+
+    #[cfg(all(
+        any(feature = "ocr", feature = "paddle-ocr"),
+        any(
+            feature = "embeddings",
+            feature = "layout-detection",
+            feature = "paddle-ocr",
+            feature = "tree-sitter"
+        )
+    ))]
+    #[test]
+    fn should_accept_tessdata_only_with_the_tessdata_filters() {
+        Cli::try_parse_from([
+            "xberg",
+            "cache",
+            "warm",
+            "--tessdata-only",
+            "--tessdata-model",
+            "fast,best",
+            "--tessdata-languages",
+            "eng",
+        ])
+        .expect("--tessdata-only must stay compatible with the tessdata filters");
     }
 
     /// `xberg tree-sitter download go zig --groups web,systems` must parse the
@@ -1484,5 +2108,100 @@ mod tree_sitter_cli_tests {
                 format: WireFormat::Toon
             }
         ));
+    }
+}
+
+#[cfg(all(test, feature = "ocr-surface"))]
+mod tessdata_env_tests {
+    use super::*;
+    use xberg_child_test::{child_test_root, run_child_test};
+
+    const CASE: &str = "XBERG_CLI_TESSDATA_ENV_CASE";
+    const CHILD: &str = "tessdata_env_tests::extract_and_batch_read_the_tessdata_env_child";
+
+    fn run_case(case: &str, value: &str) {
+        run_child_test(CHILD, CASE, case, |command| {
+            command
+                .env_remove("XBERG_OCR_LANGUAGE")
+                .env_remove("XBERG_OCR_BACKEND")
+                .env("XBERG_OCR_TESSDATA_MODEL", value);
+        });
+    }
+
+    #[test]
+    fn extract_and_batch_apply_the_tessdata_env_below_the_flag() {
+        run_case("env", "best");
+    }
+
+    #[test]
+    fn extract_and_batch_reject_an_invalid_tessdata_env() {
+        run_case("invalid", "medium");
+    }
+
+    fn resolved(args: &[&str]) -> Result<xberg::ExtractionConfig> {
+        let cli = Cli::try_parse_from(args).expect("clap should parse the command");
+        match cli.command {
+            Commands::Extract {
+                config: config_path,
+                no_config_discovery,
+                config_json,
+                config_json_base64,
+                overrides,
+                ..
+            }
+            | Commands::Batch {
+                config: config_path,
+                no_config_discovery,
+                config_json,
+                config_json_base64,
+                overrides,
+                ..
+            } => extraction_config(
+                config_path,
+                !no_config_discovery,
+                config_json,
+                config_json_base64,
+                overrides,
+            ),
+            _ => panic!("expected extract or batch"),
+        }
+    }
+
+    #[test]
+    #[ignore = "run with an isolated environment by its parent test"]
+    fn extract_and_batch_read_the_tessdata_env_child() {
+        let Some(case) = child_test_root(CASE) else {
+            return;
+        };
+        let commands: [&[&str]; 2] = [
+            &["xberg", "extract", "scan.pdf", "--no-config-discovery"],
+            &["xberg", "batch", "scan.pdf", "--no-config-discovery"],
+        ];
+        for args in commands {
+            if case.to_str() == Some("invalid") {
+                let error = resolved(args).expect_err("an invalid set must be rejected");
+                assert!(format!("{error:#}").contains("XBERG_OCR_TESSDATA_MODEL"), "{error:#}");
+                continue;
+            }
+            let config = resolved(args).expect("the config resolves");
+            assert!(config.ocr.is_none(), "the environment never creates an ocr section");
+            assert_eq!(config.tessdata_model, Some(xberg::TessdataModel::Best), "{args:?}");
+
+            let with_flag = [args, &["--ocr-tessdata-model", "fast"]].concat();
+            let config = resolved(&with_flag).expect("the config resolves");
+            assert_eq!(
+                config.effective_tessdata_model(),
+                xberg::TessdataModel::Fast,
+                "the flag beats the environment: {with_flag:?}"
+            );
+
+            let with_json = [args, &["--config-json", r#"{"tessdata_model":"fast"}"#]].concat();
+            let config = resolved(&with_json).expect("the config resolves");
+            assert_eq!(
+                config.effective_tessdata_model(),
+                xberg::TessdataModel::Best,
+                "the environment beats the config: {with_json:?}"
+            );
+        }
     }
 }

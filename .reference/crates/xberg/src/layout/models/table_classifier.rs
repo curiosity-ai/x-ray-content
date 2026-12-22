@@ -54,6 +54,36 @@ pub struct TableClassifier {
 }
 
 impl TableClassifier {
+    /// A model that loads and classifies every table as wired, so pipeline tests can exercise a
+    /// loaded classifier without a model file.
+    #[cfg(all(test, feature = "layout-detection"))]
+    pub(crate) fn stub() -> Self {
+        struct StubSession {
+            input_names: Vec<String>,
+        }
+        impl InferenceSession for StubSession {
+            fn run(
+                &self,
+                _inputs: Vec<(String, InferenceTensor)>,
+            ) -> Result<Vec<(String, InferenceTensor)>, crate::inference::InferenceError> {
+                Ok(vec![(
+                    "output".to_string(),
+                    ndarray::arr1(&[1.0f32, 0.0]).into_dyn().into(),
+                )])
+            }
+
+            fn input_names(&self) -> &[String] {
+                &self.input_names
+            }
+        }
+        Self {
+            session: Box::new(StubSession {
+                input_names: vec!["x".to_string()],
+            }),
+            input_name: "x".to_string(),
+        }
+    }
+
     /// Load the table classifier ONNX model from a file path.
     ///
     /// The session (with its `GraphOptimizationLevel::All` config, thread budget,
@@ -117,7 +147,7 @@ impl TableClassifier {
 
         let input_tensor = preprocess_lcnet(table_img)?;
 
-        let inference_start = std::time::Instant::now();
+        let inference_start = web_time::Instant::now();
         let outputs = self
             .session
             .run(vec![(
@@ -187,7 +217,7 @@ fn preprocess_lcnet(img: &RgbImage) -> Result<Array4<f32>, LayoutError> {
     let new_w = (orig_w as f32 * scale).round().max(1.0) as u32;
     let new_h = (orig_h as f32 * scale).round().max(1.0) as u32;
 
-    let resized = image::imageops::resize(img, new_w, new_h, image::imageops::FilterType::Triangle);
+    let resized = crate::image::resize::resize_rgb_triangle(img, new_w, new_h);
 
     let crop_x = (new_w.saturating_sub(INPUT_SIZE)) / 2;
     let crop_y = (new_h.saturating_sub(INPUT_SIZE)) / 2;
@@ -210,7 +240,7 @@ fn preprocess_lcnet(img: &RgbImage) -> Result<Array4<f32>, LayoutError> {
     let mut data = vec![0.0f32; 3 * hw];
     let pixels = cropped.as_raw();
 
-    for (i, pixel) in pixels.chunks_exact(3).enumerate() {
+    for (i, pixel) in pixels.as_chunks::<3>().0.iter().enumerate() {
         let r = pixel[0] as f32;
         let g = pixel[1] as f32;
         let b = pixel[2] as f32;

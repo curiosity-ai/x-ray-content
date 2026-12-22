@@ -8,6 +8,21 @@ use serial_test::serial;
 use std::borrow::Cow;
 
 #[cfg(feature = "summarization")]
+const GLOBAL_REGISTRY_CHILD_ROOT: &str = "XBERG_PIPELINE_GLOBAL_REGISTRY_CHILD";
+
+#[cfg(feature = "summarization")]
+fn run_global_registry_child(child: &str) {
+    let module = module_path!().split_once("::").expect("crate module prefix").1;
+    let qualified = format!("{module}::{child}");
+    crate::utils::test_support::run_child_test(&qualified, GLOBAL_REGISTRY_CHILD_ROOT, child, |_| {});
+}
+
+#[cfg(feature = "summarization")]
+fn in_global_registry_child() -> bool {
+    crate::utils::test_support::child_test_root(GLOBAL_REGISTRY_CHILD_ROOT).is_some()
+}
+
+#[cfg(feature = "summarization")]
 struct SummarizationLifecycleTestProcessor {
     priority: i32,
     fail_initialize: bool,
@@ -20,6 +35,11 @@ struct HandoffRaceProcessor {
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     executed_after_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mutation_error: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    // #1749: the reentrant mutation attempted from inside `process` below must land on the
+    // *same* isolated registry `run_pipeline_with_isolated_registry` is snapshotting from, not
+    // the process-wide global -- so the processor carries a handle to it instead of reaching
+    // for `crate::plugins::unregister_post_processor`. ~keep
+    state: std::sync::Arc<initialization::ProcessorRegistryState>,
 }
 
 #[cfg(feature = "tokio-runtime")]
@@ -43,7 +63,9 @@ impl crate::plugins::Plugin for HandoffRaceProcessor {
 impl crate::plugins::PostProcessor for HandoffRaceProcessor {
     async fn process(&self, _: &mut crate::types::ExtractedDocument, _: &ExtractionConfig) -> Result<()> {
         if let Some(error_slot) = &self.mutation_error {
-            let error = crate::plugins::unregister_post_processor("handoff-race")
+            let error = self
+                .state
+                .unregister("handoff-race")
                 .expect_err("lifecycle mutation during processing must be rejected");
             *error_slot.lock().unwrap() = Some(error.to_string());
         }
@@ -120,39 +142,6 @@ fn restore_builtin_summarization() {
     crate::plugins::processor::builtin::summarization::register().unwrap();
 }
 
-/// Maximum attempts before a lifecycle mutation is treated as genuinely stuck.
-///
-/// Carries `retry_while_registry_in_use`'s own cfg: without it the constants outlive the only
-/// function that reads them on any feature set that compiles it out, and `-D warnings` turns
-/// that into a hard error on the narrow no-ORT legs while every wide-feature leg stays green. ~keep
-#[cfg(any(all(feature = "quality", feature = "summarization"), feature = "tokio-runtime"))]
-const REGISTRY_MUTATION_ATTEMPTS: usize = 100;
-
-/// Delay between attempts, long enough for a concurrent extraction to drop its snapshot lease.
-#[cfg(any(all(feature = "quality", feature = "summarization"), feature = "tokio-runtime"))]
-const REGISTRY_MUTATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// Retry a post-processor lifecycle mutation while the registry reports it is in use.
-///
-/// `with_registration_update` refuses a mutation whenever a snapshot lease is live, and the
-/// documented contract (`initialization.rs`) is that this failure is *retryable* -- so
-/// `.unwrap()`ing it asserts an exclusivity this binary cannot provide. `#[serial]` only orders a
-/// test against the crate's other `#[serial]` tests, while dozens of non-serial tests here run
-/// real extractions and hold that lease. Honour the contract instead of racing it. ~keep
-#[cfg(any(all(feature = "quality", feature = "summarization"), feature = "tokio-runtime"))]
-fn retry_while_registry_in_use<T>(mut mutation: impl FnMut() -> crate::Result<T>) -> T {
-    for _ in 0..REGISTRY_MUTATION_ATTEMPTS {
-        match mutation() {
-            Ok(value) => return value,
-            Err(crate::XbergError::Other(message)) if message.contains("retry the lifecycle mutation") => {
-                std::thread::sleep(REGISTRY_MUTATION_RETRY_DELAY);
-            }
-            Err(error) => panic!("post-processor lifecycle mutation failed: {error}"),
-        }
-    }
-    panic!("post-processor registry still in use by a concurrent extraction after retrying");
-}
-
 /// Build an `InternalDocument` with a single paragraph element for pipeline tests.
 fn make_doc(content: &str, mime: &str) -> InternalDocument {
     let mut doc = InternalDocument::new("plain");
@@ -176,16 +165,6 @@ const QUALITY_VALIDATION_MARKER: &str = "quality_validation_test";
 const POSTPROCESSOR_VALIDATION_MARKER: &str = "postprocessor_validation_test";
 const ORDER_VALIDATION_MARKER: &str = "order_validation_test";
 
-/// Ensure the quality processor is registered and cache is fresh.
-#[cfg(feature = "quality")]
-fn ensure_quality_processor() {
-    let registry = crate::plugins::registry::get_post_processor_registry();
-    let mut reg = registry.write();
-    let _ = reg.register(std::sync::Arc::new(crate::text::QualityProcessor));
-    drop(reg);
-    let _ = clear_processor_cache();
-}
-
 #[tokio::test]
 #[serial]
 async fn test_run_pipeline_basic() {
@@ -203,28 +182,272 @@ async fn test_run_pipeline_basic() {
     };
 
     let processed = run_pipeline(doc, &config).await.unwrap();
-    assert_eq!(processed.content, "test");
+    assert_eq!(processed.content, "test\n");
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(not(feature = "classification"))]
+async fn a_requested_classification_without_the_feature_is_reported() {
+    let config: ExtractionConfig = serde_json::from_value(serde_json::json!({
+        "page_classification": {"labels": ["invoice"], "llm": {"model": "openai/gpt-4o-mini"}},
+        "chunk_classification": {"definitions": [], "llm": {"model": "openai/gpt-4o-mini"}},
+        "image_classification": {"llm": {"model": "openai/gpt-4o-mini"}},
+    }))
+    .unwrap();
+
+    let processed = run_pipeline(make_doc("test", "text/plain"), &config).await.unwrap();
+
+    let reported: Vec<&str> = processed
+        .processing_warnings
+        .iter()
+        .filter(|warning| warning.message == "Classification requires the 'classification' feature")
+        .map(|warning| warning.source.as_ref())
+        .collect();
+    assert_eq!(
+        reported,
+        ["page-classification", "chunk-classification", "image-classification"]
+    );
+
+    let processed = run_pipeline(make_doc("test", "text/plain"), &ExtractionConfig::default())
+        .await
+        .unwrap();
+    assert!(
+        processed
+            .processing_warnings
+            .iter()
+            .all(|warning| !warning.source.ends_with("classification")),
+        "{:?}",
+        processed.processing_warnings
+    );
+}
+
+/// Build a minimal `StructuredExtractionConfig` pointed at a closed local port so the LLM
+/// call (when `liter-llm` is compiled in) fails fast without touching the network, and the
+/// non-`liter-llm` build takes its "requires the 'liter-llm' feature" warning branch instead.
+/// Either way `structured_output` stays `None` -- the case GH#1624 is about. ~keep
+#[cfg(feature = "heuristics")]
+fn make_failing_structured_extraction_config() -> crate::core::config::llm::StructuredExtractionConfig {
+    crate::core::config::llm::StructuredExtractionConfig {
+        schema: serde_json::json!({"type": "object"}),
+        schema_name: crate::core::config::llm::StructuredExtractionConfig::default_schema_name(),
+        schema_description: None,
+        strict: false,
+        prompt: None,
+        llm: crate::core::config::llm::LlmConfig {
+            model: "openai/gpt-4o-mini".to_string(),
+            base_url: Some("http://127.0.0.1:1/v1".to_string()),
+            timeout_secs: Some(1),
+            max_retries: Some(0),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(feature = "heuristics")]
+async fn test_requested_structured_extraction_without_output_does_not_score_schema_all_valid() {
+    let doc = make_doc("Ordinary paragraph with enough text for coverage.", "text/plain");
+    let config = ExtractionConfig {
+        structured_extraction: Some(make_failing_structured_extraction_config()),
+        ..Default::default()
+    };
+
+    let processed = run_pipeline(doc, &config).await.unwrap();
+
+    assert!(
+        processed.structured_output.is_none(),
+        "the LLM call must not succeed against a closed local port"
+    );
+    let confidence = processed
+        .extraction_confidence
+        .expect("the heuristics feature must populate extraction_confidence");
+    assert_eq!(
+        confidence.schema_compliance,
+        crate::heuristics::confidence::SchemaCompliance::AllInvalid,
+        "GH#1624: a requested-but-unproduced structured_output must not score as AllValid"
+    );
+    assert_eq!(
+        confidence.combined, 0.6,
+        "text_coverage 1.0 folds the OCR weight in (0.6) but the schema weight must drop out"
+    );
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(all(feature = "heuristics", feature = "liter-llm", not(target_arch = "wasm32")))]
+async fn structured_extraction_is_skipped_and_reported_once_the_time_limit_is_reached() {
+    let token = crate::cancellation::CancellationToken::new();
+    token.request_stop();
+    let config = ExtractionConfig {
+        structured_extraction: Some(make_failing_structured_extraction_config()),
+        cancel_token: Some(token.clone()),
+        ..Default::default()
+    };
+
+    let processed = run_pipeline(make_doc("Ordinary paragraph.", "text/plain"), &config)
+        .await
+        .unwrap();
+
+    assert!(processed.structured_output.is_none());
+    assert!(
+        processed
+            .processing_warnings
+            .iter()
+            .all(|warning| warning.source != "structured_extraction"),
+        "the LLM must not be called after the stop: {:?}",
+        processed.processing_warnings
+    );
+    assert!(
+        processed
+            .processing_warnings
+            .iter()
+            .any(|warning| warning.source == "time_limit"
+                && warning.message.contains("before structured extraction finished")),
+        "the skipped stage must be reported: {:?}",
+        processed.processing_warnings
+    );
+    assert!(token.result_is_partial());
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(all(feature = "heuristics", feature = "liter-llm", not(target_arch = "wasm32")))]
+async fn structured_extraction_runs_when_the_time_limit_is_not_reached() {
+    let token = crate::cancellation::CancellationToken::new();
+    let config = ExtractionConfig {
+        structured_extraction: Some(make_failing_structured_extraction_config()),
+        cancel_token: Some(token.clone()),
+        ..Default::default()
+    };
+
+    let processed = run_pipeline(make_doc("Ordinary paragraph.", "text/plain"), &config)
+        .await
+        .unwrap();
+
+    assert!(
+        processed
+            .processing_warnings
+            .iter()
+            .any(|warning| warning.source == "structured_extraction"),
+        "the LLM call must be attempted and fail against the closed port: {:?}",
+        processed.processing_warnings
+    );
+    assert!(!token.result_is_partial());
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(feature = "heuristics")]
+async fn test_ordinary_extraction_without_structured_config_keeps_full_schema_score() {
+    let doc = make_doc("Ordinary paragraph with enough text for coverage.", "text/plain");
+    let config = ExtractionConfig::default();
+
+    let processed = run_pipeline(doc, &config).await.unwrap();
+
+    let confidence = processed
+        .extraction_confidence
+        .expect("the heuristics feature must populate extraction_confidence");
+    assert_eq!(
+        confidence.schema_compliance,
+        crate::heuristics::confidence::SchemaCompliance::AllValid,
+        "structured extraction was never requested, so nothing failed validation"
+    );
+    assert_eq!(
+        confidence.combined, 1.0,
+        "an ordinary extraction with no structured config must not lose confidence score"
+    );
+}
+
+#[test]
+#[cfg(feature = "heuristics")]
+fn schema_compliance_helper_scores_failure_strictly_below_otherwise_identical_success() {
+    use crate::heuristics::confidence::{ConfidenceSignals, ConfidenceWeights, SchemaCompliance, score_confidence};
+
+    let requested_config = ExtractionConfig {
+        structured_extraction: Some(make_failing_structured_extraction_config()),
+        ..Default::default()
+    };
+    let succeeded = ExtractedDocument {
+        structured_output: Some(serde_json::json!({"title": "ok"})),
+        ..Default::default()
+    };
+    let failed = ExtractedDocument {
+        structured_output: None,
+        ..Default::default()
+    };
+
+    let success_compliance = structured_extraction_compliance(&requested_config, &succeeded);
+    let failure_compliance = structured_extraction_compliance(&requested_config, &failed);
+    assert_eq!(success_compliance, SchemaCompliance::AllValid);
+    assert_eq!(failure_compliance, SchemaCompliance::AllInvalid);
+
+    let weights = ConfidenceWeights::default();
+    let text_coverage = 0.8_f32;
+    let ocr_aggregate = Some(0.7_f32);
+    let success_confidence = score_confidence(
+        ConfidenceSignals {
+            text_coverage,
+            ocr_aggregate,
+            schema_compliance: success_compliance,
+        },
+        weights,
+    );
+    let failure_confidence = score_confidence(
+        ConfidenceSignals {
+            text_coverage,
+            ocr_aggregate,
+            schema_compliance: failure_compliance,
+        },
+        weights,
+    );
+
+    let expected_success: f32 =
+        text_coverage * weights.text_coverage + 0.7 * weights.ocr_aggregate + 1.0 * weights.schema_compliance;
+    let expected_failure: f32 =
+        text_coverage * weights.text_coverage + 0.7 * weights.ocr_aggregate + 0.0 * weights.schema_compliance;
+    assert_eq!(success_confidence.combined, expected_success);
+    assert_eq!(failure_confidence.combined, expected_failure);
+    assert!(
+        failure_confidence.combined < success_confidence.combined,
+        "a failed structured extraction ({}) must score strictly below an otherwise identical successful one ({})",
+        failure_confidence.combined,
+        success_confidence.combined
+    );
 }
 
 #[tokio::test]
 #[serial]
 #[cfg(feature = "quality")]
 async fn test_pipeline_with_quality_processing() {
-    ensure_quality_processor();
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state
+        .register(std::sync::Arc::new(crate::text::QualityProcessor))
+        .unwrap();
     let doc = make_doc("This is a test document with some meaningful content.", "text/plain");
     let config = ExtractionConfig {
         enable_quality_processing: true,
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await.unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await.unwrap();
     assert!(processed.quality_score.is_some());
 }
 
-#[tokio::test]
-#[serial]
+#[test]
 #[cfg(all(feature = "quality", feature = "summarization"))]
-async fn builtin_processors_recover_after_public_registry_clear() {
+fn builtin_processors_recover_after_public_registry_clear() {
+    run_global_registry_child("builtin_processors_recover_after_public_registry_clear_child");
+}
+
+#[tokio::test]
+#[ignore = "run in an isolated subprocess by builtin_processors_recover_after_public_registry_clear"]
+#[cfg(all(feature = "quality", feature = "summarization"))]
+async fn builtin_processors_recover_after_public_registry_clear_child() {
+    if !in_global_registry_child() {
+        return;
+    }
     initialization::initialize_features();
     crate::plugins::clear_post_processors().unwrap();
 
@@ -255,12 +478,21 @@ async fn builtin_processors_recover_after_public_registry_clear() {
     assert!(processed.summary.is_none());
 }
 
-#[tokio::test]
-#[serial]
+#[test]
 #[cfg(all(feature = "quality", feature = "summarization"))]
-async fn unregister_remains_effective_during_pending_builtin_recovery() {
-    retry_while_registry_in_use(crate::plugins::clear_post_processors);
-    retry_while_registry_in_use(|| crate::plugins::unregister_post_processor("summarization"));
+fn unregister_remains_effective_during_pending_builtin_recovery() {
+    run_global_registry_child("unregister_remains_effective_during_pending_builtin_recovery_child");
+}
+
+#[tokio::test]
+#[ignore = "run in an isolated subprocess by unregister_remains_effective_during_pending_builtin_recovery"]
+#[cfg(all(feature = "quality", feature = "summarization"))]
+async fn unregister_remains_effective_during_pending_builtin_recovery_child() {
+    if !in_global_registry_child() {
+        return;
+    }
+    crate::plugins::clear_post_processors().unwrap();
+    crate::plugins::unregister_post_processor("summarization").unwrap();
 
     let config = ExtractionConfig {
         enable_quality_processing: true,
@@ -283,18 +515,29 @@ async fn unregister_remains_effective_during_pending_builtin_recovery() {
     assert!(processed.summary.is_none());
 }
 
+// #1749: this test races the module's registration gate against a real pipeline run
+// deliberately, so it needs its own isolated `ProcessorRegistryState` rather than the
+// process-wide registry -- `#[serial]` only ordered it against the crate's other `#[serial]`
+// tests, never against the dozens of non-serial tests elsewhere in this binary that hold a
+// `ProcessorSnapshotLease` on the global state while running a real extraction. When one of
+// those happened to be active at the instant this test's `with_gate` call sampled the lease
+// count, the call was rejected before its closure ever ran, and `started_sender` was dropped
+// unsent -- `started_receiver.recv().unwrap()` then panicked on a disconnected channel. An
+// isolated registry has no such unrelated activity to race. ~keep
 #[tokio::test(flavor = "current_thread")]
-#[serial]
 #[cfg(feature = "tokio-runtime")]
 async fn lifecycle_wait_keeps_async_runtime_schedulable() {
+    use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    initialization::initialize_processor_cache().unwrap();
+    let state = Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state.ensure_cache_current().unwrap();
     let (started_sender, started_receiver) = mpsc::channel();
     let (release_sender, release_receiver) = mpsc::channel();
+    let update_state = Arc::clone(&state);
     let update_thread = std::thread::spawn(move || {
-        with_post_processor_suppressed("async-runtime-test", || {
+        update_state.with_gate(|| {
             started_sender.send(()).unwrap();
             Ok::<_, crate::XbergError>(release_receiver.recv().unwrap())
         })
@@ -312,7 +555,7 @@ async fn lifecycle_wait_keeps_async_runtime_schedulable() {
     };
     let config = ExtractionConfig::default();
     let (pipeline_result, ()) = tokio::join!(
-        run_pipeline(make_doc("test", "text/plain"), &config),
+        run_pipeline_with_isolated_registry(make_doc("test", "text/plain"), &config, Arc::clone(&state)),
         release_from_async
     );
 
@@ -322,29 +565,32 @@ async fn lifecycle_wait_keeps_async_runtime_schedulable() {
     assert_eq!(release_source, "async");
 }
 
+// #1749: isolated for the same reason as `lifecycle_wait_keeps_async_runtime_schedulable` --
+// the `unregister` below deliberately runs while this test's own pipeline is parked mid-snapshot
+// and must succeed unconditionally (not merely "eventually"), which only an isolated registry
+// with no unrelated concurrent activity can guarantee. ~keep
 #[test]
-#[serial]
 #[cfg(feature = "tokio-runtime")]
 fn processor_handoff_rejects_a_snapshot_after_concurrent_shutdown() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
 
+    let state = Arc::new(initialization::ProcessorRegistryState::new_isolated());
     let shutdown = Arc::new(AtomicBool::new(false));
     let executed_after_shutdown = Arc::new(AtomicBool::new(false));
-    // Setup, before this test holds any lease of its own, so retrying is safe here — unlike the
-    // later `unregister`, which runs while this test's pipeline is deliberately parked and must
-    // NOT be retried. ~keep
-    retry_while_registry_in_use(|| {
-        crate::plugins::register_post_processor(Arc::new(HandoffRaceProcessor {
+    state
+        .register(Arc::new(HandoffRaceProcessor {
             shutdown: Arc::clone(&shutdown),
             executed_after_shutdown: Arc::clone(&executed_after_shutdown),
             mutation_error: None,
+            state: Arc::clone(&state),
         }))
-    });
-    initialization::initialize_processor_cache().unwrap();
+        .unwrap();
+    state.ensure_cache_current().unwrap();
 
     let (snapshot_sender, snapshot_receiver) = mpsc::channel();
     let (resume_sender, resume_receiver) = mpsc::channel();
+    let pipeline_state = Arc::clone(&state);
     let pipeline_thread = std::thread::spawn(move || {
         initialization::test_support::set_before_processor_snapshot_hook(Box::new(move || {
             snapshot_sender.send(()).unwrap();
@@ -354,13 +600,14 @@ fn processor_handoff_rejects_a_snapshot_after_concurrent_shutdown() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_pipeline(
+            .block_on(run_pipeline_with_isolated_registry(
                 make_doc("test", "text/plain"),
                 &ExtractionConfig::default(),
+                pipeline_state,
             ))
     });
     snapshot_receiver.recv().unwrap();
-    crate::plugins::unregister_post_processor("handoff-race").unwrap();
+    state.unregister("handoff-race").unwrap();
     assert!(shutdown.load(Ordering::SeqCst));
     resume_sender.send(()).unwrap();
     pipeline_thread.join().unwrap().unwrap();
@@ -368,29 +615,31 @@ fn processor_handoff_rejects_a_snapshot_after_concurrent_shutdown() {
     assert!(!executed_after_shutdown.load(Ordering::SeqCst));
 }
 
+// #1749: isolated for the same reason as the two tests above -- `concurrent_unregister` must be
+// driven by this test's own synchronization (the "after registration update began" hook), not by
+// an accident of unrelated concurrent activity on a shared registry. ~keep
 #[test]
-#[serial]
 #[cfg(feature = "tokio-runtime")]
 fn processor_handoff_lease_rejects_shutdown_until_pipeline_finishes() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
 
+    let state = Arc::new(initialization::ProcessorRegistryState::new_isolated());
     let shutdown = Arc::new(AtomicBool::new(false));
     let executed_after_shutdown = Arc::new(AtomicBool::new(false));
-    // Setup, before this test holds any lease of its own, so retrying is safe here — unlike the
-    // later `unregister`, which runs while this test's pipeline is deliberately parked and must
-    // NOT be retried. ~keep
-    retry_while_registry_in_use(|| {
-        crate::plugins::register_post_processor(Arc::new(HandoffRaceProcessor {
+    state
+        .register(Arc::new(HandoffRaceProcessor {
             shutdown: Arc::clone(&shutdown),
             executed_after_shutdown: Arc::clone(&executed_after_shutdown),
             mutation_error: None,
+            state: Arc::clone(&state),
         }))
-    });
-    initialization::initialize_processor_cache().unwrap();
+        .unwrap();
+    state.ensure_cache_current().unwrap();
 
     let (handoff_sender, handoff_receiver) = mpsc::channel();
     let (pipeline_resume_sender, pipeline_resume_receiver) = mpsc::channel();
+    let pipeline_state = Arc::clone(&state);
     let pipeline_thread = std::thread::spawn(move || {
         initialization::test_support::set_after_processor_snapshot_validated_hook(Box::new(move || {
             handoff_sender.send(()).unwrap();
@@ -400,66 +649,67 @@ fn processor_handoff_lease_rejects_shutdown_until_pipeline_finishes() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_pipeline(
+            .block_on(run_pipeline_with_isolated_registry(
                 make_doc("test", "text/plain"),
                 &ExtractionConfig::default(),
+                pipeline_state,
             ))
     });
     handoff_receiver.recv().unwrap();
 
     let (mutation_sender, mutation_receiver) = mpsc::channel();
+    let unregister_state = Arc::clone(&state);
     let unregister_thread = std::thread::spawn(move || {
         initialization::test_support::set_after_registration_update_began_hook(Box::new(move || {
             mutation_sender.send(()).unwrap();
         }));
-        crate::plugins::unregister_post_processor("handoff-race")
+        unregister_state.unregister("handoff-race")
     });
     mutation_receiver.recv().unwrap();
     assert!(!shutdown.load(Ordering::SeqCst));
     pipeline_resume_sender.send(()).unwrap();
     pipeline_thread.join().unwrap().unwrap();
     let concurrent_unregister = unregister_thread.join().unwrap();
-    crate::plugins::unregister_post_processor("handoff-race").unwrap();
+    state.unregister("handoff-race").unwrap();
 
     assert!(concurrent_unregister.is_err());
     assert!(shutdown.load(Ordering::SeqCst));
     assert!(!executed_after_shutdown.load(Ordering::SeqCst));
 }
 
+// #1749: isolated for the same reason as the three tests above. This test used to need a retry
+// loop just to get its own setup registered without racing an unrelated concurrent extraction's
+// lease; an isolated registry has no such lease to race, so the registration below always
+// succeeds on the first try.
 #[test]
-#[serial]
 #[cfg(feature = "tokio-runtime")]
 fn reentrant_lifecycle_mutation_returns_in_use_error_without_deadlock() {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
+    let state = Arc::new(initialization::ProcessorRegistryState::new_isolated());
     let mutation_error = Arc::new(Mutex::new(None));
     let thread_error = Arc::clone(&mutation_error);
-    // Registered BEFORE the thread is spawned, and so before `recv_timeout` starts counting.
-    // This is setup, not the behaviour under test: it races the lease held by every non-serial
-    // extraction test and the contract for that failure is to retry. Doing it inside the thread
-    // charges the retry against the 250ms deadlock window, which turns a slow-but-correct retry
-    // on a loaded runner into a spurious "must not deadlock: Timeout"; unwrapping it instead
-    // panics the thread, drops the sender, and reports the same assertion as "Disconnected".
-    // Both disguise a retryable setup error as a deadlock. The assertion that matters is on
-    // `mutation_error`, captured mid-pipeline and untouched by this. ~keep
-    retry_while_registry_in_use(|| {
-        crate::plugins::register_post_processor(Arc::new(HandoffRaceProcessor {
+    state
+        .register(Arc::new(HandoffRaceProcessor {
             shutdown: Arc::new(AtomicBool::new(false)),
             executed_after_shutdown: Arc::new(AtomicBool::new(false)),
             mutation_error: Some(Arc::clone(&thread_error)),
+            state: Arc::clone(&state),
         }))
-    });
+        .unwrap();
     let (result_sender, result_receiver) = mpsc::channel();
+    let pipeline_state = Arc::clone(&state);
     let pipeline_thread = std::thread::spawn(move || {
         let pipeline_result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_pipeline(
+            .block_on(run_pipeline_with_isolated_registry(
                 make_doc("test", "text/plain"),
                 &ExtractionConfig::default(),
+                pipeline_state,
             ));
         result_sender.send(pipeline_result).unwrap();
     });
@@ -468,17 +718,25 @@ fn reentrant_lifecycle_mutation_returns_in_use_error_without_deadlock() {
         .recv_timeout(Duration::from_millis(250))
         .expect("reentrant lifecycle mutation must not deadlock the pipeline");
     pipeline_thread.join().unwrap();
-    retry_while_registry_in_use(|| crate::plugins::unregister_post_processor("handoff-race"));
 
     pipeline_result.unwrap();
     let error = mutation_error.lock().unwrap().clone().unwrap();
     assert!(error.contains("in use by an active extraction"));
 }
 
-#[tokio::test]
-#[serial]
+#[test]
 #[cfg(feature = "summarization")]
-async fn failed_explicit_builtin_registration_preserves_suppression() {
+fn failed_explicit_builtin_registration_preserves_suppression() {
+    run_global_registry_child("failed_explicit_builtin_registration_preserves_suppression_child");
+}
+
+#[tokio::test]
+#[ignore = "run in an isolated subprocess by failed_explicit_builtin_registration_preserves_suppression"]
+#[cfg(feature = "summarization")]
+async fn failed_explicit_builtin_registration_preserves_suppression_child() {
+    if !in_global_registry_child() {
+        return;
+    }
     crate::plugins::clear_post_processors().unwrap();
     crate::plugins::unregister_post_processor("summarization").unwrap();
     let registration =
@@ -496,14 +754,24 @@ async fn failed_explicit_builtin_registration_preserves_suppression() {
     .await;
     restore_builtin_summarization();
 
-    assert!(registration.is_err());
+    let registration_error = registration.expect_err("initialize failure must reject the registration");
+    assert!(registration_error.to_string().contains("test initialization failure"));
     assert!(processed.unwrap().summary.is_none());
 }
 
-#[tokio::test]
-#[serial]
+#[test]
 #[cfg(feature = "summarization")]
-async fn failed_builtin_replacement_triggers_automatic_recovery() {
+fn failed_builtin_replacement_triggers_automatic_recovery() {
+    run_global_registry_child("failed_builtin_replacement_triggers_automatic_recovery_child");
+}
+
+#[tokio::test]
+#[ignore = "run in an isolated subprocess by failed_builtin_replacement_triggers_automatic_recovery"]
+#[cfg(feature = "summarization")]
+async fn failed_builtin_replacement_triggers_automatic_recovery_child() {
+    if !in_global_registry_child() {
+        return;
+    }
     crate::plugins::clear_post_processors().unwrap();
     initialization::initialize_processor_cache().unwrap();
     crate::plugins::register_post_processor(std::sync::Arc::new(SummarizationLifecycleTestProcessor {
@@ -528,14 +796,24 @@ async fn failed_builtin_replacement_triggers_automatic_recovery() {
     .await;
     restore_builtin_summarization();
 
-    assert!(replacement.is_err());
+    let replacement_error = replacement.expect_err("shutdown failure must reject the replacement");
+    assert!(replacement_error.to_string().contains("test shutdown failure"));
     assert!(processed.unwrap().summary.is_some());
 }
 
-#[tokio::test]
-#[serial]
+#[test]
 #[cfg(feature = "summarization")]
-async fn bootstrap_preserves_custom_processor_with_builtin_name() {
+fn bootstrap_preserves_custom_processor_with_builtin_name() {
+    run_global_registry_child("bootstrap_preserves_custom_processor_with_builtin_name_child");
+}
+
+#[tokio::test]
+#[ignore = "run in an isolated subprocess by bootstrap_preserves_custom_processor_with_builtin_name"]
+#[cfg(feature = "summarization")]
+async fn bootstrap_preserves_custom_processor_with_builtin_name_child() {
+    if !in_global_registry_child() {
+        return;
+    }
     let custom: std::sync::Arc<dyn crate::plugins::PostProcessor> =
         std::sync::Arc::new(SummarizationLifecycleTestProcessor {
             priority: 97,
@@ -564,9 +842,18 @@ async fn bootstrap_preserves_custom_processor_with_builtin_name() {
 }
 
 #[test]
-#[serial]
 #[cfg(all(feature = "quality", feature = "summarization"))]
 fn concurrent_builtin_recovery_waits_for_complete_registration() {
+    run_global_registry_child("concurrent_builtin_recovery_waits_for_complete_registration_child");
+}
+
+#[test]
+#[ignore = "run in an isolated subprocess by concurrent_builtin_recovery_waits_for_complete_registration"]
+#[cfg(all(feature = "quality", feature = "summarization"))]
+fn concurrent_builtin_recovery_waits_for_complete_registration_child() {
+    if !in_global_registry_child() {
+        return;
+    }
     const CALLER_COUNT: usize = 8;
 
     crate::plugins::clear_post_processors().unwrap();
@@ -616,7 +903,7 @@ async fn test_pipeline_with_chunking() {
     );
     let config = ExtractionConfig {
         chunking: Some(crate::ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 50,
             trim: true,
             chunker_type: crate::ChunkerType::Text,
@@ -689,7 +976,6 @@ async fn test_pipeline_preserves_tables() {
 
     let table = Table {
         cells: vec![vec!["A".to_string(), "B".to_string()]],
-        markdown: "| A | B |".to_string(),
         page_number: 0,
         bounding_box: None,
         ..Default::default()
@@ -713,19 +999,12 @@ async fn test_pipeline_preserves_tables() {
 #[tokio::test]
 #[serial]
 async fn test_pipeline_empty_content() {
-    {
-        let registry = crate::plugins::registry::get_post_processor_registry();
-        registry.write().shutdown_all().unwrap();
-    }
-    {
-        let registry = crate::plugins::registry::get_validator_registry();
-        registry.write().shutdown_all().unwrap();
-    }
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
 
     let doc = make_doc("", "text/plain");
     let config = ExtractionConfig::default();
 
-    let processed = run_pipeline(doc, &config).await.unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await.unwrap();
     assert_eq!(processed.content, "");
 }
 
@@ -733,13 +1012,16 @@ async fn test_pipeline_empty_content() {
 #[serial]
 #[cfg(feature = "chunking")]
 async fn test_pipeline_with_all_features() {
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
     #[cfg(feature = "quality")]
-    ensure_quality_processor();
+    state
+        .register(std::sync::Arc::new(crate::text::QualityProcessor))
+        .unwrap();
     let doc = make_doc(&"This is a comprehensive test document. ".repeat(50), "text/plain");
     let config = ExtractionConfig {
         enable_quality_processing: true,
         chunking: Some(crate::ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 50,
             trim: true,
             chunker_type: crate::ChunkerType::Text,
@@ -748,7 +1030,7 @@ async fn test_pipeline_with_all_features() {
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await.unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await.unwrap();
     #[cfg(feature = "quality")]
     assert!(processed.quality_score.is_some());
     assert!(processed.chunks.is_some());
@@ -758,17 +1040,10 @@ async fn test_pipeline_with_all_features() {
 #[serial]
 #[cfg(any(feature = "keywords-yake", feature = "keywords-rake"))]
 async fn test_pipeline_with_keyword_extraction() {
-    crate::plugins::registry::get_validator_registry()
-        .write()
-        .shutdown_all()
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state
+        .register(std::sync::Arc::new(crate::keywords::KeywordExtractor))
         .unwrap();
-    crate::plugins::registry::get_post_processor_registry()
-        .write()
-        .shutdown_all()
-        .unwrap();
-
-    let _ = crate::keywords::register_keyword_processor();
-    clear_processor_cache().unwrap();
 
     let doc = make_doc(
         r#"
@@ -790,7 +1065,7 @@ Natural language processing enables computers to understand human language.
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await.unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await.unwrap();
 
     let keywords = processed
         .extracted_keywords
@@ -823,13 +1098,9 @@ async fn test_pipeline_without_keyword_config() {
 #[serial]
 #[cfg(any(feature = "keywords-yake", feature = "keywords-rake"))]
 async fn test_pipeline_keyword_extraction_short_content() {
-    crate::plugins::registry::get_validator_registry()
-        .write()
-        .shutdown_all()
-        .unwrap();
-    crate::plugins::registry::get_post_processor_registry()
-        .write()
-        .shutdown_all()
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state
+        .register(std::sync::Arc::new(crate::keywords::KeywordExtractor))
         .unwrap();
 
     let doc = make_doc("Short text", "text/plain");
@@ -845,7 +1116,7 @@ async fn test_pipeline_keyword_extraction_short_content() {
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await.unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await.unwrap();
 
     assert!(!processed.metadata.additional.contains_key("keywords"));
 }
@@ -935,25 +1206,9 @@ async fn test_postprocessor_runs_before_validator() {
         }
     }
 
-    let pp_registry = crate::plugins::registry::get_post_processor_registry();
-    let val_registry = crate::plugins::registry::get_validator_registry();
-
-    clear_processor_cache().unwrap();
-    pp_registry.write().shutdown_all().unwrap();
-    val_registry.write().shutdown_all().unwrap();
-    clear_processor_cache().unwrap();
-
-    {
-        let mut registry = pp_registry.write();
-        registry.register(Arc::new(TestPostProcessor)).unwrap();
-    }
-
-    {
-        let mut registry = val_registry.write();
-        registry.register(Arc::new(TestValidator)).unwrap();
-    }
-
-    clear_processor_cache().unwrap();
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state.register(Arc::new(TestPostProcessor)).unwrap();
+    state.register_validator(Arc::new(TestValidator)).unwrap();
 
     let mut doc = make_doc("test", "text/plain");
     doc.metadata.additional.insert(
@@ -972,10 +1227,7 @@ async fn test_postprocessor_runs_before_validator() {
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await;
-
-    pp_registry.write().shutdown_all().unwrap();
-    val_registry.write().shutdown_all().unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await;
 
     assert!(processed.is_ok(), "Validator should have seen post-processor metadata");
     let processed = processed.unwrap();
@@ -990,7 +1242,6 @@ async fn test_postprocessor_runs_before_validator() {
 #[serial]
 #[cfg(feature = "quality")]
 async fn test_quality_processing_runs_before_validator() {
-    ensure_quality_processor();
     use crate::plugins::{Plugin, Validator};
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -1035,11 +1286,11 @@ async fn test_quality_processing_runs_before_validator() {
         }
     }
 
-    let val_registry = crate::plugins::registry::get_validator_registry();
-    {
-        let mut registry = val_registry.write();
-        registry.register(Arc::new(QualityValidator)).unwrap();
-    }
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state
+        .register(std::sync::Arc::new(crate::text::QualityProcessor))
+        .unwrap();
+    state.register_validator(Arc::new(QualityValidator)).unwrap();
 
     let mut doc = make_doc("This is meaningful test content for quality scoring.", "text/plain");
     doc.metadata.additional.insert(
@@ -1052,12 +1303,7 @@ async fn test_quality_processing_runs_before_validator() {
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await;
-
-    {
-        let mut registry = val_registry.write();
-        registry.remove("quality-validator").unwrap();
-    }
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await;
 
     assert!(processed.is_ok(), "Validator should have seen quality_score");
 }
@@ -1205,35 +1451,16 @@ async fn test_multiple_postprocessors_run_before_validator() {
         }
     }
 
-    let pp_registry = crate::plugins::registry::get_post_processor_registry();
-    let val_registry = crate::plugins::registry::get_validator_registry();
-
-    pp_registry.write().shutdown_all().unwrap();
-    val_registry.write().shutdown_all().unwrap();
-    clear_processor_cache().unwrap();
-
-    {
-        let mut registry = pp_registry.write();
-        registry.register(Arc::new(EarlyProcessor)).unwrap();
-        registry.register(Arc::new(LateProcessor)).unwrap();
-    }
-
-    {
-        let mut registry = val_registry.write();
-        registry.register(Arc::new(OrderValidator)).unwrap();
-    }
-
-    clear_processor_cache().unwrap();
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state.register(Arc::new(EarlyProcessor)).unwrap();
+    state.register(Arc::new(LateProcessor)).unwrap();
+    state.register_validator(Arc::new(OrderValidator)).unwrap();
 
     let doc = make_doc("test", "text/plain");
 
     let config = ExtractionConfig::default();
 
-    let processed = run_pipeline(doc, &config).await;
-
-    pp_registry.write().shutdown_all().unwrap();
-    val_registry.write().shutdown_all().unwrap();
-    clear_processor_cache().unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await;
 
     assert!(processed.is_ok(), "All processors should run before validator");
 }
@@ -1279,17 +1506,13 @@ async fn test_middle_postprocessors_run_after_explicit_chunking() {
         }
     }
 
-    let registry = crate::plugins::registry::get_post_processor_registry();
-    {
-        let mut reg = registry.write();
-        reg.register(Arc::new(ChunkAwareMiddleProcessor)).unwrap();
-    }
-    clear_processor_cache().unwrap();
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state.register(Arc::new(ChunkAwareMiddleProcessor)).unwrap();
 
     let doc = make_doc(&"chunk me ".repeat(100), "text/plain");
     let config = ExtractionConfig {
         chunking: Some(crate::ChunkingConfig {
-            max_characters: 80,
+            max_size: 80,
             overlap: 0,
             trim: true,
             chunker_type: crate::ChunkerType::Text,
@@ -1298,13 +1521,7 @@ async fn test_middle_postprocessors_run_after_explicit_chunking() {
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await;
-
-    {
-        let mut reg = registry.write();
-        reg.remove("chunk-aware-middle").unwrap();
-    }
-    clear_processor_cache().unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await;
 
     let processed = processed.unwrap();
     assert_eq!(
@@ -1377,11 +1594,13 @@ async fn captioning_prepass_keeps_redaction_and_chunks_consistent() {
         }
     }
 
-    initialization::initialize_features();
-    crate::plugins::processor::builtin::redaction::register().unwrap();
-    let registry = crate::plugins::registry::get_post_processor_registry();
-    registry.write().register(Arc::new(StubCaptioningProcessor)).unwrap();
-    clear_processor_cache().unwrap();
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state.register(Arc::new(StubCaptioningProcessor)).unwrap();
+    state
+        .register(Arc::new(
+            crate::plugins::processor::builtin::redaction::RedactionProcessor,
+        ))
+        .unwrap();
 
     let mut doc = make_doc(&format!("Contact {ORIGINAL_PII}."), "application/pdf");
     doc.processing_warnings.push(crate::types::ProcessingWarning {
@@ -1408,10 +1627,11 @@ async fn captioning_prepass_keeps_redaction_and_chunks_consistent() {
             llm: LlmConfig::default(),
             prompt: None,
             min_image_area: 1,
+            alt_text: Default::default(),
         }),
         redaction: Some(RedactionConfig::default()),
         chunking: Some(crate::ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             overlap: 0,
             ..Default::default()
         }),
@@ -1419,10 +1639,7 @@ async fn captioning_prepass_keeps_redaction_and_chunks_consistent() {
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await;
-
-    crate::plugins::processor::builtin::captioning::register().unwrap();
-    clear_processor_cache().unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await;
 
     let processed = processed.unwrap();
     assert!(
@@ -1550,10 +1767,8 @@ async fn captioning_prepass_preserves_full_code_intelligence_scratch_payload() {
         }
     }
 
-    initialization::initialize_features();
-    let registry = crate::plugins::registry::get_post_processor_registry();
-    registry.write().register(Arc::new(NoopCaptioningProcessor)).unwrap();
-    clear_processor_cache().unwrap();
+    let state = std::sync::Arc::new(initialization::ProcessorRegistryState::new_isolated());
+    state.register(Arc::new(NoopCaptioningProcessor)).unwrap();
 
     let expected_code_intelligence = serde_json::json!({
         "language": "python",
@@ -1572,15 +1787,12 @@ async fn captioning_prepass_preserves_full_code_intelligence_scratch_payload() {
             llm: LlmConfig::default(),
             prompt: None,
             min_image_area: 1,
+            alt_text: Default::default(),
         }),
         ..Default::default()
     };
 
-    let processed = run_pipeline(doc, &config).await.unwrap();
-
-    // Restore the real captioning processor for subsequent tests in this module.
-    crate::plugins::processor::builtin::captioning::register().unwrap();
-    clear_processor_cache().unwrap();
+    let processed = run_pipeline_with_isolated_registry(doc, &config, state).await.unwrap();
 
     assert_eq!(
         processed.code_intelligence,
@@ -1716,6 +1928,10 @@ async fn test_nfc_normalization_applies_to_page_content() {
             enabled: false,
             ..Default::default()
         }),
+        pages: Some(crate::core::config::PageConfig {
+            extract_pages: true,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -1723,6 +1939,267 @@ async fn test_nfc_normalization_applies_to_page_content() {
     assert!(processed.content.contains("r\u{00e9}sum\u{00e9}"));
     let pages = processed.pages.unwrap();
     assert_eq!(pages[0].content, "r\u{00e9}sum\u{00e9}");
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(feature = "quality")]
+async fn nfc_normalization_applies_to_the_kept_text_layer() {
+    let mut doc = InternalDocument::new("plain");
+    doc.mime_type = "text/plain".to_string();
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, "resume", 0));
+    doc.prebuilt_pages = Some(vec![crate::types::PageContent {
+        page_number: 1,
+        content: "re\u{0301}sume\u{0301}".to_string(),
+        tables: Vec::new(),
+        image_indices: Vec::new(),
+        image_preprocessing: None,
+        hierarchy: None,
+        is_blank: None,
+        layout_regions: None,
+        speaker_notes: None,
+        section_name: None,
+        sheet_name: None,
+        ocr_confidence: None,
+        native_content: Some("cafe\u{0301}".to_string()),
+        geometry: None,
+        viewports: None,
+    }]);
+    let config = ExtractionConfig {
+        postprocessor: Some(crate::core::config::PostProcessorConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        pages: Some(crate::core::config::PageConfig {
+            extract_pages: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let processed = run_pipeline(doc, &config).await.unwrap();
+    let pages = processed.pages.unwrap();
+    assert_eq!(pages[0].native_content.as_deref(), Some("caf\u{00e9}"));
+    assert_eq!(pages[0].content, "r\u{00e9}sum\u{00e9}");
+}
+
+/// Pages 1 to 3 of a plain document; page 2 holds characters that NFC shortens (#2851).
+/// The boundary values are placeholders: the derivation step re-locates each page's text in the
+/// content, so the ranges that reach NFC are exact for the pre-NFC content.
+#[cfg(feature = "quality")]
+fn three_page_doc_with_decomposed_page_two() -> InternalDocument {
+    use crate::types::{PageBoundary, PageStructure, PageUnitType};
+    let mut doc = InternalDocument::new("plain");
+    doc.mime_type = "text/plain".to_string();
+    for (page, text) in [
+        (1, "First page text"),
+        (2, "Second re\u{0301}sume\u{0301} and \u{2126} text"),
+        (3, "Third page text"),
+    ] {
+        doc.push_element(InternalElement::text(ElementKind::Paragraph, text, 0).with_page(page));
+    }
+    doc.metadata.pages = Some(PageStructure {
+        total_count: 3,
+        unit_type: PageUnitType::Page,
+        boundaries: Some(
+            (1..=3)
+                .map(|page_number| PageBoundary {
+                    byte_start: 0,
+                    byte_end: 0,
+                    page_number,
+                })
+                .collect(),
+        ),
+        pages: None,
+    });
+    doc
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(feature = "quality")]
+async fn page_ranges_index_the_content_after_nfc_shortens_it() {
+    let config = ExtractionConfig {
+        postprocessor: Some(crate::core::config::PostProcessorConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        pages: Some(crate::core::config::PageConfig {
+            extract_pages: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let processed = run_pipeline(three_page_doc_with_decomposed_page_two(), &config)
+        .await
+        .unwrap();
+
+    assert!(
+        processed.content.contains("r\u{00e9}sum\u{00e9}"),
+        "NFC must have composed page two: {:?}",
+        processed.content
+    );
+    let boundaries = processed.metadata.pages.unwrap().boundaries.unwrap();
+    let pages = processed.pages.unwrap();
+    assert_eq!(boundaries.len(), 3);
+    for (boundary, page) in boundaries.iter().zip(&pages) {
+        assert!(
+            boundary.byte_end <= processed.content.len(),
+            "range {boundary:?} runs past the {} byte content",
+            processed.content.len()
+        );
+        assert_eq!(
+            processed.content.get(boundary.byte_start..boundary.byte_end),
+            Some(page.content.as_str()),
+            "page {} range must equal the page text",
+            page.page_number
+        );
+    }
+    assert!(
+        processed
+            .processing_warnings
+            .iter()
+            .all(|w| w.source != "page_boundaries"),
+        "an exact remap raises no page_boundaries warning"
+    );
+}
+
+#[tokio::test]
+#[serial]
+#[cfg(feature = "quality")]
+async fn page_ranges_of_a_document_without_nfc_changes_stay_put() {
+    let mut doc = three_page_doc_with_decomposed_page_two();
+    doc.elements[1].text = "Second page text".to_string();
+    let config = ExtractionConfig {
+        postprocessor: Some(crate::core::config::PostProcessorConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        pages: Some(crate::core::config::PageConfig {
+            extract_pages: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let processed = run_pipeline(doc, &config).await.unwrap();
+
+    let boundaries = processed.metadata.pages.unwrap().boundaries.unwrap();
+    let pages = processed.pages.unwrap();
+    for (boundary, page) in boundaries.iter().zip(&pages) {
+        assert_eq!(
+            processed.content.get(boundary.byte_start..boundary.byte_end),
+            Some(page.content.as_str())
+        );
+    }
+}
+
+#[cfg(feature = "quality")]
+fn result_with_one_range(content: &str, byte_start: usize, byte_end: usize) -> ExtractedDocument {
+    use crate::types::{PageBoundary, PageStructure, PageUnitType};
+    let mut result = ExtractedDocument {
+        content: content.to_string(),
+        ..Default::default()
+    };
+    result.metadata.pages = Some(PageStructure {
+        total_count: 1,
+        unit_type: PageUnitType::Page,
+        boundaries: Some(vec![PageBoundary {
+            byte_start,
+            byte_end,
+            page_number: 1,
+        }]),
+        pages: None,
+    });
+    result
+}
+
+#[test]
+#[cfg(feature = "quality")]
+fn nfc_omits_a_page_range_that_was_not_on_a_character_boundary_and_says_so() {
+    for (start, end) in [(0, 2), (0, 99)] {
+        let mut result = result_with_one_range("e\u{0301}ab", start, end);
+
+        normalize_nfc(&mut result);
+
+        assert_eq!(result.content, "\u{00e9}ab");
+        assert!(
+            result.metadata.pages.unwrap().boundaries.is_none(),
+            "range {start}..{end}"
+        );
+        assert!(result.processing_warnings.iter().any(|w| w.source == "page_boundaries"));
+    }
+}
+
+#[test]
+#[cfg(feature = "quality")]
+fn nfc_moves_a_page_range_past_the_text_it_shortened() {
+    let mut result = result_with_one_range("e\u{0301}ab", 3, 5);
+
+    normalize_nfc(&mut result);
+
+    let boundary = &result.metadata.pages.unwrap().boundaries.unwrap()[0];
+    assert_eq!(result.content.get(boundary.byte_start..boundary.byte_end), Some("ab"));
+}
+
+#[test]
+#[cfg(feature = "quality")]
+fn nfc_leaves_the_page_ranges_of_content_it_did_not_change_as_they_were() {
+    let mut result = result_with_one_range("ab", 0, 99);
+
+    normalize_nfc(&mut result);
+
+    let boundary = &result.metadata.pages.unwrap().boundaries.unwrap()[0];
+    assert_eq!((boundary.byte_start, boundary.byte_end), (0, 99));
+    assert!(result.processing_warnings.is_empty());
+}
+
+/// Ranges in reverse page order, a blank page (an empty range) and two ranges that share an
+/// offset all move with the text that precedes them (#2851).
+#[test]
+#[cfg(feature = "quality")]
+fn nfc_moves_unordered_empty_and_touching_page_ranges() {
+    use crate::types::PageBoundary;
+    let range = |byte_start, byte_end, page_number| PageBoundary {
+        byte_start,
+        byte_end,
+        page_number,
+    };
+    // "e\u{0301}" is 3 bytes before NFC and 2 after.
+    let mut result = result_with_one_range("e\u{0301}ab\ne\u{0301}", 0, 0);
+    result.metadata.pages.as_mut().unwrap().boundaries = Some(vec![
+        range(6, 9, 3),
+        range(3, 3, 2),
+        range(0, 3, 1),
+        range(3, 5, 4),
+        range(5, 6, 5),
+    ]);
+
+    normalize_nfc(&mut result);
+
+    assert_eq!(result.content, "\u{00e9}ab\n\u{00e9}");
+    let boundaries = result.metadata.pages.unwrap().boundaries.unwrap();
+    let slices: Vec<(u32, &str)> = boundaries
+        .iter()
+        .map(|b| (b.page_number, &result.content[b.byte_start..b.byte_end]))
+        .collect();
+    assert_eq!(
+        slices,
+        [(3, "\u{00e9}"), (2, ""), (1, "\u{00e9}"), (4, "ab"), (5, "\n")]
+    );
+}
+
+#[test]
+#[cfg(feature = "quality")]
+fn nfc_leaves_the_page_ranges_of_a_rendered_output_to_the_rendering_step() {
+    let mut result = result_with_one_range("e\u{0301}ab", 3, 5);
+    result.formatted_content = Some("# rendered".to_string());
+
+    normalize_nfc(&mut result);
+
+    let boundary = &result.metadata.pages.unwrap().boundaries.unwrap()[0];
+    assert_eq!((boundary.byte_start, boundary.byte_end), (3, 5));
 }
 
 #[tokio::test]
@@ -1757,7 +2234,7 @@ async fn test_chunking_populates_page_numbers_for_pdf() {
 
     let config = ExtractionConfig {
         chunking: Some(ChunkingConfig {
-            max_characters: 500,
+            max_size: 500,
             ..Default::default()
         }),
         ..Default::default()
@@ -1798,7 +2275,7 @@ async fn test_pipeline_chunks_content_matches_output_format_markdown() {
     let config = ExtractionConfig {
         output_format: OutputFormat::Markdown,
         chunking: Some(ChunkingConfig {
-            max_characters: 200,
+            max_size: 200,
             overlap: 0,
             trim: true,
             chunker_type: ChunkerType::Markdown,
@@ -1871,10 +2348,10 @@ fn test_append_ocr_text_for_pptx_images() {
         cluster_id: None,
         caption: None,
         qr_codes: None,
-        data_base64: None,
     });
 
-    super::append_embedded_image_ocr_text(&mut doc);
+    let inline_images = super::images_without_an_element(&doc);
+    super::append_embedded_image_ocr_text(&mut doc, &inline_images);
 
     assert_eq!(
         doc.elements.len(),
@@ -1887,11 +2364,300 @@ fn test_append_ocr_text_for_pptx_images() {
     assert!(rendered.contains("OCR text here"));
 }
 
+/// How the OCR text of a picture reaches Markdown: after the placeholder by default, for every
+/// source format, and one time for a picture that has an inline placeholder and an image element.
+#[cfg(feature = "tokio-runtime")]
+mod picture_ocr_text_rendering_tests {
+    use super::{image_ocr_text_rendering, images_without_an_element, run_pipeline};
+    use crate::core::config::{ExtractionConfig, ImageExtractionConfig, OutputFormat};
+    use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
+    use crate::types::{ExtractedDocument, ExtractedImage};
+    use serial_test::serial;
+
+    const PICTURE_WORDS: &str = "CRATE 17 KEEP DRY";
+    const OTHER_PICTURE_WORDS: &str = "PALLET 4 THIS SIDE UP";
+    const INLINE_PLACEHOLDER: &str = "![label](label.png)";
+
+    fn picture(ocr_text: &str) -> ExtractedImage {
+        ExtractedImage {
+            ocr_result: Some(Box::new(ExtractedDocument {
+                content: ocr_text.to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn image_element(image_index: u32) -> InternalElement {
+        InternalElement::text(ElementKind::Image { image_index }, "", 0)
+    }
+
+    /// The two inline steps as the pipeline runs them: with the pictures that nothing shows
+    /// in the document as the extractor made it.
+    fn append_embedded_image_ocr_text(document: &mut InternalDocument) {
+        let inline_images = images_without_an_element(document);
+        super::append_embedded_image_ocr_text(document, &inline_images);
+    }
+
+    fn replace_embedded_image_markdown_with_ocr(document: &mut InternalDocument) {
+        let inline_images = images_without_an_element(document);
+        super::replace_embedded_image_markdown_with_ocr(document, &inline_images);
+    }
+
+    /// A document as the DOCX extractor makes it: one paragraph and one image element.
+    fn document_with_a_picture_element() -> InternalDocument {
+        let mut document = InternalDocument::new("docx");
+        document.push_element(InternalElement::text(ElementKind::Paragraph, "Stock list.", 0));
+        document.push_element(image_element(0));
+        document.images = vec![picture(PICTURE_WORDS)];
+        document
+    }
+
+    fn markdown_config(images: Option<ImageExtractionConfig>) -> ExtractionConfig {
+        ExtractionConfig {
+            output_format: OutputFormat::Markdown,
+            images,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_missing_images_block_reads_as_the_default_block() {
+        let default_block = ExtractionConfig {
+            images: Some(ImageExtractionConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(image_ocr_text_rendering(&ExtractionConfig::default()), (false, true));
+        assert_eq!(image_ocr_text_rendering(&default_block), (false, true));
+
+        let both_changed = ExtractionConfig {
+            images: Some(ImageExtractionConfig {
+                ocr_text_only: true,
+                append_ocr_text: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(image_ocr_text_rendering(&both_changed), (true, false));
+    }
+
+    #[test]
+    fn an_images_block_read_without_the_option_has_it_on() {
+        let images: ImageExtractionConfig = serde_json::from_str("{}").expect("an empty images block is valid");
+        assert!(images.append_ocr_text);
+        assert!(!images.ocr_text_only);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn markdown_has_the_picture_words_after_the_placeholder_by_default() {
+        for (images, case) in [
+            (None, "no images block"),
+            (Some(ImageExtractionConfig::default()), "default images block"),
+        ] {
+            let result = run_pipeline(document_with_a_picture_element(), &markdown_config(images))
+                .await
+                .unwrap();
+
+            let placeholder = result
+                .content
+                .find("![")
+                .unwrap_or_else(|| panic!("{case}: {:?}", result.content));
+            let words = result
+                .content
+                .find(PICTURE_WORDS)
+                .unwrap_or_else(|| panic!("{case}: {:?}", result.content));
+            assert!(placeholder < words, "{case}: {:?}", result.content);
+            assert_eq!(
+                result.content.matches(PICTURE_WORDS).count(),
+                1,
+                "{case}: {:?}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn markdown_has_the_placeholder_alone_when_append_ocr_text_is_off() {
+        let config = markdown_config(Some(ImageExtractionConfig {
+            append_ocr_text: false,
+            ..Default::default()
+        }));
+
+        let result = run_pipeline(document_with_a_picture_element(), &config).await.unwrap();
+
+        assert!(result.content.contains("!["), "content: {:?}", result.content);
+        assert_eq!(
+            result.content.matches(PICTURE_WORDS).count(),
+            0,
+            "content: {:?}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn markdown_has_the_words_and_no_placeholder_with_ocr_text_only() {
+        let config = markdown_config(Some(ImageExtractionConfig {
+            ocr_text_only: true,
+            ..Default::default()
+        }));
+
+        let result = run_pipeline(document_with_a_picture_element(), &config).await.unwrap();
+
+        assert!(!result.content.contains("!["), "content: {:?}", result.content);
+        assert_eq!(
+            result.content.matches(PICTURE_WORDS).count(),
+            1,
+            "content: {:?}",
+            result.content
+        );
+    }
+
+    /// The HTML extractor makes an inline placeholder and an image element for one picture.
+    #[tokio::test]
+    #[serial]
+    async fn a_picture_with_an_inline_placeholder_and_an_element_gives_its_words_once() {
+        for format in [OutputFormat::Plain, OutputFormat::Markdown, OutputFormat::Djot] {
+            for ocr_text_only in [false, true] {
+                let mut document = InternalDocument::new("html");
+                document.push_element(InternalElement::text(ElementKind::Paragraph, INLINE_PLACEHOLDER, 0));
+                document.push_element(image_element(0));
+                document.images = vec![picture(PICTURE_WORDS)];
+                let config = ExtractionConfig {
+                    output_format: format.clone(),
+                    images: Some(ImageExtractionConfig {
+                        ocr_text_only,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+
+                let result = run_pipeline(document, &config).await.unwrap();
+
+                assert_eq!(
+                    result.content.matches(PICTURE_WORDS).count(),
+                    1,
+                    "{format:?}, ocr_text_only={ocr_text_only}: {:?}",
+                    result.content
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_inline_placeholder_pairs_with_the_picture_that_has_no_element() {
+        let document = || {
+            let mut document = InternalDocument::new("pptx");
+            document.push_element(image_element(0));
+            document.push_element(InternalElement::text(ElementKind::Paragraph, INLINE_PLACEHOLDER, 0));
+            document.images = vec![picture(PICTURE_WORDS), picture(OTHER_PICTURE_WORDS)];
+            document
+        };
+
+        let mut appended = document();
+        appended.append_ocr_text = true;
+        append_embedded_image_ocr_text(&mut appended);
+        let texts: Vec<&str> = appended.elements.iter().map(|element| element.text.as_str()).collect();
+        assert_eq!(texts, ["", INLINE_PLACEHOLDER, OTHER_PICTURE_WORDS]);
+
+        let mut replaced = document();
+        replaced.ocr_text_only = true;
+        replace_embedded_image_markdown_with_ocr(&mut replaced);
+        let texts: Vec<&str> = replaced.elements.iter().map(|element| element.text.as_str()).collect();
+        assert_eq!(texts, ["", OTHER_PICTURE_WORDS]);
+    }
+
+    #[cfg(all(any(feature = "pdf", feature = "office"), feature = "ocr"))]
+    #[tokio::test]
+    #[serial]
+    async fn an_inline_placeholder_does_not_take_the_words_of_a_picture_with_an_ocr_text_anchor() {
+        for (images, case) in [
+            (None, "no images block"),
+            (
+                Some(ImageExtractionConfig {
+                    ocr_text_only: true,
+                    ..Default::default()
+                }),
+                "ocr_text_only on",
+            ),
+        ] {
+            let mut document = InternalDocument::new("pdf");
+            document.push_element(InternalElement::text(ElementKind::Paragraph, INLINE_PLACEHOLDER, 0));
+            document.push_element(InternalElement::image_ocr_text_anchor(0, None));
+            document.images = vec![picture(PICTURE_WORDS)];
+            let config = ExtractionConfig {
+                images,
+                ..Default::default()
+            };
+
+            let result = run_pipeline(document, &config).await.expect("the pipeline runs");
+
+            assert!(
+                result.content.contains(INLINE_PLACEHOLDER),
+                "{case}: {:?}",
+                result.content
+            );
+            assert_eq!(
+                result.content.matches(PICTURE_WORDS).count(),
+                1,
+                "{case}: {:?}",
+                result.content
+            );
+        }
+    }
+
+    #[test]
+    fn appended_inline_picture_text_stays_on_the_placeholders_page() {
+        let mut document = InternalDocument::new("pptx");
+        document.append_ocr_text = true;
+        document.push_element(InternalElement::text(ElementKind::Paragraph, INLINE_PLACEHOLDER, 3).with_page(2));
+        document.images = vec![picture(PICTURE_WORDS)];
+
+        append_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(document.elements[1].page, Some(2));
+        assert_eq!(document.elements[1].depth, 3);
+        let result = crate::extraction::derive::derive_extraction_result(document, false, OutputFormat::Markdown);
+        let pages = result.pages.expect("the tagged page is derived");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].page_number, 2);
+        assert_eq!(pages[0].content.matches(PICTURE_WORDS).count(), 1);
+    }
+
+    #[test]
+    fn an_inline_placeholder_in_a_table_cell_does_not_take_the_words_of_a_picture_with_an_element() {
+        let document = || {
+            let mut document = InternalDocument::new("html");
+            document.push_element(image_element(0));
+            document.images = vec![picture(PICTURE_WORDS)];
+            document.tables.push(crate::types::Table {
+                cells: vec![vec![INLINE_PLACEHOLDER.to_string()]],
+                ..Default::default()
+            });
+            document
+        };
+
+        let mut appended = document();
+        appended.append_ocr_text = true;
+        append_embedded_image_ocr_text(&mut appended);
+        assert_eq!(appended.tables[0].cells[0][0], INLINE_PLACEHOLDER);
+
+        let mut replaced = document();
+        replaced.ocr_text_only = true;
+        replace_embedded_image_markdown_with_ocr(&mut replaced);
+        assert_eq!(replaced.tables[0].cells[0][0], INLINE_PLACEHOLDER);
+    }
+}
+
 #[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
 mod full_page_image_ocr_tests {
     use bytes::Bytes;
 
-    use super::{image_ocr_positions, should_skip_pdf_image_ocr};
+    use super::{image_ocr_positions, image_ocr_positions_with_a_reader, should_skip_pdf_image_ocr};
+    use crate::core::config::ExtractionConfig;
+    use crate::core::config::extraction::ImageExtractionConfig;
     use crate::types::ExtractedImage;
     use crate::types::extraction::BoundingBox;
     use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
@@ -1983,6 +2749,129 @@ mod full_page_image_ocr_tests {
     }
 
     #[test]
+    fn should_return_no_ocr_work_for_page_rasters_without_bounding_boxes() {
+        let mut document = pdf_document();
+        document.push_element(
+            InternalElement::text(
+                ElementKind::OcrText {
+                    level: OcrElementLevel::Block,
+                },
+                "page-level OCR text",
+                0,
+            )
+            .with_page(1),
+        );
+        document.images = vec![ExtractedImage {
+            data: Bytes::from_static(b"page raster"),
+            image_index: 0,
+            page_number: Some(1),
+            bounding_box: None,
+            image_kind: Some(crate::types::ImageKind::PageRaster),
+            ..Default::default()
+        }];
+
+        assert_eq!(image_ocr_positions(&document), Vec::<usize>::new());
+        assert!(document.images[0].ocr_result.is_none());
+    }
+
+    fn small_box() -> BoundingBox {
+        BoundingBox {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 40.0,
+            y1: 40.0,
+        }
+    }
+
+    fn page_ocr_document_with_unshown_picture() -> InternalDocument {
+        let mut document = pdf_document();
+        document.push_element(
+            InternalElement::text(
+                ElementKind::OcrText {
+                    level: OcrElementLevel::Block,
+                },
+                "page-level OCR text",
+                0,
+            )
+            .with_page(1),
+        );
+        document.images = vec![image(0, 1, small_box())];
+        document
+    }
+
+    #[test]
+    fn should_not_read_a_pdf_picture_that_nothing_shows() {
+        let document = page_ocr_document_with_unshown_picture();
+        let positions = image_ocr_positions(&document);
+        assert_eq!(
+            positions,
+            vec![0],
+            "the picture is not page-sized, so the page filter keeps it"
+        );
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), positions);
+
+        assert_eq!(read, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn should_read_a_pdf_picture_that_an_image_element_shows() {
+        let mut document = page_ocr_document_with_unshown_picture();
+        document.push_element(InternalElement::text(ElementKind::Image { image_index: 0 }, "", 0).with_page(1));
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, vec![0]);
+    }
+
+    #[cfg(any(feature = "pdf", feature = "office"))]
+    #[test]
+    fn should_read_a_pdf_picture_that_an_ocr_text_anchor_shows() {
+        let mut document = page_ocr_document_with_unshown_picture();
+        document.push_element(InternalElement::image_ocr_text_anchor(0, Some(1)));
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, vec![0]);
+    }
+
+    #[test]
+    fn should_read_every_unshown_pdf_picture_when_an_inline_placeholder_may_pair_with_it() {
+        let mut document = page_ocr_document_with_unshown_picture();
+        document.push_element(InternalElement::text(ElementKind::Paragraph, "![figure](image-0.png)", 0).with_page(1));
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, vec![0]);
+    }
+
+    #[test]
+    fn should_read_every_pdf_picture_when_the_result_keeps_the_images() {
+        let document = page_ocr_document_with_unshown_picture();
+        let config = ExtractionConfig {
+            images: Some(ImageExtractionConfig {
+                extract_images: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let read = image_ocr_positions_with_a_reader(&document, &config, vec![0]);
+
+        assert_eq!(read, vec![0]);
+    }
+
+    #[test]
+    fn should_read_every_picture_of_other_formats() {
+        let mut document = page_ocr_document_with_unshown_picture();
+        document.source_format = "docx".to_string();
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, vec![0]);
+    }
+
+    #[test]
     fn should_not_apply_pdf_deduplication_to_other_formats() {
         let mut document = pdf_document();
         document.source_format = "pptx".to_string();
@@ -1990,6 +2879,58 @@ mod full_page_image_ocr_tests {
         let full_page_image = image(0, 1, full_page_box());
 
         assert!(!should_skip_pdf_image_ocr(&document, &full_page_image));
+    }
+
+    #[cfg(any(feature = "pdf", feature = "office"))]
+    fn budget_refused_page_failure(page: u32, recovered: bool) -> crate::types::OcrPageFailure {
+        crate::types::OcrPageFailure {
+            page,
+            error: "Parsing error: Failed to render PDF page 2: Image error: JPEG source image rasters and \
+                    retained canvas require 92857078 bytes, exceeding image working budget 83886080; \
+                    embedded-image retry recovered no text (the retry read was rejected as noise)"
+                .to_string(),
+            recovered,
+        }
+    }
+
+    #[cfg(any(feature = "pdf", feature = "office"))]
+    #[test]
+    fn should_not_read_again_a_picture_whose_page_ocr_rejected_the_embedded_retry() {
+        let mut document = pdf_document();
+        document.images = vec![image(0, 2, full_page_box())];
+        document.push_element(InternalElement::image_ocr_text_anchor(0, Some(2)));
+        document.ocr_page_failures.push(budget_refused_page_failure(2, false));
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, Vec::<usize>::new());
+    }
+
+    #[cfg(any(feature = "pdf", feature = "office"))]
+    #[test]
+    fn should_read_a_picture_when_the_page_retry_recovered_its_text() {
+        let mut document = pdf_document();
+        document.images = vec![image(0, 2, full_page_box())];
+        document.push_element(InternalElement::image_ocr_text_anchor(0, Some(2)));
+        document.ocr_page_failures.push(budget_refused_page_failure(2, true));
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, vec![0]);
+    }
+
+    #[cfg(any(feature = "pdf", feature = "office"))]
+    #[test]
+    fn should_read_a_picture_beside_native_text_after_the_page_retry_failed() {
+        let mut document = pdf_document();
+        document.push_element(InternalElement::text(ElementKind::Paragraph, "native page text", 0).with_page(2));
+        document.images = vec![image(0, 2, full_page_box())];
+        document.push_element(InternalElement::image_ocr_text_anchor(0, Some(2)));
+        document.ocr_page_failures.push(budget_refused_page_failure(2, false));
+
+        let read = image_ocr_positions_with_a_reader(&document, &ExtractionConfig::default(), vec![0]);
+
+        assert_eq!(read, vec![0]);
     }
 }
 
@@ -2188,90 +3129,6 @@ mod output_format_pass_tests {
     }
 }
 
-/// Unit tests for `apply_data_base64_pass`.
-///
-/// Directly exercises the private pass without going through the full extractor,
-/// mirroring the approach used by `output_format_pass_tests` above.
-mod data_base64_pass_tests {
-    use std::borrow::Cow;
-
-    use base64::Engine as _;
-    use bytes::Bytes;
-
-    use crate::core::config::extraction::ImageExtractionConfig;
-    use crate::types::{ExtractedDocument, ExtractedImage};
-
-    use super::apply_data_base64_pass;
-
-    fn make_image(data: Bytes) -> ExtractedImage {
-        ExtractedImage {
-            data,
-            format: Cow::Borrowed("png"),
-            ..Default::default()
-        }
-    }
-
-    /// When `include_data_base64` is `true` every image's `data_base64` must be
-    /// `Some(base64::STANDARD.encode(image.data))`.
-    #[test]
-    fn include_data_base64_true_encodes_all_images() {
-        let first_bytes = Bytes::from_static(b"\x89PNG\r\n\x1a\n");
-        let second_bytes = Bytes::from_static(b"\xff\xd8\xff");
-
-        let mut result = ExtractedDocument {
-            images: Some(vec![make_image(first_bytes.clone()), make_image(second_bytes.clone())]),
-            ..Default::default()
-        };
-
-        let cfg = ImageExtractionConfig {
-            include_data_base64: true,
-            ..Default::default()
-        };
-
-        apply_data_base64_pass(&mut result, &cfg);
-
-        let images = result.images.as_ref().expect("images must be present");
-        assert_eq!(
-            images[0].data_base64,
-            Some(base64::engine::general_purpose::STANDARD.encode(&first_bytes)),
-            "first image data_base64 must be the STANDARD-encoded bytes"
-        );
-        assert_eq!(
-            images[1].data_base64,
-            Some(base64::engine::general_purpose::STANDARD.encode(&second_bytes)),
-            "second image data_base64 must be the STANDARD-encoded bytes"
-        );
-    }
-
-    /// When `include_data_base64` is `false` (the default) no image must have
-    /// its `data_base64` field populated.
-    #[test]
-    fn include_data_base64_false_leaves_field_none() {
-        let mut result = ExtractedDocument {
-            images: Some(vec![
-                make_image(Bytes::from_static(b"\x89PNG\r\n\x1a\n")),
-                make_image(Bytes::from_static(b"\xff\xd8\xff")),
-            ]),
-            ..Default::default()
-        };
-
-        let cfg = ImageExtractionConfig {
-            include_data_base64: false,
-            ..Default::default()
-        };
-
-        apply_data_base64_pass(&mut result, &cfg);
-
-        let images = result.images.as_ref().expect("images must be present");
-        for (idx, image) in images.iter().enumerate() {
-            assert_eq!(
-                image.data_base64, None,
-                "image[{idx}].data_base64 must remain None when include_data_base64 is false"
-            );
-        }
-    }
-}
-
 // #1576: `images.run_ocr_on_images` (per-extracted-image OCR) is a different setting from
 // document-level page OCR. A test here used to re-derive the buggy suppression logic inline
 // (`config.images.map(|i| i.run_ocr_on_images).unwrap_or(false)`) and assert that
@@ -2310,6 +3167,9 @@ mod document_counts {
             section_name: None,
             sheet_name: None,
             ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
         }
     }
 
@@ -2320,12 +3180,15 @@ mod document_counts {
                 pages: Some(page_structure(5)),
                 ..Default::default()
             },
-            tables: vec![Table::default(), Table::default()],
+            tables: vec![
+                std::sync::Arc::new(Table::default()),
+                std::sync::Arc::new(Table::default()),
+            ],
             images: Some(vec![ExtractedImage::default()]),
             pages: None,
             ..Default::default()
         };
-        populate_document_counts(&mut result);
+        populate_document_counts(&mut result, 0, None);
         assert_eq!(result.counts.pages, 5, "pages must read metadata.total_count");
         assert_eq!(result.counts.tables, 2);
         assert_eq!(result.counts.images, 1);
@@ -2338,7 +3201,7 @@ mod document_counts {
             pages: Some(vec![page(1), page(2), page(3)]),
             ..Default::default()
         };
-        populate_document_counts(&mut result);
+        populate_document_counts(&mut result, 0, None);
         assert_eq!(result.counts.pages, 3);
         assert_eq!(result.counts.tables, 0);
         assert_eq!(result.counts.images, 0);
@@ -2350,7 +3213,7 @@ mod document_counts {
             content: "plain text".to_string(),
             ..Default::default()
         };
-        populate_document_counts(&mut result);
+        populate_document_counts(&mut result, 0, None);
         assert_eq!(result.counts.pages, 0);
         assert_eq!(result.counts.tables, 0);
         assert_eq!(result.counts.images, 0);
@@ -2366,7 +3229,650 @@ mod document_counts {
             pages: Some(vec![page(1), page(2)]),
             ..Default::default()
         };
-        populate_document_counts(&mut result);
+        populate_document_counts(&mut result, 0, None);
         assert_eq!(result.counts.pages, 2);
+    }
+
+    /// GH#1888: a scanned PDF extracted with OCR disabled and no `PageConfig` builds
+    /// neither `metadata.pages` (no page boundaries were tracked) nor `pages` (no
+    /// per-page content was collected), so both of the fallbacks above fall through --
+    /// yet `metadata.format`'s PDF page count was already read from the page tree
+    /// during metadata extraction, independent of page tracking. `populate_document_counts`
+    /// must fall back to it instead of reporting `0` for a document that plainly has pages.
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn pages_fall_back_to_pdf_format_metadata_page_count() {
+        use crate::pdf::metadata::PdfMetadata;
+        use crate::types::FormatMetadata;
+
+        let mut result = ExtractedDocument {
+            metadata: Metadata {
+                pages: None,
+                format: Some(FormatMetadata::Pdf(PdfMetadata {
+                    page_count: Some(3),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pages: None,
+            ..Default::default()
+        };
+        populate_document_counts(&mut result, 0, None);
+        assert_eq!(
+            result.counts.pages, 3,
+            "counts.pages must fall back to metadata.format's PDF page_count (GH#1888)"
+        );
+    }
+
+    /// Non-PDF format metadata carries no page count of its own, so the fallback must not
+    /// invent one -- the final `unwrap_or(0)` tier still applies.
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn non_pdf_format_metadata_does_not_supply_a_fallback_page_count() {
+        use crate::types::{ExcelMetadata, FormatMetadata};
+
+        let mut result = ExtractedDocument {
+            metadata: Metadata {
+                pages: None,
+                format: Some(FormatMetadata::Excel(ExcelMetadata::default())),
+                ..Default::default()
+            },
+            pages: None,
+            ..Default::default()
+        };
+        populate_document_counts(&mut result, 0, None);
+        assert_eq!(result.counts.pages, 0);
+    }
+}
+
+/// GH#1662, GH#1752: `ExtractionConfig::runs_ocr_on_embedded_images` must be the ONLY
+/// expression of "do embedded images get OCR'd". This module used to re-derive it from
+/// `images.run_ocr_on_images` and `ocr.is_some()`, while `needs_image_data` -- the READ gate a
+/// container consults before it reads an embedded image's bytes at all -- was defined against
+/// the method. The two copies drifted, a container attached an image with an empty buffer, and
+/// the OCR path reported `Could not determine image format` on the zero bytes. A comment did
+/// not prevent that, so assert the structural property: no executable line of this module
+/// mentions `run_ocr_on_images` at all, and the method is still called. ~keep
+#[test]
+fn embedded_image_ocr_gate_has_no_second_copy() {
+    const PIPELINE_SOURCE: &str = include_str!("mod.rs");
+
+    let rederived: Vec<(usize, &str)> = PIPELINE_SOURCE
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with("//") && line.contains("run_ocr_on_images"))
+        .map(|(index, line)| (index + 1, line.trim()))
+        .collect();
+    assert!(
+        rederived.is_empty(),
+        "core/pipeline/mod.rs must call ExtractionConfig::runs_ocr_on_embedded_images() rather than \
+         re-deriving the embedded-image OCR gate (GH#1662); found {rederived:?}"
+    );
+
+    assert!(
+        PIPELINE_SOURCE.contains("config.runs_ocr_on_embedded_images()"),
+        "core/pipeline/mod.rs must still gate embedded-image OCR on runs_ocr_on_embedded_images()"
+    );
+}
+
+/// `fold_embedded_image_ocr_text`: the OCR text of an embedded picture enters the element list
+/// and the prebuilt page content before any renderer runs.
+#[cfg(all(feature = "pdf", feature = "ocr", feature = "tokio-runtime"))]
+mod embedded_image_ocr_text_fold_tests {
+    use super::{fold_embedded_image_ocr_text, fold_embedded_image_ocr_text_with_gap};
+    use crate::types::internal::{
+        ElementKind, InternalDocument, InternalElement, Relationship, RelationshipKind, RelationshipTarget,
+    };
+    use crate::types::page::PageContent;
+    use crate::types::{ExtractedDocument, ExtractedImage};
+
+    const NATIVE_TEXT: &str = "Stock list for the north depot.";
+    const PICTURE_WORDS: &str = "CRATE 17 KEEP DRY";
+
+    fn picture(page_number: u32, ocr_text: Option<&str>) -> ExtractedImage {
+        ExtractedImage {
+            page_number: Some(page_number),
+            ocr_result: ocr_text.map(|text| {
+                Box::new(ExtractedDocument {
+                    content: text.to_string(),
+                    ..Default::default()
+                })
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn paragraph(text: &str, page_number: Option<u32>) -> InternalElement {
+        let mut element = InternalElement::text(ElementKind::Paragraph, text, 0);
+        element.page = page_number;
+        element
+    }
+
+    fn image_element(image_index: u32, page_number: u32) -> InternalElement {
+        InternalElement::text(ElementKind::Image { image_index }, "", 0).with_page(page_number)
+    }
+
+    fn text_only_anchor(image_index: u32, page_number: u32) -> InternalElement {
+        InternalElement::image_ocr_text_anchor(image_index, Some(page_number))
+    }
+
+    fn page_break() -> InternalElement {
+        InternalElement::text(ElementKind::PageBreak, "", 0)
+    }
+
+    fn page(page_number: u32, content: &str) -> PageContent {
+        PageContent {
+            page_number,
+            content: content.to_string(),
+            tables: Vec::new(),
+            image_indices: Vec::new(),
+            image_preprocessing: None,
+            hierarchy: None,
+            is_blank: None,
+            layout_regions: None,
+            speaker_notes: None,
+            section_name: None,
+            sheet_name: None,
+            ocr_confidence: None,
+            native_content: None,
+            geometry: None,
+            viewports: None,
+        }
+    }
+
+    /// One page of native text with one picture, the picture's element built by `anchor`.
+    fn one_page_document(anchor: InternalElement, ocr_text: Option<&str>) -> InternalDocument {
+        let mut document = InternalDocument::new("pdf");
+        document.elements = vec![paragraph(NATIVE_TEXT, Some(1)), anchor];
+        document.images = vec![picture(1, ocr_text)];
+        document.prebuilt_pages = Some(vec![page(1, NATIVE_TEXT)]);
+        document
+    }
+
+    fn page_contents(document: &InternalDocument) -> Vec<&str> {
+        document
+            .prebuilt_pages
+            .as_ref()
+            .expect("the document has prebuilt pages")
+            .iter()
+            .map(|page| page.content.as_str())
+            .collect()
+    }
+
+    fn kinds_and_texts(document: &InternalDocument) -> Vec<(ElementKind, &str)> {
+        document
+            .elements
+            .iter()
+            .map(|element| (element.kind, element.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_text_only_anchor_with_text_becomes_one_paragraph_on_its_page() {
+        let mut document = one_page_document(text_only_anchor(0, 1), Some(PICTURE_WORDS));
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(
+            kinds_and_texts(&document),
+            vec![
+                (ElementKind::Paragraph, NATIVE_TEXT),
+                (ElementKind::Paragraph, PICTURE_WORDS)
+            ]
+        );
+        assert_eq!(document.elements[1].page, Some(1));
+        assert_eq!(document.elements[1].image_ocr_text_anchor_index(), None);
+        assert_eq!(document.elements[1].public_attributes(), None);
+        assert_eq!(
+            page_contents(&document),
+            vec![format!("{NATIVE_TEXT}\n\n{PICTURE_WORDS}")]
+        );
+    }
+
+    #[test]
+    fn custom_output_format_names_keep_every_picture_word() {
+        for name in ["markdown", "html", "plain", "no-such-renderer"] {
+            let setting = super::page_picture_text(&crate::core::config::OutputFormat::Custom(name.to_string()));
+            assert!(matches!(setting, super::PagePictureText::Every), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_page_picture_text_rule_leaves_the_document_elements_alone() {
+        for (label, page_picture_text, page_has_words) in [
+            ("every", super::PagePictureText::Every, true),
+            ("anchored only", super::PagePictureText::AnchoredOnly, true),
+            ("none", super::PagePictureText::None, false),
+        ] {
+            let mut document = one_page_document(text_only_anchor(0, 1), Some(PICTURE_WORDS));
+
+            fold_embedded_image_ocr_text_with_gap(
+                &mut document,
+                page_picture_text,
+                #[cfg(not(target_arch = "wasm32"))]
+                None,
+            );
+
+            assert_eq!(
+                kinds_and_texts(&document),
+                vec![
+                    (ElementKind::Paragraph, NATIVE_TEXT),
+                    (ElementKind::Paragraph, PICTURE_WORDS)
+                ],
+                "{label}: the anchor becomes a paragraph in the elements in every case"
+            );
+            let expected = if page_has_words {
+                format!("{NATIVE_TEXT}\n\n{PICTURE_WORDS}")
+            } else {
+                NATIVE_TEXT.to_string()
+            };
+            assert_eq!(page_contents(&document), vec![expected.as_str()], "{label}: page");
+        }
+    }
+
+    #[test]
+    fn a_page_that_took_image_ocr_text_is_marked_as_ocr_and_keeps_its_boundary() {
+        let mut document = one_page_document(text_only_anchor(0, 1), Some(PICTURE_WORDS));
+        document.source_format = "docx".to_string();
+        document.prebuilt_pages = Some(vec![page(1, "| native |")]);
+        assert!(document.ocr_text_pages.is_empty());
+
+        fold_embedded_image_ocr_text(&mut document);
+        assert_eq!(document.ocr_text_pages, vec![1]);
+
+        document.metadata.pages = Some(crate::types::PageStructure {
+            total_count: 1,
+            unit_type: crate::types::PageUnitType::Page,
+            boundaries: Some(vec![crate::types::PageBoundary {
+                byte_start: 0,
+                byte_end: 1,
+                page_number: 1,
+            }]),
+            pages: None,
+        });
+        let result = crate::extraction::derive::derive_extraction_result(
+            document,
+            true,
+            crate::core::config::OutputFormat::Plain,
+        );
+        let page = &result.pages.as_ref().expect("pages")[0];
+        assert_eq!(page.content, format!("{NATIVE_TEXT}\n\n{PICTURE_WORDS}"));
+        let boundary = &result
+            .metadata
+            .pages
+            .as_ref()
+            .unwrap()
+            .boundaries
+            .as_ref()
+            .expect("boundary kept")[0];
+        assert_eq!(
+            result.content.get(boundary.byte_start..boundary.byte_end),
+            Some(page.content.as_str())
+        );
+        assert!(!result.processing_warnings.iter().any(|w| w.source == "page_boundaries"));
+    }
+
+    #[test]
+    fn a_recovered_line_replaces_the_text_only_when_the_anchor_is_on_its_page() {
+        const RECOVERED: &str = "CRATE 17 KEEP DRY\nRELAY SERVICE STARTS MONDAY";
+        for (gap_page, expected) in [(1, RECOVERED), (2, PICTURE_WORDS)] {
+            let mut document = one_page_document(text_only_anchor(0, 1), Some(PICTURE_WORDS));
+
+            fold_embedded_image_ocr_text_with_gap(
+                &mut document,
+                super::PagePictureText::Every,
+                Some((gap_page, RECOVERED)),
+            );
+
+            assert_eq!(
+                kinds_and_texts(&document),
+                vec![
+                    (ElementKind::Paragraph, NATIVE_TEXT),
+                    (ElementKind::Paragraph, expected)
+                ],
+                "gap page {gap_page}"
+            );
+            assert_eq!(
+                page_contents(&document),
+                vec![format!("{NATIVE_TEXT}\n\n{expected}")],
+                "gap page {gap_page}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_only_anchor_without_text_is_removed() {
+        for ocr_text in [None, Some("")] {
+            let mut document = one_page_document(text_only_anchor(0, 1), ocr_text);
+
+            fold_embedded_image_ocr_text(&mut document);
+
+            assert_eq!(kinds_and_texts(&document), vec![(ElementKind::Paragraph, NATIVE_TEXT)]);
+            assert_eq!(page_contents(&document), vec![NATIVE_TEXT]);
+        }
+    }
+
+    #[test]
+    fn a_placeholder_element_stays_and_its_page_gains_the_text_once() {
+        let mut document = one_page_document(image_element(0, 1), Some(PICTURE_WORDS));
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(
+            kinds_and_texts(&document),
+            vec![
+                (ElementKind::Paragraph, NATIVE_TEXT),
+                (ElementKind::Image { image_index: 0 }, "")
+            ]
+        );
+        assert_eq!(
+            page_contents(&document),
+            vec![format!("{NATIVE_TEXT}\n\n{PICTURE_WORDS}")]
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_content_gains_the_text_without_a_separator() {
+        let mut document = one_page_document(image_element(0, 1), Some(PICTURE_WORDS));
+        document.prebuilt_pages = Some(vec![page(1, "")]);
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(page_contents(&document), vec![PICTURE_WORDS]);
+    }
+
+    #[test]
+    fn the_text_goes_to_the_page_of_the_picture_only() {
+        let mut document = one_page_document(text_only_anchor(0, 2), Some(PICTURE_WORDS));
+        document.images = vec![picture(2, Some(PICTURE_WORDS))];
+        document.prebuilt_pages = Some(vec![page(1, NATIVE_TEXT), page(2, "")]);
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(page_contents(&document), vec![NATIVE_TEXT, PICTURE_WORDS]);
+        assert_eq!(document.elements[1].page, Some(2));
+    }
+
+    #[test]
+    fn a_suppressed_image_element_adds_nothing_to_its_page() {
+        let mut element = image_element(0, 1);
+        element.suppress_image_ocr_rendering();
+        let mut document = one_page_document(element, Some(PICTURE_WORDS));
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(document.elements.len(), 2, "an image element is never removed");
+        assert_eq!(page_contents(&document), vec![NATIVE_TEXT]);
+    }
+
+    /// A paragraph that only looks like an anchor, with no text and no anchor attribute, stays.
+    #[test]
+    fn an_empty_paragraph_that_is_no_anchor_stays() {
+        let mut document = one_page_document(paragraph("", Some(1)), Some(PICTURE_WORDS));
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(
+            kinds_and_texts(&document),
+            vec![(ElementKind::Paragraph, NATIVE_TEXT), (ElementKind::Paragraph, "")]
+        );
+        assert_eq!(page_contents(&document), vec![NATIVE_TEXT]);
+    }
+
+    #[test]
+    fn a_removed_anchor_leaves_each_relationship_on_its_elements() {
+        let mut document = InternalDocument::new("pdf");
+        document.elements = vec![
+            paragraph("Figure 1", Some(1)),
+            text_only_anchor(0, 1),
+            paragraph(NATIVE_TEXT, Some(1)),
+            paragraph("See figure 1", Some(1)),
+        ];
+        document.images = vec![picture(1, None)];
+        document.relationships = vec![
+            Relationship {
+                source: 3,
+                target: RelationshipTarget::Index(0),
+                kind: RelationshipKind::InternalLink,
+            },
+            Relationship {
+                source: 0,
+                target: RelationshipTarget::Index(1),
+                kind: RelationshipKind::Caption,
+            },
+            Relationship {
+                source: 0,
+                target: RelationshipTarget::Index(3),
+                kind: RelationshipKind::InternalLink,
+            },
+        ];
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(document.elements.len(), 3);
+        assert_eq!(
+            document.relationships,
+            vec![
+                Relationship {
+                    source: 2,
+                    target: RelationshipTarget::Index(0),
+                    kind: RelationshipKind::InternalLink,
+                },
+                Relationship {
+                    source: 0,
+                    target: RelationshipTarget::Index(2),
+                    kind: RelationshipKind::InternalLink,
+                },
+            ],
+            "each link moves with its source and its target, and the caption of the removed picture goes with it"
+        );
+        assert_eq!(document.elements[2].text, "See figure 1");
+    }
+
+    #[test]
+    fn a_page_that_held_only_a_removed_anchor_leaves_no_page_break() {
+        let first = paragraph("First page.", Some(1));
+        let last = paragraph("Last page.", Some(3));
+        let cases: Vec<(Vec<InternalElement>, Vec<ElementKind>)> = vec![
+            (
+                vec![
+                    first.clone(),
+                    page_break(),
+                    text_only_anchor(0, 2),
+                    page_break(),
+                    last.clone(),
+                ],
+                vec![ElementKind::Paragraph, ElementKind::PageBreak, ElementKind::Paragraph],
+            ),
+            (
+                vec![text_only_anchor(0, 1), page_break(), last.clone()],
+                vec![ElementKind::Paragraph],
+            ),
+            (
+                vec![first.clone(), page_break(), text_only_anchor(0, 2)],
+                vec![ElementKind::Paragraph],
+            ),
+            (
+                vec![first.clone(), page_break(), page_break(), last.clone()],
+                vec![
+                    ElementKind::Paragraph,
+                    ElementKind::PageBreak,
+                    ElementKind::PageBreak,
+                    ElementKind::Paragraph,
+                ],
+            ),
+        ];
+
+        for (elements, expected) in cases {
+            let mut document = InternalDocument::new("pdf");
+            document.elements = elements;
+            document.images = vec![picture(2, None)];
+
+            fold_embedded_image_ocr_text(&mut document);
+
+            let kinds: Vec<ElementKind> = document.elements.iter().map(|element| element.kind).collect();
+            assert_eq!(kinds, expected);
+        }
+    }
+
+    #[test]
+    fn a_page_that_keeps_its_paragraph_keeps_its_page_break() {
+        let mut document = InternalDocument::new("pdf");
+        document.elements = vec![paragraph(NATIVE_TEXT, Some(1)), page_break(), text_only_anchor(0, 2)];
+        document.images = vec![picture(2, Some(PICTURE_WORDS))];
+
+        fold_embedded_image_ocr_text(&mut document);
+
+        assert_eq!(
+            kinds_and_texts(&document),
+            vec![
+                (ElementKind::Paragraph, NATIVE_TEXT),
+                (ElementKind::PageBreak, ""),
+                (ElementKind::Paragraph, PICTURE_WORDS)
+            ]
+        );
+    }
+
+    /// Page markers follow the page breaks, so they are made after the fold: a page that held
+    /// only a picture with no text gets no marker, as it gets none without the picture.
+    #[tokio::test]
+    async fn a_page_that_held_only_a_removed_anchor_gets_no_page_marker() {
+        let mut document = InternalDocument::new("pdf");
+        document.elements = vec![
+            paragraph("First page.", Some(1)),
+            page_break(),
+            text_only_anchor(0, 2),
+            page_break(),
+            paragraph("Last page.", Some(3)),
+        ];
+        document.images = vec![picture(2, None)];
+        let config = crate::core::config::ExtractionConfig {
+            pages: Some(crate::core::config::PageConfig {
+                insert_page_markers: true,
+                marker_format: "[page {page_num}]".to_string(),
+                ..Default::default()
+            }),
+            postprocessor: Some(crate::core::config::PostProcessorConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let result = super::run_pipeline(document, &config).await.expect("the pipeline runs");
+
+        assert!(result.content.contains("[page 1]"), "{:?}", result.content);
+        assert!(result.content.contains("[page 3]"), "{:?}", result.content);
+        assert!(!result.content.contains("[page 2]"), "{:?}", result.content);
+    }
+
+    /// The paragraphs of a flat document can have no page tag. A formatted page is rendered
+    /// from the elements tagged with it, so a tag on the picture's paragraph alone would
+    /// replace the native text of the page with the picture's words.
+    #[test]
+    fn a_formatted_page_keeps_its_native_text_when_the_paragraphs_have_no_page_tag() {
+        let mut document = one_page_document(text_only_anchor(0, 1), Some(PICTURE_WORDS));
+        document.elements[0].page = None;
+
+        fold_embedded_image_ocr_text(&mut document);
+        assert_eq!(document.elements[1].page, None);
+        let result = crate::extraction::derive::derive_extraction_result(
+            document,
+            false,
+            crate::core::config::OutputFormat::Markdown,
+        );
+
+        let pages = result.pages.expect("the prebuilt pages are returned");
+        assert_eq!(
+            pages[0].content.matches(NATIVE_TEXT).count(),
+            1,
+            "{:?}",
+            pages[0].content
+        );
+        assert_eq!(
+            pages[0].content.matches(PICTURE_WORDS).count(),
+            1,
+            "{:?}",
+            pages[0].content
+        );
+    }
+}
+
+/// `image_ocr_positions` for a document from the image extractor: the picture is the file
+/// itself, and the extractor has already read it with OCR.
+#[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
+mod image_file_ocr_eligibility_tests {
+    use super::image_ocr_positions;
+    use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
+    use crate::types::{ExtractedImage, Table};
+
+    /// A document from `source_format` with these paragraphs, one image element and its picture.
+    fn document(source_format: &str, paragraphs: &[&str]) -> InternalDocument {
+        let mut document = InternalDocument::new(source_format);
+        for text in paragraphs {
+            document.push_element(InternalElement::text(ElementKind::Paragraph, *text, 0));
+        }
+        document.push_element(InternalElement::text(ElementKind::Image { image_index: 0 }, "", 0));
+        document.images = vec![ExtractedImage::default()];
+        document
+    }
+
+    fn with_table(mut document: InternalDocument, rows: &[&[&str]]) -> InternalDocument {
+        let table_index = document.push_table(Table {
+            cells: rows
+                .iter()
+                .map(|row| row.iter().map(|cell| (*cell).to_string()).collect())
+                .collect(),
+            ..Default::default()
+        });
+        document.push_element(InternalElement::text(ElementKind::Table { table_index }, "", 0));
+        document
+    }
+
+    #[test]
+    fn an_image_file_with_text_sends_no_picture_to_image_ocr() {
+        assert!(image_ocr_positions(&document("image", &["CRATE 17 KEEP DRY"])).is_empty());
+    }
+
+    #[test]
+    fn an_image_file_with_a_table_and_no_text_sends_no_picture_to_image_ocr() {
+        let table_only = with_table(document("image", &[]), &[&["Item", "Bay"], &["PALLET", "NORTH"]]);
+
+        assert!(image_ocr_positions(&table_only).is_empty());
+    }
+
+    #[test]
+    fn an_image_file_with_no_text_and_no_table_keeps_its_picture_eligible() {
+        assert_eq!(image_ocr_positions(&document("image", &[])), vec![0]);
+        assert_eq!(image_ocr_positions(&document("image", &[" \n"])), vec![0]);
+        assert_eq!(
+            image_ocr_positions(&with_table(document("image", &[]), &[&["", " "]])),
+            vec![0]
+        );
+    }
+
+    /// The text of an image element describes the picture. It is not a read of the file.
+    #[test]
+    fn an_image_file_with_text_on_its_image_element_alone_keeps_its_picture_eligible() {
+        let mut described = InternalDocument::new("image");
+        described.push_element(InternalElement::text(
+            ElementKind::Image { image_index: 0 },
+            "CRATE 17 KEEP DRY",
+            0,
+        ));
+        described.images = vec![ExtractedImage::default()];
+
+        assert_eq!(image_ocr_positions(&described), vec![0]);
+        assert!(image_ocr_positions(&document("image", &["CRATE 17 KEEP DRY"])).is_empty());
+    }
+
+    /// A picture inside another kind of document is not the document, whatever text it has.
+    #[test]
+    fn a_picture_inside_another_document_with_text_stays_eligible() {
+        assert_eq!(image_ocr_positions(&document("docx", &["CRATE 17 KEEP DRY"])), vec![0]);
+        assert_eq!(
+            image_ocr_positions(&with_table(document("docx", &[]), &[&["PALLET", "NORTH"]])),
+            vec![0]
+        );
     }
 }

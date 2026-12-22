@@ -18,12 +18,14 @@ packages=(
   tesseract-ocr-eng
   tesseract-ocr-tur
   tesseract-ocr-deu
-  # Korean and vertical-Japanese packs back the multilingual PNG (eng+kor) and
-  # vertical JPEG (jpn_vert) OCR benchmark fixtures. The harness OCR preflight
-  # fails fast unless these resolve on disk, so they must be installed here
-  # rather than downloaded inside the timed extraction. ~keep
+  # Korean, vertical-Japanese and Simplified Chinese packs back the multilingual
+  # PNG (eng+kor), vertical JPEG (jpn_vert) and omnidocbench-ocr-v1 (chi_sim) OCR
+  # benchmark fixtures. The harness OCR preflight fails fast unless these
+  # resolve on disk, so they must be installed here rather than downloaded
+  # inside the timed extraction. ~keep
   tesseract-ocr-kor
   tesseract-ocr-jpn-vert
+  tesseract-ocr-chi-sim
   libtesseract-dev
   libleptonica-dev
   fonts-liberation
@@ -32,15 +34,19 @@ packages=(
   libssl-dev
   pkg-config
   build-essential
+  python3
+  libpng-dev
+  libjpeg-dev
+  libtiff-dev
+  libgif-dev
+  libwebp-dev
+  libopenjp2-7-dev
+  libarchive-dev
+  libcurl4-openssl-dev
   patchelf
   cmake
   libmagic-dev
   libuv1-dev
-  libde265-dev
-  libaom-dev
-  libx265-dev
-  libdav1d-dev
-  libnuma-dev
   # boost (header-only spirit) and zlib headers are build-time deps of
   # librevenge + libwpd, compiled from source by the xberg-libwpd crate. ~keep
   libboost-dev
@@ -88,108 +94,6 @@ else
   echo "Installing PHP (php-cli, php-dev)..."
   retry_with_backoff_timeout 300 sudo apt-get install -y php-cli php-dev ||
     echo "::warning::Failed to install php-cli/php-dev"
-fi
-
-echo "::endgroup::"
-
-echo "::group::Building libheif from source (Noble ships 1.17.6, xberg needs >=1.19)"
-
-# Pinned to the oldest libheif a supported distro ships (Debian 13 trixie: 1.19.8), not the
-# newest release: binaries built here link libheif dynamically and must load against the
-# host's copy. Building against newer headers would emit references to symbols and struct
-# layouts (heif_security_limits grew in 1.20) that a 1.19 runtime does not provide.
-# Must stay in step with the `v1_*` feature on `xberg-libheif` in crates/xberg/Cargo.toml.
-LIBHEIF_VERSION="${LIBHEIF_VERSION:-1.19.8}"
-LIBHEIF_PREFIX="${LIBHEIF_PREFIX:-/usr/local}"
-
-echo "Removing apt's libheif to prevent shadowing..."
-if dpkg -l | grep -q "^ii.*libheif"; then
-  sudo apt-get remove -y libheif* || echo "::warning::Failed to remove apt libheif, continuing..."
-else
-  echo "✓ apt libheif not installed"
-fi
-
-LIBHEIF_MARKER="$LIBHEIF_PREFIX/lib/pkgconfig/libheif.pc"
-
-if [ -f "$LIBHEIF_MARKER" ] && pkg-config --modversion libheif 2>/dev/null | grep -q "^${LIBHEIF_VERSION}$"; then
-  echo "✓ libheif ${LIBHEIF_VERSION} already installed (cached)"
-else
-  echo "Building libheif ${LIBHEIF_VERSION} from source..."
-  build_dir="$(mktemp -d)"
-  pushd "$build_dir" >/dev/null
-
-  if retry_with_backoff_timeout 300 curl -fsSL -o libheif.tar.gz \
-    "https://github.com/strukturag/libheif/releases/download/v${LIBHEIF_VERSION}/libheif-${LIBHEIF_VERSION}.tar.gz"; then
-    tar xzf libheif.tar.gz
-    cd "libheif-${LIBHEIF_VERSION}"
-    mkdir build
-    cd build
-    cmake .. \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX="$LIBHEIF_PREFIX" \
-      -DCMAKE_INSTALL_LIBDIR=lib \
-      -DWITH_EXAMPLES=OFF \
-      -DWITH_GDK_PIXBUF=OFF \
-      -DBUILD_TESTING=OFF
-    make -j"$(nproc)"
-    sudo make install
-    echo "✓ libheif ${LIBHEIF_VERSION} installed to $LIBHEIF_PREFIX"
-  else
-    echo "::error::Failed to download libheif source"
-    exit 1
-  fi
-
-  popd >/dev/null
-  rm -rf "$build_dir"
-fi
-
-sudo ldconfig
-
-# Fail loudly: what this seeds is exactly what the next run's cache-restore step copies back,
-# so a silently dropped file here poisons every later job with a half-populated cache. The
-# copies below were `2>/dev/null || true` and could not be distinguished from success. ~keep
-if [ -n "${GITHUB_ACTION:-}" ]; then
-  mkdir -p /tmp/libheif-cache/usr/local/lib/pkgconfig
-  mkdir -p /tmp/libheif-cache/usr/local/include
-  mkdir -p /tmp/libheif-cache/usr/local/share
-  cp -a /usr/local/lib/libheif* /tmp/libheif-cache/usr/local/lib/
-  cp -a /usr/local/lib/pkgconfig/libheif.pc /tmp/libheif-cache/usr/local/lib/pkgconfig/
-  [ -d /usr/local/include/libheif ] && cp -a /usr/local/include/libheif /tmp/libheif-cache/usr/local/include/
-  # libheif 1.19.x installs no share/libheif; newer releases do. Genuinely optional. ~keep
-  [ -d /usr/local/share/libheif ] && cp -a /usr/local/share/libheif /tmp/libheif-cache/usr/local/share/
-fi
-
-# Assert what pkg-config will actually report to libheif-sys's build script. Without this the
-# only symptom of a version/ordering mistake is `Package 'libheif' has version 'x', required
-# version is '>= y'` thrown from a cargo build script hundreds of lines later. ~keep
-resolved_libheif_version="$(PKG_CONFIG_PATH="$LIBHEIF_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
-  pkg-config --modversion libheif 2>/dev/null || true)"
-if [ "$resolved_libheif_version" != "$LIBHEIF_VERSION" ]; then
-  echo "::error::pkg-config resolves libheif ${resolved_libheif_version:-<not found>}, expected ${LIBHEIF_VERSION}."
-  echo "::error::The highest v1_* feature on xberg-libheif sets libheif-sys's pkg-config floor;"
-  echo "::error::keep LIBHEIF_VERSION here in step with crates/xberg-libheif/Cargo.toml."
-  exit 1
-fi
-echo "✓ pkg-config resolves libheif ${resolved_libheif_version}"
-
-echo ""
-echo "libheif symbol verification:"
-if [ -f "$LIBHEIF_PREFIX/lib/libheif.so.1" ]; then
-  if nm -D "$LIBHEIF_PREFIX/lib/libheif.so.1" 2>/dev/null | grep -q "heif_image_get_plane_readonly2"; then
-    echo "✓ $LIBHEIF_PREFIX/lib/libheif.so.1 has heif_image_get_plane_readonly2"
-  else
-    echo "::warning::$LIBHEIF_PREFIX/lib/libheif.so.1 missing heif_image_get_plane_readonly2"
-  fi
-else
-  echo "::warning::$LIBHEIF_PREFIX/lib/libheif.so.1 not found"
-fi
-
-echo "ldconfig cache contains:"
-ldconfig -p | grep libheif || echo "(no libheif in ldconfig cache)"
-
-if [[ -n "${GITHUB_ENV:-}" ]]; then
-  echo "PKG_CONFIG_PATH=$LIBHEIF_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >>"$GITHUB_ENV"
-  echo "LD_LIBRARY_PATH=$LIBHEIF_PREFIX/lib:${LD_LIBRARY_PATH:-}" >>"$GITHUB_ENV"
 fi
 
 echo "::endgroup::"
@@ -306,4 +210,9 @@ if [ $tessdata_found -eq 0 ]; then
   exit 1
 fi
 
+echo "::endgroup::"
+
+echo "::group::Verifying current source-built OCR stack"
+bash "$(dirname "${BASH_SOURCE[0]}")/build-ocr-linux.sh"
+if [[ -n "${GITHUB_PATH:-}" ]]; then echo /usr/local/bin >>"$GITHUB_PATH"; fi
 echo "::endgroup::"

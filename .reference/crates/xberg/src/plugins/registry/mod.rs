@@ -17,9 +17,15 @@ pub use embedding::EmbeddingBackendRegistry;
 pub use extractor::DocumentExtractorRegistry;
 pub(crate) use extractor::RegisteredDocumentExtractor;
 pub use ocr::OcrBackendRegistry;
-pub(crate) use ocr::builtin_ocr_backend_names;
+#[cfg(any(feature = "ocr", feature = "ocr-wasm", feature = "ocr-pipeline"))]
+pub(crate) use ocr::ocr_backend_answers_in_markdown;
+pub(crate) use ocr::{builtin_ocr_backend_names, canonical_ocr_backend_name};
 pub use processor::PostProcessorRegistry;
 pub use renderer::RendererRegistry;
+// ~keep Read only by the redaction engine and the PDF extractor; see
+// `renderer::DOCX_RENDERER_NAME` (GH#1951).
+#[allow(unused_imports)]
+pub(crate) use renderer::{holds_encoded_package, renders_from_markdown};
 pub use reranker::RerankerBackendRegistry;
 pub use tokenizer::TokenizerBackendRegistry;
 pub use validator::ValidatorRegistry;
@@ -91,10 +97,97 @@ pub static VALIDATOR_REGISTRY: LazyLock<Arc<RwLock<ValidatorRegistry>>> =
 pub static RENDERER_REGISTRY: LazyLock<Arc<RwLock<RendererRegistry>>> =
     LazyLock::new(|| Arc::new(RwLock::new(RendererRegistry::new())));
 
+#[cfg(all(test, feature = "pdf", feature = "ocr-pipeline"))]
+tokio::task_local! {
+    static TEST_OCR_BACKEND_REGISTRY: Arc<RwLock<OcrBackendRegistry>>;
+}
+
+#[cfg(all(test, feature = "pdf", feature = "ocr-pipeline"))]
+pub(crate) async fn with_test_ocr_backend<F: std::future::Future>(
+    backend: Arc<dyn crate::plugins::OcrBackend>,
+    future: F,
+) -> F::Output {
+    let mut registry = OcrBackendRegistry::new_empty();
+    registry.register(backend).expect("register isolated test backend");
+    TEST_OCR_BACKEND_REGISTRY
+        .scope(Arc::new(RwLock::new(registry)), future)
+        .await
+}
+
+#[cfg(all(test, feature = "pdf", feature = "ocr-pipeline", feature = "tokio-runtime"))]
+pub(crate) fn inherit_test_ocr_backend<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let registry = TEST_OCR_BACKEND_REGISTRY.try_with(Arc::clone).ok();
+    async move {
+        match registry {
+            Some(registry) => TEST_OCR_BACKEND_REGISTRY.scope(registry, future).await,
+            None => future.await,
+        }
+    }
+}
+
+/// Runs `work` with an OCR registry that holds no backend, in this thread only.
+#[cfg(all(test, feature = "pdf", feature = "ocr", not(target_arch = "wasm32")))]
+pub(crate) fn without_test_ocr_backends<R>(work: impl FnOnce() -> R) -> R {
+    TEST_OCR_BACKEND_REGISTRY.sync_scope(Arc::new(RwLock::new(OcrBackendRegistry::new_empty())), work)
+}
+
+/// Carries the test registry of the calling task into `work`, which runs on another thread.
+#[cfg(all(test, feature = "pdf", feature = "ocr-pipeline", feature = "tokio-runtime"))]
+pub(crate) fn carry_test_ocr_backend<R, W>(work: W) -> impl FnOnce() -> R + Send + 'static
+where
+    W: FnOnce() -> R + Send + 'static,
+{
+    let registry = TEST_OCR_BACKEND_REGISTRY.try_with(Arc::clone).ok();
+    move || match registry {
+        Some(registry) => TEST_OCR_BACKEND_REGISTRY.sync_scope(registry, work),
+        None => work(),
+    }
+}
+
 /// Get the global OCR backend registry.
 #[cfg_attr(alef, alef(skip))]
 pub fn get_ocr_backend_registry() -> Arc<RwLock<OcrBackendRegistry>> {
+    #[cfg(all(test, feature = "pdf", feature = "ocr-pipeline"))]
+    if let Ok(registry) = TEST_OCR_BACKEND_REGISTRY.try_with(Arc::clone) {
+        return registry;
+    }
     OCR_BACKEND_REGISTRY.clone()
+}
+
+/// Whether the OCR backend an AUTOMATIC trigger would use is actually registered.
+///
+/// `ocr-pipeline` can be enabled with no backend at all -- `ocr` implies
+/// `ocr-pipeline`, not the reverse -- and a host application can clear the registry at
+/// runtime. In such a build an automatic trigger has nothing to run, and attempting it
+/// turned an ordinary extraction that never requested OCR into a hard `Plugin` error
+/// naming a backend the caller never chose.
+///
+/// EXPLICIT requests deliberately do not consult this. `force_ocr`, `force_ocr_pages`,
+/// `ocr_inline_images` and a caller-supplied `ocr` config all asked for something this
+/// build cannot do, and must be told so rather than silently given native text. The
+/// `ocr_*` opt-ins on `ExtractionConfig` (GH#1752) are automatic triggers for this
+/// purpose: they name a behaviour, not a backend, so they consult this like any other.
+///
+/// A configured pipeline resolves each of its own stage backends internally, so this
+/// reports available for it and leaves that route's behaviour unchanged. See GH#1610. ~keep
+///
+/// Lives here rather than in `extractors/pdf` because the PDF page routes and the
+/// container embedded-image route (`extraction::image_ocr`) must answer this one
+/// question the same way. ~keep
+#[cfg(all(
+    feature = "ocr-pipeline",
+    any(feature = "pdf", all(feature = "ocr", feature = "tokio-runtime"))
+))]
+pub(crate) fn automatic_ocr_backend_is_registered() -> bool {
+    let ocr_config = crate::core::config::OcrConfig::default();
+    if ocr_config.pipeline.is_some() {
+        return true;
+    }
+    let registry = get_ocr_backend_registry();
+    let registry = registry.read();
+    registry.get(&ocr_config.backend).is_ok()
 }
 
 /// Get the global embedding backend registry.
@@ -186,7 +279,7 @@ pub(crate) mod test_support {
     /// other, so they cannot assume exclusivity: any non-`#[serial]` test in this binary may be
     /// mid-extraction and holding a lease. `.expect()`ing the refusal turned that ordinary race
     /// into a teardown failure attributed to whichever unrelated test happened to be running. ~keep
-    fn retry_registry_clear(clear: impl Fn() -> crate::Result<()>) -> crate::Result<()> {
+    pub(crate) fn retry_registry_clear(clear: impl Fn() -> crate::Result<()>) -> crate::Result<()> {
         for _ in 0..REGISTRY_CLEAR_ATTEMPTS {
             match clear() {
                 Err(crate::XbergError::Other(message)) if message.contains("retry the lifecycle mutation") => {
@@ -203,8 +296,13 @@ pub(crate) mod test_support {
             /// Holds this registry's lock for the lifetime of a test and leaves the registry
             /// empty both on entry and on exit, so every test sees a known-empty registry no
             /// matter what ran before it — and a failing assertion cannot leak a registration.
+            // ~keep Liveness is configuration-dependent: the only consumers are compiled out on
+            // narrow feature legs, so `-D dead-code` fires there and nowhere else. A hand-kept
+            // union-of-consumers `cfg` is what drifted here and failed the 1.3.0 publish (GH#1951).
+            #[allow(dead_code)]
             pub(crate) struct $guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
+            #[allow(dead_code)]
             impl $guard {
                 pub(crate) fn acquire() -> Self {
                     static $lock: std::sync::Mutex<()> = std::sync::Mutex::new(());

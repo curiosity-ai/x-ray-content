@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use std::borrow::Cow;
 #[cfg(feature = "paddle-ocr-ort")]
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::panic::catch_unwind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 // Acceleration/execution-provider hook is ORT-only: the tract backend is CPU-only and
@@ -22,6 +23,45 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "paddle-ocr-ort")]
 thread_local! {
     static PADDLE_TL_ACCEL: RefCell<Option<crate::core::config::acceleration::AccelerationConfig>> = const { RefCell::new(None) };
+    static PADDLE_TL_OPTIONS: RefCell<crate::ort_options::OrtSessionOptions> =
+        const { RefCell::new(crate::ort_options::OrtSessionOptions::DEFAULT) };
+}
+
+/// Carries the option snapshot taken for the engine pool key to every session the
+/// hook builds, so det, cls and rec cannot observe a later change.
+#[cfg(feature = "paddle-ocr-ort")]
+struct PaddleOptionsGuard {
+    previous: crate::ort_options::OrtSessionOptions,
+}
+
+#[cfg(feature = "paddle-ocr-ort")]
+impl PaddleOptionsGuard {
+    fn set(options: crate::ort_options::OrtSessionOptions) -> Self {
+        Self {
+            previous: PADDLE_TL_OPTIONS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), options)),
+        }
+    }
+}
+
+#[cfg(feature = "paddle-ocr-ort")]
+impl Drop for PaddleOptionsGuard {
+    fn drop(&mut self) {
+        PADDLE_TL_OPTIONS.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.previous));
+    }
+}
+
+#[cfg(feature = "paddle-ocr-ort")]
+type PaddleBuilderHook =
+    fn(ort::session::builder::SessionBuilder) -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error>;
+
+/// `None` (ORT's default session recipe) unless an acceleration or a non-default option
+/// set needs the hook.
+#[cfg(feature = "paddle-ocr-ort")]
+fn paddle_builder_hook(
+    accel_configured: bool,
+    options: &crate::ort_options::OrtSessionOptions,
+) -> Option<PaddleBuilderHook> {
+    (accel_configured || !(options.memory_pattern && options.cpu_arena)).then_some(paddle_accel_builder_fn)
 }
 
 #[cfg(feature = "paddle-ocr-ort")]
@@ -29,14 +69,55 @@ fn paddle_accel_builder_fn(
     builder: ort::session::builder::SessionBuilder,
 ) -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error> {
     let accel = PADDLE_TL_ACCEL.with(|cell| cell.borrow().clone());
-    crate::ort_discovery::apply_execution_providers(builder, accel.as_ref())
+    let builder = if accel.is_some() {
+        crate::ort_discovery::apply_execution_providers(builder, accel.as_ref())?
+    } else {
+        builder
+    };
+    apply_paddle_session_options(builder, &PADDLE_TL_OPTIONS.with(|cell| cell.borrow().clone()))
+}
+
+/// Apply the process-wide memory options to a PaddleOCR session builder; a default
+/// option set leaves the builder untouched.
+#[cfg(feature = "paddle-ocr-ort")]
+fn apply_paddle_session_options(
+    mut builder: ort::session::builder::SessionBuilder,
+    options: &crate::ort_options::OrtSessionOptions,
+) -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error> {
+    if !options.memory_pattern {
+        builder = builder
+            .with_memory_pattern(false)
+            .map_err(|e| ort::Error::new(e.message()))?;
+    }
+    if !options.cpu_arena {
+        builder = builder
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+            .map_err(|e| ort::Error::new(e.message()))?;
+    }
+    Ok(builder)
+}
+
+/// Pool-key suffix for a non-default option set; empty for the defaults so existing keys
+/// are unchanged.
+fn session_options_pool_suffix(options: &crate::ort_options::OrtSessionOptions) -> String {
+    if options.memory_pattern && options.cpu_arena {
+        String::new()
+    } else {
+        format!(
+            "/mp{}-arena{}",
+            u8::from(options.memory_pattern),
+            u8::from(options.cpu_arena)
+        )
+    }
 }
 
 use crate::Result;
 use crate::core::config::OcrConfig;
+use crate::model_download::VerifiedSnapshot;
 use crate::ocr::conversion::{detailed_text_block_to_elements, elements_to_hocr_words};
+use crate::ocr::table::drop_document_elements_claimed_by_tables;
 use crate::plugins::{OcrBackend, OcrBackendType, Plugin};
-use crate::table_core::{reconstruct_table, table_to_markdown};
+use crate::table_core::reconstruct_table;
 #[cfg(test)]
 use crate::types::OcrElementLevel;
 use crate::types::{ExtractedDocument, FormatMetadata, Metadata, OcrElement, OcrElementConfig, OcrMetadata, Table};
@@ -44,13 +125,205 @@ use crate::types::{ExtractedDocument, FormatMetadata, Metadata, OcrElement, OcrE
 #[cfg(test)]
 use super::config::DEFAULT_RECOGNITION_BATCH_SIZE;
 use super::config::{MAX_RECOGNITION_BATCH_SIZE, MIN_RECOGNITION_BATCH_SIZE, PaddleInferenceBackend, PaddleOcrConfig};
-use super::model_manager::{ModelManager, ResolvedRecModel, SharedModelPaths};
+use super::model_manager::{ModelManager, ResolvedRecModel};
 use super::{is_language_supported, language_to_script_family, map_language_code};
 
 use xberg_paddle_ocr::PaddleOcrEngine;
 
+#[path = "ruled_punctuation.rs"]
+mod ruled_punctuation;
+
 type InitCell<T> = Arc<once_cell::sync::OnceCell<T>>;
 type InitPool<T> = Mutex<AHashMap<String, InitCell<T>>>;
+const MODEL_CONTEXT_CAPACITY: usize = 4;
+const DOCUMENT_ORIENTATION_CACHE_CAPACITY: usize = 4;
+
+struct BoundedInitPoolState<T> {
+    entries: AHashMap<String, InitCell<T>>,
+    recency: VecDeque<String>,
+}
+
+struct BoundedInitPool<T> {
+    state: Mutex<BoundedInitPoolState<T>>,
+    capacity: usize,
+}
+
+impl<T> BoundedInitPool<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(BoundedInitPoolState {
+                entries: AHashMap::with_capacity(capacity),
+                recency: VecDeque::with_capacity(capacity),
+            }),
+            capacity,
+        }
+    }
+
+    fn cell(&self, key: &str) -> std::result::Result<Option<InitCell<T>>, String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        if let Some(cell) = state.entries.get(key).cloned() {
+            state.recency.retain(|cached_key| cached_key != key);
+            state.recency.push_back(key.to_string());
+            return Ok(Some(cell));
+        }
+
+        if state.entries.len() == self.capacity {
+            let evicted = state.recency.iter().find_map(|cached_key| {
+                state
+                    .entries
+                    .get(cached_key)
+                    .filter(|cell| Arc::strong_count(cell) == 1)
+                    .map(|_| cached_key.clone())
+            });
+            let Some(evicted) = evicted else {
+                return Ok(None);
+            };
+            state.recency.retain(|cached_key| cached_key != &evicted);
+            state.entries.remove(&evicted);
+        }
+
+        let cell = Arc::new(once_cell::sync::OnceCell::new());
+        state.entries.insert(key.to_string(), Arc::clone(&cell));
+        state.recency.push_back(key.to_string());
+        Ok(Some(cell))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> std::result::Result<usize, String> {
+        self.state
+            .lock()
+            .map(|state| state.entries.len())
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(feature = "paddle-ocr-ort")]
+static LIVE_MODEL_CONTEXTS: Mutex<Vec<std::sync::Weak<PaddleModelContext>>> = Mutex::new(Vec::new());
+
+/// Drop every pooled PaddleOCR engine so the next request rebuilds with the current
+/// session options. Returns the number of engines removed; a caller still holding an
+/// engine keeps it alive until it drops it.
+#[cfg(feature = "paddle-ocr-ort")]
+pub(crate) fn clear_paddle_engine_caches() -> usize {
+    let pid = crate::fork_safety::current_pid();
+    let mut live = LIVE_MODEL_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|weak| weak.strong_count() > 0);
+    live.iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|context| {
+            // An inherited context still owns the parent's ORT sessions; dropping them in a forked
+            // child can hang. The child abandons it on its next request, so leave it intact here.
+            if context.owner_pid != pid {
+                return 0;
+            }
+            let mut pool = context.engine_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = pool.len();
+            pool.clear();
+            removed
+        })
+        .sum()
+}
+
+struct PaddleModelContext {
+    owner_pid: u32,
+    cache_dir: PathBuf,
+    model_manager: ModelManager,
+    shared_paths: InitPool<SharedEngineModels>,
+    engine_pool: InitPool<Arc<PaddleOcrEngine>>,
+    doc_ori_detectors: BoundedInitPool<crate::doc_orientation::DocOrientationDetector>,
+}
+
+struct PaddleOcrExecution {
+    context: Arc<PaddleModelContext>,
+    config: Arc<PaddleOcrConfig>,
+    acceleration: Option<crate::core::config::acceleration::AccelerationConfig>,
+    /// Level a skewed raster before detection, see `crate::image::deskew`.
+    deskew: bool,
+}
+
+impl PaddleModelContext {
+    fn new(cache_dir: PathBuf) -> Self {
+        Self::new_for_pid(crate::fork_safety::current_pid(), cache_dir)
+    }
+
+    fn new_for_pid(owner_pid: u32, cache_dir: PathBuf) -> Self {
+        Self {
+            owner_pid,
+            model_manager: ModelManager::new(cache_dir.clone()),
+            cache_dir,
+            shared_paths: Mutex::new(AHashMap::new()),
+            engine_pool: Mutex::new(AHashMap::new()),
+            doc_ori_detectors: BoundedInitPool::new(DOCUMENT_ORIENTATION_CACHE_CAPACITY),
+        }
+    }
+}
+
+struct PaddleModelContextCache {
+    owner_pid: u32,
+    entries: AHashMap<PathBuf, Arc<PaddleModelContext>>,
+    recency: VecDeque<PathBuf>,
+}
+
+impl PaddleModelContextCache {
+    fn new() -> Self {
+        Self::new_for_pid(crate::fork_safety::current_pid())
+    }
+
+    fn new_for_pid(owner_pid: u32) -> Self {
+        Self {
+            owner_pid,
+            entries: AHashMap::with_capacity(MODEL_CONTEXT_CAPACITY),
+            recency: VecDeque::with_capacity(MODEL_CONTEXT_CAPACITY),
+        }
+    }
+
+    fn context(&mut self, cache_dir: &Path) -> Option<Arc<PaddleModelContext>> {
+        self.context_for_pid(crate::fork_safety::current_pid(), cache_dir)
+    }
+
+    fn context_for_pid(&mut self, pid: u32, cache_dir: &Path) -> Option<Arc<PaddleModelContext>> {
+        if self.owner_pid != pid {
+            // Contexts inherited from the parent hold its ORT sessions. Leak their Arcs rather than
+            // dropping them in the child, and start the child with an empty context cache.
+            let inherited = std::mem::take(&mut self.entries);
+            for (_, context) in inherited {
+                crate::fork_safety::drop_or_leak_for_pid(pid, context.owner_pid, context);
+            }
+            self.recency.clear();
+            self.owner_pid = pid;
+        }
+        if let Some(context) = self.entries.get(cache_dir).cloned() {
+            self.recency.retain(|path| path != cache_dir);
+            self.recency.push_back(cache_dir.to_path_buf());
+            return Some(context);
+        }
+
+        if self.entries.len() == MODEL_CONTEXT_CAPACITY {
+            let evicted = self.recency.iter().find_map(|path| {
+                self.entries
+                    .get(path)
+                    .filter(|context| Arc::strong_count(context) == 1)
+                    .map(|_| path.clone())
+            })?;
+            self.recency.retain(|path| path != &evicted);
+            self.entries.remove(&evicted);
+        }
+
+        let cache_dir = cache_dir.to_path_buf();
+        let context = Arc::new(PaddleModelContext::new_for_pid(pid, cache_dir.clone()));
+        #[cfg(feature = "paddle-ocr-ort")]
+        {
+            // Drop the references of evicted contexts before appending, so the registry is
+            // bounded by the live contexts rather than by every admission since startup.
+            let mut live = LIVE_MODEL_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|weak| weak.strong_count() > 0);
+            live.push(Arc::downgrade(&context));
+        }
+        self.entries.insert(cache_dir.clone(), Arc::clone(&context));
+        self.recency.push_back(cache_dir);
+        Some(context)
+    }
+}
 
 #[cfg(feature = "paddle-ocr-ort")]
 struct PaddleAccelerationGuard {
@@ -85,30 +358,228 @@ fn init_cell_for_key<T>(pool: &InitPool<T>, key: &str) -> std::result::Result<In
     Ok(cell)
 }
 
+async fn run_orientation_blocking<T, F>(operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| crate::XbergError::Plugin {
+            message: format!("PaddleOCR document orientation task panicked: {error}"),
+            plugin_name: "paddle-ocr".to_string(),
+        })?
+}
+
 fn engine_pool_key(
     version: &str,
     tier: &str,
     model_key: &str,
     accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
     backend: PaddleInferenceBackend,
+    options: &crate::ort_options::OrtSessionOptions,
 ) -> String {
+    let accel_key = acceleration_pool_key(accel);
+    // ~keep A build can compile both `paddle-ocr-ort` and `paddle-ocr-tract` together (native
+    // parity benchmarks); fold the resolved backend into the key so the pool never hands
+    // back an engine constructed on the other engine.
+    let (backend_key, options_suffix) = match backend {
+        PaddleInferenceBackend::Ort => ("ort", session_options_pool_suffix(options)),
+        PaddleInferenceBackend::Tract => ("tract", String::new()),
+    };
+    format!("{version}/{tier}/{model_key}/{accel_key}/{backend_key}{options_suffix}")
+}
+
+/// The pool key of the engine a read uses, from its [`engine_pool_key`] and its `use_angle_cls`.
+/// An engine built for a read without angle classification holds no classifier, so it never
+/// serves a read that runs one. Unchanged when off so existing keys are unchanged.
+fn classifier_pool_key(engine_key: String, angle_classifier: bool) -> String {
+    if angle_classifier {
+        engine_key + "/cls"
+    } else {
+        engine_key
+    }
+}
+
+/// The detection model every engine of a model version and tier loads, and the angle classifier
+/// when the reads of that pool entry run one. A read without angle classification never resolves
+/// the classifier, so it neither downloads nor hashes it.
+#[derive(Clone)]
+struct SharedEngineModels {
+    det_model: PathBuf,
+    cls_model: Option<PathBuf>,
+}
+
+/// The pool key of the shared models a read resolves: the classifier mode, then the model
+/// version and tier each prefixed by its length. No two distinct (mode, version, tier) triples
+/// share a key, whatever characters the version or tier hold.
+fn shared_models_key(config: &PaddleOcrConfig, angle_classifier: bool) -> String {
+    let mode = if angle_classifier { "cls" } else { "plain" };
+    let (version, tier) = (&config.model_version, &config.model_tier);
+    format!("{mode}:{}:{version}:{}:{tier}", version.len(), tier.len())
+}
+
+/// Resolves the shared models of one read, asking for the classifier only when it runs.
+fn resolve_shared_models(
+    angle_classifier: bool,
+    ensure_det_model: impl FnOnce() -> Result<PathBuf>,
+    ensure_cls_model: impl FnOnce() -> Result<PathBuf>,
+) -> Result<SharedEngineModels> {
+    Ok(SharedEngineModels {
+        det_model: ensure_det_model()?,
+        cls_model: if angle_classifier {
+            Some(ensure_cls_model()?)
+        } else {
+            None
+        },
+    })
+}
+
+/// The model files one engine loads. `cls_model` is `None` for an engine whose reads skip angle
+/// classification, which then loads no textline-orientation classifier.
+struct EngineModels<'a> {
+    det_model: &'a Path,
+    cls_model: Option<&'a Path>,
+    rec: &'a ResolvedRecModel,
+}
+
+/// Fails when a model file an engine just loaded is not the one whose checksum was verified.
+fn confirm_models_unchanged(loaded: &[VerifiedSnapshot]) -> Result<()> {
+    for model in loaded {
+        model.check_unchanged().map_err(|reason| crate::XbergError::Ocr {
+            message: format!(
+                "PaddleOCR model {} changed while it was loaded: {reason}",
+                model.path().display()
+            ),
+            source: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Passes an engine start's outcome through, forgetting the shared paths cached under
+/// `shared_key` when it failed. A start that fails after resolving them (a model changed while
+/// loading, a file missing from the cache, a snapshot that cannot be taken) would otherwise fail
+/// the same way on every retry; a fresh resolution re-hashes the files and downloads them again
+/// if they are bad.
+fn forget_shared_on_failure<T>(
+    outcome: Result<T>,
+    shared_paths: &InitPool<SharedEngineModels>,
+    shared_key: &str,
+) -> Result<T> {
+    if outcome.is_err() {
+        shared_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(shared_key);
+    }
+    outcome
+}
+
+/// A snapshot of a model file for the load check: the file's verification record, or a fresh
+/// hash against its pinned checksum when it has none.
+fn snapshot_verified_model(path: &Path) -> Result<VerifiedSnapshot> {
+    let expected = ModelManager::pinned_sha256(path).ok_or_else(|| crate::XbergError::Ocr {
+        message: format!("PaddleOCR model {} has no pinned checksum", path.display()),
+        source: None,
+    })?;
+    VerifiedSnapshot::take_verified(path, &expected, &path.display().to_string())
+        .map_err(|message| crate::XbergError::Ocr { message, source: None })
+}
+
+/// What a read finds in the engine pool.
+enum EngineAdmission {
+    /// A built classified engine that serves a read without angle classification.
+    Reuse(Arc<PaddleOcrEngine>),
+    /// The cell under the plan's own key, which the read builds into.
+    Build(InitCell<Arc<PaddleOcrEngine>>),
+}
+
+/// Admits a read to the pool in one step under its lock. A plain read finds a built classified
+/// sibling and reuses it, and never inserts a plain cell beside one, so no classified build can
+/// finish between the check and the insertion and leave two engines.
+fn admit_engine(
+    pool: &InitPool<Arc<PaddleOcrEngine>>,
+    plan: &EnginePlan,
+) -> std::result::Result<EngineAdmission, String> {
+    let mut pool = pool.lock().map_err(|error| error.to_string())?;
+    if !plan.angle_classifier
+        && let Some(engine) = pool.get(&plan.classified_key).and_then(|cell| cell.get())
+    {
+        return Ok(EngineAdmission::Reuse(Arc::clone(engine)));
+    }
+    let cell = pool
+        .entry(plan.pool_key.clone())
+        .or_insert_with(|| Arc::new(once_cell::sync::OnceCell::new()));
+    Ok(EngineAdmission::Build(Arc::clone(cell)))
+}
+
+/// Drops the plain sibling of a built classified engine from the pool: a plain read is served by
+/// the classified engine, so the sibling would only keep a second set of detector and recognition
+/// sessions alive. Run after a build of either kind, it covers both orders of completion; reads
+/// still holding the plain engine keep their `Arc`.
+fn drop_plain_sibling(pool: &InitPool<Arc<PaddleOcrEngine>>, plan: &EnginePlan) {
+    let mut pool = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let classified_built = if plan.angle_classifier {
+        true
+    } else {
+        pool.get(&plan.classified_key).is_some_and(|cell| cell.get().is_some())
+    };
+    if classified_built {
+        pool.remove(&plan.plain_key);
+    }
+}
+
+/// The engine already built under `key`, if any.
+#[cfg(test)]
+fn built_engine(pool: &InitPool<Arc<PaddleOcrEngine>>, key: &str) -> Option<Arc<PaddleOcrEngine>> {
+    let pool = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pool.get(key)?.get().cloned()
+}
+
+/// The engine a read uses: its pool key and the models it loads, both decided by the read's
+/// `use_angle_cls`, so the classifier is loaded exactly for the engines whose key says so.
+struct EnginePlan {
+    pool_key: String,
+    /// The pool key of the classifier-carrying sibling of this engine. Such an engine can serve a
+    /// read without angle classification, which never consults its classifier.
+    classified_key: String,
+    /// The pool key of the sibling built without the classifier, which a classified engine
+    /// replaces.
+    plain_key: String,
+    angle_classifier: bool,
+}
+
+impl EnginePlan {
+    fn new(config: &PaddleOcrConfig, engine_key: String) -> Self {
+        let angle_classifier = config.use_angle_cls;
+        Self {
+            classified_key: classifier_pool_key(engine_key.clone(), true),
+            plain_key: engine_key.clone(),
+            pool_key: classifier_pool_key(engine_key, angle_classifier),
+            angle_classifier,
+        }
+    }
+
+    fn models<'a>(&self, shared: &'a SharedEngineModels, rec: &'a ResolvedRecModel) -> EngineModels<'a> {
+        EngineModels {
+            det_model: &shared.det_model,
+            cls_model: shared.cls_model.as_deref().filter(|_| self.angle_classifier),
+            rec,
+        }
+    }
+}
+
+fn acceleration_pool_key(accel: Option<&crate::core::config::acceleration::AccelerationConfig>) -> String {
     use crate::core::config::acceleration::ExecutionProviderType;
 
-    let accel_key = match accel.map(|config| (&config.provider, config.device_id)) {
+    match accel.map(|config| (&config.provider, config.device_id)) {
         Some((ExecutionProviderType::Cuda, device_id)) => format!("cuda:{device_id}"),
         Some((ExecutionProviderType::TensorRt, device_id)) => format!("tensorrt:{device_id}"),
         Some((ExecutionProviderType::CoreMl, _)) => "coreml".to_string(),
         Some((ExecutionProviderType::Auto, _)) => "auto".to_string(),
         Some((ExecutionProviderType::Cpu, _)) | None => "cpu".to_string(),
-    };
-    // A build can compile both `paddle-ocr-ort` and `paddle-ocr-tract` together (native
-    // parity benchmarks); fold the resolved backend into the key so the pool never hands
-    // back an engine constructed on the other engine.
-    let backend_key = match backend {
-        PaddleInferenceBackend::Ort => "ort",
-        PaddleInferenceBackend::Tract => "tract",
-    };
-    format!("{version}/{tier}/{model_key}/{accel_key}/{backend_key}")
+    }
 }
 
 /// Intra-op thread count for PaddleOCR's shared inference session.
@@ -126,7 +597,7 @@ fn engine_pool_key(
 ///
 /// The `tract` backend takes the same `num_thread` parameter but ignores it (`TractBackend::load`).
 fn paddle_inference_thread_count() -> usize {
-    paddle_session_thread_budget(crate::core::config::concurrency::resolve_thread_budget(None))
+    paddle_session_thread_budget(crate::core::config::concurrency::active_thread_budget())
 }
 
 /// Pure core of [`paddle_inference_thread_count`], split out so the policy is testable
@@ -138,6 +609,45 @@ fn paddle_session_thread_budget(total_budget: usize) -> usize {
 use crate::ocr_metadata_keys::OCR_ORIENTATION_CONFIDENCE_METADATA_KEY as ORIENTATION_CONFIDENCE_METADATA_KEY;
 const VERTICAL_TEXT_MIN_ASPECT_RATIO: f32 = 1.5;
 const VERTICAL_COLUMN_MIN_OVERLAP_RATIO: f32 = 0.5;
+/// A box belongs to the same visual line when its vertical center is within half a line
+/// height of the other box's center. Mirrors the same-line rule in `sceptre_ocr::blocks`.
+const SAME_LINE_YCENTER_RATIO: f64 = 0.5;
+
+#[derive(Clone, Copy, Default)]
+struct VisualBounds {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl VisualBounds {
+    fn height(&self) -> f64 {
+        self.bottom - self.top
+    }
+
+    fn width(&self) -> f64 {
+        self.right - self.left
+    }
+
+    fn center_y(&self) -> f64 {
+        (self.top + self.bottom) / 2.0
+    }
+
+    fn is_vertical(&self) -> bool {
+        self.height() > 0.0 && self.height() >= self.width() * f64::from(VERTICAL_TEXT_MIN_ASPECT_RATIO)
+    }
+
+    fn same_line(&self, other: &Self) -> bool {
+        let self_height = self.height();
+        let other_height = other.height();
+        if self_height <= 0.0 || other_height <= 0.0 {
+            return false;
+        }
+        let tolerance = self_height.min(other_height) * SAME_LINE_YCENTER_RATIO;
+        (self.center_y() - other.center_y()).abs() <= tolerance
+    }
+}
 
 /// Pixel tolerance for grouping word left-edges into the same table column
 /// (see [`crate::table_core::detect_columns`]), used by the table-detection loop in
@@ -153,12 +663,83 @@ const VERTICAL_COLUMN_MIN_OVERLAP_RATIO: f32 = 0.5;
 /// what tells the resulting grid apart from a fabricated one.
 const TABLE_COLUMN_ALIGNMENT_THRESHOLD_PX: u32 = 20;
 
+/// The page a worker recognizes: pixels already decoded for orientation detection, or the encoded
+/// source still to decode.
+enum PageInput {
+    Decoded(image::RgbImage),
+    Encoded(Vec<u8>),
+}
+
 #[derive(Debug)]
 struct RotationOutcome {
-    rotated_bytes: Option<Vec<u8>>,
+    rotated: bool,
     processed_width: u32,
     processed_height: u32,
     orientation: Option<crate::doc_orientation::OrientationResult>,
+}
+
+#[derive(Clone, Copy)]
+struct RuledRepairs {
+    punctuation: bool,
+    split_rows: bool,
+    fused_words: bool,
+}
+
+impl RuledRepairs {
+    fn for_request(image_bytes: &[u8], config: &OcrConfig, effective_config: &PaddleOcrConfig, language: &str) -> Self {
+        let ruled_table = effective_config.enable_table_detection
+            && matches!(
+                PaddleOcrBackend::effective_backend(effective_config),
+                Ok(PaddleInferenceBackend::Ort)
+            )
+            && !effective_config.use_angle_cls
+            && effective_config.model_version == "pp-ocrv6"
+            && effective_config.model_tier == "small"
+            && language == "en"
+            && config.auto_rotate != Some(true)
+            && image_bytes.starts_with(&[0xff, 0xd8, 0xff]);
+        let ruled_option = |key| {
+            ruled_table
+                && config
+                    .backend_options
+                    .as_ref()
+                    .and_then(|options| options.get(key))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+        };
+        Self {
+            punctuation: ruled_option("paddle_ruled_punctuation"),
+            split_rows: ruled_option("paddle_ruled_row_recovery"),
+            fused_words: ruled_option("paddle_ruled_word_recovery"),
+        }
+    }
+}
+
+struct PaddleRasterOcr {
+    blocks: Vec<xberg_paddle_ocr::DetailedTextBlock>,
+    width: u32,
+    height: u32,
+    repair: PaddleRuledRepair,
+}
+
+#[derive(Default)]
+struct PaddleRuledRepair {
+    blocks: Option<Vec<xberg_paddle_ocr::DetailedTextBlock>>,
+    rows: Option<ruled_punctuation::split_rows::RowRecovery>,
+}
+
+impl PaddleRasterOcr {
+    fn adopt_ruled_repair(
+        self,
+    ) -> (
+        Vec<xberg_paddle_ocr::DetailedTextBlock>,
+        Option<ruled_punctuation::split_rows::RowRecovery>,
+    ) {
+        if crate::core::extractor::cacheability::ocr_stop_requested() {
+            return (self.blocks, None);
+        }
+        (self.repair.blocks.unwrap_or(self.blocks), self.repair.rows)
+    }
 }
 
 struct PaddlePageOcr {
@@ -167,12 +748,13 @@ struct PaddlePageOcr {
     word_elements: Vec<OcrElement>,
     processed_width: u32,
     processed_height: u32,
+    row_recovery: Option<ruled_punctuation::split_rows::RowRecovery>,
 }
 
 impl RotationOutcome {
     fn unrotated(width: u32, height: u32) -> Self {
         Self {
-            rotated_bytes: None,
+            rotated: false,
             processed_width: width,
             processed_height: height,
             orientation: None,
@@ -180,52 +762,37 @@ impl RotationOutcome {
     }
 
     fn auto_rotated(&self) -> bool {
-        self.rotated_bytes.is_some()
+        self.rotated
     }
 }
 
+/// Corrects `image` for the detected orientation and returns it with the outcome, so the caller
+/// recognizes the pixels it already holds instead of encoding and decoding them again.
 fn rotate_for_detected_orientation(
-    image: &image::RgbImage,
+    image: image::RgbImage,
     orientation: crate::doc_orientation::OrientationResult,
-) -> Result<RotationOutcome> {
-    if orientation.degrees == 0 || orientation.confidence < crate::doc_orientation::MIN_CONFIDENCE {
-        return Ok(RotationOutcome {
-            rotated_bytes: None,
-            processed_width: image.width(),
-            processed_height: image.height(),
-            orientation: Some(orientation),
-        });
-    }
-
-    let rotated = match orientation.degrees {
-        90 => image::imageops::rotate270(image),
-        180 => image::imageops::rotate180(image),
-        270 => image::imageops::rotate90(image),
-        _ => {
-            return Ok(RotationOutcome {
-                rotated_bytes: None,
-                processed_width: image.width(),
-                processed_height: image.height(),
-                orientation: Some(orientation),
-            });
+) -> (RotationOutcome, image::RgbImage) {
+    let rotated = if orientation.confidence < crate::doc_orientation::MIN_CONFIDENCE {
+        None
+    } else {
+        match orientation.degrees {
+            90 => Some(image::imageops::rotate270(&image)),
+            180 => Some(image::imageops::rotate180(&image)),
+            270 => Some(image::imageops::rotate90(&image)),
+            _ => None,
         }
     };
-    let processed_width = rotated.width();
-    let processed_height = rotated.height();
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    rotated
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .map_err(|error| crate::XbergError::Ocr {
-            message: format!("Failed to encode rotated PaddleOCR image: {error}"),
-            source: None,
-        })?;
-
-    Ok(RotationOutcome {
-        rotated_bytes: Some(encoded.into_inner()),
-        processed_width,
-        processed_height,
-        orientation: Some(orientation),
-    })
+    let rotated_page = rotated.is_some();
+    let page = rotated.unwrap_or(image);
+    (
+        RotationOutcome {
+            rotated: rotated_page,
+            processed_width: page.width(),
+            processed_height: page.height(),
+            orientation: Some(orientation),
+        },
+        page,
+    )
 }
 
 fn image_metadata(outcome: &RotationOutcome) -> AHashMap<Cow<'static, str>, serde_json::Value> {
@@ -271,19 +838,7 @@ fn image_metadata(outcome: &RotationOutcome) -> AHashMap<Cow<'static, str>, serd
 #[cfg_attr(alef, alef(skip))]
 pub struct PaddleOcrBackend {
     config: Arc<PaddleOcrConfig>,
-    model_manager: ModelManager,
-    /// Detection + classification model paths, lazily initialized and keyed by
-    /// `"{model_version}/{model_tier}"` so a per-request `paddle_ocr_config`
-    /// override loads the detection model matching its recognition model instead
-    /// of the backend-default version/tier (issue #1279).
-    shared_paths: Arc<InitPool<SharedModelPaths>>,
-    /// Per-model OCR engines, lazily initialized. Keyed by "{version}/{tier}/{model_key}/{accel}".
-    /// Multiple script families may share the same engine (e.g. chinese+japanese use unified_server).
-    /// The per-key cell ensures concurrent cold requests initialize each engine only once. ~keep
-    /// Paddle inference methods take `&self`, enabling lock-free concurrent page OCR.
-    engine_pool: Arc<InitPool<Arc<PaddleOcrEngine>>>,
-    /// Document orientation detector, lazily initialized.
-    doc_ori_detector: once_cell::sync::OnceCell<crate::doc_orientation::DocOrientationDetector>,
+    model_contexts: Mutex<PaddleModelContextCache>,
     /// Hardware acceleration configuration for ORT sessions (set at construction).
     /// Per-request acceleration from `OcrConfig.acceleration` takes precedence.
     acceleration: Option<crate::core::config::acceleration::AccelerationConfig>,
@@ -350,6 +905,18 @@ impl DropScoreDiscardStats {
     }
 }
 
+/// Content hash that identifies a page in the `xberg::paddle::confidence` debug event.
+///
+/// Hashing the whole raster is only worth it when that event is emitted, so it is skipped
+/// (empty id) when the target's debug level is off.
+fn confidence_page_hash(raw: &[u8]) -> String {
+    if tracing::enabled!(target: "xberg::paddle::confidence", tracing::Level::DEBUG) {
+        blake3::hash(raw).to_hex()[..16].to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// The exact `drop_score` filter predicate from `PaddleOcrBackend::perform_ocr`, factored out
 /// so the boundary case (`text_score == drop_score`) is unit-testable without exercising the
 /// full detection pipeline. `perform_ocr`'s filter calls this and only this to decide
@@ -413,6 +980,7 @@ struct BuiltOcrTables {
     table_count: u32,
     table_rows: Option<u32>,
     table_cols: Option<u32>,
+    rejected_candidates: u32,
 }
 
 impl PaddleOcrBackend {
@@ -423,14 +991,25 @@ impl PaddleOcrBackend {
 
     /// Create a new PaddleOCR backend with custom configuration.
     pub fn with_config(config: PaddleOcrConfig) -> Result<Self> {
-        let cache_dir = config.resolve_cache_dir();
+        config.checked_cache_dir()?;
         Ok(Self {
             config: Arc::new(config),
-            model_manager: ModelManager::new(cache_dir),
-            shared_paths: Arc::new(Mutex::new(AHashMap::new())),
-            engine_pool: Arc::new(Mutex::new(AHashMap::new())),
-            doc_ori_detector: once_cell::sync::OnceCell::new(),
+            model_contexts: Mutex::new(PaddleModelContextCache::new()),
             acceleration: None,
+        })
+    }
+
+    fn model_context(&self, cache_dir: &Path) -> Result<Arc<PaddleModelContext>> {
+        let mut contexts = self.model_contexts.lock().map_err(|error| crate::XbergError::Plugin {
+            message: format!("Failed to acquire PaddleOCR model context cache: {error}"),
+            plugin_name: "paddle-ocr".to_string(),
+        })?;
+        contexts.context(cache_dir).ok_or_else(|| crate::XbergError::Ocr {
+            message: format!(
+                "PaddleOCR model context capacity ({MODEL_CONTEXT_CAPACITY} active cache roots) is exhausted; \
+                 retry after an active OCR request completes"
+            ),
+            source: None,
         })
     }
 
@@ -454,24 +1033,31 @@ impl PaddleOcrBackend {
         request_accel.cloned().or_else(|| self.acceleration.clone())
     }
 
-    /// Get or initialize shared model paths (det + cls) for the given config's
-    /// version and tier.
+    /// Get or initialize the shared model paths for the given config's version and tier: the
+    /// detector, and the angle classifier only when the read runs it.
     ///
-    /// Keyed by `"{model_version}/{model_tier}"` so a per-request override
-    /// (`OcrConfig.paddle_ocr_config`) resolves a detection model matching its
-    /// recognition model rather than the backend default (issue #1279).
+    /// Keyed by [`shared_models_key`] (version, tier and whether the read runs the classifier) so a
+    /// per-request override (`OcrConfig.paddle_ocr_settings`) resolves a detection model
+    /// matching its recognition model rather than the backend default (issue #1279).
     fn get_or_init_shared_paths(
         model_manager: &ModelManager,
-        shared_paths: &InitPool<SharedModelPaths>,
+        shared_paths: &InitPool<SharedEngineModels>,
         config: &PaddleOcrConfig,
-    ) -> Result<SharedModelPaths> {
-        let key = format!("{}/{}", config.model_version, config.model_tier);
+        angle_classifier: bool,
+    ) -> Result<SharedEngineModels> {
+        let key = shared_models_key(config, angle_classifier);
         let init_cell = init_cell_for_key(shared_paths, &key).map_err(|error| crate::XbergError::Plugin {
             message: format!("Failed to acquire shared paths lock: {error}"),
             plugin_name: "paddle-ocr".to_string(),
         })?;
         init_cell
-            .get_or_try_init(|| model_manager.ensure_shared_models_versioned(&config.model_version, &config.model_tier))
+            .get_or_try_init(|| {
+                resolve_shared_models(
+                    angle_classifier,
+                    || model_manager.ensure_det_model_versioned(&config.model_version, &config.model_tier),
+                    || model_manager.ensure_v2_cls_model(),
+                )
+            })
             .cloned()
     }
 
@@ -482,24 +1068,23 @@ impl PaddleOcrBackend {
     /// - Multiple families sharing the same unified model reuse one engine
     /// - Different tiers get different engines (different det model)
     /// - Different acceleration configs get separate engines (CPU vs CUDA)
+    /// - Reads with and without angle classification get separate engines (only the former
+    ///   loads the textline-orientation classifier)
     async fn get_or_init_engine_for_family(
-        &self,
+        context: Arc<PaddleModelContext>,
         family: &str,
         config: Arc<PaddleOcrConfig>,
         accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
     ) -> Result<Arc<PaddleOcrEngine>> {
-        let model_manager = self.model_manager.clone();
-        let shared_paths = Arc::clone(&self.shared_paths);
-        let engine_pool = Arc::clone(&self.engine_pool);
         let family = family.to_string();
         let accel = accel.cloned();
 
         // Model I/O, same-key waits, and ORT session construction must stay off async workers. ~keep
         tokio::task::spawn_blocking(move || {
             Self::get_or_init_engine_for_family_blocking(
-                &model_manager,
-                &shared_paths,
-                &engine_pool,
+                &context.model_manager,
+                &context.shared_paths,
+                &context.engine_pool,
                 &family,
                 &config,
                 accel.as_ref(),
@@ -514,7 +1099,7 @@ impl PaddleOcrBackend {
 
     fn get_or_init_engine_for_family_blocking(
         model_manager: &ModelManager,
-        shared_paths: &InitPool<SharedModelPaths>,
+        shared_paths: &InitPool<SharedEngineModels>,
         engine_pool: &InitPool<Arc<PaddleOcrEngine>>,
         family: &str,
         config: &PaddleOcrConfig,
@@ -524,16 +1109,42 @@ impl PaddleOcrBackend {
         let version = &config.model_version;
         let backend = Self::effective_backend(config)?;
         let resolved = model_manager.resolve_rec_model_versioned(version, family, tier)?;
-        let pool_key = engine_pool_key(version, tier, &resolved.model_key, accel, backend);
+        let options = crate::ort_options::ort_session_options();
+        let plan = EnginePlan::new(
+            config,
+            engine_pool_key(version, tier, &resolved.model_key, accel, backend, &options),
+        );
 
-        let init_cell = init_cell_for_key(engine_pool, &pool_key).map_err(|error| crate::XbergError::Plugin {
+        // A read without angle classification is served by the classified engine of its family, version,
+        // tier and accelerator when one exists, rather than building a second set of detector and
+        // recognition sessions.
+        let init_cell = match admit_engine(engine_pool, &plan).map_err(|error| crate::XbergError::Plugin {
             message: format!("Failed to acquire engine pool lock: {error}"),
             plugin_name: "paddle-ocr".to_string(),
-        })?;
+        })? {
+            EngineAdmission::Reuse(engine) => return Ok(engine),
+            EngineAdmission::Build(cell) => cell,
+        };
+        let mut built_here = false;
         let engine = init_cell.get_or_try_init(|| -> Result<Arc<PaddleOcrEngine>> {
-            let shared = Self::get_or_init_shared_paths(model_manager, shared_paths, config)?;
-            Self::initialize_engine(family, tier, &resolved, &shared, accel.cloned(), backend)
+            built_here = true;
+            let start = || -> Result<Arc<PaddleOcrEngine>> {
+                let shared =
+                    Self::get_or_init_shared_paths(model_manager, shared_paths, config, plan.angle_classifier)?;
+                #[cfg(feature = "paddle-ocr-ort")]
+                let _options_guard = PaddleOptionsGuard::set(options);
+                let (engine, loaded) =
+                    Self::initialize_engine(family, tier, plan.models(&shared, &resolved), accel.cloned(), backend)?;
+                // The engines open the model files by path, after the checksum was verified.
+                confirm_models_unchanged(&loaded)?;
+                tracing::info!(family, model_key = %resolved.model_key, "PaddleOCR engine initialized successfully");
+                Ok(engine)
+            };
+            forget_shared_on_failure(start(), shared_paths, &shared_models_key(config, plan.angle_classifier))
         })?;
+        if built_here {
+            drop_plain_sibling(engine_pool, &plan);
+        }
 
         Ok(Arc::clone(engine))
     }
@@ -580,33 +1191,40 @@ impl PaddleOcrBackend {
     fn initialize_engine(
         family: &str,
         tier: &str,
-        resolved: &ResolvedRecModel,
-        shared: &SharedModelPaths,
+        models: EngineModels<'_>,
         accel: Option<crate::core::config::acceleration::AccelerationConfig>,
         backend: PaddleInferenceBackend,
-    ) -> Result<Arc<PaddleOcrEngine>> {
-        tracing::info!(family, model_key = %resolved.model_key, tier, ?backend, "Initializing PaddleOCR engine");
+    ) -> Result<(Arc<PaddleOcrEngine>, Vec<VerifiedSnapshot>)> {
+        let resolved = models.rec;
+        tracing::info!(
+            family,
+            model_key = %resolved.model_key,
+            tier,
+            ?backend,
+            angle_classifier = models.cls_model.is_some(),
+            "Initializing PaddleOCR engine"
+        );
 
         let mut ocr_engine = PaddleOcrEngine::new();
-        let det_model_path = Self::find_onnx_model(&shared.det_model)?;
-        let cls_model_path = Self::find_onnx_model(&shared.cls_model)?;
-        let rec_model_path = Self::find_onnx_model(&resolved.model_dir)?;
-        let det_model_path = det_model_path.to_str().ok_or_else(|| crate::XbergError::Ocr {
-            message: "Invalid detection model path".to_string(),
-            source: None,
-        })?;
-        let cls_model_path = cls_model_path.to_str().ok_or_else(|| crate::XbergError::Ocr {
-            message: "Invalid classification model path".to_string(),
-            source: None,
-        })?;
-        let rec_model_path = rec_model_path.to_str().ok_or_else(|| crate::XbergError::Ocr {
-            message: "Invalid recognition model path".to_string(),
-            source: None,
-        })?;
-        let dict_path = resolved.dict_file.to_str().ok_or_else(|| crate::XbergError::Ocr {
-            message: "Invalid dictionary file path".to_string(),
-            source: None,
-        })?;
+        // Each model is loaded, and checked afterwards, by the path its snapshot resolved to, so a
+        // symlink swapped in the Hub snapshot between the two cannot change which file is read.
+        let det = snapshot_verified_model(&Self::find_onnx_model(models.det_model)?)?;
+        let cls = models
+            .cls_model
+            .map(|path| snapshot_verified_model(&Self::find_onnx_model(path)?))
+            .transpose()?;
+        let rec = snapshot_verified_model(&Self::find_onnx_model(&resolved.model_dir)?)?;
+        let dict = snapshot_verified_model(&resolved.dict_file)?;
+        fn utf8<'a>(snapshot: &'a VerifiedSnapshot, what: &str) -> Result<&'a str> {
+            snapshot.path().to_str().ok_or_else(|| crate::XbergError::Ocr {
+                message: format!("Invalid {what} path"),
+                source: None,
+            })
+        }
+        let det_model_path = utf8(&det, "detection model")?;
+        let cls_model_path = cls.as_ref().map(|cls| utf8(cls, "classification model")).transpose()?;
+        let rec_model_path = utf8(&rec, "recognition model")?;
+        let dict_path = utf8(&dict, "dictionary file")?;
 
         match backend {
             #[cfg(feature = "paddle-ocr-ort")]
@@ -656,8 +1274,8 @@ impl PaddleOcrBackend {
             }
         }
 
-        tracing::info!(family, model_key = %resolved.model_key, "PaddleOCR engine initialized successfully");
-        Ok(Arc::new(ocr_engine))
+        let loading = [Some(det), cls, Some(rec), Some(dict)].into_iter().flatten().collect();
+        Ok((Arc::new(ocr_engine), loading))
     }
 
     /// Load models onto the native ONNX Runtime backend, applying the acceleration/EP
@@ -666,25 +1284,30 @@ impl PaddleOcrBackend {
     fn init_engine_ort(
         ocr_engine: &mut PaddleOcrEngine,
         det_model_path: &str,
-        cls_model_path: &str,
+        cls_model_path: Option<&str>,
         rec_model_path: &str,
         dict_path: &str,
         accel: Option<crate::core::config::acceleration::AccelerationConfig>,
     ) -> std::result::Result<(), xberg_paddle_ocr::OcrError> {
         let _acceleration_guard = PaddleAccelerationGuard::set(accel);
         crate::ort_discovery::ensure_ort_available();
+        // An unloaded runtime must not become an `ort::Error`: building one makes ort retry
+        // its own library search. ~keep
+        crate::ort_discovery::ort_environment().map_err(|error| match error {
+            crate::ort_discovery::OrtSessionError::Ort(error) => xberg_paddle_ocr::OcrError::Ort(error),
+            #[cfg(ort_dynamic_discovery)]
+            crate::ort_discovery::OrtSessionError::Runtime(runtime) => xberg_paddle_ocr::OcrError::Inference {
+                message: runtime.to_string(),
+                source: Some(Box::new(runtime)),
+            },
+        })?;
 
-        let builder_fn: Option<
-            fn(
-                ort::session::builder::SessionBuilder,
-            ) -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error>,
-        > = if PADDLE_TL_ACCEL.with(|cell| cell.borrow().is_some()) {
-            Some(paddle_accel_builder_fn)
-        } else {
-            None
-        };
+        let builder_fn = paddle_builder_hook(
+            PADDLE_TL_ACCEL.with(|cell| cell.borrow().is_some()),
+            &PADDLE_TL_OPTIONS.with(|cell| cell.borrow().clone()),
+        );
 
-        ocr_engine.init_models_with_dict_custom(
+        ocr_engine.init_models_with_optional_classifier_custom(
             det_model_path,
             cls_model_path,
             rec_model_path,
@@ -711,7 +1334,7 @@ impl PaddleOcrBackend {
     fn init_engine_tract(
         ocr_engine: &mut PaddleOcrEngine,
         det_model_path: &str,
-        cls_model_path: &str,
+        cls_model_path: Option<&str>,
         rec_model_path: &str,
         dict_path: &str,
         accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
@@ -727,7 +1350,7 @@ impl PaddleOcrBackend {
         // `paddle-ocr-ort` is also compiled in. In a dual-engine build (native cross-engine
         // parity) the default would hand this function an `ort` engine, so a caller asking for
         // tract would silently get ORT.
-        ocr_engine.init_models_with_dict_on(
+        ocr_engine.init_models_with_optional_classifier_on(
             xberg_paddle_ocr::InferenceBackend::Tract,
             det_model_path,
             cls_model_path,
@@ -778,72 +1401,100 @@ impl PaddleOcrBackend {
 
     /// Detect document orientation and rotate if needed.
     ///
-    fn detect_and_rotate(&self, image: &image::RgbImage) -> Result<RotationOutcome> {
-        let detector = self.doc_ori_detector.get_or_try_init(|| {
-            let cache_dir = self.config.resolve_cache_dir();
-            Ok::<_, crate::XbergError>(crate::doc_orientation::DocOrientationDetector::with_acceleration(
-                cache_dir,
-                self.acceleration.clone(),
-            ))
-        })?;
+    async fn detect_and_rotate(
+        image: image::RgbImage,
+        context: Arc<PaddleModelContext>,
+        acceleration: Option<crate::core::config::acceleration::AccelerationConfig>,
+    ) -> Result<(RotationOutcome, image::RgbImage)> {
+        run_orientation_blocking(move || {
+            let detector_cell = context
+                .doc_ori_detectors
+                .cell(&acceleration_pool_key(acceleration.as_ref()))
+                .map_err(|error| crate::XbergError::Plugin {
+                    message: format!("Failed to acquire PaddleOCR orientation detector cache: {error}"),
+                    plugin_name: "paddle-ocr".to_string(),
+                })?
+                .ok_or_else(|| crate::XbergError::Ocr {
+                    message: format!(
+                        "PaddleOCR document orientation cache capacity ({DOCUMENT_ORIENTATION_CACHE_CAPACITY} active \
+                         acceleration configurations) is exhausted; retry after an active request completes"
+                    ),
+                    source: None,
+                })?;
+            let detector = detector_cell.get_or_try_init(|| {
+                Ok::<_, crate::XbergError>(crate::doc_orientation::DocOrientationDetector::with_acceleration(
+                    context.cache_dir.clone(),
+                    acceleration,
+                ))
+            })?;
 
-        let orientation = detector.detect(image)?;
-        tracing::debug!(
-            degrees = orientation.degrees,
-            confidence = orientation.confidence,
-            "Document orientation detected for PaddleOCR"
-        );
-        rotate_for_detected_orientation(image, orientation)
+            let orientation = detector.detect(&image)?;
+            tracing::debug!(
+                degrees = orientation.degrees,
+                confidence = orientation.confidence,
+                "Document orientation detected for PaddleOCR"
+            );
+            Ok(rotate_for_detected_orientation(image, orientation))
+        })
+        .await
     }
 
     /// Perform OCR on image bytes using the appropriate script family engine.
     async fn do_ocr(
-        &self,
-        image_bytes: &[u8],
+        page: PageInput,
         language: &str,
-        effective_config: Arc<PaddleOcrConfig>,
-        accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
-        page_rotation_degrees: u32,
+        execution: PaddleOcrExecution,
         security_limits: &crate::extractors::security::SecurityLimits,
+        ruled_repairs: RuledRepairs,
     ) -> Result<PaddlePageOcr> {
+        let PaddleOcrExecution {
+            context,
+            config,
+            acceleration,
+            deskew,
+        } = execution;
         let family = language_to_script_family(language);
-        let engine = self
-            .get_or_init_engine_for_family(family, Arc::clone(&effective_config), accel)
-            .await?;
+        let engine =
+            Self::get_or_init_engine_for_family(context, family, Arc::clone(&config), acceleration.as_ref()).await?;
 
-        let image_bytes_owned = image_bytes.to_vec();
-        let config = effective_config;
         let security_limits = security_limits.clone();
 
-        let (mut text_blocks, processed_width, processed_height) = tokio::task::spawn_blocking(move || {
+        let worker = crate::core::extractor::cacheability::blocking(move || {
             catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Self::perform_ocr(&image_bytes_owned, &engine, &config, &security_limits)
+                Self::perform_ocr(page, &engine, &config, &security_limits, deskew, ruled_repairs)
             }))
             .map_err(|_| crate::XbergError::Plugin {
                 message: "PaddleOCR inference panicked (ONNX Runtime error)".to_string(),
                 plugin_name: "paddle-ocr".to_string(),
             })?
-        })
-        .await
-        .map_err(|e| crate::XbergError::Plugin {
-            message: format!("PaddleOCR task panicked: {}", e),
-            plugin_name: "paddle-ocr".to_string(),
-        })??;
+        });
+        let raster = tokio::task::spawn_blocking(worker)
+            .await
+            .map_err(|e| crate::XbergError::Plugin {
+                message: format!("PaddleOCR task panicked: {}", e),
+                plugin_name: "paddle-ocr".to_string(),
+            })??;
 
-        Self::reorder_blocks_for_page_rotation(
-            &mut text_blocks,
-            page_rotation_degrees,
-            processed_width,
-            processed_height,
-        );
+        let (processed_width, processed_height) = (raster.width, raster.height);
+        let (mut text_blocks, row_recovery) = raster.adopt_ruled_repair();
+
         let vertical_cjk = Self::sort_vertical_cjk_blocks(&mut text_blocks, language);
 
-        let mut line_elements = Vec::with_capacity(text_blocks.len());
+        let line_groups = Self::line_groups(&text_blocks, vertical_cjk);
+        let mut line_elements = Vec::with_capacity(line_groups.len());
         let mut word_elements = Vec::new();
-        for block in &text_blocks {
-            if let Some(group) = detailed_text_block_to_elements(block, 1)? {
-                line_elements.push(group.line);
-                word_elements.extend(group.words);
+        for group in line_groups {
+            let mut lines = Vec::with_capacity(group.len());
+            for index in group {
+                if let Some(block) = text_blocks.get(index)
+                    && let Some(converted) = detailed_text_block_to_elements(block, 1)?
+                {
+                    lines.push(converted.line);
+                    word_elements.extend(converted.words);
+                }
+            }
+            if let Some(line) = Self::merge_line_elements(lines) {
+                line_elements.push(line);
             }
         }
 
@@ -855,6 +1506,7 @@ impl PaddleOcrBackend {
             word_elements,
             processed_width,
             processed_height,
+            row_recovery,
         })
     }
 
@@ -904,13 +1556,226 @@ impl PaddleOcrBackend {
     }
 
     fn assemble_block_text(blocks: &[xberg_paddle_ocr::DetailedTextBlock], compact_vertical: bool) -> String {
-        // Detector blocks are visual lines, not paragraphs; Markdown keeps single newlines inside a paragraph. ~keep
-        blocks
-            .iter()
-            .map(|block| block.block.text.as_str())
-            .filter(|text| !text.is_empty())
+        if compact_vertical {
+            return blocks
+                .iter()
+                .map(|block| block.block.text.as_str())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("");
+        }
+        // Detector boxes are fragments, not one-per-line: cells of a table row share a baseline
+        // and must be joined left-to-right into one line. Markdown keeps single newlines inside
+        // a paragraph. ~keep
+        Self::line_groups(blocks, false)
+            .into_iter()
+            .filter_map(|group| {
+                let line = group
+                    .into_iter()
+                    .filter_map(|index| blocks.get(index))
+                    .map(|block| block.block.text.trim())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (!line.is_empty()).then_some(line)
+            })
             .collect::<Vec<_>>()
-            .join(if compact_vertical { "" } else { "\n" })
+            .join("\n")
+    }
+
+    /// Group detector boxes that share a visual line, ordering each horizontal line left to
+    /// right. Vertical CJK columns keep their detector order and are never fused horizontally.
+    fn line_groups(blocks: &[xberg_paddle_ocr::DetailedTextBlock], compact_vertical: bool) -> Vec<Vec<usize>> {
+        let bounds = blocks
+            .iter()
+            .map(|block| Self::visual_bounds(block).unwrap_or_default())
+            .collect::<Vec<_>>();
+        let has_bounds = blocks
+            .iter()
+            .map(|block| Self::visual_bounds(block).is_some())
+            .collect::<Vec<_>>();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (index, current) in bounds.iter().enumerate() {
+            if compact_vertical || !has_bounds[index] || current.height() <= 0.0 {
+                groups.push(vec![index]);
+                continue;
+            }
+            let matching = groups.iter_mut().find(|members| {
+                members.iter().any(|&member| {
+                    has_bounds[member]
+                        && !(current.is_vertical() && bounds[member].is_vertical())
+                        && current.same_line(&bounds[member])
+                })
+            });
+            if let Some(group) = matching {
+                group.push(index);
+            } else {
+                groups.push(vec![index]);
+            }
+        }
+        if !compact_vertical {
+            for group in &mut groups {
+                group.sort_by(|&left, &right| {
+                    bounds[left]
+                        .left
+                        .total_cmp(&bounds[right].left)
+                        .then_with(|| left.cmp(&right))
+                });
+            }
+        }
+        groups
+    }
+
+    fn visual_bounds(block: &xberg_paddle_ocr::DetailedTextBlock) -> Option<VisualBounds> {
+        let (left, top, right, bottom) = Self::block_bounds(block)?;
+        Some(VisualBounds {
+            left: f64::from(left),
+            top: f64::from(top),
+            right: f64::from(right),
+            bottom: f64::from(bottom),
+        })
+    }
+
+    fn element_visual_bounds(element: &OcrElement) -> VisualBounds {
+        let (left, top, width, height) = element.geometry.to_aabb();
+        VisualBounds {
+            left: f64::from(left),
+            top: f64::from(top),
+            right: f64::from(left.saturating_add(width)),
+            bottom: f64::from(top.saturating_add(height)),
+        }
+    }
+
+    /// Join same-line elements into one line spanning their union. A single element is returned
+    /// unchanged, and an empty group as `None`.
+    fn merge_line_elements(elements: Vec<OcrElement>) -> Option<OcrElement> {
+        let mut elements = elements.into_iter();
+        let mut merged = elements.next()?;
+        let mut parts = Vec::new();
+        let mut left = f64::INFINITY;
+        let mut top = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        let mut bottom = f64::NEG_INFINITY;
+        let mut weighted_recognition = 0.0;
+        let mut detection_sum = 0.0;
+        let mut detection_count = 0usize;
+        let mut weight_sum = 0.0;
+        let include = |element: &OcrElement,
+                       parts: &mut Vec<String>,
+                       left: &mut f64,
+                       top: &mut f64,
+                       right: &mut f64,
+                       bottom: &mut f64,
+                       weighted_recognition: &mut f64,
+                       detection_sum: &mut f64,
+                       detection_count: &mut usize,
+                       weight_sum: &mut f64| {
+            let bounds = Self::element_visual_bounds(element);
+            *left = left.min(bounds.left);
+            *top = top.min(bounds.top);
+            *right = right.max(bounds.right);
+            *bottom = bottom.max(bounds.bottom);
+            let text = element.text.trim();
+            let weight = text.chars().count().max(1) as f64;
+            *weighted_recognition += element.confidence.recognition * weight;
+            *weight_sum += weight;
+            if let Some(detection) = element.confidence.detection {
+                *detection_sum += detection * weight;
+                *detection_count += 1;
+            }
+            parts.push(text.to_string());
+        };
+        include(
+            &merged,
+            &mut parts,
+            &mut left,
+            &mut top,
+            &mut right,
+            &mut bottom,
+            &mut weighted_recognition,
+            &mut detection_sum,
+            &mut detection_count,
+            &mut weight_sum,
+        );
+        let mut merged_count = 1usize;
+        for element in elements {
+            include(
+                &element,
+                &mut parts,
+                &mut left,
+                &mut top,
+                &mut right,
+                &mut bottom,
+                &mut weighted_recognition,
+                &mut detection_sum,
+                &mut detection_count,
+                &mut weight_sum,
+            );
+            merged_count += 1;
+        }
+        if merged_count == 1 {
+            return Some(merged);
+        }
+        let detection = (detection_count > 0).then(|| detection_sum / weight_sum);
+        merged.text = parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        merged.geometry = crate::types::OcrBoundingGeometry::Quadrilateral {
+            points: vec![
+                (left.round() as u32, top.round() as u32).into(),
+                (right.round() as u32, top.round() as u32).into(),
+                (right.round() as u32, bottom.round() as u32).into(),
+                (left.round() as u32, bottom.round() as u32).into(),
+            ],
+        };
+        merged.confidence = crate::types::OcrConfidence {
+            detection,
+            recognition: if weight_sum > 0.0 {
+                weighted_recognition / weight_sum
+            } else {
+                0.0
+            },
+        };
+        Some(merged)
+    }
+
+    fn merge_same_line_elements(elements: &[OcrElement]) -> Vec<OcrElement> {
+        let bounds = elements.iter().map(Self::element_visual_bounds).collect::<Vec<_>>();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (index, current) in bounds.iter().enumerate() {
+            if current.height() <= 0.0 {
+                groups.push(vec![index]);
+                continue;
+            }
+            let matching = groups.iter_mut().find(|members| {
+                members.iter().any(|&member| {
+                    !(current.is_vertical() && bounds[member].is_vertical()) && current.same_line(&bounds[member])
+                })
+            });
+            if let Some(group) = matching {
+                group.push(index);
+            } else {
+                groups.push(vec![index]);
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|mut members| {
+                members.sort_by(|&left, &right| {
+                    bounds[left]
+                        .left
+                        .total_cmp(&bounds[right].left)
+                        .then_with(|| left.cmp(&right))
+                });
+                let group = members
+                    .into_iter()
+                    .filter_map(|index| elements.get(index).cloned())
+                    .collect::<Vec<_>>();
+                Self::merge_line_elements(group)
+            })
+            .collect()
     }
 
     fn ranges_share_vertical_column(left_min: u32, left_max: u32, right_min: u32, right_max: u32) -> bool {
@@ -919,24 +1784,6 @@ impl PaddleOcrBackend {
             .saturating_sub(left_min)
             .min(right_max.saturating_sub(right_min));
         narrower_width > 0 && overlap as f32 / narrower_width as f32 >= VERTICAL_COLUMN_MIN_OVERLAP_RATIO
-    }
-
-    /// Read the page-rotation hint `extractors::pdf::ocr` injects into
-    /// `OcrConfig.backend_options` before dispatching a page to this backend (#640).
-    ///
-    /// This is the PDF page's own `/Rotate` value, not PaddleOCR's own `auto_rotate`
-    /// orientation-detection correction (a separate, independent axis handled by
-    /// `detect_and_rotate`/`rotate_for_detected_orientation`). Absent or malformed
-    /// values are treated as "no rotation" so callers that don't set the hint (direct
-    /// image OCR, other backends' tests reusing this config, etc.) are unaffected.
-    fn page_rotation_degrees_from_backend_options(config: &OcrConfig) -> u32 {
-        config
-            .backend_options
-            .as_ref()
-            .and_then(|opts| opts.get("page_rotation_degrees"))
-            .and_then(serde_json::Value::as_u64)
-            .map(|degrees| (degrees % 360) as u32)
-            .unwrap_or(0)
     }
 
     /// Read a per-call `SecurityLimits` override out of `backend_options`, if one is present
@@ -957,8 +1804,7 @@ impl PaddleOcrBackend {
     ///
     /// Precedence, highest first:
     /// 1. An explicit `backend_options["security_limits"]` override for this one call — the
-    ///    per-call extension point `security_limits_override_from_backend_options` reads,
-    ///    documented alongside `page_rotation_degrees` above.
+    ///    per-call extension point `security_limits_override_from_backend_options` reads.
     /// 2. [`OcrConfig::security_limits`], injected at runtime from the caller's
     ///    `ExtractionConfig::security_limits` (mirrors `OcrConfig::acceleration`) — this is
     ///    what makes a configured, possibly higher, limit actually reach this backend.
@@ -967,106 +1813,6 @@ impl PaddleOcrBackend {
         Self::security_limits_override_from_backend_options(config)
             .or_else(|| config.security_limits.clone())
             .unwrap_or_default()
-    }
-
-    /// Compose the PDF page's `/Rotate` hint (`page_rotation_degrees_from_backend_options`)
-    /// with any rotation `detect_and_rotate` already applied to the raster, yielding the
-    /// residual rotation `reorder_blocks_for_page_rotation` must correct for.
-    ///
-    /// `reorder_blocks_for_page_rotation`'s premise is that its blocks are in the *raw*
-    /// MediaBox raster frame the `/Rotate` hint describes. When `OcrConfig.auto_rotate` is
-    /// enabled, `process_image` may hand `do_ocr` an already-rotated raster instead — in
-    /// which case reordering by the raw `/Rotate` value alone double-corrects: once by the
-    /// pixel rotation `detect_and_rotate` performed, once by the reorder itself.
-    ///
-    /// `auto_rotate_applied_degrees` is `Some(orientation.degrees)` when auto-rotation
-    /// actually rotated the raster (`RotationOutcome::auto_rotated()` is `true`), or `None`
-    /// otherwise — whether because `auto_rotate` is disabled, orientation detection found
-    /// nothing to correct (`degrees == 0` or confidence below threshold), or detection
-    /// itself failed and fell back to `RotationOutcome::unrotated`. In every `None` case the
-    /// raster handed to OCR is still the raw MediaBox raster, so the residual rotation is
-    /// `page_rotation_degrees` unchanged — this is what keeps `auto_rotate: false` (and the
-    /// detection-failure fallback) byte-identical to the pre-existing behavior.
-    ///
-    /// When a rotation *was* applied, it was a pixel rotation of `(360 - degrees) % 360`
-    /// (see `rotate_for_detected_orientation`'s `rotate90`/`rotate180`/`rotate270` match),
-    /// composed onto the raw raster's own `page_rotation_degrees` rotation-away-from-upright.
-    /// The new raster's residual rotation-away-from-upright is therefore
-    /// `(page_rotation_degrees + (360 - degrees)) % 360`, which is `0` exactly when
-    /// orientation detection correctly identified the same rotation the `/Rotate` hint
-    /// already describes.
-    fn residual_rotation_for_reorder(page_rotation_degrees: u32, auto_rotate_applied_degrees: Option<u32>) -> u32 {
-        let page = page_rotation_degrees % 360;
-        match auto_rotate_applied_degrees {
-            Some(applied_degrees) => (page + 360 - applied_degrees % 360) % 360,
-            None => page,
-        }
-    }
-
-    /// Map a point from the OCR raster's coordinate space back to true reading-order
-    /// (display) coordinates, given the correction angle that produced that raster.
-    ///
-    /// Mirrors `crate::pdf::render::ocr_page_correction_degrees`'s quarter-turn
-    /// convention (duplicated as plain arithmetic below so this module has no
-    /// dependency on the `pdf` feature): the raster this backend receives was
-    /// obtained by rotating the displayed page by `correction_degrees`, so this
-    /// applies the same inverse quarter-turn arithmetic used elsewhere in the OCR
-    /// pipeline (`extractors::pdf::ocr::inverse_rotate_ocr_point`) to undo it,
-    /// without touching any stored bbox — only used to compute a sort key.
-    fn reading_order_point(
-        x: f32,
-        y: f32,
-        correction_degrees: u32,
-        raster_width: f32,
-        raster_height: f32,
-    ) -> (f32, f32) {
-        match correction_degrees {
-            90 => (y, raster_height - x),
-            180 => (raster_width - x, raster_height - y),
-            270 => (raster_width - y, x),
-            _ => (x, y),
-        }
-    }
-
-    /// Reorder detector blocks into true reading order when the page they were
-    /// rendered from carries a `/Rotate` value (#640).
-    ///
-    /// `normalize_rendered_page_for_ocr` (`crate::pdf::render`) intentionally hands
-    /// OCR backends a raster in the PDF page's raw MediaBox orientation rather than
-    /// its display orientation, so bbox math elsewhere in the pipeline needs no axis
-    /// swap (see the #530 regression test in `crate::pdf::render`). PaddleOCR's
-    /// detector still finds and reads the text fine in that orientation — it warps
-    /// each detected quad upright before recognition — but its natural block order
-    /// is `(y, x)` in *raster* space, which is only true reading order when the page
-    /// isn't rotated. On a rotated page that raster-space order groups lines into
-    /// several descending runs instead of a single top-to-bottom pass.
-    ///
-    /// Only the block *order* changes here; every block's stored bbox stays in the
-    /// raster space the caller rescales from, matching Tesseract's convention on the
-    /// same route.
-    fn reorder_blocks_for_page_rotation(
-        blocks: &mut [xberg_paddle_ocr::DetailedTextBlock],
-        page_rotation_degrees: u32,
-        raster_width: u32,
-        raster_height: u32,
-    ) {
-        let correction_degrees = (360 - page_rotation_degrees % 360) % 360;
-        if correction_degrees == 0 || raster_width == 0 || raster_height == 0 || blocks.len() < 2 {
-            return;
-        }
-        let (width, height) = (raster_width as f32, raster_height as f32);
-        let key = |block: &xberg_paddle_ocr::DetailedTextBlock| {
-            Self::block_bounds(block)
-                .map(|(min_x, min_y, _, _)| {
-                    Self::reading_order_point(min_x as f32, min_y as f32, correction_degrees, width, height)
-                })
-                .unwrap_or((f32::MAX, f32::MAX))
-        };
-        blocks.sort_by(|a, b| {
-            let (ax, ay) = key(a);
-            let (bx, by) = key(b);
-            ay.total_cmp(&by).then_with(|| ax.total_cmp(&bx))
-        });
     }
 
     fn is_vertical_text_block(block: &xberg_paddle_ocr::DetailedTextBlock) -> bool {
@@ -1109,17 +1855,25 @@ impl PaddleOcrBackend {
     /// see `paddle_inference_thread_count` above for why that is handled by widening the
     /// session's own intra-op thread budget instead.
     fn perform_ocr(
-        image_bytes: &[u8],
+        page: PageInput,
         ocr_engine: &Arc<PaddleOcrEngine>,
         config: &PaddleOcrConfig,
         security_limits: &crate::extractors::security::SecurityLimits,
-    ) -> Result<(Vec<xberg_paddle_ocr::DetailedTextBlock>, u32, u32)> {
-        let img = crate::extraction::image::load_image_for_ocr(image_bytes, security_limits)
-            .map_err(|e| crate::XbergError::Ocr {
-                message: e.to_string(),
-                source: None,
-            })?
-            .to_rgb8();
+        deskew: bool,
+        ruled_repairs: RuledRepairs,
+    ) -> Result<PaddleRasterOcr> {
+        let img = match page {
+            PageInput::Decoded(img) => img,
+            PageInput::Encoded(image_bytes) => {
+                crate::extraction::image::load_image_for_ocr(&image_bytes, security_limits)
+                    .map_err(|e| crate::XbergError::Ocr {
+                        message: e.to_string(),
+                        source: None,
+                    })?
+                    .into_rgb8()
+            }
+        };
+        let img = crate::image::deskew::deskew_if(deskew, img);
         let processed_width = img.width();
         let processed_height = img.height();
 
@@ -1177,10 +1931,10 @@ impl PaddleOcrBackend {
         // or contributes text — the population the confidence-gate measurement on
         // `process_image` (#675) explicitly could not see, since the surviving detections' mean
         // cannot see what never survived. No page number or path reaches this function
-        // (`perform_ocr` takes only `image_bytes`, `ocr_engine`, `config`), so pages are
-        // identified by a content hash of the exact bytes OCR'd here; compute the same hash
+        // (`perform_ocr` takes only the page, `ocr_engine`, `config`), so pages are
+        // identified by a content hash of the exact pixels OCR'd here; compute the same hash
         // offline over a known page image to line these numbers up against it.
-        let page_hash = blake3::hash(image_bytes).to_hex()[..16].to_string();
+        let page_hash = confidence_page_hash(img.as_raw());
         tracing::debug!(
             target: "xberg::paddle::confidence",
             page_hash,
@@ -1207,7 +1961,118 @@ impl PaddleOcrBackend {
 
         tracing::debug!(text_block_count = text_blocks.len(), "PaddleOCR detection completed");
 
-        Ok((text_blocks, processed_width, processed_height))
+        let mut repair = PaddleRuledRepair::default();
+        if ruled_repairs.punctuation && ruled_punctuation::eligible(&img, text_blocks.len()) {
+            let candidate = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::repair_ruled_table(&img, &text_blocks, ocr_engine)
+            }));
+            if let Ok(corrected) = candidate {
+                repair.blocks = corrected;
+            }
+        }
+
+        let candidate_blocks = repair.blocks.as_deref().unwrap_or(&text_blocks);
+        if ruled_repairs.split_rows
+            && ruled_punctuation::eligible(&img, candidate_blocks.len())
+            && !crate::core::extractor::cacheability::ocr_stop_requested()
+        {
+            repair.rows = Self::table_for_blocks(candidate_blocks).and_then(|table| {
+                ruled_punctuation::split_rows::recover(&img, table, candidate_blocks, ruled_repairs.fused_words)
+            });
+        }
+        if ruled_repairs.punctuation
+            && let Some(recovery) = &repair.rows
+        {
+            let candidate = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::repair_ruled_rows(&img, candidate_blocks, recovery, ocr_engine)
+            }));
+            if let Ok(Some((corrected, revised))) = candidate {
+                repair.blocks = Some(corrected);
+                repair.rows = Some(revised);
+            }
+        }
+        Ok(PaddleRasterOcr {
+            blocks: text_blocks,
+            width: processed_width,
+            height: processed_height,
+            repair,
+        })
+    }
+
+    fn table_for_blocks(blocks: &[xberg_paddle_ocr::DetailedTextBlock]) -> Option<Table> {
+        let mut lines = Vec::with_capacity(blocks.len());
+        let mut words = Vec::new();
+        for block in blocks {
+            let group = detailed_text_block_to_elements(block, 1).ok()??;
+            lines.push(group.line);
+            words.extend(group.words);
+        }
+        lines.extend(words);
+        let mut tables = Self::build_ocr_tables_from_words(&elements_to_hocr_words(&lines, 0.3)).tables;
+        (tables.len() == 1).then(|| tables.remove(0))
+    }
+
+    fn repair_ruled_table(
+        image: &image::RgbImage,
+        blocks: &[xberg_paddle_ocr::DetailedTextBlock],
+        engine: &PaddleOcrEngine,
+    ) -> Option<Vec<xberg_paddle_ocr::DetailedTextBlock>> {
+        let stopped = crate::core::extractor::cacheability::ocr_stop_requested;
+        if stopped() {
+            return None;
+        }
+        let stock = Self::table_for_blocks(blocks)?;
+        let edits = ruled_punctuation::corrections(image, &stock, blocks, stopped, |crop| {
+            engine
+                .recognize_source_crop(crop)
+                .ok()
+                .map(|text| text.trim().to_owned())
+        })?;
+        if edits.is_empty() {
+            return None;
+        }
+
+        let mut corrected = blocks.to_vec();
+        let mut expected = stock.cells;
+        for (block_index, row, column, text) in edits {
+            expected[row][column] = text.clone();
+            corrected[block_index].block.text = text.clone();
+            corrected[block_index].words[0].word.text = text;
+        }
+        let verified = Self::table_for_blocks(&corrected)?.cells == expected;
+        (verified && !stopped()).then_some(corrected)
+    }
+
+    fn repair_ruled_rows(
+        image: &image::RgbImage,
+        blocks: &[xberg_paddle_ocr::DetailedTextBlock],
+        recovery: &ruled_punctuation::split_rows::RowRecovery,
+        engine: &PaddleOcrEngine,
+    ) -> Option<(
+        Vec<xberg_paddle_ocr::DetailedTextBlock>,
+        ruled_punctuation::split_rows::RowRecovery,
+    )> {
+        let stopped = crate::core::extractor::cacheability::ocr_stop_requested;
+        if stopped() {
+            return None;
+        }
+        let edits = recovery.punctuation_edits(image, blocks, stopped, |crop| {
+            engine
+                .recognize_source_crop(crop)
+                .ok()
+                .map(|text| text.trim().to_owned())
+        })?;
+        if edits.is_empty() {
+            return None;
+        }
+        let mut corrected = blocks.to_vec();
+        for (index, _, _, text) in &edits {
+            corrected[*index].block.text.clone_from(text);
+            corrected[*index].words[0].word.text.clone_from(text);
+        }
+        let stock = Self::table_for_blocks(&corrected)?;
+        let revised = ruled_punctuation::split_rows::recover(image, stock, &corrected, true)?;
+        (recovery.matches_with_edits(&revised, &edits) && !stopped()).then_some((corrected, revised))
     }
 
     /// Clusters `words` into table-candidate regions, reconstructs a grid for each, validates
@@ -1220,6 +2085,7 @@ impl PaddleOcrBackend {
         let mut table_count = 0u32;
         let mut table_rows: Option<u32> = None;
         let mut table_cols: Option<u32> = None;
+        let mut rejected_candidates = 0u32;
 
         for region_words in crate::table_core::cluster_words_into_table_regions(words) {
             if region_words.len() < crate::table_core::MIN_TABLE_CANDIDATE_WORDS {
@@ -1263,8 +2129,15 @@ impl PaddleOcrBackend {
             #[cfg(not(feature = "pdf"))]
             let cleaned = Some(cells);
             let Some(cells) = cleaned else {
+                rejected_candidates += 1;
                 continue;
             };
+            // Same shape rule as the Tesseract producer: labels that only sit in scattered
+            // positions (a cover, a map) are text, not a table. ~keep
+            if !crate::ocr::table::has_table_grid(&cells) {
+                rejected_candidates += 1;
+                continue;
+            }
 
             table_count += 1;
             if table_rows.is_none() {
@@ -1272,11 +2145,8 @@ impl PaddleOcrBackend {
                 table_cols = cells.first().map(|row| row.len() as u32);
             }
 
-            let table_markdown = table_to_markdown(&cells);
-
             tables.push(Table {
                 cells,
-                markdown: table_markdown,
                 // `process_image` OCRs a single image/page at a time and has no
                 // document-level page context to draw from here — Tesseract's own
                 // equivalent push site (`ocr::processor::execution::process_ocr_result`)
@@ -1298,7 +2168,67 @@ impl PaddleOcrBackend {
             table_count,
             table_rows,
             table_cols,
+            rejected_candidates,
         }
+    }
+
+    fn table_rejection_warning(count: u32) -> Option<crate::types::ProcessingWarning> {
+        (count > 0).then(|| crate::types::ProcessingWarning {
+            source: Cow::Borrowed("paddle-ocr-table-detection"),
+            message: Cow::Owned(format!(
+                "PaddleOCR rejected {count} table candidate region(s) during structural validation"
+            )),
+        })
+    }
+
+    /// The page document `process_image` returns: one `OcrText` element per recognised line, less the
+    /// lines a detected table carries. Line and table bboxes are both `to_aabb` of the same
+    /// recognition pass, so they share one pixel space here.
+    fn build_ocr_document(line_elements: &[OcrElement], tables: &[Table]) -> crate::types::internal::InternalDocument {
+        use crate::types::extraction::BoundingBox;
+        use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
+        use crate::types::ocr_elements::OcrElementLevel;
+
+        // Boxes on one visual line are one line first; then PaddleOCR has no paragraph
+        // concept of its own (only per-line geometry), so lines are grouped into blocks
+        // tagged with the same `hocr_block_id` attribute Tesseract's hOCR parser writes,
+        // letting `pdf::structure::adapters::ocr_doc_to_paragraphs` merge them with zero
+        // changes to its merge logic (#631).
+        let merged_lines = Self::merge_same_line_elements(line_elements);
+        let block_ids = crate::ocr::conversion::assign_line_block_ids(&merged_lines);
+
+        let mut doc = InternalDocument::new("pdf");
+        for (elem, block_id) in merged_lines.iter().zip(block_ids) {
+            let (left, top, width, height) = elem.geometry.to_aabb();
+            let bbox = BoundingBox {
+                x0: left as f64,
+                y0: top as f64,
+                x1: (left + width) as f64,
+                y1: (top + height) as f64,
+            };
+            let mut ie = InternalElement::text(
+                ElementKind::OcrText {
+                    level: OcrElementLevel::Line,
+                },
+                &elem.text,
+                0,
+            )
+            .with_page(elem.page_number);
+            ie.bbox = Some(bbox);
+            ie.ocr_confidence = Some(elem.confidence.clone());
+            ie.ocr_geometry = Some(elem.geometry.clone());
+            ie.attributes = Some(
+                [(crate::ocr::hocr_parser::HOCR_BLOCK_ID_ATTRIBUTE.to_string(), block_id)]
+                    .into_iter()
+                    .collect(),
+            );
+            doc.push_element(ie);
+        }
+        let claiming_tables = tables
+            .iter()
+            .filter_map(|table| Some((table.bounding_box?, table.cells.as_slice())));
+        drop_document_elements_claimed_by_tables(&mut doc, claiming_tables, false);
+        doc
     }
 
     fn select_output_elements(
@@ -1343,65 +2273,44 @@ impl OcrBackend for PaddleOcrBackend {
             });
         }
 
-        let effective_config: Arc<PaddleOcrConfig> = if let Some(ref paddle_json) = config.paddle_ocr_config {
-            let overridden: PaddleOcrConfig =
-                serde_json::from_value(paddle_json.clone()).map_err(|e| crate::XbergError::Validation {
-                    message: format!("Failed to deserialize paddle_ocr_config: {}", e),
-                    source: None,
-                })?;
-            Arc::new(overridden)
-        } else {
-            Arc::clone(&self.config)
+        let effective_config: Arc<PaddleOcrConfig> = match config.paddle_ocr_settings.as_ref() {
+            Some(overridden) => Arc::new(overridden.clone()),
+            None => Arc::clone(&self.config),
         };
+        let cache_dir = effective_config.checked_cache_dir()?;
+        let model_context = self.model_context(&cache_dir)?;
+        let effective_accel = self.resolve_acceleration(config.acceleration.as_ref());
 
         let security_limits = Self::resolve_security_limits(config);
 
         let languages = config.effective_languages();
-        let (paddle_lang, language_warnings) = super::select_paddle_language(&languages);
+        let (paddle_lang, mut processing_warnings) = super::select_paddle_language(&languages);
 
         let mut rotation_outcome = None;
-        let ocr_image_bytes: Cow<'_, [u8]> = if config.auto_rotate {
+        let mut page = None;
+        if config.auto_rotate == Some(true) {
             let decoded_image = crate::extraction::image::load_image_for_ocr(image_bytes, &security_limits)
                 .map_err(|error| crate::XbergError::Ocr {
                     message: format!("Failed to decode PaddleOCR image for orientation detection: {error}"),
                     source: None,
                 })?
-                .to_rgb8();
-            match self.detect_and_rotate(&decoded_image) {
-                Ok(outcome) => {
+                .into_rgb8();
+            let decoded_width = decoded_image.width();
+            let decoded_height = decoded_image.height();
+            match Self::detect_and_rotate(decoded_image, Arc::clone(&model_context), effective_accel.clone()).await {
+                Ok((outcome, corrected)) => {
                     rotation_outcome = Some(outcome);
+                    page = Some(PageInput::Decoded(corrected));
                 }
                 Err(e) => {
                     tracing::warn!("Doc orientation detection failed, proceeding without rotation: {e}");
-                    rotation_outcome = Some(RotationOutcome::unrotated(
-                        decoded_image.width(),
-                        decoded_image.height(),
-                    ));
+                    rotation_outcome = Some(RotationOutcome::unrotated(decoded_width, decoded_height));
                 }
             }
-            match rotation_outcome
-                .as_ref()
-                .and_then(|outcome| outcome.rotated_bytes.as_deref())
-            {
-                Some(rotated) => Cow::Borrowed(rotated),
-                None => Cow::Borrowed(image_bytes),
-            }
-        } else {
-            Cow::Borrowed(image_bytes)
-        };
+        }
+        let page = page.unwrap_or_else(|| PageInput::Encoded(image_bytes.to_vec()));
 
-        let effective_accel = self.resolve_acceleration(config.acceleration.as_ref());
-        let page_rotation_degrees = Self::page_rotation_degrees_from_backend_options(config);
-        // `rotation_outcome` is only `Some` while `config.auto_rotate` is true (populated
-        // above); when it's `None`, `residual_rotation_for_reorder` falls back to
-        // `page_rotation_degrees` unchanged, keeping `auto_rotate: false` byte-identical.
-        let auto_rotate_applied_degrees = rotation_outcome
-            .as_ref()
-            .filter(|outcome| outcome.auto_rotated())
-            .and_then(|outcome| outcome.orientation)
-            .map(|orientation| orientation.degrees);
-        let residual_page_rotation_degrees =
-            Self::residual_rotation_for_reorder(page_rotation_degrees, auto_rotate_applied_degrees);
+        let ruled_repairs = RuledRepairs::for_request(image_bytes, config, &effective_config, paddle_lang);
 
         let PaddlePageOcr {
             text,
@@ -1409,16 +2318,20 @@ impl OcrBackend for PaddleOcrBackend {
             word_elements,
             processed_width,
             processed_height,
-        } = self
-            .do_ocr(
-                &ocr_image_bytes,
-                paddle_lang,
-                Arc::clone(&effective_config),
-                effective_accel.as_ref(),
-                residual_page_rotation_degrees,
-                &security_limits,
-            )
-            .await?;
+            row_recovery,
+        } = Self::do_ocr(
+            page,
+            paddle_lang,
+            PaddleOcrExecution {
+                context: model_context,
+                config: Arc::clone(&effective_config),
+                acceleration: effective_accel,
+                deskew: crate::image::deskew::requested(config),
+            },
+            &security_limits,
+            ruled_repairs,
+        )
+        .await?;
         let rotation_outcome =
             rotation_outcome.unwrap_or_else(|| RotationOutcome::unrotated(processed_width, processed_height));
 
@@ -1455,56 +2368,6 @@ impl OcrBackend for PaddleOcrBackend {
 
         let text_blocks_count = line_elements.len();
 
-        let ocr_doc = {
-            use crate::types::extraction::BoundingBox;
-            use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
-            use crate::types::ocr_elements::OcrElementLevel;
-
-            // PaddleOCR has no paragraph concept of its own (only per-line
-            // geometry), so lines are grouped into blocks here and tagged with
-            // the same `hocr_block_id` attribute Tesseract's hOCR parser writes,
-            // letting `pdf::structure::adapters::ocr_doc_to_paragraphs` merge
-            // them with zero changes to its merge logic (#631).
-            let block_ids = crate::ocr::conversion::assign_line_block_ids(&line_elements);
-
-            let mut doc = InternalDocument::new("pdf");
-            for (elem, block_id) in line_elements.iter().zip(block_ids) {
-                let (left, top, width, height) = elem.geometry.to_aabb();
-                let bbox = BoundingBox {
-                    x0: left as f64,
-                    y0: top as f64,
-                    x1: (left + width) as f64,
-                    y1: (top + height) as f64,
-                };
-                let mut ie = InternalElement::text(
-                    ElementKind::OcrText {
-                        level: OcrElementLevel::Line,
-                    },
-                    &elem.text,
-                    0,
-                )
-                .with_page(elem.page_number);
-                ie.bbox = Some(bbox);
-                ie.ocr_confidence = Some(elem.confidence.clone());
-                ie.ocr_geometry = Some(elem.geometry.clone());
-                ie.attributes = Some(
-                    [(crate::ocr::hocr_parser::HOCR_BLOCK_ID_ATTRIBUTE.to_string(), block_id)]
-                        .into_iter()
-                        .collect(),
-                );
-                doc.push_element(ie);
-            }
-            doc
-        };
-
-        tracing::debug!(
-            text_blocks = text_blocks_count,
-            line_elements = line_elements.len(),
-            word_elements = word_elements.len(),
-            internal_doc_elements = ocr_doc.elements.len(),
-            "PaddleOCR InternalDocument built"
-        );
-
         let mut tables: Vec<Table> = vec![];
         let mut table_count = 0;
         let mut table_rows: Option<u32> = None;
@@ -1515,10 +2378,26 @@ impl OcrBackend for PaddleOcrBackend {
             let words = elements_to_hocr_words(&table_elements, 0.3);
             let built = Self::build_ocr_tables_from_words(&words);
             tables = built.tables;
+            if let Some(recovery) = row_recovery {
+                recovery.apply(&mut tables);
+            }
             table_count = built.table_count;
             table_rows = built.table_rows;
             table_cols = built.table_cols;
+            if let Some(warning) = Self::table_rejection_warning(built.rejected_candidates) {
+                processing_warnings.push(warning);
+            }
         }
+
+        let ocr_doc = Self::build_ocr_document(&line_elements, &tables);
+
+        tracing::debug!(
+            text_blocks = text_blocks_count,
+            line_elements = line_elements.len(),
+            word_elements = word_elements.len(),
+            internal_doc_elements = ocr_doc.elements.len(),
+            "PaddleOCR InternalDocument built"
+        );
 
         let metadata = Metadata {
             format: Some(FormatMetadata::Ocr(OcrMetadata {
@@ -1545,11 +2424,11 @@ impl OcrBackend for PaddleOcrBackend {
             content: text,
             mime_type: Cow::Borrowed("text/plain"),
             metadata,
-            tables,
+            tables: tables.into_iter().map(std::sync::Arc::new).collect(),
             detected_languages: Some(languages),
             ocr_elements: ocr_elements_opt,
             ocr_internal_document: Some(ocr_doc),
-            processing_warnings: language_warnings,
+            processing_warnings,
             ..Default::default()
         })
     }
@@ -1567,52 +2446,38 @@ impl OcrBackend for PaddleOcrBackend {
         OcrBackendType::PaddleOCR
     }
 
-    /// PaddleOCR never derives a page-level aggregate confidence: per-element `text_score`
-    /// exists but no page-level number is written.
-    fn confidence_semantics(&self) -> crate::plugins::ConfidenceSemantics {
-        crate::plugins::ConfidenceSemantics::None
-    }
-
-    /// Measured on a `/Rotate 270` scanned ordinance: PaddleOCR warps each detected min-area-rect
-    /// quad upright before recognition, so the recognised text is correct, but the block list
-    /// stays in raw raster `(y, x)` order — the caller must reorder blocks itself.
-    fn page_orientation_handling(&self) -> crate::plugins::PageOrientationHandling {
-        crate::plugins::PageOrientationHandling::RecognisesRotatedText
+    fn capabilities(&self) -> crate::plugins::OcrCapabilities {
+        crate::plugins::OcrCapabilities {
+            // PaddleOCR never derives a page-level aggregate confidence: per-element `text_score`
+            // exists but no page-level number is written.
+            confidence_semantics: crate::plugins::ConfidenceSemantics::None,
+            // The raster the PDF OCR pipeline hands a backend is in the page's raw MediaBox axes,
+            // which for a `/Rotate`d page is sideways. PaddleOCR does not reliably recognise sideways
+            // text on scanned `/Rotate 90` pages (#4511), and `auto_rotate` is opt-in, so the pipeline
+            // must rotate the raster upright before calling `process_image` (matching Tesseract, #2172).
+            page_orientation_handling: crate::plugins::PageOrientationHandling::RequiresUpright,
+            table_detection: self.config.enable_table_detection,
+            ..Default::default()
+        }
     }
 
     fn supported_languages(&self) -> Vec<String> {
         super::SUPPORTED_LANGUAGES.iter().map(|s| s.to_string()).collect()
     }
 
-    fn supports_table_detection(&self) -> bool {
-        self.config.enable_table_detection
-    }
-
     #[cfg_attr(alef, alef(skip))]
     fn probe(&self, config: &OcrConfig) -> crate::doctor::DoctorCheck {
         use crate::doctor::DoctorCheck;
 
-        let effective_config: PaddleOcrConfig = match &config.paddle_ocr_config {
-            Some(paddle_json) => match serde_json::from_value(paddle_json.clone()) {
-                Ok(overridden) => overridden,
-                Err(e) => {
-                    return DoctorCheck::fail("ocr.paddle-ocr", format!("invalid paddle_ocr_config: {e}"));
-                }
-            },
-            None => (*self.config).clone(),
+        let set = match RequiredModelSet::resolve(&self.config, config) {
+            Ok(set) => set,
+            Err(error) => return DoctorCheck::fail("ocr.paddle-ocr", error.to_string()),
         };
-
-        let languages = config.effective_languages();
-        let (paddle_lang, _warnings) = super::select_paddle_language(&languages);
-        let family = language_to_script_family(paddle_lang);
-
-        let manager = ModelManager::new(effective_config.resolve_cache_dir());
-        match manager.check_models_cached(
-            &effective_config.model_version,
-            family,
-            &effective_config.model_tier,
-            config.auto_rotate,
-        ) {
+        let family = set.family;
+        match set
+            .manager
+            .check_models_cached(&set.version, family, &set.tier, set.include_doc_ori, set.include_cls)
+        {
             Ok(artifacts) => {
                 let missing: Vec<&str> = artifacts
                     .iter()
@@ -1646,12 +2511,108 @@ impl Default for PaddleOcrBackend {
     }
 }
 
+/// The model files a read of an `OcrConfig` loads, resolved from the backend's own settings and
+/// the request's overrides the way the runtime resolves them.
+pub(crate) struct RequiredModelSet {
+    pub(crate) manager: ModelManager,
+    pub(crate) version: String,
+    pub(crate) family: &'static str,
+    pub(crate) tier: String,
+    pub(crate) include_doc_ori: bool,
+    /// Whether the read runs the angle classifier, so its model is part of the set.
+    pub(crate) include_cls: bool,
+}
+
+impl RequiredModelSet {
+    /// `base` is the backend's configuration; `config` may override it per request.
+    pub(crate) fn resolve(base: &PaddleOcrConfig, config: &OcrConfig) -> Result<Self> {
+        let effective = config.paddle_ocr_settings.clone().unwrap_or_else(|| base.clone());
+        let (paddle_lang, _warnings) = super::select_paddle_language(&config.effective_languages());
+        Ok(Self {
+            manager: ModelManager::new(effective.checked_cache_dir()?),
+            version: effective.model_version,
+            family: language_to_script_family(paddle_lang),
+            tier: effective.model_tier,
+            include_doc_ori: config.auto_rotate == Some(true),
+            include_cls: effective.use_angle_cls,
+        })
+    }
+
+    /// Identifies the files on disk: the resolved cache root plus everything that selects them.
+    #[cfg(all(feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.manager.cache_dir().display(),
+            self.version,
+            self.family,
+            self.tier,
+            self.include_doc_ori,
+            self.include_cls
+        )
+    }
+
+    /// The cached file of every model, or `None` when any is missing. Reads no file contents
+    /// and never downloads.
+    #[cfg(all(feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn files(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.manager
+            .cached_model_files(
+                &self.version,
+                self.family,
+                &self.tier,
+                self.include_doc_ori,
+                self.include_cls,
+            )
+            .ok()
+            .flatten()
+    }
+
+    /// Whether every file is cached and matches its pinned checksum. Hashes every file.
+    #[cfg(all(feature = "ocr", feature = "pdf", not(target_arch = "wasm32")))]
+    pub(crate) fn verified(&self) -> bool {
+        self.manager
+            .check_models_cached(
+                &self.version,
+                self.family,
+                &self.tier,
+                self.include_doc_ori,
+                self.include_cls,
+            )
+            .is_ok_and(|artifacts| artifacts.iter().all(|(_, cached)| *cached))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+
+    #[test]
+    fn confidence_page_hash_is_computed_only_when_debug_is_enabled() {
+        let raw = [7u8; 64];
+
+        let enabled = tracing::subscriber::with_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::io::sink)
+                .finish(),
+            || confidence_page_hash(&raw),
+        );
+        let disabled = tracing::subscriber::with_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::sink)
+                .finish(),
+            || confidence_page_hash(&raw),
+        );
+
+        assert_eq!(enabled, blake3::hash(&raw).to_hex()[..16].to_string());
+        assert_eq!(enabled.len(), 16);
+        assert!(disabled.is_empty());
+    }
 
     /// `passes_drop_score` is the live predicate `perform_ocr`'s filter calls; this pins its
     /// current boundary behaviour: `text_score == drop_score` is `>=`, so it survives (is kept,
@@ -1778,6 +2739,38 @@ mod tests {
         assert_eq!(paddle_session_thread_budget(0), 1);
     }
 
+    const INSTALLED_BUDGET_VARIABLE: &str = "XBERG_PADDLE_INSTALLED_BUDGET";
+
+    /// GH#2649: the session budget must be the one installed from the request's
+    /// `ConcurrencyConfig.max_threads`, not a fresh host-derived default. The install is
+    /// first-call-wins per process, so it runs in a child process of its own.
+    #[test]
+    fn paddle_inference_thread_count_follows_the_installed_process_budget() {
+        let host_default = crate::core::config::concurrency::resolve_thread_budget(None);
+        let installed = if host_default > 1 { 1 } else { 2 };
+        crate::utils::test_support::run_child_test(
+            "paddle_ocr::backend::tests::paddle_inference_thread_count_installed_budget_child",
+            INSTALLED_BUDGET_VARIABLE,
+            installed.to_string(),
+            |_| {},
+        );
+    }
+
+    #[test]
+    #[ignore = "run in an isolated subprocess by paddle_inference_thread_count_follows_the_installed_process_budget"]
+    fn paddle_inference_thread_count_installed_budget_child() {
+        let Some(installed) = crate::utils::test_support::child_test_root(INSTALLED_BUDGET_VARIABLE) else {
+            return;
+        };
+        let installed: usize = installed.to_str().unwrap().parse().unwrap();
+        let config = crate::core::config::ConcurrencyConfig {
+            max_threads: Some(installed),
+            ..Default::default()
+        };
+        crate::core::config::concurrency::init_thread_pools(Some(&config));
+        assert_eq!(paddle_inference_thread_count(), paddle_session_thread_budget(installed));
+    }
+
     const CONCURRENT_INITIALIZER_COUNT: usize = 8;
 
     #[test]
@@ -1850,6 +2843,7 @@ mod tests {
     fn engine_pool_key_distinguishes_gpu_devices() {
         use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
 
+        let defaults = crate::ort_options::OrtSessionOptions::default();
         let first_gpu = AccelerationConfig {
             provider: ExecutionProviderType::Cuda,
             device_id: 0,
@@ -1860,21 +2854,934 @@ mod tests {
         };
 
         assert_eq!(
-            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort),
+            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort, &defaults),
             "v6/small/latin/cpu/ort"
         );
         assert_ne!(
-            engine_pool_key("v6", "small", "latin", Some(&first_gpu), PaddleInferenceBackend::Ort),
-            engine_pool_key("v6", "small", "latin", Some(&second_gpu), PaddleInferenceBackend::Ort)
+            engine_pool_key(
+                "v6",
+                "small",
+                "latin",
+                Some(&first_gpu),
+                PaddleInferenceBackend::Ort,
+                &defaults
+            ),
+            engine_pool_key(
+                "v6",
+                "small",
+                "latin",
+                Some(&second_gpu),
+                PaddleInferenceBackend::Ort,
+                &defaults
+            )
         );
     }
 
     #[test]
     fn engine_pool_key_distinguishes_inference_backends() {
+        let defaults = crate::ort_options::OrtSessionOptions::default();
         assert_ne!(
-            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort),
-            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Tract)
+            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort, &defaults),
+            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Tract, &defaults)
         );
+    }
+
+    #[cfg(feature = "paddle-ocr-ort")]
+    #[test]
+    fn builder_hook_is_absent_for_default_options_without_acceleration() {
+        use crate::ort_options::OrtSessionOptions;
+
+        let defaults = OrtSessionOptions::default();
+        assert!(paddle_builder_hook(false, &defaults).is_none());
+        assert!(paddle_builder_hook(true, &defaults).is_some());
+        let no_arena = OrtSessionOptions {
+            cpu_arena: false,
+            ..defaults
+        };
+        assert!(paddle_builder_hook(false, &no_arena).is_some());
+        let capped = OrtSessionOptions {
+            max_threads: Some(2),
+            ..defaults
+        };
+        assert!(
+            paddle_builder_hook(false, &capped).is_none(),
+            "the thread cap alone needs no hook"
+        );
+    }
+
+    #[cfg(feature = "paddle-ocr-ort")]
+    #[test]
+    fn options_guard_restores_previous_snapshot() {
+        use crate::ort_options::OrtSessionOptions;
+
+        let off = OrtSessionOptions {
+            memory_pattern: false,
+            cpu_arena: false,
+            max_threads: None,
+        };
+        {
+            let _guard = PaddleOptionsGuard::set(off.clone());
+            assert_eq!(PADDLE_TL_OPTIONS.with(|cell| cell.borrow().clone()), off);
+        }
+        assert_eq!(
+            PADDLE_TL_OPTIONS.with(|cell| cell.borrow().clone()),
+            OrtSessionOptions::default()
+        );
+    }
+
+    #[cfg(feature = "paddle-ocr-ort")]
+    #[test]
+    fn session_options_apply_to_a_builder_for_every_combo() {
+        use crate::ort_options::OrtSessionOptions;
+
+        let Some(environment) =
+            crate::ort_discovery::test_ort_environment("session_options_apply_to_a_builder_for_every_combo")
+        else {
+            return;
+        };
+        for (memory_pattern, cpu_arena) in [(true, true), (false, true), (true, false), (false, false)] {
+            let options = OrtSessionOptions {
+                memory_pattern,
+                cpu_arena,
+                max_threads: None,
+            };
+            let builder = ort::session::Session::builder(environment).expect("session builder");
+            apply_paddle_session_options(builder, &options).unwrap_or_else(|e| panic!("{options:?}: {e}"));
+        }
+    }
+
+    struct CountingDetectorSession {
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::inference::InferenceSession for CountingDetectorSession {
+        fn run(
+            &self,
+            _inputs: Vec<(String, crate::inference::InferenceTensor)>,
+        ) -> std::result::Result<Vec<(String, crate::inference::InferenceTensor)>, crate::inference::InferenceError>
+        {
+            Err(crate::inference::InferenceError::Run("counting stub".to_string()))
+        }
+
+        fn input_names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    impl Drop for CountingDetectorSession {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn paddle_model_context_leaks_inherited_detector_sessions_but_drops_own() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let foreign = crate::fork_safety::current_pid().wrapping_add(1);
+        let before = crate::fork_safety::leaked_drop_count();
+        let inherited = PaddleModelContext::new_for_pid(foreign, PathBuf::from("/inherited-paddle-test"));
+        let detector = crate::doc_orientation::DocOrientationDetector::with_session_for_test(
+            foreign,
+            Box::new(CountingDetectorSession { drops: drops.clone() }),
+        );
+        assert!(
+            inherited
+                .doc_ori_detectors
+                .cell("cpu")
+                .expect("detector cell")
+                .expect("cell slot")
+                .set(detector)
+                .is_ok()
+        );
+        drop(inherited);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(crate::fork_safety::leaked_drop_count(), before + 1);
+
+        let own =
+            PaddleModelContext::new_for_pid(crate::fork_safety::current_pid(), PathBuf::from("/owned-paddle-test"));
+        let detector = crate::doc_orientation::DocOrientationDetector::with_session_for_test(
+            crate::fork_safety::current_pid(),
+            Box::new(CountingDetectorSession { drops: drops.clone() }),
+        );
+        assert!(
+            own.doc_ori_detectors
+                .cell("cpu")
+                .expect("detector cell")
+                .expect("cell slot")
+                .set(detector)
+                .is_ok()
+        );
+        drop(own);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn a_real_fork_child_drops_an_inherited_paddle_context_without_destroying_its_session() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut context = Some(PaddleModelContext::new_for_pid(
+            crate::fork_safety::current_pid(),
+            PathBuf::from("/fork-paddle-test"),
+        ));
+        let detector = crate::doc_orientation::DocOrientationDetector::with_session_for_test(
+            crate::fork_safety::current_pid(),
+            Box::new(CountingDetectorSession { drops: drops.clone() }),
+        );
+        assert!(
+            context
+                .as_ref()
+                .expect("context")
+                .doc_ori_detectors
+                .cell("cpu")
+                .expect("detector cell")
+                .expect("cell slot")
+                .set(detector)
+                .is_ok()
+        );
+        let code = crate::fork_safety::run_forked(|| {
+            drop(context.take());
+            if drops.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                0
+            } else {
+                1
+            }
+        });
+        assert_eq!(code, 0, "child must leak the inherited detector session");
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(context);
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "parent-owned context still drops its session"
+        );
+    }
+
+    #[cfg(feature = "paddle-ocr-ort")]
+    #[test]
+    #[serial_test::serial]
+    fn clearing_paddle_engine_caches_empties_every_live_pool() {
+        let context = Arc::new(PaddleModelContext::new(PathBuf::from("/nonexistent-paddle-clear-test")));
+        LIVE_MODEL_CONTEXTS.lock().unwrap().push(Arc::downgrade(&context));
+        init_cell_for_key(&context.engine_pool, "v6/small/latin/cpu/ort").unwrap();
+        init_cell_for_key(&context.engine_pool, "v6/small/latin/cpu/ort/mp1-arena0").unwrap();
+        assert_eq!(context.engine_pool.lock().unwrap().len(), 2);
+
+        assert!(clear_paddle_engine_caches() >= 2);
+        assert!(context.engine_pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn engine_pool_key_separates_ort_session_options() {
+        use crate::ort_options::OrtSessionOptions;
+
+        let defaults = OrtSessionOptions::default();
+        let no_arena = OrtSessionOptions {
+            cpu_arena: false,
+            ..defaults
+        };
+        let no_pattern = OrtSessionOptions {
+            memory_pattern: false,
+            ..defaults
+        };
+        let key = |options| engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort, options);
+        assert_eq!(key(&defaults), "v6/small/latin/cpu/ort");
+        assert_eq!(key(&no_arena), "v6/small/latin/cpu/ort/mp1-arena0");
+        assert_eq!(key(&no_pattern), "v6/small/latin/cpu/ort/mp0-arena1");
+        assert_ne!(key(&no_arena), key(&no_pattern));
+
+        let capped = OrtSessionOptions {
+            max_threads: Some(2),
+            ..defaults
+        };
+        assert_eq!(
+            key(&capped),
+            key(&defaults),
+            "thread cap does not affect PaddleOCR sessions"
+        );
+        assert_eq!(
+            engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Tract, &no_arena),
+            "v6/small/latin/cpu/tract"
+        );
+    }
+
+    #[test]
+    fn engine_pool_key_separates_angle_classifier_engines() {
+        use crate::ort_options::OrtSessionOptions;
+
+        let defaults = OrtSessionOptions::default();
+        let no_arena = OrtSessionOptions {
+            cpu_arena: false,
+            ..defaults
+        };
+        let key = |backend, options, angle_classifier| {
+            classifier_pool_key(
+                engine_pool_key("v6", "small", "latin", None, backend, options),
+                angle_classifier,
+            )
+        };
+        assert_eq!(
+            key(PaddleInferenceBackend::Ort, &defaults, false),
+            "v6/small/latin/cpu/ort"
+        );
+        assert_eq!(
+            key(PaddleInferenceBackend::Ort, &defaults, true),
+            "v6/small/latin/cpu/ort/cls"
+        );
+        assert_eq!(
+            key(PaddleInferenceBackend::Ort, &no_arena, true),
+            "v6/small/latin/cpu/ort/mp1-arena0/cls"
+        );
+        assert_eq!(
+            key(PaddleInferenceBackend::Tract, &defaults, true),
+            "v6/small/latin/cpu/tract/cls"
+        );
+    }
+
+    #[test]
+    fn reads_with_and_without_angle_classification_never_share_a_pooled_engine() {
+        let defaults = crate::ort_options::OrtSessionOptions::default();
+        let key = |angle_classifier| {
+            classifier_pool_key(
+                engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort, &defaults),
+                angle_classifier,
+            )
+        };
+        let pool: InitPool<Arc<PaddleOcrEngine>> = Mutex::new(AHashMap::new());
+
+        let plain = init_cell_for_key(&pool, &key(false)).unwrap();
+        let classified = init_cell_for_key(&pool, &key(true)).unwrap();
+
+        assert!(!Arc::ptr_eq(&plain, &classified));
+        assert!(Arc::ptr_eq(&plain, &init_cell_for_key(&pool, &key(false)).unwrap()));
+        assert!(Arc::ptr_eq(&classified, &init_cell_for_key(&pool, &key(true)).unwrap()));
+        assert_eq!(pool.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_engine_loads_the_angle_classifier_exactly_when_its_pool_key_says_so() {
+        let shared = SharedEngineModels {
+            det_model: PathBuf::from("det/model.onnx"),
+            cls_model: Some(PathBuf::from("cls/model.onnx")),
+        };
+        let rec = ResolvedRecModel {
+            model_dir: PathBuf::from("rec/model.onnx"),
+            dict_file: PathBuf::from("rec/dict.txt"),
+            model_key: "v6:small".to_string(),
+        };
+        let plan = |use_angle_cls| {
+            let config = PaddleOcrConfig {
+                use_angle_cls,
+                ..PaddleOcrConfig::default()
+            };
+            EnginePlan::new(&config, "v6/small/latin/cpu/ort".to_string())
+        };
+
+        let plain = plan(false);
+        let plain_models = plain.models(&shared, &rec);
+        assert_eq!(plain.pool_key, "v6/small/latin/cpu/ort");
+        assert_eq!(plain_models.cls_model, None);
+        assert_eq!(plain_models.det_model, Path::new("det/model.onnx"));
+        assert!(std::ptr::eq(plain_models.rec, &rec));
+
+        let classified = plan(true);
+        let classified_models = classified.models(&shared, &rec);
+        assert_eq!(classified.pool_key, "v6/small/latin/cpu/ort/cls");
+        assert_eq!(classified_models.cls_model, Some(Path::new("cls/model.onnx")));
+        assert_eq!(classified_models.det_model, Path::new("det/model.onnx"));
+    }
+
+    fn sha256_hex(payload: &[u8]) -> String {
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(payload))
+    }
+
+    /// Writes and verifies a det and a rec model, returning their paths and a loader that
+    /// snapshots both.
+    fn verified_models(dir: &Path) -> (PathBuf, PathBuf) {
+        let det = dir.join("det.onnx");
+        let rec = dir.join("rec.onnx");
+        for (path, payload) in [(&det, b"det weights".as_slice()), (&rec, b"rec weights".as_slice())] {
+            std::fs::write(path, payload).unwrap();
+            crate::model_download::verify_sha256(path, &sha256_hex(payload), "model").unwrap();
+        }
+        (det, rec)
+    }
+
+    fn loading(det: &Path, rec: &Path) -> [VerifiedSnapshot; 2] {
+        [
+            VerifiedSnapshot::take_verified(det, &sha256_hex(b"det weights"), "det").unwrap(),
+            VerifiedSnapshot::take_verified(rec, &sha256_hex(b"rec weights"), "rec").unwrap(),
+        ]
+    }
+
+    #[test]
+    fn a_model_changed_after_verification_fails_engine_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let (det, rec) = verified_models(dir.path());
+        let snapshots = loading(&det, &rec);
+        confirm_models_unchanged(&snapshots).expect("unchanged models pass");
+
+        std::fs::write(&rec, b"tampered rec weights").unwrap();
+
+        let error = confirm_models_unchanged(&snapshots).unwrap_err().to_string();
+        assert!(error.contains("changed while it was loaded"), "{error}");
+        assert!(error.contains("rec.onnx"), "{error}");
+    }
+
+    #[test]
+    fn a_model_replaced_before_the_engine_loads_it_is_refused_before_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, rec) = verified_models(dir.path());
+
+        std::fs::write(&rec, b"tampered rec weights").unwrap();
+
+        let error = VerifiedSnapshot::take_verified(&rec, &sha256_hex(b"rec weights"), "rec")
+            .err()
+            .expect("a replaced file is not trusted from its earlier record");
+        assert!(error.contains("Checksum mismatch"), "{error}");
+    }
+
+    fn pool_holding(key: &str) -> InitPool<SharedEngineModels> {
+        let pool: InitPool<SharedEngineModels> = Mutex::new(AHashMap::new());
+        let cell = init_cell_for_key(&pool, key).unwrap();
+        cell.set(SharedEngineModels {
+            det_model: PathBuf::from("det/model.onnx"),
+            cls_model: None,
+        })
+        .ok()
+        .expect("fresh cell");
+        pool
+    }
+
+    #[test]
+    fn a_changed_shared_model_is_forgotten_so_the_next_start_resolves_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (det, rec) = verified_models(dir.path());
+        let key = shared_models_key(&PaddleOcrConfig::default(), false);
+        let pool = pool_holding(&key);
+        let other = init_cell_for_key(&pool, "another key").unwrap();
+        let snapshots = loading(&det, &rec);
+
+        forget_shared_on_failure(confirm_models_unchanged(&snapshots), &pool, &key).expect("unchanged models pass");
+        assert_eq!(
+            pool.lock().unwrap().len(),
+            2,
+            "an unchanged load keeps the cached paths"
+        );
+
+        std::fs::write(&det, b"tampered det weights").unwrap();
+        let error = forget_shared_on_failure(confirm_models_unchanged(&snapshots), &pool, &key).unwrap_err();
+
+        assert!(error.to_string().contains("changed while it was loaded"), "{error}");
+        let pool = pool.lock().unwrap();
+        assert!(!pool.contains_key(&key), "the cached paths are evicted");
+        assert!(pool.get("another key").is_some_and(|cell| Arc::ptr_eq(cell, &other)));
+    }
+
+    #[test]
+    fn an_engine_start_that_fails_before_the_load_check_forgets_the_shared_paths_too() {
+        let pool = pool_holding("cls:v6/small");
+        let rec = ResolvedRecModel {
+            model_dir: PathBuf::from("/nonexistent/rec"),
+            dict_file: PathBuf::from("/nonexistent/dict.txt"),
+            model_key: "v6:small".to_string(),
+        };
+        let models = EngineModels {
+            det_model: Path::new("/nonexistent/det"),
+            cls_model: None,
+            rec: &rec,
+        };
+
+        let outcome = PaddleOcrBackend::initialize_engine("latin", "small", models, None, PaddleInferenceBackend::Ort);
+        assert!(outcome.is_err(), "a model missing from the cache fails the start");
+
+        assert!(forget_shared_on_failure(outcome, &pool, "cls:v6/small").is_err());
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_read_without_angle_classification_reuses_the_built_classified_engine() {
+        let defaults = crate::ort_options::OrtSessionOptions::default();
+        let plan = |use_angle_cls| {
+            let config = PaddleOcrConfig {
+                use_angle_cls,
+                ..PaddleOcrConfig::default()
+            };
+            EnginePlan::new(
+                &config,
+                engine_pool_key("v6", "small", "latin", None, PaddleInferenceBackend::Ort, &defaults),
+            )
+        };
+        let (plain, classified) = (plan(false), plan(true));
+        let pool: InitPool<Arc<PaddleOcrEngine>> = Mutex::new(AHashMap::new());
+        assert!(
+            built_engine(&pool, &plain.classified_key).is_none(),
+            "nothing built yet"
+        );
+
+        let engine = Arc::new(PaddleOcrEngine::new());
+        let cell = init_cell_for_key(&pool, &classified.pool_key).unwrap();
+        assert!(cell.set(Arc::clone(&engine)).is_ok(), "fresh cell");
+
+        assert_eq!(plain.classified_key, classified.pool_key);
+        let Ok(EngineAdmission::Reuse(reused)) = admit_engine(&pool, &plain) else {
+            panic!("the classified engine is reused");
+        };
+        assert!(Arc::ptr_eq(&reused, &engine));
+        assert!(
+            !pool.lock().unwrap().contains_key(&plain.pool_key),
+            "a reused read inserts no plain cell"
+        );
+        assert!(
+            matches!(admit_engine(&pool, &classified), Ok(EngineAdmission::Build(_))),
+            "a classified read is never served by reuse"
+        );
+        let other_accelerator = {
+            let config = PaddleOcrConfig::default();
+            EnginePlan::new(&config, "another/engine/key".to_string())
+        };
+        assert!(matches!(
+            admit_engine(&pool, &other_accelerator),
+            Ok(EngineAdmission::Build(_))
+        ));
+        // A cell still being built is not an engine to reuse.
+        init_cell_for_key(&pool, "unbuilt/cls").unwrap();
+        assert!(built_engine(&pool, "unbuilt/cls").is_none());
+    }
+
+    #[test]
+    fn a_built_classified_engine_leaves_no_plain_sibling_in_the_pool() {
+        let plan = |use_angle_cls| {
+            let config = PaddleOcrConfig {
+                use_angle_cls,
+                ..PaddleOcrConfig::default()
+            };
+            EnginePlan::new(&config, "v6/small/latin/cpu/ort".to_string())
+        };
+        let (plain, classified) = (plan(false), plan(true));
+        let pool: InitPool<Arc<PaddleOcrEngine>> = Mutex::new(AHashMap::new());
+        let held = Arc::new(PaddleOcrEngine::new());
+        let build = |key: &str, engine: &Arc<PaddleOcrEngine>| {
+            assert!(init_cell_for_key(&pool, key).unwrap().set(Arc::clone(engine)).is_ok());
+        };
+        build(&plain.pool_key, &held);
+        init_cell_for_key(&pool, "another/engine/key").unwrap();
+
+        drop_plain_sibling(&pool, &plain);
+        assert_eq!(
+            pool.lock().unwrap().len(),
+            2,
+            "no classified engine yet, so nothing is dropped"
+        );
+
+        // Plain first, then classified: the classified build removes the plain engine.
+        build(&classified.pool_key, &Arc::new(PaddleOcrEngine::new()));
+        drop_plain_sibling(&pool, &classified);
+        {
+            let pool = pool.lock().unwrap();
+            assert!(!pool.contains_key(&plain.pool_key));
+            assert!(pool.contains_key(&classified.pool_key));
+            assert!(pool.contains_key("another/engine/key"));
+        }
+        assert_eq!(Arc::strong_count(&held), 1, "the pool no longer holds the plain engine");
+
+        // Classified finished while a plain build was in flight: the plain build removes itself.
+        build(&plain.pool_key, &held);
+        drop_plain_sibling(&pool, &plain);
+        assert!(!pool.lock().unwrap().contains_key(&plain.pool_key));
+    }
+
+    #[test]
+    fn an_engine_start_resolves_the_classifier_only_for_reads_that_run_it() {
+        let det = || Ok(PathBuf::from("det/model.onnx"));
+        let unexpected_cls =
+            || -> Result<PathBuf> { panic!("a read without angle classification resolved the classifier") };
+
+        let plain = resolve_shared_models(false, det, unexpected_cls).unwrap();
+        assert_eq!(plain.det_model, Path::new("det/model.onnx"));
+        assert_eq!(plain.cls_model, None);
+
+        let classified = resolve_shared_models(true, det, || Ok(PathBuf::from("cls/model.onnx"))).unwrap();
+        assert_eq!(classified.cls_model.as_deref(), Some(Path::new("cls/model.onnx")));
+
+        let config = PaddleOcrConfig {
+            model_version: "pp-ocrv6".to_string(),
+            model_tier: "small".to_string(),
+            ..PaddleOcrConfig::default()
+        };
+        assert_eq!(shared_models_key(&config, false), "plain:8:pp-ocrv6:5:small");
+        assert_eq!(shared_models_key(&config, true), "cls:8:pp-ocrv6:5:small");
+
+        let fallback_tier = PaddleOcrConfig {
+            model_tier: "small/cls".to_string(),
+            ..config.clone()
+        };
+        assert_ne!(
+            shared_models_key(&fallback_tier, false),
+            shared_models_key(&config, true),
+            "an unclassified read of tier `small/cls` is not a classified read of `small`"
+        );
+    }
+
+    #[test]
+    fn a_model_without_a_verification_record_is_hashed_before_the_engine_loads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6/rec/small/dict.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not the pinned dictionary").unwrap();
+
+        let error = snapshot_verified_model(&path)
+            .err()
+            .expect("a mismatching file is refused")
+            .to_string();
+        assert!(error.contains("Checksum mismatch"), "{error}");
+
+        let unpinned = dir.path().join("unpinned.onnx");
+        std::fs::write(&unpinned, b"weights").unwrap();
+        let error = snapshot_verified_model(&unpinned)
+            .err()
+            .expect("an unpinned file is refused")
+            .to_string();
+        assert!(error.contains("no pinned checksum"), "{error}");
+    }
+
+    #[cfg(feature = "paddle-ocr-ort")]
+    #[test]
+    #[ignore = "requires ONNX Runtime and XBERG_2503_PADDLE_CACHE; fetches an uncached textline classifier"]
+    fn the_angle_classifier_is_loaded_only_for_reads_that_run_it() {
+        let cache = PathBuf::from(std::env::var_os("XBERG_2503_PADDLE_CACHE").expect("pinned Paddle model cache"));
+        let context = PaddleModelContext::new(cache.clone());
+        let engine = |use_angle_cls| {
+            let config = PaddleOcrConfig {
+                cache_dir: Some(cache.clone()),
+                use_angle_cls,
+                model_version: "pp-ocrv6".to_string(),
+                model_tier: "small".to_string(),
+                ..PaddleOcrConfig::default()
+            };
+            PaddleOcrBackend::get_or_init_engine_for_family_blocking(
+                &context.model_manager,
+                &context.shared_paths,
+                &context.engine_pool,
+                "english",
+                &config,
+                None,
+            )
+            .expect("PaddleOCR engine initializes")
+        };
+
+        let plain = engine(false);
+        let classified = engine(true);
+
+        assert!(!plain.has_angle_classifier());
+        assert!(classified.has_angle_classifier());
+        assert!(!Arc::ptr_eq(&plain, &classified));
+        assert!(Arc::ptr_eq(&classified, &engine(true)));
+        assert!(
+            Arc::ptr_eq(&classified, &engine(false)),
+            "a read without angle classification reuses the built classified engine"
+        );
+        assert_eq!(
+            context.engine_pool.lock().unwrap().len(),
+            1,
+            "building the classified engine drops the plain one"
+        );
+    }
+
+    #[test]
+    fn request_cache_roots_use_isolated_model_contexts() {
+        let backend = PaddleOcrBackend::new().expect("backend should construct");
+        let first = backend
+            .model_context(std::path::Path::new("/first/cache"))
+            .expect("first model context should resolve");
+        let second = backend
+            .model_context(std::path::Path::new("/second/cache"))
+            .expect("second model context should resolve");
+        let first_again = backend
+            .model_context(std::path::Path::new("/first/cache"))
+            .expect("first model context should be reusable");
+
+        assert_eq!(
+            first.model_manager.cache_dir(),
+            &std::path::PathBuf::from("/first/cache")
+        );
+        assert_eq!(
+            second.model_manager.cache_dir(),
+            &std::path::PathBuf::from("/second/cache")
+        );
+        assert!(Arc::ptr_eq(&first, &first_again));
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn model_context_cache_abandons_and_leaks_inherited_contexts_in_a_forked_child() {
+        let mut cache = PaddleModelContextCache::new_for_pid(100);
+        let parent = cache
+            .context_for_pid(100, std::path::Path::new("/parent/cache"))
+            .expect("parent context");
+        assert_eq!(parent.owner_pid, 100);
+        let parent_weak = Arc::downgrade(&parent);
+        drop(parent);
+
+        let child = cache
+            .context_for_pid(200, std::path::Path::new("/parent/cache"))
+            .expect("child context");
+        assert_eq!(child.owner_pid, 200);
+        assert_eq!(cache.owner_pid, 200);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(
+            parent_weak.upgrade().map(|context| context.owner_pid),
+            Some(100),
+            "the inherited context's Arc is leaked, not dropped"
+        );
+    }
+
+    #[test]
+    fn backend_rejects_an_empty_explicit_model_cache_root() {
+        let error = match PaddleOcrBackend::with_config(PaddleOcrConfig::new("en").with_cache_dir(PathBuf::new())) {
+            Ok(_) => panic!("an empty explicit model cache root must be rejected"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "Validation error: OCR model cache_dir must not be empty"
+        );
+    }
+
+    #[test]
+    fn model_context_cache_evicts_the_least_recently_used_root() {
+        let backend = PaddleOcrBackend::new().expect("backend should construct");
+        let first = backend
+            .model_context(std::path::Path::new("/cache/0"))
+            .expect("first context should resolve");
+        let first_weak = Arc::downgrade(&first);
+        drop(first);
+        for index in 1..MODEL_CONTEXT_CAPACITY {
+            backend
+                .model_context(std::path::Path::new(&format!("/cache/{index}")))
+                .expect("context should resolve");
+        }
+        backend
+            .model_context(std::path::Path::new(&format!("/cache/{MODEL_CONTEXT_CAPACITY}")))
+            .expect("new context should evict the inactive least-recently-used context");
+        assert!(first_weak.upgrade().is_none());
+        let first_again = backend
+            .model_context(std::path::Path::new("/cache/0"))
+            .expect("evicted context should be recreated");
+
+        assert_eq!(first_again.cache_dir, std::path::PathBuf::from("/cache/0"));
+        assert_eq!(
+            backend
+                .model_contexts
+                .lock()
+                .expect("model context cache should be available")
+                .entries
+                .len(),
+            MODEL_CONTEXT_CAPACITY
+        );
+    }
+
+    #[test]
+    fn model_context_cache_does_not_rebuild_an_active_root() {
+        let backend = PaddleOcrBackend::new().expect("backend should construct");
+        let active = (0..MODEL_CONTEXT_CAPACITY)
+            .map(|index| {
+                backend
+                    .model_context(std::path::Path::new(&format!("/active/cache/{index}")))
+                    .expect("active context should resolve")
+            })
+            .collect::<Vec<_>>();
+
+        let overflow = match backend.model_context(std::path::Path::new("/active/cache/overflow")) {
+            Ok(_) => panic!("a fifth active cache root must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            overflow.to_string(),
+            concat!(
+                "OCR error: PaddleOCR model context capacity (4 active cache roots) is exhausted; ",
+                "retry after an active OCR request completes"
+            )
+        );
+        let first_again = backend
+            .model_context(std::path::Path::new("/active/cache/0"))
+            .expect("active context should remain addressable");
+
+        assert!(Arc::ptr_eq(&active[0], &first_again));
+    }
+
+    #[test]
+    fn model_context_cache_never_exceeds_the_live_context_limit() {
+        let backend = PaddleOcrBackend::new().expect("backend should construct");
+        let active = (0..MODEL_CONTEXT_CAPACITY)
+            .map(|index| {
+                backend
+                    .model_context(std::path::Path::new(&format!("/bounded/cache/{index}")))
+                    .expect("active context should resolve")
+            })
+            .collect::<Vec<_>>();
+        let contexts = active.iter().map(Arc::downgrade).collect::<Vec<_>>();
+
+        assert!(
+            backend
+                .model_context(std::path::Path::new("/bounded/cache/overflow"))
+                .is_err(),
+            "a fifth live context must be rejected"
+        );
+
+        assert_eq!(
+            contexts.iter().filter(|context| context.upgrade().is_some()).count(),
+            MODEL_CONTEXT_CAPACITY
+        );
+    }
+
+    #[test]
+    fn concurrent_context_admission_recovers_after_an_active_root_is_released() {
+        use std::sync::Barrier;
+
+        let backend = Arc::new(PaddleOcrBackend::new().expect("backend should construct"));
+        let start = Arc::new(Barrier::new(MODEL_CONTEXT_CAPACITY + 2));
+        let handles = (0..=MODEL_CONTEXT_CAPACITY)
+            .map(|index| {
+                let backend = Arc::clone(&backend);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let cache_dir = std::path::PathBuf::from(format!("/concurrent/cache/{index}"));
+                    start.wait();
+                    let context = backend.model_context(&cache_dir);
+                    (cache_dir, context)
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+
+        let mut admitted = Vec::new();
+        let mut rejected = None;
+        for handle in handles {
+            let (cache_dir, context) = handle.join().expect("context request thread should complete");
+            match context {
+                Ok(context) => admitted.push(context),
+                Err(error) => {
+                    assert!(rejected.replace((cache_dir, error)).is_none());
+                }
+            }
+        }
+
+        assert_eq!(admitted.len(), MODEL_CONTEXT_CAPACITY);
+        let (rejected_root, _) = rejected.expect("exactly one root should be rejected at capacity");
+        for context in &admitted {
+            let same = backend
+                .model_context(&context.cache_dir)
+                .expect("an active root must remain addressable");
+            assert!(Arc::ptr_eq(context, &same));
+        }
+
+        drop(admitted.pop());
+        let newly_admitted = backend
+            .model_context(&rejected_root)
+            .expect("a rejected root should be admitted once one active root is released");
+        assert_eq!(newly_admitted.cache_dir, rejected_root);
+        assert_eq!(
+            backend
+                .model_contexts
+                .lock()
+                .expect("model context cache should be available")
+                .entries
+                .len(),
+            MODEL_CONTEXT_CAPACITY
+        );
+    }
+
+    #[test]
+    fn orientation_pool_key_distinguishes_acceleration_devices() {
+        use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
+
+        let first_gpu = AccelerationConfig {
+            provider: ExecutionProviderType::Cuda,
+            device_id: 0,
+        };
+        let second_gpu = AccelerationConfig {
+            provider: ExecutionProviderType::Cuda,
+            device_id: 1,
+        };
+
+        assert_ne!(
+            acceleration_pool_key(Some(&first_gpu)),
+            acceleration_pool_key(Some(&second_gpu))
+        );
+        assert_eq!(acceleration_pool_key(None), "cpu");
+    }
+
+    #[test]
+    fn orientation_detector_cache_reuses_the_same_live_cell_for_a_key() {
+        let pool = BoundedInitPool::<usize>::new(2);
+        let first = pool
+            .cell("cpu")
+            .expect("orientation cache lock should be available")
+            .expect("first acceleration key should be admitted");
+        let same = pool
+            .cell("cpu")
+            .expect("orientation cache lock should be available")
+            .expect("existing acceleration key should remain addressable");
+
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!(pool.len().expect("orientation cache lock should be available"), 1);
+    }
+
+    #[test]
+    fn orientation_detector_cache_recovers_after_an_active_entry_is_released() {
+        let pool = BoundedInitPool::<usize>::new(2);
+        let first = pool
+            .cell("cpu")
+            .expect("orientation cache lock should be available")
+            .expect("first acceleration key should be admitted");
+        let first_weak = Arc::downgrade(&first);
+        let second = pool
+            .cell("cuda:0")
+            .expect("orientation cache lock should be available")
+            .expect("second acceleration key should be admitted");
+
+        assert!(
+            pool.cell("cuda:1")
+                .expect("orientation cache lock should be available")
+                .is_none(),
+            "a new acceleration key must be rejected while every cached detector is active"
+        );
+        let second_again = pool
+            .cell("cuda:0")
+            .expect("orientation cache lock should be available")
+            .expect("an active acceleration key should remain addressable");
+        assert!(Arc::ptr_eq(&second, &second_again));
+
+        drop(first);
+        let third = pool
+            .cell("cuda:1")
+            .expect("orientation cache lock should be available")
+            .expect("a new key should be admitted after an inactive entry can be evicted");
+
+        assert!(first_weak.upgrade().is_none());
+        assert_eq!(pool.len().expect("orientation cache lock should be available"), 2);
+        assert!(
+            Arc::ptr_eq(
+                &third,
+                &pool
+                    .cell("cuda:1")
+                    .expect("orientation cache lock should be available")
+                    .expect("new key should preserve identity")
+            ),
+            "an admitted detector cell must not be rebuilt while live"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn document_orientation_work_runs_off_the_tokio_worker() {
+        let tokio_worker = std::thread::current().id();
+
+        let orientation_worker = run_orientation_blocking(move || Ok(std::thread::current().id()))
+            .await
+            .expect("blocking orientation work should complete");
+
+        assert_ne!(tokio_worker, orientation_worker);
     }
 
     fn detailed_block(text: &str, left: u32, top: u32, width: u32, height: u32) -> xberg_paddle_ocr::DetailedTextBlock {
@@ -2013,89 +3920,6 @@ mod tests {
         );
     }
 
-    /// #640 — on a page rendered from a `/Rotate 270` PDF page, the OCR raster is in
-    /// the page's raw MediaBox orientation (`normalize_rendered_page_for_ocr`), so
-    /// text that reads top-to-bottom on the page appears as a column running along
-    /// the raster's X axis. The detector's own `(y, x)`-in-raster-space order groups
-    /// these lines into several descending runs instead of one top-to-bottom pass;
-    /// `reorder_blocks_for_page_rotation` must recover the true (monotonic) order.
-    ///
-    /// This fails against the unfixed code: without a `reorder_blocks_for_page_rotation`
-    /// call, blocks are left in the order the detector handed them — raw ascending
-    /// raster `min_y` (90, 100, 105, 110), i.e. `["line3", "line1", "line4", "line2"]`
-    /// — not the monotonic `["line1", "line2", "line3", "line4"]` asserted below.
-    #[test]
-    fn reorders_blocks_into_monotonic_order_on_a_rotated_page() {
-        // Detector order: ascending raster min_y (90, 100, 105, 110) — not true
-        // reading order, which runs by descending raster min_x instead (800, 600,
-        // 400, 200) on this /Rotate 270 page.
-        let mut blocks = vec![
-            detailed_block("line3", 400, 90, 20, 20),
-            detailed_block("line1", 800, 100, 20, 20),
-            detailed_block("line4", 200, 105, 20, 20),
-            detailed_block("line2", 600, 110, 20, 20),
-        ];
-
-        PaddleOcrBackend::reorder_blocks_for_page_rotation(&mut blocks, 270, 900, 1000);
-
-        let order: Vec<&str> = blocks.iter().map(|block| block.block.text.as_str()).collect();
-        assert_eq!(
-            order,
-            ["line1", "line2", "line3", "line4"],
-            "reading order must be monotonic"
-        );
-    }
-
-    /// #640 — an unrotated page (`page_rotation_degrees == 0`, the overwhelmingly
-    /// common case) must not be touched at all: reordering by a no-op correction
-    /// would silently perturb pages that are already correct (guards against
-    /// introducing a *second* rotation bug while fixing this one).
-    #[test]
-    fn leaves_block_order_unchanged_when_page_is_not_rotated() {
-        let mut blocks = vec![
-            detailed_block("first", 10, 10, 20, 20),
-            detailed_block("second", 10, 40, 20, 20),
-            detailed_block("third", 10, 70, 20, 20),
-        ];
-        let original: Vec<String> = blocks.iter().map(|block| block.block.text.clone()).collect();
-
-        PaddleOcrBackend::reorder_blocks_for_page_rotation(&mut blocks, 0, 900, 1000);
-
-        let order: Vec<&str> = blocks.iter().map(|block| block.block.text.as_str()).collect();
-        assert_eq!(order, original.iter().map(String::as_str).collect::<Vec<_>>());
-    }
-
-    /// #640 — `extractors::pdf::ocr` threads the page's `/Rotate` value through
-    /// `OcrConfig.backend_options["page_rotation_degrees"]`; absent (or non-numeric)
-    /// values must resolve to "no rotation" so direct image OCR and other backends'
-    /// configs reusing this field are unaffected.
-    #[test]
-    fn reads_page_rotation_hint_from_backend_options() {
-        let with_hint = OcrConfig {
-            backend_options: Some(serde_json::json!({"page_rotation_degrees": 270})),
-            ..Default::default()
-        };
-        assert_eq!(
-            PaddleOcrBackend::page_rotation_degrees_from_backend_options(&with_hint),
-            270
-        );
-
-        let without_hint = OcrConfig::default();
-        assert_eq!(
-            PaddleOcrBackend::page_rotation_degrees_from_backend_options(&without_hint),
-            0
-        );
-
-        let non_numeric = OcrConfig {
-            backend_options: Some(serde_json::json!({"page_rotation_degrees": "sideways"})),
-            ..Default::default()
-        };
-        assert_eq!(
-            PaddleOcrBackend::page_rotation_degrees_from_backend_options(&non_numeric),
-            0
-        );
-    }
-
     /// GH#1554: absent or unparseable `backend_options.security_limits` must yield `None`
     /// (no override), not a default-filled `SecurityLimits` — a default masquerading as "no
     /// override" would shadow `OcrConfig::security_limits` in `resolve_security_limits`.
@@ -2198,69 +4022,13 @@ mod tests {
         assert_eq!((image.width(), image.height()), (width, height));
     }
 
-    /// The defect this guards: `reorder_blocks_for_page_rotation`'s premise is that its
-    /// blocks live in the *raw* MediaBox raster the `/Rotate` hint describes. When
-    /// `auto_rotate` actually rotated the raster before OCR, reordering by the raw
-    /// `/Rotate` value alone double-corrects — once via the pixel rotation already
-    /// applied, once via the reorder itself.
-    ///
-    /// Exhaustive over all four quarter-turns of `page_rotation_degrees` crossed with
-    /// "not auto-rotated" and every quarter-turn `detect_and_rotate` could actually apply
-    /// (`auto_rotate_applied_degrees`). This fails against the unfixed code path, which
-    /// passes the raw `page_rotation_degrees` straight to `do_ocr` regardless of whether
-    /// auto-rotation ran — i.e. it never applies the `Some(_)` composition below at all.
     #[test]
-    fn residual_rotation_composes_page_rotate_with_applied_auto_rotation() {
-        // Not auto-rotated (config off, low-confidence detection, or detection failure
-        // falling back to `RotationOutcome::unrotated`): the raster is still the raw
-        // MediaBox raster, so the residual must equal `page_rotation_degrees` unchanged.
-        for page_rotation_degrees in [0, 90, 180, 270] {
-            assert_eq!(
-                PaddleOcrBackend::residual_rotation_for_reorder(page_rotation_degrees, None),
-                page_rotation_degrees,
-                "page_rotation_degrees={page_rotation_degrees} must pass through unchanged when not auto-rotated"
-            );
-        }
-
-        // Auto-rotated: a detector reading `applied_degrees` on the raw raster caused a
-        // pixel rotation of `(360 - applied_degrees) % 360`. When the detector's estimate
-        // matches the page's own `/Rotate` value, the raster is now upright and the
-        // residual must be 0 — no further reordering.
-        for page_rotation_degrees in [0u32, 90, 180, 270] {
-            assert_eq!(
-                PaddleOcrBackend::residual_rotation_for_reorder(page_rotation_degrees, Some(page_rotation_degrees)),
-                0,
-                "page_rotation_degrees={page_rotation_degrees} must fully cancel when the detector agrees with it"
-            );
-        }
-
-        // General composition table: residual = (page_rotation_degrees + 360 -
-        // applied_degrees) % 360, for every quarter-turn combination.
-        let cases: [(u32, u32, u32); 16] = [
-            (0, 90, 270),
-            (0, 180, 180),
-            (0, 270, 90),
-            (90, 90, 0),
-            (90, 180, 270),
-            (90, 270, 180),
-            (180, 90, 90),
-            (180, 180, 0),
-            (180, 270, 270),
-            (270, 90, 180),
-            (270, 180, 90),
-            (270, 270, 0),
-            (0, 0, 0),
-            (90, 0, 90),
-            (180, 0, 180),
-            (270, 0, 270),
-        ];
-        for (page_rotation_degrees, applied_degrees, expected_residual) in cases {
-            assert_eq!(
-                PaddleOcrBackend::residual_rotation_for_reorder(page_rotation_degrees, Some(applied_degrees)),
-                expected_residual,
-                "page_rotation_degrees={page_rotation_degrees}, applied_degrees={applied_degrees}"
-            );
-        }
+    fn paddle_ocr_backend_requires_upright_page_orientation() {
+        let backend = PaddleOcrBackend::default();
+        assert_eq!(
+            backend.capabilities().page_orientation_handling,
+            crate::plugins::PageOrientationHandling::RequiresUpright
+        );
     }
 
     #[test]
@@ -2274,6 +4042,37 @@ mod tests {
             PaddleOcrBackend::assemble_block_text(&blocks, false),
             "first visual line\nsecond visual line"
         );
+    }
+
+    #[test]
+    fn detector_boxes_on_one_visual_line_are_joined_left_to_right() {
+        let blocks = vec![
+            detailed_block("32,46", 220, 102, 40, 14),
+            detailed_block("CAM-01", 10, 100, 60, 15),
+            detailed_block("Camiseta algodao", 90, 101, 110, 15),
+            detailed_block("next row", 10, 140, 100, 15),
+        ];
+
+        assert_eq!(
+            PaddleOcrBackend::assemble_block_text(&blocks, false),
+            "CAM-01 Camiseta algodao 32,46\nnext row"
+        );
+    }
+
+    #[test]
+    fn build_ocr_document_groups_same_line_boxes_into_one_line() {
+        let elements = vec![
+            paddle_element_at("32,46", OcrElementLevel::Line, 220, 102, 40),
+            paddle_element_at("CAM-01", OcrElementLevel::Line, 10, 100, 60),
+            paddle_element_at("Camiseta algodao", OcrElementLevel::Line, 90, 101, 110),
+        ];
+
+        let doc = PaddleOcrBackend::build_ocr_document(&elements, &[]);
+
+        let texts: Vec<&str> = doc.elements.iter().map(|element| element.text.as_str()).collect();
+        assert_eq!(texts, ["CAM-01 Camiseta algodao 32,46"]);
+        let bbox = doc.elements[0].bbox.as_ref().expect("merged line must carry a bbox");
+        assert_eq!((bbox.x0, bbox.x1), (10.0, 260.0));
     }
 
     #[test]
@@ -2352,16 +4151,16 @@ mod tests {
     #[test]
     fn test_unrotated_image_metadata_uses_original_dimensions() {
         let image = image::RgbImage::new(3, 2);
-        let outcome = rotate_for_detected_orientation(
-            &image,
+        let (outcome, page) = rotate_for_detected_orientation(
+            image.clone(),
             crate::doc_orientation::OrientationResult {
                 degrees: 0,
                 confidence: 1.0,
             },
-        )
-        .expect("zero-degree orientation should not require a model or fail");
+        );
 
-        assert!(outcome.rotated_bytes.is_none());
+        assert!(!outcome.rotated);
+        assert_eq!(page, image);
         assert_eq!((outcome.processed_width, outcome.processed_height), (3, 2));
 
         let metadata = image_metadata(&outcome);
@@ -2386,19 +4185,16 @@ mod tests {
         let marker = image::Rgb([17, 31, 47]);
         image.put_pixel(0, 0, marker);
 
-        let outcome = rotate_for_detected_orientation(
-            &image,
+        let (outcome, rotated) = rotate_for_detected_orientation(
+            image,
             crate::doc_orientation::OrientationResult {
                 degrees: 90,
                 confidence: 1.0,
             },
-        )
-        .expect("in-memory rotation should succeed");
+        );
 
+        assert!(outcome.rotated);
         assert_eq!((outcome.processed_width, outcome.processed_height), (2, 3));
-        let rotated = image::load_from_memory(outcome.rotated_bytes.as_deref().expect("rotation should produce bytes"))
-            .expect("rotated PNG should decode")
-            .to_rgb8();
         assert_eq!(rotated.dimensions(), (2, 3));
         assert_eq!(*rotated.get_pixel(0, 2), marker);
 
@@ -2489,7 +4285,7 @@ mod tests {
     fn test_paddle_ocr_table_detection_disabled_by_default() {
         let backend = PaddleOcrBackend::new().unwrap();
         assert!(
-            !backend.supports_table_detection(),
+            !backend.capabilities().table_detection,
             "paddle has no table-vs-prose discriminator, so enabling it by default fabricates \
              wide garbage tables out of ordinary prose -- measured 390 fabricated rows on a \
              document containing no tables at all"
@@ -2500,7 +4296,7 @@ mod tests {
     fn test_paddle_ocr_table_detection_enabled() {
         let config = PaddleOcrConfig::default().with_table_detection(true);
         let backend = PaddleOcrBackend::with_config(config).unwrap();
-        assert!(backend.supports_table_detection());
+        assert!(backend.capabilities().table_detection);
     }
 
     #[test]
@@ -2520,6 +4316,24 @@ mod tests {
 
         let result = backend.process_image(&[], &config).await;
         assert!(result.is_err(), "Should error on empty image");
+    }
+
+    #[test]
+    fn test_paddle_ocr_probe_uses_the_paddle_ocr_settings_override() {
+        let backend = PaddleOcrBackend::new().unwrap();
+        let empty_cache = tempfile::tempdir().unwrap();
+        let config = OcrConfig {
+            backend: "paddle-ocr".to_string(),
+            paddle_ocr_settings: Some(PaddleOcrConfig::new("en").with_cache_dir(empty_cache.path().to_path_buf())),
+            ..Default::default()
+        };
+
+        let check = backend.probe(&config);
+
+        assert!(
+            matches!(check.status, crate::doctor::ProbeStatus::Skip),
+            "the probe must look for models in the override's cache dir: {check:?}"
+        );
     }
 
     #[test]
@@ -2691,7 +4505,7 @@ mod tests {
     /// Without the fix, `Table.bounding_box` is unconditionally `None`, so this test's
     /// equality assertion fails: `left` is `None` instead of
     /// `Some(BoundingBox { x0: 0.0, y0: 500.0, x1: 240.0, y1: 535.0 })`. That `None` is exactly
-    /// why nothing downstream (`pdf::structure::pipeline::table_bboxes_by_page` /
+    /// why nothing downstream (`pdf::structure::pipeline::tables::table_bboxes_by_page` /
     /// `filter_segments_by_table_bboxes`) can suppress the prose the table duplicates.
     #[test]
     fn build_ocr_tables_from_words_populates_bounding_box_from_region_extents() {
@@ -2723,6 +4537,160 @@ mod tests {
             }),
             "bounding_box must be derived from the region's word extents, not left None"
         );
+    }
+
+    /// The labels of a cover page sit at scattered positions. The grid passes the structural
+    /// validator, so only the shape rule keeps it out of the tables.
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn scattered_cover_labels_stay_text_not_a_table() {
+        let words = hocr_words_from(&[
+            ("HARBOR", 100, 500, 120, 20),
+            ("CITY", 400, 500, 80, 20),
+            ("Annual", 100, 540, 100, 20),
+            ("Review", 400, 540, 100, 20),
+            ("Seventh", 400, 580, 100, 20),
+            ("Edition", 520, 580, 100, 20),
+            ("Prepared", 100, 620, 100, 20),
+            ("for", 210, 620, 40, 20),
+            ("the", 260, 620, 40, 20),
+            ("council", 310, 620, 90, 20),
+            ("Office", 100, 660, 80, 20),
+            ("of", 190, 660, 30, 20),
+            ("Planning", 240, 660, 100, 20),
+            ("Spring", 100, 700, 80, 20),
+            ("Volume", 200, 700, 90, 20),
+            ("Two", 310, 700, 50, 20),
+        ]);
+        let region = crate::table_core::cluster_words_into_table_regions(&words)
+            .into_iter()
+            .next()
+            .expect("the labels form one candidate region");
+        let cells = reconstruct_table(&region, TABLE_COLUMN_ALIGNMENT_THRESHOLD_PX, 0.5);
+        let accepted = crate::pdf::table_reconstruct::post_process_table(cells, false, false)
+            .expect("the structural validator accepts the staircase, so the shape rule is the only gate");
+        assert!(accepted.len() >= 4, "the staircase keeps one row per label");
+
+        let built = PaddleOcrBackend::build_ocr_tables_from_words(&words);
+
+        assert!(built.tables.is_empty(), "scattered labels are text, not a table");
+        assert_eq!(
+            built.rejected_candidates, 1,
+            "the shape rule counts the rejected candidate"
+        );
+    }
+
+    /// A candidate that the shape rule rejects claims no line of the page document, so every line
+    /// of the cover stays in the page text. ~keep
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn lines_of_a_rejected_candidate_stay_in_the_page_document() {
+        let words = hocr_words_from(&[
+            ("HARBOR", 100, 500, 120, 20),
+            ("CITY", 400, 500, 80, 20),
+            ("Annual", 100, 540, 100, 20),
+            ("Review", 400, 540, 100, 20),
+            ("Seventh", 400, 580, 100, 20),
+            ("Edition", 520, 580, 100, 20),
+            ("Prepared", 100, 620, 100, 20),
+            ("for", 210, 620, 40, 20),
+            ("the", 260, 620, 40, 20),
+            ("council", 310, 620, 90, 20),
+            ("Office", 100, 660, 80, 20),
+            ("of", 190, 660, 30, 20),
+            ("Planning", 240, 660, 100, 20),
+            ("Spring", 100, 700, 80, 20),
+            ("Volume", 200, 700, 90, 20),
+            ("Two", 310, 700, 50, 20),
+        ]);
+        let built = PaddleOcrBackend::build_ocr_tables_from_words(&words);
+        assert!(built.tables.is_empty(), "the cover is text, not a table");
+        assert_eq!(
+            built.rejected_candidates, 1,
+            "the cover must reach the rule as a candidate"
+        );
+
+        let lines = [
+            ("HARBOR CITY", 100, 500, 380),
+            ("Annual Review", 100, 540, 400),
+            ("Seventh Edition", 400, 580, 220),
+            ("Prepared for the council", 100, 620, 300),
+            ("Office of Planning", 100, 660, 240),
+            ("Spring Volume Two", 100, 700, 260),
+        ];
+        let elements: Vec<OcrElement> = lines
+            .iter()
+            .map(|(text, left, top, width)| paddle_element_at(text, OcrElementLevel::Line, *left, *top, *width))
+            .collect();
+
+        let doc = PaddleOcrBackend::build_ocr_document(&elements, &built.tables);
+
+        let texts: Vec<&str> = doc.elements.iter().map(|element| element.text.as_str()).collect();
+        let expected: Vec<&str> = lines.iter().map(|line| line.0).collect();
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn table_rejection_warning_reports_structurally_rejected_candidates() {
+        assert!(PaddleOcrBackend::table_rejection_warning(0).is_none());
+
+        let warning = PaddleOcrBackend::table_rejection_warning(2).expect("rejected candidates must be reported");
+        assert_eq!(warning.source, "paddle-ocr-table-detection");
+        assert_eq!(
+            warning.message,
+            "PaddleOCR rejected 2 table candidate region(s) during structural validation"
+        );
+    }
+
+    fn paddle_element_at(text: &str, level: OcrElementLevel, left: u32, top: u32, width: u32) -> OcrElement {
+        OcrElement::new(
+            text,
+            crate::types::OcrBoundingGeometry::Rectangle {
+                left,
+                top,
+                width,
+                height: 15,
+            },
+            crate::types::OcrConfidence::from_paddle(0.9, 0.9),
+        )
+        .with_level(level)
+    }
+
+    /// The lines a detected table carries must not also stay in the page document (#1571), or the
+    /// standalone-image route renders every row twice: once per line, then as the table.
+    #[test]
+    fn build_ocr_document_drops_lines_a_detected_table_carries() {
+        let rows = [
+            ("Energy", "186", "372"),
+            ("Fat", "1,5", "3,0"),
+            ("Protein", "3,0", "6,0"),
+            ("Salt", "0,1", "0,2"),
+        ];
+        let mut lines = vec![paddle_element_at("Nutrition facts", OcrElementLevel::Line, 0, 0, 150)];
+        let mut words = vec![
+            paddle_element_at("Nutrition", OcrElementLevel::Word, 0, 0, 90),
+            paddle_element_at("facts", OcrElementLevel::Word, 100, 0, 50),
+        ];
+        for (row, (label, per_100, per_serving)) in rows.iter().enumerate() {
+            let top = 200 + row as u32 * 25;
+            let line = format!("{label} {per_100} {per_serving}");
+            lines.push(paddle_element_at(&line, OcrElementLevel::Line, 0, top, 340));
+            words.push(paddle_element_at(label, OcrElementLevel::Word, 0, top, 80));
+            words.push(paddle_element_at(per_100, OcrElementLevel::Word, 200, top, 40));
+            words.push(paddle_element_at(per_serving, OcrElementLevel::Word, 300, top, 40));
+        }
+        let table_elements = lines.iter().chain(&words).cloned().collect::<Vec<_>>();
+        let built = PaddleOcrBackend::build_ocr_tables_from_words(&elements_to_hocr_words(&table_elements, 0.3));
+        assert_eq!(
+            built.tables.len(),
+            1,
+            "the nutrition grid must be detected as one table"
+        );
+
+        let doc = PaddleOcrBackend::build_ocr_document(&lines, &built.tables);
+
+        let texts: Vec<&str> = doc.elements.iter().map(|element| element.text.as_str()).collect();
+        assert_eq!(texts, ["Nutrition facts"], "only the line outside the table may remain");
     }
 
     /// Two tables stacked vertically with a large blank gap between them must become two

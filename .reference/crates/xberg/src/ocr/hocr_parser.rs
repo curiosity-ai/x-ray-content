@@ -16,8 +16,13 @@
 //!         ocrx_word  →  word text with bbox and confidence
 //! ```
 
+use std::collections::{HashMap, HashSet};
+
 use memchr::memchr;
 
+use crate::ocr::table::ExactTableRows;
+use crate::ocr::table::tsv_parser::text_without_underscore_marks;
+use crate::table_core::HocrWord;
 use crate::types::extraction::BoundingBox;
 use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
 use crate::types::ocr_elements::{OcrBoundingGeometry, OcrConfidence, OcrElementLevel};
@@ -94,7 +99,10 @@ pub(crate) fn parse_hocr_to_internal_document_with_page_offset(
 /// Parsed hOCR plus bounded counters needed by the OCR warning pipeline. ~keep
 pub(crate) struct HocrParseResult {
     pub document: InternalDocument,
+    /// Lines the dictionary filter judged noise, including the ones kept for their numerals.
     pub dictionary_filtered_line_count: usize,
+    /// The judged lines kept because they hold a numeral; the rest were removed.
+    pub dictionary_kept_numeral_line_count: usize,
     pub retained_word_confidence_stats: RetainedWordConfidenceStats,
 }
 
@@ -182,12 +190,327 @@ pub(crate) fn parse_hocr_to_internal_document_with_page_offset_and_stats(
     dictionary_filter: Option<&DictionaryLineFilter<'_>>,
     page_offset: u32,
 ) -> HocrParseResult {
+    parse_hocr_document(
+        hocr_html,
+        page_offset,
+        HocrLinePolicy {
+            dictionary_filter,
+            protected_words: None,
+            table_rows: None,
+            claimed_words: None,
+            occurrences: None,
+            ..Default::default()
+        },
+    )
+}
+
+/// Selected bytes of one hOCR word within its serialized paragraph. The ID is
+/// the opening tag byte offset in the exact hOCR input to this read. ~keep
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HocrWordOccurrence {
+    pub(crate) id: usize,
+    pub(crate) element: u32,
+    pub(crate) bytes: std::ops::Range<usize>,
+    pub(crate) bounds: [u32; 4],
+}
+
+#[derive(Default)]
+struct HocrOccurrenceCapture {
+    words: Vec<HocrWordOccurrence>,
+    exhausted: bool,
+    serialized_bytes: usize,
+}
+
+pub(crate) fn parse_hocr_with_occurrences(
+    hocr_html: &str,
+    dictionary_filter: Option<&DictionaryLineFilter<'_>>,
+    page_offset: u32,
+) -> (HocrParseResult, Option<Vec<HocrWordOccurrence>>) {
+    let mut capture = HocrOccurrenceCapture::default();
+    let result = parse_hocr_document(
+        hocr_html,
+        page_offset,
+        HocrLinePolicy {
+            dictionary_filter,
+            protected_words: None,
+            table_rows: None,
+            claimed_words: None,
+            occurrences: Some(&mut capture),
+            ..Default::default()
+        },
+    );
+    (result, (!capture.exhausted).then_some(capture.words))
+}
+
+pub(crate) type PositionedWord = ([u32; 4], String);
+
+#[derive(Default)]
+struct HocrLinePolicy<'a> {
+    dictionary_filter: Option<&'a DictionaryLineFilter<'a>>,
+    protected_words: Option<&'a HashSet<PositionedWord>>,
+    table_rows: Option<(&'a BoundingBox, ExactTableRows)>,
+    claimed_words: Option<HashSet<PositionedWord>>,
+    occurrences: Option<&'a mut HocrOccurrenceCapture>,
+    /// Keeps only the lines whose box is in the set.
+    kept_lines: Option<&'a HashSet<[u32; 4]>>,
+    /// Receives the lines that remain after every other policy.
+    #[cfg(all(feature = "quality", feature = "pdf", not(target_arch = "wasm32")))]
+    line_sink: Option<&'a mut Vec<HocrLineSummary>>,
+    /// Replaces the words of the lines whose box is a key, after the other policies.
+    replacements: Option<&'a HashMap<[u32; 4], Vec<WordReading>>>,
+    /// [`crate::table_core::word_spacing::letter_spaced_pitch`] of every word in the hOCR.
+    letter_spaced_pitch: Option<f64>,
+}
+
+/// One word of a read: its box, its text and its confidence.
+#[derive(Debug, Clone)]
+pub(crate) struct WordReading {
+    pub(crate) bbox: [u32; 4],
+    pub(crate) text: String,
+    pub(crate) confidence: f64,
+}
+
+/// One physical line of a hOCR read: the box of its words, its text and the mean confidence of
+/// its words.
+#[cfg(all(feature = "quality", feature = "pdf", not(target_arch = "wasm32")))]
+pub(crate) struct HocrLineSummary {
+    pub(crate) bbox: [u32; 4],
+    pub(crate) text: String,
+    pub(crate) confidence: f64,
+    pub(crate) words: Vec<WordReading>,
+}
+
+fn line_box(line: &HocrLineInfo) -> Option<[u32; 4]> {
+    line.words
+        .iter()
+        .filter(|word| word.x1 > 0 || word.y1 > 0)
+        .fold(None, |bounds: Option<[u32; 4]>, word| {
+            Some(match bounds {
+                None => [word.x0, word.y0, word.x1, word.y1],
+                Some(b) => [
+                    b[0].min(word.x0),
+                    b[1].min(word.y0),
+                    b[2].max(word.x1),
+                    b[3].max(word.y1),
+                ],
+            })
+        })
+}
+
+#[cfg(all(feature = "quality", feature = "pdf", not(target_arch = "wasm32")))]
+fn line_summary(line: &HocrLineInfo) -> Option<HocrLineSummary> {
+    let bbox = line_box(line)?;
+    let text = line
+        .words
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let confidences: Vec<f64> = line.words.iter().filter_map(|word| word.confidence).collect();
+    let confidence = if confidences.is_empty() {
+        0.0
+    } else {
+        confidences.iter().sum::<f64>() / confidences.len() as f64
+    };
+    let words = line
+        .words
+        .iter()
+        .filter(|word| word.x1 > 0 || word.y1 > 0)
+        .map(|word| WordReading {
+            bbox: [word.x0, word.y0, word.x1, word.y1],
+            text: word.text.clone(),
+            confidence: word.confidence.unwrap_or(0.0),
+        })
+        .collect();
+    Some(HocrLineSummary {
+        bbox,
+        text,
+        confidence,
+        words,
+    })
+}
+
+/// The lines of a hOCR read, in document order, after the dictionary filter.
+#[cfg(all(feature = "quality", feature = "pdf", not(target_arch = "wasm32")))]
+pub(crate) fn hocr_line_summaries(
+    hocr_html: &str,
+    dictionary_filter: Option<&DictionaryLineFilter<'_>>,
+    protected: Option<&HashSet<PositionedWord>>,
+) -> Vec<HocrLineSummary> {
+    let mut lines = Vec::new();
+    parse_hocr_document(
+        hocr_html,
+        0,
+        HocrLinePolicy {
+            dictionary_filter,
+            protected_words: protected,
+            table_rows: None,
+            claimed_words: None,
+            line_sink: Some(&mut lines),
+            ..Default::default()
+        },
+    );
+    lines
+}
+
+/// Parses a hOCR read of a merged page: only the lines whose box is in `kept` stay, the words of
+/// the lines in `replacements` are replaced, and the rows of `table` are claimed out of the lines.
+#[cfg(all(feature = "quality", feature = "pdf", not(target_arch = "wasm32")))]
+pub(crate) fn parse_hocr_merge_lines(
+    hocr_html: &str,
+    dictionary_filter: Option<&DictionaryLineFilter<'_>>,
+    page_offset: u32,
+    kept: &HashSet<[u32; 4]>,
+    replacements: Option<&HashMap<[u32; 4], Vec<WordReading>>>,
+    table: Option<(&BoundingBox, &[Vec<String>])>,
+    protected: Option<&HashSet<PositionedWord>>,
+) -> HocrParseResult {
+    parse_hocr_document(
+        hocr_html,
+        page_offset,
+        HocrLinePolicy {
+            dictionary_filter,
+            protected_words: protected,
+            table_rows: table.map(|(bbox, cells)| (bbox, ExactTableRows::new(cells))),
+            claimed_words: None,
+            occurrences: None,
+            kept_lines: Some(kept),
+            replacements,
+            ..Default::default()
+        },
+    )
+}
+
+/// The words of the rejected table regions, by box and text.
+pub(crate) fn protected_table_words(rejected_regions: &[Vec<HocrWord>]) -> HashSet<PositionedWord> {
+    rejected_regions
+        .iter()
+        .flatten()
+        .map(|word| {
+            (
+                [
+                    word.left,
+                    word.top,
+                    word.left.saturating_add(word.width),
+                    word.top.saturating_add(word.height),
+                ],
+                text_without_underscore_marks(&word.text).trim().to_owned(),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn parse_hocr_preserving_rejected_table_words(
+    hocr_html: &str,
+    dictionary_filter: &DictionaryLineFilter<'_>,
+    page_offset: u32,
+    rejected_regions: &[Vec<HocrWord>],
+) -> HocrParseResult {
+    let protected_words = protected_table_words(rejected_regions);
+    parse_hocr_document(
+        hocr_html,
+        page_offset,
+        HocrLinePolicy {
+            dictionary_filter: Some(dictionary_filter),
+            protected_words: Some(&protected_words),
+            table_rows: None,
+            claimed_words: None,
+            occurrences: None,
+            ..Default::default()
+        },
+    )
+}
+
+/// Remove exact table rows while the parser still has each physical line's word boxes. With
+/// `ignore_marks`, rows are compared without leader artifacts, so a dot leader or a stray mark
+/// the table cell lacks does not keep the line (#2503).
+pub(crate) fn parse_hocr_without_claimed_table_rows(
+    hocr_html: &str,
+    page_offset: u32,
+    bbox: &BoundingBox,
+    cells: &[Vec<String>],
+    ignore_marks: bool,
+) -> InternalDocument {
+    let rows = if ignore_marks {
+        ExactTableRows::ignoring_marks(cells)
+    } else {
+        ExactTableRows::new(cells)
+    };
+    parse_hocr_document(
+        hocr_html,
+        page_offset,
+        HocrLinePolicy {
+            dictionary_filter: None,
+            protected_words: None,
+            table_rows: Some((bbox, rows)),
+            claimed_words: None,
+            occurrences: None,
+            ..Default::default()
+        },
+    )
+    .document
+}
+
+pub(crate) fn parse_hocr_without_proved_table_fragments(
+    hocr_html: &str,
+    page_offset: u32,
+    words: Vec<&HocrWord>,
+) -> InternalDocument {
+    parse_hocr_document(hocr_html, page_offset, proved_fragment_policy(words)).document
+}
+
+#[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+pub(crate) fn hocr_matches_all_proved_table_fragments(
+    hocr_html: &str,
+    page_offset: u32,
+    words: Vec<&HocrWord>,
+) -> bool {
+    let count = words.len();
+    let mut policy = proved_fragment_policy(words);
+    if count == 0 || policy.claimed_words.as_ref().is_none_or(|keys| keys.len() != count) {
+        return false;
+    }
+    let result = parse_hocr_document_with_policy(hocr_html, page_offset, &mut policy);
+    result.document.elements.is_empty() && policy.claimed_words.is_some_and(|keys| keys.is_empty())
+}
+
+fn proved_fragment_policy(words: Vec<&HocrWord>) -> HocrLinePolicy<'static> {
+    let claimed_words = words
+        .into_iter()
+        .map(|word| {
+            (
+                [word.left, word.top, word.left + word.width, word.top + word.height],
+                word.text.clone(),
+            )
+        })
+        .collect();
+    HocrLinePolicy {
+        dictionary_filter: None,
+        protected_words: None,
+        table_rows: None,
+        claimed_words: Some(claimed_words),
+        occurrences: None,
+        ..Default::default()
+    }
+}
+
+fn parse_hocr_document(hocr_html: &str, page_offset: u32, mut line_policy: HocrLinePolicy<'_>) -> HocrParseResult {
+    parse_hocr_document_with_policy(hocr_html, page_offset, &mut line_policy)
+}
+
+fn parse_hocr_document_with_policy(
+    hocr_html: &str,
+    page_offset: u32,
+    line_policy: &mut HocrLinePolicy<'_>,
+) -> HocrParseResult {
     let mut doc = InternalDocument::new("ocr");
     doc.mime_type = "application/x-hocr".to_string();
+    line_policy.letter_spaced_pitch = hocr_letter_spaced_pitch(hocr_html);
 
     let mut element_index: u32 = 0;
     let mut last_page: Option<u32> = None;
     let mut dictionary_filtered_line_count = 0usize;
+    let mut dictionary_kept_numeral_line_count = 0usize;
     let mut retained_word_confidence_stats = RetainedWordConfidenceStats::default();
 
     let bytes = hocr_html.as_bytes();
@@ -245,17 +568,18 @@ pub(crate) fn parse_hocr_to_internal_document_with_page_offset_and_stats(
                 .next()
                 .unwrap_or("p")
                 .to_ascii_lowercase();
-            let (paragraph, end_pos, filtered_lines) = parse_paragraph(
+            let (paragraph, end_pos, (filtered_lines, kept_numeral_lines)) = parse_paragraph(
                 hocr_html,
                 pos,
                 last_page.unwrap_or(page_offset),
                 element_index,
                 &par_tag_name,
-                dictionary_filter,
+                line_policy,
                 &mut retained_word_confidence_stats,
             );
             pos = end_pos;
             dictionary_filtered_line_count = dictionary_filtered_line_count.saturating_add(filtered_lines);
+            dictionary_kept_numeral_line_count = dictionary_kept_numeral_line_count.saturating_add(kept_numeral_lines);
 
             if let Some(mut elem) = paragraph {
                 if let Some(block) = block_extents.last() {
@@ -279,6 +603,7 @@ pub(crate) fn parse_hocr_to_internal_document_with_page_offset_and_stats(
     HocrParseResult {
         document: doc,
         dictionary_filtered_line_count,
+        dictionary_kept_numeral_line_count,
         retained_word_confidence_stats,
     }
 }
@@ -414,6 +739,7 @@ fn parse_quoted_value(part: &str) -> Option<String> {
 
 /// A word extracted from hOCR with its metadata.
 struct HocrWordInfo {
+    input_offset: usize,
     text: String,
     x0: u32,
     y0: u32,
@@ -521,10 +847,34 @@ pub(crate) const MIN_DICT_CANDIDATES_FOR_LINE: usize = 2;
 /// positive is far lower.
 pub(crate) const DEFAULT_DICT_INVALID_LINE_RATIO: f64 = 0.6;
 
+/// Mean `x_wconf` (0-100) at or above which a line is text however many of its words the dictionary
+/// rejects (#4044).
+///
+/// Measured with Tesseract 5 on 300 ppi rasters, as the mean over all words of a line. Lines of invented
+/// capitalised names read at 88 to 92, in three fonts, clean and blurred. Lines of random consonant strings
+/// rendered as cleanly as the names read at 45 to 85 (the committed `ocr_numeral_noise_2851` fixture, the
+/// line shapes this filter exists to drop, reads at 82 and 86), and garbage glyph strings read from a noisy
+/// raster at 17 to 55, because the stray marks around the few legible tokens are read at 0 to 50. 88 is the
+/// lowest line mean of the names and sits above every noise line measured. A line without any word
+/// confidence is judged by the dictionary alone.
+const MIN_CONFIDENT_LINE_MEAN_WCONF: f64 = 88.0;
+
+/// Mean word confidence of `line`, or `None` when no word carries one.
+fn mean_word_confidence(line: &HocrLineInfo) -> Option<f64> {
+    let (sum, count) = line
+        .words
+        .iter()
+        .filter_map(|word| word.confidence)
+        .filter(|confidence| confidence.is_finite())
+        .fold((0.0, 0usize), |(sum, count), confidence| (sum + confidence, count + 1));
+    (count > 0).then(|| sum / count as f64)
+}
+
 /// Whether `line`'s dictionary-checkable words are, on balance, not real words.
 ///
 /// Returns `false` (never noise) for a line with fewer than
-/// [`MIN_DICT_CANDIDATES_FOR_LINE`] checkable words — see that constant's doc comment.
+/// [`MIN_DICT_CANDIDATES_FOR_LINE`] checkable words — see that constant's doc comment — and for a line
+/// whose mean word confidence reaches [`MIN_CONFIDENT_LINE_MEAN_WCONF`].
 fn is_dictionary_noise_line(line: &HocrLineInfo, filter: &DictionaryLineFilter<'_>) -> bool {
     let mut candidates = 0usize;
     let mut invalid = 0usize;
@@ -545,7 +895,24 @@ fn is_dictionary_noise_line(line: &HocrLineInfo, filter: &DictionaryLineFilter<'
     if candidates < MIN_DICT_CANDIDATES_FOR_LINE {
         return false;
     }
-    (invalid as f64 / candidates as f64) > filter.max_invalid_ratio
+    if (invalid as f64 / candidates as f64) <= filter.max_invalid_ratio {
+        return false;
+    }
+    !mean_word_confidence(line).is_some_and(|mean| mean >= MIN_CONFIDENT_LINE_MEAN_WCONF)
+}
+
+/// Whether any word on `line` holds a numeral: a dictionary cannot judge a number, and a number
+/// the OCR read is data, so dropping its line loses it from the content. ~keep
+fn holds_numeral(line: &HocrLineInfo) -> bool {
+    line.words.iter().any(|word| word.text.chars().any(char::is_numeric))
+}
+
+fn line_matches_rejected_table_words(line: &HocrLineInfo, protected_words: &HashSet<PositionedWord>) -> bool {
+    line.words.iter().all(|word| {
+        word.x0 < word.x1
+            && word.y0 < word.y1
+            && protected_words.contains(&([word.x0, word.y0, word.x1, word.y1], word.text.clone()))
+    })
 }
 
 /// Attribute key holding the paragraph's average word font size (points, as a
@@ -626,15 +993,19 @@ fn aggregate_word_style(words: &[&HocrWordInfo]) -> WordStyleAggregate {
     let bold_count = words.iter().filter(|w| w.is_bold).count() as f64;
     let italic_count = words.iter().filter(|w| w.is_italic).count() as f64;
 
-    let mut font_name_counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut font_name_counts: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
     for word in words {
         if let Some(ref name) = word.font_name {
             *font_name_counts.entry(name.as_str()).or_insert(0) += 1;
         }
     }
+    // Ascending name order with a strict comparison: ties go to the lexically smallest name.
     let dominant_font_name = font_name_counts
         .into_iter()
-        .max_by_key(|(_, count)| *count)
+        .fold(None, |best: Option<(&str, u32)>, (name, count)| match best {
+            Some((_, best_count)) if best_count >= count => best,
+            _ => Some((name, count)),
+        })
         .map(|(name, _)| name.to_string());
 
     WordStyleAggregate {
@@ -677,9 +1048,9 @@ fn parse_paragraph(
     page: u32,
     element_index: u32,
     par_tag: &str,
-    dictionary_filter: Option<&DictionaryLineFilter<'_>>,
+    line_policy: &mut HocrLinePolicy<'_>,
     retained_word_confidence_stats: &mut RetainedWordConfidenceStats,
-) -> (Option<InternalElement>, usize, usize) {
+) -> (Option<InternalElement>, usize, (usize, usize)) {
     let bytes = html.as_bytes();
     let mut pos = start;
 
@@ -741,14 +1112,16 @@ fn parse_paragraph(
             let props = parse_title_properties(&title);
 
             let word_text = extract_inner_text(html, pos);
-            let trimmed = decode_html_entities(&word_text);
-            let trimmed = trimmed.trim();
+            let decoded = decode_html_entities(&word_text);
+            let normalized = text_without_underscore_marks(decoded.trim());
+            let trimmed = normalized.trim();
 
             pos = skip_to_matching_close(html, pos, &tag_name);
 
             if !trimmed.is_empty() {
                 let (x0, y0, x1, y1) = props.bbox.unwrap_or((0, 0, 0, 0));
                 current_line.words.push(HocrWordInfo {
+                    input_offset: tag_start,
                     text: trimmed.to_string(),
                     x0,
                     y0,
@@ -770,33 +1143,100 @@ fn parse_paragraph(
         }
     }
 
-    let mut removed_line_count = 0usize;
-    if let Some(filter) = dictionary_filter {
+    let mut flagged_line_count = 0usize;
+    let mut kept_numeral_line_count = 0usize;
+    if let Some(filter) = line_policy.dictionary_filter {
         let lines_before = lines.len();
-        lines.retain(|line| !is_dictionary_noise_line(line, filter));
-        removed_line_count = lines_before - lines.len();
-        if removed_line_count > 0 {
+        lines.retain(|line| {
+            let noise = is_dictionary_noise_line(line, filter)
+                && !line_policy
+                    .protected_words
+                    .is_some_and(|words| line_matches_rejected_table_words(line, words));
+            // A number the OCR read is data the dictionary cannot judge, so its line stays. It still
+            // counts as judged noise: table detection, the scan-grid and sparse-grid proofs, the
+            // reparse of fragmented table rows and the restore of rejected table words read that count. ~keep
+            let keep_numeral = noise && holds_numeral(line);
+            kept_numeral_line_count += usize::from(keep_numeral);
+            !noise || keep_numeral
+        });
+        flagged_line_count = lines_before - lines.len() + kept_numeral_line_count;
+        if flagged_line_count > 0 {
             tracing::debug!(
                 page,
-                removed_line_count,
+                flagged_line_count,
+                kept_numeral_line_count,
                 max_invalid_ratio = filter.max_invalid_ratio,
-                "removed OCR line(s) whose dictionary-checkable words are mostly not real words"
+                "judged OCR line(s) as noise because their dictionary-checkable words are mostly not real words"
             );
         }
     }
 
+    if let Some(kept) = line_policy.kept_lines {
+        lines.retain(|line| line_box(line).is_some_and(|bounds| kept.contains(&bounds)));
+    }
+    if let Some((bbox, rows)) = line_policy.table_rows.as_mut() {
+        lines.retain(|line| {
+            !line_is_inside_table(line, bbox)
+                || !rows.claim(line.words.iter().flat_map(|word| word.text.split_whitespace()))
+        });
+    }
+
+    if let Some(words) = line_policy.claimed_words.as_mut() {
+        lines.retain(|line| !claim_proved_table_fragment(line, words));
+    }
+
+    if let Some(replacements) = line_policy.replacements {
+        for line in &mut lines {
+            let Some(words) = line_box(line).and_then(|bounds| replacements.get(&bounds)) else {
+                continue;
+            };
+            let old = std::mem::take(&mut line.words);
+            // The line keeps the height of the first read, whatever boxes the second read gives its words: the
+            // font size and the heading decision of the line come from that height. ~keep
+            let top = old.iter().map(|word| word.y0).min();
+            let bottom = old.iter().map(|word| word.y1).max();
+            line.words = words
+                .iter()
+                .filter_map(|word| {
+                    let overlap =
+                        |old: &HocrWordInfo| i64::from(old.x1.min(word.bbox[2])) - i64::from(old.x0.max(word.bbox[0]));
+                    let donor = old.iter().max_by_key(|candidate| overlap(candidate))?;
+                    Some(HocrWordInfo {
+                        input_offset: donor.input_offset,
+                        text: word.text.clone(),
+                        x0: word.bbox[0],
+                        y0: top.unwrap_or(word.bbox[1]),
+                        x1: word.bbox[2],
+                        y1: bottom.unwrap_or(word.bbox[3]),
+                        confidence: Some(word.confidence),
+                        font_size: donor.font_size,
+                        text_angle: donor.text_angle,
+                        font_name: donor.font_name.clone(),
+                        is_bold: donor.is_bold,
+                        is_italic: donor.is_italic,
+                    })
+                })
+                .collect();
+        }
+    }
+    #[cfg(all(feature = "quality", feature = "pdf", not(target_arch = "wasm32")))]
+    if let Some(sink) = line_policy.line_sink.as_mut() {
+        sink.extend(lines.iter().filter_map(line_summary));
+    }
+
     let all_words: Vec<&HocrWordInfo> = lines.iter().flat_map(|l| l.words.iter()).collect();
     if all_words.is_empty() {
-        return (None, pos, removed_line_count);
+        return (None, pos, (flagged_line_count, kept_numeral_line_count));
     }
 
     let style = aggregate_word_style(&all_words);
 
-    let text: String = lines
-        .iter()
-        .map(|line| line.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = serialize_selected_hocr_lines(
+        &lines,
+        element_index,
+        line_policy.letter_spaced_pitch,
+        line_policy.occurrences.as_deref_mut(),
+    );
 
     let mut min_x0 = u32::MAX;
     let mut min_y0 = u32::MAX;
@@ -997,7 +1437,147 @@ fn parse_paragraph(
         }
     }
 
-    (Some(elem), pos, removed_line_count)
+    (Some(elem), pos, (flagged_line_count, kept_numeral_line_count))
+}
+
+fn serialize_selected_hocr_lines(
+    lines: &[HocrLineInfo],
+    element: u32,
+    letter_spaced_pitch: Option<f64>,
+    mut capture: Option<&mut HocrOccurrenceCapture>,
+) -> String {
+    let mut text = String::new();
+    for (line_index, line) in lines.iter().enumerate() {
+        if line_index != 0 {
+            text.push('\n');
+        }
+        let letter_spaced_pitch = crate::table_core::word_spacing::line_letter_spaced_pitch(
+            line.words.iter().map(|word| {
+                let glyphs = word.text.chars().filter(|character| !character.is_whitespace()).count();
+                (f64::from(word.x0), f64::from(word.x1), glyphs)
+            }),
+            letter_spaced_pitch,
+        );
+        for (word_index, word) in line.words.iter().enumerate() {
+            if let Some(previous) = word_index.checked_sub(1).map(|index| &line.words[index]) {
+                let gap = hocr_word_gap(previous, word);
+                if !crate::table_core::word_spacing::joins_without_space(&previous.text, &word.text, gap)
+                    && !crate::table_core::word_spacing::joins_letter_spaced(gap, letter_spaced_pitch)
+                {
+                    text.push(' ');
+                }
+            }
+            let start = text.len();
+            text.push_str(&word.text);
+            if let Some(capture) = capture.as_mut() {
+                capture.record(element, start..text.len(), word);
+            }
+        }
+    }
+    text
+}
+
+/// [`crate::table_core::word_spacing::letter_spaced_pitch`] of the `ocrx_word`s of `hocr_html`, each
+/// line being the words after one `ocr_line` or `ocrx_line` tag.
+fn hocr_letter_spaced_pitch(hocr_html: &str) -> Option<f64> {
+    let bytes = hocr_html.as_bytes();
+    let mut lines: Vec<Vec<(f64, f64, usize)>> = Vec::new();
+    let mut pos = 0;
+    while let Some(tag_start) = memchr(b'<', &bytes[pos..]).map(|i| pos + i) {
+        let Some(tag_end) = memchr(b'>', &bytes[tag_start..]).map(|i| tag_start + i) else {
+            break;
+        };
+        let tag_content = &hocr_html[tag_start + 1..tag_end];
+        pos = tag_end + 1;
+        if tag_content.starts_with('/') || tag_content.ends_with('/') {
+            continue;
+        }
+        if has_class(tag_content, "ocr_line") || has_class(tag_content, "ocrx_line") {
+            lines.push(Vec::new());
+        } else if has_class(tag_content, "ocrx_word")
+            && let Some(line) = lines.last_mut()
+            && let Some((x0, _, x1, _)) = parse_title_properties(&extract_title_attr(tag_content)).bbox
+        {
+            let glyphs = decode_html_entities(&extract_inner_text(hocr_html, pos))
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .count();
+            if glyphs > 0 {
+                line.push((f64::from(x0), f64::from(x1), glyphs));
+            }
+        }
+    }
+    crate::table_core::word_spacing::letter_spaced_pitch(lines)
+}
+
+/// A word without a `bbox` parses as an all-zero box, which carries no gap. ~keep
+fn hocr_word_gap(previous: &HocrWordInfo, next: &HocrWordInfo) -> Option<(f64, f64)> {
+    let has_box = |word: &HocrWordInfo| word.x1 > word.x0 && word.y1 > word.y0;
+    // Eager `then_some` would underflow the `u32` widths of a missing box. ~keep
+    if !(has_box(previous) && has_box(next)) {
+        return None;
+    }
+    Some(crate::table_core::word_spacing::box_gap(
+        (
+            previous.x0,
+            previous.y0,
+            previous.x1 - previous.x0,
+            previous.y1 - previous.y0,
+        ),
+        (next.x0, next.y0, next.x1 - next.x0, next.y1 - next.y0),
+    ))
+}
+
+impl HocrOccurrenceCapture {
+    fn record(&mut self, element: u32, bytes: std::ops::Range<usize>, word: &HocrWordInfo) {
+        const MAX_TRACKED_WORDS: usize = 1024;
+        const MAX_TRACKED_TEXT_BYTES: usize = 16 * 1024;
+        if self.exhausted {
+            return;
+        }
+        self.serialized_bytes = self.serialized_bytes.saturating_add(word.text.len());
+        if self.words.len() == MAX_TRACKED_WORDS || self.serialized_bytes > MAX_TRACKED_TEXT_BYTES {
+            self.words.clear();
+            self.exhausted = true;
+            return;
+        }
+        self.words.push(HocrWordOccurrence {
+            id: word.input_offset,
+            element,
+            bytes,
+            bounds: [word.x0, word.y0, word.x1, word.y1],
+        });
+    }
+}
+
+fn claim_proved_table_fragment(line: &HocrLineInfo, words: &mut HashSet<PositionedWord>) -> bool {
+    if line.words.is_empty() {
+        return false;
+    }
+    let fragment: HashSet<_> = line
+        .words
+        .iter()
+        .map(|word| ([word.x0, word.y0, word.x1, word.y1], word.text.clone()))
+        .collect();
+    if fragment.len() != line.words.len() || !fragment.is_subset(words) {
+        return false;
+    }
+    for word in fragment {
+        words.remove(&word);
+    }
+    true
+}
+
+fn line_is_inside_table(line: &HocrLineInfo, bbox: &BoundingBox) -> bool {
+    !line.words.is_empty()
+        && line.words.iter().all(|word| {
+            word.x0 < word.x1
+                && word.y0 < word.y1
+                && f64::from(word.x0) >= bbox.x0
+                && f64::from(word.y0) >= bbox.y0
+                && f64::from(word.x1) <= bbox.x1
+                && f64::from(word.y1) <= bbox.y1
+        })
 }
 
 /// Check if a tag's class attribute contains the given class name.
@@ -1179,6 +1759,88 @@ mod tests {
         assert!((conf.recognition - 0.925).abs() < 0.01);
     }
 
+    /// One paragraph whose lines hold `(word, gap after it)` pairs, `pitch` pixels per glyph.
+    fn spaced_hocr(pitch: u32, lines: &[&[(&str, u32)]]) -> String {
+        let mut hocr =
+            String::from(r#"<div class="ocr_page" title="bbox 0 0 3000 3000; ppageno 0"><p class="ocr_par">"#);
+        for (index, line) in lines.iter().enumerate() {
+            let top = 100 + 60 * index as u32;
+            hocr.push_str(r#"<span class="ocr_line">"#);
+            let mut left = 100;
+            for (word, gap) in *line {
+                let right = left + pitch * word.chars().count() as u32;
+                hocr.push_str(&format!(
+                    r#"<span class="ocrx_word" title="bbox {left} {top} {right} {}; x_wconf 90">{word}</span>"#,
+                    top + 40
+                ));
+                left = right + gap;
+            }
+            hocr.push_str("</span>");
+        }
+        hocr.push_str("</p></div>");
+        hocr
+    }
+
+    #[test]
+    fn letter_spaced_fixed_pitch_words_split_inside_a_word_are_joined() {
+        let hocr = spaced_hocr(
+            24,
+            &[
+                &[("CENTRAL", 38), ("TEXAS", 37), ("GEOTECHNICAL", 39), ("MEMORANDUM", 0)],
+                &[
+                    ("SUMMARY", 36),
+                    ("OF", 40),
+                    ("FIELD", 34),
+                    ("OBSERVATI", 22),
+                    ("ONS:", 0),
+                ],
+                &[("Concrete", 38), ("pour", 42), ("cleared", 28), ("Thursday", 0)],
+            ],
+        );
+
+        let doc = parse_hocr_to_internal_document(&hocr);
+
+        assert_eq!(
+            doc.elements[0].text,
+            "CENTRAL TEXAS GEOTECHNICAL MEMORANDUM\nSUMMARY OF FIELD OBSERVATIONS:\nConcrete pour cleared Thursday"
+        );
+    }
+
+    #[test]
+    fn proportional_words_closer_than_a_glyph_keep_their_space() {
+        let hocr = spaced_hocr(
+            24,
+            &[
+                &[("CENTRAL", 8), ("TEXAS", 7), ("GEOTECHNICAL", 9), ("MEMORANDUM", 0)],
+                &[("SUMMARY", 6), ("OF", 10), ("FIELD", 4), ("OBSERVATI", 12), ("ONS:", 0)],
+                &[("Concrete", 8), ("pour", 12), ("cleared", 8), ("Thursday", 0)],
+            ],
+        );
+
+        let doc = parse_hocr_to_internal_document(&hocr);
+
+        assert_eq!(
+            doc.elements[0].text,
+            "CENTRAL TEXAS GEOTECHNICAL MEMORANDUM\nSUMMARY OF FIELD OBSERVATI ONS:\nConcrete pour cleared Thursday"
+        );
+    }
+
+    #[test]
+    fn numeric_choices_separated_by_blank_marks_remain_distinct_words() {
+        let hocr = r#"<div class="ocr_page" title="bbox 0 0 1000 1500; ppageno 0">
+            <p class="ocr_par" title="bbox 100 100 900 200">
+                <span class="ocr_line" title="bbox 100 100 900 150">
+                    <span class="ocrx_word" title="bbox 100 100 300 140; x_wconf 95">$30__.$25</span>
+                    <span class="ocrx_word" title="bbox 310 100 450 140; x_wconf 95">file_name</span>
+                </span>
+            </p>
+        </div>"#;
+
+        let document = parse_hocr_to_internal_document(hocr);
+
+        assert_eq!(document.elements[0].text, "$30 .$25 file_name");
+    }
+
     /// Regression test: Tesseract numbers every single-image `recognize()` call's hOCR page
     /// as `ppageno 0`, since each `perform_ocr` call only ever loads one image. When that
     /// image is page 2 of a larger document, the parser must report the caller-supplied true
@@ -1232,6 +1894,35 @@ mod tests {
         let elements = doc.elements;
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0].text, "Line one\nLine two");
+    }
+
+    /// chi_sim hOCR splits a line into one word per character or short run; the words of
+    /// a synthetic zh-Hans page rendered as `安徽 省 建设 用 地 使 用 标准 〈2020 年 版 )`. ~keep
+    #[test]
+    fn cjk_words_on_a_line_join_without_spaces_but_keep_them_beside_digits_and_wide_gaps() {
+        let hocr = r#"<div class="ocr_page" title="bbox 0 0 2000 1500; ppageno 0">
+            <p class="ocr_par">
+                <span class="ocr_line" title="bbox 100 100 1900 150">
+                    <span class="ocrx_word" title="bbox 100 100 180 135; x_wconf 95">安徽</span>
+                    <span class="ocrx_word" title="bbox 188 100 223 135; x_wconf 95">省</span>
+                    <span class="ocrx_word" title="bbox 242 100 312 135; x_wconf 95">建设</span>
+                    <span class="ocrx_word" title="bbox 330 100 420 135; x_wconf 95">〈2020</span>
+                    <span class="ocrx_word" title="bbox 434 100 469 135; x_wconf 95">年</span>
+                    <span class="ocrx_word" title="bbox 468 100 503 135; x_wconf 95">版</span>
+                    <span class="ocrx_word" title="bbox 920 100 990 135; x_wconf 95">编制</span>
+                    <span class="ocrx_word" title="bbox 1000 100 1100 135; x_wconf 95">Q_</span>
+                    <span class="ocrx_word" title="bbox 1110 100 1200 135; x_wconf 95">(pcu/d)</span>
+                </span>
+                <span class="ocr_line" title="bbox 100 200 400 240">
+                    <span class="ocrx_word">停车</span>
+                    <span class="ocrx_word">区</span>
+                </span>
+            </p>
+        </div>"#;
+
+        let doc = parse_hocr_to_internal_document(hocr);
+
+        assert_eq!(doc.elements[0].text, "安徽省建设〈2020 年版 编制 Q_ (pcu/d)\n停车区");
     }
 
     #[test]
@@ -1410,6 +2101,24 @@ mod tests {
         // lookup returns None and the assert_eq fails against `Some("0.5")`.
         assert_eq!(attrs.get(HOCR_BOLD_FRACTION_ATTRIBUTE), Some(&"0.5".to_string()));
         assert_eq!(attrs.get(HOCR_ITALIC_FRACTION_ATTRIBUTE), Some(&"0.25".to_string()));
+        assert_eq!(attrs.get(HOCR_FONT_NAME_ATTRIBUTE), Some(&"Arial".to_string()));
+    }
+
+    #[test]
+    fn test_dominant_font_name_tie_resolves_to_lexically_smallest_name() {
+        let hocr = r#"<div class='ocr_page' title='ppageno 0'>
+            <p class='ocr_par'>
+                <span class='ocr_line'>
+                    <span class='ocrx_word' title='bbox 10 10 50 30; x_wconf 90; x_font "Times"'>one</span>
+                    <span class='ocrx_word' title='bbox 60 10 100 30; x_wconf 90; x_font "Arial"'>two</span>
+                    <span class='ocrx_word' title='bbox 110 10 150 30; x_wconf 90; x_font "Times"'>three</span>
+                    <span class='ocrx_word' title='bbox 160 10 200 30; x_wconf 90; x_font "Arial"'>four</span>
+                </span>
+            </p>
+        </div>"#;
+
+        let doc = parse_hocr_to_internal_document(hocr);
+        let attrs = doc.elements[0].attributes.as_ref().expect("attributes present");
         assert_eq!(attrs.get(HOCR_FONT_NAME_ATTRIBUTE), Some(&"Arial".to_string()));
     }
 
@@ -2042,6 +2751,103 @@ mod tests {
         assert_eq!(attrs.get(HOCR_BASELINE_CONST_ATTRIBUTE), Some(&"-18".to_string()));
     }
 
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    #[test]
+    fn proved_fragments_require_exact_hocr_occurrences_in_both_directions() {
+        let hocr = r#"<div class="ocr_page" title="ppageno 0">
+          <p class="ocr_par"><span class="ocr_line" title="bbox 10 20 30 40">
+            <span class="ocrx_word" title="bbox 10 20 30 40; x_wconf 90">One</span>
+          </span></p>
+        </div>"#;
+        let exact = HocrWord {
+            text: "One".to_owned(),
+            left: 10,
+            top: 20,
+            width: 20,
+            height: 20,
+            confidence: 90.0,
+        };
+        let unmatched = HocrWord {
+            left: 31,
+            ..exact.clone()
+        };
+        assert!(hocr_matches_all_proved_table_fragments(hocr, 1, vec![&exact]));
+        assert!(!hocr_matches_all_proved_table_fragments(
+            hocr,
+            1,
+            vec![&exact, &unmatched]
+        ));
+        assert!(!hocr_matches_all_proved_table_fragments(hocr, 1, vec![&exact, &exact]));
+        assert!(!hocr_matches_all_proved_table_fragments(hocr, 1, vec![&unmatched]));
+    }
+
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    #[test]
+    fn proved_fragments_do_not_claim_a_line_with_an_unproved_word() {
+        let hocr = r#"<div class="ocr_page" title="ppageno 0">
+          <p class="ocr_par"><span class="ocr_line" title="bbox 10 20 70 40">
+            <span class="ocrx_word" title="bbox 10 20 30 40; x_wconf 90">One</span>
+            <span class="ocrx_word" title="bbox 40 20 70 40; x_wconf 90">Two</span>
+          </span></p>
+        </div>"#;
+        let one = HocrWord {
+            text: "One".to_owned(),
+            left: 10,
+            top: 20,
+            width: 20,
+            height: 20,
+            confidence: 90.0,
+        };
+        let two = HocrWord {
+            text: "Two".to_owned(),
+            left: 40,
+            top: 20,
+            width: 30,
+            height: 20,
+            confidence: 90.0,
+        };
+        assert!(hocr_matches_all_proved_table_fragments(hocr, 1, vec![&one, &two]));
+        assert!(!hocr_matches_all_proved_table_fragments(hocr, 1, vec![&one]));
+    }
+
+    #[test]
+    fn claimed_row_does_not_affect_retained_line_geometry_or_style() {
+        let hocr = r#"<div class="ocr_page" title="ppageno 0">
+            <p class="ocr_par">
+                <span class="ocr_line" title="baseline 0 -3; x_size 17">
+                    <span class="ocrx_word" title="bbox 10 10 50 30; x_wconf 92; x_fsize 16">Retained</span>
+                </span>
+                <span class="ocr_line" title="baseline 0 -10; x_size 35">
+                    <span class="ocrx_word" title="bbox 10 40 80 70; x_wconf 83; x_fsize 32">Claimed</span>
+                </span>
+            </p>
+        </div>"#;
+        let retained_box = BoundingBox {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 50.0,
+            y1: 30.0,
+        };
+        let table_box = BoundingBox {
+            x1: 80.0,
+            y1: 70.0,
+            ..retained_box
+        };
+        let cells = vec![vec!["Claimed".to_string()]];
+        let doc = parse_hocr_without_claimed_table_rows(hocr, 4, &table_box, &cells, false);
+
+        assert_eq!(doc.elements.len(), 1);
+        let line = &doc.elements[0];
+        assert_eq!(line.text, "Retained");
+        assert_eq!(line.bbox, Some(retained_box));
+        assert_eq!(line.page, Some(4));
+        assert_eq!(line.ocr_confidence.as_ref().unwrap().recognition, 0.92);
+        let attrs = line.attributes.as_ref().unwrap();
+        assert_eq!(attrs[HOCR_LINE_FONT_SIZES_ATTRIBUTE], "16");
+        assert_eq!(attrs[HOCR_LINE_X_HEIGHTS_ATTRIBUTE], "17");
+        assert_eq!(attrs[HOCR_BASELINE_CONST_ATTRIBUTE], "-3");
+    }
+
     #[test]
     fn test_paragraph_without_line_title_has_no_x_height_attributes() {
         let hocr = r#"<div class="ocr_page" title="ppageno 0">
@@ -2138,6 +2944,40 @@ mod tests {
         /// that the production default stays at any particular value.
         const TEST_THRESHOLD: f64 = 0.6;
 
+        #[test]
+        fn rejected_table_restores_an_exact_repeat_at_its_original_line_position() {
+            let hocr = ELEVATIONS_PAGE_HOCR.replace("OPMENT", "ELEVATION");
+            let filter = DictionaryLineFilter {
+                is_valid_word: &measured_is_valid_word,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+            let rejected_word = |text: &str, left, top, width| HocrWord {
+                text: text.to_owned(),
+                left,
+                top,
+                width,
+                height: 30,
+                confidence: 90.0,
+            };
+            let mut region = vec![
+                rejected_word("OWATS", 10, 50, 90),
+                rejected_word("DNDEVET", 110, 50, 110),
+                rejected_word("ELEVATION", 110, 10, 150),
+            ];
+            let mismatched = parse_hocr_preserving_rejected_table_words(&hocr, &filter, 1, &[region.clone()]);
+            assert_eq!(mismatched.dictionary_filtered_line_count, 1);
+            assert_eq!(mismatched.document.elements[0].text, "RIGHT ELEVATION\nLEFT ELEVATION");
+
+            region[2] = rejected_word("ELEVATION", 230, 50, 90);
+            let restored = parse_hocr_preserving_rejected_table_words(&hocr, &filter, 1, &[region]);
+            assert_eq!(restored.dictionary_filtered_line_count, 0);
+            assert_eq!(restored.document.elements.len(), 1);
+            assert_eq!(
+                restored.document.elements[0].text,
+                "RIGHT ELEVATION\nOWATS DNDEVET ELEVATION\nLEFT ELEVATION"
+            );
+        }
+
         /// The exact defect from #783: with the real (imperfect) dictionary behavior,
         /// the garbage line is still removed -- 2 invalid of 3 candidates (0.667) clears
         /// the 0.6 threshold even though "OPMENT" is counted as valid -- while both
@@ -2172,6 +3012,126 @@ mod tests {
                 text, "RIGHT ELEVATION\nLEFT ELEVATION",
                 "exactly the two real lines remain, in order"
             );
+        }
+
+        fn confident_line(words: &[(&str, u32)]) -> String {
+            let spans: String = words
+                .iter()
+                .enumerate()
+                .map(|(i, (text, conf))| {
+                    let x = 10 + i * 100;
+                    format!(
+                        r#"<span class="ocrx_word" title="bbox {x} 10 {} 40; x_wconf {conf}">{text}</span>"#,
+                        x + 90
+                    )
+                })
+                .collect();
+            format!(
+                r#"<div class="ocr_page" title="ppageno 0"><p class="ocr_par"><span class="ocr_line">{spans}</span></p></div>"#
+            )
+        }
+
+        /// #4044: six invented names Tesseract read at 89 to 92 are out of the dictionary but
+        /// read with certainty; the line is text, not noise.
+        #[test]
+        fn keeps_a_line_of_names_that_tesseract_read_with_high_confidence() {
+            let hocr = confident_line(&[
+                ("Vratolm", 89),
+                ("Jurtrix", 89),
+                ("Brotrix", 91),
+                ("Snorsper", 91),
+                ("Snorvist", 91),
+                ("Glydran", 91),
+            ]);
+            let always_invalid = |_: &str| Some(false);
+            let filter = DictionaryLineFilter {
+                is_valid_word: &always_invalid,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+
+            let result = parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr, Some(&filter), 1);
+
+            assert_eq!(result.dictionary_filtered_line_count, 0);
+            assert_eq!(
+                result.document.elements[0].text,
+                "Vratolm Jurtrix Brotrix Snorsper Snorvist Glydran"
+            );
+        }
+
+        /// Garbage glyph strings that Tesseract read on a noisy raster: a couple of confident
+        /// tokens among punctuation and fragments at 0 to 50. Measured line means were 17 to 55
+        /// for noise and 88 to 92 for names.
+        #[test]
+        fn drops_a_noise_line_whose_words_were_read_with_low_confidence() {
+            let hocr = confident_line(&[
+                ("MKNVT", 91),
+                ("LHEAWAS", 91),
+                ("axivv", 14),
+                ("-", 0),
+                ("Ty", 26),
+                ("~", 0),
+                ("i]", 36),
+            ]);
+            let always_invalid = |_: &str| Some(false);
+            let filter = DictionaryLineFilter {
+                is_valid_word: &always_invalid,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+
+            let result = parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr, Some(&filter), 1);
+
+            assert_eq!(result.dictionary_filtered_line_count, 1);
+            assert!(result.document.elements.is_empty());
+        }
+
+        /// The `ocr_numeral_noise_2851` fixture's random-letter lines, as Tesseract read them: clean glyphs,
+        /// moderate confidence (means 84 and 82). They must stay dropped.
+        #[test]
+        fn drops_clean_random_letter_lines_read_at_moderate_confidence() {
+            for words in [
+                &[
+                    ("xqzvkjw", 92),
+                    ("bmpfhgtq", 81),
+                    ("wqzrdklv", 80),
+                    ("jfqxzkw", 84),
+                    ("qvzkxjw", 84),
+                ][..],
+                &[
+                    ("zxqvkjw", 92),
+                    ("bmpfhgtq", 83),
+                    ("wqzrdklv", 62),
+                    ("jfqxzkwp", 83),
+                    ("vkzqxjw", 91),
+                ][..],
+            ] {
+                let hocr = confident_line(words);
+                let always_invalid = |_: &str| Some(false);
+                let filter = DictionaryLineFilter {
+                    is_valid_word: &always_invalid,
+                    max_invalid_ratio: TEST_THRESHOLD,
+                };
+
+                let result = parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr, Some(&filter), 1);
+
+                assert_eq!(result.dictionary_filtered_line_count, 1, "{words:?}");
+            }
+        }
+
+        #[test]
+        fn a_line_without_word_confidences_is_still_judged_by_the_dictionary_alone() {
+            let hocr = r#"<div class="ocr_page" title="ppageno 0"><p class="ocr_par"><span class="ocr_line">
+                <span class="ocrx_word" title="bbox 10 10 100 40">Vratolm</span>
+                <span class="ocrx_word" title="bbox 110 10 200 40">Jurtrix</span>
+            </span></p></div>"#;
+            let always_invalid = |_: &str| Some(false);
+            let filter = DictionaryLineFilter {
+                is_valid_word: &always_invalid,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+
+            let result = parse_hocr_to_internal_document_with_page_offset_and_stats(hocr, Some(&filter), 1);
+
+            assert_eq!(result.dictionary_filtered_line_count, 1);
         }
 
         #[test]
@@ -2379,6 +3339,128 @@ mod tests {
             assert!(
                 doc.elements.is_empty(),
                 "a paragraph with no surviving lines must not appear at all"
+            );
+        }
+
+        /// A line whose letter words are all dictionary-invalid but which holds a numeral keeps
+        /// every word: a numeral is data, never noise (#2851). The letter-only twin of the same
+        /// line is still removed, so the numeral decides the outcome.
+        #[test]
+        fn a_noise_line_with_a_numeral_survives_and_its_letter_only_twin_does_not() {
+            let hocr = |third: &str| {
+                format!(
+                    r#"<div class="ocr_page" title="ppageno 0">
+                <p class="ocr_par">
+                    <span class="ocr_line">
+                        <span class="ocrx_word" title="bbox 10 10 100 40">Report</span>
+                    </span>
+                    <span class="ocr_line">
+                        <span class="ocrx_word" title="bbox 10 50 100 80">OWATS</span>
+                        <span class="ocrx_word" title="bbox 110 50 220 80">DNDEVET</span>
+                        <span class="ocrx_word" title="bbox 230 50 320 80">{third}</span>
+                    </span>
+                </p>
+            </div>"#
+                )
+            };
+            let invalid_unless_report = |word: &str| Some(word == "Report");
+            let filter = DictionaryLineFilter {
+                is_valid_word: &invalid_unless_report,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+
+            let with_numeral =
+                parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr("1,250.75"), Some(&filter), 1);
+            assert_eq!(with_numeral.dictionary_filtered_line_count, 1);
+            assert_eq!(with_numeral.dictionary_kept_numeral_line_count, 1);
+            assert_eq!(with_numeral.document.elements[0].text, "Report\nOWATS DNDEVET 1,250.75");
+
+            let arabic_indic = parse_hocr_to_internal_document_with_page_offset_and_stats(
+                &hocr("\u{0661}\u{0662}\u{0663}"),
+                Some(&filter),
+                1,
+            );
+            assert_eq!(arabic_indic.dictionary_filtered_line_count, 1);
+            assert_eq!(arabic_indic.dictionary_kept_numeral_line_count, 1);
+            assert_eq!(
+                arabic_indic.document.elements[0].text,
+                "Report\nOWATS DNDEVET \u{0661}\u{0662}\u{0663}"
+            );
+
+            let letter_only =
+                parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr("OPMENT"), Some(&filter), 1);
+            assert_eq!(letter_only.dictionary_filtered_line_count, 1);
+            assert_eq!(letter_only.dictionary_kept_numeral_line_count, 0);
+            assert_eq!(letter_only.document.elements[0].text, "Report");
+        }
+
+        /// Real numbers never make a line noise on their own: the filter counts only words of three
+        /// letters or more, so a price or a code that holds a numeral flags nothing and keeps nothing.
+        #[test]
+        fn a_line_of_short_words_and_numerals_is_not_noise() {
+            let hocr = |line: &str| {
+                let words: String = line
+                    .split(' ')
+                    .enumerate()
+                    .map(|(i, word)| {
+                        let left = i * 100;
+                        format!(
+                            r#"<span class="ocrx_word" title="bbox {left} 10 {} 40">{word}</span>"#,
+                            left + 90
+                        )
+                    })
+                    .collect();
+                let page = r#"<div class="ocr_page" title="ppageno 0"><p class="ocr_par">"#;
+                format!(r#"{page}<span class="ocr_line">{words}</span></p></div>"#)
+            };
+            let nothing_is_valid = |_: &str| Some(false);
+            let filter = DictionaryLineFilter {
+                is_valid_word: &nothing_is_valid,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+
+            for line in ["Total $5", "Item A1 2026"] {
+                let result = parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr(line), Some(&filter), 1);
+                assert_eq!(result.dictionary_filtered_line_count, 0, "{line}");
+                assert_eq!(result.dictionary_kept_numeral_line_count, 0, "{line}");
+                assert_eq!(result.document.elements[0].text, line);
+            }
+        }
+
+        /// The numeral decides on every line it sits on, whatever its place in the line: inside a
+        /// word, as the only word, and on a second line of the same paragraph (#2851).
+        #[test]
+        fn every_noise_line_that_holds_a_numeral_survives_wherever_the_numeral_sits() {
+            let word = |left: u32, text: &str| {
+                format!(
+                    r#"<span class="ocrx_word" title="bbox {left} 10 {} 40">{text}</span>"#,
+                    left + 90
+                )
+            };
+            let line = |words: &[&str]| {
+                let words: String = words.iter().zip(0u32..).map(|(w, i)| word(i * 100, w)).collect();
+                format!(r#"<span class="ocr_line">{words}</span>"#)
+            };
+            let hocr = format!(
+                r#"<div class="ocr_page" title="ppageno 0"><p class="ocr_par">{}{}{}{}</p></div>"#,
+                line(&["OWATS", "DNDEVET", "OPM3NT"]),
+                line(&["OWATS", "DNDEVET", "OPMENT"]),
+                line(&["7", "DNDEVET", "OPMENT"]),
+                line(&["OWATS", "DNDEVET", "OPMENT", "7"]),
+            );
+            let invalid = |_: &str| Some(false);
+            let filter = DictionaryLineFilter {
+                is_valid_word: &invalid,
+                max_invalid_ratio: TEST_THRESHOLD,
+            };
+
+            let result = parse_hocr_to_internal_document_with_page_offset_and_stats(&hocr, Some(&filter), 1);
+
+            assert_eq!(result.dictionary_filtered_line_count, 4);
+            assert_eq!(result.dictionary_kept_numeral_line_count, 3);
+            assert_eq!(
+                result.document.elements[0].text,
+                "OWATS DNDEVET OPM3NT\n7 DNDEVET OPMENT\nOWATS DNDEVET OPMENT 7"
             );
         }
 

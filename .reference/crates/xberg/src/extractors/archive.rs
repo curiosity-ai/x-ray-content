@@ -3,11 +3,11 @@
 use crate::Result;
 use crate::core::config::ExtractionConfig;
 use crate::extraction::archive::{
-    ArchiveMetadata as ExtractedMetadata, extract_7z_file_bytes, extract_7z_metadata, extract_7z_text_content,
-    extract_gzip_with_bytes, extract_tar_file_bytes, extract_tar_metadata, extract_tar_text_content,
-    extract_zip_file_bytes, extract_zip_metadata, extract_zip_text_content,
+    ArchiveMetadata as ExtractedMetadata, DecompressedBudget, extract_7z_members, extract_7z_metadata,
+    extract_gzip_with_bytes, extract_tar_members, extract_tar_metadata, extract_zip_members, extract_zip_metadata,
+    open_7z,
 };
-use crate::extractors::security::ZipBombValidator;
+use crate::extractors::security::{ArchiveBudget, SecurityLimits, ZipBombValidator};
 use crate::plugins::{InternalDocumentExtractor, Plugin};
 use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
 use crate::types::{ArchiveMetadata, Metadata, ProcessingWarning};
@@ -15,6 +15,7 @@ use ahash::AHashMap;
 use async_trait::async_trait;
 use std::borrow::Cow;
 use std::io::Cursor;
+use std::sync::Arc;
 
 /// `ProcessingWarning::source` used for every degradation reported by the archive extractors.
 const ARCHIVE_WARNING_SOURCE: &str = "archive";
@@ -24,12 +25,15 @@ const ARCHIVE_WARNING_SOURCE: &str = "archive";
 /// Shared inner function — takes pre-computed children and warnings.
 fn build_archive_doc_inner(
     extraction_metadata: ExtractedMetadata,
-    text_contents: AHashMap<String, String>,
+    members: ExtractedMembers,
     format_name: &'static str,
     mime_type: &str,
-    children: Vec<crate::types::ArchiveEntry>,
-    processing_warnings: Vec<ProcessingWarning>,
 ) -> InternalDocument {
+    let ExtractedMembers {
+        text,
+        children,
+        warnings: processing_warnings,
+    } = members;
     let file_names: Vec<String> = extraction_metadata
         .file_list
         .iter()
@@ -73,36 +77,24 @@ fn build_archive_doc_inner(
         "{} Archive ({} files, {} bytes)",
         format_name, extraction_metadata.file_count, extraction_metadata.total_size
     );
-    doc.push_element(InternalElement::text(ElementKind::Paragraph, &summary, 0).with_index(idx));
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, summary, 0).with_index(idx));
     idx += 1;
 
     let mut file_list = String::from("Files:\n");
     for entry in &extraction_metadata.file_list {
         file_list.push_str(&format!("- {} ({} bytes)\n", entry.path, entry.size));
     }
-    doc.push_element(InternalElement::text(ElementKind::Paragraph, &file_list, 0).with_index(idx));
+    doc.push_element(InternalElement::text(ElementKind::Paragraph, file_list, 0).with_index(idx));
     idx += 1;
 
-    // `text_contents` is an `AHashMap`, and aHash randomizes iteration order per process, so
-    // extracting the same archive twice produced the members in a different order each run.
-    // Emit them in the archive's own order instead, which also makes the bodies agree with the
-    // "Files:" listing printed just above. Members the listing does not cover sort after it by
-    // path, so the ordering stays total even if the two disagree (#121).
-    let listing_order: AHashMap<&str, usize> = extraction_metadata
-        .file_list
-        .iter()
-        .enumerate()
-        .map(|(position, entry)| (entry.path.as_str(), position))
-        .collect();
-    let mut members: Vec<(&String, &String)> = text_contents.iter().collect();
-    members.sort_by(|(left, _), (right, _)| {
-        let rank = |path: &String| listing_order.get(path.as_str()).copied().unwrap_or(usize::MAX);
-        rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
-    });
-
-    for (path, content) in members {
-        let text = format!("=== {} ===\n{}", path, content);
-        doc.push_element(InternalElement::text(ElementKind::Paragraph, &text, 0).with_index(idx));
+    for (path, content) in text {
+        let mut body = String::with_capacity(path.len() + content.len() + 10);
+        body.push_str("=== ");
+        body.push_str(&path);
+        body.push_str(" ===\n");
+        body.push_str(&content);
+        drop(content);
+        doc.push_element(InternalElement::text(ElementKind::Paragraph, body, 0).with_index(idx));
         idx += 1;
     }
 
@@ -139,19 +131,113 @@ fn is_archive_metadata_path(path: &str) -> bool {
     lower.ends_with(".pyc") || lower.ends_with(".pyo")
 }
 
-/// Async version with recursive extraction of archive children.
+/// The limits this container is read under, and the budget it charges.
 ///
-/// When `config.max_archive_depth > current_depth`, extracts each file in `file_bytes`
-/// by detecting its MIME type and dispatching to the appropriate extractor.
+/// The budget is the one inherited from an enclosing archive, or a fresh one sized from
+/// `security_limits` when this is the outermost archive. `max_archive_size` is lowered to
+/// what that budget has left, so a nested container's reads stop where the whole
+/// extraction's budget ends instead of getting the full limit again.
+/// Member reads spend this budget. Text conversion reuses the member buffers.
+fn budgeted_limits(config: &ExtractionConfig) -> (SecurityLimits, Arc<ArchiveBudget>) {
+    let mut limits = config.security_limits.clone().unwrap_or_default();
+    let budget = config
+        .archive_budget
+        .clone()
+        .unwrap_or_else(|| Arc::new(ArchiveBudget::new(&limits)));
+    limits.max_archive_size = limits.max_archive_size.min(budget.remaining_decompressed());
+    (limits, budget)
+}
+
+/// What an archive reader pulled out of the container: entry index, decoded text and raw bytes.
+pub(crate) struct ArchiveContents {
+    pub(crate) extraction_metadata: ExtractedMetadata,
+    pub(crate) text_contents: AHashMap<String, String>,
+    pub(crate) file_bytes: AHashMap<String, Vec<u8>>,
+    pub(crate) skipped_paths: Vec<String>,
+}
+
+impl ArchiveContents {
+    /// Take `path` out of the contents: its listing entry, text and bytes. Returns its bytes,
+    /// or `None` when the member could not be read.
+    #[cfg(feature = "office")]
+    pub(crate) fn remove(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.extraction_metadata.file_list.retain(|entry| entry.path != path);
+        let text = self.text_contents.remove(path);
+        self.file_bytes.remove(path).or_else(|| text.map(String::into_bytes))
+    }
+}
+
+/// The members of an archive as a document carries them.
+pub(crate) struct ExtractedMembers {
+    /// Decoded text of each text member, in archive order.
+    pub(crate) text: Vec<(String, String)>,
+    /// Each member extracted by its own extractor.
+    pub(crate) children: Vec<crate::types::ArchiveEntry>,
+    pub(crate) warnings: Vec<ProcessingWarning>,
+}
+
+/// Read a ZIP's members under the extraction's shared decompression budget.
+pub(crate) fn read_zip_contents(
+    content: &[u8],
+    config: &ExtractionConfig,
+) -> Result<(ArchiveContents, Arc<ArchiveBudget>)> {
+    let (limits, budget) = budgeted_limits(config);
+
+    let cursor = Cursor::new(content);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| crate::error::XbergError::parsing(format!("Failed to read ZIP archive: {}", e)))?;
+    let validator = ZipBombValidator::new(limits.clone());
+    validator
+        .validate(&mut archive)
+        .map_err(|e| crate::error::XbergError::validation(e.to_string()))?;
+
+    let extraction_metadata = extract_zip_metadata(content, &limits)?;
+    let mut decoder_budget = DecompressedBudget::shared(&budget);
+    let members = extract_zip_members(
+        content,
+        &limits,
+        &mut decoder_budget,
+        Some(limits.max_content_size as u64),
+    )?;
+    Ok((
+        ArchiveContents {
+            extraction_metadata,
+            text_contents: members.text,
+            file_bytes: members.bytes,
+            skipped_paths: members.skipped_paths,
+        },
+        budget,
+    ))
+}
+
+/// Async version with recursive extraction of archive children.
 async fn build_archive_doc(
-    extraction_metadata: ExtractedMetadata,
-    text_contents: AHashMap<String, String>,
-    file_bytes: AHashMap<String, Vec<u8>>,
+    contents: ArchiveContents,
     format_name: &'static str,
     mime_type: &str,
     config: &ExtractionConfig,
+    budget: &Arc<ArchiveBudget>,
     current_depth: usize,
 ) -> InternalDocument {
+    let (extraction_metadata, members) = extract_members(contents, config, budget, current_depth).await;
+    build_archive_doc_inner(extraction_metadata, members, format_name, mime_type)
+}
+
+/// Order the text members, name the members that could not be read, and, when
+/// `config.max_archive_depth > current_depth`, extract each member by detecting its MIME type
+/// and dispatching to the appropriate extractor.
+pub(crate) async fn extract_members(
+    contents: ArchiveContents,
+    config: &ExtractionConfig,
+    budget: &Arc<ArchiveBudget>,
+    current_depth: usize,
+) -> (ExtractedMetadata, ExtractedMembers) {
+    let ArchiveContents {
+        extraction_metadata,
+        text_contents,
+        file_bytes,
+        skipped_paths,
+    } = contents;
     let mut children = Vec::new();
     let mut processing_warnings = Vec::new();
     let mut filtered_paths: Vec<String> = Vec::new();
@@ -163,7 +249,9 @@ async fn build_archive_doc(
     let unreadable_entries: Vec<String> = extraction_metadata
         .file_list
         .iter()
-        .filter(|entry| !entry.is_dir && !file_bytes.contains_key(&entry.path))
+        .filter(|entry| {
+            !entry.is_dir && !file_bytes.contains_key(&entry.path) && !text_contents.contains_key(&entry.path)
+        })
         .map(|entry| entry.path.clone())
         .collect();
     if !unreadable_entries.is_empty() {
@@ -176,8 +264,30 @@ async fn build_archive_doc(
         crate::core::diagnostics::push_warning(&mut processing_warnings, ARCHIVE_WARNING_SOURCE, message);
     }
 
-    if config.max_archive_depth > current_depth && !file_bytes.is_empty() {
-        for (path, bytes) in &file_bytes {
+    if !skipped_paths.is_empty() {
+        let message = format!(
+            "Skipped the rest of each affected 7z solid block after a read failure in: {}",
+            crate::core::diagnostics::format_entry_list(&skipped_paths)
+        );
+        crate::core::diagnostics::push_warning(&mut processing_warnings, ARCHIVE_WARNING_SOURCE, message);
+    }
+
+    if config.max_archive_depth > current_depth {
+        // Path order, not hash order: once the shared budget runs out, which entries were
+        // extracted must not change from run to run.
+        // Owned bytes are freed once their child is extracted; a text-only member is borrowed from `text_contents`.
+        let text_only: Vec<(String, Cow<'_, [u8]>)> = text_contents
+            .iter()
+            .filter(|(path, _)| !file_bytes.contains_key(*path))
+            .map(|(path, text)| (path.clone(), Cow::Borrowed(text.as_bytes())))
+            .collect();
+        let mut entries: Vec<(String, Cow<'_, [u8]>)> = file_bytes
+            .into_iter()
+            .map(|(path, bytes)| (path, Cow::Owned(bytes)))
+            .chain(text_only)
+            .collect();
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (path, bytes) in entries {
             // A timed-out extraction cancels this token (see
             // `ExtractionConfig::ensure_cancel_token`); each entry launches its own
             // recursive extraction, so stop starting new ones once cancelled rather
@@ -192,12 +302,12 @@ async fn build_archive_doc(
                 break;
             }
 
-            if is_archive_metadata_path(path) {
+            if is_archive_metadata_path(&path) {
                 filtered_paths.push(path.clone());
                 continue;
             }
 
-            let sniffed_mime = crate::core::mime::detect_mime_type_from_bytes(bytes).ok();
+            let sniffed_mime = crate::core::mime::detect_mime_type_from_bytes(&bytes).ok();
 
             // Sniffing sees markdown/CSV/YAML as plain UTF-8 and returns `text/plain`,
             // so fall back to the extension (as the top-level path does) to reach their
@@ -208,7 +318,7 @@ async fn build_archive_doc(
             // binary garbage as `text/plain`. ~keep
             let file_mime = match sniffed_mime {
                 Some(m) if m != crate::core::mime::PLAIN_TEXT_MIME_TYPE => m,
-                sniffed => crate::core::mime::detect_mime_type(path, false)
+                sniffed => crate::core::mime::detect_mime_type(&path, false)
                     .ok()
                     .or(sniffed)
                     .unwrap_or_else(|| "application/octet-stream".to_string()),
@@ -221,6 +331,7 @@ async fn build_archive_doc(
 
             let mut child_config = config.clone();
             child_config.max_archive_depth = config.max_archive_depth.saturating_sub(current_depth + 1);
+            child_config.archive_budget = Some(Arc::clone(budget));
 
             // Boxed: this is the recursive arm (build_archive_doc -> extract_bytes ->
             // build_archive_doc), so an unboxed child future is stored inline in this
@@ -228,8 +339,21 @@ async fn build_archive_doc(
             // single nested ZIP was already enough to overflow the stack in a debug
             // build. Heap-allocating the child keeps the per-level stack cost constant,
             // matching how every other recursive await in core::extractor is written.
-            match Box::pin(crate::core::extractor::extract_bytes(bytes, &file_mime, &child_config)).await {
+            match Box::pin(crate::core::extractor::extract_bytes(&bytes, &file_mime, &child_config)).await {
                 Ok(result) => {
+                    if let Err(error) = budget.charge_child_output(result.content.len()) {
+                        let message = format!(
+                            "Skipped '{}' and the remaining archive entries: extracted output across nested \
+                             archives exceeds the max_content_size budget ({})",
+                            path, error
+                        );
+                        crate::core::diagnostics::push_warning(
+                            &mut processing_warnings,
+                            ARCHIVE_WARNING_SOURCE,
+                            message,
+                        );
+                        break;
+                    }
                     children.push(crate::types::ArchiveEntry {
                         path: path.clone(),
                         mime_type: file_mime,
@@ -260,13 +384,30 @@ async fn build_archive_doc(
         crate::core::diagnostics::push_warning(&mut processing_warnings, ARCHIVE_WARNING_SOURCE, message);
     }
 
-    build_archive_doc_inner(
+    // `text_contents` is an `AHashMap`, and aHash randomizes iteration order per process, so
+    // extracting the same archive twice produced the members in a different order each run.
+    // Emit them in the archive's own order instead, which also makes the bodies agree with the
+    // "Files:" listing. Members the listing does not cover sort after it by path, so the
+    // ordering stays total even if the two disagree (#121).
+    let listing_order: AHashMap<&str, usize> = extraction_metadata
+        .file_list
+        .iter()
+        .enumerate()
+        .map(|(position, entry)| (entry.path.as_str(), position))
+        .collect();
+    let mut text: Vec<(String, String)> = text_contents.into_iter().collect();
+    text.sort_by(|(left, _), (right, _)| {
+        let rank = |path: &String| listing_order.get(path.as_str()).copied().unwrap_or(usize::MAX);
+        rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
+    });
+
+    (
         extraction_metadata,
-        text_contents,
-        format_name,
-        mime_type,
-        children,
-        processing_warnings,
+        ExtractedMembers {
+            text,
+            children,
+            warnings: processing_warnings,
+        },
     )
 }
 #[cfg_attr(alef, alef(skip))]
@@ -323,29 +464,8 @@ impl InternalDocumentExtractor for ZipExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        let limits = config.security_limits.clone().unwrap_or_default();
-
-        let cursor = Cursor::new(content);
-        let mut archive = zip::ZipArchive::new(cursor)
-            .map_err(|e| crate::error::XbergError::parsing(format!("Failed to read ZIP archive: {}", e)))?;
-        let validator = ZipBombValidator::new(limits.clone());
-        validator
-            .validate(&mut archive)
-            .map_err(|e| crate::error::XbergError::validation(e.to_string()))?;
-
-        let extraction_metadata = extract_zip_metadata(content, &limits)?;
-        let text_contents = extract_zip_text_content(content, &limits)?;
-        let file_bytes = extract_zip_file_bytes(content, &limits)?;
-        Ok(build_archive_doc(
-            extraction_metadata,
-            text_contents,
-            file_bytes,
-            "ZIP",
-            mime_type,
-            config,
-            0,
-        )
-        .await)
+        let (contents, budget) = read_zip_contents(content, config)?;
+        Ok(build_archive_doc(contents, "ZIP", mime_type, config, &budget, 0).await)
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -411,17 +531,27 @@ impl InternalDocumentExtractor for TarExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        let limits = config.security_limits.clone().unwrap_or_default();
+        let (limits, budget) = budgeted_limits(config);
         let extraction_metadata = extract_tar_metadata(content, &limits)?;
-        let text_contents = extract_tar_text_content(content, &limits)?;
-        let file_bytes = extract_tar_file_bytes(content, &limits)?;
+        let mut decoder_budget = DecompressedBudget::shared(&budget);
+        let members = extract_tar_members(
+            content,
+            &limits,
+            &mut decoder_budget,
+            None,
+            Some(limits.max_content_size as u64),
+        )?;
         Ok(build_archive_doc(
-            extraction_metadata,
-            text_contents,
-            file_bytes,
+            ArchiveContents {
+                extraction_metadata,
+                text_contents: members.text,
+                file_bytes: members.bytes,
+                skipped_paths: members.skipped_paths,
+            },
             "TAR",
             mime_type,
             config,
+            &budget,
             0,
         )
         .await)
@@ -495,17 +625,23 @@ impl InternalDocumentExtractor for SevenZExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        let limits = config.security_limits.clone().unwrap_or_default();
-        let extraction_metadata = extract_7z_metadata(content, &limits)?;
-        let text_contents = extract_7z_text_content(content, &limits)?;
-        let file_bytes = extract_7z_file_bytes(content, &limits)?;
+        let (limits, budget) = budgeted_limits(config);
+        let mut archive = open_7z(content, &limits)?;
+        let extraction_metadata = extract_7z_metadata(&archive, &limits)?;
+        let mut decoder_budget = DecompressedBudget::shared(&budget);
+        let members = extract_7z_members(&mut archive, &mut decoder_budget, Some(limits.max_content_size as u64))?;
+        drop(archive);
         Ok(build_archive_doc(
-            extraction_metadata,
-            text_contents,
-            file_bytes,
+            ArchiveContents {
+                extraction_metadata,
+                text_contents: members.text,
+                file_bytes: members.bytes,
+                skipped_paths: members.skipped_paths,
+            },
             "7Z",
             mime_type,
             config,
+            &budget,
             0,
         )
         .await)
@@ -574,15 +710,21 @@ impl InternalDocumentExtractor for GzipExtractor {
         mime_type: &str,
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
-        let limits = config.security_limits.clone().unwrap_or_default();
-        let (extraction_metadata, text_contents, file_bytes) = extract_gzip_with_bytes(content, &limits)?;
+        let (limits, budget) = budgeted_limits(config);
+        let mut decoder_budget = DecompressedBudget::shared(&budget);
+        let (extraction_metadata, text_contents, file_bytes) =
+            extract_gzip_with_bytes(content, &limits, &mut decoder_budget)?;
         Ok(build_archive_doc(
-            extraction_metadata,
-            text_contents,
-            file_bytes,
+            ArchiveContents {
+                extraction_metadata,
+                text_contents,
+                file_bytes,
+                skipped_paths: Vec::new(),
+            },
             "GZIP",
             mime_type,
             config,
+            &budget,
             0,
         )
         .await)
@@ -598,403 +740,4 @@ impl InternalDocumentExtractor for GzipExtractor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Cursor, Write};
-    use tar::Builder as TarBuilder;
-    use zip::write::{FileOptions, ZipWriter};
-
-    #[tokio::test]
-    async fn test_zip_extractor() {
-        let extractor = ZipExtractor::new();
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut cursor);
-            let options = FileOptions::<'_, ()>::default();
-
-            zip.start_file("test.txt", options).unwrap();
-            zip.write_all(b"Hello, World!").unwrap();
-
-            zip.finish().unwrap();
-        }
-
-        let bytes = cursor.into_inner();
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(&bytes, "application/zip", &config)
-            .await
-            .unwrap();
-        let result =
-            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
-
-        assert_eq!(result.mime_type, "application/zip");
-        assert!(result.content.contains("ZIP Archive"));
-        assert!(result.content.contains("test.txt"));
-        assert!(result.content.contains("Hello, World!"));
-        assert!(result.metadata.format.is_some());
-        let archive_meta = match result.metadata.format.as_ref().unwrap() {
-            crate::types::FormatMetadata::Archive(meta) => meta,
-            _ => panic!("Expected Archive metadata"),
-        };
-        assert_eq!(archive_meta.format, "ZIP");
-        assert_eq!(archive_meta.file_count, 1);
-    }
-
-    /// Regression test for #121: member bodies were emitted by iterating an `AHashMap`, whose
-    /// order aHash randomizes per process, so the same archive rendered differently on every run.
-    ///
-    /// The member names below are deliberately anti-alphabetical, so this also pins *which*
-    /// deterministic order was chosen: archive order, matching the "Files:" listing — a plain
-    /// `sort()` would have produced alpha/middle/zebra and failed here.
-    #[tokio::test]
-    async fn should_emit_archive_members_in_archive_order_not_hash_order() {
-        let extractor = ZipExtractor::new();
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut cursor);
-            let options = FileOptions::<'_, ()>::default();
-
-            for (name, body) in [
-                ("zebra.txt", "zebra body"),
-                ("alpha.txt", "alpha body"),
-                ("middle.txt", "middle body"),
-            ] {
-                zip.start_file(name, options).unwrap();
-                zip.write_all(body.as_bytes()).unwrap();
-            }
-
-            zip.finish().unwrap();
-        }
-
-        let bytes = cursor.into_inner();
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(&bytes, "application/zip", &config)
-            .await
-            .unwrap();
-        let result =
-            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
-
-        let positions: Vec<usize> = ["=== zebra.txt ===", "=== alpha.txt ===", "=== middle.txt ==="]
-            .iter()
-            .map(|marker| {
-                result
-                    .content
-                    .find(marker)
-                    .unwrap_or_else(|| panic!("{marker} missing from {:?}", result.content))
-            })
-            .collect();
-
-        assert!(
-            positions[0] < positions[1] && positions[1] < positions[2],
-            "members must appear in archive order (zebra, alpha, middle); got offsets {positions:?} in {:?}",
-            result.content
-        );
-    }
-
-    #[tokio::test]
-    async fn test_zip_filters_bookkeeping_and_binary_junk_from_children() {
-        let extractor = ZipExtractor::new();
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut cursor);
-            let options = FileOptions::<'_, ()>::default();
-
-            zip.start_file("report.txt", options).unwrap();
-            zip.write_all(b"Quarterly report body.").unwrap();
-
-            // macOS Finder bookkeeping file (binary "Bud1..." header).
-            zip.start_file(".DS_Store", options).unwrap();
-            zip.write_all(&[0x00, 0x00, 0x00, 0x01, b'B', b'u', b'd', b'1'])
-                .unwrap();
-
-            // AppleDouble resource fork sidecar under the macOS archive-utility folder.
-            zip.start_file("__MACOSX/._report.txt", options).unwrap();
-            zip.write_all(&[
-                0x00, 0x05, 0x16, 0x07, 0x00, 0x02, b'M', b'a', b'c', b' ', b'O', b'S', b' ', b'X',
-            ])
-            .unwrap();
-
-            // AppleDouble sidecar at the top level (same file, no __MACOSX wrapper).
-            zip.start_file("._report.txt", options).unwrap();
-            zip.write_all(&[
-                0x00, 0x05, 0x16, 0x07, 0x00, 0x02, b'M', b'a', b'c', b' ', b'O', b'S', b' ', b'X',
-            ])
-            .unwrap();
-
-            // Python bytecode cache.
-            zip.start_file("__pycache__/mod.cpython-311.pyc", options).unwrap();
-            zip.write_all(&[0x42, 0x0d, 0x0d, 0x0a, 0x00, 0x00, 0x00, 0x00])
-                .unwrap();
-
-            zip.finish().unwrap();
-        }
-
-        let bytes = cursor.into_inner();
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(&bytes, "application/zip", &config)
-            .await
-            .unwrap();
-
-        let children = result.children.expect("archive should extract the real document");
-        assert_eq!(
-            children.len(),
-            1,
-            "only report.txt should survive filtering: {children:?}"
-        );
-        assert_eq!(children[0].path, "report.txt");
-        assert_eq!(children[0].mime_type, "text/plain");
-
-        assert!(
-            !result.processing_warnings.is_empty(),
-            "expected a ProcessingWarning about filtered bookkeeping/binary entries"
-        );
-        let warning = &result.processing_warnings[0];
-        assert_eq!(warning.source, "archive");
-        assert!(
-            warning.message.contains("Filtered"),
-            "warning message should mention filtering: {}",
-            warning.message
-        );
-    }
-
-    /// Regression test for task #709: the per-entry recursive-extraction loop in
-    /// `build_archive_doc` must stop starting new entries once cancellation is
-    /// signalled, instead of working through every remaining entry regardless.
-    ///
-    /// Proves the checkpoint actually stops work (not merely that an error comes
-    /// back elsewhere): the token is cancelled *before* extraction starts, so the
-    /// loop's first-iteration check must break before any of the 3 entries is
-    /// recursively extracted, leaving zero children — against code with the
-    /// checkpoint removed, all 3 entries are still recursed into regardless of
-    /// cancellation, so `children` would be `Some` with 3 entries, not `None`.
-    #[tokio::test]
-    async fn test_zip_extraction_stops_recursing_once_cancelled() {
-        let extractor = ZipExtractor::new();
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut cursor);
-            let options = FileOptions::<'_, ()>::default();
-            for (name, content) in [("a.txt", "alpha"), ("b.txt", "bravo"), ("c.txt", "charlie")] {
-                zip.start_file(name, options).unwrap();
-                zip.write_all(content.as_bytes()).unwrap();
-            }
-            zip.finish().unwrap();
-        }
-        let bytes = cursor.into_inner();
-
-        let token = crate::cancellation::CancellationToken::new();
-        token.cancel();
-        let cancelled_config = ExtractionConfig {
-            cancel_token: Some(token),
-            ..ExtractionConfig::default()
-        };
-
-        let cancelled_result = extractor
-            .extract_content(&bytes, "application/zip", &cancelled_config)
-            .await
-            .expect("extraction must not error when cancelled, only skip recursive children");
-
-        assert!(
-            cancelled_result.children.is_none(),
-            "no archive entry should be recursively extracted once the token is already \
-             cancelled, got {:?}",
-            cancelled_result.children
-        );
-        assert!(
-            cancelled_result
-                .processing_warnings
-                .iter()
-                .any(|warning| warning.source == "archive" && warning.message.contains("cancelled")),
-            "a cancelled run should explain why entries were skipped: {:?}",
-            cancelled_result.processing_warnings
-        );
-
-        // Sanity check: the same 3 entries, uncancelled, all recurse normally — this
-        // rules out the empty result above being an unrelated bug (e.g. MIME
-        // detection rejecting `.txt`) rather than the cancellation checkpoint.
-        let uncancelled_result = extractor
-            .extract_content(&bytes, "application/zip", &ExtractionConfig::default())
-            .await
-            .unwrap();
-        assert_eq!(
-            uncancelled_result.children.map(|c| c.len()).unwrap_or(0),
-            3,
-            "all 3 entries should be recursively extracted when nothing is cancelled"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_zip_markdown_member_routes_to_markdown_extractor() {
-        let markdown = "# Title\n\nBody paragraph.\n\n## Section\n\n- a\n- b\n";
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut cursor);
-            let options = FileOptions::<'_, ()>::default();
-            zip.start_file("doc.md", options).unwrap();
-            zip.write_all(markdown.as_bytes()).unwrap();
-            zip.finish().unwrap();
-        }
-
-        let bytes = cursor.into_inner();
-        let config = ExtractionConfig {
-            output_format: crate::core::config::OutputFormat::Markdown,
-            ..Default::default()
-        };
-
-        let result = ZipExtractor::new()
-            .extract_content(&bytes, "application/zip", &config)
-            .await
-            .unwrap();
-
-        let children = result.children.expect("archive should extract its member");
-        let member = children.iter().find(|c| c.path == "doc.md").unwrap();
-        assert_eq!(member.mime_type, "text/markdown");
-
-        let rendered = member
-            .result
-            .formatted_content
-            .as_ref()
-            .unwrap_or(&member.result.content);
-        assert!(rendered.contains("# Title"), "heading lost: {rendered:?}");
-        assert!(!rendered.contains("\\#"), "heading was escaped as prose: {rendered:?}");
-    }
-
-    #[tokio::test]
-    async fn test_tar_extractor() {
-        let extractor = TarExtractor::new();
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut tar = TarBuilder::new(&mut cursor);
-
-            let data = b"Hello, World!";
-            let mut header = tar::Header::new_gnu();
-            header.set_path("test.txt").unwrap();
-            header.set_size(data.len() as u64);
-            header.set_cksum();
-            tar.append(&header, &data[..]).unwrap();
-
-            tar.finish().unwrap();
-        }
-
-        let bytes = cursor.into_inner();
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(&bytes, "application/x-tar", &config)
-            .await
-            .unwrap();
-        let result =
-            crate::extraction::derive::derive_extraction_result(result, true, crate::core::config::OutputFormat::Plain);
-
-        assert_eq!(result.mime_type, "application/x-tar");
-        assert!(result.content.contains("TAR Archive"));
-        assert!(result.content.contains("test.txt"));
-        assert!(result.content.contains("Hello, World!"));
-        assert!(result.metadata.format.is_some());
-        let archive_meta = match result.metadata.format.as_ref().unwrap() {
-            crate::types::FormatMetadata::Archive(meta) => meta,
-            _ => panic!("Expected Archive metadata"),
-        };
-        assert_eq!(archive_meta.format, "TAR");
-        assert_eq!(archive_meta.file_count, 1);
-    }
-
-    #[tokio::test]
-    async fn test_zip_extractor_invalid() {
-        let extractor = ZipExtractor::new();
-        let invalid_bytes = vec![0, 1, 2, 3, 4, 5];
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(&invalid_bytes, "application/zip", &config)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_tar_extractor_invalid() {
-        let extractor = TarExtractor::new();
-        let invalid_bytes = vec![0, 1, 2, 3, 4, 5];
-        let config = ExtractionConfig::default();
-
-        let result = extractor
-            .extract_content(&invalid_bytes, "application/x-tar", &config)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_zip_plugin_interface() {
-        let extractor = ZipExtractor::new();
-        assert_eq!(extractor.name(), "zip-extractor");
-        assert_eq!(extractor.version(), env!("CARGO_PKG_VERSION"));
-        assert!(extractor.supported_mime_types().contains(&"application/zip"));
-        assert_eq!(extractor.priority(), 50);
-    }
-
-    #[test]
-    fn test_tar_plugin_interface() {
-        let extractor = TarExtractor::new();
-        assert_eq!(extractor.name(), "tar-extractor");
-        assert_eq!(extractor.version(), env!("CARGO_PKG_VERSION"));
-        assert!(extractor.supported_mime_types().contains(&"application/x-tar"));
-        assert!(extractor.supported_mime_types().contains(&"application/tar"));
-        assert_eq!(extractor.priority(), 50);
-    }
-
-    #[test]
-    fn test_gzip_plugin_interface() {
-        let extractor = GzipExtractor::new();
-        assert_eq!(extractor.name(), "gzip-extractor");
-        assert_eq!(extractor.version(), env!("CARGO_PKG_VERSION"));
-        assert!(extractor.supported_mime_types().contains(&"application/gzip"));
-        assert!(extractor.supported_mime_types().contains(&"application/x-gzip"));
-        assert_eq!(extractor.priority(), 50);
-    }
-
-    #[tokio::test]
-    async fn test_gzip_extractor_valid_data() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-        use std::io::Write;
-
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(b"Hello from gzip extraction!").unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let extractor = GzipExtractor::new();
-        let config = ExtractionConfig::default();
-        let result = extractor
-            .extract_content(&compressed, "application/gzip", &config)
-            .await;
-        assert!(result.is_ok());
-        let extraction = result.unwrap();
-        let extraction = crate::extraction::derive::derive_extraction_result(
-            extraction,
-            true,
-            crate::core::config::OutputFormat::Plain,
-        );
-        assert!(extraction.content.contains("Hello from gzip extraction!"));
-    }
-
-    #[tokio::test]
-    async fn test_gzip_extractor_invalid_data() {
-        let extractor = GzipExtractor::new();
-        let config = ExtractionConfig::default();
-        let result = extractor
-            .extract_content(&[0, 1, 2, 3], "application/gzip", &config)
-            .await;
-        assert!(result.is_err());
-    }
-}
+mod tests;

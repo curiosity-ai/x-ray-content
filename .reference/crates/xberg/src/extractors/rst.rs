@@ -66,6 +66,139 @@ pub struct RstExtractor;
 #[cfg(feature = "office")]
 use crate::extraction::latex_shape::wrap_aligned_math;
 
+/// Hyperlink targets and `replace::` substitutions, which a reference may use before the
+/// definition appears.
+#[cfg(feature = "office")]
+#[derive(Default)]
+struct RstReferences<'a> {
+    /// Target name (normalized) -> URL, from `.. _name: url`.
+    targets: AHashMap<String, String>,
+    /// Substitution name (normalized) -> replacement text, from `.. |name| replace:: text`.
+    substitutions: AHashMap<String, String>,
+    /// Charged for the text substitutions add, so their expansion stays within the content limit
+    budget: Option<std::cell::RefCell<&'a mut SecurityBudget>>,
+    /// The limit an expansion ran into; the document is then refused
+    exceeded: std::cell::RefCell<Option<crate::extractors::security::SecurityError>>,
+}
+
+#[cfg(feature = "office")]
+impl RstReferences<'_> {
+    /// Reference names match case-insensitively and with whitespace collapsed, as in docutils.
+    fn normalize(name: &str) -> String {
+        name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    }
+
+    /// Whether `len` more bytes of expanded text fit the budget. The first refusal is kept and
+    /// makes the extraction fail.
+    fn charge(&self, len: usize) -> bool {
+        if self.exceeded.borrow().is_some() {
+            return false;
+        }
+        let Some(budget) = &self.budget else {
+            return true;
+        };
+        match budget.borrow_mut().account_text(len) {
+            Ok(()) => true,
+            Err(error) => {
+                self.exceeded.replace(Some(error));
+                false
+            }
+        }
+    }
+
+    /// Whether `trimmed` (a line without its indentation) starts an RST comment: `..` alone, or
+    /// followed by text that is not a directive, target, substitution, footnote or citation.
+    fn is_comment(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("..") else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(rest) = rest.strip_prefix(' ') else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        let is_directive = rest
+            .split_once("::")
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace));
+        !(is_directive || rest.starts_with(['_', '|', '[']))
+    }
+
+    /// Whether the indented block after `trimmed` is not RST markup: the literal block after a
+    /// paragraph ending in `::`, the body of a code or raw directive, or a comment.
+    fn opens_inactive_block(trimmed: &str) -> bool {
+        let is_literal_intro = trimmed.ends_with("::") && !trimmed.starts_with("..");
+        let is_code_directive = ["code", "code-block", "sourcecode", "raw", "math"]
+            .iter()
+            .any(|name| trimmed.starts_with(&format!(".. {name}::")));
+        is_literal_intro || is_code_directive || Self::is_comment(trimmed)
+    }
+
+    fn collect(lines: &[&str]) -> Self {
+        let mut references = Self::default();
+        // The indentation of the line that opened a literal, code or comment block: the lines ~keep
+        // indented deeper belong to it, and a definition shown there is not in effect ~keep
+        let mut inactive_indent: Option<usize> = None;
+        // The first line after the body of the substitution definition last read ~keep
+        let mut skip_until = 0;
+        for (index, line) in lines.iter().enumerate() {
+            if index < skip_until {
+                continue;
+            }
+            let trimmed = line.trim();
+            let indent = line.len() - line.trim_start().len();
+            if let Some(block_indent) = inactive_indent {
+                if trimmed.is_empty() || indent > block_indent {
+                    continue;
+                }
+                inactive_indent = None;
+            }
+            if Self::opens_inactive_block(trimmed) {
+                inactive_indent = Some(indent);
+                if Self::is_comment(trimmed) {
+                    continue;
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix(".. _") {
+                // `.. _name: url`, or `` .. _`name: with a colon`: url `` ~keep
+                let target = match rest.strip_prefix('`') {
+                    Some(quoted) => quoted.split_once("`:"),
+                    None => rest.split_once(": "),
+                };
+                // A URL ending in `_` names another target (an alias), not an address ~keep
+                if let Some((name, url)) = target
+                    && let url = url.trim()
+                    && !name.is_empty()
+                    && !url.is_empty()
+                    && !url.ends_with('_')
+                {
+                    references.targets.insert(Self::normalize(name), url.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix(".. |")
+                && let Some((name, directive)) = rest.split_once('|')
+                && let Some(text) = directive.trim_start().strip_prefix("replace::")
+            {
+                let mut text = text.trim().to_string();
+                // The definition continues on lines indented deeper than it is; the next ~keep
+                // definition at the same indentation is its own ~keep
+                for (offset, next) in lines[index + 1..].iter().enumerate() {
+                    let next_indent = next.len() - next.trim_start().len();
+                    if next.trim().is_empty() || next_indent <= indent {
+                        break;
+                    }
+                    text.push(' ');
+                    text.push_str(next.trim());
+                    // A body line is read once, here, not again as a line of its own ~keep
+                    skip_until = index + 2 + offset;
+                }
+                references.substitutions.insert(Self::normalize(name), text);
+            }
+        }
+        references
+    }
+}
+
 #[cfg(feature = "office")]
 impl RstExtractor {
     /// Create a new RST extractor.
@@ -415,7 +548,7 @@ impl RstExtractor {
     ///
     /// Handles: `**strong**` (bold), `*emphasis*` (italic), ``` ``literal`` ``` (code),
     /// and `` `interpreted` `` (code).
-    fn parse_inline_markup(raw: &str) -> (String, Vec<TextAnnotation>) {
+    fn parse_inline_markup(raw: &str, references: &RstReferences) -> (String, Vec<TextAnnotation>) {
         let mut out = String::with_capacity(raw.len());
         let mut annotations = Vec::new();
         let bytes = raw.as_bytes();
@@ -487,6 +620,12 @@ impl RstExtractor {
                 let inner = &raw[i + 1..end];
                 let after_close = end + 1;
                 if after_close < len && bytes[after_close] == b'_' {
+                    // `__` ends an anonymous reference ~keep
+                    let reference_end = if bytes.get(after_close + 1) == Some(&b'_') {
+                        after_close + 2
+                    } else {
+                        after_close + 1
+                    };
                     if let Some(angle_start) = inner.rfind('<')
                         && let Some(angle_end) = inner.rfind('>')
                         && angle_end > angle_start
@@ -503,20 +642,26 @@ impl RstExtractor {
                                 kind: AnnotationKind::Link { url, title: None },
                             });
                         }
-                        i = after_close + 1;
+                        i = reference_end;
                         continue;
                     }
+                    // A named reference reads as its text, linked to the target of that name ~keep
                     let start = out.len() as u32;
                     out.push_str(inner);
                     let end_off = out.len() as u32;
-                    if start < end_off {
+                    if start < end_off
+                        && let Some(url) = references.targets.get(&RstReferences::normalize(inner))
+                    {
                         annotations.push(TextAnnotation {
                             start,
                             end: end_off,
-                            kind: AnnotationKind::Code,
+                            kind: AnnotationKind::Link {
+                                url: url.clone(),
+                                title: None,
+                            },
                         });
                     }
-                    i = after_close + 1;
+                    i = reference_end;
                     continue;
                 }
                 let start = out.len() as u32;
@@ -545,12 +690,97 @@ impl RstExtractor {
                     continue;
                 }
             }
+            // `|name|` is replaced by its `replace::` text; `|name|_` also links it to the target `name` ~keep
+            if bytes[i] == b'|'
+                && let Some(close) = raw[i + 1..].find('|')
+                && let name = &raw[i + 1..i + 1 + close]
+                && !name.is_empty()
+                && name.trim() == name
+                && let Some(replacement) = references.substitutions.get(&RstReferences::normalize(name))
+            {
+                let start = out.len() as u32;
+                // Expansion is charged before anything is built or appended: the definition's ~keep
+                // length bounds the text it reads as. Past the limit the document is refused. ~keep
+                if references.charge(replacement.len()) {
+                    let (text, inner_annotations) = Self::parse_inline_markup(replacement, &RstReferences::default());
+                    out.push_str(&text);
+                    annotations.extend(inner_annotations.into_iter().map(|mut annotation| {
+                        annotation.start += start;
+                        annotation.end += start;
+                        annotation
+                    }));
+                }
+                i += close + 2;
+                if bytes.get(i) == Some(&b'_') {
+                    i += if bytes.get(i + 1) == Some(&b'_') { 2 } else { 1 };
+                    if let Some(url) = references.targets.get(&RstReferences::normalize(name))
+                        && start < out.len() as u32
+                    {
+                        annotations.push(TextAnnotation {
+                            start,
+                            end: out.len() as u32,
+                            kind: AnnotationKind::Link {
+                                url: url.clone(),
+                                title: None,
+                            },
+                        });
+                    }
+                }
+                continue;
+            }
+            // `name_` is a reference to the target `name`. Only a defined target counts, so an ~keep
+            // identifier such as `value_` in prose keeps its underscore. ~keep
+            if bytes[i] == b'_'
+                && !raw[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next == '_' || next.is_alphanumeric())
+                && let Some(name) = Self::simple_reference_name(&raw[..i])
+                && out.ends_with(name)
+                && let Some(url) = references.targets.get(&RstReferences::normalize(name))
+            {
+                annotations.push(TextAnnotation {
+                    start: (out.len() - name.len()) as u32,
+                    end: out.len() as u32,
+                    kind: AnnotationKind::Link {
+                        url: url.clone(),
+                        title: None,
+                    },
+                });
+                i += 1;
+                continue;
+            }
             let ch = raw[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }
 
         (out, annotations)
+    }
+
+    /// The simple reference name `before` ends with: words joined by single `-`, `_`, `.`, `:` or `+`.
+    ///
+    /// The punctuation must be isolated, as in docutils: two adjacent marks end the name, so the
+    /// backward scan stops there and no character is scanned for more than one reference.
+    fn simple_reference_name(before: &str) -> Option<&str> {
+        let mut start = before.len();
+        // Whether the character after the current one (in reading order) is alphanumeric ~keep
+        let mut followed_by_alnum = false;
+        for (index, c) in before.char_indices().rev() {
+            if c.is_alphanumeric() {
+                start = index;
+                followed_by_alnum = true;
+            } else if matches!(c, '-' | '_' | '.' | ':' | '+')
+                && followed_by_alnum
+                && before[..index].chars().next_back().is_some_and(char::is_alphanumeric)
+            {
+                followed_by_alnum = false;
+            } else {
+                break;
+            }
+        }
+        let name = &before[start..];
+        (!name.is_empty() && name.ends_with(char::is_alphanumeric)).then_some(name)
     }
 
     /// Find the position of a closing marker substring starting from `from`.
@@ -746,9 +976,22 @@ impl RstExtractor {
     ///
     /// Handles sections, paragraphs, code blocks, tables, footnotes, citations,
     /// and cross-references.
+    #[cfg(test)]
     pub(crate) fn build_internal_document(content: &str, inject_placeholders: bool) -> InternalDocument {
+        Self::build_internal_document_within(content, inject_placeholders, None)
+            .expect("without a budget the build cannot fail")
+    }
+
+    /// Build the document, charging `budget` (when given) for the text substitutions add.
+    fn build_internal_document_within(
+        content: &str,
+        inject_placeholders: bool,
+        budget: Option<&mut SecurityBudget>,
+    ) -> Result<InternalDocument> {
         let mut b = InternalDocumentBuilder::new("rst");
         let lines: Vec<&str> = content.lines().collect();
+        let mut references = RstReferences::collect(&lines);
+        references.budget = budget.map(std::cell::RefCell::new);
         let mut heading_char_order: Vec<char> = Vec::new();
         let mut has_overline_heading = false;
         let mut highlight_lang: Option<String> = None;
@@ -847,10 +1090,12 @@ impl RstExtractor {
                 || trimmed.starts_with(".. hint::")
                 || trimmed.starts_with(".. tip::")
             {
-                let kind = trimmed.strip_prefix(".. ").unwrap_or("").trim_end_matches("::").trim();
+                // The body may start on the directive line itself: `.. note:: Text`.
+                let directive = trimmed.strip_prefix(".. ").unwrap_or("");
+                let (kind, inline_body) = directive.split_once("::").unwrap_or((directive, ""));
                 let idx = b.push_admonition(kind, None, None);
                 i += 1;
-                let mut admonition_text = String::new();
+                let mut admonition_text = inline_body.trim().to_string();
                 while i < lines.len() && (lines[i].starts_with("   ") || lines[i].is_empty()) {
                     if !lines[i].is_empty() {
                         if !admonition_text.is_empty() {
@@ -861,7 +1106,7 @@ impl RstExtractor {
                     i += 1;
                 }
                 if !admonition_text.is_empty() {
-                    b.set_text(idx, &admonition_text);
+                    b.set_admonition_body(idx, &admonition_text);
                 }
                 continue;
             }
@@ -902,7 +1147,7 @@ impl RstExtractor {
                     i += 1;
                 }
                 if !caption_text.is_empty() {
-                    let (stripped, annotations) = Self::parse_inline_markup(&caption_text);
+                    let (stripped, annotations) = Self::parse_inline_markup(&caption_text, &references);
                     b.push_paragraph(&stripped, annotations, None, None);
                 }
                 continue;
@@ -1118,7 +1363,7 @@ impl RstExtractor {
                     i += 1;
                 }
                 if is_directive && !body_text.is_empty() {
-                    let (stripped, annotations) = Self::parse_inline_markup(&body_text);
+                    let (stripped, annotations) = Self::parse_inline_markup(&body_text, &references);
                     b.push_paragraph(&stripped, annotations, None, None);
                 }
                 continue;
@@ -1196,7 +1441,7 @@ impl RstExtractor {
                         full_text.push_str(lines[i].trim());
                         i += 1;
                     }
-                    let (parsed_text, item_annotations) = Self::parse_inline_markup(&full_text);
+                    let (parsed_text, item_annotations) = Self::parse_inline_markup(&full_text, &references);
                     b.push_list_item(&parsed_text, is_ordered, item_annotations, None, None);
                 }
                 b.end_list();
@@ -1207,7 +1452,13 @@ impl RstExtractor {
                 if let Some(display_text) = trimmed.strip_suffix("::")
                     && !display_text.is_empty()
                 {
-                    let (stripped, annotations) = Self::parse_inline_markup(display_text);
+                    // docutils keeps one colon of `Text::`, and none of `Text ::` ~keep
+                    let display_text = if display_text.ends_with(char::is_whitespace) {
+                        display_text.trim_end().to_string()
+                    } else {
+                        format!("{display_text}:")
+                    };
+                    let (stripped, annotations) = Self::parse_inline_markup(&display_text, &references);
                     b.push_paragraph(&stripped, annotations, None, None);
                 }
                 i += 1;
@@ -1254,6 +1505,39 @@ impl RstExtractor {
                 continue;
             }
 
+            // A line block keeps its line breaks. Each line starts with `| ` (a bare `|` is an
+            // empty line), and a line indented past the `|` continues the line above. ~keep
+            if trimmed == "|" || trimmed.starts_with("| ") {
+                let indent = line.len() - line.trim_start().len();
+                let mut block_lines: Vec<String> = Vec::new();
+                while i < lines.len() {
+                    let l = lines[i];
+                    let l_trimmed = l.trim();
+                    if l_trimmed == "|" || l_trimmed.starts_with("| ") {
+                        block_lines.push(l_trimmed[1..].trim().to_string());
+                    } else if !l_trimmed.is_empty()
+                        && l.len() - l.trim_start().len() > indent
+                        && let Some(last) = block_lines.last_mut()
+                    {
+                        last.push(' ');
+                        last.push_str(l_trimmed);
+                    } else {
+                        break;
+                    }
+                    i += 1;
+                }
+                let block_text = block_lines.join("\n");
+                let (stripped, annotations) = Self::parse_inline_markup(block_text.trim_matches('\n'), &references);
+                if !stripped.is_empty() {
+                    let idx = b.push_paragraph(&stripped, annotations, None, None);
+                    for fref in Self::find_footnote_references(&block_text) {
+                        b.push_footnote_ref(&format!("[{fref}]"), &fref, None);
+                    }
+                    Self::extract_rst_cross_refs(&block_text, idx, &mut b);
+                }
+                continue;
+            }
+
             if !trimmed.is_empty() && !Self::is_markup_line(line) {
                 let mut para_text = trimmed.to_string();
                 while i + 1 < lines.len() {
@@ -1294,7 +1578,7 @@ impl RstExtractor {
                     i += 1;
                 }
                 let footnote_refs = Self::find_footnote_references(&para_text);
-                let (stripped, annotations) = Self::parse_inline_markup(&para_text);
+                let (stripped, annotations) = Self::parse_inline_markup(&para_text, &references);
                 let idx = b.push_paragraph(&stripped, annotations, None, None);
 
                 for fref in &footnote_refs {
@@ -1308,7 +1592,10 @@ impl RstExtractor {
             i += 1;
         }
 
-        b.build()
+        if let Some(error) = references.exceeded.take() {
+            return Err(error.into());
+        }
+        Ok(b.build())
     }
 
     /// Extract RST cross-reference roles (`:ref:`, `:doc:`, etc.) and emit relationships.
@@ -1386,6 +1673,11 @@ impl RstExtractor {
     ///
     /// Simple tables use `=====  =====` separator lines. Column boundaries
     /// are determined by the positions of whitespace gaps in the first separator.
+    ///
+    /// The separator positions are display columns, so each data row is measured
+    /// in display columns too (an `é` is one column, a CJK ideograph two), not in
+    /// bytes. A column runs up to the start of the next one, and the rightmost
+    /// column is unbounded: docutils lets its text run past the separator's end.
     fn parse_simple_table_cells(lines: &[&str]) -> Vec<Vec<String>> {
         if lines.is_empty() {
             return Vec::new();
@@ -1396,6 +1688,7 @@ impl RstExtractor {
         if col_ranges.is_empty() {
             return Vec::new();
         }
+        let col_starts: Vec<usize> = col_ranges.iter().map(|&(start, _)| start).collect();
 
         let mut cells = Vec::new();
         for line in lines {
@@ -1403,32 +1696,17 @@ impl RstExtractor {
             if Self::is_simple_table_separator(trimmed) {
                 continue;
             }
-            let row: Vec<String> = col_ranges
-                .iter()
-                .map(|&(start, end)| {
-                    let mut end = end.min(line.len());
-                    let mut start = start.min(line.len());
-                    // `col_ranges` are byte offsets counted against the ASCII
-                    // (`=`/` ` only) separator line, but `line` is an arbitrary data
-                    // row that the document controls and may contain multi-byte UTF-8
-                    // (e.g. accented characters). A column boundary that falls between
-                    // an ASCII separator's columns is not guaranteed to land on a char
-                    // boundary in a non-ASCII data row, so slicing on it directly can
-                    // panic. Snap inward to the nearest valid boundary instead of
-                    // trusting the separator's byte offsets verbatim.
-                    while start < end && !line.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    while end > start && !line.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    if start >= end {
-                        String::new()
-                    } else {
-                        line[start..end].trim().to_string()
-                    }
-                })
-                .collect();
+            let mut row = vec![String::new(); col_starts.len()];
+            let mut display_col = 0usize;
+            let mut col_idx = 0usize;
+            for ch in line.chars() {
+                while col_starts.get(col_idx + 1).is_some_and(|&start| start <= display_col) {
+                    col_idx += 1;
+                }
+                row[col_idx].push(ch);
+                display_col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+            }
+            let row: Vec<String> = row.into_iter().map(|cell| cell.trim().to_string()).collect();
             if row.iter().any(|c| !c.is_empty()) {
                 cells.push(row);
             }
@@ -1518,7 +1796,9 @@ impl InternalDocumentExtractor for RstExtractor {
             .as_ref()
             .map(|img| img.inject_placeholders)
             .unwrap_or(true);
-        let text = String::from_utf8_lossy(content).into_owned();
+        let decoded = crate::utils::decode_markup_source(content);
+        let decoded_lossily = decoded.replaced_characters;
+        let text = decoded.text;
 
         let (_extracted_text, metadata) = Self::extract_text_and_metadata(&text);
 
@@ -1527,9 +1807,16 @@ impl InternalDocumentExtractor for RstExtractor {
         // `extract_tables` pass used to raw-push the same tables again, adding an unreferenced
         // (and, for grid tables, less accurate) entry to `doc.tables` for every table without
         // contributing anything to rendered output.
-        let mut doc = Self::build_internal_document(&text, inject_placeholders);
+        let mut doc = Self::build_internal_document_within(&text, inject_placeholders, Some(&mut budget))?;
         doc.mime_type = mime_type.to_string();
         doc.metadata = metadata;
+        if decoded_lossily {
+            crate::core::diagnostics::push_lossy_decode_warning(
+                &mut doc.processing_warnings,
+                RST_WARNING_SOURCE,
+                "reStructuredText source",
+            );
+        }
 
         tracing::debug!(
             element_count = doc.elements.len(),
@@ -1743,14 +2030,10 @@ Second paragraph.
         assert_eq!(table_element_count, 1);
     }
 
-    /// A simple RST table's column boundaries are byte offsets counted against the
-    /// ASCII (`=`/` ` only) separator line, then applied verbatim to each data row.
-    /// A data row with a multi-byte UTF-8 character (here `é`, 2 bytes) straddling a
-    /// column boundary makes that boundary land mid-codepoint: against the unfixed
-    /// `parse_simple_table_cells` (`line[start..end]` with no boundary check) this
-    /// panics with "byte index 3 is not a char boundary; it is inside 'é' (bytes
-    /// 2..4) of `éé  yyy`". The fixed code must snap the boundary inward instead and
-    /// extract successfully.
+    /// A data row with multi-byte UTF-8 characters (here `é`, 2 bytes) must not be
+    /// sliced on the separator's positions as byte offsets: that once panicked with
+    /// "byte index 3 is not a char boundary; it is inside 'é' (bytes 2..4) of
+    /// `éé  yyy`". The table must still be extracted.
     #[tokio::test]
     async fn test_simple_table_multibyte_column_boundary_does_not_panic() {
         let rst = "Intro.\n\n===  ===\n\u{e9}\u{e9}  yyy\n===  ===\n\nOutro.\n";
@@ -1770,6 +2053,196 @@ Second paragraph.
         );
     }
 
+    /// Text that falls in the margin between two columns stays in the column it started in.
+    #[test]
+    fn test_simple_table_margin_text_keeps_every_character() {
+        let lines = ["===  ===", "\u{e9}\u{e9}\u{e9} yyy", "===  ==="];
+        assert_eq!(
+            RstExtractor::parse_simple_table_cells(&lines),
+            vec![vec!["\u{e9}\u{e9}\u{e9} y".to_string(), "yy".to_string()]]
+        );
+    }
+
+    /// A combining mark is zero display columns wide, so it does not push later text right.
+    #[test]
+    fn test_simple_table_combining_mark_takes_no_column() {
+        let lines = ["===  ===", "e\u{301}ee yyy", "===  ==="];
+        assert_eq!(
+            RstExtractor::parse_simple_table_cells(&lines),
+            vec![vec!["e\u{301}ee y".to_string(), "yy".to_string()]]
+        );
+    }
+
+    #[test]
+    fn test_simple_table_with_many_columns_is_extracted() {
+        let columns = 20_000;
+        let separator = vec!["="; columns].join(" ");
+        let data = vec!["x"; columns].join(" ");
+        let rst = format!("{separator}\n{data}\n{separator}\n");
+        let started = web_time::Instant::now();
+        let doc = RstExtractor::build_internal_document(&rst, false);
+        // A per-character scan of every column start took ~4.6s here; the cursor takes well under 0.1s.
+        assert!(started.elapsed().as_secs() < 2, "took {:?}", started.elapsed());
+        assert_eq!(doc.tables.len(), 1);
+        assert_eq!(doc.tables[0].cells.len(), 1);
+        assert_eq!(doc.tables[0].cells[0].len(), columns);
+        assert!(doc.tables[0].cells[0].iter().all(|cell| cell == "x"));
+    }
+
+    /// Each paragraph's text with the URL of every link annotation in it.
+    fn paragraph_links(rst: &str) -> Vec<(String, Vec<String>)> {
+        RstExtractor::build_internal_document(rst, false)
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, crate::types::internal::ElementKind::Paragraph))
+            .map(|e| {
+                let urls = e
+                    .annotations
+                    .iter()
+                    .filter_map(|a| match &a.kind {
+                        AnnotationKind::Link { url, .. } => {
+                            Some(format!("{}={url}", &e.text[a.start as usize..a.end as usize]))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (e.text.clone(), urls)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_resolve_named_references_to_their_targets() {
+        let rst = "See Python_, `the docs`_, `Anonymous <https://a.example>`__ and missing_.\n\n\
+                   Keep value_ and snake_case_name as written; `Unknown name`_ is plain.\n\n\
+                   .. _python: https://python.org\n\
+                   .. _`The  Docs`: https://docs.example\n";
+        let paragraphs = paragraph_links(rst);
+
+        assert_eq!(paragraphs[0].0, "See Python, the docs, Anonymous and missing_.");
+        assert_eq!(
+            paragraphs[0].1,
+            [
+                "Python=https://python.org",
+                "the docs=https://docs.example",
+                "Anonymous=https://a.example"
+            ]
+        );
+        assert_eq!(
+            paragraphs[1],
+            (
+                "Keep value_ and snake_case_name as written; Unknown name is plain.".to_string(),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn should_ignore_definitions_shown_in_literal_code_and_comment_blocks() {
+        let rst = "See |project| at site_ and |inner|.\n\n\
+                   .. |project| replace:: REAL\n\
+                   .. _site: https://real.example\n\n\
+                   Example::\n\n    .. |project| replace:: SPOOF\n\n\
+                   .. code-block:: rst\n\n    .. _site: https://spoof.example\n\n\
+                   .. a comment\n   .. |project| replace:: COMMENT\n\n\
+                   .. note::\n\n   .. |inner| replace:: INNER\n";
+        let paragraphs = paragraph_links(rst);
+
+        assert_eq!(
+            paragraphs[0],
+            (
+                "See REAL at site and INNER.".to_string(),
+                vec!["site=https://real.example".to_string()]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn should_charge_substitution_expansion_to_the_content_budget() {
+        use crate::plugins::InternalDocumentExtractor;
+
+        let rst = format!(".. |big| replace:: {}\n\n{}\n", "x".repeat(256), "|big| ".repeat(48));
+        let config = ExtractionConfig {
+            security_limits: Some(crate::extractors::security::SecurityLimits {
+                max_content_size: 4 * rst.len(),
+                ..Default::default()
+            }),
+            ..ExtractionConfig::default()
+        };
+
+        let error = RstExtractor::new()
+            .extract_content(rst.as_bytes(), "text/x-rst", &config)
+            .await
+            .expect_err("expanded substitutions must consume the security budget");
+
+        assert!(error.to_string().contains("Content too large"), "got: {error}");
+    }
+
+    #[test]
+    fn should_end_a_substitution_body_at_the_next_definition_of_the_same_indentation() {
+        let rst = "Read |a| and |b|.\n\n.. note::\n\n   .. |a| replace:: A\n   .. |b| replace:: B\n      continued\n";
+        assert_eq!(paragraph_links(rst)[0].0, "Read A and B continued.");
+
+        // Each definition stores only its own text, however many there are ~keep
+        let definitions: String = (0..400)
+            .map(|i| format!("   .. |d{i}| replace:: value {i}\n"))
+            .collect();
+        let lines: Vec<&str> = definitions.lines().collect();
+        let references = RstReferences::collect(&lines);
+        let stored: usize = references.substitutions.values().map(String::len).sum();
+        assert!(
+            stored < definitions.len(),
+            "stored {stored} bytes for {} source bytes",
+            definitions.len()
+        );
+    }
+
+    #[test]
+    fn should_resolve_unicode_names_without_linking_internal_underscores() {
+        for (reference, name, expected, linked) in [
+            ("x_é", "x", "x_é", false),
+            ("x_٣", "x", "x_٣", false),
+            ("é_", "é", "é", true),
+            ("x_", "x", "x", true),
+        ] {
+            let rst = format!("Use {reference} here.\n\n.. _{name}: https://example.test\n");
+            let links = if linked {
+                vec![format!("{expected}=https://example.test")]
+            } else {
+                vec![]
+            };
+            assert_eq!(paragraph_links(&rst)[0], (format!("Use {expected} here."), links));
+        }
+    }
+
+    #[test]
+    fn should_scan_reference_names_in_linear_time() {
+        // A rescan of the whole name run per underscore would take hundreds of millions of steps ~keep
+        let rst = format!("{}\n\n.. _x: https://x.example\n", "x_-".repeat(20_000));
+        let paragraphs = paragraph_links(&rst);
+        assert_eq!(paragraphs[0].1.len(), 20_000);
+    }
+
+    #[test]
+    fn should_replace_substitutions_defined_anywhere() {
+        let rst = "Built with |project| and |Link|_; |unknown| stays.\n\n\
+                   | Not | a substitution\n\n\
+                   .. |project| replace:: *Xberg*\n   the extractor\n\
+                   .. |link| replace:: the site\n\
+                   .. _link: https://site.example\n";
+        let paragraphs = paragraph_links(rst);
+
+        assert_eq!(
+            paragraphs[0],
+            (
+                "Built with Xberg the extractor and the site; |unknown| stays.".to_string(),
+                vec!["the site=https://site.example".to_string()]
+            )
+        );
+        // A line block whose text holds a `|`, not a substitution reference ~keep
+        assert_eq!(paragraphs[1].0, "Not | a substitution", "got: {paragraphs:?}");
+    }
+
     #[test]
     fn test_rst_inject_placeholders_true() {
         let rst = "Some text\n\n.. image:: photo.png\n   :alt: A photo\n\nMore text\n";
@@ -1787,6 +2260,60 @@ Second paragraph.
             !has_image,
             "expected no image placeholder with inject_placeholders=false"
         );
+    }
+
+    fn paragraph_texts(rst: &str) -> Vec<String> {
+        RstExtractor::build_internal_document(rst, false)
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, crate::types::internal::ElementKind::Paragraph))
+            .map(|e| e.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn should_keep_the_line_breaks_of_a_line_block() {
+        let rst = "| Line one\n|     indented *two*\n|\n| Line four, which\n  continues here\n\nAfter.\n";
+        assert_eq!(
+            paragraph_texts(rst),
+            ["Line one\nindented two\n\nLine four, which continues here", "After."]
+        );
+    }
+
+    #[test]
+    fn should_keep_an_admonition_body_that_starts_on_the_directive_line() {
+        let rst = "Intro.\n\n.. note:: Back up your data first.\n   Then run the upgrade.\n\n.. tip:: Short tip.\n\n.. warning:: Run a::b first.\n";
+        let admonitions: Vec<(String, String)> = RstExtractor::build_internal_document(rst, false)
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, crate::types::internal::ElementKind::Admonition))
+            .map(|e| {
+                let kind = e
+                    .attributes
+                    .as_ref()
+                    .and_then(|a| a.get("kind"))
+                    .cloned()
+                    .unwrap_or_default();
+                (kind, e.text.clone())
+            })
+            .collect();
+        assert_eq!(
+            admonitions,
+            [
+                (
+                    "note".to_string(),
+                    "Back up your data first. Then run the upgrade.".to_string()
+                ),
+                ("tip".to_string(), "Short tip.".to_string()),
+                ("warning".to_string(), "Run a::b first.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_one_colon_before_a_literal_block() {
+        let rst = "Example::\n\n    code\n\nSpaced ::\n\n    code\n";
+        assert_eq!(paragraph_texts(rst), ["Example:", "Spaced"]);
     }
 
     fn rst_warnings(doc: &crate::types::internal::InternalDocument) -> Vec<String> {
@@ -1823,5 +2350,66 @@ Second paragraph.
             "a document without .. include:: must not warn, got {:?}",
             rst_warnings(&doc)
         );
+    }
+
+    #[test]
+    fn should_retain_footnote_reference_relationship_in_a_line_block() {
+        let source = "| First [1]_\n| Second\n\n.. [1] A note.\n";
+        let doc = RstExtractor::build_internal_document(source, false);
+
+        assert_eq!(
+            doc.elements
+                .iter()
+                .filter(|element| matches!(element.kind, crate::types::internal::ElementKind::FootnoteRef))
+                .count(),
+            1
+        );
+        assert_eq!(
+            doc.relationships
+                .iter()
+                .filter(|relationship| relationship.kind == RelationshipKind::FootnoteReference)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn should_retain_cross_reference_relationship_in_a_line_block() {
+        let source = "| See :ref:`target`\n| Another line\n";
+        let doc = RstExtractor::build_internal_document(source, false);
+
+        assert_eq!(
+            doc.relationships
+                .iter()
+                .filter(|relationship| relationship.kind == RelationshipKind::CrossReference)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_rst_text_and_warn_when_one_stray_byte_is_not_utf8() {
+        use crate::plugins::InternalDocumentExtractor as _;
+        let mut content = "건강검진 안내\n====================\n\n".as_bytes().to_vec();
+        content.push(0xFF);
+        content.push(b'\n');
+
+        let doc = RstExtractor::new()
+            .extract_content(
+                &content,
+                "text/x-rst",
+                &crate::core::config::ExtractionConfig::default(),
+            )
+            .await
+            .expect("extraction should succeed");
+
+        assert!(
+            doc.elements.iter().any(|e| e.text == "건강검진 안내"),
+            "valid multi-byte text must not turn into mojibake: {:?}",
+            doc.elements
+        );
+        let warnings: Vec<_> = doc.processing_warnings.iter().filter(|w| w.source == "rst").collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("not valid UTF-8"), "{warnings:?}");
     }
 }

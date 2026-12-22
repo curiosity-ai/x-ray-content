@@ -45,11 +45,20 @@
 //!   RGB/Gray have no declared ink-coverage intent in the subtractive
 //!   output model, so they neither paint nor knock out plates. Matches
 //!   `tint_for_ink`'s vector handling.
-//! - **JPX (JPEG 2000) image XObjects**: logged and skipped. No pure-
-//!   Rust JP2 decoder is bundled.
-//! - **Indexed images** (`[/Indexed …]`): expanded to RGB upstream and
-//!   therefore skipped by separation routing for now. Indexed CMYK
-//!   palettes would need a separate `expand_indexed_to_cmyk` path.
+//! - **JPX (JPEG 2000) image XObjects**: decoded like any other image and
+//!   routed by the colour space that comes out of them. `hayro-jpeg2000`
+//!   is a non-optional dependency, so the filter itself never decides
+//!   anything here; a four-component JPX on a `/DeviceCMYK` image paints
+//!   the process plates, and a three-component one is skipped for the same
+//!   no-ink-intent reason any RGB image is.
+//! - **Indexed images** (`[/Indexed base …]`): classified by `base`, which is
+//!   where an Indexed image's ink intent actually lives (ISO 32000-1
+//!   §7.4.5). When `base` carries ink intent (CMYK, Separation, DeviceN),
+//!   the palette lookup's own base-space bytes route to the plates directly
+//!   -- not the RGB `extract_image_from_xobject` produces for on-screen
+//!   display, which would misattribute every palette entry's ink. A
+//!   JPX-coded Indexed image's index plane is looked up the same way
+//!   (GH#1916).
 //!
 //! ICC profiles (per-image and document `/OutputIntents`) and TRC /
 //! BG / UCR functions are **not** consulted when routing image samples
@@ -124,7 +133,7 @@
 //! the inherent behavior of real separation devices.
 #![allow(clippy::field_reassign_with_default, clippy::ptr_arg, clippy::only_used_in_recursion)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
@@ -138,6 +147,7 @@ use crate::fonts::FontInfo;
 use crate::object::Object;
 
 use super::ext_gstate::{ParsedExtGState, parse_ext_g_state_inner};
+use super::page_renderer::{MAX_FORM_DEPTH, PageRenderer};
 use super::resolution::{
     InkName, PaintBackend, PaintIntent, PaintKind, PaintSide, ResolutionContext, ResolutionPipeline, SeparationBackend,
     SeparationSurface,
@@ -184,6 +194,7 @@ pub struct SeparationPlate {
 /// are also recursed into once per page. Unreferenced inks short-circuit
 /// to an all-zero plate before any pixmap is allocated.
 pub fn render_separations(doc: &PdfDocument, page_num: usize, dpi: u32) -> Result<Vec<SeparationPlate>> {
+    let _warnings = doc.warning_scope();
     let inks = collect_page_inks(doc, page_num)?;
     if inks.is_empty() {
         return Ok(Vec::new());
@@ -207,6 +218,7 @@ pub fn render_separations(doc: &PdfDocument, page_num: usize, dpi: u32) -> Resul
 /// plate on a page, call [`render_separations`] instead — it walks the
 /// content stream once for all inks together.
 pub fn render_separation(doc: &PdfDocument, page_num: usize, ink_name: &str, dpi: u32) -> Result<SeparationPlate> {
+    let _warnings = doc.warning_scope();
     // Always walk operators for the requested ink — the per-page short-circuit
     // in [`render_separations`] is an optimisation that scans the resource
     // declarations to skip inks that are *definitely* unused. For the single-ink
@@ -254,7 +266,7 @@ fn render_plates_for_inks(
     // (its OPM=0 rule additively merges plates, which is wrong for
     // per-plate output where OPM=0 means "replace per-plate"). The
     // gate uses the transparency-only helper for that reason. ~keep
-    let resources = doc.get_page_resources(page_num)?;
+    let resources = doc.get_page_resources_shared(page_num)?;
     if crate::rendering::sidecar::page_declares_transparency(doc, &resources) {
         return render_plates_via_composite(doc, page_num, dpi, inks, referenced);
     }
@@ -275,13 +287,17 @@ fn render_plates_for_inks(
         let fonts = load_fonts(doc, &resources);
         let text_rasterizer = TextRasterizer::new();
 
-        let content_data = doc.get_page_content_data(page_num)?;
+        let content_data = doc.get_page_content_shared(page_num)?;
         let operators = parse_content_stream(&content_data)?;
+
+        let excluded_layers = crate::optional_content::compute_default_off_ocgs(doc);
 
         let mut ctx = SeparationContext {
             doc,
             text_rasterizer: &text_rasterizer,
-            fonts: &fonts,
+            fonts,
+            excluded_layers: &excluded_layers,
+            form_depth: 0,
         };
 
         execute_separation_operators(
@@ -488,9 +504,9 @@ fn collect_page_inks(doc: &PdfDocument, page_num: usize) -> Result<Vec<String>> 
 /// Walk the content stream (and any Form XObjects it references) and
 /// collect every ink name that could possibly appear on the page.
 fn collect_referenced_inks(doc: &PdfDocument, page_num: usize) -> Result<Vec<String>> {
-    let resources = doc.get_page_resources(page_num)?;
+    let resources = doc.get_page_resources_shared(page_num)?;
     let color_spaces = load_color_spaces(doc, &resources)?;
-    let content_data = doc.get_page_content_data(page_num)?;
+    let content_data = doc.get_page_content_shared(page_num)?;
     let operators = parse_content_stream(&content_data)?;
     let mut referenced: Vec<String> = Vec::new();
     let mut visited: Vec<String> = Vec::new();
@@ -543,7 +559,7 @@ fn scan_operators_for_inks(
     visited: &mut Vec<String>,
 ) -> Result<()> {
     let xobjects = match resources {
-        Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_object(o).ok()),
+        Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_borrowed(o).ok()),
         _ => None,
     };
 
@@ -558,7 +574,7 @@ fn scan_operators_for_inks(
             Operator::Do { name } => {
                 scan_do_operator_for_inks(
                     name,
-                    xobjects.as_ref(),
+                    xobjects.as_deref(),
                     doc,
                     resources,
                     color_spaces,
@@ -597,10 +613,10 @@ fn scan_do_operator_for_inks(
     let Some(xobj_ref_obj) = xobj_dict.get(name) else {
         return Ok(());
     };
-    let Ok(xobj) = doc.resolve_object(xobj_ref_obj) else {
+    let Ok(xobj) = doc.resolve_borrowed(xobj_ref_obj) else {
         return Ok(());
     };
-    let Object::Stream { ref dict, .. } = xobj else {
+    let Object::Stream { ref dict, .. } = *xobj else {
         return Ok(());
     };
 
@@ -622,7 +638,15 @@ fn scan_do_operator_for_inks(
         // operator in the content stream. Surface those inks so the
         // per-plate short-circuit doesn't drop the image's plates as
         // empty. ~keep
-        scan_image_xobject_for_inks(dict, color_spaces, resources, doc, referenced);
+        scan_image_xobject_for_inks(
+            &xobj,
+            xobj_ref_obj.as_reference(),
+            dict,
+            color_spaces,
+            resources,
+            doc,
+            referenced,
+        );
     }
     Ok(())
 }
@@ -648,9 +672,9 @@ fn scan_form_xobject_for_inks(
         xobj.decode_stream_data()?
     };
     let form_resources = if let Some(res) = dict.get("Resources") {
-        doc.resolve_object(res)?
+        doc.resolve_borrowed(res)?
     } else {
-        resources.clone()
+        crate::document::ResolvedObject::Direct(resources)
     };
     let form_cs = load_color_spaces(doc, &form_resources)?;
     let mut merged_cs = color_spaces.clone();
@@ -666,13 +690,26 @@ fn scan_form_xobject_for_inks(
 /// (the `/Subtype /Image` branch) — pure code motion, same colour-space
 /// resolution and `/All`/`/None` handling, no logic changed.
 fn scan_image_xobject_for_inks(
+    xobject: &Object,
+    obj_ref: Option<crate::object::ObjectRef>,
     dict: &HashMap<String, Object>,
     color_spaces: &HashMap<String, Object>,
     resources: &Object,
     doc: &PdfDocument,
     referenced: &mut Vec<String>,
 ) {
-    let resolved = resolve_image_color_space(dict, color_spaces, resources, doc);
+    let resolved =
+        match resolve_image_color_space_with_decoded_fallback(xobject, obj_ref, dict, color_spaces, resources, doc) {
+            Ok((resolved, _)) => resolved,
+            Err(error) => {
+                tracing::warn!(
+                    error_code = error.telemetry_code(),
+                    error_offset = ?error.telemetry_offset(),
+                    "skipping image XObject while collecting separation inks"
+                );
+                return;
+            }
+        };
     match resolved {
         ResolvedSpace::Cmyk | ResolvedSpace::IccCmyk => push_process_inks(referenced),
         ResolvedSpace::Separation(ink) => push_separation_ink(referenced, &ink),
@@ -738,40 +775,15 @@ fn inks_from_space(
 /// transform that maps PDF user space into the pixmap).
 fn compute_page_extent(doc: &PdfDocument, page_num: usize, dpi: u32) -> Result<(u32, u32, Transform)> {
     let page_info = doc.get_page_info(page_num)?;
-    let media_box = page_info.media_box;
-
-    // `%` is a remainder and preserves sign, so a legal negative /Rotate (e.g. -90,
-    // equivalent to 270 per ISO 32000-1 s7.7.3.3 Table 30) matched neither 90 nor
-    // 270 below and the page rendered unrotated. rem_euclid normalizes to 0..359,
-    // matching get_page_rotation's own `((raw % 360) + 360) % 360` convention. ~keep
-    let rotation = page_info.rotation.rem_euclid(360);
-    let (page_w, page_h) = if rotation == 90 || rotation == 270 {
-        (media_box.height, media_box.width)
-    } else {
-        (media_box.width, media_box.height)
-    };
+    // The separation entry points take no options, so plates always use the media box, which is the
+    // composite renderer's default page rectangle.
+    let page_box = super::page_render_box(&page_info.media_box, None);
+    let rotation = page_info.rotation;
+    let (page_w, page_h) = super::rotated_page_extent(&page_box, rotation);
     let scale = dpi as f32 / 72.0;
     let width = (page_w * scale).ceil() as u32;
     let height = (page_h * scale).ceil() as u32;
-
-    let base_transform = match rotation {
-        90 => Transform::from_translate(-media_box.x, -media_box.y)
-            .post_concat(Transform::from_row(0.0, scale, scale, 0.0, 0.0, 0.0)),
-        180 => Transform::from_translate(-media_box.x, -media_box.y)
-            .post_scale(-scale, scale)
-            .post_translate(media_box.width * scale, 0.0),
-        270 => Transform::from_translate(-media_box.x, -media_box.y).post_concat(Transform::from_row(
-            0.0,
-            scale,
-            -scale,
-            0.0,
-            media_box.height * scale,
-            0.0,
-        )),
-        _ => Transform::from_translate(-media_box.x, -media_box.y)
-            .post_scale(scale, -scale)
-            .post_translate(0.0, page_h * scale),
-    };
+    let base_transform = super::page_base_transform(&page_box, rotation, scale);
 
     Ok((width, height, base_transform))
 }
@@ -905,6 +917,19 @@ fn classify_resolved(
             }
         }
         "ICCBased" => classify_iccbased_by_component_count(arr, doc),
+        "Indexed" => {
+            // `[/Indexed base hival lookup]`: an Indexed space carries no ink
+            // intent of its own -- it inherits its base's (ISO 32000-1
+            // §7.4.5), so classify by `base` exactly as the Pattern arm
+            // above recurses into its underlying space. (GH#1898) ~keep
+            match arr.get(1) {
+                Some(base) => {
+                    let resolved = doc.resolve_object(base).unwrap_or_else(|_| base.clone());
+                    classify_resolved(&resolved, color_spaces, resources, doc)
+                }
+                None => ResolvedSpace::Unknown,
+            }
+        }
         _ => ResolvedSpace::Unknown,
     }
 }
@@ -940,7 +965,7 @@ fn load_color_spaces(doc: &PdfDocument, resources: &Object) -> Result<HashMap<St
     if let Object::Dictionary(res_dict) = resources
         && let Some(cs_obj) = res_dict.get("ColorSpace")
     {
-        let cs_dict_obj = doc.resolve_object(cs_obj)?;
+        let cs_dict_obj = doc.resolve_borrowed(cs_obj)?;
         if let Some(cs_dict) = cs_dict_obj.as_dict() {
             for (name, o) in cs_dict {
                 if let Ok(resolved_cs) = doc.resolve_object(o) {
@@ -960,7 +985,7 @@ fn load_fonts(doc: &PdfDocument, resources: &Object) -> HashMap<String, Arc<Font
     let mut fonts = HashMap::new();
     if let Object::Dictionary(res_dict) = resources
         && let Some(font_obj) = res_dict.get("Font")
-        && let Ok(font_dict_obj) = doc.resolve_object(font_obj)
+        && let Ok(font_dict_obj) = doc.resolve_borrowed(font_obj)
         && let Some(font_dict) = font_dict_obj.as_dict()
     {
         for (name, f_obj) in font_dict {
@@ -970,6 +995,13 @@ fn load_fonts(doc: &PdfDocument, resources: &Object) -> HashMap<String, Arc<Font
         }
     }
     fonts
+}
+
+/// Select `font`, a key of `fonts`, with its writing mode: the effect of `Tf`.
+fn select_separation_font(gs: &mut GraphicsState, fonts: &HashMap<String, Arc<FontInfo>>, font: &str, size: f32) {
+    gs.text_wmode = fonts.get(font).map(|f| f.wmode).unwrap_or(0);
+    gs.font_name = Some(font.to_owned());
+    gs.font_size = size;
 }
 
 /// Per-plate routing decision for a single paint operation, after applying
@@ -1377,7 +1409,10 @@ fn dispatch_paint_side(
 struct SeparationContext<'a> {
     doc: &'a PdfDocument,
     text_rasterizer: &'a TextRasterizer,
-    fonts: &'a HashMap<String, Arc<FontInfo>>,
+    /// The page's `/Font` resources, plus the fonts ExtGStates selected.
+    fonts: HashMap<String, Arc<FontInfo>>,
+    excluded_layers: &'a HashSet<String>,
+    form_depth: u32,
 }
 
 /// Color state tracked alongside the graphics state for separation rendering.
@@ -1492,17 +1527,12 @@ fn execute_separation_operators(
     let mut clip_stack: Vec<Option<Mask>> = vec![None];
     let mut in_text_object = false;
 
-    let ext_g_state_resolved: Option<Object> = match resources {
-        Object::Dictionary(rd) => rd.get("ExtGState").and_then(|o| ctx.doc.resolve_object(o).ok()),
+    let ext_g_state_resolved = match resources {
+        Object::Dictionary(rd) => rd.get("ExtGState").and_then(|o| ctx.doc.resolve_borrowed(o).ok()),
         _ => None,
     };
-    let ext_g_states: Option<&HashMap<String, Object>> = ext_g_state_resolved.as_ref().and_then(|o| o.as_dict());
+    let ext_g_states: Option<&HashMap<String, Object>> = ext_g_state_resolved.as_deref().and_then(|o| o.as_dict());
     let mut ext_g_state_cache: HashMap<String, ParsedExtGState> = HashMap::new();
-
-    let xobjects_resolved: Option<Object> = match resources {
-        Object::Dictionary(rd) => rd.get("XObject").and_then(|o| ctx.doc.resolve_object(o).ok()),
-        _ => None,
-    };
 
     // Pixmap extent — every plate shares the same dimensions because they
     // all originate from a single allocation in `render_plates_for_inks`.
@@ -1523,8 +1553,65 @@ fn execute_separation_operators(
     let mut backend = SeparationBackend::new();
     let target_inks_owned: Vec<InkName> = target_inks.iter().map(|s| InkName::new(*s)).collect();
 
+    let mut excluded_layer_depth: u32 = 0;
+    let mut marked_content_is_excluded: Vec<bool> = Vec::new();
+    let excluded_layers: &HashSet<String> = ctx.excluded_layers;
+
     for op in operators {
+        // ISO 32000-1 8.11.3: hidden content is not drawn but state operators
+        // still apply, so painting operators become the path-clearing `n`.
+        let op = if excluded_layer_depth > 0 {
+            match op {
+                Operator::Fill
+                | Operator::FillEvenOdd
+                | Operator::Stroke
+                | Operator::CloseStroke
+                | Operator::FillStroke
+                | Operator::CloseFillStroke
+                | Operator::FillStrokeEvenOdd
+                | Operator::CloseFillStrokeEvenOdd => &Operator::EndPath,
+                other => other,
+            }
+        } else {
+            op
+        };
+
+        if excluded_layer_depth > 0
+            && matches!(
+                op,
+                Operator::Do { .. } | Operator::PaintShading { .. } | Operator::InlineImage { .. }
+            )
+        {
+            continue;
+        }
+
         match op {
+            Operator::BeginMarkedContent { .. } => {
+                marked_content_is_excluded.push(false);
+            }
+            Operator::BeginMarkedContentDict { tag, properties } => {
+                let mut is_excluded = false;
+                if tag == "OC" {
+                    is_excluded = crate::optional_content::resolve_and_check_ocg_excluded(
+                        properties,
+                        Some(resources),
+                        Some(ctx.doc),
+                        excluded_layers,
+                    );
+                }
+                if is_excluded {
+                    excluded_layer_depth += 1;
+                }
+                marked_content_is_excluded.push(is_excluded);
+            }
+            Operator::EndMarkedContent => {
+                if let Some(was_excluded) = marked_content_is_excluded.pop()
+                    && was_excluded
+                    && excluded_layer_depth > 0
+                {
+                    excluded_layer_depth -= 1;
+                }
+            }
             Operator::SaveState => {
                 gs_stack.save();
                 let cs = color_state_stack
@@ -1717,7 +1804,10 @@ fn execute_separation_operators(
                 current_path.close();
             }
 
-            Operator::Stroke => {
+            Operator::Stroke | Operator::CloseStroke => {
+                if matches!(op, Operator::CloseStroke) {
+                    current_path.close();
+                }
                 apply_separation_clip(
                     &mut pending_clip,
                     &mut clip_stack,
@@ -1996,11 +2086,7 @@ fn execute_separation_operators(
                 gs_stack.current_mut().render_mode = *render;
             }
             Operator::Tf { font, size } => {
-                let wmode = ctx.fonts.get(font).map(|f| f.wmode).unwrap_or(0);
-                let gs = gs_stack.current_mut();
-                gs.font_name = Some(font.clone());
-                gs.font_size = *size;
-                gs.text_wmode = wmode;
+                select_separation_font(gs_stack.current_mut(), &ctx.fonts, font, *size);
             }
 
             Operator::Td { tx, ty } => {
@@ -2061,13 +2147,14 @@ fn execute_separation_operators(
                         ctx,
                         clip_stack.last().and_then(|c| c.as_ref()),
                         target_inks,
+                        excluded_layer_depth > 0,
                     )?;
                     gs_stack.current_mut().advance_text_matrix(advance);
                 }
             }
             Operator::TJ { array } => {
                 if in_text_object {
-                    let advance = render_tj_to_plate(
+                    render_tj_to_plate(
                         pixmaps,
                         array,
                         base_transform,
@@ -2078,8 +2165,8 @@ fn execute_separation_operators(
                         ctx,
                         clip_stack.last().and_then(|c| c.as_ref()),
                         target_inks,
+                        excluded_layer_depth > 0,
                     )?;
-                    gs_stack.current_mut().advance_text_matrix(advance);
                 }
             }
             Operator::Quote { text } => {
@@ -2101,6 +2188,7 @@ fn execute_separation_operators(
                         ctx,
                         clip_stack.last().and_then(|c| c.as_ref()),
                         target_inks,
+                        excluded_layer_depth > 0,
                     )?;
                     gs_stack.current_mut().advance_text_matrix(advance);
                 }
@@ -2130,6 +2218,7 @@ fn execute_separation_operators(
                         ctx,
                         clip_stack.last().and_then(|c| c.as_ref()),
                         target_inks,
+                        excluded_layer_depth > 0,
                     )?;
                     gs_stack.current_mut().advance_text_matrix(advance);
                 }
@@ -2145,20 +2234,33 @@ fn execute_separation_operators(
                     ParsedExtGState::default()
                 });
                 entry.apply(gs_stack.current_mut());
+                if let Some(font) = &entry.font {
+                    match ctx.doc.get_or_load_font_for_rendering(&font.reference) {
+                        Ok(info) => {
+                            if let Some(key) = font.register(&mut ctx.fonts, info) {
+                                select_separation_font(gs_stack.current_mut(), &ctx.fonts, &key, font.size);
+                            }
+                        }
+                        Err(error) => tracing::debug!(
+                            target: crate::LOG_TARGET_ROOT,
+                            error_code = error.telemetry_code(),
+                            "ignoring an ExtGState /Font that cannot be loaded"
+                        ),
+                    }
+                }
             }
 
             // XObject — Form XObjects recurse into their content stream;
             // Image XObjects route per-channel samples to the matching ink
             // plates (§8.9, §11.7.4 default routing). ~keep
             Operator::Do { name } => {
-                if let Some(xobjects) = xobjects_resolved.as_ref().and_then(|o| o.as_dict())
-                    && let Some(xobj_ref_obj) = xobjects.get(name)
-                    && let Ok(xobj) = ctx.doc.resolve_object(xobj_ref_obj)
-                    && let Object::Stream { ref dict, .. } = xobj
+                // Shared, not copied: a copy of the /XObject dictionary per paint grew with its size (#3910). ~keep
+                if let Object::Dictionary(_) = resources
+                    && let Ok(Some((xobj, xobj_ref))) = PageRenderer::named_xobject(name, resources, ctx.doc)
+                    && let Object::Stream { ref dict, .. } = *xobj
                     && let Some(subtype) = dict.get("Subtype").and_then(|o| o.as_name())
                 {
                     if subtype == "Image" {
-                        let xobj_ref = xobj_ref_obj.as_reference();
                         paint_image_to_plates(
                             pixmaps,
                             name,
@@ -2173,21 +2275,26 @@ fn execute_separation_operators(
                             clip_stack.last().and_then(|c| c.as_ref()),
                             target_inks,
                         )?;
-                    } else if subtype == "Form" {
-                        let xobj_ref = xobj_ref_obj.as_reference();
+                    } else if subtype == "Form" && ctx.form_depth < MAX_FORM_DEPTH {
                         let stream_data = if let Some(r) = xobj_ref {
                             ctx.doc.decode_stream_with_encryption(&xobj, r)?
                         } else {
                             xobj.decode_stream_data()?
                         };
 
-                        let form_resources = if let Some(res) = dict.get("Resources") {
-                            ctx.doc.resolve_object(res)?
-                        } else {
-                            resources.clone()
+                        let shared_resources;
+                        let form_resources: &Object = match dict.get("Resources") {
+                            Some(res) => match res.as_reference() {
+                                Some(reference) => {
+                                    shared_resources = ctx.doc.load_object_shared(reference)?;
+                                    &shared_resources
+                                }
+                                None => res,
+                            },
+                            None => resources,
                         };
 
-                        let form_cs = load_color_spaces(ctx.doc, &form_resources)?;
+                        let form_cs = load_color_spaces(ctx.doc, form_resources)?;
                         let mut merged_cs = color_spaces.clone();
                         merged_cs.extend(form_cs);
 
@@ -2212,16 +2319,19 @@ fn execute_separation_operators(
                         };
 
                         let form_ops = parse_content_stream(&stream_data)?;
-                        execute_separation_operators(
+                        ctx.form_depth += 1;
+                        let result = execute_separation_operators(
                             pixmaps,
                             combined,
                             &form_ops,
                             ctx,
-                            &form_resources,
+                            form_resources,
                             &merged_cs,
                             Some(&inherited),
                             target_inks,
-                        )?;
+                        );
+                        ctx.form_depth -= 1;
+                        result?;
                     }
                 }
             }
@@ -2256,15 +2366,17 @@ fn render_text_to_plate(
     ctx: &mut SeparationContext<'_>,
     clip: Option<&Mask>,
     target_inks: &[&str],
+    hidden: bool,
 ) -> Result<f32> {
     let gs = gs_stack.current();
     let empty = SeparationColorState::new();
     let cs = color_state_stack.last().unwrap_or(&empty);
 
     // Render mode 3 = invisible text; mode 7 = clip-only, no paint (§9.3.6,
-    // WS1.5). Both advance the text matrix but skip painting. ~keep
-    if gs.render_mode == 3 || gs.render_mode == 7 {
-        return measure_text_advance(text, gs, ctx.fonts);
+    // WS1.5); text in a hidden optional-content scope is likewise not drawn
+    // (§8.11.3). All advance the text matrix but skip painting. ~keep
+    if hidden || gs.render_mode == 3 || gs.render_mode == 7 {
+        return measure_text_advance(text, gs, &ctx.fonts);
     }
 
     let transform = combine_transforms(base_transform, &gs.ctm);
@@ -2300,7 +2412,7 @@ fn render_text_to_plate(
             resources,
             ctx.doc,
             clip,
-            ctx.fonts,
+            &ctx.fonts,
         )?;
         painted_advance = Some(advance);
     }
@@ -2309,7 +2421,7 @@ fn render_text_to_plate(
         Some(a) => Ok(a),
         // No plate was touched by this text — still advance the matrix so
         // subsequent glyphs land at the correct position. ~keep
-        None => measure_text_advance(text, gs, ctx.fonts),
+        None => measure_text_advance(text, gs, &ctx.fonts),
     }
 }
 
@@ -2328,6 +2440,7 @@ fn render_tj_to_plate(
     ctx: &mut SeparationContext<'_>,
     clip: Option<&Mask>,
     target_inks: &[&str],
+    hidden: bool,
 ) -> Result<f32> {
     let mut total_advance = 0.0;
     for element in array {
@@ -2344,12 +2457,13 @@ fn render_tj_to_plate(
                     ctx,
                     clip,
                     target_inks,
+                    hidden,
                 )?;
                 gs_stack.current_mut().advance_text_matrix(advance);
                 total_advance += advance;
             }
             TextElement::Offset(offset) => {
-                let shift = (-*offset / 1000.0) * gs_stack.current().font_size;
+                let shift = super::text_rasterizer::tj_offset_shift(*offset, gs_stack.current());
                 gs_stack.current_mut().advance_text_matrix(shift);
                 total_advance += shift;
             }
@@ -2358,44 +2472,21 @@ fn render_tj_to_plate(
     Ok(total_advance)
 }
 
-/// Compute the horizontal advance a [`TextRasterizer`] call would
-/// produce, without painting. Used for invisible/skipped text so the
-/// text matrix stays consistent with the painted ink plates.
-///
-/// Best-effort: when an embedded width table is unavailable we fall
-/// back to `font_size * len * 0.5` — close enough to keep glyph
-/// positions inside the rest of the line.
-fn measure_text_advance(text: &[u8], gs: &GraphicsState, fonts: &HashMap<String, Arc<FontInfo>>) -> Result<f32> {
-    let font_info = gs.font_name.as_ref().and_then(|n| fonts.get(n)).map(Arc::clone);
-
-    // Sum widths from the font's width table (in glyph units / 1000)
-    // multiplied by font_size, plus per-char Tc spacing. ~keep
-    let mut units: f32 = 0.0;
-    let mut count: usize = 0;
-    if let Some(info) = font_info.as_ref() {
-        if info.subtype != "Type0" {
-            for &b in text {
-                units += info.get_glyph_width(b as u16);
-                count += 1;
-            }
-        } else {
-            // Type0: iterate 2-byte codes (approx). ~keep
-            let mut i = 0;
-            while i + 1 < text.len() {
-                let code = ((text[i] as u16) << 8) | text[i + 1] as u16;
-                units += info.get_glyph_width(code);
-                count += 1;
-                i += 2;
-            }
-        }
-    } else {
-        for _ in text {
-            units += 500.0;
-            count += 1;
-        }
-    }
-    let advance = units * gs.font_size / 1000.0 + (count as f32) * gs.char_space;
-    Ok(advance)
+/// Compute the advance a [`TextRasterizer`] call would produce, without
+/// painting. Used for invisible/skipped text so the text matrix stays
+/// consistent with the painted ink plates; delegates to the rasterizer's
+/// own measure so the two cannot drift.
+pub(super) fn measure_text_advance(
+    text: &[u8],
+    gs: &GraphicsState,
+    fonts: &HashMap<String, Arc<FontInfo>>,
+) -> Result<f32> {
+    let font_info = gs.font_name.as_ref().and_then(|n| fonts.get(n));
+    Ok(super::text_rasterizer::measure_text_bytes(
+        text,
+        gs,
+        font_info.map(|f| &**f),
+    ))
 }
 
 /// Fill a path into the separation pixmap with the given tint value.
@@ -2485,9 +2576,18 @@ fn apply_separation_clip(
         let gs = gs_stack.current();
         let transform = combine_transforms(base_transform, &gs.ctm);
 
-        // See `apply_pending_clip` in page_renderer: a clip path beyond f32
-        // device precision is dropped, not materialized as an empty mask. ~keep
+        // See `apply_pending_clip` in page_renderer: a clip path beyond f32 device precision is
+        // dropped, unless its bounds miss the plate entirely. That clip excludes everything
+        // (§8.5.4), so dropping it would count ink the page does not show; it becomes an empty
+        // mask instead. ~keep
         if !device_bounds_rasterizable(&path, transform) {
+            if super::device_bounds_miss_pixmap(&path, transform, pixmap_width, pixmap_height) {
+                tracing::debug!("clip lies wholly off-plate and cannot be rasterized; clipping everything away");
+                if let (Some(empty), Some(slot)) = (Mask::new(pixmap_width, pixmap_height), clip_stack.last_mut()) {
+                    *slot = Some(empty);
+                }
+                return;
+            }
             tracing::debug!("skipping clip beyond f32 device precision: {:?}", path.bounds());
             return;
         }
@@ -2566,6 +2666,50 @@ fn resolve_image_color_space(
         return resolve_color_space(name, color_spaces, resources, doc);
     }
     classify_resolved(&resolved_obj, color_spaces, resources, doc)
+}
+
+/// Resolve the dictionary colour space, decoding the image only for the JPEG 2000 case where
+/// ISO 32000-1 permits `/ColorSpace` to be absent. The decoded image is returned so the paint
+/// pass can reuse it instead of decoding the same stream again. ~keep
+fn resolve_image_color_space_with_decoded_fallback(
+    xobject: &Object,
+    obj_ref: Option<crate::object::ObjectRef>,
+    image_dict: &HashMap<String, Object>,
+    color_spaces: &HashMap<String, Object>,
+    resources: &Object,
+    doc: &PdfDocument,
+) -> Result<(ResolvedSpace, Option<crate::extractors::images::PdfImage>)> {
+    let declared = resolve_image_color_space(image_dict, color_spaces, resources, doc);
+    if image_dict.contains_key("ColorSpace")
+        || !matches!(declared, ResolvedSpace::Unknown)
+        || !image_uses_jpx_decode(image_dict)
+    {
+        return Ok((declared, None));
+    }
+
+    let image =
+        crate::extractors::images::extract_image_samples_from_xobject(Some(doc), xobject, obj_ref, Some(color_spaces))?;
+    let resolved = match image.color_space() {
+        crate::extractors::images::ColorSpace::DeviceCMYK => ResolvedSpace::Cmyk,
+        crate::extractors::images::ColorSpace::ICCBased(4) => ResolvedSpace::IccCmyk,
+        crate::extractors::images::ColorSpace::DeviceRGB
+        | crate::extractors::images::ColorSpace::CalRGB
+        | crate::extractors::images::ColorSpace::Lab
+        | crate::extractors::images::ColorSpace::ICCBased(3) => ResolvedSpace::Rgb,
+        crate::extractors::images::ColorSpace::DeviceGray
+        | crate::extractors::images::ColorSpace::CalGray
+        | crate::extractors::images::ColorSpace::ICCBased(1) => ResolvedSpace::Separation("Black".to_string()),
+        _ => ResolvedSpace::Unknown,
+    };
+    Ok((resolved, Some(image)))
+}
+
+fn image_uses_jpx_decode(image_dict: &HashMap<String, Object>) -> bool {
+    match image_dict.get("Filter") {
+        Some(Object::Name(name)) => name == "JPXDecode",
+        Some(Object::Array(filters)) => filters.iter().any(|filter| filter.as_name() == Some("JPXDecode")),
+        _ => false,
+    }
 }
 
 /// For a given source colour space and target ink, return the index of the
@@ -2659,13 +2803,6 @@ fn blit_image_plane_to_plate(
     dst.draw_pixmap(0, 0, src.as_ref(), &paint, image_transform, clip);
 }
 
-/// Returns true if the image XObject's `/Filter` chain contains a filter we
-/// can't decode. `/JPXDecode` (JPEG 2000) is always decodable, so there is
-/// currently no filter this rejects.
-fn image_has_unsupported_filter(_image_dict: &HashMap<String, Object>) -> bool {
-    false
-}
-
 /// Paint an image XObject into the separation plates.
 ///
 /// Per ISO 32000-1 §11.7.4 image samples are routed channel-by-channel to
@@ -2676,12 +2813,12 @@ fn image_has_unsupported_filter(_image_dict: &HashMap<String, Object>) -> bool {
 /// - DeviceCMYK / ICCBased(N=4) images → C/M/Y/K plates
 /// - Separation images → the named spot plate
 /// - DeviceN images → per-channel routing by colorant name
+/// - Indexed images whose base carries ink intent → the base's own plates,
+///   via the base-space palette lookup (GH#1898), JPX-coded included (GH#1916)
 /// - Image masks (`/ImageMask true`) → paint the current fill colour through
 ///   the 1-bit stencil (delegates to `tint_for_ink` for spot/process logic)
-/// - JPX-filtered images logged and skipped (no decoder bundled)
 ///
-/// Out of scope, dropped silently for now: RGB/Gray images, indexed images,
-/// inline images. See module-level Limitations.
+/// Out of scope, dropped silently for now: RGB/Gray images, inline images. See module-level Limitations.
 #[allow(clippy::too_many_arguments)]
 fn paint_image_to_plates(
     pixmaps: &mut [Pixmap],
@@ -2697,7 +2834,7 @@ fn paint_image_to_plates(
     clip: Option<&Mask>,
     target_inks: &[&str],
 ) -> Result<()> {
-    use crate::extractors::images::{ColorSpace as PdfCs, ImageData, PixelFormat, extract_image_from_xobject};
+    use crate::extractors::images::{ColorSpace as PdfCs, ImageData, PixelFormat, extract_image_samples_from_xobject};
 
     let dict = match xobject {
         Object::Stream { dict, .. } => dict,
@@ -2728,18 +2865,21 @@ fn paint_image_to_plates(
         );
     }
 
-    // §D3: JPX images get a debug log and are dropped — no pure-Rust JP2
-    // decoder is bundled. ~keep
-    if image_has_unsupported_filter(dict) {
-        tracing::warn!(
-            "Skipping image XObject '{name}' on separation plates: \
-             unsupported filter (JPXDecode — JPEG 2000 decoder not bundled)"
-        );
-        return Ok(());
-    }
-
-    // Resolve the image's declared colour space, honouring DefaultCMYK etc. ~keep
-    let resolved_space = resolve_image_color_space(dict, color_spaces, resources, ctx.doc);
+    // Resolve the image's declared colour space, honouring DefaultCMYK etc. A JPEG 2000 image may
+    // omit it and take the colour space from its decoded codestream (GH#1922). ~keep
+    let (resolved_space, decoded_image) =
+        match resolve_image_color_space_with_decoded_fallback(xobject, obj_ref, dict, color_spaces, resources, ctx.doc)
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::warn!(
+                    error_code = error.telemetry_code(),
+                    error_offset = ?error.telemetry_offset(),
+                    "skipping image XObject"
+                );
+                return Ok(());
+            }
+        };
 
     // For RGB / Gray / Unknown the image carries no ink-coverage intent.
     // Skip entirely; underlying plates are left untouched. xberg-native-pdf does
@@ -2756,15 +2896,68 @@ fn paint_image_to_plates(
         return Ok(());
     }
 
-    let pdf_image = match extract_image_from_xobject(Some(ctx.doc), xobject, obj_ref, Some(color_spaces)) {
-        Ok(img) => img,
+    // An `/Indexed` image's ink intent lives in its BASE colour space (ISO
+    // 32000-1 §7.4.5) -- `resolved_space` above already reflects that base.
+    // Route the palette lookup's own base-space bytes straight to the
+    // plates, bypassing `extract_image_from_xobject`'s RGB expansion below
+    // entirely: that expansion is for on-screen display, and handing its RGB
+    // to plate routing would misattribute every palette entry's ink.
+    // (GH#1898) ~keep
+    match crate::extractors::images::decode_indexed_image_in_base_space(
+        Some(ctx.doc),
+        xobject,
+        obj_ref,
+        Some(color_spaces),
+    ) {
+        Ok(Some(indexed)) => {
+            if indexed.width == 0 || indexed.height == 0 {
+                return Ok(());
+            }
+            route_image_samples_to_plates(
+                pixmaps,
+                dict,
+                &indexed.samples,
+                indexed.components,
+                indexed.width as usize,
+                indexed.height as usize,
+                // An Indexed image's own /Decode remaps its INDEX values
+                // (§8.9.5.2), not the base-space channels this buffer now
+                // holds, so it does not apply here -- treat it as already
+                // folded in to skip the base-channel /Decode read below. ~keep
+                true,
+                false,
+                &resolved_space,
+                gs_stack,
+                base_transform,
+                clip,
+                target_inks,
+            );
+            return Ok(());
+        }
+        Ok(None) => {}
         Err(error) => {
             tracing::warn!(
                 error_code = error.telemetry_code(),
                 error_offset = ?error.telemetry_offset(),
-                "skipping image XObject"
+                "skipping Indexed image XObject on separation plates"
             );
             return Ok(());
+        }
+    }
+
+    let pdf_image = if let Some(image) = decoded_image {
+        image
+    } else {
+        match extract_image_samples_from_xobject(Some(ctx.doc), xobject, obj_ref, Some(color_spaces)) {
+            Ok(image) => image,
+            Err(error) => {
+                tracing::warn!(
+                    error_code = error.telemetry_code(),
+                    error_offset = ?error.telemetry_offset(),
+                    "skipping image XObject"
+                );
+                return Ok(());
+            }
         }
     };
     let w = pdf_image.width() as usize;
@@ -2777,8 +2970,7 @@ fn paint_image_to_plates(
     // §8.9.5: BitsPerComponent ∈ {1, 2, 4, 8, 16}. Channel extraction below
     // assumes 8 bits per sample (one byte per channel per pixel) and would
     // mis-read packed sub-byte or 16-bit streams. Until the routing path
-    // supports full BPC expansion, skip with a log entry — matching the
-    // JPX carve-out. ~keep
+    // supports full BPC expansion, skip with a log entry. ~keep
     let bpc = pdf_image.bits_per_component();
     if bpc != 8 {
         tracing::warn!(
@@ -2806,7 +2998,7 @@ fn paint_image_to_plates(
     // samples rescaled at all" fact, true for every sub-byte and 16-bit
     // image, and reading it here drops the /Decode those images are owed. ~keep
     let extractor_decode_applied = pdf_image.decode_folded_in();
-    let (samples, stride, decode_pre_applied) = match (resolved_space.clone(), extractor_cs, pdf_image.data()) {
+    let decoded_route = match (resolved_space.clone(), extractor_cs, pdf_image.data()) {
         // Raw CMYK pixel buffer (Flate / CCITT / etc. on a DeviceCMYK image). ~keep
         (
             ResolvedSpace::Cmyk | ResolvedSpace::IccCmyk,
@@ -2815,7 +3007,7 @@ fn paint_image_to_plates(
                 pixels,
                 format: PixelFormat::CMYK,
             },
-        ) => (pixels.clone(), 4usize, extractor_decode_applied),
+        ) => (pixels.clone(), 4usize, extractor_decode_applied, false),
         // JPEG-encoded DeviceCMYK image — decode to raw CMYK preserving APP14 inversion.
         // ~keep
         (
@@ -2826,12 +3018,21 @@ fn paint_image_to_plates(
             crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(bytes)?,
             4,
             false,
+            false,
         ),
         (ResolvedSpace::Separation(_), PdfCs::Separation, ImageData::Raw { pixels, .. }) => {
-            (pixels.clone(), 1, extractor_decode_applied)
+            (pixels.clone(), 1, extractor_decode_applied, false)
         }
+        (
+            ResolvedSpace::Separation(ref ink),
+            PdfCs::DeviceGray | PdfCs::CalGray | PdfCs::ICCBased(1),
+            ImageData::Raw {
+                pixels,
+                format: PixelFormat::Grayscale,
+            },
+        ) if ink == "Black" && !dict.contains_key("ColorSpace") => (pixels.clone(), 1, extractor_decode_applied, true),
         (ResolvedSpace::DeviceN(ref names), PdfCs::DeviceN, ImageData::Raw { pixels, .. }) => {
-            (pixels.clone(), names.len().max(1), extractor_decode_applied)
+            (pixels.clone(), names.len().max(1), extractor_decode_applied, false)
         }
         // Shape mismatch (e.g. extractor reports a different colour space than
         // the dict declared after our resolver ran). Drop silently — the
@@ -2848,13 +3049,58 @@ fn paint_image_to_plates(
             return Ok(());
         }
     };
+    let (samples, stride, decode_pre_applied, invert_gray_to_ink) = decoded_route;
     let _ = color_state;
+
+    route_image_samples_to_plates(
+        pixmaps,
+        dict,
+        &samples,
+        stride,
+        w,
+        h,
+        decode_pre_applied,
+        invert_gray_to_ink,
+        &resolved_space,
+        gs_stack,
+        base_transform,
+        clip,
+        target_inks,
+    );
+    Ok(())
+}
+
+/// Apply `/Decode` (unless the caller says it is already folded into
+/// `samples`) and blit each requested ink's channel from an image's
+/// interleaved raw samples onto its plate.
+///
+/// Shared by [`paint_image_to_plates`]'s direct-extraction path and its
+/// `/Indexed` base-space path (GH#1898), so both apply `/Decode` and blit
+/// identically once their samples are in the resolved colour space's own
+/// component order.
+#[allow(clippy::too_many_arguments)]
+fn route_image_samples_to_plates(
+    pixmaps: &mut [Pixmap],
+    dict: &HashMap<String, Object>,
+    samples: &[u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+    decode_pre_applied: bool,
+    invert_gray_to_ink: bool,
+    resolved_space: &ResolvedSpace,
+    gs_stack: &GraphicsStateStack,
+    base_transform: Transform,
+    clip: Option<&Mask>,
+    target_inks: &[&str],
+) {
+    let pixel_count = w * h;
 
     // §8.9.5.2: /Decode maps raw sample values into the colour space's range.
     // For per-plate routing the colour space is treated as identity, so the
     // only effect that matters is inversion (`/Decode [1 0]` on a Separation
     // image, etc.). Default identity is `[0 1]` per channel. Only consulted
-    // for sample sources the extractor has not already mapped. ~keep
+    // for sample sources the caller has not already mapped. ~keep
     let decode = if decode_pre_applied {
         None
     } else {
@@ -2865,21 +3111,25 @@ fn paint_image_to_plates(
     let transform = combine_transforms(base_transform, &gs.ctm);
 
     for (i, &ink) in target_inks.iter().enumerate() {
-        let Some(channel_idx) = image_channel_for_ink(&resolved_space, ink) else {
+        let Some(channel_idx) = image_channel_for_ink(resolved_space, ink) else {
             continue;
         };
         if channel_idx >= stride {
             continue;
         }
-        let mut plane = extract_image_channel(&samples, pixel_count, stride, channel_idx);
+        let mut plane = extract_image_channel(samples, pixel_count, stride, channel_idx);
         if let Some(decode_pairs) = decode.as_ref()
             && let Some(&(dmin, dmax)) = decode_pairs.get(channel_idx)
         {
             apply_decode_to_plane(&mut plane, dmin, dmax);
         }
+        if invert_gray_to_ink {
+            for sample in &mut plane {
+                *sample = 255 - *sample;
+            }
+        }
         blit_image_plane_to_plate(&mut pixmaps[i], &plane, w as u32, h as u32, transform, clip);
     }
-    Ok(())
 }
 
 /// Expand a 1-bpc packed bitmap into one byte per pixel (0 or 255).
@@ -3059,13 +3309,17 @@ fn paint_image_mask_to_plates(
         };
         let gray = (tint.clamp(0.0, 1.0) * 255.0).round() as u8;
 
-        // Build an RGBA buffer where R=G=B=gray and A=stencil_byte. SourceOver
-        // composites this against the destination so opaque-stencil pixels
-        // replace the plate value with `gray`; transparent-stencil pixels
-        // leave the plate untouched. ~keep
+        // Build a premultiplied RGBA buffer, grey `gray` at opacity `stencil_byte`, which is
+        // the form a tiny_skia pixmap holds. SourceOver composites this against the
+        // destination so opaque-stencil pixels replace the plate value with `gray`;
+        // transparent-stencil pixels leave the plate untouched. Unpremultiplied, a
+        // transparent pixel would add `gray` to the plate under it. ~keep
         let mut rgba = Vec::with_capacity(pixel_count * 4);
         for &alpha in &stencil[..pixel_count] {
-            rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+            let v = tiny_skia::ColorU8::from_rgba(gray, gray, gray, alpha)
+                .premultiply()
+                .red();
+            rgba.extend_from_slice(&[v, v, v, alpha]);
         }
         let Some(size) = tiny_skia::IntSize::from_wh(w as u32, h as u32) else {
             continue;
@@ -3083,3 +3337,8 @@ fn paint_image_mask_to_plates(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod gate_parity_tests;
+#[cfg(test)]
+mod text_advance_tests;

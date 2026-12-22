@@ -13,13 +13,13 @@ public class Main {
     public static void main(String[] args) {
         try {
             ExtractionResult output = Xberg.extract(
-                ExtractInput.builder().withKind(ExtractInputKind.Uri).withUri("document.pdf").build(),
+                ExtractInput.builder().withKind(ExtractInputKind.URI).withUri("document.pdf").build(),
                 ExtractionConfig.builder().build()
             );
             ExtractedDocument result = output.results().get(0);
             for (Table table : result.tables()) {
                 System.out.println("Table with " + table.cells().size() + " rows");
-                System.out.println(table.markdown());
+                System.out.println(Xberg.tableToMarkdown(table));
                 for (List<String> row : table.cells()) {
                     System.out.println(row);
                 }

@@ -51,7 +51,7 @@ Command-line access to all Xberg extraction features.
 **Homebrew Installation:**
 :::
 
-    - ✅ Text extraction (PDF, Office, images, 107 formats)
+    - ✅ Text extraction (PDF, Office, images, 116 formats)
     - ✅ OCR with Tesseract
     - ✅ HTTP API server (`serve` command)
     - ✅ MCP protocol server (`mcp` command)
@@ -136,10 +136,10 @@ xberg extract document.pdf --format toon
 `--content-format` (alias: `--output-format`) sets the format of extracted text content:
 
 ```bash title="Terminal"
-# Extract as plain text (default)
+# Extract as plain text
 xberg extract document.pdf --content-format plain
 
-# Extract as Markdown
+# Extract as Markdown (default)
 xberg extract document.pdf --content-format markdown
 
 # Extract as Djot markup
@@ -153,6 +153,16 @@ xberg extract document.pdf --content-format markdown --format toon
 ```
 
 `--content-format` formats `result.content`; `--format` controls the wire format of the entire response (`text`, `json`, or `toon`).
+
+## Extract the First Pages of a PDF
+
+```bash
+xberg extract document.pdf --pdf-page-limit 3
+```
+
+`--pdf-page-limit N` processes the first N physical pages, including blank pages. N must be positive. Omit the flag to process all pages. When pages are skipped, Xberg reports a warning and preserves the original PDF page count. The `security_limits.max_pages` setting still applies to the full PDF.
+
+For PDF bytes from stdin, use `xberg extract --stdin --mime-type application/pdf --pdf-page-limit 3`.
 
 ## OCR Extraction
 
@@ -237,7 +247,7 @@ Inline JSON is merged after config file, before individual flags:
 
 ```bash title="Terminal"
 # Inline JSON (applied after config file)
-xberg extract document.pdf --config-json '{"ocr":{"backend":"tesseract"},"chunking":{"max_chars":1000}}'
+xberg extract document.pdf --config-json '{"ocr":{"backend":"tesseract"},"chunking":{"max_size":1000}}'
 
 # Base64-encoded JSON (useful in shells where quoting is awkward)
 xberg extract document.pdf --config-json-base64 eyJvY3IiOnsiYmFja2VuZCI6InRlc3NlcmFjdCJ9fQ==
@@ -258,7 +268,7 @@ backend = "tesseract"
 language = "eng"
 
 [chunking]
-max_characters = 1000
+max_size = 1000
 overlap = 100
 ```
 
@@ -273,7 +283,7 @@ ocr:
   language: eng
 
 chunking:
-  max_characters: 1000
+  max_size: 1000
   overlap: 100
 ```
 
@@ -288,7 +298,7 @@ chunking:
     "language": "eng"
   },
   "chunking": {
-    "max_characters": 1000,
+    "max_size": 1000,
     "overlap": 100
   }
 }
@@ -318,6 +328,17 @@ xberg batch documents/*.pdf --format json
 # Output as plain text
 xberg batch documents/*.pdf --format text
 ```
+
+### Streaming Batch Output
+
+By default `batch` holds every result until the whole batch finishes, then writes one JSON envelope. `--stream` writes each input's result as soon as it finishes, so memory stays bounded by the inputs in flight. HTTP(S) URL inputs are fetched in windows of 16, and with recursive document-URL following each window of 16 inputs is extracted together, so those deliver per window. The default output is unchanged.
+
+```bash title="Terminal"
+xberg batch documents/*.pdf --stream --format json
+xberg batch documents/*.pdf --stream --format text
+```
+
+With `--format json` the output is JSON Lines: one `{"result": ...}` or `{"error": ...}` object per line, in completion order (not input order), then a final `{"summary": {"inputs", "results", "errors", "total_ms", "per_file_ms"}}` line. `source_index` and error `index` refer to the position in the whole input list. With `--output DIR`, files are written as each input finishes. `--format toon` is rejected under `--stream`.
 
 ### Batch with OCR
 
@@ -449,6 +470,7 @@ When `XBERG_CACHE_DIR` is set, cache inspection and `--clean` are disabled (repo
 | `--ocr-language <LANG>` | OCR language code. Sceptre accepts its eight group tokens or ISO aliases such as `eng`, `deu`, `tel`, and `kan`. |
 | `--force-ocr <true\|false>`       | Force OCR even if the document has an existing text layer.                                                                   |
 | `--ocr-auto-rotate <true\|false>` | Automatically rotate images before OCR based on detected orientation.                                                        |
+| `--ocr-tessdata-model <fast\|best>` | Tesseract model set xberg resolves and downloads (default `fast`). A directory from `ocr.tessdata_path` or `TESSDATA_PREFIX` that holds every requested language is used as given. Sets the top-level `tessdata_model`, so it also applies to automatic OCR and does not enable OCR on its own. Overrides `XBERG_OCR_TESSDATA_MODEL`, which overrides the config file. |
 | `--disable-ocr <true\|false>` | Disable OCR entirely, even for images. |
 
 Candle-based backends (`candle-trocr`, `candle-paddleocr-vl`, `candle-paddleocr-vl-15`, `candle-glm-ocr`, `candle-deepseek-ocr`) are pure-Rust VLM and vision-transformer OCR engines. No ONNX Runtime required; GPU-accelerated on Metal (macOS) and CUDA (Linux). They ship compiled into the CLI/Docker image by default — no extra install or feature flag needed. Model weights download automatically from Hugging Face on first use.
@@ -476,7 +498,7 @@ xberg extract document.pdf --chunking-tokenizer "Xenova/gpt-4o"
 
 | Flag                                | Description                                                                                                                                    |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--content-format <FORMAT>`         | Content output format: `plain`, `markdown`, `djot`, `html`, `json`, or `doctags`. Controls how extracted text is formatted. (Deprecated alias: `--output-format`) |
+| `--content-format <FORMAT>`         | Content output format: `plain`, `markdown`, `djot`, `html`, `json`, `doctags`, `docx`, or `pdf`. Controls how extracted text is formatted. `docx` and `pdf` write a Word or PDF file to stdout; redirect it to a file. (Deprecated alias: `--output-format`) |
 | `--include-structure <true\|false>` | Include hierarchical document structure in results.                                                                                            |
 
 ```bash title="Terminal"
@@ -489,6 +511,7 @@ xberg extract document.pdf --content-format markdown --include-structure true
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--layout`                     | Enable layout detection with default settings (RT-DETR v2). Use `--layout false` to explicitly disable. Requires the `layout-detection` feature. |
 | `--layout-confidence <FLOAT>`  | Layout detection confidence threshold (0.0 - 1.0).                                                                                               |
+| `--layout-model <MODEL>`       | Layout detection model: `rt_detr` (default), `pp_doc_layout_v3` (experimental, ONNX Runtime only, bounding boxes only, about 131 MB) or `pp_doc_layout_v4` (experimental, ONNX Runtime only, quads/reading order/page rectification, about 137 MB). |
 | `--layout-table-model <MODEL>` | Table structure model: `tatr` (default), `slanet_wired`, `slanet_wireless`, `slanet_plus`, `slanet_auto`, `disabled`.                            |
 
 ```bash title="Terminal"
@@ -537,7 +560,7 @@ xberg extract document.pdf --extract-images true --target-dpi 300
 | -------------------------------------- | ------------------------------------------------------------------------------------ |
 | `--pdf-password <PASSWORD>`            | Password for encrypted PDFs. Can be specified multiple times for multiple passwords. |
 | `--pdf-extract-images <true\|false>`   | Extract images embedded in PDF pages.                                                |
-| `--pdf-extract-metadata <true\|false>` | Extract PDF metadata (title, author, etc.).                                          |
+| `--pdf-extract-metadata <true\|false>` | Extract PDF metadata (title, author, etc.). With the native PDF backend, setting this to `false` skips scan detection if OCR is disabled or the build has no OCR support. |
 
 ```bash title="Terminal"
 xberg extract encrypted.pdf --pdf-password "secret"
@@ -579,6 +602,7 @@ xberg extract document.pdf --token-reduction maximum
 | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `--max-concurrent <N>` | Limit parallel extractions in batch mode.                                                                   |
 | `--max-threads <N>`    | Cap all internal thread pools (Rayon, ONNX intra-op, batch semaphore). Useful for constrained environments. |
+| `--max-concurrent-ocr <N>` | Set concurrent Tesseract recognition sessions on their own. Applied as given, not capped by `--max-threads`. The first extraction in a process fixes it for that process. |
 
 ```bash title="Terminal"
 xberg batch documents/*.pdf --max-concurrent 4 --max-threads 8
@@ -1002,6 +1026,12 @@ Default cache directories:
 
 Override with `XBERG_CACHE_DIR` or `--cache-dir`.
 
+`XBERG_CACHE_DIR` is also what `serve`, `extract`, the MCP server and `doctor` read, so using the
+environment variable (rather than `--cache-dir`) keeps warming and serving on the same models. For an
+air-gapped deployment, warm with `XBERG_CACHE_DIR` and `HF_HUB_CACHE` pointing at one root, then run
+with the same values plus `HF_HUB_OFFLINE=1`; the per-feature model list is in
+[Model Sources](/reference/model-sources/#offline-and-air-gapped-use).
+
 NER warming downloads exported GLiNER artifacts from `xberg-io/gliner-models`,
 not arbitrary GLiNER source repositories. If that Hugging Face repository is
 private or not publicly readable, configure credentials supported by `hf-hub`
@@ -1028,6 +1058,18 @@ xberg cache warm --ner-model fast
 
 # Output download results as JSON
 xberg cache warm --format json
+
+# Also prefetch the experimental PP-DocLayout-V3 layout model (~131 MB)
+xberg cache warm --layout-model pp_doc_layout_v3
+
+# Or prefetch the experimental PP-DocLayout-V4 layout model (~137 MB)
+xberg cache warm --layout-model pp_doc_layout_v4
+
+# Tesseract: choose the model sets (default: fast) and languages (default: all 126)
+xberg cache warm --tessdata-model fast,best --tessdata-languages eng,deu
+
+# Tesseract only: skip PaddleOCR and every other model family
+xberg cache warm --tessdata-only --tessdata-languages deu,deu_latf
 ```
 
 ### Model Manifest

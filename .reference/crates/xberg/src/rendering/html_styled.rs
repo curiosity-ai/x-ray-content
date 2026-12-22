@@ -18,9 +18,12 @@ use crate::Result;
 use crate::XbergError;
 use crate::core::config::html_output::{HtmlOutputConfig, HtmlTheme};
 use crate::plugins::{InternalRenderer, Plugin};
-use crate::rendering::common::{NestingKind, RenderState, render_annotated_text_with_plain};
+use crate::rendering::common::{
+    NestingKind, RenderState, annotated_math, is_body_element, render_annotated_text_with_plain,
+    render_nested_annotated_text, safe_link_url, valid_math_annotation,
+};
 use crate::types::document_structure::{AnnotationKind, ContentLayer};
-use crate::types::internal::{ElementKind, InternalDocument};
+use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
 
 fn theme_css(theme: &HtmlTheme) -> &'static str {
     match theme {
@@ -218,6 +221,42 @@ impl Plugin for StyledHtmlRenderer {
     }
 }
 
+#[cfg(feature = "redaction")]
+impl StyledHtmlRenderer {
+    pub(crate) fn verified_plain(&self, doc: &InternalDocument) -> Option<String> {
+        if doc
+            .elements
+            .iter()
+            .any(|element| element.kind == ElementKind::FootnoteDefinition)
+            || doc
+                .annotations
+                .as_ref()
+                .is_some_and(|annotations| !annotations.is_empty())
+            || (self.config.embed_css
+                && self
+                    .resolved_css
+                    .as_bytes()
+                    .windows(b"</style".len())
+                    .any(|window| window.eq_ignore_ascii_case(b"</style")))
+        {
+            return None;
+        }
+        let plain = super::render_plain(doc);
+        let mut visible = super::html::HtmlBody::new(&plain)?;
+        for elem in doc.elements.iter().filter(|elem| is_body_element(elem)) {
+            if !matches!(
+                elem.kind,
+                ElementKind::Paragraph | ElementKind::Title | ElementKind::Heading { .. }
+            ) || !visible.append(" ")
+                || !visible.append(&elem.text)
+            {
+                return None;
+            }
+        }
+        visible.complete().then_some(plain)
+    }
+}
+
 impl InternalRenderer for StyledHtmlRenderer {
     fn render(&self, doc: &InternalDocument) -> Result<String> {
         let p = &self.config.class_prefix;
@@ -253,7 +292,11 @@ fn render_elements(doc: &InternalDocument, p: &str, buf: &mut String) {
     let mut list_ordered_stack: Vec<bool> = Vec::new();
 
     for elem in &doc.elements {
-        if !matches!(elem.layer, ContentLayer::Body) {
+        // Footnote definitions live on the footnote layer; they are rendered once, where
+        // they were pushed, like the body-layer definitions of formats that kept them there.
+        let footnote_definition =
+            elem.kind == ElementKind::FootnoteDefinition && matches!(elem.layer, ContentLayer::Footnote);
+        if !is_body_element(elem) && !footnote_definition {
             continue;
         }
 
@@ -261,159 +304,43 @@ fn render_elements(doc: &InternalDocument, p: &str, buf: &mut String) {
             ElementKind::Title => {
                 write!(buf, r#"<h1 class="{p}doc-title">{}</h1>"#, esc(&elem.text)).unwrap();
             }
-            ElementKind::Heading { level } => {
-                let lvl = level.clamp(1, 6);
-                write!(
-                    buf,
-                    r#"<h{lvl} class="{p}h {p}h{lvl}">{}</h{lvl}>"#,
-                    render_inline(doc, elem, p)
-                )
-                .unwrap();
-            }
+            ElementKind::Heading { level } => render_heading(doc, elem, p, buf, level),
 
             ElementKind::Paragraph | ElementKind::OcrText { .. } => {
-                write!(buf, r#"<p class="{p}p">{}</p>"#, render_inline(doc, elem, p)).unwrap();
+                let rows = (elem.kind == ElementKind::Paragraph)
+                    .then(|| super::common::marked_row_lines(&elem.text, &elem.annotations, elem.attributes.as_ref()))
+                    .flatten();
+                if let Some(lines) = rows {
+                    for line in lines {
+                        write!(buf, r#"<p class="{p}p">{}</p>"#, esc(line)).unwrap();
+                    }
+                } else {
+                    write!(buf, r#"<p class="{p}p">{}</p>"#, render_inline(doc, elem, p)).unwrap();
+                }
             }
 
             ElementKind::ListStart { ordered } => {
-                list_ordered_stack.push(ordered);
-                state.push_container(NestingKind::List { ordered, item_count: 0 }, elem.depth);
-                if ordered {
-                    write!(buf, r#"<ol class="{p}list {p}ol">"#).unwrap();
-                } else {
-                    write!(buf, r#"<ul class="{p}list {p}ul">"#).unwrap();
-                }
+                render_list_start(elem, p, buf, &mut state, &mut list_ordered_stack, ordered);
             }
-            ElementKind::ListEnd => {
-                let ordered = list_ordered_stack.pop().unwrap_or(false);
-                state.pop_container(&NestingKind::List { ordered, item_count: 0 });
-                if ordered {
-                    buf.push_str("</ol>");
-                } else {
-                    buf.push_str("</ul>");
-                }
-            }
-            ElementKind::ListItem { .. } => {
-                // `<ol>`/`<ul>` only ever render an auto-incrementing decimal or a bullet
-                // glyph; a literal source label (e.g. "B.", "(a)") that shape cannot
-                // express is written out as visible leading text instead, same convention
-                // the other renderers use.
-                match elem.list_item_source_label() {
-                    Some(label) if !label.is_empty() => write!(
-                        buf,
-                        r#"<li class="{p}li"><span class="{p}list-marker">{}</span> {}</li>"#,
-                        esc(label),
-                        render_inline(doc, elem, p)
-                    )
-                    .unwrap(),
-                    _ => write!(buf, r#"<li class="{p}li">{}</li>"#, render_inline(doc, elem, p)).unwrap(),
-                }
-            }
+            ElementKind::ListEnd => render_list_end(buf, &mut state, &mut list_ordered_stack),
+            ElementKind::ListItem { .. } => render_list_item(doc, elem, p, buf),
 
-            ElementKind::QuoteStart => {
-                state.push_container(NestingKind::BlockQuote, elem.depth);
-                write!(buf, r#"<blockquote class="{p}blockquote">"#).unwrap();
-            }
-            ElementKind::QuoteEnd => {
-                state.pop_container(&NestingKind::BlockQuote);
-                buf.push_str("</blockquote>");
-            }
+            ElementKind::QuoteStart => render_quote_start(elem, p, buf, &mut state),
+            ElementKind::QuoteEnd => render_quote_end(buf, &mut state),
 
-            ElementKind::Code => {
-                let lang = elem
-                    .attributes
-                    .as_ref()
-                    .and_then(|a| a.get("language").or_else(|| a.get("lang")))
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                if lang.is_empty() {
-                    write!(
-                        buf,
-                        r#"<pre class="{p}pre"><code class="{p}code">{}</code></pre>"#,
-                        esc(&elem.text)
-                    )
-                    .unwrap();
-                } else {
-                    let safe_lang = esc(lang);
-                    write!(
-                        buf,
-                        r#"<pre class="{p}pre"><code class="{p}code {p}lang-{safe_lang}">{}</code></pre>"#,
-                        esc(&elem.text)
-                    )
-                    .unwrap();
-                }
-            }
+            ElementKind::Code => render_code(elem, p, buf),
 
-            ElementKind::Formula => {
-                // Math, not code: emit LaTeX in `$$...$$` display-math delimiters inside a
-                // math-classed element, matching the `dollar_math`/`display_math` convention
-                // used by the comrak and djot renderers. KaTeX/MathJax auto-render both pick
-                // up `$$...$$` by default, so this is renderable as-is once such a script is
-                // present on the page; without one it degrades to visible LaTeX source rather
-                // than a misleading monospace code block.
-                write!(
-                    buf,
-                    r#"<div class="{p}formula {p}math" data-math-style="display">$${}$$</div>"#,
-                    esc(&elem.text)
-                )
-                .unwrap();
-            }
+            ElementKind::Formula => render_formula(elem, p, buf),
 
-            ElementKind::FootnoteDefinition => {
-                let anchor = elem.anchor.as_deref().unwrap_or("");
-                write!(
-                    buf,
-                    r#"<aside class="{p}footnote" id="fn-{}">{}</aside>"#,
-                    esc(anchor),
-                    render_inline(doc, elem, p)
-                )
-                .unwrap();
-            }
-            ElementKind::FootnoteRef => {
-                let anchor = elem.anchor.as_deref().unwrap_or("");
-                write!(
-                    buf,
-                    r##"<sup class="{p}footnote-ref"><a href="#fn-{}">{}</a></sup>"##,
-                    esc(anchor),
-                    esc(&elem.text)
-                )
-                .unwrap();
-            }
-            ElementKind::CommentDefinition => {
-                let anchor = elem.anchor.as_deref().unwrap_or("");
-                write!(
-                    buf,
-                    r#"<aside class="{p}comment" id="fn-{}">{}</aside>"#,
-                    esc(anchor),
-                    render_inline(doc, elem, p)
-                )
-                .unwrap();
-            }
-            ElementKind::CommentRef => {
-                let anchor = elem.anchor.as_deref().unwrap_or("");
-                write!(
-                    buf,
-                    r##"<sup class="{p}comment-ref"><a href="#fn-{}">{}</a></sup>"##,
-                    esc(anchor),
-                    esc(&elem.text)
-                )
-                .unwrap();
-            }
+            ElementKind::FootnoteDefinition => render_footnote_definition(doc, elem, p, buf),
+            ElementKind::FootnoteRef => render_footnote_ref(elem, p, buf),
+            ElementKind::CommentDefinition => render_comment_definition(doc, elem, p, buf),
+            ElementKind::CommentRef => render_comment_ref(elem, p, buf),
             ElementKind::Citation => {
                 write!(buf, r#"<cite class="{p}citation">{}</cite>"#, esc(&elem.text)).unwrap();
             }
 
-            ElementKind::Slide { number } => {
-                // `Slide` is a marker, not a container: there is no `SlideEnd` element kind, so
-                // an unbalanced opening tag would leave every slide deck's HTML malformed. Match
-                // the djot and comrak renderers, which emit a break followed by the slide title
-                // as a level-2 heading, and keep the `slide`/`data-slide` hooks for styling.
-                write!(buf, r#"<section class="{p}slide" data-slide="{number}">"#).unwrap();
-                if !elem.text.is_empty() {
-                    write!(buf, r#"<h2 class="{p}h {p}h2">{}</h2>"#, render_inline(doc, elem, p)).unwrap();
-                }
-                buf.push_str("</section>");
-            }
+            ElementKind::Slide { number } => render_slide(doc, elem, p, buf, number),
 
             ElementKind::DefinitionTerm => {
                 write!(buf, r#"<dt class="{p}dt">{}</dt>"#, render_inline(doc, elem, p)).unwrap();
@@ -422,105 +349,330 @@ fn render_elements(doc: &InternalDocument, p: &str, buf: &mut String) {
                 write!(buf, r#"<dd class="{p}dd">{}</dd>"#, render_inline(doc, elem, p)).unwrap();
             }
 
-            ElementKind::Admonition => {
-                let kind = elem
-                    .attributes
-                    .as_ref()
-                    .and_then(|a| a.get("kind").or_else(|| a.get("type")))
-                    .map(|s| s.as_str())
-                    .unwrap_or("note");
-                let safe_kind = esc(kind);
-                write!(
-                    buf,
-                    r#"<aside class="{p}admonition {p}admonition-{safe_kind}">{}</aside>"#,
-                    render_inline(doc, elem, p)
-                )
-                .unwrap();
-            }
+            ElementKind::Admonition => render_admonition(doc, elem, p, buf),
 
-            ElementKind::RawBlock => {
-                // Only a block that declares itself HTML may be written through
-                // verbatim. Most producers of a raw block do not: `odp.rs` pushes
-                // speaker notes and master-page text as `odp-speaker-notes` /
-                // `odp-master-page`, `orgmode.rs` pushes Org source, `html/structure.rs`
-                // pushes `script`/`style` bodies, and `djot_format` pushes whatever
-                // format the source declared, including `unknown`. Emitting those
-                // unescaped puts arbitrary author-typed text — a `<` in a speaker
-                // note, or LibreOffice's literal `<number>` field placeholder — into
-                // the output as if it were markup, which both corrupts the document
-                // structure and is an injection vector (#69).
-                let is_html = elem
-                    .attributes
-                    .as_ref()
-                    .and_then(|a| a.get("format"))
-                    .is_some_and(|format| format == "html");
-                if is_html {
-                    buf.push_str(&elem.text);
-                } else {
-                    write!(buf, r#"<pre class="{p}pre {p}raw">{}</pre>"#, esc(&elem.text)).unwrap();
-                }
-            }
+            ElementKind::RawBlock => render_raw_block(elem, p, buf),
             ElementKind::MetadataBlock => {
                 write!(buf, r#"<dl class="{p}metadata">{}</dl>"#, esc(&elem.text)).unwrap();
             }
 
-            ElementKind::GroupStart => {
-                state.push_container(NestingKind::Group, elem.depth);
-                write!(buf, r#"<div class="{p}group">"#).unwrap();
-            }
-            ElementKind::GroupEnd => {
-                state.pop_container(&NestingKind::Group);
-                buf.push_str("</div>");
-            }
+            ElementKind::GroupStart => render_group_start(elem, p, buf, &mut state),
+            ElementKind::GroupEnd => render_group_end(buf, &mut state),
 
-            ElementKind::Table { table_index } => {
-                if let Some(table) = doc.tables.get(table_index as usize) {
-                    render_table(table, p, buf);
-                }
-            }
+            ElementKind::Table { table_index } => render_table_element(doc, p, buf, table_index),
 
-            ElementKind::Image { image_index } => {
-                if let Some(image) = doc.images.get(image_index as usize) {
-                    let render_ocr = elem.should_render_image_ocr();
-                    render_image(
-                        image,
-                        &elem.text,
-                        p,
-                        doc.ocr_text_only && render_ocr,
-                        doc.append_ocr_text && render_ocr,
-                        buf,
-                    );
-                }
-            }
+            ElementKind::Image { image_index } => render_image_element(doc, elem, p, buf, image_index),
 
-            ElementKind::PageBreak => {
-                let page = elem.page.unwrap_or(0);
-                write!(buf, r#"<hr class="{p}page-break" data-page="{page}">"#).unwrap();
-            }
+            ElementKind::PageBreak => render_page_break(elem, p, buf),
         }
     }
 }
 
-fn render_inline(_doc: &InternalDocument, elem: &crate::types::internal::InternalElement, p: &str) -> String {
-    if elem.annotations.is_empty() {
-        return esc(&elem.text);
-    }
+fn render_heading(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String, level: u8) {
+    let lvl = level.clamp(1, 6);
+    let label = match elem.list_item_source_label() {
+        Some(label) if !label.is_empty() => format!(r#"<span class="{p}list-marker">{}</span> "#, esc(label)),
+        _ => String::new(),
+    };
+    let attributes = if doc.source_format == "xml" {
+        let values = crate::rendering::common::readable_xml_attribute_values(elem.attributes.as_ref());
+        if values.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", esc(&values.join(" ")))
+        }
+    } else {
+        String::new()
+    };
+    write!(
+        buf,
+        r#"<h{lvl} class="{p}h {p}h{lvl}">{label}{}{attributes}</h{lvl}>"#,
+        render_inline(doc, elem, p)
+    )
+    .unwrap();
+}
 
-    let p = p.to_string();
+fn render_list_start(
+    elem: &InternalElement,
+    p: &str,
+    buf: &mut String,
+    state: &mut RenderState,
+    list_ordered_stack: &mut Vec<bool>,
+    ordered: bool,
+) {
+    list_ordered_stack.push(ordered);
+    state.push_container(NestingKind::List { ordered, item_count: 0 }, elem.depth);
+    if ordered {
+        write!(buf, r#"<ol class="{p}list {p}ol">"#).unwrap();
+    } else {
+        write!(buf, r#"<ul class="{p}list {p}ul">"#).unwrap();
+    }
+}
+
+fn render_list_end(buf: &mut String, state: &mut RenderState, list_ordered_stack: &mut Vec<bool>) {
+    let ordered = list_ordered_stack.pop().unwrap_or(false);
+    state.pop_container(&NestingKind::List { ordered, item_count: 0 });
+    if ordered {
+        buf.push_str("</ol>");
+    } else {
+        buf.push_str("</ul>");
+    }
+}
+
+fn render_list_item(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String) {
+    // `<ol>`/`<ul>` only ever render an auto-incrementing decimal or a bullet
+    // glyph; a literal source label (e.g. "B.", "(a)") that shape cannot
+    // express is written out as visible leading text instead, same convention
+    // the other renderers use.
+    match elem.list_item_source_label() {
+        Some(label) if !label.is_empty() => write!(
+            buf,
+            r#"<li class="{p}li"><span class="{p}list-marker">{}</span> {}</li>"#,
+            esc(label),
+            render_inline(doc, elem, p)
+        )
+        .unwrap(),
+        _ => write!(buf, r#"<li class="{p}li">{}</li>"#, render_inline(doc, elem, p)).unwrap(),
+    }
+}
+
+fn render_quote_start(elem: &InternalElement, p: &str, buf: &mut String, state: &mut RenderState) {
+    state.push_container(NestingKind::BlockQuote, elem.depth);
+    write!(buf, r#"<blockquote class="{p}blockquote">"#).unwrap();
+}
+
+fn render_quote_end(buf: &mut String, state: &mut RenderState) {
+    state.pop_container(&NestingKind::BlockQuote);
+    buf.push_str("</blockquote>");
+}
+
+fn render_code(elem: &InternalElement, p: &str, buf: &mut String) {
+    let lang = elem
+        .attributes
+        .as_ref()
+        .and_then(|a| a.get("language").or_else(|| a.get("lang")))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if lang.is_empty() {
+        write!(
+            buf,
+            r#"<pre class="{p}pre"><code class="{p}code">{}</code></pre>"#,
+            esc(&elem.text)
+        )
+        .unwrap();
+    } else {
+        let safe_lang = esc(lang);
+        write!(
+            buf,
+            r#"<pre class="{p}pre"><code class="{p}code {p}lang-{safe_lang}">{}</code></pre>"#,
+            esc(&elem.text)
+        )
+        .unwrap();
+    }
+}
+
+fn render_formula(elem: &InternalElement, p: &str, buf: &mut String) {
+    // Math, not code: emit LaTeX in `$$...$$` display-math delimiters inside a
+    // math-classed element, matching the `dollar_math`/`display_math` convention
+    // used by the comrak and djot renderers. KaTeX/MathJax auto-render both pick
+    // up `$$...$$` by default, so this is renderable as-is once such a script is
+    // present on the page; without one it degrades to visible LaTeX source rather
+    // than a misleading monospace code block.
+    write!(
+        buf,
+        r#"<div class="{p}formula {p}math" data-math-style="display">$${}$$</div>"#,
+        esc(&elem.text)
+    )
+    .unwrap();
+}
+
+fn render_footnote_definition(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String) {
+    let anchor = elem.anchor.as_deref().unwrap_or("");
+    write!(
+        buf,
+        r#"<aside class="{p}footnote" id="fn-{}">{}</aside>"#,
+        esc(anchor),
+        render_inline(doc, elem, p)
+    )
+    .unwrap();
+}
+
+fn render_footnote_ref(elem: &InternalElement, p: &str, buf: &mut String) {
+    let anchor = elem.anchor.as_deref().unwrap_or("");
+    write!(
+        buf,
+        r##"<sup class="{p}footnote-ref"><a href="#fn-{}">{}</a></sup>"##,
+        esc(anchor),
+        esc(&elem.text)
+    )
+    .unwrap();
+}
+
+fn render_comment_definition(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String) {
+    let anchor = elem.anchor.as_deref().unwrap_or("");
+    write!(
+        buf,
+        r#"<aside class="{p}comment" id="fn-{}">{}</aside>"#,
+        esc(anchor),
+        render_inline(doc, elem, p)
+    )
+    .unwrap();
+}
+
+fn render_comment_ref(elem: &InternalElement, p: &str, buf: &mut String) {
+    let anchor = elem.anchor.as_deref().unwrap_or("");
+    write!(
+        buf,
+        r##"<sup class="{p}comment-ref"><a href="#fn-{}">{}</a></sup>"##,
+        esc(anchor),
+        esc(&elem.text)
+    )
+    .unwrap();
+}
+
+fn render_slide(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String, number: u32) {
+    // `Slide` is a marker, not a container: there is no `SlideEnd` element kind, so
+    // an unbalanced opening tag would leave every slide deck's HTML malformed. Match
+    // the djot and comrak renderers, which emit a break followed by the slide title
+    // as a level-2 heading, and keep the `slide`/`data-slide` hooks for styling.
+    write!(buf, r#"<section class="{p}slide" data-slide="{number}">"#).unwrap();
+    if !elem.text.is_empty() {
+        write!(buf, r#"<h2 class="{p}h {p}h2">{}</h2>"#, render_inline(doc, elem, p)).unwrap();
+    }
+    buf.push_str("</section>");
+}
+
+fn render_admonition(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String) {
+    let kind = elem
+        .attributes
+        .as_ref()
+        .and_then(|a| a.get("kind").or_else(|| a.get("type")))
+        .map(|s| s.as_str())
+        .unwrap_or("note");
+    let safe_kind = esc(kind);
+    // A title is shown apart where the text is a body or absent; otherwise the text is the title. ~keep
+    let title = elem
+        .attributes
+        .as_ref()
+        .and_then(|a| a.get("title"))
+        .filter(|_| elem.admonition_body().is_some() || elem.text.is_empty());
+    write!(buf, r#"<aside class="{p}admonition {p}admonition-{safe_kind}">"#).unwrap();
+    if let Some(title) = title {
+        write!(buf, r#"<p class="{p}admonition-title">{}</p>"#, esc(title)).unwrap();
+    }
+    write!(buf, "{}</aside>", render_inline(doc, elem, p)).unwrap();
+}
+
+fn render_raw_block(elem: &InternalElement, p: &str, buf: &mut String) {
+    // Only a block that declares itself HTML may be written through
+    // verbatim. Most producers of a raw block do not: `odp.rs` pushes
+    // speaker notes and master-page text as `odp-speaker-notes` /
+    // `odp-master-page`, `orgmode.rs` pushes Org source, `html/structure.rs`
+    // pushes `script`/`style` bodies, and `djot_format` pushes whatever
+    // format the source declared, including `unknown`. Emitting those
+    // unescaped puts arbitrary author-typed text — a `<` in a speaker
+    // note, or LibreOffice's literal `<number>` field placeholder — into
+    // the output as if it were markup, which both corrupts the document
+    // structure and is an injection vector (#69).
+    let is_html = elem
+        .attributes
+        .as_ref()
+        .and_then(|a| a.get("format"))
+        .is_some_and(|format| format == "html");
+    if is_html {
+        buf.push_str(&elem.text);
+    } else {
+        write!(buf, r#"<pre class="{p}pre {p}raw">{}</pre>"#, esc(&elem.text)).unwrap();
+    }
+}
+
+fn render_group_start(elem: &InternalElement, p: &str, buf: &mut String, state: &mut RenderState) {
+    state.push_container(NestingKind::Group, elem.depth);
+    write!(buf, r#"<div class="{p}group">"#).unwrap();
+}
+
+fn render_group_end(buf: &mut String, state: &mut RenderState) {
+    state.pop_container(&NestingKind::Group);
+    buf.push_str("</div>");
+}
+
+fn render_table_element(doc: &InternalDocument, p: &str, buf: &mut String, table_index: u32) {
+    if let Some(table) = doc.tables.get(table_index as usize) {
+        render_table(table, p, buf);
+    }
+}
+
+fn render_image_element(doc: &InternalDocument, elem: &InternalElement, p: &str, buf: &mut String, image_index: u32) {
+    if let Some(image) = doc.images.get(image_index as usize) {
+        let render_ocr = elem.should_render_image_ocr();
+        render_image(
+            image,
+            &elem.text,
+            p,
+            doc.ocr_text_only && render_ocr,
+            doc.append_ocr_text && render_ocr,
+            buf,
+        );
+    }
+}
+
+fn render_page_break(elem: &InternalElement, p: &str, buf: &mut String) {
+    let page = elem.page.unwrap_or(0);
+    write!(buf, r#"<hr class="{p}page-break" data-page="{page}">"#).unwrap();
+}
+
+fn render_inline(_doc: &InternalDocument, elem: &crate::types::internal::InternalElement, p: &str) -> String {
+    if elem
+        .annotations
+        .iter()
+        .any(|annotation| valid_math_annotation(&elem.text, annotation))
+    {
+        return render_nested_annotated_text(
+            &elem.text,
+            &elem.annotations,
+            &|span, kind| {
+                if let Some((_, display)) = annotated_math(span, kind) {
+                    let style = if display { "display" } else { "inline" };
+                    Some(format!(
+                        r#"<span class="{p}math" data-math-style="{style}">{}</span>"#,
+                        esc(span)
+                    ))
+                } else if matches!(kind, AnnotationKind::Code) {
+                    Some(esc(span))
+                } else {
+                    None
+                }
+            },
+            &|span, kind| wrap_inline(span, kind, p),
+            &esc,
+        );
+    }
     render_annotated_text_with_plain(
         &elem.text,
         &elem.annotations,
-        move |span, kind| match kind {
-            AnnotationKind::Bold => format!("<strong>{}</strong>", esc(span)),
-            AnnotationKind::Italic => format!("<em>{}</em>", esc(span)),
-            AnnotationKind::Strikethrough => format!("<del>{}</del>", esc(span)),
-            AnnotationKind::Link { url, .. } => {
-                format!(r#"<a class="{p}link" href="{}">{}</a>"#, esc(url), esc(span))
-            }
-            _ => esc(span),
-        },
+        |span, kind| wrap_inline(&esc(span), kind, p),
         esc,
     )
+}
+
+fn wrap_inline(span: &str, kind: &AnnotationKind, p: &str) -> String {
+    match kind {
+        AnnotationKind::Bold => format!("<strong>{span}</strong>"),
+        AnnotationKind::Italic => format!("<em>{span}</em>"),
+        AnnotationKind::Strikethrough => format!("<del>{span}</del>"),
+        AnnotationKind::Link { url, .. } => match safe_link_url(url) {
+            Some(url) => format!(r#"<a class="{p}link" href="{}">{span}</a>"#, esc(url)),
+            None => span.to_string(),
+        },
+        _ => span.to_string(),
+    }
+}
+
+/// Escape a table cell and write each of its line breaks as `<br>`.
+fn esc_cell(text: &str) -> String {
+    esc(text)
+        .replace("\r\n", "\n")
+        .replace(['\r', '\n'], crate::rendering::common::CELL_LINE_BREAK)
 }
 
 fn render_table(table: &crate::types::tables::Table, p: &str, buf: &mut String) {
@@ -530,7 +682,7 @@ fn render_table(table: &crate::types::tables::Table, p: &str, buf: &mut String) 
     if let Some(header_row) = rows.next() {
         write!(buf, r#"<thead class="{p}thead"><tr class="{p}tr">"#).unwrap();
         for cell in header_row {
-            write!(buf, r#"<th class="{p}th">{}</th>"#, esc(cell)).unwrap();
+            write!(buf, r#"<th class="{p}th">{}</th>"#, esc_cell(cell)).unwrap();
         }
         buf.push_str("</tr></thead>");
     }
@@ -540,7 +692,7 @@ fn render_table(table: &crate::types::tables::Table, p: &str, buf: &mut String) 
         for row in rows {
             write!(buf, r#"<tr class="{p}tr">"#).unwrap();
             for cell in row {
-                write!(buf, r#"<td class="{p}td">{}</td>"#, esc(cell)).unwrap();
+                write!(buf, r#"<td class="{p}td">{}</td>"#, esc_cell(cell)).unwrap();
             }
             buf.push_str("</tr>");
         }
@@ -596,317 +748,8 @@ fn render_image(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::config::html_output::HtmlOutputConfig;
-    use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
+mod tests;
 
-    fn make_doc(kind: ElementKind, text: &str) -> InternalDocument {
-        let mut doc = InternalDocument::new("text/plain");
-        doc.push_element(InternalElement::text(kind, text, 0));
-        doc
-    }
-
-    fn render(config: HtmlOutputConfig, doc: &InternalDocument) -> String {
-        StyledHtmlRenderer::new(config).unwrap().render(doc).unwrap()
-    }
-
-    #[test]
-    fn paragraph_emits_kb_p() {
-        let doc = make_doc(ElementKind::Paragraph, "Hello");
-        let out = render(HtmlOutputConfig::default(), &doc);
-        assert!(out.contains(r#"class="kb-p""#), "missing kb-p: {out}");
-        assert!(out.contains("Hello"), "text missing: {out}");
-    }
-
-    #[test]
-    fn heading_emits_level_classes() {
-        let doc = make_doc(ElementKind::Heading { level: 2 }, "Section");
-        let out = render(HtmlOutputConfig::default(), &doc);
-        assert!(out.contains(r#"class="kb-h kb-h2""#), "missing heading classes: {out}");
-        assert!(out.contains("<h2"), "wrong tag: {out}");
-    }
-
-    #[test]
-    fn wrapper_always_present() {
-        let doc = InternalDocument::new("text/plain");
-        let out = render(HtmlOutputConfig::default(), &doc);
-        assert!(out.contains(r#"class="kb-doc""#));
-        assert!(out.contains(r#"class="kb-content""#));
-    }
-
-    #[test]
-    fn embed_css_true_includes_style_block() {
-        let doc = InternalDocument::new("text/plain");
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: true,
-                theme: HtmlTheme::Default,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(out.contains("<style>"), "style block missing: {out}");
-    }
-
-    #[test]
-    fn embed_css_false_omits_style_block() {
-        let doc = InternalDocument::new("text/plain");
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(!out.contains("<style>"), "unexpected style block: {out}");
-    }
-
-    #[test]
-    fn user_css_appears_in_style_block() {
-        let doc = InternalDocument::new("text/plain");
-        let cfg = HtmlOutputConfig {
-            css: Some(".kb-p { color: red; }".to_string()),
-            embed_css: true,
-            ..Default::default()
-        };
-        let out = render(cfg, &doc);
-        assert!(out.contains(".kb-p { color: red; }"), "user css missing: {out}");
-    }
-
-    #[test]
-    fn custom_prefix_replaces_kb() {
-        let doc = make_doc(ElementKind::Paragraph, "test");
-        let cfg = HtmlOutputConfig {
-            class_prefix: "my-".to_string(),
-            embed_css: false,
-            ..Default::default()
-        };
-        let out = render(cfg, &doc);
-        assert!(out.contains(r#"class="my-doc""#), "custom prefix missing: {out}");
-        assert!(out.contains(r#"class="my-p""#), "custom prefix on p missing: {out}");
-        assert!(!out.contains("kb-"), "old prefix still present: {out}");
-    }
-
-    #[test]
-    fn formula_emits_dollar_math_not_code_block() {
-        let doc = make_doc(ElementKind::Formula, "x^2 + y^2 = z^2");
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(
-            out.contains(r#"<div class="kb-formula kb-math" data-math-style="display">$$x^2 + y^2 = z^2$$</div>"#),
-            "unexpected formula markup: {out}"
-        );
-        assert!(
-            !out.contains("<pre"),
-            "formula should not render as a code block: {out}"
-        );
-        assert!(
-            !out.contains("<code"),
-            "formula should not render as a code block: {out}"
-        );
-    }
-
-    #[test]
-    fn formula_escapes_html_special_characters() {
-        let doc = make_doc(ElementKind::Formula, "a < b & b > c");
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(
-            out.contains("$$a &lt; b &amp; b &gt; c$$"),
-            "escaped formula missing: {out}"
-        );
-        assert!(!out.contains("a < b & b > c"), "raw unescaped formula leaked: {out}");
-    }
-
-    #[test]
-    fn text_content_is_escaped() {
-        let doc = make_doc(ElementKind::Paragraph, "<script>alert(1)</script>");
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(!out.contains("<script>"), "unescaped script tag: {out}");
-        assert!(out.contains("&lt;script&gt;"), "escaped form missing: {out}");
-    }
-
-    #[test]
-    fn list_items_wrapped_in_ul() {
-        let mut doc = InternalDocument::new("text/plain");
-        doc.push_element(InternalElement::text(ElementKind::ListStart { ordered: false }, "", 0));
-        doc.push_element(InternalElement::text(
-            ElementKind::ListItem { ordered: false },
-            "Item",
-            1,
-        ));
-        doc.push_element(InternalElement::text(ElementKind::ListEnd, "", 0));
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(out.contains(r#"class="kb-list kb-ul""#), "ul missing: {out}");
-        assert!(out.contains(r#"class="kb-li""#), "li missing: {out}");
-        assert!(out.contains("</ul>"), "closing ul missing: {out}");
-    }
-
-    #[test]
-    fn table_emits_thead_tbody() {
-        use crate::types::tables::Table;
-        let mut doc = InternalDocument::new("text/plain");
-        let table = Table {
-            cells: vec![
-                vec!["H1".to_string(), "H2".to_string()],
-                vec!["A".to_string(), "B".to_string()],
-            ],
-            markdown: String::new(),
-            page_number: 1,
-            bounding_box: None,
-            ..Default::default()
-        };
-        let idx = doc.push_table(table);
-        doc.push_element(InternalElement::text(ElementKind::Table { table_index: idx }, "", 0));
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(out.contains(r#"class="kb-table""#), "table class missing: {out}");
-        assert!(out.contains(r#"class="kb-thead""#), "thead missing: {out}");
-        assert!(out.contains(r#"class="kb-tbody""#), "tbody missing: {out}");
-        assert!(out.contains("<th"), "th missing: {out}");
-        assert!(out.contains("<td"), "td missing: {out}");
-    }
-
-    fn make_image_doc(ocr_text_only: bool, append_ocr_text: bool) -> InternalDocument {
-        use crate::types::ExtractedImage;
-        use std::borrow::Cow;
-        let mut doc = InternalDocument::new("test");
-        doc.ocr_text_only = ocr_text_only;
-        doc.append_ocr_text = append_ocr_text;
-        let idx = doc.push_image(ExtractedImage {
-            data: bytes::Bytes::from_static(b"\x89PNG"),
-            format: Cow::Borrowed("png"),
-            image_index: 0,
-            page_number: None,
-            width: None,
-            height: None,
-            colorspace: None,
-            bits_per_component: None,
-            is_mask: false,
-            description: None,
-            ocr_result: Some(Box::new(crate::types::ExtractedDocument {
-                content: "OCR caption".to_string(),
-                mime_type: Cow::Borrowed("text/plain"),
-                ..Default::default()
-            })),
-            bounding_box: None,
-            source_path: None,
-            image_kind: None,
-            kind_confidence: None,
-            cluster_id: None,
-            caption: None,
-            qr_codes: None,
-            data_base64: None,
-        });
-        doc.push_element(crate::types::internal::InternalElement::text(
-            crate::types::internal::ElementKind::Image { image_index: idx },
-            "alt text",
-            0,
-        ));
-        doc
-    }
-
-    #[test]
-    fn image_no_flags_emits_figure_without_figcaption() {
-        let doc = make_image_doc(false, false);
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(out.contains("<figure"), "expected <figure>: {out}");
-        assert!(
-            !out.contains("<figcaption"),
-            "unexpected figcaption when both flags false: {out}"
-        );
-        assert!(
-            !out.contains("OCR caption"),
-            "unexpected OCR text when both flags false: {out}"
-        );
-    }
-
-    #[cfg(all(feature = "pdf", any(feature = "ocr", feature = "ocr-pipeline")))]
-    #[test]
-    fn image_internal_suppression_preserves_figure_without_nested_ocr() {
-        let mut doc = make_image_doc(false, true);
-        doc.elements[0].suppress_image_ocr_rendering();
-
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-
-        assert!(out.contains("<figure"));
-        assert!(!out.contains("OCR caption"));
-        assert!(doc.images[0].ocr_result.is_some());
-    }
-
-    #[test]
-    fn image_append_ocr_text_emits_figcaption() {
-        let doc = make_image_doc(false, true);
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(out.contains("<figure"), "expected <figure>: {out}");
-        assert!(
-            out.contains("<figcaption"),
-            "expected figcaption with append_ocr_text=true: {out}"
-        );
-        assert!(out.contains("OCR caption"), "expected OCR text in figcaption: {out}");
-    }
-
-    #[test]
-    fn image_ocr_text_only_emits_paragraph_not_figure() {
-        let doc = make_image_doc(true, false);
-        let out = render(
-            HtmlOutputConfig {
-                embed_css: false,
-                ..Default::default()
-            },
-            &doc,
-        );
-        assert!(
-            !out.contains("<figure"),
-            "unexpected <figure> when ocr_text_only=true: {out}"
-        );
-        assert!(out.contains("OCR caption"), "expected OCR text as paragraph: {out}");
-        assert!(out.contains("kb-ocr-text"), "expected ocr-text class: {out}");
-    }
-}
+#[cfg(test)]
+#[path = "html_styled/math/tests.rs"]
+mod math_tests;

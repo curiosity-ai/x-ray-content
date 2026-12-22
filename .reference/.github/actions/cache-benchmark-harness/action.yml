@@ -85,10 +85,11 @@ runs:
 
         echo "=== Computing Xberg Dependency Hash ==="
 
-        # Hash every workspace crate because xberg reaches sibling path crates transitively; an
+        # Hash workspace and patched crates because xberg reaches path dependencies transitively; an
         # exact dependency subset would be easy to under-approximate as workspace edges evolve. ~keep
         XBERG_HASH=$(scripts/ci/cache/compute-hash.sh --dirs \
           "crates" \
+          "vendored" \
           2>&1 | grep "^[a-f0-9]*$")
 
         if [[ -z "$XBERG_HASH" ]]; then
@@ -250,9 +251,10 @@ runs:
             ;;
         esac
 
-        # Build benchmark-harness
-        echo "Running: cargo build --locked --manifest-path tools/benchmark-harness/Cargo.toml $BUILD_ARG"
-        if ! cargo build --locked --manifest-path tools/benchmark-harness/Cargo.toml $BUILD_ARG; then
+        # The package has three binaries, but this action caches and uploads only benchmark-harness.
+        # Restricting the target avoids three concurrent fat-LTO links on constrained ARM runners. ~keep
+        echo "Running: cargo build --locked --manifest-path tools/benchmark-harness/Cargo.toml --bin benchmark-harness $BUILD_ARG"
+        if ! cargo build --locked --manifest-path tools/benchmark-harness/Cargo.toml --bin benchmark-harness $BUILD_ARG; then
           echo "❌ Build failed for benchmark-harness"
           exit 1
         fi

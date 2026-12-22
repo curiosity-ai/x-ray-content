@@ -13,16 +13,33 @@
 //! ONNX-Runtime-missing failures are reported as [`crate::XbergError::MissingDependency`]
 //! regardless of the caller.
 //!
+//! The tokenizer configuration (`configure_tokenizer`, `add_declared_special_tokens`,
+//! `check_special_token_room` and `check_pair_truncation`) is derived from fastembed-rs
+//! `load_tokenizer`, `check_special_tokens` and `check_pair_truncation` (v7.7.1; Apache-2.0,
+//! Copyright 2026 Anush008 and contributors), and modified by Xberg: it reads already-downloaded
+//! files, takes a caller-supplied error constructor, defaults a missing `model_max_length` and
+//! `pad_token`, and registers special tokens through a function a test can replace. The Apache-2.0
+//! text ships in `LICENSE-THIRD-PARTY`; see also the repository ATTRIBUTIONS.md.
+//!
 
+#[cfg(onnx_retrieval)]
 use crate::core::config::DownloadProgress;
-use std::path::{Path, PathBuf};
+use crate::ort_options::OrtSessionOptions;
+#[cfg(onnx_retrieval)]
+use crate::ort_options::ort_session_options;
+#[cfg(any(test, onnx_retrieval))]
+use std::path::Path;
+#[cfg(onnx_retrieval)]
+use std::path::PathBuf;
 
+#[cfg(onnx_retrieval)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct OnnxAccelerationCacheKey {
     provider: crate::core::config::acceleration::ExecutionProviderType,
     device_id: u32,
 }
 
+#[cfg(onnx_retrieval)]
 impl OnnxAccelerationCacheKey {
     pub(crate) fn new(acceleration: Option<&crate::core::config::acceleration::AccelerationConfig>) -> Self {
         let provider = crate::ort_discovery::resolve_execution_provider(acceleration);
@@ -110,6 +127,7 @@ fn ort_missing_or(err: ErrCtor, msg: String) -> crate::XbergError {
 ///
 /// `special_tokens` and `tokenizer_config` may be empty paths when the repo does
 /// not ship those optional files; [`load_tokenizer`] handles the empty case.
+#[cfg(onnx_retrieval)]
 pub(crate) struct DownloadedModel {
     pub model: PathBuf,
     pub tokenizer: PathBuf,
@@ -139,6 +157,7 @@ pub(crate) struct DownloadedModel {
 /// `progress` carries the capability config's `show_download_progress` setting down to the
 /// Hugging Face client, so every file this helper fetches honours it (#279).
 #[allow(clippy::too_many_arguments)]
+#[cfg(onnx_retrieval)]
 pub(crate) fn download_model_files(
     repo_name: &str,
     model_file: &str,
@@ -180,6 +199,7 @@ pub(crate) fn download_model_files(
 ///
 /// Returns the local cache path plus the repo-relative path that actually
 /// resolved, so the caller can look that path up in the sha256 manifest.
+#[cfg(onnx_retrieval)]
 fn fetch_companion(
     repo_name: &str,
     model_dir: Option<&str>,
@@ -220,6 +240,7 @@ fn fetch_companion(
 /// Fetch optional tokenizer metadata without weakening a preset manifest.
 /// Missing, unpinned metadata is allowed; once a preset pins either candidate,
 /// every resolution or integrity error is fatal.
+#[cfg(onnx_retrieval)]
 fn fetch_optional_companion(
     repo_name: &str,
     model_dir: Option<&str>,
@@ -254,6 +275,7 @@ fn fetch_optional_companion(
 /// Return a pinned checksum for a preset artifact. Custom repositories have no
 /// manifest and remain caller-managed; a non-empty preset manifest must list
 /// every artifact Xberg resolves.
+#[cfg(any(test, onnx_retrieval))]
 fn manifest_checksum<'a>(manifest: &'a [(String, String)], repo_path: &str) -> Result<Option<&'a str>, String> {
     match manifest.iter().find(|(path, _)| path == repo_path) {
         Some((_, sha256)) => Ok(Some(sha256.as_str())),
@@ -268,6 +290,7 @@ fn manifest_checksum<'a>(manifest: &'a [(String, String)], repo_path: &str) -> R
 /// `local` must hash to the pinned value. Custom repos use an empty manifest and
 /// remain caller-managed. An empty `repo_path` (an optional companion that was
 /// not downloaded) is a no-op.
+#[cfg(any(test, onnx_retrieval))]
 fn verify_downloaded(manifest: &[(String, String)], repo_path: &str, local: &Path, err: ErrCtor) -> crate::Result<()> {
     if repo_path.is_empty() {
         return Ok(());
@@ -280,7 +303,35 @@ fn verify_downloaded(manifest: &[(String, String)], repo_path: &str, local: &Pat
     Ok(())
 }
 
+#[cfg(any(test, onnx_retrieval))]
+fn model_file_manifest(
+    manifest: Option<&str>,
+    model_file: &str,
+    additional_files: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let Some(content) = manifest else {
+        return Ok(Vec::new());
+    };
+    let entries = crate::model_download::parse_sha256_manifest(content)?;
+    if entries.is_empty() {
+        return Err("Supplied SHA-256 manifest lists no artifacts".to_owned());
+    }
+    for requested in std::iter::once(model_file).chain(additional_files.iter().map(String::as_str)) {
+        manifest_checksum(&entries, requested)?;
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+#[path = "manifest_preflight_tests.rs"]
+mod manifest_preflight_tests;
+
+#[cfg(all(test, onnx_retrieval))]
+#[path = "test_models.rs"]
+pub(crate) mod test_models;
+
 #[allow(clippy::too_many_arguments)]
+#[cfg(onnx_retrieval)]
 fn download_model_files_inner(
     repo_name: &str,
     model_file: &str,
@@ -291,11 +342,8 @@ fn download_model_files_inner(
     manifest: Option<&str>,
     err: ErrCtor,
 ) -> crate::Result<DownloadedModel> {
-    let manifest: Vec<(String, String)> = match manifest {
-        Some(content) => crate::model_download::parse_sha256_manifest(content)
-            .map_err(|e| err(format!("Invalid sha256 manifest for {repo_name}: {e}")))?,
-        None => Vec::new(),
-    };
+    let manifest = model_file_manifest(manifest, model_file, additional_files)
+        .map_err(|error| err(format!("Invalid sha256 manifest for {repo_name}: {error}")))?;
 
     let model_sha = manifest_checksum(&manifest, model_file).map_err(err)?;
     let model = crate::model_download::hf_resolve_file_with_progress(
@@ -395,13 +443,12 @@ fn download_model_files_inner(
 /// from `tokenizer_config.json` (both optional, sensible defaults applied), then
 /// merges any special tokens declared in `special_tokens_map.json`. `max_length`
 /// is capped at the model's declared maximum.
+#[cfg(onnx_retrieval)]
 pub(crate) fn load_tokenizer(
     files: &DownloadedModel,
     max_length: usize,
     err: ErrCtor,
 ) -> crate::Result<tokenizers::Tokenizer> {
-    use tokenizers::{AddedToken, PaddingParams, PaddingStrategy, TruncationParams};
-
     let config: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&files.config).map_err(|e| err(format!("Failed to read config.json: {e}")))?,
     )
@@ -413,13 +460,54 @@ pub(crate) fn load_tokenizer(
     )
     .map_err(|e| err(format!("Failed to parse tokenizer_config.json: {e}")))?;
 
-    let mut tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer)
+    let tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer)
         .map_err(|e| err(format!("Failed to load tokenizer: {e}")))?;
+
+    let special_tokens = std::fs::read(&files.special_tokens)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+
+    configure_tokenizer(
+        tokenizer,
+        &config,
+        &tokenizer_config,
+        special_tokens.as_ref(),
+        max_length,
+        err,
+    )
+}
+
+/// Apply padding, truncation and declared special tokens to a loaded tokenizer.
+///
+/// Fails when `max_length` is below the number of special tokens the post-processor adds to a
+/// single text: `tokenizers` subtracts that count from the truncation length unchecked.
+#[cfg(onnx_retrieval)]
+fn configure_tokenizer(
+    mut tokenizer: tokenizers::Tokenizer,
+    config: &serde_json::Value,
+    tokenizer_config: &serde_json::Value,
+    special_tokens: Option<&serde_json::Value>,
+    max_length: usize,
+    err: ErrCtor,
+) -> crate::Result<tokenizers::Tokenizer> {
+    use tokenizers::{PaddingParams, PaddingStrategy, TruncationParams};
 
     let model_max_length = tokenizer_config["model_max_length"].as_f64().unwrap_or(512.0) as usize;
     let max_length = max_length.min(model_max_length);
-    let pad_id = config["pad_token_id"].as_u64().unwrap_or(0) as u32;
-    let pad_token = tokenizer_config["pad_token"].as_str().unwrap_or("[PAD]").to_string();
+
+    check_special_token_room(&tokenizer, max_length, false, err)?;
+
+    let pad_token_value = &tokenizer_config["pad_token"];
+    let pad_token = pad_token_value
+        .as_str()
+        .or_else(|| pad_token_value["content"].as_str())
+        .unwrap_or("[PAD]")
+        .to_string();
+    let pad_id = config["pad_token_id"]
+        .as_u64()
+        .map(|id| id as u32)
+        .or_else(|| tokenizer.token_to_id(&pad_token))
+        .unwrap_or(0);
 
     tokenizer
         .with_padding(Some(PaddingParams {
@@ -434,16 +522,41 @@ pub(crate) fn load_tokenizer(
         }))
         .map_err(|e| err(format!("Failed to configure tokenizer: {e}")))?;
 
-    if let Ok(special_tokens_data) = std::fs::read(&files.special_tokens)
-        && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&special_tokens_data)
-    {
-        for (_, value) in &map {
+    add_declared_special_tokens(&mut tokenizer, special_tokens, err, |tokenizer, token| {
+        tokenizer.add_special_tokens([token])
+    })?;
+
+    Ok(tokenizer)
+}
+
+/// Registers the special tokens `special_tokens_map.json` declares, in its string or object form,
+/// through `add`. A token the tokenizer already flags as special is skipped; a token `add` refuses
+/// fails the load.
+#[cfg(onnx_retrieval)]
+fn add_declared_special_tokens(
+    tokenizer: &mut tokenizers::Tokenizer,
+    special_tokens: Option<&serde_json::Value>,
+    err: ErrCtor,
+    mut add: impl FnMut(&mut tokenizers::Tokenizer, tokenizers::AddedToken) -> tokenizers::Result<usize>,
+) -> crate::Result<()> {
+    use tokenizers::AddedToken;
+
+    if let Some(serde_json::Value::Object(map)) = special_tokens {
+        for value in map.values() {
             if let Some(content) = value.as_str() {
-                let _ = tokenizer.add_special_tokens([AddedToken {
-                    content: content.to_string(),
-                    special: true,
-                    ..Default::default()
-                }]);
+                // tokenizer.json already carries the token with the flags to match it by.
+                if tokenizer.get_added_vocabulary().is_special_token(content) {
+                    continue;
+                }
+                add(
+                    tokenizer,
+                    AddedToken {
+                        content: content.to_string(),
+                        special: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| err(format!("Failed to add special token {content:?}: {e}")))?;
             } else if value.is_object()
                 && let (Some(content), Some(single_word), Some(lstrip), Some(rstrip), Some(normalized)) = (
                     value["content"].as_str(),
@@ -453,49 +566,181 @@ pub(crate) fn load_tokenizer(
                     value["normalized"].as_bool(),
                 )
             {
-                let _ = tokenizer.add_special_tokens([AddedToken {
-                    content: content.to_string(),
-                    special: true,
-                    single_word,
-                    lstrip,
-                    rstrip,
-                    normalized,
-                }]);
+                if tokenizer.get_added_vocabulary().is_special_token(content) {
+                    continue;
+                }
+                add(
+                    tokenizer,
+                    AddedToken {
+                        content: content.to_string(),
+                        special: true,
+                        single_word,
+                        lstrip,
+                        rstrip,
+                        normalized,
+                    },
+                )
+                .map_err(|e| err(format!("Failed to add special token {content:?}: {e}")))?;
             }
         }
     }
-
-    Ok(tokenizer)
+    Ok(())
 }
 
-/// Build an ORT session for `model_path` with the standard xberg configuration:
-/// `GraphOptimizationLevel::All`, an intra-op thread budget resolved from the
-/// concurrency config, a single inter-op thread, and the execution provider
-/// selected by [`crate::ort_discovery::apply_execution_providers`].
+/// Fails when `max_length` is below the number of special tokens the post-processor adds to one
+/// text, or to one text pair when `pair` is set: `tokenizers` subtracts that count from the
+/// truncation length unchecked.
+#[cfg(onnx_retrieval)]
+fn check_special_token_room(
+    tokenizer: &tokenizers::Tokenizer,
+    max_length: usize,
+    pair: bool,
+    err: ErrCtor,
+) -> crate::Result<()> {
+    use tokenizers::PostProcessor;
+
+    let special_token_count = tokenizer.get_post_processor().map_or(0, |p| p.added_tokens(pair));
+    if max_length < special_token_count {
+        let input = if pair { "text pair" } else { "text" };
+        return Err(err(format!(
+            "max_sequence_length is {max_length} and must be at least {special_token_count}, \
+             the number of special tokens the tokenizer adds to a {input}"
+        )));
+    }
+    Ok(())
+}
+
+/// The text-pair counterpart of the check in [`configure_tokenizer`], for cross-encoders, which
+/// encode `(query, document)` pairs and so add more special tokens than a single text.
+#[cfg(all(onnx_retrieval, any(test, feature = "reranker")))]
+pub(crate) fn check_pair_truncation(tokenizer: &tokenizers::Tokenizer, err: ErrCtor) -> crate::Result<()> {
+    match tokenizer.get_truncation() {
+        Some(truncation) => check_special_token_room(tokenizer, truncation.max_length, true, err),
+        None => Ok(()),
+    }
+}
+
+/// Pick the model output to read: the only output if there is one, else the first name in
+/// `precedence` that the model exposes, else the first output.
+#[cfg(any(test, feature = "embeddings", feature = "reranker", feature = "sparse-embeddings"))]
+pub(crate) fn select_output_name<'a>(names: &[&'a str], precedence: &[&str]) -> Option<&'a str> {
+    if let [only] = names {
+        return Some(only);
+    }
+    precedence
+        .iter()
+        .find_map(|wanted| names.iter().find(|name| *name == wanted))
+        .or_else(|| names.first())
+        .copied()
+}
+
+/// Intra-op thread count for `options`: the explicit cap, else the default budget.
 ///
-/// The build runs inside `catch_unwind` because ORT can panic on a missing or
-/// incompatible native library; such failures map to
-/// [`crate::XbergError::MissingDependency`].
-pub(crate) fn build_session(
+/// A value below 1 — including a negative one a binding handed over as-is — is raised to
+/// 1 rather than rejected or let through as a cast-wrapped `usize`.
+fn intra_thread_count(options: &OrtSessionOptions) -> usize {
+    match options.max_threads {
+        Some(n) => usize::try_from(n.max(1)).unwrap_or(1),
+        None => crate::core::config::concurrency::resolve_thread_budget(None),
+    }
+}
+
+/// Re-exported for the engines that hold a [`SessionPool`].
+pub(crate) use crate::ort_pool::SessionPool;
+
+/// Build [`ort_sessions_per_model`](crate::ort_sessions_per_model) sessions of the model at
+/// `model_path`, sharing one `PrepackedWeights` container and the model's readable initializers
+/// so the packed and unpacked weights exist once per pool. With the default of one session no
+/// container or shared initializer is made and the result is exactly one plain session.
+#[cfg(all(
+    onnx_retrieval,
+    any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    )
+))]
+pub(crate) fn build_session_pool(
     model_path: &Path,
     accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
     err: ErrCtor,
+) -> crate::Result<SessionPool> {
+    let options = ort_session_options();
+    crate::ort_pool::build_pool(model_path, |weights, shared| {
+        build_session_with_weights(&options, accel, err, weights, shared, |b| {
+            b.commit_from_file(model_path)
+        })
+    })
+}
+
+/// [`build_session_with_weights`] with explicit options and a caller-supplied commit step
+/// (file or memory), so tests never touch the process-global options.
+#[cfg(any(test, feature = "classification-onnx", feature = "captioning-onnx"))]
+pub(crate) fn build_session_with(
+    options: &OrtSessionOptions,
+    accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
+    err: ErrCtor,
+    commit: impl FnOnce(&mut ort::session::builder::SessionBuilder) -> ort::Result<ort::session::Session>,
 ) -> crate::Result<ort::session::Session> {
-    let thread_budget = crate::core::config::concurrency::resolve_thread_budget(None);
+    build_session_with_weights(options, accel, err, None, &[], commit)
+}
+
+/// [`build_session_with`] whose session also shares `weights`, ONNX Runtime's container of
+/// prepacked initializers, and `shared_initializers`, model initializers already loaded once as
+/// shared `OrtValue`s, with every other session built against the same pool.
+pub(crate) fn build_session_with_weights(
+    options: &OrtSessionOptions,
+    accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
+    err: ErrCtor,
+    weights: Option<&ort::session::builder::PrepackedWeights>,
+    shared_initializers: &[(String, std::sync::Arc<ort::value::DynValue>)],
+    commit: impl FnOnce(&mut ort::session::builder::SessionBuilder) -> ort::Result<ort::session::Session>,
+) -> crate::Result<ort::session::Session> {
+    let thread_budget = intra_thread_count(options);
+    // Resolved before any ort call: an unloaded runtime must not become an `ort::Error`, whose
+    // construction makes ort retry its own library search. The message names every path
+    // searched, so it is kept rather than replaced by the generic install hint. ~keep
+    let environment = crate::ort_discovery::ort_environment().map_err(|e| match e {
+        #[cfg(ort_dynamic_discovery)]
+        crate::ort_discovery::OrtSessionError::Runtime(_) => {
+            crate::XbergError::MissingDependency(format!("ONNX Runtime - {e}"))
+        }
+        crate::ort_discovery::OrtSessionError::Ort(_) => {
+            ort_missing_or(err, format!("Failed to create ONNX session: {e}"))
+        }
+    })?;
 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut builder = ort::session::Session::builder()?;
+        let mut builder = ort::session::Session::builder(environment)?;
         builder = builder
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
             .map_err(|e| ort::Error::new(e.message()))?;
-        builder = builder
-            .with_intra_threads(thread_budget)
-            .map_err(|e| ort::Error::new(e.message()))?;
-        builder = builder
-            .with_inter_threads(1)
-            .map_err(|e| ort::Error::new(e.message()))?;
+        builder = crate::ort_discovery::with_session_threads(builder, thread_budget)?;
+        if !options.memory_pattern {
+            builder = builder
+                .with_memory_pattern(false)
+                .map_err(|e| ort::Error::new(e.message()))?;
+        }
         builder = crate::ort_discovery::apply_execution_providers(builder, accel)?;
-        builder.commit_from_file(model_path)
+        if let Some(weights) = weights {
+            builder = builder
+                .with_prepacked_weights(weights)
+                .map_err(|e| ort::Error::new(e.message()))?;
+            #[cfg(test)]
+            PREPACKED_WEIGHTS_APPLIED.with(|applied| {
+                applied.borrow_mut().push(ort::AsPointer::ptr(weights) as usize);
+            });
+        }
+        builder = crate::ort_pool::with_shared_initializers(builder, shared_initializers)?;
+        if !options.cpu_arena {
+            // Only sets the session-wide CPU arena flag; it does not change which
+            // execution providers run the graph.
+            builder = builder
+                .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+                .map_err(|e| ort::Error::new(e.message()))?;
+        }
+        commit(&mut builder)
     }))
     .map_err(|payload| {
         ort_missing_or(
@@ -507,11 +752,273 @@ pub(crate) fn build_session(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Prepacked-weights container pointer passed to each session built on this thread.
+    static PREPACKED_WEIGHTS_APPLIED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     fn embed_err(msg: String) -> crate::XbergError {
         crate::XbergError::embedding(msg)
+    }
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    #[derive(Clone, Default)]
+    struct WarningLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningLog {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.0 = value.to_string();
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+    }
+
+    #[test]
+    fn session_options_default_preserves_current_behaviour() {
+        let o = OrtSessionOptions::default();
+        assert!(o.memory_pattern && o.cpu_arena && o.max_threads.is_none());
+        assert_eq!(
+            intra_thread_count(&o),
+            crate::core::config::concurrency::resolve_thread_budget(None)
+        );
+    }
+
+    #[test]
+    fn intra_thread_count_honours_cap_and_floors_at_one() {
+        let capped = OrtSessionOptions {
+            max_threads: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(intra_thread_count(&capped), 2);
+        let zero = OrtSessionOptions {
+            max_threads: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(intra_thread_count(&zero), 1);
+        let negative = OrtSessionOptions {
+            max_threads: Some(-4),
+            ..Default::default()
+        };
+        assert_eq!(intra_thread_count(&negative), 1);
+    }
+
+    #[test]
+    fn select_output_name_follows_precedence() {
+        let precedence = ["text_embeds", "last_hidden_state", "sentence_embedding"];
+        assert_eq!(select_output_name(&["only"], &precedence), Some("only"));
+        assert_eq!(
+            select_output_name(
+                &["token_embeddings", "sentence_embedding", "last_hidden_state"],
+                &precedence
+            ),
+            Some("last_hidden_state")
+        );
+        assert_eq!(
+            select_output_name(&["last_hidden_state", "text_embeds"], &precedence),
+            Some("text_embeds")
+        );
+        assert_eq!(select_output_name(&["pooler", "other"], &precedence), Some("pooler"));
+        assert_eq!(select_output_name(&[], &precedence), None);
+    }
+
+    #[cfg(onnx_retrieval)]
+    mod tokenizer_config {
+        use super::*;
+        use serde_json::json;
+        use tokenizers::{
+            Tokenizer, models::wordlevel::WordLevel, pre_tokenizers::whitespace::WhitespaceSplit,
+            processors::template::TemplateProcessing,
+        };
+
+        fn bert_like() -> Tokenizer {
+            let model = WordLevel::builder()
+                .vocab(
+                    [
+                        ("[UNK]", 0),
+                        ("[CLS]", 1),
+                        ("[SEP]", 2),
+                        ("<pad>", 7),
+                        ("hello", 4),
+                        ("world", 5),
+                    ]
+                    .into_iter()
+                    .map(|(token, id)| (token.to_string(), id))
+                    .collect(),
+                )
+                .unk_token("[UNK]".into())
+                .build()
+                .unwrap();
+            let mut tokenizer = Tokenizer::new(model);
+            tokenizer.with_pre_tokenizer(Some(WhitespaceSplit));
+            tokenizer.with_post_processor(Some(
+                TemplateProcessing::builder()
+                    .try_single("[CLS] $A [SEP]")
+                    .unwrap()
+                    .special_tokens(vec![("[CLS]", 1), ("[SEP]", 2)])
+                    .build()
+                    .unwrap(),
+            ));
+            tokenizer
+        }
+
+        #[test]
+        fn rejects_max_length_below_the_special_token_count() {
+            let result = configure_tokenizer(bert_like(), &json!({}), &json!({}), None, 1, embed_err);
+            let message = result
+                .expect_err("max_length 1 cannot hold [CLS] and [SEP]")
+                .to_string();
+            assert!(message.contains("at least 2"), "got {message}");
+        }
+
+        /// [`bert_like`] with a pair template: two special tokens for a text, three for a pair.
+        fn bert_pair_like() -> Tokenizer {
+            let mut tokenizer = bert_like();
+            tokenizer.with_post_processor(Some(
+                TemplateProcessing::builder()
+                    .try_single("[CLS] $A [SEP]")
+                    .unwrap()
+                    .try_pair("[CLS] $A [SEP] $B:1 [SEP]:1")
+                    .unwrap()
+                    .special_tokens(vec![("[CLS]", 1), ("[SEP]", 2)])
+                    .build()
+                    .unwrap(),
+            ));
+            tokenizer
+        }
+
+        #[test]
+        fn pair_truncation_rejects_max_length_below_the_pair_special_token_count() {
+            let tokenizer = configure_tokenizer(bert_pair_like(), &json!({}), &json!({}), None, 2, embed_err).unwrap();
+            let message = check_pair_truncation(&tokenizer, embed_err)
+                .expect_err("max_length 2 cannot hold [CLS], [SEP] and [SEP]")
+                .to_string();
+            assert!(message.contains("at least 3"), "got {message}");
+            assert!(message.contains("text pair"), "got {message}");
+
+            let tokenizer = configure_tokenizer(bert_pair_like(), &json!({}), &json!({}), None, 3, embed_err).unwrap();
+            check_pair_truncation(&tokenizer, embed_err).unwrap();
+            let encoding = tokenizer.encode(("hello world", "hello"), true).unwrap();
+            assert_eq!(encoding.get_ids(), [1, 2, 2]);
+        }
+
+        #[test]
+        fn accepts_max_length_equal_to_the_special_token_count() {
+            let tokenizer = configure_tokenizer(bert_like(), &json!({}), &json!({}), None, 2, embed_err).unwrap();
+            let encoding = tokenizer.encode("hello world", true).unwrap();
+            assert_eq!(encoding.get_ids(), [1, 2]);
+        }
+
+        #[test]
+        fn reads_the_pad_token_object_form_and_resolves_its_id_from_the_vocab() {
+            let tokenizer_config = json!({"pad_token": {"content": "<pad>", "lstrip": false}});
+            let tokenizer =
+                configure_tokenizer(bert_like(), &json!({}), &tokenizer_config, None, 512, embed_err).unwrap();
+            let padding = tokenizer.get_padding().unwrap();
+            assert_eq!(padding.pad_token, "<pad>");
+            assert_eq!(padding.pad_id, 7);
+        }
+
+        #[test]
+        fn config_pad_token_id_wins_over_the_vocab() {
+            let tokenizer_config = json!({"pad_token": "<pad>"});
+            let tokenizer = configure_tokenizer(
+                bert_like(),
+                &json!({"pad_token_id": 3}),
+                &tokenizer_config,
+                None,
+                512,
+                embed_err,
+            )
+            .unwrap();
+            assert_eq!(tokenizer.get_padding().unwrap().pad_id, 3);
+        }
+
+        #[test]
+        fn special_tokens_map_does_not_overwrite_tokens_the_tokenizer_already_flags() {
+            let mut base = bert_like();
+            base.add_special_tokens([tokenizers::AddedToken {
+                content: "[CLS]".into(),
+                special: true,
+                lstrip: true,
+                ..Default::default()
+            }])
+            .unwrap();
+            let map = json!({"cls_token": "[CLS]"});
+            let tokenizer = configure_tokenizer(base, &json!({}), &json!({}), Some(&map), 512, embed_err).unwrap();
+            let added = tokenizer.get_added_tokens_decoder();
+            assert!(
+                added.values().any(|t| t.content == "[CLS]" && t.lstrip),
+                "lstrip flag was overwritten"
+            );
+        }
+
+        /// Stands in for a tokenizer that cannot register a token: no built-in `tokenizers` 0.23
+        /// component fails here, so the refusal is injected.
+        fn refuse(_: &mut Tokenizer, _: tokenizers::AddedToken) -> tokenizers::Result<usize> {
+            Err("refused".into())
+        }
+
+        #[test]
+        fn a_string_form_special_token_that_cannot_be_registered_fails_the_load() {
+            let map = json!({"mask_token": "[MASK]"});
+            let message = add_declared_special_tokens(&mut bert_like(), Some(&map), embed_err, refuse)
+                .expect_err("a refused string-form token must fail the load")
+                .to_string();
+            assert!(message.contains("\"[MASK]\": refused"), "got {message}");
+        }
+
+        #[test]
+        fn an_object_form_special_token_that_cannot_be_registered_fails_the_load() {
+            let map = json!({"mask_token": {
+                "content": "[MASK]",
+                "single_word": false,
+                "lstrip": true,
+                "rstrip": false,
+                "normalized": false
+            }});
+            let message = add_declared_special_tokens(&mut bert_like(), Some(&map), embed_err, refuse)
+                .expect_err("a refused object-form token must fail the load")
+                .to_string();
+            assert!(message.contains("\"[MASK]\": refused"), "got {message}");
+        }
     }
 
     #[test]
@@ -575,4 +1082,551 @@ mod tests {
         std::fs::write(&file, b"caller-managed").unwrap();
         verify_downloaded(&[], "model.onnx", &file, embed_err).expect("custom repos have no built-in manifest");
     }
+
+    // ---- hermetic ORT session tests (need libonnxruntime) ----
+    use crate::core::config::acceleration::{AccelerationConfig, ExecutionProviderType};
+
+    // Minimal protobuf writer (field numbers from onnx.proto3).
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn pb_bytes(tag: u64, payload: &[u8]) -> Vec<u8> {
+        let mut o = Vec::new();
+        varint((tag << 3) | 2, &mut o);
+        varint(payload.len() as u64, &mut o);
+        o.extend_from_slice(payload);
+        o
+    }
+    fn pb_varint(tag: u64, v: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        varint(tag << 3, &mut o);
+        varint(v, &mut o);
+        o
+    }
+    /// Float tensor `value_info` with shape `[N (dim_param), width (dim_value)]`.
+    fn value_info(name: &str, width: u64) -> Vec<u8> {
+        let dim_n = pb_bytes(1, &pb_bytes(2, b"N"));
+        let dim_w = pb_bytes(1, &pb_varint(1, width));
+        let shape = [dim_n, dim_w].concat();
+        let tensor = [pb_varint(1, 1), pb_bytes(2, &shape)].concat();
+        let type_proto = pb_bytes(1, &tensor);
+        [pb_bytes(1, name.as_bytes()), pb_bytes(2, &type_proto)].concat()
+    }
+    fn node(op: &str, ins: &[&str], out: &str, name: &str) -> Vec<u8> {
+        let mut n = Vec::new();
+        for i in ins {
+            n.extend(pb_bytes(1, i.as_bytes()));
+        }
+        n.extend(pb_bytes(2, out.as_bytes()));
+        n.extend(pb_bytes(3, name.as_bytes()));
+        n.extend(pb_bytes(4, op.as_bytes()));
+        n
+    }
+    /// `Y = (X + X) * (X + X) + X` over `[N, width]` floats.
+    fn tiny_model_bytes(width: u64) -> Vec<u8> {
+        tiny_model_bytes_with_input("X", width)
+    }
+    fn tiny_model_bytes_with_input(input: &str, width: u64) -> Vec<u8> {
+        let graph = [
+            pb_bytes(1, &node("Add", &[input, input], "A", "add0")),
+            pb_bytes(1, &node("Mul", &["A", "A"], "B", "mul0")),
+            pb_bytes(1, &node("Add", &["B", input], "Y", "add1")),
+            pb_bytes(2, b"tiny"),
+            pb_bytes(11, &value_info(input, width)),
+            pb_bytes(12, &value_info("Y", width)),
+        ]
+        .concat();
+        [pb_varint(1, 8), pb_bytes(8, &pb_varint(2, 13)), pb_bytes(7, &graph)].concat()
+    }
+
+    fn cpu_accel() -> AccelerationConfig {
+        AccelerationConfig {
+            provider: ExecutionProviderType::Cpu,
+            device_id: 0,
+        }
+    }
+    fn build_tiny(options: &OrtSessionOptions, width: u64) -> crate::Result<ort::session::Session> {
+        build_tiny_named(options, "X", width)
+    }
+    fn build_tiny_named(options: &OrtSessionOptions, input: &str, width: u64) -> crate::Result<ort::session::Session> {
+        crate::ort_discovery::ensure_ort_available();
+        let bytes = tiny_model_bytes_with_input(input, width);
+        build_session_with(options, Some(&cpu_accel()), embed_err, |b| b.commit_from_memory(&bytes))
+    }
+    fn run_batch(session: &mut ort::session::Session, n: usize, width: usize) -> f32 {
+        let t = ort::value::Tensor::from_array(([n, width], vec![1.0f32; n * width])).unwrap();
+        let out = session.run(ort::inputs!["X" => t]).unwrap();
+        let (shape, data) = out["Y"].try_extract_tensor::<f32>().unwrap();
+        assert_eq!(&shape[..], &[n as i64, width as i64]);
+        data[0]
+    }
+
+    #[test]
+    fn session_builds_and_runs_for_every_option_combo() {
+        if crate::ort_discovery::test_ort_environment("session_builds_and_runs_for_every_option_combo").is_none() {
+            return;
+        }
+        for (mp, arena, threads) in [
+            (true, true, None),
+            (false, false, Some(1)),
+            (false, true, Some(2)),
+            (true, false, Some(0)),
+        ] {
+            let o = OrtSessionOptions {
+                memory_pattern: mp,
+                cpu_arena: arena,
+                max_threads: threads,
+            };
+            let mut s = build_tiny(&o, 8).unwrap_or_else(|e| panic!("{o:?}: {e}"));
+            assert_eq!(run_batch(&mut s, 3, 8), 5.0, "{o:?}");
+            assert_eq!(run_batch(&mut s, 17, 8), 5.0, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn pooled_sessions_share_prepacked_weights_and_run_concurrently() {
+        if crate::ort_discovery::test_ort_environment("pooled_sessions_share_prepacked_weights_and_run_concurrently")
+            .is_none()
+        {
+            return;
+        }
+        let bytes = tiny_model_bytes(8);
+        let weights = ort::session::builder::PrepackedWeights::new();
+        PREPACKED_WEIGHTS_APPLIED.with(|applied| applied.borrow_mut().clear());
+        let sessions = (0..2)
+            .map(|_| {
+                build_session_with_weights(
+                    &OrtSessionOptions::default(),
+                    Some(&cpu_accel()),
+                    embed_err,
+                    Some(&weights),
+                    &[],
+                    |b| b.commit_from_memory(&bytes),
+                )
+                .unwrap()
+            })
+            .collect();
+        let shared_pointer = ort::AsPointer::ptr(&weights) as usize;
+        let applied = PREPACKED_WEIGHTS_APPLIED.with(|applied| applied.borrow().clone());
+        assert_eq!(
+            applied,
+            vec![shared_pointer; 2],
+            "every session must use the shared weights container"
+        );
+        let pool = SessionPool::with_weights(sessions, Some(weights));
+        assert_eq!(
+            pool.prepacked_weights()
+                .map(|weights| ort::AsPointer::ptr(weights) as usize),
+            Some(shared_pointer)
+        );
+        assert!(pool.has_input("X"));
+        assert!(!pool.has_input("token_type_ids"));
+
+        // Two callers at once each get a session of their own instead of the second waiting.
+        let mut first = pool.acquire();
+        let mut second = pool.acquire();
+        assert!(!std::ptr::eq(&*first, &*second), "one session handed out twice");
+        assert_eq!(run_batch(&mut first, 3, 8), 5.0);
+        assert_eq!(run_batch(&mut second, 3, 8), 5.0);
+        drop((first, second));
+
+        // With every session busy a caller waits, then proceeds once one is released.
+        let held: Vec<_> = (0..2).map(|_| pool.acquire()).collect();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| run_batch(&mut pool.acquire(), 1, 8));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "acquire must block while every session is busy");
+            drop(held);
+            assert_eq!(waiter.join().unwrap(), 5.0);
+        });
+    }
+
+    #[test]
+    fn pooled_acquire_scans_for_a_free_session() {
+        if crate::ort_discovery::test_ort_environment("pooled_acquire_scans_for_a_free_session").is_none() {
+            return;
+        }
+        let pool = std::sync::Arc::new(SessionPool::new(vec![
+            build_tiny_named(&OrtSessionOptions::default(), "First", 8).unwrap(),
+            build_tiny_named(&OrtSessionOptions::default(), "Second", 8).unwrap(),
+        ]));
+        let held_first = pool.acquire();
+        assert_eq!(held_first.inputs()[0].name(), "First");
+        let second = pool.acquire();
+        assert_eq!(second.inputs()[0].name(), "Second");
+        drop(second);
+        // The next acquire starts at session 0, which is still held; session 1 is free.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter_pool = std::sync::Arc::clone(&pool);
+        std::thread::spawn(move || {
+            let guard = waiter_pool.acquire();
+            let _ = sender.send(guard.inputs()[0].name().to_string());
+        });
+        let acquired = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held_first);
+        assert_eq!(
+            acquired.expect("acquire must scan past a locked start session for a free one"),
+            "Second"
+        );
+    }
+
+    #[test]
+    fn pooled_acquire_rotates_its_start_point() {
+        if crate::ort_discovery::test_ort_environment("pooled_acquire_rotates_its_start_point").is_none() {
+            return;
+        }
+        let pool = SessionPool::new(vec![
+            build_tiny_named(&OrtSessionOptions::default(), "First", 8).unwrap(),
+            build_tiny_named(&OrtSessionOptions::default(), "Second", 8).unwrap(),
+        ]);
+        let first = pool.acquire();
+        assert_eq!(first.inputs()[0].name(), "First");
+        drop(first);
+        let second = pool.acquire();
+        assert_eq!(
+            second.inputs()[0].name(),
+            "Second",
+            "the second acquire must start at the next session, not always at zero"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a session pool needs at least one session")]
+    fn a_session_pool_rejects_an_empty_session_list() {
+        let _ = SessionPool::new(Vec::new());
+    }
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    struct RestoreSessions(usize);
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    impl Drop for RestoreSessions {
+        fn drop(&mut self) {
+            crate::set_ort_sessions_per_model(i32::try_from(self.0).unwrap_or(1));
+        }
+    }
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    #[test]
+    #[serial_test::serial]
+    fn build_session_pool_honours_sessions_per_model_and_shares_weights() {
+        let name = "build_session_pool_honours_sessions_per_model_and_shares_weights";
+        if crate::ort_discovery::test_ort_environment(name).is_none() {
+            return;
+        }
+        let _restore = RestoreSessions(crate::ort_sessions_per_model());
+        crate::set_ort_sessions_per_model(3);
+        let directory = tempfile::tempdir().unwrap();
+        let model_path = directory.path().join("tiny.onnx");
+        std::fs::write(&model_path, tiny_model_bytes(8)).unwrap();
+        PREPACKED_WEIGHTS_APPLIED.with(|applied| applied.borrow_mut().clear());
+        let pool = build_session_pool(&model_path, Some(&cpu_accel()), embed_err).unwrap();
+        assert_eq!(pool.len(), 3);
+        let applied = PREPACKED_WEIGHTS_APPLIED.with(|applied| applied.borrow().clone());
+        assert_eq!(
+            applied.len(),
+            3,
+            "each session must receive the shared weights container"
+        );
+        assert_eq!(applied[0], applied[1]);
+        assert_eq!(applied[1], applied[2]);
+        assert_ne!(applied[0], 0);
+        assert_eq!(
+            pool.prepacked_weights()
+                .map(|weights| ort::AsPointer::ptr(weights) as usize),
+            Some(applied[0])
+        );
+        let guards: Vec<_> = (0..3).map(|_| pool.acquire()).collect();
+        let mut addresses: Vec<_> = guards
+            .iter()
+            .map(|guard| (&***guard as *const ort::session::Session) as usize)
+            .collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        assert_eq!(addresses.len(), 3, "three concurrent callers must get three sessions");
+    }
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    #[test]
+    #[serial_test::serial]
+    fn pooled_sessions_share_initializers_and_run_them() {
+        let name = "pooled_sessions_share_initializers_and_run_them";
+        if crate::ort_discovery::test_ort_environment(name).is_none() {
+            return;
+        }
+        let _restore = RestoreSessions(crate::ort_sessions_per_model());
+        crate::set_ort_sessions_per_model(2);
+        let directory = tempfile::tempdir().unwrap();
+        let model_path = directory.path().join("tiny-initializer.onnx");
+        std::fs::write(
+            &model_path,
+            crate::ort_pool::test_support::tiny_initializer_model_bytes(8, 2.0),
+        )
+        .unwrap();
+        crate::ort_pool::clear_applied_shared_initializer_ptrs();
+        let pool = build_session_pool(&model_path, Some(&cpu_accel()), embed_err).unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.shared_initializer_count(), 1);
+        let applied = crate::ort_pool::applied_shared_initializer_ptrs();
+        assert_eq!(applied.len(), 2, "each session must receive the shared initializer");
+        assert_eq!(applied[0], applied[1], "both sessions must share one OrtValue");
+        assert_ne!(applied[0], 0);
+
+        let mut first = pool.acquire();
+        let mut second = pool.acquire();
+        assert_eq!(run_batch(&mut first, 3, 8), 3.0, "X + W must use the shared W");
+        assert_eq!(run_batch(&mut second, 17, 8), 3.0, "X + W must use the shared W");
+
+        crate::set_ort_sessions_per_model(1);
+        crate::ort_pool::clear_applied_shared_initializer_ptrs();
+        let single = build_session_pool(&model_path, Some(&cpu_accel()), embed_err).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.shared_initializer_count(), 0, "one session shares nothing");
+        assert!(crate::ort_pool::applied_shared_initializer_ptrs().is_empty());
+        assert_eq!(run_batch(&mut single.acquire(), 3, 8), 3.0);
+    }
+
+    #[cfg(any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    ))]
+    #[test]
+    #[serial_test::serial]
+    fn shared_initializer_failure_falls_back_without_losing_weights_or_inference() {
+        let name = "shared_initializer_failure_falls_back_without_losing_weights_or_inference";
+        if crate::ort_discovery::test_ort_environment(name).is_none() {
+            return;
+        }
+        let _restore = RestoreSessions(crate::ort_sessions_per_model());
+        crate::set_ort_sessions_per_model(2);
+        let directory = tempfile::tempdir().unwrap();
+        let model_path = directory.path().join("tiny-initializer.onnx");
+        std::fs::write(
+            &model_path,
+            crate::ort_pool::test_support::tiny_initializer_model_bytes(8, 2.0),
+        )
+        .unwrap();
+
+        PREPACKED_WEIGHTS_APPLIED.with(|applied| applied.borrow_mut().clear());
+        crate::ort_pool::clear_applied_shared_initializer_ptrs();
+        let options = OrtSessionOptions::default();
+        let warnings = WarningLog::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let pool = tracing::subscriber::with_default(subscriber, || {
+            crate::ort_pool::build_pool(&model_path, |weights, shared| {
+                if !shared.is_empty() {
+                    return Err(embed_err("injected shared initializer failure".to_string()));
+                }
+                build_session_with_weights(&options, Some(&cpu_accel()), embed_err, weights, shared, |builder| {
+                    builder.commit_from_file(&model_path)
+                })
+            })
+        })
+        .expect("the fallback without shared initializers must build the pool");
+
+        let messages = warnings.0.lock().unwrap().clone();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.contains("sharing ONNX initializers"))
+                .count(),
+            1,
+            "the fallback must warn exactly once, got {messages:?}"
+        );
+        assert_eq!(pool.len(), 2);
+        assert_eq!(
+            pool.shared_initializer_count(),
+            0,
+            "the fallback pool must not advertise shared initializers"
+        );
+        assert!(pool.prepacked_weights().is_some(), "prepacked weights stay shared");
+        assert!(
+            crate::ort_pool::applied_shared_initializer_ptrs().is_empty(),
+            "no shared initializer may be applied on the fallback path"
+        );
+        let applied = PREPACKED_WEIGHTS_APPLIED.with(|applied| applied.borrow().clone());
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0], applied[1]);
+        assert_eq!(
+            pool.prepacked_weights()
+                .map(|weights| ort::AsPointer::ptr(weights) as usize),
+            Some(applied[0])
+        );
+
+        let mut first = pool.acquire();
+        let mut second = pool.acquire();
+        assert_eq!(run_batch(&mut first, 3, 8), 3.0, "fallback inference must succeed");
+        assert_eq!(run_batch(&mut second, 17, 8), 3.0, "both fallback sessions must infer");
+    }
+
+    #[test]
+    fn a_single_session_pool_is_a_plain_lock() {
+        if crate::ort_discovery::test_ort_environment("a_single_session_pool_is_a_plain_lock").is_none() {
+            return;
+        }
+        let pool = SessionPool::new(vec![build_tiny(&OrtSessionOptions::default(), 8).unwrap()]);
+        assert_eq!(run_batch(&mut pool.acquire(), 2, 8), 5.0);
+        assert_eq!(run_batch(&mut pool.acquire(), 2, 8), 5.0);
+    }
+
+    #[test]
+    fn build_session_rejects_garbage_model_without_panicking() {
+        if crate::ort_discovery::test_ort_environment("build_session_rejects_garbage_model_without_panicking").is_none()
+        {
+            return;
+        }
+        let r = build_session_with(&OrtSessionOptions::default(), Some(&cpu_accel()), embed_err, |b| {
+            b.commit_from_memory(b"definitely not onnx")
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn sessions_are_committed_without_intra_op_spinning() {
+        if crate::ort_discovery::test_ort_environment("sessions_are_committed_without_intra_op_spinning").is_none() {
+            return;
+        }
+        crate::ort_discovery::SPINNING_DISABLED.with(|cell| cell.set(false));
+        let mut disabled_at_commit = None;
+        let bytes = tiny_model_bytes(8);
+        build_session_with(&OrtSessionOptions::default(), Some(&cpu_accel()), embed_err, |b| {
+            disabled_at_commit = Some(crate::ort_discovery::SPINNING_DISABLED.with(|cell| cell.get()));
+            b.commit_from_memory(&bytes)
+        })
+        .unwrap();
+        assert_eq!(disabled_at_commit, Some(true));
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn unavailable_provider_errors_before_memory_options_are_applied() {
+        if crate::ort_discovery::test_ort_environment("unavailable_provider_errors_before_memory_options_are_applied")
+            .is_none()
+        {
+            return;
+        }
+        let accel = AccelerationConfig {
+            provider: ExecutionProviderType::Cuda,
+            device_id: 0,
+        };
+        let bytes = tiny_model_bytes(8);
+        let o = OrtSessionOptions {
+            memory_pattern: false,
+            cpu_arena: false,
+            max_threads: Some(1),
+        };
+        let r = build_session_with(&o, Some(&accel), embed_err, |b| b.commit_from_memory(&bytes));
+        assert!(r.is_err());
+    }
+
+    // ---- opt-in behavioural proof: arena off => lower retained RSS ----
+    // Each config runs in a child process: RSS is process-wide and allocators retain
+    // memory, so an in-process A/B comparison is order-dependent.
+    fn rss_kb() -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout).trim().parse().expect("rss")
+    }
+
+    /// Child half; does nothing unless `XBERG_ORT_MEM_CHILD` is set by the parent test.
+    #[test]
+    #[ignore = "spawned by ort_arena_off_retains_less_memory"]
+    fn ort_mem_child() {
+        let Ok(mode) = std::env::var("XBERG_ORT_MEM_CHILD") else {
+            return;
+        };
+        let o = OrtSessionOptions {
+            memory_pattern: mode == "on",
+            cpu_arena: mode == "on",
+            max_threads: Some(2),
+        };
+        const W: usize = 1024;
+        let mut s = build_tiny(&o, W as u64).unwrap();
+        run_batch(&mut s, 1, W);
+        let baseline = rss_kb();
+        for n in [64, 8192, 128, 4096, 256, 8192, 16] {
+            run_batch(&mut s, n, W);
+        }
+        println!("RSS_GROWTH_KB={}", rss_kb().saturating_sub(baseline));
+    }
+
+    #[test]
+    #[ignore = "spawns subprocesses and measures RSS; run with --ignored"]
+    fn ort_arena_off_retains_less_memory() {
+        let exe = std::env::current_exe().unwrap();
+        let measure = |mode: &str| -> u64 {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "onnx::tests::ort_mem_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("XBERG_ORT_MEM_CHILD", mode)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.split("RSS_GROWTH_KB=").nth(1)) // libtest prefixes `test name ... `
+                .expect("child printed no RSS_GROWTH_KB")
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let on = measure("on");
+        let off = measure("off");
+        eprintln!("retained growth: arena on = {on} KiB, arena off = {off} KiB");
+        assert!(on > 32 * 1024, "arena-on growth too small to be meaningful: {on} KiB");
+        // Measured on macOS arm64 (malloc keeps freed pages): on ~186 MiB, off ~119 MiB (-36%),
+        // stable across runs. Not measured on Linux.
+        assert!(
+            off * 10 < on * 8,
+            "expected arena off to retain >20% less than arena on: on={on} off={off}"
+        );
+    }
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "embeddings",
+        feature = "reranker",
+        feature = "sparse-embeddings",
+        feature = "late-interaction"
+    )
+))]
+mod pool_measure;

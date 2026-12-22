@@ -22,7 +22,7 @@ use crate::plugins::{InternalDocumentExtractor, Plugin};
 #[cfg(feature = "notebook")]
 use crate::types::ProcessingWarning;
 #[cfg(feature = "notebook")]
-use crate::types::internal::InternalDocument;
+use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
 #[cfg(feature = "notebook")]
 use crate::types::internal_builder::InternalDocumentBuilder;
 #[cfg(feature = "notebook")]
@@ -308,7 +308,15 @@ impl JupyterExtractor {
 
             let format = mime_type.trim_start_matches("image/").replace("svg+xml", "svg");
             let (image_kind, kind_confidence) =
-                crate::extraction::image_kind::classify(&decoded, &format, None, None, None, None, false);
+                crate::extraction::image_kind::classify(crate::extraction::image_kind::ImageClassifyInput {
+                    bytes: &decoded,
+                    format: &format,
+                    width: None,
+                    height: None,
+                    colorspace: None,
+                    bits_per_component: None,
+                    is_mask: false,
+                });
 
             images.push(ExtractedImage {
                 data: Bytes::from(decoded),
@@ -329,7 +337,6 @@ impl JupyterExtractor {
                 cluster_id: None,
                 caption: None,
                 qr_codes: None,
-                data_base64: None,
             });
         }
         Ok(())
@@ -486,6 +493,141 @@ impl JupyterExtractor {
         }
     }
 
+    /// Text a kernel wrote for a terminal, as a notebook frontend shows it: ANSI escape sequences
+    /// (the colours of an IPython traceback or of a Julia `DataFrame` in `text/plain`) are dropped,
+    /// and a carriage return moves back to the start of the line, so the text after it overwrites the
+    /// text before it, as progress bars expect. The overwrite follows display columns: a wide
+    /// character takes two.
+    fn terminal_text(text: &str) -> String {
+        /// Skip the rest of a CSI sequence: parameter and intermediate bytes up to a final byte in `@`..=`~`.
+        fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+            while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+        }
+
+        /// One display column. A wide character sits in its first column and `Tail` fills the second.
+        #[derive(Clone, Copy)]
+        enum Cell {
+            Char(char),
+            Tail,
+        }
+
+        /// Write a finished line: each character, then the combining marks that joined it.
+        fn flush(out: &mut String, line: &mut Vec<Cell>, marks: &mut AHashMap<usize, String>) {
+            for (column, cell) in line.drain(..).enumerate() {
+                if let Cell::Char(c) = cell {
+                    out.push(c);
+                    if !marks.is_empty()
+                        && let Some(joined) = marks.get(&column)
+                    {
+                        out.push_str(joined);
+                    }
+                }
+            }
+            marks.clear();
+        }
+
+        // Lines before the first `\r`, escape or 8-bit CSI are written as they are: without those, no
+        // character overwrites another, and the grid below would only copy the line. A `\r` before a
+        // newline is dropped and does not count.
+        let first_control = [
+            text.match_indices('\r')
+                .find(|&(at, _)| text.as_bytes().get(at + 1) != Some(&b'\n'))
+                .map(|(at, _)| at),
+            text.find('\u{1b}'),
+            text.find('\u{9b}'),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let (plain, text) = match first_control {
+            Some(at) => text.split_at(text[..at].rfind('\n').map_or(0, |newline| newline + 1)),
+            None => (text, ""),
+        };
+        let mut out = String::with_capacity(plain.len() + text.len());
+        for (index, piece) in plain.split("\r\n").enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(piece);
+        }
+        // One entry per display column, 4 bytes each. Combining marks have no column of their own: they
+        // sit in `marks`, keyed by the column of their base, and are rare.
+        let mut line: Vec<Cell> = Vec::new();
+        let mut marks: AHashMap<usize, String> = AHashMap::new();
+        let mut column = 0;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                // An 8-bit CSI is the single character `ESC [`
+                '\u{9b}' => skip_csi(&mut chars),
+                // An escape sequence is ESC and a byte in `@`..=`_`, two of which start a longer one
+                '\u{1b}' => match chars.next_if(|c| ('@'..='_').contains(c)) {
+                    Some('[') => skip_csi(&mut chars),
+                    // OSC: up to BEL or ST (`ESC \`)
+                    Some(']') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\r' => column = 0,
+                '\n' => {
+                    flush(&mut out, &mut line, &mut marks);
+                    out.push('\n');
+                    column = 0;
+                }
+                _ => {
+                    // ASCII, controls included, takes one column: skip the table lookup
+                    let width = if ch.is_ascii() {
+                        1
+                    } else {
+                        unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1)
+                    };
+                    if width == 0 && column > 0 {
+                        // A combining mark has no column: it joins the character before it
+                        let base = if matches!(line[column - 1], Cell::Tail) {
+                            column - 2
+                        } else {
+                            column - 1
+                        };
+                        marks.entry(base).or_default().push(ch);
+                        continue;
+                    }
+                    let width = width.max(1);
+                    if column == line.len() {
+                        // Appending past the end of the line: nothing to overwrite
+                        line.push(Cell::Char(ch));
+                        line.resize(column + width, Cell::Tail);
+                        column += width;
+                        continue;
+                    }
+                    // Overwriting the first column of a wide character blanks the second. No write starts
+                    // on a second column: the step below blanks it, and `\r` returns to column 0.
+                    debug_assert!(!matches!(line.get(column), Some(Cell::Tail)));
+                    if matches!(line.get(column + width), Some(Cell::Tail)) {
+                        line[column + width] = Cell::Char(' ');
+                    }
+                    line.resize(line.len().max(column + width), Cell::Tail);
+                    line[column] = Cell::Char(ch);
+                    line[column + 1..column + width].fill(Cell::Tail);
+                    if !marks.is_empty() {
+                        // The overwritten columns lose the marks of their old characters
+                        for covered in column..column + width {
+                            marks.remove(&covered);
+                        }
+                    }
+                    column += width;
+                }
+            }
+        }
+        flush(&mut out, &mut line, &mut marks);
+        out
+    }
+
     /// Extract output from a cell.
     fn extract_output(
         output: &Value,
@@ -512,7 +654,7 @@ impl JupyterExtractor {
     /// Extract stream output (stdout, stderr).
     fn extract_stream_output(output: &Value, content: &mut String) -> Result<()> {
         if let Some(text) = output.get("text") {
-            let text_content = Self::extract_source(text);
+            let text_content = Self::terminal_text(&Self::extract_source(text));
             content.push_str(&text_content);
         }
 
@@ -533,7 +675,7 @@ impl JupyterExtractor {
     ) -> Result<()> {
         if let Some(data) = output.get("data").and_then(|d| d.as_object()) {
             if let Some(plain) = data.get("text/plain") {
-                let text = Self::extract_source(plain);
+                let text = Self::terminal_text(&Self::extract_source(plain));
                 if !text.is_empty() {
                     content.push_str(&text);
                     if !text.ends_with('\n') {
@@ -569,8 +711,17 @@ impl JupyterExtractor {
                             _ => "unknown",
                         };
 
-                        let (image_kind, kind_confidence) =
-                            crate::extraction::image_kind::classify(&decoded, format, None, None, None, None, false);
+                        let (image_kind, kind_confidence) = crate::extraction::image_kind::classify(
+                            crate::extraction::image_kind::ImageClassifyInput {
+                                bytes: &decoded,
+                                format,
+                                width: None,
+                                height: None,
+                                colorspace: None,
+                                bits_per_component: None,
+                                is_mask: false,
+                            },
+                        );
 
                         images.push(ExtractedImage {
                             data: Bytes::from(decoded),
@@ -591,7 +742,6 @@ impl JupyterExtractor {
                             cluster_id: None,
                             caption: None,
                             qr_codes: None,
-                            data_base64: None,
                         });
                         content.push_str(&format!("[Image: {}]\n", mime_type));
                     }
@@ -604,7 +754,15 @@ impl JupyterExtractor {
                     budget.account_text(svg_markup.len())?;
                     let svg_bytes = svg_markup.into_bytes();
                     let (image_kind, kind_confidence) =
-                        crate::extraction::image_kind::classify(&svg_bytes, "svg", None, None, None, None, false);
+                        crate::extraction::image_kind::classify(crate::extraction::image_kind::ImageClassifyInput {
+                            bytes: &svg_bytes,
+                            format: "svg",
+                            width: None,
+                            height: None,
+                            colorspace: None,
+                            bits_per_component: None,
+                            is_mask: false,
+                        });
 
                     images.push(ExtractedImage {
                         data: Bytes::from(svg_bytes),
@@ -625,7 +783,6 @@ impl JupyterExtractor {
                         cluster_id: None,
                         caption: None,
                         qr_codes: None,
-                        data_base64: None,
                     });
                     content.push_str("[Image: image/svg+xml]\n");
                 }
@@ -703,7 +860,7 @@ impl JupyterExtractor {
         output: &Value,
         budget: &mut SecurityBudget,
     ) -> Result<()> {
-        let text = Self::extract_source(output.get("text").unwrap_or(&Value::Null));
+        let text = Self::terminal_text(&Self::extract_source(output.get("text").unwrap_or(&Value::Null)));
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             budget.account_text(trimmed.len())?;
@@ -801,7 +958,7 @@ impl JupyterExtractor {
         }
 
         let plain_value = data.get("text/plain")?;
-        let text = Self::extract_source(plain_value);
+        let text = Self::terminal_text(&Self::extract_source(plain_value));
         if text.is_empty() {
             None
         } else {
@@ -814,7 +971,7 @@ impl JupyterExtractor {
     fn collect_error_text(output: &Value, budget: &mut SecurityBudget) -> Result<String> {
         let ename = output.get("ename").and_then(|e| e.as_str()).unwrap_or("Unknown");
         let evalue = output.get("evalue").and_then(|e| e.as_str()).unwrap_or("");
-        let mut text = format!("Error ({}): {}", ename, evalue);
+        let mut text = format!("Error ({}): {}", ename, Self::terminal_text(evalue));
 
         if let Some(traceback) = output.get("traceback").and_then(|t| t.as_array()) {
             text.push('\n');
@@ -823,7 +980,7 @@ impl JupyterExtractor {
                 budget.step()?;
                 if let Some(line_str) = line.as_str() {
                     text.push('\n');
-                    text.push_str(line_str);
+                    text.push_str(&Self::terminal_text(line_str));
                 }
             }
         }
@@ -1021,7 +1178,7 @@ impl JupyterExtractor {
                 }
             }
         }
-        let text = Self::extract_source(data.get("text/plain")?);
+        let text = Self::terminal_text(&Self::extract_source(data.get("text/plain")?));
         (!text.is_empty()).then_some(text)
     }
 
@@ -1055,25 +1212,24 @@ impl JupyterExtractor {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let additional = metadata.into_iter().collect();
-        let mut images = if config.jupyter_cell_rendering.includes_outputs() {
-            output_images
-        } else {
-            Vec::new()
-        };
-        images.extend(attachment_images);
-        for (index, image) in images.iter_mut().enumerate() {
+        let mut document = Self::build_internal_document_with_budget(
+            &notebook,
+            config.jupyter_cell_rendering,
+            plain,
+            &output_images,
+            &attachment_images,
+            budget,
+        )?
+        .unwrap_or_else(|| InternalDocumentBuilder::new("jupyter").build());
+        for (index, image) in document.images.iter_mut().enumerate() {
             image.image_index = index as u32;
         }
-        let mut document =
-            Self::build_internal_document_with_budget(&notebook, config.jupyter_cell_rendering, plain, budget)?
-                .unwrap_or_else(|| InternalDocumentBuilder::new("jupyter").build());
         document.mime_type = mime_type.to_string();
         document.metadata = Metadata {
             language,
             additional,
             ..Default::default()
         };
-        document.images = images;
         document.processing_warnings.extend(warnings);
         Ok(document)
     }
@@ -1092,15 +1248,87 @@ impl JupyterExtractor {
         plain: bool,
     ) -> Option<InternalDocument> {
         let mut budget = SecurityBudget::from_limits(&crate::extractors::security::SecurityLimits::default());
-        Self::build_internal_document_with_budget(notebook, rendering, plain, &mut budget)
+        Self::build_internal_document_with_budget(notebook, rendering, plain, &[], &[], &mut budget)
             .ok()
             .flatten()
+    }
+
+    fn attachment_placeholder_text(document: &InternalDocument, filename: &str) -> Option<String> {
+        let destination = format!("attachment:{filename}");
+        let uri = document
+            .uris
+            .iter()
+            .find(|uri| uri.kind == crate::types::UriKind::Image && uri.url == destination)?;
+        Some(match uri.label.as_deref() {
+            Some(label) => format!("[Image: {label} ({destination})]"),
+            None => format!("[Image: {destination}]"),
+        })
+    }
+
+    fn attach_cell_images(cell_doc: &mut InternalDocument, attachment_images: &[ExtractedImage], page_number: u32) {
+        for image in attachment_images
+            .iter()
+            .filter(|image| image.page_number == Some(page_number))
+        {
+            let filename = image
+                .description
+                .as_deref()
+                .and_then(|description| description.split_once(" attachment: ").map(|(_, filename)| filename));
+            let placeholder_text = filename.and_then(|filename| Self::attachment_placeholder_text(cell_doc, filename));
+            let image_index = cell_doc.push_image(image.clone());
+            let placeholder = placeholder_text.and_then(|placeholder_text| {
+                cell_doc
+                    .elements
+                    .iter_mut()
+                    .find(|element| matches!(element.kind, ElementKind::Paragraph) && element.text == placeholder_text)
+            });
+            if let Some(element) = placeholder {
+                element.kind = ElementKind::Image { image_index };
+                element.text = image.description.clone().unwrap_or_default();
+            } else {
+                cell_doc.push_element(InternalElement::text(
+                    ElementKind::Image { image_index },
+                    image.description.clone().unwrap_or_default(),
+                    0,
+                ));
+            }
+        }
+    }
+
+    fn code_cell_attributes(cell: &Value, cell_language: Option<&str>) -> AHashMap<String, String> {
+        let mut attrs = AHashMap::new();
+        if let Some(language) = cell_language {
+            attrs.insert("language".to_string(), language.to_string());
+        }
+        if let Some(exec_count) = cell.get("execution_count") {
+            match exec_count {
+                Value::Number(n) => {
+                    attrs.insert("execution_count".to_string(), n.to_string());
+                }
+                Value::Null => {
+                    attrs.insert("execution_count".to_string(), "null".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(tags) = cell
+            .get("metadata")
+            .and_then(|m| m.get("tags"))
+            .and_then(|t| t.as_array())
+            && !tags.is_empty()
+        {
+            let tag_strs: Vec<&str> = tags.iter().filter_map(|v| v.as_str()).collect();
+            attrs.insert("tags".to_string(), tag_strs.join(","));
+        }
+        attrs
     }
 
     fn build_internal_document_with_budget(
         notebook: &Value,
         rendering: JupyterCellRendering,
         plain: bool,
+        output_images: &[ExtractedImage],
+        attachment_images: &[ExtractedImage],
         budget: &mut SecurityBudget,
     ) -> Result<Option<InternalDocument>> {
         let Some(cells) = notebook.get("cells").and_then(Value::as_array) else {
@@ -1122,7 +1350,7 @@ impl JupyterExtractor {
 
         let mut builder = InternalDocumentBuilder::new("jupyter");
 
-        for cell in cells {
+        for (cell_idx, cell) in cells.iter().enumerate() {
             budget.step()?;
             let cell_type = cell.get("cell_type").and_then(|t| t.as_str()).unwrap_or("unknown");
             let source_text = Self::extract_source(cell.get("source").unwrap_or(&Value::Null));
@@ -1154,8 +1382,10 @@ impl JupyterExtractor {
                     let events: Vec<pulldown_cmark::Event> =
                         pulldown_cmark::Parser::new_ext(trimmed, crate::extractors::markdown::markdown_options())
                             .collect();
-                    let cell_doc =
+                    let mut cell_doc =
                         crate::extractors::markdown::MarkdownExtractor::build_internal_document(&events, &None);
+                    let page_number = (cell_idx + 1) as u32;
+                    Self::attach_cell_images(&mut cell_doc, attachment_images, page_number);
                     builder.append_document(cell_doc);
                 }
                 "code" => {
@@ -1167,30 +1397,7 @@ impl JupyterExtractor {
                             .and_then(Value::as_str)
                             .or(kernel_lang);
                         let idx = builder.push_code(trimmed, cell_language, None, None);
-                        let mut attrs = AHashMap::new();
-                        if let Some(language) = cell_language {
-                            attrs.insert("language".to_string(), language.to_string());
-                        }
-                        if let Some(exec_count) = cell.get("execution_count") {
-                            match exec_count {
-                                Value::Number(n) => {
-                                    attrs.insert("execution_count".to_string(), n.to_string());
-                                }
-                                Value::Null => {
-                                    attrs.insert("execution_count".to_string(), "null".to_string());
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(tags) = cell
-                            .get("metadata")
-                            .and_then(|m| m.get("tags"))
-                            .and_then(|t| t.as_array())
-                            && !tags.is_empty()
-                        {
-                            let tag_strs: Vec<&str> = tags.iter().filter_map(|v| v.as_str()).collect();
-                            attrs.insert("tags".to_string(), tag_strs.join(","));
-                        }
+                        let attrs = Self::code_cell_attributes(cell, cell_language);
                         if !attrs.is_empty() {
                             builder.set_attributes(idx, attrs);
                         }
@@ -1203,6 +1410,18 @@ impl JupyterExtractor {
                             budget.step()?;
                             Self::push_output_element(&mut builder, output, plain, budget)?;
                         }
+                    }
+                    let page_number = (cell_idx + 1) as u32;
+                    for image in output_images
+                        .iter()
+                        .filter(|image| image.page_number == Some(page_number))
+                    {
+                        builder.push_image(
+                            image.description.as_deref(),
+                            image.clone(),
+                            image.page_number,
+                            image.bounding_box,
+                        );
                     }
                 }
                 _ => {
@@ -1222,14 +1441,14 @@ impl JupyterExtractor {
         let ename = output.get("ename").and_then(|e| e.as_str()).unwrap_or("Unknown");
         let evalue = output.get("evalue").and_then(|e| e.as_str()).unwrap_or("");
 
-        content.push_str(&format!("Error ({}): {}\n", ename, evalue));
+        content.push_str(&format!("Error ({}): {}\n", ename, Self::terminal_text(evalue)));
 
         if let Some(traceback) = output.get("traceback").and_then(|t| t.as_array()) {
             content.push_str("Traceback:\n");
             for line in traceback {
                 budget.step()?;
                 if let Some(line_str) = line.as_str() {
-                    content.push_str(line_str);
+                    content.push_str(&Self::terminal_text(line_str));
                     content.push('\n');
                 }
             }
@@ -1295,6 +1514,8 @@ impl InternalDocumentExtractor for JupyterExtractor {
     ) -> Result<InternalDocument> {
         let mut budget = SecurityBudget::from_config(config);
         budget.account_text(content.len())?;
+        // A UTF-8 byte order mark is not part of the JSON, and `serde_json` rejects it. ~keep
+        let content = content.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(content);
         let notebook = serde_json::from_slice(content)
             .map_err(|error| crate::XbergError::parsing(format!("Failed to parse JSON: {error}")))?;
         Self::render_notebook_json(notebook, mime_type, config, &mut budget)
@@ -1314,10 +1535,121 @@ mod tests {
     use super::*;
     use crate::extractors::security::SecurityLimits;
     use crate::plugins::InternalDocumentExtractor;
-    use crate::types::internal::ElementKind;
 
     fn test_budget() -> SecurityBudget {
         SecurityBudget::from_limits(&SecurityLimits::default())
+    }
+
+    #[tokio::test]
+    async fn should_create_image_elements_for_output_and_attachment_images() {
+        let image = base64::engine::general_purpose::STANDARD.encode([0x89, 0x50, 0x4e, 0x47]);
+        let inline_image = format!("![inline](data:image/png;base64,{image})\n\n");
+        let notebook = json!({
+            "cells": [
+                {
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": [inline_image, "![label](attachment:label.png)"],
+                    "attachments": {"label.png": {"image/png": image}}
+                },
+                {
+                    "cell_type": "code",
+                    "execution_count": 1,
+                    "metadata": {},
+                    "source": ["show()"],
+                    "outputs": [{
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": {"image/png": image}
+                    }]
+                }
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        });
+        let config = ExtractionConfig {
+            ocr: Some(crate::core::config::OcrConfig::default()),
+            ..Default::default()
+        };
+
+        let doc = JupyterExtractor::new()
+            .extract_content(
+                serde_json::to_vec(&notebook).unwrap().as_slice(),
+                "application/x-ipynb+json",
+                &config,
+            )
+            .await
+            .expect("notebook extraction must succeed");
+
+        let image_indices: Vec<u32> = doc
+            .elements
+            .iter()
+            .filter_map(|element| match element.kind {
+                ElementKind::Image { image_index } => Some(image_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(doc.images.len(), 3);
+        assert_eq!(image_indices, vec![0, 1, 2]);
+        assert!(image_indices.iter().all(|index| (*index as usize) < doc.images.len()));
+    }
+
+    #[tokio::test]
+    async fn should_match_attachment_destinations_exactly_when_filenames_share_a_prefix() {
+        let image = base64::engine::general_purpose::STANDARD.encode([0x89, 0x50, 0x4e, 0x47]);
+        let notebook = json!({
+            "cells": [{
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": [
+                    "[download](attachment:plot.png)\n\n",
+                    "![long](attachment:plot.png.backup)\n\n",
+                    "![colon](<attachment:plot: detail.png>)\n\n",
+                    "![short](attachment:plot.png)"
+                ],
+                "attachments": {
+                    "plot.png": {"image/png": image},
+                    "plot.png.backup": {"image/png": image},
+                    "plot: detail.png": {"image/png": image}
+                }
+            }],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        });
+        let config = ExtractionConfig {
+            ocr: Some(crate::core::config::OcrConfig::default()),
+            ..Default::default()
+        };
+
+        let doc = JupyterExtractor::new()
+            .extract_content(
+                serde_json::to_vec(&notebook).unwrap().as_slice(),
+                "application/x-ipynb+json",
+                &config,
+            )
+            .await
+            .expect("notebook extraction must succeed");
+
+        let image_indices: Vec<u32> = doc
+            .elements
+            .iter()
+            .filter_map(|element| match element.kind {
+                ElementKind::Image { image_index } => Some(image_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(image_indices, vec![1, 2, 0]);
+        assert_eq!(
+            doc.elements
+                .iter()
+                .filter(|element| {
+                    matches!(element.kind, ElementKind::Paragraph) && element.text.contains("attachment:")
+                })
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -1437,6 +1769,247 @@ mod tests {
         }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn terminal_text_drops_escape_sequences_and_applies_carriage_returns() {
+        // IPython traceback colours, a 256-colour run and an OSC 8 hyperlink
+        assert_eq!(
+            JupyterExtractor::terminal_text("\u{1b}[0;31mZeroDivisionError\u{1b}[0m: \u{1b}[38;5;241m1\u{1b}[39m"),
+            "ZeroDivisionError: 1"
+        );
+        assert_eq!(
+            JupyterExtractor::terminal_text("\u{1b}]8;;https://example.com\u{1b}\\docs\u{1b}]8;;\u{7} here"),
+            "docs here"
+        );
+        // A progress bar redrawn with `\r` keeps its last state; a shorter redraw keeps the rest
+        assert_eq!(
+            JupyterExtractor::terminal_text(" 33%|###  | 1/3\r100%|#####| 3/3\ndone\r\n"),
+            "100%|#####| 3/3\ndone\n"
+        );
+        assert_eq!(JupyterExtractor::terminal_text("abcdef\rXY"), "XYcdef");
+        // A wide character takes two columns, so `AB` overwrites only the first one
+        assert_eq!(JupyterExtractor::terminal_text("中文字\rAB"), "AB文字");
+        // Half of a wide character is replaced by a space
+        assert_eq!(JupyterExtractor::terminal_text("中文\rA"), "A 文");
+        assert_eq!(JupyterExtractor::terminal_text("ab\rA中"), "A中");
+        // A combining mark stays with its base and takes no column
+        assert_eq!(JupyterExtractor::terminal_text("e\u{301}x\rAB"), "AB");
+        assert_eq!(JupyterExtractor::terminal_text("e\u{301}x"), "e\u{301}x");
+        // An overwrite drops the marks of the character it replaces
+        assert_eq!(JupyterExtractor::terminal_text("e\u{301}\rA"), "A");
+        // An 8-bit CSI is dropped like `ESC [`
+        assert_eq!(JupyterExtractor::terminal_text("\u{9b}32mgreen\u{9b}0m"), "green");
+        // A lone ESC before ordinary text, and an unterminated sequence, drop nothing else
+        assert_eq!(JupyterExtractor::terminal_text("a\u{1b}\nb\u{1b}[1"), "a\nb");
+    }
+
+    #[test]
+    fn terminal_text_returns_text_without_control_characters_unchanged() {
+        // Narrow, wide and combining characters, tabs and other controls, with no `\r`, escape or 8-bit CSI
+        let text = "plain\ttext\n中文字 e\u{301}x \u{301}y\u{200b}z\u{85}\u{8}\n\n";
+        assert_eq!(JupyterExtractor::terminal_text(text), text);
+        assert_eq!(JupyterExtractor::terminal_text(""), "");
+        // Windows line endings: the `\r` before each newline is dropped, in a stream with no other control
+        assert_eq!(
+            JupyterExtractor::terminal_text("a\r\n中文\r\n\r\nb\r\n"),
+            "a\n中文\n\nb\n"
+        );
+    }
+
+    #[test]
+    fn terminal_text_applies_control_characters_only_to_the_lines_that_hold_them() {
+        // The first two lines are plain; the carriage return on the third line overwrites only that line
+        assert_eq!(
+            JupyterExtractor::terminal_text("one\n中文\nabc\rX\nlast"),
+            "one\n中文\nXbc\nlast"
+        );
+        // An escape sequence that runs over a newline still removes the text after it
+        assert_eq!(
+            JupyterExtractor::terminal_text("one\n\u{1b}]0;title\nstill title\u{7}two"),
+            "one\ntwo"
+        );
+        assert_eq!(
+            JupyterExtractor::terminal_text("one\n\u{9b}1\nm two\r\nthree"),
+            "one\n two\nthree"
+        );
+        // Plain lines with Windows line endings, then a progress bar
+        assert_eq!(
+            JupyterExtractor::terminal_text("a\r\nb\r\n 1%\r50%\r\nc"),
+            "a\nb\n50%\nc"
+        );
+    }
+
+    #[test]
+    fn terminal_text_keeps_a_character_without_a_width_in_its_own_column() {
+        // U+0085 has no width in the table: it takes one column, as the controls of ASCII do, so `XY`
+        // covers only the first two of the three columns
+        assert_eq!(JupyterExtractor::terminal_text("a\u{85}b\rXY"), "XYb");
+    }
+
+    #[test]
+    fn terminal_text_joins_a_mark_to_a_wide_character() {
+        // The mark goes with the wide character, not with the empty second column
+        assert_eq!(JupyterExtractor::terminal_text("中\u{301}x"), "中\u{301}x");
+        // An overwrite of the wide character takes its mark away
+        assert_eq!(JupyterExtractor::terminal_text("中\u{301}\rA"), "A ");
+    }
+
+    #[test]
+    fn terminal_text_gives_a_mark_at_the_start_of_a_line_its_own_column() {
+        // No base character: the mark is written, and it takes one column
+        assert_eq!(JupyterExtractor::terminal_text("\u{301}x"), "\u{301}x");
+        assert_eq!(JupyterExtractor::terminal_text("\u{301}x\rA"), "Ax");
+    }
+
+    #[test]
+    fn terminal_text_clears_the_marks_at_the_end_of_a_line() {
+        // The mark of the first line does not move to the same column of the next line
+        assert_eq!(JupyterExtractor::terminal_text("e\u{301}\nx"), "e\u{301}\nx");
+        assert_eq!(JupyterExtractor::terminal_text("ab\u{301}\rX"), "Xb\u{301}");
+        assert_eq!(JupyterExtractor::terminal_text("ab\u{301}\rX\ncd"), "Xb\u{301}\ncd");
+    }
+
+    #[test]
+    fn terminal_text_replaces_narrow_characters_under_a_wide_one() {
+        // The wide character covers the two columns of `ab`
+        assert_eq!(JupyterExtractor::terminal_text("ab\r中"), "中");
+        // The next character starts after both columns of the wide one
+        assert_eq!(JupyterExtractor::terminal_text("abc\r中d"), "中d");
+    }
+
+    #[test]
+    fn should_apply_wide_and_combining_overwrites_to_the_text_of_every_output_kind() {
+        let notebook_json = r#"{
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": ["run()"],
+                    "execution_count": 1,
+                    "outputs": [
+                        {"output_type": "stream", "name": "stdout", "text": ["中文\rA\n", "é\rF\n"]},
+                        {"output_type": "display_data", "data": {"text/plain": ["中文\rB"]}, "metadata": {}},
+                        {"output_type": "execute_result", "execution_count": 1, "data": {"text/plain": ["中文\rC"]}, "metadata": {}},
+                        {
+                            "output_type": "error",
+                            "ename": "ValueError",
+                            "evalue": "中文\rD",
+                            "traceback": ["中文\rE"]
+                        }
+                    ],
+                    "metadata": {}
+                }
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        }"#;
+        let notebook: Value = serde_json::from_str(notebook_json).unwrap();
+
+        let (content, _, _, _, _, _) = JupyterExtractor::extract_notebook(notebook_json.as_bytes(), false).unwrap();
+        let doc = JupyterExtractor::build_internal_document(&notebook, JupyterCellRendering::Both, false).unwrap();
+        let texts: Vec<&str> = doc.elements.iter().map(|e| e.text.as_str()).collect();
+
+        for text in [content.as_str(), &texts.join("\n")] {
+            for kept in ["A 文", "B 文", "C 文", "D 文", "E 文"] {
+                assert!(text.contains(kept), "{kept:?} missing from {text:?}");
+            }
+            // The base cleaner gives `A文`: the wide character has no space where the overwrite cut it
+            assert!(!text.contains("A文") && !text.contains("D文"), "got: {text:?}");
+            // An overwrite takes the mark of the replaced character with it
+            assert!(text.contains("F") && !text.contains('\u{301}'), "got: {text:?}");
+        }
+    }
+
+    #[test]
+    fn should_drop_ansi_escapes_from_the_plain_text_of_a_rich_output() {
+        // IJulia writes a `DataFrame`'s `text/plain` with bold headers and grey type rows
+        let notebook_json = r#"{
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": ["df"],
+                    "execution_count": 1,
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {"text/plain": ["\u001b[1m2×1 DataFrame\u001b[0m\n\u001b[1m Row \u001b[0m│\u001b[1m region \u001b[0m\n     │\u001b[90m String \u001b[0m"]},
+                            "metadata": {}
+                        },
+                        {
+                            "output_type": "display_data",
+                            "data": {"text/plain": ["Loading:  10%\rLoading:  50%\rLoading: 100%"]},
+                            "metadata": {}
+                        },
+                        {
+                            "output_type": "execute_result",
+                            "execution_count": 1,
+                            "data": {"text/plain": ["\u001b[32mok\u001b[39m"]},
+                            "metadata": {}
+                        }
+                    ],
+                    "metadata": {}
+                }
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        }"#;
+        let notebook: Value = serde_json::from_str(notebook_json).unwrap();
+
+        let (content, _, _, _, _, _) = JupyterExtractor::extract_notebook(notebook_json.as_bytes(), false).unwrap();
+        let doc = JupyterExtractor::build_internal_document(&notebook, JupyterCellRendering::Both, false).unwrap();
+        let texts: Vec<&str> = doc.elements.iter().map(|e| e.text.as_str()).collect();
+
+        for text in [content.as_str(), &texts.join("\n")] {
+            assert!(!text.contains('\u{1b}') && !text.contains("[1m"), "got: {text:?}");
+            assert!(
+                text.contains("2×1 DataFrame\n Row │ region \n     │ String"),
+                "got: {text:?}"
+            );
+            assert!(text.contains("ok"), "got: {text:?}");
+            // Like a stream, the text after a carriage return overwrites the line: a progress bar keeps its last state.
+            assert!(text.contains("Loading: 100%") && !text.contains("10%"), "got: {text:?}");
+        }
+    }
+
+    #[test]
+    fn should_render_stream_and_error_outputs_as_a_notebook_shows_them() {
+        let notebook_json = r#"{
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": ["run()"],
+                    "execution_count": 1,
+                    "outputs": [
+                        {"output_type": "stream", "name": "stderr", "text": [" 50%|##   | 1/2\r100%|#####| 2/2\n"]},
+                        {
+                            "output_type": "error",
+                            "ename": "ValueError",
+                            "evalue": "bad \u001b[1mvalue\u001b[0m",
+                            "traceback": ["\u001b[0;31mValueError\u001b[0m: bad value"]
+                        }
+                    ],
+                    "metadata": {}
+                }
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        }"#;
+        let notebook: Value = serde_json::from_str(notebook_json).unwrap();
+
+        let (content, _, _, _, _, _) = JupyterExtractor::extract_notebook(notebook_json.as_bytes(), false).unwrap();
+        let doc = JupyterExtractor::build_internal_document(&notebook, JupyterCellRendering::Both, false).unwrap();
+        let texts: Vec<&str> = doc.elements.iter().map(|e| e.text.as_str()).collect();
+
+        for text in [content.as_str(), &texts.join("\n")] {
+            assert!(!text.contains('\u{1b}') && !text.contains("[0;31m"), "got: {text:?}");
+            assert!(!text.contains("50%"), "got: {text:?}");
+            assert!(text.contains("100%|#####| 2/2"), "got: {text:?}");
+            assert!(text.contains("Error (ValueError): bad value"), "got: {text:?}");
+            assert!(text.contains("ValueError: bad value"), "got: {text:?}");
+        }
     }
 
     #[test]
@@ -1680,6 +2253,25 @@ mod tests {
             .expect("notebook preparation succeeds");
 
         assert_eq!(notebook["cells"][0]["source"], "Value: plain\n");
+    }
+
+    #[test]
+    fn should_drop_ansi_escapes_from_a_saved_eval_result() {
+        let mut notebook = json!({
+            "cells": [{
+                "cell_type": "markdown",
+                "source": "Value: {eval}`answer`",
+                "metadata": {"user_expressions": [{
+                    "expression": "answer",
+                    "result": {"status": "ok", "data": {"text/plain": "\u{1b}[32m42\u{1b}[39m"}}
+                }]}
+            }]
+        });
+
+        JupyterExtractor::prepare_notebook(&mut notebook, false, false, &mut test_budget())
+            .expect("notebook preparation succeeds");
+
+        assert_eq!(notebook["cells"][0]["source"], "Value: 42\n");
     }
 
     #[test]

@@ -5,10 +5,12 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
 
-use ahash::AHashMap;
 use liter_llm::client::ClientConfig;
 use liter_llm::{LlmInFlightLimitConfig, ManagedClient};
-use parking_lot::RwLock;
+#[cfg(not(target_arch = "wasm32"))]
+use lru::LruCache;
+#[cfg(not(target_arch = "wasm32"))]
+use parking_lot::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::config::CredentialProviderConfig;
@@ -27,14 +29,100 @@ fn to_liter_llm_bedrock(bedrock: &BedrockConfig) -> liter_llm::client::BedrockCo
     }
 }
 
-/// Translate xberg's [`LlmProviderConfig`] into liter-llm's own `client::LlmProviderConfig`.
+/// Translate xberg's [`LlmProviderConfig`] into liter-llm's own `client::LlmProviderConfig`,
+/// scoped to this provider's routing identity (see [`scoped_provider_name`]).
+///
+/// liter-llm's `into_client_builder` ignores this list today (see [`to_liter_llm_config`]),
+/// but when it starts applying `LlmConfig::providers` per client (xberg-io/liter-llm#518)
+/// the scoped entry carried here is the one that can route the rewritten model.
 fn to_liter_llm_provider(provider: &LlmProviderConfig) -> liter_llm::client::LlmProviderConfig {
+    let name = scoped_provider_name(provider);
     liter_llm::client::LlmProviderConfig {
-        name: provider.name.clone(),
         base_url: provider.base_url.clone(),
         auth_header: provider.auth_header.clone(),
-        model_prefixes: provider.model_prefixes.clone(),
+        model_prefixes: scoped_model_prefixes(&name),
+        name,
     }
+}
+
+/// The name a custom provider is registered under: its configured name plus a digest of
+/// the fields that decide where its requests go and how they are authenticated.
+///
+/// liter-llm's custom-provider registry is process-global and keyed by name, and
+/// `register_custom_provider` replaces a same-named entry. Two xberg configs that both
+/// define a provider called, say, `acme` must therefore never share one entry: a client
+/// built for one config could otherwise resolve the other config's endpoint (and send its
+/// own key there). Scoping the name to `(name, base_url, auth_header, model_prefixes)`
+/// makes every distinct routing identity its own entry; identical identities still share
+/// one entry, which is correct because they route and authenticate the same way — the API
+/// key is not part of this data, it stays on each client's `ClientConfig`, so two configs
+/// that differ only by key already send their own key to the same endpoint.
+///
+/// The digest covers no secret (`api_key` is deliberately absent), and the first 16 hex
+/// characters (64 bits) are enough to keep distinct identities apart.
+fn scoped_provider_name(provider: &LlmProviderConfig) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hash_field(&mut hasher, &provider.name);
+    hash_field(&mut hasher, &provider.base_url);
+    hash_field(&mut hasher, provider.auth_header.as_deref().unwrap_or(""));
+    hasher.update(&(provider.model_prefixes.len() as u64).to_le_bytes());
+    for prefix in &provider.model_prefixes {
+        hash_field(&mut hasher, prefix);
+    }
+    let digest = hasher.finalize();
+    format!("{}--xb{}", provider.name, &digest.to_hex().as_str()[..16])
+}
+
+/// Feed one string into `hasher` length-prefixed, so `("ab", "c")` and `("a", "bc")` hash
+/// differently.
+fn hash_field(hasher: &mut blake3::Hasher, value: &str) {
+    hasher.update(&(value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+/// The only model prefix a scoped registration needs: the request model is rewritten to
+/// start with `{scoped}/` (see [`request_model`]), so the original prefixes are matched
+/// before the rewrite and never reach the registry.
+fn scoped_model_prefixes(scoped_name: &str) -> Vec<String> {
+    vec![format!("{scoped_name}/")]
+}
+
+/// The model string a request built from `config` must carry.
+///
+/// liter-llm routes a request by its `model`, resolving custom providers from the
+/// process-global registry by model prefix. A config whose provider was registered under a
+/// [`scoped_provider_name`] must therefore send `{scoped}/{rest}`, where `rest` is what is
+/// left after removing a leading `{provider.name}/` exactly as liter-llm's default
+/// `strip_model_prefix` would. The provider then strips the scoped prefix, so the server
+/// receives the same model name it received before scoping existed.
+///
+/// The first provider in the config whose `model_prefixes` claims the model wins, matching
+/// liter-llm's registry order for one config. A model no provider claims is returned
+/// unchanged, as is every model on a config without `providers`.
+pub(crate) fn request_model(config: &LlmConfig) -> String {
+    request_model_for(&config.model, config)
+}
+
+/// [`request_model`] for a model string that did not come from [`LlmConfig::model`] — e.g. a
+/// `model_limits` key that names the same model.
+pub(crate) fn request_model_for(model: &str, config: &LlmConfig) -> String {
+    let Some(providers) = config.providers.as_ref() else {
+        return model.to_string();
+    };
+    let Some(provider) = providers.iter().find(|provider| {
+        provider
+            .model_prefixes
+            .iter()
+            .any(|prefix| model.starts_with(prefix.as_str()))
+    }) else {
+        return model.to_string();
+    };
+
+    let rest = model
+        .strip_prefix(provider.name.as_str())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(model);
+    format!("{}/{rest}", scoped_provider_name(provider))
 }
 
 /// Convert xberg's flat `auth_header` header-name-or-default into liter-llm's richer
@@ -68,30 +156,48 @@ fn to_auth_header_format(auth_header: Option<&str>) -> liter_llm::AuthHeaderForm
 /// error, so registration failures are surfaced as [`crate::XbergError::Validation`]
 /// rather than swallowed.
 ///
-/// # Idempotency and cross-config collisions
+/// # Per-config scoping (GH#3589)
 ///
 /// The registry is process-global and keyed by provider `name`:
 /// `register_custom_provider` replaces an existing entry with the same name rather than
-/// erroring. Calling this repeatedly with the *same* [`LlmConfig`] is therefore
-/// idempotent — it re-registers identical data every time a client is built from that
-/// config. Calling it with *different* [`LlmConfig`]s that both define a provider under
-/// the same `name` is **not** conflict-free: the most recently built client's
-/// registration wins for every model lookup process-wide, including requests already in
-/// flight on a client built from the other config. liter-llm exposes no read API to
-/// detect this collision before overwriting (`detect_custom_provider` is crate-private
-/// to liter-llm), so it cannot be caught here — use distinct provider names across every
-/// `LlmConfig` used within one process to avoid it.
+/// erroring, and routing walks that registry. Registering the configured name verbatim
+/// made two configs that both define `acme` share one entry, so a client built for one
+/// config could resolve the other config's endpoint — the last registration won, and the
+/// register-then-build pair is not atomic when two clients are built concurrently.
+///
+/// Each provider is therefore registered as [`scoped_provider_name`] (configured name plus
+/// a digest of its base URL, auth header and model prefixes), and every request carries
+/// [`request_model`]'s matching `{scoped}/` prefix. Distinct configs therefore never share
+/// an entry; re-registering the same config is still idempotent, and an identical provider
+/// in two configs shares one entry safely because it routes and authenticates identically
+/// (the API key lives on each client, not in the registry).
 fn register_configured_providers(config: &LlmConfig) -> crate::Result<()> {
     let Some(providers) = config.providers.as_ref() else {
         return Ok(());
     };
 
     for provider in providers {
+        // The scoped registration replaces the configured prefixes with one scoped prefix,
+        // so liter-llm's own "no empty prefix" validation no longer sees them. Reject the
+        // same misconfigurations here instead of silently accepting a provider that can
+        // never be selected (empty list) or that claims every model (empty prefix).
+        if provider.model_prefixes.is_empty() || provider.model_prefixes.iter().any(String::is_empty) {
+            return Err(crate::XbergError::Validation {
+                message: format!(
+                    "Invalid custom LLM provider '{}': model_prefixes must be a non-empty list of \
+                     non-empty prefixes",
+                    provider.name
+                ),
+                source: None,
+            });
+        }
+
+        let name = scoped_provider_name(provider);
         let custom = liter_llm::CustomProviderConfig {
-            name: provider.name.clone(),
             base_url: provider.base_url.clone(),
             auth_header: to_auth_header_format(provider.auth_header.as_deref()),
-            model_prefixes: provider.model_prefixes.clone(),
+            model_prefixes: scoped_model_prefixes(&name),
+            name,
         };
 
         liter_llm::register_custom_provider(custom).map_err(|e| {
@@ -171,7 +277,9 @@ pub(crate) fn to_stop_sequence(config: &LlmConfig) -> Option<liter_llm::StopSequ
 /// and then silently never reached a provider.
 ///
 /// Deliberately leaves `request.model` and `request.messages` untouched — those come from
-/// the call site's own prompt/schema/messages, not from `config`.
+/// the call site's own prompt/schema/messages, not from `config`. The model must still be
+/// set from [`request_model`], never from `config.model` directly, or a configured custom
+/// provider will not route to this config's scoped registration (GH#3589).
 ///
 /// Every request builder in the crate calls this: `llm::text_completion::complete_text`,
 /// `llm::structured` (both builders), `llm::vlm_ocr` and `text::ner::llm`. Keep it that
@@ -220,10 +328,20 @@ fn to_liter_llm_cache(cache: &LlmCacheConfig) -> liter_llm::client::LlmCacheConf
 }
 
 /// Translate xberg's [`LlmBudgetConfig`] into liter-llm's own `client::LlmBudgetConfig`.
-fn to_liter_llm_budget(budget: &LlmBudgetConfig) -> liter_llm::client::LlmBudgetConfig {
+///
+/// `model_limits` is keyed by the model string liter-llm sees on the request, so each key
+/// is translated through [`request_model_for`]: a limit configured for `acme/m` must still
+/// apply now that the request carries the scoped provider prefix (GH#3589). Keys no
+/// provider claims pass through unchanged.
+fn to_liter_llm_budget(budget: &LlmBudgetConfig, config: &LlmConfig) -> liter_llm::client::LlmBudgetConfig {
     liter_llm::client::LlmBudgetConfig {
         global_limit: budget.global_limit,
-        model_limits: budget.model_limits.clone(),
+        model_limits: budget.model_limits.as_ref().map(|limits| {
+            limits
+                .iter()
+                .map(|(model, limit)| (request_model_for(model, config), *limit))
+                .collect()
+        }),
         enforcement: budget.enforcement.clone(),
     }
 }
@@ -398,11 +516,11 @@ fn validate_cache_backend(cache: &LlmCacheConfig) -> crate::Result<()> {
 /// this field is silently inert unless the client is built through [`ManagedClient`] (see
 /// [`create_client`]).
 ///
-/// `providers` is copied below purely for a lossless DTO-to-DTO conversion (see the
-/// dedicated test); liter-llm's own `into_client_builder` never reads it back off the
-/// value returned here — [`build_client_config`] instead registers each entry directly
-/// from xberg's [`LlmConfig::providers`] via [`register_configured_providers`], which is
-/// the mapping that actually takes effect.
+/// `providers` is copied below in its scoped form (see [`scoped_provider_name`]) — liter-llm's
+/// own `into_client_builder` never reads it back off the value returned here today, but the
+/// scoped entry is what [`build_client_config`] also registers from xberg's
+/// [`LlmConfig::providers`] via [`register_configured_providers`]. Keeping both in sync means
+/// the DTO is already correct if liter-llm starts applying `providers` per client.
 fn to_liter_llm_config(config: &LlmConfig) -> liter_llm::client::LlmConfig {
     liter_llm::client::LlmConfig {
         model: config.model.clone(),
@@ -412,6 +530,12 @@ fn to_liter_llm_config(config: &LlmConfig) -> liter_llm::client::LlmConfig {
             .as_deref()
             .map(|url| url.trim_end_matches('/').to_string()),
         timeout_secs: config.timeout_secs,
+        // ~keep Use the upstream connect default without expanding the exhaustive public config.
+        connect_timeout_secs: None,
+        // ~keep `max_response_bytes` is applied separately on the client builder; the DTO stays unset.
+        max_response_bytes: None,
+        blocked_networks: None,
+        model_hint: None,
         max_retries: config.max_retries,
         temperature: config.temperature,
         max_tokens: config.max_tokens,
@@ -422,7 +546,10 @@ fn to_liter_llm_config(config: &LlmConfig) -> liter_llm::client::LlmConfig {
             .as_ref()
             .map(|providers| providers.iter().map(to_liter_llm_provider).collect()),
         cache: config.cache.as_deref().map(to_liter_llm_cache),
-        budget: config.budget.as_deref().map(to_liter_llm_budget),
+        budget: config
+            .budget
+            .as_deref()
+            .map(|budget| to_liter_llm_budget(budget, config)),
         rate_limit: config.rate_limit.as_deref().map(to_liter_llm_rate_limit),
         in_flight_limit: config.max_concurrency.map(|max| LlmInFlightLimitConfig {
             max_in_flight: Some(max),
@@ -447,18 +574,20 @@ fn to_liter_llm_config(config: &LlmConfig) -> liter_llm::client::LlmConfig {
 /// own [`liter_llm::client::LlmConfig::into_client_builder`] via
 /// [`to_liter_llm_config`], rather than re-implemented here, so this function
 /// cannot drift from liter-llm's own mapping as new fields are added upstream.
-/// `headers` is applied separately (see [`to_liter_llm_config`]). `providers` has no
-/// equivalent on [`ClientConfig`] at all; it is instead registered as a side effect
-/// via [`register_configured_providers`] — see that function's doc for the
-/// process-global registry semantics this implies.
+/// `headers` and `max_response_bytes` are applied separately (see
+/// [`to_liter_llm_config`]): neither has an equivalent on
+/// [`liter_llm::client::LlmConfig`], only on the builder returned by
+/// `into_client_builder()`. `providers` has no equivalent on [`ClientConfig`] at all;
+/// it is instead registered as a side effect via [`register_configured_providers`],
+/// under the per-config scoped names described there (GH#3589).
 ///
 /// Split out of [`create_client`] so the mapping is observable in tests without
 /// constructing a live HTTP client.
 ///
 /// [`LlmConfig::validate`] runs first, rejecting an out-of-range `top_p`,
-/// `presence_penalty`, or `frequency_penalty` before any provider registration or
-/// header validation below — the same "fail before doing anything else" position as
-/// the existing `validate_cache_backend` check.
+/// `presence_penalty`, `frequency_penalty`, or a zero `max_response_bytes` before any
+/// provider registration or header validation below — the same "fail before doing
+/// anything else" position as the existing `validate_cache_backend` check.
 fn build_client_config(config: &LlmConfig) -> crate::Result<ClientConfig> {
     config.validate()?;
     register_configured_providers(config)?;
@@ -466,7 +595,12 @@ fn build_client_config(config: &LlmConfig) -> crate::Result<ClientConfig> {
         validate_cache_backend(cache)?;
     }
 
-    let mut builder = to_liter_llm_config(config).into_client_builder();
+    let mut builder = to_liter_llm_config(config)
+        .into_client_builder()
+        .map_err(|e| crate::XbergError::Validation {
+            message: format!("Failed to build LLM client config: {e}"),
+            source: Some(Box::new(e)),
+        })?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         builder = apply_credential_provider(config, builder)?;
@@ -482,6 +616,22 @@ fn build_client_config(config: &LlmConfig) -> crate::Result<ClientConfig> {
                 }
             })?;
         }
+    }
+
+    // liter-llm's `max_response_bytes` builder method is native-only (`native-http`,
+    // non-wasm32) — see the doc comment on `LlmConfig::max_response_bytes`.
+    // `LlmConfig::validate` above already rejects `Some(0)`, so this only ever forwards
+    // a value liter-llm accepts, but the fallible builder call is still mapped for
+    // defense in depth.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(limit) = config.max_response_bytes {
+        builder = builder.max_response_bytes(limit).map_err(|e| {
+            let msg = format!("Invalid LLM max_response_bytes {limit}: {e}");
+            crate::XbergError::Validation {
+                message: msg,
+                source: Some(Box::new(e)),
+            }
+        })?;
     }
 
     Ok(builder.build())
@@ -501,6 +651,44 @@ fn apply_credential_provider(
     Ok(builder.credential_provider(provider))
 }
 
+/// The model string handed to liter-llm as the client's model hint.
+///
+/// It is [`request_model`], not the configured model: the hint is what liter-llm resolves
+/// the construction-time provider from, so it has to name the same scoped registration the
+/// requests carry (GH#3589). Otherwise a config whose provider name was replaced in the
+/// global registry by another config's registration would build a client pointed at that
+/// other endpoint.
+///
+/// One exception: a `base_url` whose hostname is not OpenAI's is a gateway (OpenRouter,
+/// Together, a proxy), whose routing needs the configured `org/model` id verbatim. liter-llm
+/// strips a hint provider's `provider/` prefix from the request whenever a `base_url` is set —
+/// its OpenAI provider does that even for a bare-model hint — so an `openai/` model on a
+/// gateway gets no hint at all. liter-llm then builds its generic OpenAI-compatible provider
+/// at the gateway, which strips nothing, and the request model stays untouched. On OpenAI's
+/// own endpoint the hint keeps the prefix and liter-llm sends the bare model name (#1339).
+/// No `base_url` keeps the prefix, which is what routes the provider.
+fn model_hint(config: &LlmConfig) -> Option<String> {
+    let model = request_model(config);
+    let gateway = config.base_url.as_deref().is_some_and(|url| !is_openai_endpoint(url));
+    if gateway && model.starts_with("openai/") {
+        return None;
+    }
+    Some(model)
+}
+
+/// Whether `url` addresses OpenAI's own API, judged by hostname alone.
+///
+/// A gateway can carry `openai.com` in its path
+/// (`https://gateway.example/providers/openai.com/v1`), so a substring test would mistake it
+/// for OpenAI's endpoint and strip the provider prefix the gateway needs. An unparseable URL
+/// is treated as a gateway, matching the previous fallback.
+fn is_openai_endpoint(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .is_some_and(|host| host == "openai.com" || host.ends_with(".openai.com"))
+}
+
 /// Build a fresh liter-llm [`ManagedClient`] from an already-resolved [`ClientConfig`].
 ///
 /// Shared by [`cached_managed_client`] (the cache-miss path behind [`create_client`]) and
@@ -509,9 +697,10 @@ fn apply_credential_provider(
 /// makes [`LlmConfig::max_concurrency`] (mapped to `in_flight_limit` in
 /// [`to_liter_llm_config`]) actually take effect: `DefaultClient` has no Tower stack at
 /// all, so the same config field would be silently inert built the other way — see
-/// GH#1465.
+/// GH#1465. The hint itself comes from [`model_hint`].
 fn build_managed_client(config: &LlmConfig, client_config: ClientConfig) -> crate::Result<ManagedClient> {
-    ManagedClient::new(client_config, Some(&config.model)).map_err(|e| {
+    let model = model_hint(config);
+    ManagedClient::new(client_config, model.as_deref()).map_err(|e| {
         let msg = format!("Failed to build LLM client for model '{}': {e}", config.model);
         crate::XbergError::Validation {
             message: msg,
@@ -549,24 +738,23 @@ fn build_managed_client(config: &LlmConfig, client_config: ClientConfig) -> crat
 ///
 /// A cache keyed on arbitrary caller-supplied config content has unbounded key
 /// cardinality in principle — e.g. a long-running server accepting a distinct per-request
-/// [`LlmConfig`] from untrusted callers. [`MAX_CACHED_LLM_CLIENTS`] caps the number of
-/// distinct clients held at once. Once full, a config that would need a new entry still
-/// gets a correctly-built, fully-functional client from [`cached_managed_client`] — it is
-/// simply not pooled, so that one call loses the cross-call sharing benefit instead of the
-/// process growing without bound. There is no eviction (no LRU) of existing entries: the
-/// cap is a ceiling on distinct configurations, not a size-managed cache, on the
-/// expectation that in-process usage exercises a small, mostly-static set of
-/// configurations (one per configured pipeline stage/feature), not one per request.
+/// [`LlmConfig`] from untrusted callers. [`MAX_CACHED_LLM_CLIENTS`] bounds the number of
+/// distinct clients held at once and the least recently used one leaves first, so the
+/// process cannot grow without bound and a new configuration is always pooled. A client
+/// evicted while requests are still in flight keeps serving them through its own `Arc`;
+/// a later call with that configuration builds a fresh client. Evicting rather than
+/// refusing to pool matters: a config that is never pooled never shares an in-flight
+/// semaphore, so the provider-concurrency limit would stop applying to it.
 ///
 /// Shape matches the engine pools already established in this crate for other expensive,
 /// process-wide resources — see `candle_ocr::trocr_backend::ENGINE_POOL`.
 #[cfg(not(target_arch = "wasm32"))]
-static LLM_CLIENT_POOL: LazyLock<RwLock<AHashMap<[u8; 32], Arc<ManagedClient>>>> =
-    LazyLock::new(|| RwLock::new(AHashMap::new()));
+static LLM_CLIENT_POOL: LazyLock<Mutex<LruCache<[u8; 32], Arc<ManagedClient>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(MAX_CACHED_LLM_CLIENTS)));
 
 /// Ceiling on distinct cached LLM client configurations — see [`LLM_CLIENT_POOL`].
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_CACHED_LLM_CLIENTS: usize = 256;
+const MAX_CACHED_LLM_CLIENTS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(256).unwrap();
 
 /// Compute the [`LLM_CLIENT_POOL`] cache key for `config`: a BLAKE3 digest of its
 /// JSON serialization. Never log or otherwise expose this value's input — see
@@ -591,29 +779,18 @@ fn config_digest(config: &LlmConfig) -> crate::Result<[u8; 32]> {
 fn cached_managed_client(config: &LlmConfig) -> crate::Result<Arc<ManagedClient>> {
     let digest = config_digest(config)?;
 
-    {
-        let pool = LLM_CLIENT_POOL.read();
-        if let Some(client) = pool.get(&digest) {
-            return Ok(Arc::clone(client));
-        }
+    if let Some(client) = LLM_CLIENT_POOL.lock().get(&digest) {
+        return Ok(Arc::clone(client));
     }
 
     let client_config = build_client_config(config)?;
     let client = Arc::new(build_managed_client(config, client_config)?);
 
-    let mut pool = LLM_CLIENT_POOL.write();
+    let mut pool = LLM_CLIENT_POOL.lock();
     if let Some(existing) = pool.get(&digest) {
         return Ok(Arc::clone(existing));
     }
-    if pool.len() < MAX_CACHED_LLM_CLIENTS {
-        pool.insert(digest, Arc::clone(&client));
-    } else {
-        tracing::debug!(
-            cached = pool.len(),
-            limit = MAX_CACHED_LLM_CLIENTS,
-            "LLM client cache at capacity; built an unpooled client for this call"
-        );
-    }
+    pool.put(digest, Arc::clone(&client));
     Ok(client)
 }
 
@@ -628,9 +805,10 @@ fn cached_managed_client(config: &LlmConfig) -> crate::Result<Arc<ManagedClient>
 ///
 /// For a `bedrock/`-prefixed model, liter-llm's own provider validation runs
 /// here and rejects the request up front — with a message naming the required
-/// AWS credentials and how to supply them — when neither explicit
-/// [`BedrockConfig`](crate::core::config::BedrockConfig) credentials nor
-/// `AWS_ACCESS_KEY_ID` in the environment are available. That upstream message
+/// AWS credentials and how to supply them — when none of an explicit
+/// [`BedrockConfig`](crate::core::config::BedrockConfig) credential pair, an
+/// `AWS_BEARER_TOKEN_BEDROCK` API key, or an `AWS_ACCESS_KEY_ID` /
+/// `AWS_SECRET_ACCESS_KEY` pair in the environment is available. That upstream message
 /// is wrapped with the model that failed to build, so the resulting error names
 /// the operation (building the LLM client), the input (the model string), and
 /// (via the wrapped source) a concrete suggestion.
@@ -683,1298 +861,4 @@ pub fn create_client_with_credential_provider(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::config::{BedrockConfig, CredentialProviderConfig, LlmConfig};
-
-    #[cfg(feature = "api")]
-    #[tokio::test]
-    async fn test_client_path_normalization_with_base_url() {
-        use axum::{Router, routing::post};
-        use liter_llm::LlmClient;
-        use tokio::sync::mpsc;
-
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-        let app = Router::new().fallback(post(
-            move |_method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
-                assert_eq!(uri.path(), "/v1/chat/completions");
-
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("none")
-                    .to_string();
-                let _ = tx.send(auth);
-
-                axum::response::Json(serde_json::json!({
-                    "id": "test",
-                    "object": "chat.completion",
-                    "created": 12345,
-                    "model": "test",
-                    "choices": [{
-                        "index": 0,
-                        "message": { "role": "assistant", "content": "{\"foo\": \"bar\"}" },
-                        "finish_reason": "stop"
-                    }]
-                }))
-            },
-        ));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let base_url = format!("http://{}/v1/", addr);
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-api-key".to_string()),
-            base_url: Some(base_url),
-            ..LlmConfig::default()
-        };
-
-        let client = create_client(&config).unwrap();
-
-        let request = liter_llm::ChatCompletionRequest {
-            model: config.model.clone(),
-            messages: vec![liter_llm::Message::User(liter_llm::UserMessage {
-                content: liter_llm::UserContent::Text("test".to_string()),
-                ..Default::default()
-            })],
-            ..Default::default()
-        };
-
-        let _ = client.chat(request).await.expect("Request failed");
-
-        let auth_header = tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("Timeout waiting for header")
-            .expect("No header received");
-
-        assert_eq!(auth_header, "Bearer test-api-key");
-    }
-
-    #[test]
-    fn test_create_client_sanitizes_base_url() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            base_url: Some("https://api.openai.com/v1/".to_string()),
-            ..LlmConfig::default()
-        };
-
-        let _ = create_client(&config).unwrap();
-    }
-
-    #[test]
-    fn test_create_client_applies_load_env_and_valid_headers() {
-        let mut headers = std::collections::HashMap::new();
-        headers.insert("X-Gateway-Key".to_string(), "secret123".to_string());
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            load_env: Some(true),
-            headers: Some(headers),
-            ..LlmConfig::default()
-        };
-
-        assert!(
-            create_client(&config).is_ok(),
-            "valid load_env + headers should build a client"
-        );
-    }
-
-    #[test]
-    fn test_create_client_rejects_invalid_header() {
-        let mut headers = std::collections::HashMap::new();
-        headers.insert("X-Bad\r\nInjected".to_string(), "value".to_string());
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            headers: Some(headers),
-            ..LlmConfig::default()
-        };
-
-        match create_client(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("Invalid LLM header"), "unexpected message: {message}");
-            }
-            Err(other) => panic!("expected a Validation error, got: {other}"),
-            Ok(_) => panic!("expected create_client to reject the invalid header"),
-        }
-    }
-
-    /// Regression test for GH#1465.
-    ///
-    /// A per-client in-flight-request limit is only a real *provider* concurrency bound if
-    /// every caller resolving to the same [`LlmConfig`] shares one client (and therefore
-    /// one semaphore). Before this fix, `create_client` built a fresh `DefaultClient` (no
-    /// Tower stack at all) on every call, so two calls with an identical config produced
-    /// two independent instances — this asserts they now produce the *same* instance.
-    #[test]
-    fn test_create_client_shares_one_instance_for_identical_config() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key-for-sharing-test".to_string()),
-            ..LlmConfig::default()
-        };
-
-        let first = create_client(&config).expect("build first client");
-        let second = create_client(&config).expect("build second client");
-
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "two create_client calls with an identical LlmConfig must return the same client \
-             instance so an in-flight-request limit is enforced globally, not per call"
-        );
-    }
-
-    /// Companion to [`test_create_client_shares_one_instance_for_identical_config`]: two
-    /// distinct configurations must never collide onto the same cached client — that would
-    /// leak one caller's client (and its credentials-derived provider auth) to a caller
-    /// with unrelated configuration.
-    #[test]
-    fn test_create_client_does_not_share_instance_across_different_configs() {
-        let config_a = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key-a-for-sharing-test".to_string()),
-            ..LlmConfig::default()
-        };
-        let config_b = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key-b-for-sharing-test".to_string()),
-            ..LlmConfig::default()
-        };
-
-        let client_a = create_client(&config_a).expect("build client for config a");
-        let client_b = create_client(&config_b).expect("build client for config b");
-
-        assert!(
-            !Arc::ptr_eq(&client_a, &client_b),
-            "create_client must not share a client instance across different LlmConfigs"
-        );
-    }
-
-    fn bedrock_model_config(bedrock: BedrockConfig) -> LlmConfig {
-        LlmConfig {
-            model: "bedrock/anthropic.claude-3-sonnet-20240229-v1:0".to_string(),
-            bedrock: Some(Box::new(bedrock)),
-            ..LlmConfig::default()
-        }
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// Region and cross-region prefix must reach the liter-llm client config —
-    /// before this they were unreachable because `LlmConfig` had no `bedrock` field.
-    #[test]
-    fn test_build_client_config_maps_bedrock_region_and_cross_region_prefix() {
-        let config = bedrock_model_config(BedrockConfig {
-            region: Some("eu-central-1".to_string()),
-            cross_region_prefix: Some("eu".to_string()),
-            ..BedrockConfig::default()
-        });
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert_eq!(client_config.bedrock_region.as_deref(), Some("eu-central-1"));
-        assert_eq!(client_config.bedrock_cross_region_prefix.as_deref(), Some("eu"));
-        assert_eq!(client_config.bedrock_access_key_id, None);
-        assert_eq!(client_config.bedrock_secret_access_key, None);
-        assert_eq!(client_config.bedrock_session_token, None);
-    }
-
-    /// Explicit static credentials must reach the client config verbatim.
-    #[test]
-    fn test_build_client_config_maps_bedrock_credentials() {
-        let config = bedrock_model_config(BedrockConfig {
-            region: Some("us-east-1".to_string()),
-            access_key_id: Some("AKIAEXAMPLE".to_string()),
-            secret_access_key: Some("example-secret".to_string()),
-            session_token: Some("example-token".to_string()),
-            ..BedrockConfig::default()
-        });
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert_eq!(client_config.bedrock_region.as_deref(), Some("us-east-1"));
-        assert_eq!(client_config.bedrock_access_key_id.as_deref(), Some("AKIAEXAMPLE"));
-        assert_eq!(
-            client_config.bedrock_secret_access_key.as_deref(),
-            Some("example-secret")
-        );
-        assert_eq!(client_config.bedrock_session_token.as_deref(), Some("example-token"));
-    }
-
-    /// Session token is optional: long-lived key pairs must map without one.
-    #[test]
-    fn test_build_client_config_maps_bedrock_credentials_without_session_token() {
-        let config = bedrock_model_config(BedrockConfig {
-            access_key_id: Some("AKIAEXAMPLE".to_string()),
-            secret_access_key: Some("example-secret".to_string()),
-            ..BedrockConfig::default()
-        });
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert_eq!(client_config.bedrock_access_key_id.as_deref(), Some("AKIAEXAMPLE"));
-        assert_eq!(
-            client_config.bedrock_secret_access_key.as_deref(),
-            Some("example-secret")
-        );
-        assert_eq!(client_config.bedrock_session_token, None);
-    }
-
-    /// With no `bedrock` block, every Bedrock slot must stay `None` so liter-llm
-    /// resolves region and credentials from the AWS environment / default chain.
-    #[test]
-    fn test_build_client_config_leaves_bedrock_unset_when_absent() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert_eq!(client_config.bedrock_region, None);
-        assert_eq!(client_config.bedrock_cross_region_prefix, None);
-        assert_eq!(client_config.bedrock_access_key_id, None);
-        assert_eq!(client_config.bedrock_secret_access_key, None);
-        assert_eq!(client_config.bedrock_session_token, None);
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// A `bedrock/`-prefixed model with no explicit `BedrockConfig` credentials
-    /// and no `AWS_ACCESS_KEY_ID` in the environment must fail fast at
-    /// `create_client` time with a clear, actionable error instead of a bare
-    /// "failed to build client" message or a confusing runtime request failure.
-    /// `#[serial]` because the test mutates the process-wide `AWS_ACCESS_KEY_ID`
-    /// environment variable, matching the save/restore convention used by the
-    /// other env-mutating tests in this crate (see
-    /// `core::server_config::tests::env_tests`).
-    ///
-    /// `#[allow(unsafe_code)]` is scoped to this one function rather than the module:
-    /// the crate sets `#![deny(unsafe_code)]` (lib.rs:36), and `std::env::set_var` /
-    /// `remove_var` are `unsafe` as of edition 2024. `core::server_config::tests::env_tests`
-    /// takes the same exemption, but as a file-level `#![allow]` — it can, because it is a
-    /// dedicated test file. These tests sit inline in a production module, so a
-    /// module-scoped allow would also cover `create_client` itself. ~keep
-    #[allow(unsafe_code)]
-    #[serial_test::serial]
-    #[test]
-    fn test_create_client_reports_clear_error_for_unconfigured_bedrock() {
-        let original = std::env::var("AWS_ACCESS_KEY_ID").ok();
-        // SAFETY: guarded by #[serial_test::serial] — no other test in this
-        // process observes AWS_ACCESS_KEY_ID concurrently while this one runs.
-        unsafe {
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-        }
-
-        let config = bedrock_model_config(BedrockConfig::default());
-        let result = create_client(&config);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(val) => std::env::set_var("AWS_ACCESS_KEY_ID", val),
-                None => std::env::remove_var("AWS_ACCESS_KEY_ID"),
-            }
-        }
-
-        match result {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(
-                    message.contains("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"),
-                    "error should name the model (the input) that failed to build: {message}"
-                );
-                assert!(
-                    message.contains("AWS credentials"),
-                    "error should name the root cause (missing AWS credentials): {message}"
-                );
-                assert!(
-                    message.contains("AWS_ACCESS_KEY_ID") && message.contains("AWS_SECRET_ACCESS_KEY"),
-                    "error should suggest how to fix it (set explicit config or the AWS env vars): {message}"
-                );
-            }
-            Err(other) => panic!("expected a Validation error, got: {other}"),
-            Ok(_) => panic!("expected create_client to reject an unconfigured bedrock model"),
-        }
-    }
-
-    /// Once Bedrock credentials actually reach liter-llm's own `ClientConfig`
-    /// (built by `build_client_config`), that type's `Debug` impl — not xberg's
-    /// `LlmConfig`/`BedrockConfig` impls — is the last line of defense against a
-    /// credential reaching a log via an accidental `tracing::debug!("{config:?}")`
-    /// or panic dump. This proves the credential survives the xberg -> liter-llm
-    /// boundary redacted, using real-looking (but fake) values.
-    #[test]
-    fn test_build_client_config_debug_never_leaks_bedrock_credentials() {
-        let config = bedrock_model_config(BedrockConfig {
-            region: Some("us-east-1".to_string()),
-            access_key_id: Some("AKIAEXAMPLEFAKE".to_string()),
-            secret_access_key: Some("example-fake-secret".to_string()),
-            session_token: Some("example-fake-token".to_string()),
-            ..BedrockConfig::default()
-        });
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let rendered = format!("{client_config:?}");
-
-        for secret in ["AKIAEXAMPLEFAKE", "example-fake-secret", "example-fake-token"] {
-            assert!(
-                !rendered.contains(secret),
-                "liter-llm ClientConfig Debug leaked {secret}: {rendered}"
-            );
-        }
-        assert!(
-            rendered.contains("us-east-1"),
-            "non-secret region should stay visible for diagnosability: {rendered}"
-        );
-    }
-
-    /// A misconfigured request (invalid header) on a model that also carries
-    /// live-looking Bedrock credentials must never leak those credentials into
-    /// the resulting error — the error's `Display` output is exactly the string
-    /// that reaches xberg's logs and callers, so this is the real "does a
-    /// credential reach a log" boundary (as opposed to the config-file
-    /// persistence `Serialize` impl, which legitimately carries a credential the
-    /// caller explicitly set, the same way `api_key` already does).
-    #[test]
-    fn test_create_client_error_never_leaks_bedrock_credentials() {
-        let mut headers = std::collections::HashMap::new();
-        headers.insert("X-Bad\r\nInjected".to_string(), "value".to_string());
-        let mut config = bedrock_model_config(BedrockConfig {
-            region: Some("us-east-1".to_string()),
-            access_key_id: Some("AKIAEXAMPLEFAKE".to_string()),
-            secret_access_key: Some("example-fake-secret".to_string()),
-            session_token: Some("example-fake-token".to_string()),
-            ..BedrockConfig::default()
-        });
-        config.headers = Some(headers);
-
-        // Not `expect_err`: that needs `T: Debug` and liter-llm's `ManagedClient` (returned
-        // wrapped in `Arc` by `create_client`) does not implement it, so the success arm has
-        // to be discarded by hand.
-        let Err(err) = create_client(&config) else {
-            panic!("invalid header must reject the request");
-        };
-        let rendered = format!("{err}");
-
-        for secret in ["AKIAEXAMPLEFAKE", "example-fake-secret", "example-fake-token"] {
-            assert!(
-                !rendered.contains(secret),
-                "create_client error leaked {secret}: {rendered}"
-            );
-        }
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// The response cache configuration must reach liter-llm's `ClientConfig`
-    /// unchanged, via the delegated `into_client_builder` mapping.
-    #[test]
-    fn test_build_client_config_maps_cache_settings() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            cache: Some(Box::new(LlmCacheConfig {
-                max_entries: Some(128),
-                ttl_seconds: Some(90),
-                backend: Some("memory".to_string()),
-                backend_config: None,
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let cache = client_config.cache_config.expect("cache_config present");
-
-        assert_eq!(cache.max_entries, 128);
-        assert_eq!(cache.ttl, std::time::Duration::from_secs(90));
-        assert!(matches!(cache.backend, liter_llm::tower::CacheBackend::Memory));
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// Without the `opendal-cache` liter-llm feature, a non-memory cache backend name must be
-    /// rejected up front instead of silently degrading to the in-memory backend inside
-    /// liter-llm's own `into_client_builder` — a user who configured `backend = "s3"` and got
-    /// silent in-memory caching would have no way to notice.
-    #[test]
-    fn test_build_client_config_rejects_unsupported_cache_backend_without_opendal_cache() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            cache: Some(Box::new(LlmCacheConfig {
-                backend: Some("s3".to_string()),
-                ..LlmCacheConfig::default()
-            })),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("Unsupported LLM cache backend 's3'"), "{message}");
-                assert!(message.contains("opendal-cache"), "{message}");
-            }
-            Err(other) => panic!("expected a Validation error, got: {other}"),
-            Ok(_) => panic!("expected build_client_config to reject the unsupported cache backend"),
-        }
-    }
-
-    /// A `cache.backend` of exactly `"memory"` must still build successfully — the only
-    /// backend name xberg accepts without the `opendal-cache` liter-llm feature.
-    #[test]
-    fn test_build_client_config_accepts_explicit_memory_cache_backend() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            cache: Some(Box::new(LlmCacheConfig {
-                backend: Some("memory".to_string()),
-                ..LlmCacheConfig::default()
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let cache = client_config.cache_config.expect("cache_config present");
-        assert!(matches!(cache.backend, liter_llm::tower::CacheBackend::Memory));
-    }
-
-    /// An absent `cache.backend` must still build successfully, defaulting to the in-memory
-    /// backend exactly as liter-llm's own `into_client_builder` does.
-    #[test]
-    fn test_build_client_config_accepts_unset_cache_backend() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            cache: Some(Box::new(LlmCacheConfig::default())),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let cache = client_config.cache_config.expect("cache_config present");
-        assert!(matches!(cache.backend, liter_llm::tower::CacheBackend::Memory));
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// Budget limits, per-model limits, and enforcement mode must all reach
-    /// liter-llm's `ClientConfig`.
-    #[test]
-    fn test_build_client_config_maps_budget_settings() {
-        let mut model_limits = std::collections::HashMap::new();
-        model_limits.insert("openai/gpt-4o".to_string(), 25.0);
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            budget: Some(Box::new(LlmBudgetConfig {
-                global_limit: Some(100.0),
-                model_limits: Some(model_limits),
-                enforcement: Some("soft".to_string()),
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let budget = client_config.budget_config.expect("budget_config present");
-
-        assert_eq!(budget.global_limit, Some(100.0));
-        assert_eq!(budget.model_limits.get("openai/gpt-4o"), Some(&25.0));
-        assert_eq!(budget.enforcement, liter_llm::tower::Enforcement::Soft);
-    }
-
-    /// An unrecognized enforcement string must fall back to liter-llm's own
-    /// default (`Hard`), matching `into_client_builder`'s `_ => Enforcement::Hard`.
-    #[test]
-    fn test_build_client_config_defaults_unknown_enforcement_to_hard() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            budget: Some(Box::new(LlmBudgetConfig {
-                global_limit: Some(10.0),
-                enforcement: Some("not-a-real-mode".to_string()),
-                ..LlmBudgetConfig::default()
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let budget = client_config.budget_config.expect("budget_config present");
-
-        assert_eq!(budget.enforcement, liter_llm::tower::Enforcement::Hard);
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// Rate limit RPM/TPM/window must reach liter-llm's `ClientConfig`.
-    #[test]
-    fn test_build_client_config_maps_rate_limit_settings() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            rate_limit: Some(Box::new(LlmRateLimitConfig {
-                rpm: Some(60),
-                tpm: Some(100_000),
-                window_seconds: Some(30),
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let rate_limit = client_config.rate_limit_config.expect("rate_limit_config present");
-
-        assert_eq!(rate_limit.rpm, Some(60));
-        assert_eq!(rate_limit.tpm, Some(100_000));
-        assert_eq!(rate_limit.window, std::time::Duration::from_secs(30));
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// `cost_tracking` and `tracing` flags must reach liter-llm's `ClientConfig`.
-    #[test]
-    fn test_build_client_config_maps_cost_tracking_and_tracing_flags() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            cost_tracking: Some(true),
-            tracing: Some(true),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert!(client_config.enable_cost_tracking);
-        assert!(client_config.enable_tracing);
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// `cooldown_secs` and `health_check_secs` must reach liter-llm's
-    /// `ClientConfig` as `Duration`s.
-    #[test]
-    fn test_build_client_config_maps_cooldown_and_health_check_intervals() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            cooldown_secs: Some(15),
-            health_check_secs: Some(45),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert_eq!(
-            client_config.cooldown_duration,
-            Some(std::time::Duration::from_secs(15))
-        );
-        assert_eq!(
-            client_config.health_check_interval,
-            Some(std::time::Duration::from_secs(45))
-        );
-    }
-
-    /// With none of the new liter-llm passthrough fields set, every corresponding
-    /// `ClientConfig` slot must stay at liter-llm's own default/unset state.
-    #[test]
-    fn test_build_client_config_leaves_new_passthrough_fields_unset_when_absent() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-
-        assert!(client_config.cache_config.is_none());
-        assert!(client_config.budget_config.is_none());
-        assert!(client_config.rate_limit_config.is_none());
-        assert!(client_config.cooldown_duration.is_none());
-        assert!(client_config.health_check_interval.is_none());
-        assert!(!client_config.enable_cost_tracking);
-        assert!(!client_config.enable_tracing);
-    }
-
-    /// Header validation must still run even when the request also carries the
-    /// new tower-backed passthrough fields — `to_liter_llm_config` deliberately
-    /// leaves `headers` unset on the DTO handed to `into_client_builder`, so this
-    /// validation (not liter-llm's own silent-drop-on-parse-failure behavior) is
-    /// what actually runs.
-    #[test]
-    fn test_build_client_config_still_validates_headers_with_tower_fields_set() {
-        let mut headers = std::collections::HashMap::new();
-        headers.insert("X-Bad\r\nInjected".to_string(), "value".to_string());
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            headers: Some(headers),
-            cost_tracking: Some(true),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("Invalid LLM header"), "unexpected message: {message}");
-            }
-            Err(other) => panic!("expected a Validation error, got: {other}"),
-            Ok(_) => panic!("expected build_client_config to reject the invalid header"),
-        }
-    }
-
-    /// Regression test for GH#1465.
-    ///
-    /// `LlmConfig::max_concurrency` must map onto liter-llm's `in_flight_limit` — the field
-    /// `into_client_builder` wires onto a Tower in-flight-request-limit layer when the
-    /// client is built through `ManagedClient` (see `build_managed_client`'s docs). `None`
-    /// must stay `None` (unlimited), never default to an artificial limit.
-    #[test]
-    fn test_to_liter_llm_config_maps_max_concurrency_to_in_flight_limit() {
-        let with_limit = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            max_concurrency: Some(4),
-            ..LlmConfig::default()
-        };
-        assert_eq!(
-            to_liter_llm_config(&with_limit).in_flight_limit,
-            Some(LlmInFlightLimitConfig { max_in_flight: Some(4) })
-        );
-
-        let without_limit = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            max_concurrency: None,
-            ..LlmConfig::default()
-        };
-        assert_eq!(to_liter_llm_config(&without_limit).in_flight_limit, None);
-    }
-
-    /// `providers` has no equivalent field on liter-llm's `ClientConfig` at all —
-    /// liter-llm's own `into_client_builder` does not map it either. This test proves
-    /// the DTO-to-DTO conversion in `to_liter_llm_config` is lossless for `providers`
-    /// on its own terms; it is *not* proof that a configured provider takes effect —
-    /// see `test_build_client_config_registers_configured_providers_in_the_liter_llm_registry`
-    /// below for that, which exercises the actual runtime registration in
-    /// `register_configured_providers`/`build_client_config`.
-    #[test]
-    fn test_to_liter_llm_config_forwards_providers_into_the_dto_boundary() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            providers: Some(vec![LlmProviderConfig {
-                name: "my-provider".to_string(),
-                base_url: "https://my-llm.example.com/v1".to_string(),
-                auth_header: Some("X-Api-Key".to_string()),
-                model_prefixes: vec!["my-provider/".to_string()],
-            }]),
-            ..LlmConfig::default()
-        };
-
-        let upstream = to_liter_llm_config(&config);
-        let providers = upstream.providers.expect("providers present");
-
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].name, "my-provider");
-        assert_eq!(providers[0].base_url, "https://my-llm.example.com/v1");
-        assert_eq!(providers[0].auth_header.as_deref(), Some("X-Api-Key"));
-        assert_eq!(providers[0].model_prefixes, vec!["my-provider/".to_string()]);
-    }
-
-    /// `to_auth_header_format` must map `None` and the literal `"Authorization"` header
-    /// name (case-insensitively) onto liter-llm's `Bearer` scheme — xberg's documented
-    /// default.
-    #[test]
-    fn test_to_auth_header_format_maps_none_and_authorization_to_bearer() {
-        assert!(matches!(
-            to_auth_header_format(None),
-            liter_llm::AuthHeaderFormat::Bearer
-        ));
-        assert!(matches!(
-            to_auth_header_format(Some("Authorization")),
-            liter_llm::AuthHeaderFormat::Bearer
-        ));
-        assert!(matches!(
-            to_auth_header_format(Some("authorization")),
-            liter_llm::AuthHeaderFormat::Bearer
-        ));
-    }
-
-    /// Any other configured header name must map onto liter-llm's `ApiKey` variant,
-    /// carrying the exact header name through unchanged.
-    #[test]
-    fn test_to_auth_header_format_maps_custom_header_name_to_api_key() {
-        match to_auth_header_format(Some("X-Api-Key")) {
-            liter_llm::AuthHeaderFormat::ApiKey(name) => assert_eq!(name, "X-Api-Key"),
-            other => panic!("expected ApiKey variant, got {other:?}"),
-        }
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// A configured `providers` entry must actually reach liter-llm's process-global
-    /// custom-provider registry, not merely round-trip through the `to_liter_llm_config`
-    /// DTO conversion (that is all `test_to_liter_llm_config_forwards_providers_into_the_dto_boundary`
-    /// proves). `register_custom_provider`/`unregister_custom_provider` are the only
-    /// public read/write surface liter-llm exposes on that registry —
-    /// `unregister_custom_provider` returning `true` is used here as the observable
-    /// proof of a prior successful registration, since there is no public getter.
-    #[test]
-    fn test_build_client_config_registers_configured_providers_in_the_liter_llm_registry() {
-        let provider_name = "xberg-test-provider-registers-in-registry";
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            providers: Some(vec![LlmProviderConfig {
-                name: provider_name.to_string(),
-                base_url: "https://my-llm.example.com/v1".to_string(),
-                auth_header: Some("X-Api-Key".to_string()),
-                model_prefixes: vec!["xberg-test-provider-registers/".to_string()],
-            }]),
-            ..LlmConfig::default()
-        };
-
-        build_client_config(&config).expect("build client config");
-
-        let removed = liter_llm::unregister_custom_provider(provider_name).expect("unregister should succeed");
-        assert!(removed, "expected provider '{provider_name}' to have been registered");
-
-        let removed_again = liter_llm::unregister_custom_provider(provider_name).expect("unregister should succeed");
-        assert!(
-            !removed_again,
-            "provider should already be gone after the first unregister"
-        );
-    }
-
-    /// Building a client twice from the same config (e.g. two extraction calls
-    /// reusing one `LlmConfig`) must not fail merely because the provider was already
-    /// registered — `register_custom_provider` replaces same-named entries rather than
-    /// erroring, so repeated registration of identical data is idempotent.
-    #[test]
-    fn test_build_client_config_provider_registration_is_idempotent_for_same_config() {
-        let provider_name = "xberg-test-provider-idempotent";
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            providers: Some(vec![LlmProviderConfig {
-                name: provider_name.to_string(),
-                base_url: "https://my-llm.example.com/v1".to_string(),
-                auth_header: None,
-                model_prefixes: vec!["xberg-test-provider-idempotent/".to_string()],
-            }]),
-            ..LlmConfig::default()
-        };
-
-        build_client_config(&config).expect("first registration should succeed");
-        build_client_config(&config).expect("second registration with identical config should succeed");
-
-        let removed = liter_llm::unregister_custom_provider(provider_name).expect("unregister should succeed");
-        assert!(removed);
-    }
-
-    /// An invalid provider entry (liter-llm rejects an empty `model_prefixes` list —
-    /// it would match every model) must surface as a named `XbergError::Validation`,
-    /// not be swallowed.
-    #[test]
-    fn test_build_client_config_rejects_invalid_provider_registration() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            providers: Some(vec![LlmProviderConfig {
-                name: "xberg-test-provider-invalid".to_string(),
-                base_url: "https://my-llm.example.com/v1".to_string(),
-                auth_header: None,
-                model_prefixes: vec![],
-            }]),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(
-                    message.contains("xberg-test-provider-invalid"),
-                    "error should name the provider: {message}"
-                );
-            }
-            Err(other) => panic!("expected a Validation error, got: {other}"),
-            Ok(_) => panic!("expected build_client_config to reject the invalid provider config"),
-        }
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// `reasoning_effort` must parse into the exact matching `liter_llm::ReasoningEffort`
-    /// variant, case-insensitively, so it can be assigned onto
-    /// `ChatCompletionRequest::reasoning_effort` at each request-building call site.
-    #[test]
-    fn test_parse_reasoning_effort_maps_known_values_case_insensitively() {
-        let cases = [
-            ("low", liter_llm::ReasoningEffort::Low),
-            ("MEDIUM", liter_llm::ReasoningEffort::Medium),
-            ("High", liter_llm::ReasoningEffort::High),
-            ("minimal", liter_llm::ReasoningEffort::Minimal),
-            ("max", liter_llm::ReasoningEffort::Max),
-        ];
-        for (input, expected) in cases {
-            let config = LlmConfig {
-                model: "openai/gpt-4o".to_string(),
-                reasoning_effort: Some(input.to_string()),
-                ..LlmConfig::default()
-            };
-            assert_eq!(
-                parse_reasoning_effort(&config).expect("known value should parse"),
-                Some(expected),
-                "input {input:?} mapped incorrectly"
-            );
-        }
-    }
-
-    /// An absent `reasoning_effort` must parse to `None` rather than defaulting to a
-    /// specific effort level — silence in config should stay silence on the request.
-    #[test]
-    fn test_parse_reasoning_effort_returns_none_when_unset() {
-        let config = LlmConfig::default();
-        assert_eq!(parse_reasoning_effort(&config).expect("no value should parse"), None);
-    }
-
-    /// An unrecognized `reasoning_effort` string must be a named `XbergError::Validation`,
-    /// not a silent drop of the misconfigured value.
-    #[test]
-    fn test_parse_reasoning_effort_rejects_unrecognized_value() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            reasoning_effort: Some("maximum".to_string()),
-            ..LlmConfig::default()
-        };
-
-        match parse_reasoning_effort(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(
-                    message.contains("maximum"),
-                    "error should name the bad value: {message}"
-                );
-            }
-            other => panic!("expected a Validation error, got: {other:?}"),
-        }
-    }
-
-    /// `to_stop_sequence` must map an absent `stop` to `None`.
-    #[test]
-    fn test_to_stop_sequence_returns_none_when_unset() {
-        let config = LlmConfig::default();
-        assert!(to_stop_sequence(&config).is_none());
-    }
-
-    /// `to_stop_sequence` must map a single-element list onto liter-llm's
-    /// `StopSequence::Multiple` — never `StopSequence::Single` — so xberg's `LlmConfig::stop`
-    /// has one FFI-friendly shape regardless of how many sequences are configured.
-    #[test]
-    fn test_to_stop_sequence_maps_single_entry_to_multiple_variant() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            stop: Some(vec!["\n\n".to_string()]),
-            ..LlmConfig::default()
-        };
-
-        match to_stop_sequence(&config) {
-            Some(liter_llm::StopSequence::Multiple(sequences)) => {
-                assert_eq!(sequences, vec!["\n\n".to_string()]);
-            }
-            other => panic!("expected StopSequence::Multiple, got {other:?}"),
-        }
-    }
-
-    /// `to_stop_sequence` must map every configured stop sequence, in order.
-    #[test]
-    fn test_to_stop_sequence_maps_multiple_entries_in_order() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            stop: Some(vec!["\n\n".to_string(), "[END]".to_string()]),
-            ..LlmConfig::default()
-        };
-
-        match to_stop_sequence(&config) {
-            Some(liter_llm::StopSequence::Multiple(sequences)) => {
-                assert_eq!(sequences, vec!["\n\n".to_string(), "[END]".to_string()]);
-            }
-            other => panic!("expected StopSequence::Multiple, got {other:?}"),
-        }
-    }
-
-    /// `build_client_config` must reject an out-of-range `top_p` before doing any other
-    /// work (provider registration, header validation), via `LlmConfig::validate`.
-    #[test]
-    fn test_build_client_config_rejects_invalid_top_p() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            top_p: Some(1.5),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("top_p"), "{message}");
-            }
-            other => panic!("expected a Validation error, got {other:?}"),
-        }
-    }
-
-    /// `build_client_config` must reject an out-of-range `presence_penalty`.
-    #[test]
-    fn test_build_client_config_rejects_invalid_presence_penalty() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            presence_penalty: Some(-3.0),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("presence_penalty"), "{message}");
-            }
-            other => panic!("expected a Validation error, got {other:?}"),
-        }
-    }
-
-    /// `build_client_config` must reject an out-of-range `frequency_penalty`.
-    #[test]
-    fn test_build_client_config_rejects_invalid_frequency_penalty() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            frequency_penalty: Some(3.0),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("frequency_penalty"), "{message}");
-            }
-            other => panic!("expected a Validation error, got {other:?}"),
-        }
-    }
-
-    /// Valid `top_p`, `stop`, `seed`, `presence_penalty`, and `frequency_penalty` values
-    /// must not prevent `build_client_config` from succeeding.
-    #[test]
-    fn test_build_client_config_accepts_valid_sampling_fields() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            top_p: Some(0.9),
-            stop: Some(vec!["\n\n".to_string()]),
-            seed: Some(42),
-            presence_penalty: Some(0.5),
-            frequency_penalty: Some(-0.5),
-            ..LlmConfig::default()
-        };
-
-        assert!(build_client_config(&config).is_ok());
-    }
-
-    /// Regression test for https://github.com/xberg-io/xberg/issues/1381
-    ///
-    /// A `VertexAdc` credential provider needs no I/O to construct (unlike `AzureAd`, which
-    /// would perform a live OAuth exchange the first time it resolves, and `VertexOauth2`,
-    /// which reads a key file) — it must build a client and attach a provider without error.
-    /// liter-llm's own `ClientConfig::Debug` prints only `"[configured]"` for a set
-    /// `credential_provider`, so that string is the exact, structural proof a provider reached
-    /// the client config, not merely a truthiness check.
-    #[test]
-    fn test_build_client_config_attaches_vertex_adc_credential_provider() {
-        let config = LlmConfig {
-            model: "vertex_ai/gemini-1.5-pro".to_string(),
-            credential_provider: Some(Box::new(CredentialProviderConfig::VertexAdc { scope: None })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        assert!(client_config.credential_provider.is_some());
-        let rendered = format!("{client_config:?}");
-        assert!(
-            rendered.contains(r#"credential_provider: Some("[configured]")"#),
-            "{rendered}"
-        );
-    }
-
-    /// An `AzureAd` credential provider must reach the client config, and liter-llm's own
-    /// `ClientConfig::Debug` must never leak the `client_secret` xberg handed it.
-    #[test]
-    fn test_build_client_config_attaches_azure_ad_credential_provider_without_leaking_secret() {
-        let config = LlmConfig {
-            model: "azure/gpt-4o".to_string(),
-            credential_provider: Some(Box::new(CredentialProviderConfig::AzureAd {
-                tenant_id: "tenant-123".to_string(),
-                client_id: "client-456".to_string(),
-                client_secret: "super-secret-azure-value".to_string(),
-                scope: None,
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        let rendered = format!("{client_config:?}");
-        assert!(
-            !rendered.contains("super-secret-azure-value"),
-            "liter-llm ClientConfig Debug leaked the Azure client secret: {rendered}"
-        );
-        assert!(
-            rendered.contains(r#"credential_provider: Some("[configured]")"#),
-            "{rendered}"
-        );
-    }
-
-    /// A `VertexOauth2` credential provider reads its service-account key file at build time —
-    /// an invalid file must surface as a named `XbergError::Validation` naming the file, not a
-    /// panic or an opaque downstream error.
-    #[test]
-    fn test_build_client_config_rejects_missing_vertex_oauth2_key_file() {
-        let config = LlmConfig {
-            model: "vertex_ai/gemini-1.5-pro".to_string(),
-            credential_provider: Some(Box::new(CredentialProviderConfig::VertexOauth2 {
-                service_account_key_file: "/nonexistent/xberg-test-vertex-key.json".to_string(),
-                scope: None,
-            })),
-            ..LlmConfig::default()
-        };
-
-        match build_client_config(&config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(
-                    message.contains("/nonexistent/xberg-test-vertex-key.json"),
-                    "error should name the file: {message}"
-                );
-                assert!(
-                    message.contains("Vertex OAuth2"),
-                    "error should name the auth mode: {message}"
-                );
-            }
-            other => panic!("expected a Validation error, got: {other:?}"),
-        }
-    }
-
-    /// A valid service-account JSON key file must build a `VertexOauth2` credential provider
-    /// successfully. Uses a per-process-unique temp file path so parallel test runs never
-    /// collide (test-independence).
-    #[test]
-    fn test_build_client_config_attaches_vertex_oauth2_credential_provider_from_key_file() {
-        let path = std::env::temp_dir().join(format!(
-            "xberg-test-vertex-oauth2-key-{}-{:?}.json",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        // Assembled rather than written as a literal: a PEM header in source trips the
-        // detect-private-key commit hook, and suppressing that hook to admit a fixture is
-        // exactly the exemption that later lets a real key through.
-        let pem_label = "PRIVATE KEY";
-        let fixture_json = serde_json::json!({
-            "client_email": "xberg-test@example.iam.gserviceaccount.com",
-            "private_key": format!("-----BEGIN {pem_label}-----\nZmFrZS1rZXktbWF0ZXJpYWw=\n-----END {pem_label}-----\n"),
-        });
-        std::fs::write(&path, fixture_json.to_string()).expect("write fixture key file");
-
-        let config = LlmConfig {
-            model: "vertex_ai/gemini-1.5-pro".to_string(),
-            credential_provider: Some(Box::new(CredentialProviderConfig::VertexOauth2 {
-                service_account_key_file: path.to_string_lossy().into_owned(),
-                scope: Some("https://www.googleapis.com/auth/cloud-platform".to_string()),
-            })),
-            ..LlmConfig::default()
-        };
-
-        let result = build_client_config(&config);
-        let _ = std::fs::remove_file(&path);
-
-        let client_config = result.expect("build client config");
-        assert!(client_config.credential_provider.is_some());
-    }
-
-    /// A `BedrockWebIdentity` credential provider needs no I/O to construct — the token file is
-    /// only read when the provider later resolves a credential — so it must build a client
-    /// successfully from plain data alone.
-    #[test]
-    fn test_build_client_config_attaches_bedrock_web_identity_credential_provider() {
-        let config = LlmConfig {
-            model: "bedrock/anthropic.claude-3-sonnet-20240229-v1:0".to_string(),
-            credential_provider: Some(Box::new(CredentialProviderConfig::BedrockWebIdentity {
-                role_arn: "arn:aws:iam::123456789012:role/xberg-bedrock".to_string(),
-                token_file: "/var/run/secrets/eks.amazonaws.com/serviceaccount/token".to_string(),
-                session_name: None,
-                region: None,
-            })),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        assert!(client_config.credential_provider.is_some());
-    }
-
-    /// With no `credential_provider` set, the client config's slot must stay `None` so
-    /// liter-llm falls back to `api_key`/environment resolution as before this feature existed.
-    #[test]
-    fn test_build_client_config_leaves_credential_provider_unset_when_absent() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            api_key: Some("test-key".to_string()),
-            ..LlmConfig::default()
-        };
-
-        let client_config = build_client_config(&config).expect("build client config");
-        assert!(client_config.credential_provider.is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // `apply_request_time_params` — `LlmConfig` carries nine request-time
-    // parameters. Before this helper existed each request builder set four of
-    // them by hand, so `top_p`, `stop`, `seed`, `presence_penalty` and
-    // `frequency_penalty` were accepted by every config file and language
-    // binding and then silently never reached a provider.
-    // -----------------------------------------------------------------------
-
-    fn base_request() -> liter_llm::ChatCompletionRequest {
-        liter_llm::ChatCompletionRequest {
-            model: "openai/gpt-4o".to_string(),
-            messages: vec![liter_llm::Message::User(liter_llm::UserMessage {
-                content: liter_llm::UserContent::Text("hello".to_string()),
-                name: None,
-            })],
-            ..Default::default()
-        }
-    }
-
-    /// `LlmConfig::stop` — always a plain list, even for a single sequence — must map onto
-    /// exactly `StopSequence::Multiple` with the same strings, in the same order.
-    #[test]
-    fn should_forward_stop_sequences_to_the_request() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            stop: Some(vec!["\n\n".to_string(), "[END]".to_string()]),
-            ..LlmConfig::default()
-        };
-        let mut request = base_request();
-
-        apply_request_time_params(&mut request, &config).expect("apply_request_time_params should succeed");
-
-        assert_eq!(
-            request.stop,
-            Some(liter_llm::StopSequence::Multiple(vec![
-                "\n\n".to_string(),
-                "[END]".to_string()
-            ]))
-        );
-    }
-
-    /// An unset `LlmConfig::stop` must leave `request.stop` as `None`, not an empty list.
-    #[test]
-    fn should_leave_stop_none_when_config_stop_is_unset() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            ..LlmConfig::default()
-        };
-        let mut request = base_request();
-
-        apply_request_time_params(&mut request, &config).expect("apply_request_time_params should succeed");
-
-        assert_eq!(request.stop, None);
-    }
-
-    /// `top_p`, `seed`, `presence_penalty`, and `frequency_penalty` must all reach the
-    /// request with their exact configured values — these four were silently dropped by
-    /// every call site before `apply_request_time_params` existed.
-    #[test]
-    fn should_forward_top_p_seed_and_penalties_to_the_request() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            top_p: Some(0.9),
-            seed: Some(42),
-            presence_penalty: Some(0.5),
-            frequency_penalty: Some(-0.5),
-            ..LlmConfig::default()
-        };
-        let mut request = base_request();
-
-        apply_request_time_params(&mut request, &config).expect("apply_request_time_params should succeed");
-
-        assert_eq!(request.top_p, Some(0.9));
-        assert_eq!(request.seed, Some(42));
-        assert_eq!(request.presence_penalty, Some(0.5));
-        assert_eq!(request.frequency_penalty, Some(-0.5));
-    }
-
-    /// `temperature`, `max_tokens`, `reasoning_effort`, and `extra_body` — the four fields
-    /// every call site already wired by hand — must still reach the request exactly the
-    /// same way now that they are routed through `apply_request_time_params`.
-    #[test]
-    fn should_forward_temperature_max_tokens_reasoning_effort_and_extra_body_to_the_request() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            temperature: Some(0.7),
-            max_tokens: Some(1024),
-            reasoning_effort: Some("high".to_string()),
-            extra_body: Some(serde_json::json!({"safety_settings": {"harassment": "block_none"}})),
-            ..LlmConfig::default()
-        };
-        let mut request = base_request();
-
-        apply_request_time_params(&mut request, &config).expect("apply_request_time_params should succeed");
-
-        assert_eq!(request.temperature, Some(0.7));
-        assert_eq!(request.max_tokens, Some(1024));
-        assert!(matches!(
-            request.reasoning_effort,
-            Some(liter_llm::ReasoningEffort::High)
-        ));
-        assert_eq!(
-            request.extra_body,
-            Some(serde_json::json!({"safety_settings": {"harassment": "block_none"}}))
-        );
-    }
-
-    /// An unrecognized `reasoning_effort` string must surface as a named
-    /// `XbergError::Validation` and must leave the request completely untouched — the
-    /// parse happens before any field is written, so a rejected config cannot half-apply.
-    #[test]
-    fn should_return_validation_error_for_invalid_reasoning_effort() {
-        let config = LlmConfig {
-            model: "openai/gpt-4o".to_string(),
-            reasoning_effort: Some("maximum".to_string()),
-            stop: Some(vec!["\n\n".to_string()]),
-            temperature: Some(0.7),
-            ..LlmConfig::default()
-        };
-        let mut request = base_request();
-
-        match apply_request_time_params(&mut request, &config) {
-            Err(crate::XbergError::Validation { message, .. }) => {
-                assert!(message.contains("reasoning_effort"), "{message}");
-                assert!(message.contains("maximum"), "{message}");
-            }
-            other => panic!("expected a Validation error, got {other:?}"),
-        }
-
-        assert_eq!(request.stop, None, "a rejected config must not half-apply");
-        assert_eq!(request.temperature, None, "a rejected config must not half-apply");
-    }
-
-    /// `apply_request_time_params` must never touch `request.model` or `request.messages` —
-    /// those are call-site specific (the prompt/schema differs per feature), not carried on
-    /// `LlmConfig`.
-    #[test]
-    fn should_not_touch_model_or_messages_fields() {
-        let config = LlmConfig {
-            model: "anthropic/claude-sonnet-4-20250514".to_string(),
-            temperature: Some(0.3),
-            ..LlmConfig::default()
-        };
-        let mut request = base_request();
-        let original_model = request.model.clone();
-        let original_messages_len = request.messages.len();
-
-        apply_request_time_params(&mut request, &config).expect("apply_request_time_params should succeed");
-
-        assert_eq!(request.model, original_model, "model must stay call-site controlled");
-        assert_eq!(
-            request.messages.len(),
-            original_messages_len,
-            "messages must stay call-site controlled"
-        );
-    }
-}
+mod tests;

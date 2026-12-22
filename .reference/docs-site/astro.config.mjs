@@ -4,6 +4,8 @@ import { xbergStarlightConfig } from "@xberg-io/docs-theme";
 import { defineConfig } from "astro/config";
 import starlightLlmsTxt from "starlight-llms-txt";
 
+const site = "https://docs.xberg.io";
+
 const API_LANGUAGES = [
   { label: "Python", slug: "reference/api-python" },
   { label: "TypeScript / Node.js", slug: "reference/api-typescript" },
@@ -23,7 +25,7 @@ const API_LANGUAGES = [
 ];
 
 export default defineConfig({
-  site: "https://docs.xberg.io",
+  site,
   // Section roots are Starlight sidebar groups, not pages, so they would 404.
   // Redirect each index-less section root to its first page. ~keep
   redirects: {
@@ -40,13 +42,11 @@ export default defineConfig({
         title: "Xberg",
         description:
           "Full content intelligence engine: extract text, tables, entities, and embeddings from " +
-          "107 formats with OCR, transcription, code intelligence, and LLM integration. Native " +
+          "116 formats with OCR, transcription, code intelligence, and LLM integration. Native " +
           "bindings for 15 languages.",
         githubUrl: "https://github.com/xberg-io/xberg",
         editBaseUrl: "https://github.com/xberg-io/xberg/edit/main/docs-site/",
-        starlight: {
-          favicon: "https://cdn.jsdelivr.net/gh/xberg-io/assets@v1.0.0/docs/app-icon.svg",
-        },
+        ogImage: new URL("/assets/xberg-docs-social.png", site).href,
         plugins: [
           starlightLlmsTxt({
             customSets: [
@@ -124,6 +124,8 @@ export default defineConfig({
                     label: "Diagram DOT Output",
                     slug: "guides/diagram-dot-output",
                   },
+                  { label: "DOCX Output", slug: "guides/docx-output" },
+                  { label: "PDF Output", slug: "guides/pdf-output" },
                 ],
               },
               {
@@ -294,6 +296,10 @@ export default defineConfig({
               { label: "CLI Reference", slug: "reference/cli" },
               { label: "MCP Reference", slug: "reference/mcp" },
               {
+                label: "Architecture Decisions",
+                slug: "reference/architecture-decisions",
+              },
+              {
                 label: "Batch Examples (prototype)",
                 slug: "reference/examples/batch",
               },
@@ -306,6 +312,10 @@ export default defineConfig({
               {
                 label: "Migration",
                 items: [
+                  {
+                    label: "From Xberg 1.x",
+                    slug: "migration/from-xberg-v1",
+                  },
                   {
                     label: "From Kreuzberg v4",
                     slug: "migration/from-kreuzberg-v4",
@@ -321,6 +331,7 @@ export default defineConfig({
               { label: "Ecosystem", slug: "ecosystem" },
             ],
           },
+          { label: "Sponsor", link: "/sponsor/" },
         ],
       }),
     ),

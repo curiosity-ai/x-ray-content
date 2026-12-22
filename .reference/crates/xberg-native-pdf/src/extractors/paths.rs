@@ -38,21 +38,110 @@
 //! let paths = extractor.finish();
 //! ```
 
+use crate::cache::MutexExt;
 use crate::content::graphics_state::{GraphicsState, Matrix};
-use crate::elements::{LineCap, LineJoin, PathContent, PathOperation};
+use crate::elements::{LineCap, LineJoin, PathContent, PathOperation, path_operations_bbox};
 use crate::geometry::{Point, Rect};
 use crate::layout::Color;
 
-/// Copy-only graphics state for path extraction (no String/Vec fields).
-/// Enables allocation-free q/Q save/restore unlike the full [`GraphicsState`].
-#[derive(Debug, Clone, Copy)]
+/// Active clipping region in page space for [`PathExtractor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipRegion {
+    /// No clipping path active.
+    Unclipped,
+    /// Intersected bounding box of all active clipping paths.
+    Rect(Rect),
+    /// Disjoint clipping paths produced an empty region; nothing is visible.
+    Empty,
+}
+
+impl ClipRegion {
+    fn intersect_with(self, clip: Rect) -> Self {
+        // A clip that encloses no area hides everything painted after it. ~keep
+        if !(clip.width > 0.0 && clip.height > 0.0) {
+            return Self::Empty;
+        }
+        match self {
+            Self::Unclipped => Self::Rect(clip),
+            Self::Rect(existing) => match clip_bbox(existing, clip) {
+                Some(rect) => Self::Rect(rect),
+                None => Self::Empty,
+            },
+            Self::Empty => Self::Empty,
+        }
+    }
+
+    fn key_bits(self) -> Option<Option<[u32; 4]>> {
+        match self {
+            Self::Unclipped => None,
+            Self::Empty => Some(None),
+            Self::Rect(r) => Some(Some([
+                r.x.to_bits(),
+                r.y.to_bits(),
+                r.width.to_bits(),
+                r.height.to_bits(),
+            ])),
+        }
+    }
+}
+
+/// Rendered bbox grown for miter spikes. The miter limit is not tracked, so a mitered stroke is
+/// tested at the PDF default limit of 10; keeping a path that just misses is safe, dropping a
+/// visible one is not.
+fn miter_reach_bbox(path: &PathContent) -> Rect {
+    let rendered = path.rendered_bbox();
+    let segments = path
+        .operations
+        .iter()
+        .filter(|op| matches!(op, PathOperation::LineTo(..) | PathOperation::CurveTo(..)))
+        .count();
+    let has_join = segments > 1
+        || path
+            .operations
+            .iter()
+            .any(|op| matches!(op, PathOperation::Rectangle(..) | PathOperation::ClosePath));
+    if path.line_join != LineJoin::Miter || !has_join {
+        return rendered;
+    }
+    let grow = path.stroke_width * 0.5 * 9.0;
+    Rect::new(
+        rendered.x - grow,
+        rendered.y - grow,
+        rendered.width + 2.0 * grow,
+        rendered.height + 2.0 * grow,
+    )
+}
+
+/// Intersect `bbox` with `clip`, preserving zero-width/zero-height lines that lie on or inside
+/// `clip` while rejecting positive-area rectangles that only touch at an edge.
+fn clip_bbox(bbox: Rect, clip: Rect) -> Option<Rect> {
+    let x0 = bbox.left().max(clip.left());
+    let y0 = bbox.top().max(clip.top());
+    let x1 = bbox.right().min(clip.right());
+    let y1 = bbox.bottom().min(clip.bottom());
+    if x1 < x0 || y1 < y0 {
+        return None;
+    }
+    if (bbox.width > 0.0 && x1 == x0) || (bbox.height > 0.0 && y1 == y0) {
+        return None;
+    }
+    Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Lightweight graphics state for path extraction. The dash array is empty (no allocation)
+/// for solid lines, so q/Q save/restore allocates only while a dash is active.
+#[derive(Debug, Clone)]
 pub(crate) struct PathGraphicsState {
     pub ctm: Matrix,
     pub stroke_color_rgb: (f32, f32, f32),
     pub fill_color_rgb: (f32, f32, f32),
     pub line_width: f32,
+    pub stroke_alpha: f32,
+    pub fill_alpha: f32,
     pub line_cap: u8,
     pub line_join: u8,
+    /// `d` operand: on/off lengths in user space and phase; an empty array is solid.
+    pub dash: (Vec<f32>, f32),
 }
 
 impl PathGraphicsState {
@@ -62,13 +151,16 @@ impl PathGraphicsState {
             stroke_color_rgb: (0.0, 0.0, 0.0),
             fill_color_rgb: (0.0, 0.0, 0.0),
             line_width: 1.0,
+            stroke_alpha: 1.0,
+            fill_alpha: 1.0,
             line_cap: 0,
             line_join: 0,
+            dash: (Vec::new(), 0.0),
         }
     }
 }
 
-/// Graphics state stack using [`PathGraphicsState`] for allocation-free save/restore.
+/// Graphics state stack using [`PathGraphicsState`]; save/restore clones it, allocating only while a dash is set.
 pub(crate) struct PathGraphicsStateStack {
     stack: Vec<PathGraphicsState>,
 }
@@ -89,7 +181,7 @@ impl PathGraphicsStateStack {
     }
 
     pub fn save(&mut self) {
-        let state = *self.current();
+        let state = self.current().clone();
         self.stack.push(state);
     }
 
@@ -100,6 +192,25 @@ impl PathGraphicsStateStack {
     }
 }
 
+/// The dash pattern as drawn, in page space, or `None` when it paints a solid line: an empty array,
+/// lengths that are negative or non-finite, a collapsed CTM scale, or gaps of zero length (§8.4.3.6).
+fn visible_dash((array, phase): &(Vec<f32>, f32), scale: f32) -> Option<(Vec<f32>, f32)> {
+    if array.is_empty() {
+        return None;
+    }
+    let scaled: Vec<f32> = array.iter().map(|length| length * scale).collect();
+    if scaled.iter().any(|length| !length.is_finite() || *length < 0.0) || !phase.is_finite() {
+        return None;
+    }
+    // An odd-length array repeats with the roles swapped, so every length is a gap at some point. ~keep
+    let gaps_are_open = if scaled.len() % 2 == 1 {
+        scaled.iter().any(|length| *length > 0.0)
+    } else {
+        scaled.iter().skip(1).step_by(2).any(|gap| *gap > 0.0)
+    };
+    gaps_are_open.then(|| (scaled, phase * scale))
+}
+
 /// Fill rule for path filling operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillRule {
@@ -107,6 +218,51 @@ pub enum FillRule {
     NonZero,
     /// Even-odd rule (f* operator)
     EvenOdd,
+}
+
+/// The shared parser's result per `gs` name. Omitted fields stay `None` so each application
+/// inherits them from the current state. ~keep
+#[derive(Debug, Default)]
+pub(crate) struct PathExtGStateCache {
+    container: Option<std::sync::Arc<crate::object::Object>>,
+    states: std::collections::HashMap<String, CachedPathExtGState>,
+}
+
+#[derive(Debug)]
+struct CachedPathExtGState {
+    parsed: crate::rendering::ext_gstate::ParsedExtGState,
+    failures: Vec<crate::object::ObjectRef>,
+    checked_epoch: usize,
+}
+
+#[derive(Debug, Default)]
+struct PathReferenceFailures {
+    epochs: std::collections::HashMap<crate::object::ObjectRef, usize>,
+    current: Vec<crate::object::ObjectRef>,
+}
+
+impl PathReferenceFailures {
+    fn record(&mut self, reference: crate::object::ObjectRef, epoch: usize) {
+        self.epochs.insert(reference, epoch);
+        self.current.push(reference);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FormPathKey {
+    object: crate::object::ObjectRef,
+    placement: [i32; 6],
+    stroke: Option<[u32; 3]>,
+    fill: Option<[u32; 3]>,
+    stroke_alpha: u32,
+    fill_alpha: u32,
+    line_width: u32,
+    line_cap: u8,
+    line_join: u8,
+    dash: Vec<u32>,
+    dash_phase: u32,
+    layer: Option<String>,
+    clip_region: Option<Option<[u32; 4]>>,
 }
 
 /// Path extractor for accumulating path operations from content streams.
@@ -130,6 +286,11 @@ pub enum FillRule {
 pub struct PathExtractor {
     /// Accumulated complete paths
     paths: Vec<PathContent>,
+    /// Paths painted so far, kept or not. Form repeats are judged by this count, so a read that keeps
+    /// only filled paths skips the same repeats as a read that keeps them all. ~keep
+    painted: usize,
+    /// Whether a path painted without a visible fill is dropped instead of kept.
+    fills_only: bool,
     /// Current path being constructed
     current_operations: Vec<PathOperation>,
     /// Current point (set by MoveTo, LineTo, CurveTo, etc.)
@@ -140,23 +301,35 @@ pub struct PathExtractor {
     current_stroke_color: Option<Color>,
     current_fill_color: Option<Color>,
     current_line_width: f32,
+    current_stroke_alpha: f32,
+    current_fill_alpha: f32,
     current_line_cap: LineCap,
     current_line_join: LineJoin,
+    current_dash: (Vec<f32>, f32),
     /// Current transformation matrix for coordinate transformation
     ctm: Matrix,
+    /// Active clipping region stack in page space (saved/restored by `q`/`Q`).
+    clip_stack: Vec<ClipRegion>,
+    /// Stack length below which `Q` must not pop: the frame of the Form XObject being drawn.
+    clip_floor: usize,
+    /// Clipping path bbox queued by `W`/`W*`, applied after the next painting operator (§8.5.4).
+    pending_clip: Option<Rect>,
     /// Page resources for XObject resolution
-    resources: Option<crate::object::Object>,
+    resources: Option<std::sync::Arc<crate::object::Object>>,
     /// Stack of XObjects being processed to detect cycles
-    xobject_processing_stack: Vec<crate::object::ObjectRef>,
-    /// Set of XObjects already fully processed. Prevents combinatorial
-    /// explosion when multiple parent XObjects reference the same children
-    /// (e.g., chart/plot pages where 9 top-level Form XObjects each contain
-    /// 25-42 nested `Do` operators pointing to the same shared XObjects).
-    processed_xobjects: std::collections::HashSet<(crate::object::ObjectRef, [i32; 6])>,
+    xobject_processing_stack: Vec<FormPathKey>,
+    /// Last extracted path count after processing each Form. Repeating it without an intervening
+    /// path is redundant; after intervening paint it may cover a different color. ~keep
+    processed_xobjects: std::collections::HashMap<FormPathKey, usize>,
     /// Maximum XObject nesting depth (prevent stack overflow)
     max_xobject_depth: usize,
     /// Cached XObject name → ObjectRef mapping, built on first lookup.
     cached_xobject_dict: Option<std::collections::HashMap<String, crate::object::ObjectRef>>,
+    extgstate_cache: PathExtGStateCache,
+    /// Failed references are shared across resource scopes: aliases must not decode the same
+    /// broken stream repeatedly. Only actual object publication makes them retryable. ~keep
+    failed_path_references: std::sync::Mutex<PathReferenceFailures>,
+    path_recovery_epoch: usize,
     /// Stack of active Optional Content Group (PDF "layer") names. Each
     /// `BDC`/`BMC` operator (any tag) pushes one entry and each `EMC` pops
     /// one, so the depth tracks the marked-content nesting precisely
@@ -169,25 +342,43 @@ pub struct PathExtractor {
     oc_layer_stack: Vec<Option<String>>,
 }
 
+/// Resources, XObject name cache, and ExtGState caches of the scope a Form XObject replaced.
+pub(crate) type SavedResourceScope = (
+    Option<std::sync::Arc<crate::object::Object>>,
+    Option<std::collections::HashMap<String, crate::object::ObjectRef>>,
+    PathExtGStateCache,
+);
+
 impl PathExtractor {
     /// Create a new path extractor.
     pub fn new() -> Self {
         Self {
             paths: Vec::new(),
+            painted: 0,
+            fills_only: false,
             current_operations: Vec::new(),
             current_point: None,
             subpath_start: None,
             current_stroke_color: Some(Color::black()),
-            current_fill_color: None,
+            current_fill_color: Some(Color::black()),
             current_line_width: 1.0,
+            current_stroke_alpha: 1.0,
+            current_fill_alpha: 1.0,
             current_line_cap: LineCap::Butt,
             current_line_join: LineJoin::Miter,
+            current_dash: (Vec::new(), 0.0),
             ctm: Matrix::identity(),
+            clip_stack: vec![ClipRegion::Unclipped],
+            clip_floor: 1,
+            pending_clip: None,
             resources: None,
             xobject_processing_stack: Vec::new(),
-            processed_xobjects: std::collections::HashSet::new(),
+            processed_xobjects: std::collections::HashMap::new(),
             max_xobject_depth: 100,
             cached_xobject_dict: None,
+            extgstate_cache: PathExtGStateCache::default(),
+            failed_path_references: std::sync::Mutex::default(),
+            path_recovery_epoch: 0,
             oc_layer_stack: Vec::new(),
         }
     }
@@ -240,7 +431,14 @@ impl PathExtractor {
 
     /// Set the page resources for XObject resolution.
     pub fn set_resources(&mut self, resources: crate::object::Object) {
+        self.set_shared_resources(std::sync::Arc::new(resources));
+    }
+
+    /// Like [`Self::set_resources`] for a dictionary the document cache already holds.
+    pub(crate) fn set_shared_resources(&mut self, resources: std::sync::Arc<crate::object::Object>) {
         self.resources = Some(resources);
+        self.extgstate_cache = PathExtGStateCache::default();
+        *self.failed_path_references.lock_or_recover() = PathReferenceFailures::default();
     }
 
     /// The resource dictionary currently in scope — the page resources, or
@@ -248,12 +446,13 @@ impl PathExtractor {
     /// Used to resolve `BDC /OC /Name` property references against the
     /// current `/Properties` subdictionary (ISO 32000-1:2008 §14.6.2).
     pub(crate) fn current_resources(&self) -> Option<&crate::object::Object> {
-        self.resources.as_ref()
+        self.resources.as_deref()
     }
 
     /// Swap in a new resource scope for `Do` name lookups and return the
-    /// previous (resources, cached_dict) pair so the caller can restore it
-    /// after descending into a nested Form XObject. Clears the name→ref
+    /// previous scope so the caller can restore it after descending into a
+    /// nested Form XObject. The ExtGState caches belong to the scope, so they travel with
+    /// it and the entered scope starts empty. Clears the name→ref
     /// cache so the next `resolve_xobject_ref` call rebuilds it against the
     /// new scope.
     ///
@@ -264,33 +463,142 @@ impl PathExtractor {
     /// to collide with parent form names.
     pub(crate) fn swap_resources(
         &mut self,
-        new_resources: Option<crate::object::Object>,
-    ) -> (
-        Option<crate::object::Object>,
-        Option<std::collections::HashMap<String, crate::object::ObjectRef>>,
-    ) {
+        new_resources: Option<std::sync::Arc<crate::object::Object>>,
+    ) -> SavedResourceScope {
         let prev_resources = std::mem::replace(&mut self.resources, new_resources);
         let prev_cache = self.cached_xobject_dict.take();
-        (prev_resources, prev_cache)
+        let prev_extgstates = std::mem::take(&mut self.extgstate_cache);
+        (prev_resources, prev_cache, prev_extgstates)
     }
 
-    /// Restore a (resources, cached_dict) pair previously returned by
+    /// Restore the scope previously returned by
     /// [`swap_resources`].
-    pub(crate) fn restore_resources(
-        &mut self,
-        saved: (
-            Option<crate::object::Object>,
-            Option<std::collections::HashMap<String, crate::object::ObjectRef>>,
-        ),
-    ) {
+    pub(crate) fn restore_resources(&mut self, saved: SavedResourceScope) {
         self.resources = saved.0;
         self.cached_xobject_dict = saved.1;
+        self.extgstate_cache = saved.2;
+    }
+
+    /// An epoch change permits a cheap availability check, not a retry: unrelated compressed
+    /// resources must not reopen a broken stream or invalidate an unaffected partial patch. ~keep
+    pub(crate) fn prepare_path_extgstates<F>(&mut self, name: &str, recovery_epoch: usize, mut available: F)
+    where
+        F: FnMut(crate::object::ObjectRef) -> bool,
+    {
+        self.path_recovery_epoch = recovery_epoch;
+        self.failed_path_references.lock_or_recover().current.clear();
+        let retry = self.extgstate_cache.states.get_mut(name).is_some_and(|cached| {
+            if cached.failures.is_empty() || cached.checked_epoch == recovery_epoch {
+                return false;
+            }
+            cached.checked_epoch = recovery_epoch;
+            cached.failures.iter().any(|reference| available(*reference))
+        });
+        if retry {
+            self.extgstate_cache.states.remove(name);
+        }
+    }
+
+    pub(crate) fn load_path_object<F, G>(
+        &self,
+        reference: crate::object::ObjectRef,
+        available: G,
+        load: F,
+    ) -> Option<std::sync::Arc<crate::object::Object>>
+    where
+        F: FnOnce(crate::object::ObjectRef) -> crate::error::Result<std::sync::Arc<crate::object::Object>>,
+        G: FnOnce(crate::object::ObjectRef) -> bool,
+    {
+        {
+            let mut failures = self.failed_path_references.lock_or_recover();
+            if let Some(failed_epoch) = failures.epochs.get(&reference).copied() {
+                if failed_epoch == self.path_recovery_epoch || !available(reference) {
+                    failures.record(reference, self.path_recovery_epoch);
+                    return None;
+                }
+                failures.epochs.remove(&reference);
+            }
+        }
+        match load(reference) {
+            Ok(object) if matches!(*object, crate::object::Object::Null) => {}
+            Ok(object) => return Some(object),
+            Err(error) => crate::error::trace_recovery("load_path_graphics_state", &error),
+        }
+        self.failed_path_references
+            .lock_or_recover()
+            .record(reference, self.path_recovery_epoch);
+        None
+    }
+
+    /// Load the scope's indirect `/ExtGState` container on first use and keep it, so each
+    /// `gs` name borrows it instead of re-cloning the whole dictionary.
+    pub(crate) fn extgstate_container<F, G>(&mut self, available: G, load: F) -> Option<&crate::object::Object>
+    where
+        F: FnOnce(crate::object::ObjectRef) -> crate::error::Result<std::sync::Arc<crate::object::Object>>,
+        G: FnOnce(crate::object::ObjectRef) -> bool,
+    {
+        if self.extgstate_cache.container.is_none() {
+            let loaded = self
+                .resources
+                .as_ref()
+                .and_then(|resources| resources.as_dict()?.get("ExtGState")?.as_reference())
+                .and_then(|reference| self.load_path_object(reference, available, load));
+            self.extgstate_cache.container = loaded;
+        }
+        self.loaded_extgstate_container()
+    }
+
+    /// The container cached by [`extgstate_container`], if it loaded.
+    pub(crate) fn loaded_extgstate_container(&self) -> Option<&crate::object::Object> {
+        self.extgstate_cache.container.as_deref()
+    }
+
+    pub(crate) fn cache_path_extgstate(&mut self, name: &str, parsed: crate::rendering::ext_gstate::ParsedExtGState) {
+        let failures = self.failed_path_references.lock_or_recover().current.clone();
+        self.extgstate_cache.states.insert(
+            name.to_owned(),
+            CachedPathExtGState {
+                parsed,
+                failures,
+                checked_epoch: self.path_recovery_epoch,
+            },
+        );
+    }
+
+    pub(crate) fn apply_cached_path_extgstate(&mut self, name: &str, state: &mut PathGraphicsState) -> bool {
+        let Some(cached) = self.extgstate_cache.states.get(name) else {
+            return false;
+        };
+        let parsed = &cached.parsed;
+        // The parser keeps CA as written; the path state keeps it inside 0..1. A NaN CA leaves the stroke
+        // opacity unchanged, because NaN survives a clamp and would hide every later stroke. An infinite
+        // value is clamped to 0 or 1, as is a finite CA beyond the f32 range, which parses to infinity. ~keep
+        let alpha = parsed
+            .stroke_alpha
+            .filter(|alpha| !alpha.is_nan())
+            .map(|alpha| alpha.clamp(0.0, 1.0));
+        let fill_alpha = parsed.fill_alpha.filter(|alpha| !alpha.is_nan());
+        if let Some((lengths, phase)) = &parsed.dash {
+            state.dash.0.clone_from(lengths);
+            state.dash.1 = *phase;
+            self.current_dash.0.clone_from(lengths);
+            self.current_dash.1 = *phase;
+        }
+        if let Some(alpha) = alpha {
+            state.stroke_alpha = alpha;
+            self.set_stroke_alpha(alpha);
+        }
+        if let Some(alpha) = fill_alpha {
+            state.fill_alpha = alpha.clamp(0.0, 1.0);
+            self.current_fill_alpha = state.fill_alpha;
+        }
+        true
     }
 
     /// Resolve an XObject name to its ObjectRef, caching the XObject dict on first call.
     pub(crate) fn resolve_xobject_ref<F>(&mut self, name: &str, mut load_object: F) -> Option<crate::object::ObjectRef>
     where
-        F: FnMut(crate::object::ObjectRef) -> crate::error::Result<crate::object::Object>,
+        F: FnMut(crate::object::ObjectRef) -> crate::error::Result<std::sync::Arc<crate::object::Object>>,
     {
         if self.cached_xobject_dict.is_none() {
             let mut map = std::collections::HashMap::new();
@@ -299,14 +607,14 @@ impl PathExtractor {
             let resolved_resources = if let Some(ref_obj) = resources.as_reference() {
                 load_object(ref_obj).ok()?
             } else {
-                resources.clone()
+                std::sync::Arc::clone(resources)
             };
             let resources_dict = resolved_resources.as_dict()?;
             let xobject_obj = resources_dict.get("XObject")?;
             let resolved_xobject_obj = if let Some(ref_obj) = xobject_obj.as_reference() {
                 load_object(ref_obj).ok()?
             } else {
-                xobject_obj.clone()
+                std::sync::Arc::new(xobject_obj.clone())
             };
             if let Some(xobject_dict) = resolved_xobject_obj.as_dict() {
                 for (key, val) in xobject_dict.iter() {
@@ -337,32 +645,48 @@ impl PathExtractor {
         ]
     }
 
+    fn form_path_key(&self, object: crate::object::ObjectRef) -> FormPathKey {
+        let color_bits = |color: Color| [color.r.to_bits(), color.g.to_bits(), color.b.to_bits()];
+        FormPathKey {
+            object,
+            placement: Self::ctm_fingerprint(&self.ctm),
+            stroke: self.current_stroke_color.map(color_bits),
+            fill: self.current_fill_color.map(color_bits),
+            stroke_alpha: self.current_stroke_alpha.to_bits(),
+            fill_alpha: self.current_fill_alpha.to_bits(),
+            line_width: self.current_line_width.to_bits(),
+            line_cap: self.current_line_cap as u8,
+            line_join: self.current_line_join as u8,
+            dash: self.current_dash.0.iter().map(|length| length.to_bits()).collect(),
+            dash_phase: self.current_dash.1.to_bits(),
+            layer: self.current_layer(),
+            clip_region: self.active_clip().key_bits(),
+        }
+    }
+
     pub(crate) fn can_process_xobject(&self, xobject_ref: crate::object::ObjectRef) -> bool {
-        let key = (xobject_ref, Self::ctm_fingerprint(&self.ctm));
-        if self.processed_xobjects.contains(&key) {
-            return false;
-        }
-        if self.xobject_processing_stack.contains(&xobject_ref) {
-            return false;
-        }
-        if self.xobject_processing_stack.len() >= self.max_xobject_depth {
-            return false;
-        }
-        true
+        self.xobject_processing_stack.len() < self.max_xobject_depth
+            && !self
+                .xobject_processing_stack
+                .iter()
+                .any(|key| key.object == xobject_ref)
+            && self.processed_xobjects.get(&self.form_path_key(xobject_ref)) != Some(&self.painted)
     }
 
-    /// Push an XObject onto the processing stack (called before processing).
+    /// Keep only the paths painted with a visible fill; every other painted path is dropped.
+    pub(crate) fn keep_fills_only(&mut self) {
+        self.fills_only = true;
+    }
+
+    /// Push an XObject and its inherited paint state before entering the Form.
     pub(crate) fn push_xobject(&mut self, xobject_ref: crate::object::ObjectRef) {
-        self.xobject_processing_stack.push(xobject_ref);
+        self.xobject_processing_stack.push(self.form_path_key(xobject_ref));
     }
 
-    /// Pop an XObject from the processing stack after successful processing.
-    /// Marks it as permanently processed to prevent re-processing from
-    /// other parent XObjects at the same CTM.
+    /// Remember where this Form last painted in the extracted sequence.
     pub(crate) fn pop_xobject(&mut self) {
-        if let Some(ref_obj) = self.xobject_processing_stack.pop() {
-            let key = (ref_obj, Self::ctm_fingerprint(&self.ctm));
-            self.processed_xobjects.insert(key);
+        if let Some(key) = self.xobject_processing_stack.pop() {
+            self.processed_xobjects.insert(key, self.painted);
         }
     }
 
@@ -381,6 +705,8 @@ impl PathExtractor {
     pub fn update_from_state(&mut self, state: &GraphicsState) {
         self.ctm = state.ctm;
         self.current_line_width = state.line_width;
+        self.current_stroke_alpha = state.stroke_alpha;
+        self.current_fill_alpha = state.fill_alpha;
 
         // Convert line cap (0=butt, 1=round, 2=square) ~keep
         self.current_line_cap = match state.line_cap {
@@ -401,12 +727,15 @@ impl PathExtractor {
 
         let (r, g, b) = state.fill_color_rgb;
         self.current_fill_color = Some(Color::new(r, g, b));
+        self.current_dash = state.dash_pattern.clone();
     }
 
     /// Update extractor state from a lightweight path graphics state.
     pub(crate) fn update_from_path_state(&mut self, state: &PathGraphicsState) {
         self.ctm = state.ctm;
         self.current_line_width = state.line_width;
+        self.current_stroke_alpha = state.stroke_alpha;
+        self.current_fill_alpha = state.fill_alpha;
         self.current_line_cap = match state.line_cap {
             1 => LineCap::Round,
             2 => LineCap::Square,
@@ -421,6 +750,55 @@ impl PathExtractor {
         self.current_stroke_color = Some(Color::new(r, g, b));
         let (r, g, b) = state.fill_color_rgb;
         self.current_fill_color = Some(Color::new(r, g, b));
+        self.current_dash = state.dash.clone();
+    }
+
+    fn active_clip(&self) -> ClipRegion {
+        *self.clip_stack.last().expect("clip stack is never empty")
+    }
+
+    pub(crate) fn save_clip(&mut self) {
+        self.clip_stack.push(self.active_clip());
+    }
+
+    pub(crate) fn restore_clip(&mut self) {
+        if self.clip_stack.len() > self.clip_floor {
+            self.clip_stack.pop();
+        }
+        self.pending_clip = None;
+    }
+
+    /// Open the clip frame of a Form XObject. A `Q` inside the Form cannot pop below it, and
+    /// [`Self::leave_form_clip`] drops whatever `q` the Form left unbalanced.
+    pub(crate) fn enter_form_clip(&mut self) -> (usize, usize) {
+        let saved = (self.clip_stack.len(), self.clip_floor);
+        self.save_clip();
+        self.clip_floor = self.clip_stack.len();
+        saved
+    }
+
+    pub(crate) fn leave_form_clip(&mut self, (depth, floor): (usize, usize)) {
+        self.clip_stack.truncate(depth.max(1));
+        self.clip_floor = floor;
+        self.pending_clip = None;
+    }
+
+    fn commit_pending_clip(&mut self) {
+        if let Some(clip_rect) = self.pending_clip.take() {
+            let next = self.active_clip().intersect_with(clip_rect);
+            if let Some(slot) = self.clip_stack.last_mut() {
+                *slot = next;
+            }
+        }
+    }
+
+    /// Set the line dash pattern (`d` operator); an empty array restores a solid line.
+    pub fn set_dash(&mut self, array: Vec<f32>, phase: f32) {
+        self.current_dash = (array, phase);
+    }
+
+    pub(crate) fn set_stroke_alpha(&mut self, alpha: f32) {
+        self.current_stroke_alpha = alpha;
     }
 
     /// Set stroke color.
@@ -505,22 +883,35 @@ impl PathExtractor {
         self.current_point = Some(p3);
     }
 
+    /// A `re` whose operands are missing or not numbers. The full read takes it for a rectangle of no area, as
+    /// earlier releases did; the bounded fills read adds no subpath, so a clip on it hides nothing. ~keep
+    pub fn rectangle_without_operands(&mut self) {
+        if !self.fills_only {
+            self.rectangle(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
     /// Rectangle (re operator).
     ///
     /// Adds a complete rectangle subpath.
     pub fn rectangle(&mut self, x: f32, y: f32, width: f32, height: f32) {
         let p1 = self.transform_point(x, y);
-        let p2 = self.transform_point(x + width, y + height);
-
-        let transformed_width = p2.x - p1.x;
-        let transformed_height = p2.y - p1.y;
-
-        self.current_operations.push(PathOperation::Rectangle(
-            p1.x,
-            p1.y,
-            transformed_width,
-            transformed_height,
-        ));
+        let p2 = self.transform_point(x + width, y);
+        let p3 = self.transform_point(x + width, y + height);
+        let p4 = self.transform_point(x, y + height);
+        if p1.y == p2.y && p2.x == p3.x && p3.y == p4.y && p4.x == p1.x {
+            self.current_operations
+                .push(PathOperation::Rectangle(p1.x, p1.y, p3.x - p1.x, p3.y - p1.y));
+        } else {
+            // ~keep A skewed or rotated rectangle is a polygon. Preserve its winding and start point.
+            self.current_operations.extend([
+                PathOperation::MoveTo(p1.x, p1.y),
+                PathOperation::LineTo(p2.x, p2.y),
+                PathOperation::LineTo(p3.x, p3.y),
+                PathOperation::LineTo(p4.x, p4.y),
+                PathOperation::ClosePath,
+            ]);
+        }
 
         // Rectangle implicitly closes the subpath ~keep
         self.current_point = Some(p1);
@@ -568,21 +959,31 @@ impl PathExtractor {
     ///
     /// Used primarily with clipping paths.
     pub fn end_path(&mut self) {
+        self.commit_pending_clip();
         self.current_operations.clear();
         self.current_point = None;
         self.subpath_start = None;
     }
 
     /// Set clipping path using non-zero winding rule (W operator).
+    ///
+    /// The clip is not content. A read that tracks clips cuts the page clip to the bounding box of the path
+    /// when the path ends.
     pub fn clip_non_zero(&mut self) {
-        // Clipping doesn't paint the path, just sets the clipping region
-        // The path is still available for subsequent painting
-        // We don't extract clipping paths as separate content ~keep
+        self.apply_clip();
     }
 
     /// Set clipping path using even-odd rule (W* operator).
     pub fn clip_even_odd(&mut self) {
-        // Same as clip_non_zero - clipping doesn't create visible content ~keep
+        self.apply_clip();
+    }
+
+    fn apply_clip(&mut self) {
+        if self.current_operations.is_empty() {
+            return;
+        }
+        // ISO 32000 §8.5.4: W/W* takes effect after the next path-painting operator. ~keep
+        self.pending_clip = Some(path_operations_bbox(&self.current_operations));
     }
 
     /// Transform a point using the current CTM.
@@ -593,15 +994,26 @@ impl PathExtractor {
     /// Finalize the current path and add it to the extracted paths.
     fn finalize_path(&mut self, stroke: bool, fill: bool, _rule: FillRule) {
         if self.current_operations.is_empty() {
+            self.commit_pending_clip();
+            return;
+        }
+        self.painted += 1;
+        if self.fills_only && !(fill && self.current_fill_alpha > 0.0 && self.current_fill_color.is_some()) {
+            self.end_path();
             return;
         }
 
-        let bbox = Self::compute_bbox(&self.current_operations);
+        let active_clip = self.active_clip();
+        if active_clip == ClipRegion::Empty {
+            self.end_path();
+            return;
+        }
 
-        let mut path = PathContent::new(bbox);
+        let raw_bbox = path_operations_bbox(&self.current_operations);
+        let mut path = PathContent::new(raw_bbox);
         path.operations = std::mem::take(&mut self.current_operations);
 
-        if stroke {
+        if stroke && self.current_stroke_alpha > 0.0 {
             path.stroke_color = self.current_stroke_color;
             // The `w` operand is in user space while the path coordinates
             // above were CTM-transformed (§8.4.3.2: the line width is
@@ -612,14 +1024,32 @@ impl PathExtractor {
             path.stroke_width = self.current_line_width * self.ctm.stroke_scale();
             path.line_cap = self.current_line_cap;
             path.line_join = self.current_line_join;
+            // Dash lengths are user-space like `w`, so they scale with the CTM the same way. ~keep
+            path.dash_pattern = visible_dash(&self.current_dash, self.ctm.stroke_scale());
         } else {
             path.stroke_color = None;
         }
 
-        if fill {
+        if fill && self.current_fill_alpha > 0.0 {
             path.fill_color = self.current_fill_color;
         } else {
             path.fill_color = None;
+        }
+
+        if let ClipRegion::Rect(clip) = active_clip {
+            // Fall back to `rendered_bbox()` only when a stroke's centerline misses `clip`
+            // but its stroke width reaches into it, preserving the visible clipped strip. ~keep
+            let clipped = clip_bbox(raw_bbox, clip).or_else(|| {
+                if !path.has_stroke() {
+                    return None;
+                }
+                clip_bbox(path.rendered_bbox(), clip).or_else(|| clip_bbox(miter_reach_bbox(&path), clip))
+            });
+            let Some(bbox) = clipped else {
+                self.end_path();
+                return;
+            };
+            path.bbox = bbox;
         }
 
         // Attach the active Optional Content Group (PDF "layer") name, if
@@ -627,53 +1057,15 @@ impl PathExtractor {
         path.layer = self.current_layer();
 
         self.paths.push(path);
+        self.commit_pending_clip();
 
         self.current_point = None;
         self.subpath_start = None;
     }
 
-    /// Compute bounding box from path operations.
-    fn compute_bbox(operations: &[PathOperation]) -> Rect {
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-
-        for op in operations {
-            match op {
-                PathOperation::MoveTo(x, y) | PathOperation::LineTo(x, y) => {
-                    min_x = min_x.min(*x);
-                    min_y = min_y.min(*y);
-                    max_x = max_x.max(*x);
-                    max_y = max_y.max(*y);
-                }
-                PathOperation::CurveTo(x1, y1, x2, y2, x3, y3) => {
-                    for (x, y) in [(*x1, *y1), (*x2, *y2), (*x3, *y3)] {
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
-                    }
-                }
-                PathOperation::Rectangle(x, y, w, h) => {
-                    min_x = min_x.min(*x);
-                    min_y = min_y.min(*y);
-                    max_x = max_x.max(*x + *w);
-                    max_y = max_y.max(*y + *h);
-                }
-                PathOperation::ClosePath => {}
-            }
-        }
-
-        if min_x == f32::MAX {
-            Rect::new(0.0, 0.0, 0.0, 0.0)
-        } else {
-            Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
-        }
-    }
-
     /// Finish extraction and return all extracted paths.
-    pub fn finish(self) -> Vec<PathContent> {
+    pub fn finish(mut self) -> Vec<PathContent> {
+        self.paths.shrink_to_fit();
         self.paths
     }
 
@@ -695,328 +1087,4 @@ impl Default for PathExtractor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_path_extractor_new() {
-        let extractor = PathExtractor::new();
-        assert_eq!(extractor.path_count(), 0);
-        assert!(!extractor.has_current_path());
-    }
-
-    #[test]
-    fn test_simple_line_stroke() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(10.0, 10.0);
-        extractor.line_to(100.0, 10.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].operations.len(), 2);
-        assert!(paths[0].has_stroke());
-        assert!(!paths[0].has_fill());
-    }
-
-    #[test]
-    fn test_rectangle_fill() {
-        let mut extractor = PathExtractor::new();
-        extractor.set_fill_color(Color::new(1.0, 0.0, 0.0));
-
-        extractor.rectangle(50.0, 50.0, 100.0, 80.0);
-        extractor.fill(FillRule::NonZero);
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].operations.len(), 1);
-        assert!(!paths[0].has_stroke());
-        assert!(paths[0].has_fill());
-
-        assert_eq!(paths[0].bbox.x, 50.0);
-        assert_eq!(paths[0].bbox.y, 50.0);
-        assert_eq!(paths[0].bbox.width, 100.0);
-        assert_eq!(paths[0].bbox.height, 80.0);
-    }
-
-    #[test]
-    fn test_closed_path() {
-        let mut extractor = PathExtractor::new();
-        extractor.set_fill_color(Color::new(0.5, 0.5, 0.5));
-
-        extractor.move_to(0.0, 0.0);
-        extractor.line_to(100.0, 0.0);
-        extractor.line_to(100.0, 100.0);
-        extractor.line_to(0.0, 100.0);
-        extractor.close_path();
-        extractor.fill_and_stroke(FillRule::NonZero);
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].operations.len(), 5); // MoveTo, 3x LineTo, ClosePath ~keep
-        assert!(paths[0].has_stroke());
-        assert!(paths[0].has_fill());
-    }
-
-    #[test]
-    fn test_bezier_curve() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(0.0, 0.0);
-        extractor.curve_to(25.0, 100.0, 75.0, 100.0, 100.0, 0.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].operations.len(), 2);
-        assert!(matches!(
-            paths[0].operations[1],
-            PathOperation::CurveTo(_, _, _, _, _, _)
-        ));
-    }
-
-    #[test]
-    fn test_multiple_paths() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(0.0, 0.0);
-        extractor.line_to(100.0, 0.0);
-        extractor.stroke();
-
-        extractor.move_to(50.0, 0.0);
-        extractor.line_to(50.0, 100.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 2);
-    }
-
-    #[test]
-    fn test_end_path_clears_operations() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(0.0, 0.0);
-        extractor.line_to(100.0, 100.0);
-        extractor.end_path();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 0);
-    }
-
-    #[test]
-    fn test_line_style_properties() {
-        let mut extractor = PathExtractor::new();
-        extractor.set_line_width(3.0);
-        extractor.set_line_cap(LineCap::Round);
-        extractor.set_line_join(LineJoin::Bevel);
-        extractor.set_stroke_color(Color::new(0.0, 0.0, 1.0));
-
-        extractor.move_to(0.0, 0.0);
-        extractor.line_to(100.0, 100.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].stroke_width, 3.0);
-        assert_eq!(paths[0].line_cap, LineCap::Round);
-        assert_eq!(paths[0].line_join, LineJoin::Bevel);
-    }
-
-    #[test]
-    fn test_ctm_transformation() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.set_ctm(Matrix::translation(50.0, 50.0));
-
-        extractor.move_to(0.0, 0.0);
-        extractor.line_to(100.0, 0.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-
-        if let PathOperation::MoveTo(x, y) = paths[0].operations[0] {
-            assert_eq!(x, 50.0);
-            assert_eq!(y, 50.0);
-        } else {
-            panic!("Expected MoveTo operation");
-        }
-    }
-
-    #[test]
-    fn test_bbox_calculation() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(10.0, 20.0);
-        extractor.line_to(110.0, 20.0);
-        extractor.line_to(110.0, 120.0);
-        extractor.line_to(10.0, 120.0);
-        extractor.close_path();
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-
-        let bbox = &paths[0].bbox;
-        assert_eq!(bbox.x, 10.0);
-        assert_eq!(bbox.y, 20.0);
-        assert_eq!(bbox.width, 100.0);
-        assert_eq!(bbox.height, 100.0);
-    }
-
-    #[test]
-    fn test_curve_to_v() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(0.0, 0.0);
-        extractor.curve_to_v(50.0, 100.0, 100.0, 0.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-
-        if let PathOperation::CurveTo(x1, y1, _, _, _, _) = paths[0].operations[1] {
-            assert_eq!(x1, 0.0);
-            assert_eq!(y1, 0.0);
-        }
-    }
-
-    #[test]
-    fn test_curve_to_y() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(0.0, 0.0);
-        extractor.curve_to_y(50.0, 100.0, 100.0, 0.0);
-        extractor.stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-
-        if let PathOperation::CurveTo(_, _, x2, y2, x3, y3) = paths[0].operations[1] {
-            assert_eq!(x2, x3);
-            assert_eq!(y2, y3);
-        }
-    }
-
-    #[test]
-    fn test_fill_even_odd() {
-        let mut extractor = PathExtractor::new();
-        extractor.set_fill_color(Color::new(0.0, 1.0, 0.0));
-
-        extractor.rectangle(0.0, 0.0, 100.0, 100.0);
-        extractor.fill(FillRule::EvenOdd);
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert!(paths[0].has_fill());
-    }
-
-    #[test]
-    fn test_close_and_stroke() {
-        let mut extractor = PathExtractor::new();
-
-        extractor.move_to(0.0, 0.0);
-        extractor.line_to(100.0, 0.0);
-        extractor.line_to(50.0, 100.0);
-        extractor.close_and_stroke();
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        // Operations: MoveTo, LineTo, LineTo, ClosePath ~keep
-        assert_eq!(paths[0].operations.len(), 4);
-        assert!(matches!(paths[0].operations[3], PathOperation::ClosePath));
-    }
-
-    #[test]
-    fn test_update_from_state() {
-        let mut extractor = PathExtractor::new();
-
-        let mut state = GraphicsState::new();
-        state.line_width = 5.0;
-        state.line_cap = 1; // Round ~keep
-        state.line_join = 2; // Bevel ~keep
-        state.stroke_color_rgb = (1.0, 0.0, 0.0);
-        state.fill_color_rgb = (0.0, 1.0, 0.0);
-
-        extractor.update_from_state(&state);
-
-        extractor.rectangle(0.0, 0.0, 100.0, 100.0);
-        extractor.fill_and_stroke(FillRule::NonZero);
-
-        let paths = extractor.finish();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].stroke_width, 5.0);
-        assert_eq!(paths[0].line_cap, LineCap::Round);
-        assert_eq!(paths[0].line_join, LineJoin::Bevel);
-    }
-
-    #[test]
-    fn test_pop_xobject_marks_as_processed() {
-        let mut ext = PathExtractor::new();
-        let r = crate::object::ObjectRef::new(42, 0);
-
-        assert!(ext.can_process_xobject(r));
-        ext.push_xobject(r);
-        ext.pop_xobject();
-        assert!(
-            !ext.can_process_xobject(r),
-            "Successfully processed XObject should be permanently skipped"
-        );
-    }
-
-    #[test]
-    fn test_pop_xobject_failed_allows_retry() {
-        let mut ext = PathExtractor::new();
-        let r = crate::object::ObjectRef::new(42, 0);
-
-        assert!(ext.can_process_xobject(r));
-        ext.push_xobject(r);
-        ext.pop_xobject_failed();
-        assert!(ext.can_process_xobject(r), "Failed XObject should be retryable");
-    }
-
-    #[test]
-    fn test_oc_layer_truncate_isolates_unbalanced_xobject() {
-        // A page-level `/OC` region is active; we then descend into a Form
-        // XObject that opens a `/OC` marker but (malformed) never closes it.
-        // `truncate_oc_layers` back to the entry depth must drop the leaked
-        // entry so the caller's next path keeps the page-level layer rather
-        // than inheriting the XObject's. ~keep
-        let mut ext = PathExtractor::new();
-        ext.set_stroke_color(Color::black());
-
-        ext.push_oc_layer(Some("A-GRID".to_string()));
-        let base = ext.oc_layer_depth();
-
-        ext.push_oc_layer(Some("S-COLS".to_string()));
-        ext.move_to(0.0, 0.0);
-        ext.line_to(10.0, 0.0);
-        ext.stroke();
-        // (no matching EMC — simulates a malformed XObject stream) ~keep
-        ext.truncate_oc_layers(base);
-
-        ext.move_to(0.0, 20.0);
-        ext.line_to(10.0, 20.0);
-        ext.stroke();
-
-        let paths = ext.finish();
-        assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0].layer.as_deref(), Some("S-COLS"));
-        assert_eq!(paths[1].layer.as_deref(), Some("A-GRID"));
-    }
-
-    #[test]
-    fn test_oc_layer_effective_is_o1_top_of_stack() {
-        // push_oc_layer pre-resolves the effective layer, so a non-OC `BMC`
-        // nested inside an `/OC` region inherits the OCG name and the top of
-        // the stack is always the active layer. ~keep
-        let mut ext = PathExtractor::new();
-        ext.push_oc_layer(Some("A-WALL".to_string()));
-        ext.push_oc_layer(None);
-        assert_eq!(ext.current_layer().as_deref(), Some("A-WALL"));
-        ext.pop_oc_layer();
-        ext.pop_oc_layer();
-        assert_eq!(ext.current_layer(), None);
-    }
-}
+mod tests;

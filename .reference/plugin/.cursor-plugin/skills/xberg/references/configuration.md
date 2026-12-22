@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:99ab411a7fc9e14c081bf954bb1699cfde1fe7a0c6f1356323628c09936a5103
-Source-Hash: blake3:b4d7bed4b4d3a6a30408bf787c69ff09c73a68092ee161ecf2a72f11338b8435
+Content-Hash: blake3:470f5ff90d329c9032ec6732142d2211e5cf77c4f2ef54b76d20efc6bf084a0d
+Source-Hash: blake3:01a8dc41db0068fa190f597ba885bef96e702fe5f335d509bc8c1bfaad3e060f
 Schema-Version: v1
 -->
 
@@ -23,7 +23,7 @@ All formats deserialize into the same `ExtractionConfig` schema. The schema uses
 
 ## Auto-Discovery
 
-`ExtractionConfig::discover()` searches for `xberg.toml` in the current working directory and then each parent directory up the tree, loading the first match. Explicit loads via `ExtractionConfig::from_file(path)` accept `.toml`, `.yaml`/`.yml`, and `.json` (format chosen by extension).
+`ExtractionConfig::discover()` searches the current working directory and then each parent directory, probing `xberg.toml`, `xberg.yaml`, `xberg.yml`, and `xberg.json` in that order at every level. Explicit loads via `ExtractionConfig::from_file(path)` accept the same extensions.
 
 ## Loading Configuration
 
@@ -34,10 +34,10 @@ Config-file loading and auto-discovery live in the Rust core and the CLI. The la
 ```rust
 use xberg::core::config::ExtractionConfig;
 
-// Explicit path (.toml / .yaml / .json by extension)
+// Explicit path (.toml / .yaml / .yml / .json by extension)
 let config = ExtractionConfig::from_file("xberg.toml")?;
 
-// Auto-discover xberg.toml up the directory tree
+// Auto-discover xberg.toml/yaml/yml/json up the directory tree
 let config = ExtractionConfig::discover()?; // -> Option<ExtractionConfig>
 ```
 
@@ -47,7 +47,7 @@ let config = ExtractionConfig::discover()?; // -> Option<ExtractionConfig>
 # Explicit configuration file
 xberg extract --config xberg.toml document.pdf
 
-# Auto-discovery (searches cwd and parents for xberg.toml)
+# Auto-discovery (searches cwd and parents for xberg.toml/yaml/yml/json)
 xberg extract document.pdf
 
 # Inline JSON (field-level merge over the discovered/loaded config)
@@ -106,7 +106,7 @@ max_archive_depth = 3
 | `cache_ttl_secs`             | int \| null      | `null`        | Per-request cache TTL in seconds. `0` skips the cache entirely                               |
 | `qr_codes`                   | boolean \| null  | `null`        | Enable QR-code detection in extracted images                                                 |
 
-Nested sections (each `None`/unset by default unless noted): `ocr`, `chunking`, `content_filter`, `images`, `pdf_options`, `token_reduction`, `language_detection`, `pages`, `keywords`, `postprocessor`, `html_output`, `security_limits`, `layout`, `transcription`, `acceleration`, `email`, `tree_sitter`, `structured_extraction`, `ner`, `redaction`, `summarization`, `translation`, `page_classification`, `captioning`, and `url`. The `url` section always has a default (it is not optional). The sections documented below are the ones most commonly set in config files.
+Nested sections (each `None`/unset by default unless noted): `ocr`, `xberg-chunking`, `content_filter`, `images`, `pdf_options`, `token_reduction`, `language_detection`, `pages`, `keywords`, `postprocessor`, `html_output`, `security_limits`, `layout`, `transcription`, `acceleration`, `email`, `tree_sitter`, `structured_extraction`, `ner`, `redaction`, `summarization`, `translation`, `page_classification`, `captioning`, and `url`. The `url` section always has a default (it is not optional). The sections documented below are the ones most commonly set in config files.
 
 ### OCR Configuration
 
@@ -115,7 +115,7 @@ Nested sections (each `None`/unset by default unless noted): `ocr`, `chunking`, 
 enabled = true
 backend = "tesseract"
 language = ["eng"]
-auto_rotate = false
+auto_rotate = true
 ```
 
 | Option         | Type             | Default     | Description                                                            |
@@ -123,7 +123,7 @@ auto_rotate = false
 | `enabled`      | boolean          | `true`      | Whether OCR is enabled. Setting `false` is equivalent to `disable_ocr` |
 | `backend`      | string           | `"tesseract"` | OCR backend: `tesseract`, `paddleocr`/`paddle-ocr`, or `vlm`         |
 | `language`     | string or array  | `["eng"]`   | Language code(s). Accepts `"eng"` or `["eng", "deu"]`. Tesseract joins with `+` |
-| `auto_rotate`  | boolean          | `false`     | Enable automatic page rotation based on orientation detection         |
+| `auto_rotate`  | boolean \| null  | `null`      | `true` always rotates, `false` never rotates or retries, unset keeps the orientation retry |
 | `vlm_fallback` | string           | `"disabled"` | VLM fallback policy                                                   |
 | `output_format`| string \| null   | `null`      | Optional OCR output format override                                    |
 
@@ -236,6 +236,8 @@ min_dpi = 72
 max_dpi = 600
 run_ocr_on_images = true
 inject_placeholders = true
+text_layer_image_policy = "extract" # "extract" | "skip" | "downscale"
+text_layer_max_image_dimension = 4096 # optional; falls back to max_image_dimension
 ```
 
 | Option                | Type           | Default    | Description                                              |
@@ -254,7 +256,17 @@ inject_placeholders = true
 | `ocr_text_only`       | boolean        | `false`    | Render image OCR as plain text without the markdown placeholder |
 | `append_ocr_text`     | boolean        | `false`    | Append OCR text after the image placeholder            |
 | `output_format`       | string/table   | `"native"` | Re-encode format: `native`, `png`, `jpeg`, `webp` (tagged by `type`) |
-| `include_data_base64` | boolean        | `false`    | Populate `ExtractedImage.data_base64`                  |
+| `text_layer_image_policy` | string     | `"extract"` | Embedded PDF images on pages with a usable native text layer: `extract` (default), `skip` or `downscale` |
+| `text_layer_max_image_dimension` | int \| null | `null` | Per-policy downscale bound in pixels; falls back to `max_image_dimension`, then `4096`. Must be > 0 |
+
+`text_layer_image_policy` applies only to embedded image extraction/output and the OCR of those
+extracted images; page rasters, layout and vision inputs are never skipped. A page whose native
+text layer is blank, only lost glyphs, ungraded, garbled, fabricated, implausible or forced to OCR
+keeps the existing extraction behavior so its images remain available to OCR. Skipping omits those
+pages' images, placeholders and image OCR without decoding their handles; downscale leaves images
+already within the bound unchanged.
+
+Image bytes in `ExtractedImage.data` are serialized as standard padded Base64 in JSON; input JSON may also use the 1.x integer-array shape.
 
 ### Chunking Configuration
 
@@ -414,6 +426,7 @@ max_files_in_archive = 10000
 | `max_iterations`        | integer | `10000000`   | Max iterations per operation                        |
 | `max_xml_depth`         | integer | `1024`       | Max XML depth                                       |
 | `max_table_cells`       | integer | `100000`     | Max cells per table                                 |
+| `max_html_elements`     | integer | `1000000`    | Max approximate markup tags in HTML input           |
 
 ### URL Ingestion
 
@@ -449,7 +462,7 @@ result = await extract_batch(
 )
 ```
 
-**Overridable fields:** `enable_quality_processing`, `ocr`, `force_ocr`, `force_ocr_pages`, `disable_ocr`, `chunking`, `content_filter`, `images`, `pdf_options`, `token_reduction`, `language_detection`, `pages`, `keywords`, `postprocessor`, `html_output` (and `html_options`), `result_format`, `output_format`, `include_document_structure`, `layout`, `transcription`, `timeout_secs`, `tree_sitter`, `structured_extraction`, `url`, `ner`, `redaction`, `summarization`, `translation`, `page_classification`, `captioning`, `qr_codes`.
+**Overridable fields:** `enable_quality_processing`, `ocr`, `force_ocr`, `force_ocr_pages`, `disable_ocr`, `xberg-chunking`, `content_filter`, `images`, `pdf_options`, `token_reduction`, `language_detection`, `pages`, `keywords`, `postprocessor`, `html_output` (and `html_options`), `result_format`, `output_format`, `include_document_structure`, `layout`, `transcription`, `timeout_secs`, `tree_sitter`, `structured_extraction`, `url`, `ner`, `redaction`, `summarization`, `translation`, `page_classification`, `captioning`, `qr_codes`.
 
 **Batch-level only (not overridable per input):** `max_concurrent_extractions`, `use_cache`, `acceleration`, `security_limits`.
 
@@ -501,7 +514,7 @@ For the CLI, sources are merged in priority order (highest to lowest):
 1. **Individual CLI flags** (e.g. `--ocr`, `--output-format`)
 2. **Inline JSON config** (`--config-json` / `--config-json-base64`) — field-level merge
 3. **Configuration file** (`--config path`)
-4. **Auto-discovered config** (`xberg.toml` in cwd/parents)
+4. **Auto-discovered config** (`xberg.{toml,yaml,yml,json}` in cwd/parents)
 5. **Defaults**
 
 Environment variable overrides (`apply_env_overrides`) are applied on top of the loaded config.

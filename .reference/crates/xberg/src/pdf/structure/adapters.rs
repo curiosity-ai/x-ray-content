@@ -90,11 +90,13 @@ pub(crate) fn ocr_doc_to_paragraphs(
     let page_h = page_height_px as f32;
     let mut result = Vec::new();
     let mut previous_block_id = None;
+    let mut caption_line = None;
     let block_font_sizes = ocr_block_median_font_sizes(doc, page_h, font_size_scale);
 
     for element in &doc.elements {
         if !matches!(element.kind, ElementKind::OcrText { .. }) || element.text.trim().is_empty() {
             previous_block_id = None;
+            caption_line = None;
             continue;
         }
         let block_id = hocr_block_id(element);
@@ -110,12 +112,19 @@ pub(crate) fn ocr_doc_to_paragraphs(
             .enumerate()
         {
             if segment_index == 0 && block_id.is_some() && block_id == previous_block_id {
+                caption_line = None;
                 if let Some(current) = result.last_mut() {
                     merge_ocr_block_paragraph(current, paragraph);
                 } else {
                     result.push(paragraph);
                 }
+            } else if let (Some(above), Some(current)) = (caption_line, result.last_mut())
+                && let Some(below) = caption_continuation(above, &paragraph)
+            {
+                caption_line = Some(below);
+                merge_ocr_block_paragraph(current, paragraph);
             } else {
+                caption_line = opens_ocr_caption(&paragraph);
                 result.push(paragraph);
             }
         }
@@ -124,6 +133,52 @@ pub(crate) fn ocr_doc_to_paragraphs(
 
     trace_conversion("ocr_doc_to_paragraphs", doc, &result);
     result
+}
+
+/// Largest gap between two lines of one caption, as a share of the upper line's height. A sparse
+/// read sets the lines of docling page 9's Figure 4 caption 0.18 line heights apart; a paragraph
+/// break is at least a blank line. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const MAX_CAPTION_LINE_GAP: f32 = 0.6;
+
+/// Largest left-edge offset, and largest height difference, between two lines of one caption, as
+/// a share of the upper line's height.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+const MAX_CAPTION_LINE_DRIFT: f32 = 0.5;
+
+/// The box of a lone OCR line that opens a figure or table caption (`Figure 4: ...`).
+///
+/// A read that gives each line its own block (a sparse Tesseract read, PSM 11, does so for every
+/// line) has nothing else to join a caption's wrapped lines into one paragraph, so this applies to
+/// any lone-line block. A block that already holds several lines keeps its own grouping. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn opens_ocr_caption(paragraph: &types::PdfParagraph) -> Option<(f32, f32, f32, f32)> {
+    (!paragraph.text.contains('\n')
+        && !paragraph.is_list_item
+        && super::pipeline::opens_with_caption_label(&paragraph.text))
+    .then_some(paragraph.block_bbox)
+    .flatten()
+}
+
+/// The box of `below` when it is the next wrapped line of the caption whose last line is `above`:
+/// a lone line set at the caption's left edge and size, directly beneath it, that opens no caption
+/// or list item of its own. A list block split into items leaves `is_list_item` unset, so the
+/// marker itself is checked.
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn caption_continuation(above: (f32, f32, f32, f32), below: &types::PdfParagraph) -> Option<(f32, f32, f32, f32)> {
+    let line = below.block_bbox?;
+    let height = above.3 - above.1;
+    let gap = above.1 - line.3;
+    (height > 0.0
+        && !below.text.contains('\n')
+        && !below.is_list_item
+        && !super::pipeline::looks_like_list_item(&below.text)
+        && !super::pipeline::is_bare_list_marker(&below.text)
+        && !super::pipeline::opens_with_caption_label(&below.text)
+        && (0.0..=MAX_CAPTION_LINE_GAP * height).contains(&gap)
+        && (line.0 - above.0).abs() <= MAX_CAPTION_LINE_DRIFT * height
+        && ((line.3 - line.1) - height).abs() <= MAX_CAPTION_LINE_DRIFT * height)
+        .then_some(line)
 }
 
 /// hOCR `x_fsize` attribute key, mirroring `ocr::hocr_parser::HOCR_FONT_SIZE_ATTRIBUTE`
@@ -444,8 +499,31 @@ pub(crate) fn segments_from_ocr_pages(
         .map(|paragraphs| {
             paragraphs
                 .iter()
-                .flat_map(|paragraph| paragraph.lines.iter())
-                .flat_map(|line| line.segments.iter().cloned())
+                .flat_map(|paragraph| {
+                    let mut segments = paragraph.lines.iter().flat_map(|line| &line.segments).peekable();
+                    let first = segments.next();
+                    let pending = first
+                        .filter(|segment| segments.peek().is_none() && segment.text == paragraph.text)
+                        .map(|_| paragraph.ocr_source_spans.as_slice())
+                        .filter(|spans| {
+                            (1..=2).contains(&spans.len())
+                                && spans
+                                    .iter()
+                                    .all(|span| span.replacement.as_ref().is_some_and(|(_, _, n)| *n == spans.len()))
+                        })
+                        .map(Box::from);
+                    first
+                        .into_iter()
+                        .chain(segments)
+                        .enumerate()
+                        .map(move |(index, segment)| {
+                            let mut segment = segment.clone();
+                            if index == 0 {
+                                segment.ocr_heading_spans = pending.clone();
+                            }
+                            segment
+                        })
+                })
                 .filter(|segment| !segment.text.trim().is_empty())
                 .collect()
         })
@@ -472,6 +550,13 @@ fn hocr_block_id(element: &crate::types::internal::InternalElement) -> Option<&s
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
 fn merge_ocr_block_paragraph(current: &mut types::PdfParagraph, next: types::PdfParagraph) {
     current.text.push('\n');
+    let offset = current.text.len();
+    current
+        .ocr_source_spans
+        .extend(next.ocr_source_spans.into_iter().map(|mut span| {
+            span.destination += offset;
+            span
+        }));
     current.text.push_str(&next.text);
     current.lines.extend(next.lines);
     current.block_bbox = match (current.block_bbox, next.block_bbox) {
@@ -506,6 +591,30 @@ pub(crate) fn ocr_doc_to_layout_paragraphs(
     min_confidence: f32,
     min_containment: f32,
     font_size_scale: OcrFontSizeScale,
+) -> Vec<types::PdfParagraph> {
+    ocr_doc_to_layout_paragraphs_ordered(
+        doc,
+        page_height_px,
+        hints,
+        min_confidence,
+        min_containment,
+        font_size_scale,
+        None,
+    )
+}
+
+#[cfg(all(feature = "ocr", feature = "layout-detection"))]
+pub(crate) type LayoutLineOrder<'a> = dyn FnMut(&[types::PdfParagraph]) -> Option<Vec<usize>> + 'a;
+
+#[cfg(all(feature = "ocr", feature = "layout-detection"))]
+pub(crate) fn ocr_doc_to_layout_paragraphs_ordered(
+    doc: &crate::types::internal::InternalDocument,
+    page_height_px: u32,
+    hints: &[types::LayoutHint],
+    min_confidence: f32,
+    min_containment: f32,
+    font_size_scale: OcrFontSizeScale,
+    order_lines: Option<&mut LayoutLineOrder<'_>>,
 ) -> Vec<types::PdfParagraph> {
     use crate::types::internal::ElementKind;
     let page_height = page_height_px as f32;
@@ -552,9 +661,31 @@ pub(crate) fn ocr_doc_to_layout_paragraphs(
         all_hint_indices.extend(hint_indices);
     }
 
+    if let Some(order) = order_lines.and_then(|rank| rank(&all_lines)) {
+        let mut seen = vec![false; all_lines.len()];
+        let valid = order.len() == all_lines.len()
+            && order
+                .iter()
+                .all(|&index| seen.get_mut(index).is_some_and(|slot| !std::mem::replace(slot, true)));
+        if valid {
+            all_lines = permute_ocr_lines(all_lines, &order);
+            all_hint_indices = permute_ocr_lines(all_hint_indices, &order);
+            element_indices = permute_ocr_lines(element_indices, &order);
+            block_ids = permute_ocr_lines(block_ids, &order);
+        }
+    }
     let result = regroup_layout_lines_by_element(all_lines, all_hint_indices, element_indices, block_ids);
     trace_conversion("ocr_doc_to_layout_paragraphs", doc, &result);
     result
+}
+
+#[cfg(all(feature = "ocr", feature = "layout-detection"))]
+fn permute_ocr_lines<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<_> = items.into_iter().map(Some).collect();
+    order
+        .iter()
+        .map(|&index| slots[index].take().expect("validated permutation"))
+        .collect()
 }
 
 #[cfg(all(any(feature = "ocr", feature = "ocr-pipeline"), feature = "layout-detection"))]
@@ -871,7 +1002,9 @@ fn make_ocr_block_paragraphs(
         let text_line_count = element.text.split('\n').count().max(1);
         let font_size =
             resolve_ocr_font_size_pt(element, block_bbox, text_line_count, font_size_scale, block_median_pt);
-        return vec![make_ocr_paragraph(element.text.clone(), lines, block_bbox, font_size)];
+        let mut paragraph = make_ocr_paragraph(element.text.clone(), lines, block_bbox, font_size);
+        paragraph.ocr_source_spans.clone_from(&element.ocr_source_spans);
+        return vec![paragraph];
     }
 
     split_body_group_at_list_markers(line_paragraphs)
@@ -903,13 +1036,51 @@ fn make_ocr_line_paragraphs(
     // are block-level averages, resolved once and applied uniformly to every line.
     let (is_bold, is_italic) = resolve_ocr_style_flags(element);
 
+    let mut offset = 0;
     text_lines
         .into_iter()
         .enumerate()
         .map(|(line_index, text)| {
-            make_ocr_line_paragraph(text, line_index, line_count, block_bbox, font_size, is_bold, is_italic)
+            let mut paragraph =
+                make_ocr_line_paragraph(text, line_index, line_count, block_bbox, font_size, is_bold, is_italic);
+            if let Some(heading_text) = heading_text_of_line(element, line_index, line_count)
+                && let Some(segment) = paragraph.lines.first_mut().and_then(|line| line.segments.first_mut())
+            {
+                segment.heading_text = Some(heading_text);
+            }
+            let line_end = offset + text.len();
+            for span in &element.ocr_source_spans {
+                if span.destination >= offset && span.destination + span.source.len() <= line_end {
+                    let mut span = span.clone();
+                    span.destination -= offset;
+                    paragraph.ocr_source_spans.push(span);
+                }
+            }
+            offset = line_end + 1;
+            paragraph
         })
         .collect()
+}
+
+/// The text the heading map counts for one line of an element of a merged page, or `None` when the
+/// element counts its own text. An element whose recorded text has another line count than the element
+/// counts its own text. ~keep
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+fn heading_text_of_line(
+    element: &crate::types::internal::InternalElement,
+    line_index: usize,
+    line_count: usize,
+) -> Option<Box<str>> {
+    let recorded = element
+        .attributes
+        .as_ref()?
+        .get(crate::types::internal::OCR_HEADING_TEXT_ATTRIBUTE)?;
+    if recorded.is_empty() {
+        return Some(Box::from(""));
+    }
+    let mut lines = recorded.split('\n');
+    let line = lines.nth(line_index)?;
+    (line_index + 1 + lines.count() == line_count).then(|| Box::from(line))
 }
 
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
@@ -944,8 +1115,8 @@ fn make_ocr_line_paragraph(
         (left, line_top - line_height, right, line_top)
     });
     let (x, baseline_y, width) = line_bbox
-        .map(|(left, bottom, right, _)| (left, bottom, right - left))
-        .unwrap_or((0.0, 0.0, DEFAULT_LINE_WIDTH));
+        .map(|(left, bottom, right, _)| (left, Some(bottom), right - left))
+        .unwrap_or((0.0, None, DEFAULT_LINE_WIDTH));
     let lines = if text.trim().is_empty() {
         Vec::new()
     } else {
@@ -1308,8 +1479,23 @@ fn build_body_paragraph(lines: Vec<types::PdfParagraph>) -> Option<types::PdfPar
     } else {
         DEFAULT_OCR_FONT_SIZE_PT
     };
+    let mut spans = Vec::new();
+    if !lines
+        .first()
+        .is_some_and(|line| super::pipeline::looks_like_list_item(&line.text))
+    {
+        let mut offset = 0;
+        for line in &lines {
+            spans.extend(line.ocr_source_spans.iter().cloned().map(|mut span| {
+                span.destination += offset;
+                span
+            }));
+            offset += line.text.len() + 1;
+        }
+    }
     let pdf_lines = lines.into_iter().flat_map(|line| line.lines).collect();
     let mut paragraph = make_ocr_paragraph(text, pdf_lines, bbox, font_size);
+    paragraph.ocr_source_spans = spans;
     paragraph.layout_class = layout_class;
     Some(paragraph)
 }
@@ -1371,8 +1557,8 @@ fn trim_blank_boundaries(mut lines: Vec<types::PdfParagraph>) -> Vec<types::PdfP
 fn union_bboxes(lines: &[types::PdfParagraph]) -> Option<(f32, f32, f32, f32)> {
     lines
         .iter()
-        .filter_map(|line| line.block_bbox)
-        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+        .map(|line| line.block_bbox)
+        .fold(None, super::geometry::union_bbox)
 }
 
 /// Master switch for [`reattach_ocr_layout_list_markers`].
@@ -1781,6 +1967,7 @@ fn make_ocr_paragraph(
         is_page_furniture: false,
         layout_class: None,
         layout_region_path: None,
+        ocr_source_spans: Vec::new(),
         caption_for: None,
         block_bbox,
     }
@@ -1791,28 +1978,34 @@ fn make_ocr_paragraph(
 fn make_ocr_pdf_line(
     text: &str,
     x: f32,
-    baseline_y: f32,
+    baseline_y: Option<f32>,
     width: f32,
     line_height: f32,
     font_size: f32,
     is_bold: bool,
     is_italic: bool,
 ) -> types::PdfLine {
+    let segment_y = baseline_y.unwrap_or(0.0);
     let segment = crate::pdf::hierarchy::SegmentData {
         text: text.to_string(),
         x,
-        y: baseline_y,
+        y: segment_y,
         width,
         height: line_height,
         font_size,
         is_bold,
         is_italic,
         is_monospace: false,
-        baseline_y,
+        baseline_y: segment_y,
         rotation_degrees: 0.0,
         assigned_role: None,
+        ocr_heading_spans: None,
+        heading_text: None,
+        ink_extent: None,
+        inferred_space_offsets: Vec::new(),
     };
     types::PdfLine {
+        native_scripts: Vec::new(),
         segments: vec![segment],
         baseline_y,
         dominant_font_size: font_size,
@@ -1827,6 +2020,35 @@ mod tests {
     use crate::types::extraction::BoundingBox;
     use crate::types::internal::{ElementKind, InternalDocument, InternalElement};
     use crate::types::ocr_elements::OcrElementLevel;
+
+    #[test]
+    fn boxless_ocr_line_cannot_match_a_layout_hint_at_its_placeholder_coordinates() {
+        let font_size = DEFAULT_OCR_FONT_SIZE_PT;
+        let text = "Chapter title";
+        let boxless = make_ocr_line_paragraph(text, 0, 1, None, font_size, false, false);
+        let mut measured =
+            make_ocr_line_paragraph(text, 0, 1, Some((0.0, 0.0, 100.0, font_size)), font_size, false, false);
+        measured.block_bbox = None;
+        let hint = types::LayoutHint {
+            class_name: types::LayoutHintClass::Title,
+            confidence: 0.9,
+            left: 0.0,
+            bottom: 0.0,
+            right: 100.0,
+            top: font_size,
+        };
+        let mut paragraphs = [boxless, measured];
+        let matches = super::super::layout_classify::apply_layout_overrides_with_matches(
+            &mut paragraphs,
+            &[hint],
+            0.5,
+            0.5,
+            None,
+        );
+        assert_eq!(matches, [None, Some(0)]);
+        assert_eq!(paragraphs[0].lines[0].segments[0].text, text);
+        assert_eq!(paragraphs[1].heading_level, Some(1));
+    }
 
     /// The three hOCR attribute keys this module reads are declared here as literals
     /// rather than imported, because `ocr::hocr_parser` is behind `feature = "ocr"`
@@ -1880,6 +2102,160 @@ mod tests {
             "First soft-wrapped body line\ncontinues on the next visual line"
         );
         assert_eq!(paragraphs[0].lines.len(), 2);
+    }
+
+    fn element_recording_heading_text(text: &str, recorded: &str) -> InternalDocument {
+        let mut doc = InternalDocument::new("test");
+        let mut elem = InternalElement::text(
+            ElementKind::OcrText {
+                level: OcrElementLevel::Block,
+            },
+            text,
+            0,
+        );
+        elem.bbox = Some(BoundingBox {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 200.0,
+            y1: 50.0,
+        });
+        elem.attributes.get_or_insert_with(Default::default).insert(
+            crate::types::internal::OCR_HEADING_TEXT_ATTRIBUTE.to_owned(),
+            recorded.to_owned(),
+        );
+        doc.push_element(elem);
+        doc
+    }
+
+    fn counted_texts(doc: &InternalDocument) -> Vec<Option<String>> {
+        let paragraphs = ocr_doc_to_paragraphs(doc, 1000, OcrFontSizeScale::uniform(1.0));
+        let pages = [paragraphs];
+        segments_from_ocr_pages(&pages)
+            .remove(0)
+            .into_iter()
+            .map(|segment| segment.heading_text.map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn an_element_records_the_text_the_heading_map_counts_for_each_of_its_lines() {
+        let doc = element_recording_heading_text("alpha bravo charlie\ndelta echo", "alpha bravo\ndelta");
+        assert_eq!(
+            counted_texts(&doc),
+            [Some("alpha bravo".to_owned()), Some("delta".to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_element_recording_no_text_counts_nothing_for_every_line() {
+        let doc = element_recording_heading_text("alpha bravo\ndelta echo", "");
+        assert_eq!(counted_texts(&doc), [Some(String::new()), Some(String::new())]);
+    }
+
+    #[test]
+    fn an_element_recording_another_line_count_counts_its_own_text() {
+        let doc = element_recording_heading_text("alpha bravo\ndelta echo", "alpha");
+        assert_eq!(counted_texts(&doc), [None, None]);
+    }
+
+    fn sparse_line_document(lines: &[(&str, f64, f64)]) -> InternalDocument {
+        let mut doc = InternalDocument::new("test");
+        for (index, (text, left, top)) in lines.iter().enumerate() {
+            let mut element = InternalElement::text(
+                ElementKind::OcrText {
+                    level: OcrElementLevel::Block,
+                },
+                *text,
+                0,
+            );
+            element.bbox = Some(BoundingBox {
+                x0: *left,
+                y0: *top,
+                x1: 2128.0,
+                y1: top + 39.0,
+            });
+            let mut attributes = ahash::AHashMap::new();
+            attributes.insert("hocr_block_id".to_owned(), format!("block_1_{index}"));
+            element.attributes = Some(attributes);
+            doc.push_element(element);
+        }
+        doc
+    }
+
+    /// docling_scanned.pdf page 9: a sparse read puts each wrapped line of the Figure 4 caption in
+    /// its own block, and the caption is one paragraph.
+    #[test]
+    fn sparse_ocr_caption_lines_join_into_one_paragraph() {
+        let doc = sparse_line_document(&[
+            ("Body text above the figure.", 457.0, 2000.0),
+            ("Figure 4: Table 1 from the DocLayNet paper", 457.0, 2173.0),
+            ("and in JSON representation (C). Spanning table cells", 458.0, 2219.0),
+            ("grid coordinates in the table.", 458.0, 2264.0),
+            ("fields of each table cell (C).", 458.0, 2312.0),
+            ("Text after a paragraph break", 457.0, 2420.0),
+        ]);
+
+        let paragraphs = ocr_doc_to_paragraphs(&doc, 3346, OcrFontSizeScale::uniform(1.0));
+
+        let texts: Vec<_> = paragraphs.iter().map(|paragraph| paragraph.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Body text above the figure.",
+                "Figure 4: Table 1 from the DocLayNet paper\nand in JSON representation (C). Spanning table cells\n\
+                 grid coordinates in the table.\nfields of each table cell (C).",
+                "Text after a paragraph break",
+            ]
+        );
+        assert_eq!(paragraphs[1].lines.len(), 4);
+    }
+
+    #[test]
+    fn sparse_ocr_lines_without_a_caption_label_stay_separate() {
+        let doc = sparse_line_document(&[
+            (
+                "This technical report introduces Docling, an easy to use, self-contained, MIT-",
+                457.0,
+                2173.0,
+            ),
+            (
+                "licensed open-source package for PDF document conversion.",
+                458.0,
+                2219.0,
+            ),
+            ("Figure 4: A caption", 457.0, 2264.0),
+            ("Figure 5: The next caption", 457.0, 2310.0),
+            ("an indented line is no continuation", 600.0, 2356.0),
+        ]);
+
+        let paragraphs = ocr_doc_to_paragraphs(&doc, 3346, OcrFontSizeScale::uniform(1.0));
+
+        assert_eq!(paragraphs.len(), 5);
+    }
+
+    #[test]
+    fn sparse_ocr_list_items_beneath_a_caption_stay_separate() {
+        let doc = sparse_line_document(&[
+            ("Figure 4: A caption", 457.0, 2173.0),
+            ("1. First listed step", 457.0, 2219.0),
+            ("2. Second listed step", 457.0, 2264.0),
+            ("Figure 5: Another caption", 457.0, 2400.0),
+            ("3.", 457.0, 2446.0),
+        ]);
+
+        let paragraphs = ocr_doc_to_paragraphs(&doc, 3346, OcrFontSizeScale::uniform(1.0));
+
+        let texts: Vec<_> = paragraphs.iter().map(|paragraph| paragraph.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Figure 4: A caption",
+                "1. First listed step",
+                "2. Second listed step",
+                "Figure 5: Another caption",
+                "3.",
+            ]
+        );
     }
 
     /// #713: the non-layout OCR route (`ocr_doc_to_paragraphs`, used whenever
@@ -2372,6 +2748,16 @@ mod tests {
         assert_eq!(paragraphs[0].text, "real content");
     }
 
+    #[test]
+    fn ocr_line_baseline_requires_a_source_box() {
+        let located = make_ocr_line_paragraph("at the origin", 0, 1, Some((8.0, 0.0, 40.0, 12.0)), 12.0, false, false);
+        let boxless = make_ocr_line_paragraph("with no box", 0, 1, None, 12.0, false, false);
+        assert_eq!(located.lines[0].baseline_y, Some(0.0));
+        assert_eq!(boxless.lines[0].baseline_y, None);
+        assert_eq!(boxless.lines[0].segments[0].baseline_y, 0.0);
+        assert_eq!(boxless.lines[0].segments[0].width, 100.0);
+    }
+
     /// Test that whitespace-only lines and their exact text remain in the OCR block.
     #[test]
     fn test_ocr_doc_whitespace_lines_text_preserved() {
@@ -2400,11 +2786,11 @@ mod tests {
         let para_1_y = 1000.0 - 10.0 - line_height;
         let para_2_y = 1000.0 - 10.0 - 3.0 * line_height;
         assert!(
-            (paragraphs[0].lines[0].baseline_y - para_1_y).abs() < 0.1,
+            (paragraphs[0].lines[0].baseline_y.unwrap() - para_1_y).abs() < 0.1,
             "Line 1 Y position incorrect"
         );
         assert!(
-            (paragraphs[0].lines[1].baseline_y - para_2_y).abs() < 0.1,
+            (paragraphs[0].lines[1].baseline_y.unwrap() - para_2_y).abs() < 0.1,
             "Line 2 Y position incorrect"
         );
     }
@@ -2439,16 +2825,16 @@ mod tests {
         let expected_line_height = 80.0 / 3.0;
 
         assert!(
-            (paragraphs[0].lines[0].baseline_y - (990.0 - expected_line_height)).abs() < 0.1,
+            (paragraphs[0].lines[0].baseline_y.unwrap() - (990.0 - expected_line_height)).abs() < 0.1,
             "Line1 baseline is incorrect: {}",
-            paragraphs[0].lines[0].baseline_y
+            paragraphs[0].lines[0].baseline_y.unwrap()
         );
         let first_segment = &paragraphs[0].lines[0].segments[0];
         assert!((first_segment.y + first_segment.height - 990.0).abs() < 0.1);
         assert!(
-            (paragraphs[0].lines[1].baseline_y - (990.0 - 3.0 * expected_line_height)).abs() < 0.1,
+            (paragraphs[0].lines[1].baseline_y.unwrap() - (990.0 - 3.0 * expected_line_height)).abs() < 0.1,
             "Line3 baseline is incorrect: {}",
-            paragraphs[0].lines[1].baseline_y
+            paragraphs[0].lines[1].baseline_y.unwrap()
         );
     }
 
@@ -2507,7 +2893,7 @@ mod tests {
         });
         let mut attrs = AHashMap::new();
         attrs.insert("x_bold_fraction".to_string(), "1".to_string());
-        // `InternalElement::with_attributes` is gated on the xml/hwpx features, which the
+        // `InternalElement::with_attributes` is gated on the xml feature, which the
         // OCR test set does not enable; assign the public field directly instead.
         elem.attributes = Some(attrs);
         doc.push_element(elem);
@@ -2580,7 +2966,7 @@ mod tests {
         let mut attrs = AHashMap::new();
         attrs.insert("x_bold_fraction".to_string(), "not-a-number".to_string());
         attrs.insert("x_italic_fraction".to_string(), "5.0".to_string());
-        // `InternalElement::with_attributes` is gated on the xml/hwpx features, which the
+        // `InternalElement::with_attributes` is gated on the xml feature, which the
         // OCR test set does not enable; assign the public field directly instead.
         elem.attributes = Some(attrs);
         doc.push_element(elem);
@@ -2631,7 +3017,8 @@ mod tests {
         assert_eq!(paragraphs[0].heading_level, Some(1));
         assert_eq!(paragraphs[1].heading_level, None);
 
-        let assembled = crate::pdf::structure::assemble_internal_document(vec![paragraphs], &[], None, &[]);
+        let assembled =
+            crate::pdf::structure::assemble_internal_document(vec![paragraphs], &[], None, &[], &Default::default());
         assert_eq!(assembled.elements.len(), 2);
         assert_eq!(assembled.elements[0].kind, ElementKind::Heading { level: 1 });
         assert_eq!(assembled.elements[1].kind, ElementKind::Paragraph);
@@ -3159,7 +3546,8 @@ mod tests {
         assert_eq!(paragraphs[0].text, "Document title");
         assert_eq!(paragraphs[1].text, "Body text");
 
-        let assembled = crate::pdf::structure::assemble_internal_document(vec![paragraphs], &[], None, &[]);
+        let assembled =
+            crate::pdf::structure::assemble_internal_document(vec![paragraphs], &[], None, &[], &Default::default());
         assert_eq!(assembled.elements.len(), 2);
         assert_eq!(assembled.elements[0].kind, ElementKind::Heading { level: 1 });
         assert_eq!(assembled.elements[1].kind, ElementKind::Paragraph);
@@ -3349,7 +3737,7 @@ mod tests {
         let line = make_ocr_pdf_line(
             text,
             left,
-            bottom,
+            Some(bottom),
             right - left,
             top - bottom,
             DEFAULT_OCR_FONT_SIZE_PT,
@@ -3503,7 +3891,7 @@ mod tests {
         height: f32,
         font_size: f32,
     ) -> types::PdfParagraph {
-        let line = make_ocr_pdf_line(text, x, y, width, height, font_size, false, false);
+        let line = make_ocr_pdf_line(text, x, Some(y), width, height, font_size, false, false);
         make_ocr_paragraph(
             text.to_string(),
             vec![line],
@@ -3514,7 +3902,7 @@ mod tests {
 
     /// #760: on a page with a PDF `/Rotate 270`, the marker/body pair measured on
     /// fixture `ordinance_2197` (marker `y=2378.0 h=65.0`, body `y=1324.0
-    /// h=933.0`, `font_size=30.0` -- see `pipeline::tests::ocr_frame_270_...`
+    /// h=933.0`, `font_size=30.0` -- see `pipeline::tests::markers_and_scripts::ocr_frame_270_...`
     /// for the derivation of the exact numbers) must be rejoined once
     /// `page_rotation_degrees` is threaded through to
     /// `pipeline::accepts_detached_list_marker` as `DetachedMarkerFrame::OcrOnPage(270)`.
@@ -3916,4 +4304,74 @@ mod tests {
         );
         assert_eq!(result[1].text, "2. Second item");
     }
+}
+
+#[cfg(all(test, feature = "ocr"))]
+mod occurrence_provenance_tests {
+    use super::project_ocr_adapter_occurrence;
+
+    #[test]
+    fn adapter_splits_repeated_words_and_shifts_merged_provenance() {
+        use super::{OcrFontSizeScale, make_ocr_line_paragraphs, merge_ocr_block_paragraph};
+        use crate::types::internal::{ElementKind, InternalElement, OcrSourceSpan};
+        let mut owner = InternalElement::text(ElementKind::Paragraph, "wi\nwi", 0).with_index(7);
+        owner.ocr_source_spans.push(OcrSourceSpan {
+            owner: owner.id.clone(),
+            occurrence: 42,
+            replacement: None,
+            insertion: None,
+            panel_order: None,
+            source: 3..5,
+            destination: 3,
+        });
+        let mut lines = make_ocr_line_paragraphs(&owner, 100.0, OcrFontSizeScale::uniform(1.0), None);
+        assert!(lines[0].ocr_source_spans.is_empty());
+        let second = lines.pop().unwrap();
+        assert_eq!(second.ocr_source_spans[0].destination, 0);
+        merge_ocr_block_paragraph(&mut lines[0], second);
+        assert_eq!(lines[0].text, "wi\nwi");
+        assert_eq!(lines[0].ocr_source_spans, owner.ocr_source_spans);
+    }
+
+    #[test]
+    fn repeated_text_maps_only_the_emitted_owner_across_split_and_merge() {
+        let owner = "wi\nwi";
+        let paragraphs = ["wi", "prefix\nwi"];
+        let emitted = [(0..2, 0, 0..2), (3..5, 1, 7..9)];
+        assert_eq!(
+            project_ocr_adapter_occurrence(owner, 3..5, &paragraphs, &emitted),
+            Some((1, 7..9))
+        );
+        assert!(project_ocr_adapter_occurrence(owner, 3..5, &paragraphs, &emitted[..1]).is_none());
+        let duplicate = [(3..5, 0, 0..2), (3..5, 1, 7..9)];
+        assert!(project_ocr_adapter_occurrence(owner, 3..5, &paragraphs, &duplicate).is_none());
+        assert!(project_ocr_adapter_occurrence(owner, 1..4, &paragraphs, &emitted).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "ocr"))]
+fn project_ocr_adapter_occurrence(
+    owner: &str,
+    occurrence: std::ops::Range<usize>,
+    paragraphs: &[&str],
+    emitted: &[(std::ops::Range<usize>, usize, std::ops::Range<usize>)],
+) -> Option<(usize, std::ops::Range<usize>)> {
+    if occurrence.is_empty() {
+        return None;
+    }
+    let mut candidates = emitted
+        .iter()
+        .filter(|(source, _, _)| occurrence.start < source.end && source.start < occurrence.end);
+    let (source, paragraph, destination) = candidates.next()?;
+    if candidates.next().is_some()
+        || occurrence.start < source.start
+        || occurrence.end > source.end
+        || owner.get(source.clone())? != paragraphs.get(*paragraph)?.get(destination.clone())?
+    {
+        return None;
+    }
+    let start = destination.start.checked_add(occurrence.start - source.start)?;
+    let end = start.checked_add(occurrence.len())?;
+    paragraphs.get(*paragraph)?.get(start..end)?;
+    Some((*paragraph, start..end))
 }

@@ -2,33 +2,9 @@ name: CI Lint
 
 on:
   push:
-    branches: [main, chore/alef-fixes]
-    paths:
-      - "crates/**"
-      - "packages/**"
-      - "e2e/**"
-      - "tools/**"
-      - "docs-site/**"
-      - "scripts/**"
-      - "*.toml"
-      - "*.yaml"
-      - "*.yml"
-      - "*.md"
-      - ".github/**"
-      - ".task/**"
-      - ".gitmodules"
-      - "Taskfile.yml"
-      - "alef.toml"
-      - "pyproject.toml"
-      - "plugin/**"
-      - ".ai-rulez/**"
-      - ".claude-plugin/**"
-      - ".agents/plugins/**"
-      - "test_documents"
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
     paths:
+      - "vendored/**"
       - "crates/**"
       - "packages/**"
       - "e2e/**"
@@ -39,10 +15,20 @@ on:
       - "*.yaml"
       - "*.yml"
       - "*.md"
+      - "LICENSE"
+      - "THIRD_PARTY_LICENSES.md"
+      # Root lockfiles. This job runs `uv sync --locked` and, through the poly hooks,
+      # cargo-deny against Cargo.lock -- but neither file matched any pattern above, so the
+      # one change that fixes a stale lock could not trigger the job that rejects it. A root
+      # uv.lock pinning xberg at 1.1.6 survived two releases that way. ~keep
+      - "uv.lock"
+      - "Cargo.lock"
+      - "mise.lock"
+      - "mise.ci.lock"
+      - "package.json"
       - ".github/**"
-      - ".task/**"
+      - "mise-tasks/**"
       - ".gitmodules"
-      - "Taskfile.yml"
       - "alef.toml"
       - "pyproject.toml"
       - "plugin/**"
@@ -60,51 +46,140 @@ permissions:
   contents: read
 
 jobs:
+  toolchain:
+    if: github.ref == 'refs/heads/main'
+    name: Toolchain baseline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: xberg-io/actions/check-toolchain@v1
+
   governance-validation:
+    if: github.ref == 'refs/heads/main'
     name: AI governance validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Install Task
-        uses: xberg-io/actions/install-task@54a96fe62890b0843bb33365f72926b6415c06f9
+      - uses: actions/checkout@v7
+      - name: Install Python and Node
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: python node
       - name: Validate AI governance inputs
-        run: task governance:verify
+        run: mise run governance:verify
+      - name: Test that ai-rulez stays unpinned
+        run: mise run governance:test
 
   benchmark-scripts:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Benchmark script regressions
     runs-on: ubuntu-latest
+    env:
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     steps:
       - uses: actions/checkout@v7
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+        with:
+          submodules: true
+      - name: Install Python and uv
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: python uv
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
       - name: Validate benchmark scripts
-        run: task benchmark:validate:scripts
+        run: mise run benchmark:validate:scripts
+      - name: Enforce main-only CI
+        run: mise run ci:verify:main-only
       - name: Validate Publish workflow contracts
-        run: python3 scripts/ci/test_publish_workflow_contracts.py
+        run: mise run release:test:contracts
+      - name: Test Python archive publication
+        run: mise run python:publish:archive:test
+      - name: Test the layout-annotation importer
+        run: mise run benchmark:validate:layout-annotations
+      - name: Test the fixture generator
+        run: mise run fixtures:test
+      - name: Test the classic OCR cache acceptance harness
+        run: mise run test:classic-ocr-cache:harness
+      - name: Test the PP-DocLayoutV3 cross-runtime comparison
+        run: mise run test:v3-cross-runtime
 
   plugin-freshness:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Plugin bundle freshness
     runs-on: ubuntu-latest
+    env:
+      # mise.ci.toml adds Python 3.11 for the Hermes test's `uv run --python 3.11`. ~keep
+      MISE_ENV: ci
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     steps:
       - uses: actions/checkout@v7
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      # The plugin version must track the core crate version (task version:sync keeps it
+      - name: Install Python, uv and Node
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: python uv node
+      - name: Install ai-rulez
+        uses: xberg-io/actions/setup-ai-rulez@v1
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
+      # The plugin version must track the core crate version (mise run version:sync keeps it
       # pinned via sync_integration_versions.py). Guards against a core bump landing
       # without the plugin version following — verify --plugin alone would not catch it. ~keep
       - name: Verify plugin version tracks core
         run: python3 scripts/sync_integration_versions.py --check
       # Byte-verify the ai-rulez-generated coding-agent plugin bundles under plugin/
-      # match plugin/.ai-rulez (BLAKE3 provenance). Pinned to the ai-rulez version that
-      # generates them; bump in lockstep with the generator. Regenerate with
-      # `task plugin:generate`. ~keep
+      # match plugin/.ai-rulez (BLAKE3 provenance), with the latest ai-rulez release that also
+      # regenerates them (org ADR-0015). ~keep
       - name: Verify generated plugin bundles are current
-        run: uvx ai-rulez==4.11.0 verify --recursive --plugin --if-configured
+        run: |
+          ai-rulez verify --plugin
+      - name: Verify OpenCode tools and packed Pi resources
+        run: mise run plugin:test
+
+      - name: Validate Hermes distribution metadata
+        shell: bash
+        run: |
+          wheel_dir=$(mktemp -d)
+          [ -n "$wheel_dir" ] && [ -d "$wheel_dir" ]
+          uv build --wheel --out-dir "$wheel_dir" plugin/.hermes/package
+          wheels=("$wheel_dir"/*.whl)
+          [ "${#wheels[@]}" -eq 1 ] && [ -f "${wheels[0]}" ]
+          uvx --from twine==7.0.0 --with packaging==26.3 twine check --strict "${wheels[0]}"
+      - name: Verify Hermes discovery and tool calls
+        run: uv run --no-project --python 3.11 --with mcp==2.3.0 --with PyYAML==6.0.3 python scripts/tests/test_hermes_plugin.py
+
+      - name: Verify public skills and export ownership
+        run: |
+          python3 scripts/tests/test_public_skills.py
+          python3 scripts/sync_public_skills.py --check
+
+      - name: Verify actual npm launcher working directory
+        run: python3 scripts/tests/test_mcp_launcher_cwd.py
+
+      - name: Verify xberg-tesseract build-script warnings
+        run: python3 scripts/tests/test_tesseract_build_warnings.py
 
   submodule-gitlinks:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Submodule gitlinks reachable
     runs-on: ubuntu-latest
     steps:
@@ -122,7 +197,8 @@ jobs:
         run: scripts/ci/check-submodule-gitlinks.sh --on-fetch-failure=fail
 
   ruby-windows-features:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Ruby Windows feature agreement
     runs-on: ubuntu-latest
     steps:
@@ -137,45 +213,82 @@ jobs:
       - name: Verify the Windows Ruby leg's features match the core bundle
         run: scripts/ci/check-ruby-windows-features.sh
 
-  alef-readme-paths:
-    if: github.event.pull_request.draft != true
-    name: Alef readme/docs paths resolve
+  ffi-declaration-parity:
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
+    name: Hand-declared FFI surfaces match the emitted header
     runs-on: ubuntu-latest
     steps:
+      # submodules: false -- reads the committed header, NativeMethods.cs, NativeLib.java
+      # and the RID template; no fixtures. ~keep
       - uses: actions/checkout@v7
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
         with:
-          version: "0.12.5"
-          python-version: "3.11"
+          submodules: false
+      - name: Install mise
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install: "false"
+      # C# DllImport and Java Panama FunctionDescriptor both restate every native signature
+      # by hand, and neither restatement is checked at build time, so a wrong declaration
+      # compiles clean and misbehaves only when the call runs. GH#1595 shipped that way in
+      # BOTH: a six-parameter function declared with three, whose int32_t status was then
+      # dereferenced as a pointer. Go is exempt -- cgo type-checks against the header. ~keep
+      - name: Verify FFI declaration checker and compare surfaces
+        run: mise run ffi:verify:declarations
+
+  alef-readme-paths:
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
+    name: Alef readme/docs paths resolve
+    runs-on: ubuntu-latest
+    env:
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Python and uv
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: python uv
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
       # Static check: every readme/docs path alef.toml points at (templates,
       # snippets_dir + snippet_language overrides, CLI/MCP doc sources, skills
       # template_dir) must resolve on disk. Catches a class of bug that
       # previously needed a full ~10-minute `alef all` regen cycle per broken
       # path to discover -- this finds all of them in under a second. ~keep
       - name: Verify alef.toml readme/docs paths resolve
-        run: task alef:verify:readme-paths
+        run: mise run alef:verify:readme-paths
       # GH#1387: the FFI crate selects core features by hand (it cannot use `full`
-      # -- cf7fa0533d dropped it to keep libheif/candle out of Swift's zigbuild
-      # Linux targets), and that hand list silently lost eight formats. The fix was
+      # -- cf7fa0533d originally dropped it to keep the then-native HEIF codec and
+      # candle out of Swift's zigbuild Linux targets, and candle still prevents `full`),
+      # and that hand list silently lost eight formats. The fix was
       # applied to the GENERATED manifest, so the next regen reverted it invisibly:
       # `alef verify` compares an inputs hash, not content, and is green on a
       # manifest faithfully generated from a wrong source. This asserts alef.toml
       # AND the generated manifest both carry the formats. ~keep
       - name: Verify the native FFI build still selects every document format
-        run: task alef:verify:ffi-formats
+        run: mise run alef:verify:ffi-formats
       - name: Verify published format counts match the MIME registry
-        run: task supported-counts:verify
+        run: mise run supported-counts:verify
       # GH#1443: per-target feature aggregates in crates/xberg/Cargo.toml (windows-target,
-      # formats-no-heic, full-no-heic, macos-intel-target, windows-gnu-target) are hand-maintained
+      # formats-no-heic, full-no-candle, windows-gnu-target) are hand-maintained
       # supersets/subsets of `full` and silently drift when a feature is added to `full` without
       # updating them -- windows-target lost nine code-bearing features this way before
       # `45bbd99088` restored them by hand. Nothing else in CI compiles both sides to compare
       # them, so this only catches it statically, before the next silent regression ships. ~keep
       - name: Verify per-target feature aggregates match `full`
-        run: task verify:feature-parity
+        run: mise run verify:feature-parity
       # Every image failed to build for weeks because `.dockerignore` excludes everything and
       # re-includes an allowlist: a new workspace member gained its Dockerfile `COPY` but no
       # allowlist entry, so buildx aborted with `not found` before compiling. The Docker workflow
@@ -184,19 +297,22 @@ jobs:
       # and every COPYd path survives .dockerignore -- because coverage alone was green
       # throughout the outage. ~keep
       - name: Verify every workspace crate survives .dockerignore
-        run: task verify:docker-crates
+        run: mise run verify:docker-crates
       # docs-site/src/content/docs/changelog.md is a hand-maintained copy of
       # CHANGELOG.md -- nothing generates it and nothing synced it, so it silently
       # fell a full release behind (repo at 1.1.0, published docs still at 1.0.14).
       # Asserts every release section is present AND byte-identical, so neither a
       # missed release nor a one-sided edit can drift again. ~keep
       - name: Verify the docs-site changelog is in sync
-        run: task docs:verify:changelog
+        run: mise run docs:verify:changelog
 
   alef-bindings-freshness:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Alef-generated bindings freshness
     runs-on: ubuntu-latest
+    env:
+      POLY_TRUST: "1"
     steps:
       - uses: actions/checkout@v7
       # `alef verify` hashes the same alef.toml [[crates.source_crates]] entries
@@ -234,24 +350,75 @@ jobs:
           mv .polyrepo-siblings/crawlberg ../crawlberg
           mv .polyrepo-siblings/html-to-markdown ../html-to-markdown
           rmdir .polyrepo-siblings
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      # Poly's Java formatter runs on the configured JDK. Ubuntu's default JRE is 17, while
+      # generated Java is formatted with the repository's Java 25 toolchain; keep verification
+      # on that same toolchain so eight wrapped declarations do not oscillate in CI. ~keep
+      - name: Install Java
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: java
+      - name: Verify Poly formatter scopes
+        run: mise run poly:verify:tool-scopes
+      - name: Setup Rust for Alef metadata
+        uses: xberg-io/actions/setup-rust@v1
+        with:
+          components: rust-src, rustfmt, clippy
+          use-sccache: "false"
+          disable-cache: "true"
+          install-llvm-cov: "false"
       # install-alef reads alef.toml's [workspace] alef_version and installs that
       # exact pinned build, so this job doesn't go red every time alef cuts a
-      # release -- same hermeticity guarantee install-task gives the Task binary. ~keep
+      # release -- same hermeticity guarantee mise.lock gives the mise tools. ~keep
       - name: Install alef CLI
         uses: xberg-io/actions/install-alef@v1
         # alef is a third-party tool. The job-wide `-D warnings` turns its own
         # lint warnings into build errors, which has no bearing on this repo. ~keep
         env:
           RUSTFLAGS: ""
-      # `alef verify` (aliased as `task alef:verify`) is a purpose-built freshness
+      # Generated Markdown and Rust bindings are committed after the same Poly formatting
+      # pass used by `alef all`. Alef verifies the formatted render when Poly is
+      # available; without it this job compared raw backend output and reported false drift. ~keep
+      # Poly delegates Java formatting to the executables on PATH. Pin the same formatter chain
+      # used for the committed Alef output; google-java-format alone is insufficient because Poly
+      # 0.28.0 still applies the enabled clang-format catalog tool to Java despite its `files` glob.
+      # LLVM 18 and 23 disagree on eight generated declarations. ~keep
+      - name: Install Java formatter chain
+        env:
+          GOOGLE_JAVA_FORMAT_VERSION: "1.36.1"
+          GOOGLE_JAVA_FORMAT_SHA256: "25b400f003089d23cc5320cdaf1a16cabee19b8aa3434d0ff021b3d9f42154b4"
+          CLANG_FORMAT_VERSION: "23.1.1"
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/google-java-format"
+          mkdir -p "$install_dir/bin"
+          jar="$install_dir/google-java-format-${GOOGLE_JAVA_FORMAT_VERSION}-all-deps.jar"
+          curl --fail --location --silent --show-error \
+            "https://github.com/google/google-java-format/releases/download/v${GOOGLE_JAVA_FORMAT_VERSION}/google-java-format-${GOOGLE_JAVA_FORMAT_VERSION}-all-deps.jar" \
+            --output "$jar"
+          echo "${GOOGLE_JAVA_FORMAT_SHA256}  ${jar}" | sha256sum --check --strict
+          printf '#!/usr/bin/env bash\nexec java -jar %q "$@"\n' "$jar" >"$install_dir/bin/google-java-format"
+          chmod +x "$install_dir/bin/google-java-format"
+          echo "$install_dir/bin" >>"$GITHUB_PATH"
+          "$install_dir/bin/google-java-format" --version
+          clang_venv="$RUNNER_TEMP/clang-format"
+          python3 -m venv "$clang_venv"
+          "$clang_venv/bin/pip" install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --no-deps \
+            --only-binary=:all: \
+            "clang-format==${CLANG_FORMAT_VERSION}"
+          echo "$clang_venv/bin" >>"$GITHUB_PATH"
+          "$clang_venv/bin/clang-format" --version
+      - name: Install poly
+        uses: polylint/polylint@v0
+        with:
+          version: "0.36.1"
+      # `alef verify` (aliased as `mise run alef:verify`) is a purpose-built freshness
       # check: it recomputes each generated file's expected hash from the current
-      # Rust source and compares it to what's committed, without writing any files
-      # or running poly's post-generation formatters. That sidesteps the
-      # git-diff-after-regen trap the e2e freshness check uses (`task e2e:verify`),
-      # where formatter-only reflow of freshly generated output would show up as a
-      # spurious diff. Never run `alef all --clean` here -- `alef generate --lang X`
+      # Rust source, applies the configured formatter to the in-memory render, and
+      # compares it to what's committed without writing files. Never run
+      # `alef all --clean` here -- `alef generate --lang X`
       # deletes every other language's output, and even the safe `alef all` variant
       # means a full 15-language regen (minutes, not the sub-second cost of verify).
       # Blocking as of the b1c7c2a328 regen, which cleared the crates/xberg-node
@@ -259,12 +426,45 @@ jobs:
       # --all-targets` is clean on that tree). With the mask gone it correctly
       # goes red on a stale tree, which is the point. ~keep
       - name: Verify alef-generated bindings are current
-        run: task alef:verify
+        run: mise run alef:verify
+      # `alef verify` above compares each generated file's hash to a hash of its own
+      # generation inputs, so it is green whenever a regen would reproduce the tree --
+      # including when a field was never wired into the generator's field list at all,
+      # because then a regen changes nothing and no hash moves (GH#1745: a field added
+      # to ExtractionConfig shipped absent from every binding while this job stayed
+      # green throughout). This asserts the cheaper structural property instead: every
+      # tracked config field's name appears somewhere in each language's own generated
+      # surface. It does not require a full `alef all --clean` regen or the sibling
+      # polyrepo checkouts above. ~keep
+      - name: Verify tracked config fields reach every binding surface
+        run: mise run alef:verify:fields
+      # `alef verify` above already reports schema drift, but only as an informational
+      # log line buried in its full-surface output -- it never fails, by upstream design:
+      # a version-stamp-only difference still describes the same alef.toml config surface,
+      # so editor validation stays correct either way (confirmed against alef 0.85.16's
+      # `alef schema --help`). `alef schema --check` is the strict form and fails on that
+      # same stamp-only drift, so it is deliberately NOT used to fail this job -- that would
+      # force a schema-refresh commit on every alef version bump for a file nothing in this
+      # repo consumes (no $schema reference, no editor config, no other CI job reads it).
+      # Surface it as a workflow annotation instead, so it's visible in the PR checks UI
+      # without adding a hard gate for a difference alef itself calls informational. ~keep
+      - name: Check vendored alef schema freshness (informational)
+        run: |
+          if ! output=$(alef schema --check 2>&1); then
+            echo "::warning::${output}"
+          fi
 
   e2e-freshness:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Generated e2e suites freshness
     runs-on: ubuntu-latest
+    env:
+      POLY_TRUST: "1"
+      MISE_ENV: ci
+      MISE_PYTHON_VERSION: "3.11.18"
+      # uv must use the interpreter mise installed, not download its own. ~keep
+      UV_PYTHON_PREFERENCE: only-system
     steps:
       - uses: actions/checkout@v7
       # alef.toml's [[crates.source_crates]] entries hash Rust sources living in
@@ -308,20 +508,43 @@ jobs:
           mv .polyrepo-siblings/crawlberg ../crawlberg
           mv .polyrepo-siblings/html-to-markdown ../html-to-markdown
           rmdir .polyrepo-siblings
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      - name: Install Python and uv
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: python uv
+      # BEAM stays on its setup action until mise's Erlang/Elixir install is evaluated. ~keep
       - name: Install Elixir formatter
         uses: xberg-io/actions/setup-elixir@v1
         with:
           elixir-version: "1.19"
           otp-version: "28"
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - name: Resolve the mise Python version
+        id: mise-python
+        shell: bash
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache uv downloads
+        uses: actions/cache@v6
         with:
-          version: "0.12.5"
-          python-version: "3.11"
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-${{ steps.mise-python.outputs.version }}-
       - name: Install E2E formatter
         run: uv sync --locked --only-group dev --no-install-workspace
+      # `[crates.e2e.format] dart` runs `dart format` on e2e/dart during `alef e2e generate`,
+      # and alef 0.95.0 fails the run on a formatter exit code instead of deferring it, so
+      # this job needs the same SDK the dart e2e leg and the snippet gate below use. ~keep
+      # Dart/Flutter stay on their setup action (toolchain-management rule). ~keep
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: "3.13.7"
+      # Dart infers formatting language rules from package_config.json, created by pub get. ~keep
+      - name: Resolve Dart binding dependencies
+        working-directory: packages/dart
+        run: dart pub get
+      - name: Resolve Dart E2E dependencies
+        working-directory: e2e/dart
+        run: dart pub get --enforce-lockfile
       - name: Install alef CLI
         uses: xberg-io/actions/install-alef@v1
         # alef is a third-party tool. The job-wide `-D warnings` turns its own
@@ -333,23 +556,35 @@ jobs:
       # formatted files. The bindings job deliberately omits them because `alef verify`
       # recomputes hashes without writing or formatting generated files. ~keep
       - name: Install poly
-        uses: Goldziher/poly@v0
-      # `task e2e:verify` (`alef e2e generate` then `git diff --exit-code e2e/`)
+        uses: polylint/polylint@v0
+        with:
+          version: "0.36.1"
+      # `mise run e2e:verify` (`alef e2e generate` then `git diff --exit-code e2e/`)
       # was previously invoked by nothing -- it was only named in a comment on
       # the alef-bindings-freshness job above as though it ran. Wiring it here
       # fails whenever a fixture changes without the generated e2e suites being
       # regenerated and committed alongside it. ~keep
       - name: Verify generated e2e suites are current
-        run: task e2e:verify
+        run: mise run e2e:verify
 
   docs-snippets:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     name: Docs snippets gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Task
-        uses: xberg-io/actions/install-task@v1
+      # Java is the one preinstalled toolchain that is not usable as shipped: the
+      # ubuntu-latest image's default JRE is 17 (`class file versions up to 61.0`), and
+      # the java validator runs maven against packages/java, whose checkstyle plugin
+      # carries class file version 65.0. Without this the job died on
+      # `UnsupportedClassVersionError` for every one of the 139 java snippets. 25 matches
+      # packages/java/pom.xml `<maven.compiler.release>` and the `validate` job below,
+      # which already sets the same version for the same reason. ~keep
+      - name: Install Java
+        uses: xberg-io/actions/setup-mise@v1
+        with:
+          install-args: java
       - name: Install alef CLI
         uses: xberg-io/actions/install-alef@v1
         # alef is a third-party tool. The job-wide `-D warnings` turns its own
@@ -375,8 +610,8 @@ jobs:
       # but zig's 110 snippets link `../../target/release/libxberg_ffi.so`, which this
       # job never builds, so they report Unavailable regardless of toolchain presence.
       # The step was removed; zig is excluded below alongside go/typescript/kotlin/
-      # swift instead -- see the `~keep` comment on `snippets:all` in
-      # `.task/tools/docs.yml` for the full accounting. ~keep
+      # swift instead -- see the `~keep` comment on `docs:snippets:all` in
+      # `mise-tasks/docs.toml` for the full accounting. ~keep
       - name: Setup Dart
         uses: dart-lang/setup-dart@v1
         with:
@@ -385,43 +620,27 @@ jobs:
           # compiles otherwise (110 of the gate's 111 failures). The required floor
           # moves with whichever freezed pub picks, so read the error's own
           # "requires SDK version" rather than assuming the previous floor. ~keep
-          sdk: "3.13"
+          sdk: "3.13.7"
+      # BEAM stays on its setup action until mise's Erlang/Elixir install is evaluated. ~keep
       - name: Setup Elixir
         uses: xberg-io/actions/setup-elixir@v1
         with:
           elixir-version: "1.19"
           otp-version: "28"
-      # Java is the one preinstalled toolchain that is not usable as shipped: the
-      # ubuntu-latest image's default JRE is 17 (`class file versions up to 61.0`), and
-      # the java validator runs maven against packages/java, whose checkstyle plugin
-      # carries class file version 65.0. Without this the job died on
-      # `UnsupportedClassVersionError` for every one of the 139 java snippets. 25 matches
-      # packages/java/pom.xml `<maven.compiler.release>` and the `validate` job below,
-      # which already sets the same version for the same reason. ~keep
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "25"
-      # The rust validator compiles its snippets against xberg, which reaches
-      # heic -> xberg-libheif -> libheif-sys. That build script shells out to
-      # `pkg-config libheif >= 1.21` and Ubuntu Noble ships only 1.17.6, so every
-      # one of the 91 rust snippets failed with `The system library libheif
-      # required by crate libheif-sys was not found` -- one build-script failure
-      # attributed to all 91. This action builds and caches libheif 1.23.0 into
-      # /usr/local with its .pc file, and is the same remedy the `validate` job
-      # below applies via the reusable workflow's `install-system-deps`. ~keep
+      # The rust validator compiles its snippets against xberg, whose native build
+      # dependencies come from this action, the same remedy the `validate` job below
+      # applies via the reusable workflow's `install-system-deps`. ~keep
       - name: Install system dependencies
         uses: ./.github/actions/install-system-deps
-      # `task docs:snippets:all` (audit + gaps + validate) is described as the
-      # "canonical docs:snippets gate" in .task/tools/docs.yml, but nothing
+      # `mise run docs:snippets:all` (audit + gaps + validate) is described as the
+      # "canonical docs:snippets gate" in mise-tasks/docs.toml, but nothing
       # invoked it -- a broken or orphaned snippet could land undetected. ~keep
-      # This job never runs `alef build`/`task build`, so `validation_level =
+      # This job never runs `alef build`/`mise run build`, so `validation_level =
       # "compile"` (alef.toml) can only succeed for languages that need no
       # built xberg artifact: c, csharp, dart, elixir, java, php, python,
-      # ruby, rust. `task docs:snippets:all` restricts the compile check
+      # ruby, rust. `mise run docs:snippets:all` restricts the compile check
       # to exactly that set via `--lang` -- see the `~keep` comment on
-      # `snippets:all` in .task/tools/docs.yml for the measured per-language
+      # `docs:snippets:all` in mise-tasks/docs.toml for the measured per-language
       # breakdown and why `--lang`'s fence-tag granularity forces dropping
       # typescript (node+wasm) and kotlin (JVM+android) as whole groups rather
       # than just their broken wasm/android halves.
@@ -441,19 +660,23 @@ jobs:
       # language's native artifact -- not here, where the only fix would be a
       # second, ~1-hour, redundant FFI build per run. ~keep
       - name: Run docs snippets gate
-        run: task docs:snippets:all
+        run: mise run docs:snippets:all
       - name: Report snippet languages not compile-verified in this job
         if: always()
         run: |
           echo "::notice::docs-snippets gate does not compile-verify: go (141 snippets), \
           typescript/node+wasm (124 snippets), kotlin/kotlin_android (104 snippets), \
           swift (110 snippets), zig (110 snippets) -- see the ~keep comment above this step \
-          and in .task/tools/docs.yml:snippets:all for why and where that coverage belongs."
+          and on docs:snippets:all in mise-tasks/docs.toml for why and where that coverage belongs."
 
   validate:
-    if: github.event.pull_request.draft != true
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event.pull_request.draft != true) }}
     uses: xberg-io/actions/.github/workflows/reusable-validate.yml@v1
     with:
+      # ~keep On Ubuntu 26.04 bindgen pairs the default Clang 21 headers with libclang 22.
+      # The Ubuntu 24.04 image uses Clang 18 for both sides of the PHP header parse.
+      runner: ubuntu-24.04
       # poly-version is deliberately unset so the reusable workflow resolves the
       # newest release. A pin goes stale against the tree: an alef regen reformats
       # with the poly bundled in the alef toolchain, so `poly fmt --check` then fails
@@ -477,12 +700,13 @@ jobs:
       # This job's own purpose is `poly fmt --check` and `poly lint .`, which the failing
       # step masked. ~keep
       check-fixture-snippets: false
+      # poly kills a whole-project check after 1800s by default, and a cold cargo-clippy
+      # build of this workspace exceeds that on a runner without a warm sccache. ~keep
+      poly-workspace-timeout-secs: "7200"
       setup-rust: true
       # poly's cargo-clippy hook builds the whole workspace, and
-      # tools/benchmark-harness depends on xberg with `full`, which pulls
-      # heic -> xberg-libheif -> libheif-sys. Its build script shells out to
-      # `pkg-config libheif >= 1.21` and Ubuntu Noble only ships 1.17.6, so
-      # without this the Lint step dies before linting anything. ~keep
+      # tools/benchmark-harness depends on xberg with `full`, whose native build
+      # dependencies come from install-system-deps. ~keep
       install-system-deps: true
       setup-python: true
       # poly delegates Elixir formatting to `mix format` when mix is on PATH, and falls
@@ -496,7 +720,7 @@ jobs:
       # poly's rubocop and steep hooks both run `bundle exec` with root =
       # packages/ruby (poly.toml:644,650). Without a Ruby toolchain the Lint step
       # dies with `poly-hook: 1: bundle: not found` -- which is what it started
-      # doing once install-system-deps got it past the libheif failure above.
+      # doing once install-system-deps got it past the native build failure above.
       # The reusable workflow's ruby-working-directory already defaults to
       # packages/ruby, so it needs no override. ~keep
       setup-ruby: true
@@ -513,5 +737,7 @@ jobs:
       java-version: "25"
       # golangci-lint failed with `poly-hook: 1: golangci-lint: not found`. ~keep
       setup-go: true
+      go-version: "1.27.4"
+      golangci-lint-version: "v2.15.0"
       # dart-analyze failed with no Dart SDK present. ~keep
       setup-dart: true

@@ -12,7 +12,12 @@ use crate::layout::Color;
 /// This represents vector graphics such as lines, curves, and shapes.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PathContent {
-    /// Bounding box of the path
+    /// Bounding box of the path, intersected with the active PDF clipping
+    /// region when extracted. `operations` retain the original unclipped
+    /// page-space geometry, so `bbox` may be tighter than the points in
+    /// `operations`. A non-rectangular clip counts as its bounding box, and
+    /// [`rendered_bbox`](Self::rendered_bbox) may exceed the clip because it
+    /// adds the stroke width to this box.
     pub bbox: Rect,
     /// Path operations
     pub operations: Vec<PathOperation>,
@@ -84,7 +89,7 @@ impl PathContent {
 
     /// Create a path from operations.
     pub fn from_operations(operations: Vec<PathOperation>) -> Self {
-        let bbox = Self::compute_bbox(&operations);
+        let bbox = path_operations_bbox(&operations);
         Self {
             bbox,
             operations,
@@ -271,7 +276,10 @@ impl PathContent {
     /// A path is a rectangle if it has exactly 1 operation: Rectangle,
     /// or if it has 5 operations: MoveTo, 3x LineTo, ClosePath that form a rectangle.
     pub fn is_rectangle(&self) -> bool {
-        if self.operations.len() == 1 && matches!(self.operations[0], PathOperation::Rectangle(_, _, _, _)) {
+        if matches!(
+            self.operations.as_slice(),
+            [PathOperation::Rectangle(..)] | [PathOperation::Rectangle(..), PathOperation::ClosePath]
+        ) {
             return true;
         }
 
@@ -317,8 +325,21 @@ impl PathContent {
     /// and list bullets don't qualify; it must be under 2 pt across, twice
     /// the heaviest common ruling weight (typical PDF rules are 0.5–1 pt)
     /// while safely below any filled cell; and a box must stay under
-    /// 1000 pt per side, which exceeds a US-Letter page (612×792), so only
-    /// full-page frames and margin decorations are excluded.
+    /// 1000 pt per side so absurdly large shapes (chart backgrounds, full
+    /// artboards) don't seed a cluster on their own.
+    ///
+    /// GH#1656: `1000 pt` does **not** exclude an ordinary page — A4
+    /// (595×842) and US-Letter (612×792) both pass this bound, so a
+    /// full-page background rectangle (common Office-to-PDF output) is
+    /// accepted here as a table primitive and can cluster with every
+    /// other primitive on the page. This function has no access to the
+    /// page's MediaBox (`PathContent` carries no page dimensions), so it
+    /// cannot make that call itself. Page-relative filtering of such
+    /// furniture happens one level up, in `PdfDocument::extract_tables_with_config`
+    /// and `PdfDocument::extract_page_tables` (`document/tables.rs`), which use
+    /// [`PathContent::is_page_frame_rectangle`](Self::is_page_frame_rectangle)
+    /// against the real MediaBox before primitives reach the clusterer in
+    /// `spatial_table_detector.rs`. ~keep
     pub fn is_table_primitive(&self) -> bool {
         let rendered = self.rendered_bbox();
 
@@ -339,11 +360,55 @@ impl PathContent {
 
         let w = self.bbox.width.abs();
         let h = self.bbox.height.abs();
-        if w > 5.0 && h > 5.0 && w < 1000.0 && h < 1000.0 {
-            return true;
+        w > 5.0 && h > 5.0 && w < 1000.0 && h < 1000.0
+    }
+
+    /// True when this path is a rectangle covering at least this fraction of
+    /// the MediaBox in *both* dimensions. 0.9 leaves generous margin for a
+    /// page background that stops just short of the trim box while still
+    /// rejecting anything smaller than page furniture — a genuine table
+    /// spanning most of a page's text column is still well under 90% of the
+    /// full MediaBox once margins are accounted for. GH#1656. ~keep
+    pub const PAGE_FRAME_COVERAGE_THRESHOLD: f32 = 0.9;
+
+    /// True when this path is a rectangle spanning at least
+    /// [`PAGE_FRAME_COVERAGE_THRESHOLD`](Self::PAGE_FRAME_COVERAGE_THRESHOLD)
+    /// of `media_box` in both width and height — page furniture (a
+    /// full-bleed background fill, a decorative frame) rather than a table
+    /// primitive. GH#1656: `is_table_primitive`'s `< 1000 pt` bound admits
+    /// ordinary page-sized rectangles (A4, Letter), which then seed a
+    /// whole-page false-positive cluster; this predicate is how callers with
+    /// access to the page's MediaBox (`PathContent` itself carries none) can
+    /// exclude that furniture before it reaches the clusterer.
+    ///
+    /// `media_box` is `(llx, lly, urx, ury)` as returned by
+    /// `PdfDocument::get_page_media_box`. Requiring *both* dimensions to
+    /// clear the threshold is deliberate: a full-page-width footer rule
+    /// (wide, but a fraction of a point tall) must not be classified as page
+    /// furniture and dropped — it is a legitimate table/ruling primitive.
+    /// A degenerate `media_box` (zero or negative area, non-finite) can't
+    /// establish "most of the page", so this returns `false` — callers
+    /// should treat a failed MediaBox lookup as "leave every primitive
+    /// alone", not as license to filter on garbage. ~keep
+    pub fn is_page_frame_rectangle(&self, media_box: (f32, f32, f32, f32)) -> bool {
+        if !self.is_rectangle() {
+            return false;
         }
 
-        false
+        let (llx, lly, urx, ury) = media_box;
+        let page_width = (urx - llx).abs();
+        let page_height = (ury - lly).abs();
+        if !page_width.is_finite() || !page_height.is_finite() || page_width <= 0.0 || page_height <= 0.0 {
+            return false;
+        }
+
+        let w = self.bbox.width.abs();
+        let h = self.bbox.height.abs();
+        if !w.is_finite() || !h.is_finite() {
+            return false;
+        }
+
+        w >= page_width * Self::PAGE_FRAME_COVERAGE_THRESHOLD && h >= page_height * Self::PAGE_FRAME_COVERAGE_THRESHOLD
     }
 
     /// Create a line path from (x1, y1) to (x2, y2).
@@ -545,45 +610,68 @@ impl PathContent {
         flush_subpath(&mut current, &mut subpaths);
         subpaths
     }
+}
 
-    /// Compute bounding box from path operations.
-    fn compute_bbox(operations: &[PathOperation]) -> Rect {
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
+/// True when `operations[index]` is a `MoveTo` that begins a subpath no
+/// segment follows. Such a subpath paints nothing (§8.5.2: path construction
+/// operators place no marks; a lone point has "no vestige"), so it must not
+/// extend the bounding box. GH#1759: a footer band followed by a stray
+/// `0 842 m` otherwise reports a page-sized box, which unions every rule on
+/// the page into one cluster. ~keep
+fn is_degenerate_move_to(operations: &[PathOperation], index: usize) -> bool {
+    !matches!(
+        operations.get(index + 1),
+        Some(PathOperation::LineTo(..) | PathOperation::CurveTo(..) | PathOperation::ClosePath)
+    )
+}
 
-        for op in operations {
-            match op {
-                PathOperation::MoveTo(x, y) | PathOperation::LineTo(x, y) => {
-                    min_x = min_x.min(*x);
-                    min_y = min_y.min(*y);
-                    max_x = max_x.max(*x);
-                    max_y = max_y.max(*y);
-                }
-                PathOperation::CurveTo(x1, y1, x2, y2, x3, y3) => {
-                    for (x, y) in [(*x1, *y1), (*x2, *y2), (*x3, *y3)] {
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
-                    }
-                }
-                PathOperation::Rectangle(x, y, w, h) => {
-                    min_x = min_x.min(*x);
-                    min_y = min_y.min(*y);
-                    max_x = max_x.max(*x + *w);
-                    max_y = max_y.max(*y + *h);
-                }
-                PathOperation::ClosePath => {}
+/// Compute the bounding box of a sequence of path operations.
+///
+/// Shared by [`PathContent::from_operations`] and
+/// `PathExtractor::finalize_path`, which must agree exactly: the two were
+/// independent, byte-identical copies, so GH#1759 had to be fixed twice.
+pub(crate) fn path_operations_bbox(operations: &[PathOperation]) -> Rect {
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+
+    for (index, op) in operations.iter().enumerate() {
+        match op {
+            PathOperation::MoveTo(..) if is_degenerate_move_to(operations, index) => {}
+            PathOperation::MoveTo(x, y) | PathOperation::LineTo(x, y) => {
+                min_x = min_x.min(*x);
+                min_y = min_y.min(*y);
+                max_x = max_x.max(*x);
+                max_y = max_y.max(*y);
             }
+            PathOperation::CurveTo(x1, y1, x2, y2, x3, y3) => {
+                for (x, y) in [(*x1, *y1), (*x2, *y2), (*x3, *y3)] {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+            PathOperation::Rectangle(x, y, w, h) => {
+                // `PathExtractor::rectangle` stores the CTM-transformed
+                // delta, so a flipping CTM (negative `a`/`d`) or a
+                // negative-extent `re` yields a negative `w`/`h`. Order the
+                // corners here — `Rect::new` normalises a whole rect, but is
+                // handed pre-reduced min/extent values below. ~keep
+                min_x = min_x.min(x.min(*x + *w));
+                min_y = min_y.min(y.min(*y + *h));
+                max_x = max_x.max(x.max(*x + *w));
+                max_y = max_y.max(y.max(*y + *h));
+            }
+            PathOperation::ClosePath => {}
         }
+    }
 
-        if min_x == f32::MAX {
-            Rect::new(0.0, 0.0, 0.0, 0.0)
-        } else {
-            Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
-        }
+    if min_x == f32::MAX {
+        Rect::new(0.0, 0.0, 0.0, 0.0)
+    } else {
+        Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
     }
 }
 
@@ -722,286 +810,4 @@ pub enum LineJoin {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_path_content_creation() {
-        let path = PathContent::new(Rect::new(0.0, 0.0, 100.0, 100.0))
-            .with_stroke(Color::black())
-            .with_stroke_width(2.0);
-
-        assert!(path.has_stroke());
-        assert!(!path.has_fill());
-        assert_eq!(path.stroke_width, 2.0);
-    }
-
-    #[test]
-    fn test_path_from_operations() {
-        let ops = vec![
-            PathOperation::MoveTo(10.0, 10.0),
-            PathOperation::LineTo(50.0, 10.0),
-            PathOperation::LineTo(50.0, 50.0),
-            PathOperation::LineTo(10.0, 50.0),
-            PathOperation::ClosePath,
-        ];
-
-        let path = PathContent::from_operations(ops);
-
-        assert_eq!(path.bbox.x, 10.0);
-        assert_eq!(path.bbox.y, 10.0);
-        assert_eq!(path.bbox.width, 40.0);
-        assert_eq!(path.bbox.height, 40.0);
-    }
-
-    #[test]
-    fn test_path_with_fill() {
-        let path = PathContent::new(Rect::new(0.0, 0.0, 100.0, 100.0)).with_fill(Color::new(1.0, 0.0, 0.0));
-
-        assert!(path.has_fill());
-        assert!(path.has_stroke());
-    }
-
-    #[test]
-    fn test_compute_bbox_from_rectangle() {
-        let ops = vec![PathOperation::Rectangle(20.0, 30.0, 100.0, 50.0)];
-        let path = PathContent::from_operations(ops);
-
-        assert_eq!(path.bbox.x, 20.0);
-        assert_eq!(path.bbox.y, 30.0);
-        assert_eq!(path.bbox.width, 100.0);
-        assert_eq!(path.bbox.height, 50.0);
-    }
-
-    /// Ground-truth cubic Bézier evaluation, used to validate flattening.
-    fn cubic_at(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), t: f32) -> (f32, f32) {
-        let mt = 1.0 - t;
-        let x = mt * mt * mt * p0.0 + 3.0 * mt * mt * t * p1.0 + 3.0 * mt * t * t * p2.0 + t * t * t * p3.0;
-        let y = mt * mt * mt * p0.1 + 3.0 * mt * mt * t * p1.1 + 3.0 * mt * t * t * p2.1 + t * t * t * p3.1;
-        (x, y)
-    }
-
-    /// Shortest distance from a point to a polyline (min over its segments),
-    /// reusing the production segment-distance helper.
-    fn dist_to_polyline(p: (f32, f32), poly: &[(f32, f32)]) -> f32 {
-        poly.windows(2)
-            .map(|s| dist_point_to_segment(p, s[0], s[1]))
-            .fold(f32::MAX, f32::min)
-    }
-
-    #[test]
-    fn test_to_points_straight_line_passthrough() {
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(10.0, 10.0),
-            PathOperation::LineTo(100.0, 40.0),
-        ]);
-        let pts = path.to_points(0.5);
-        assert_eq!(pts, vec![vec![(10.0, 10.0), (100.0, 40.0)]]);
-    }
-
-    #[test]
-    fn test_to_points_curve_endpoints_preserved() {
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::CurveTo(0.0, 100.0, 100.0, 100.0, 100.0, 0.0),
-        ]);
-        let sub = &path.to_points(0.1)[0];
-        assert_eq!(sub.first().copied(), Some((0.0, 0.0)), "must start at P0");
-        let last = sub.last().copied().unwrap();
-        assert!(
-            (last.0 - 100.0).abs() < 1e-3 && (last.1 - 0.0).abs() < 1e-3,
-            "must end at P3, got {last:?}"
-        );
-    }
-
-    #[test]
-    fn test_to_points_curve_within_tolerance() {
-        let p0 = (0.0, 0.0);
-        let p1 = (0.0, 100.0);
-        let p2 = (100.0, 100.0);
-        let p3 = (100.0, 0.0);
-        let tol = 0.5;
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(p0.0, p0.1),
-            PathOperation::CurveTo(p1.0, p1.1, p2.0, p2.1, p3.0, p3.1),
-        ]);
-        let poly = &path.to_points(tol)[0];
-        // Every point on the true curve must lie within `tol` of the polyline. ~keep
-        for i in 0..=200 {
-            let t = i as f32 / 200.0;
-            let truth = cubic_at(p0, p1, p2, p3, t);
-            let d = dist_to_polyline(truth, poly);
-            assert!(d <= tol + 1e-3, "curve point at t={t} is {d} from polyline (tol={tol})");
-        }
-    }
-
-    #[test]
-    fn test_to_points_tolerance_monotonic() {
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::CurveTo(0.0, 100.0, 100.0, 100.0, 100.0, 0.0),
-        ]);
-        let coarse = path.to_points(10.0)[0].len();
-        let fine = path.to_points(0.05)[0].len();
-        assert!(
-            fine >= coarse,
-            "finer tolerance must not reduce point count ({fine} < {coarse})"
-        );
-        assert!(fine > 2, "fine flattening must densify the curve, got {fine}");
-    }
-
-    #[test]
-    fn test_to_points_rectangle_is_closed_subpath() {
-        let path = PathContent::from_operations(vec![PathOperation::Rectangle(10.0, 20.0, 30.0, 40.0)]);
-        let pts = path.to_points(1.0);
-        assert_eq!(
-            pts,
-            vec![vec![
-                (10.0, 20.0),
-                (40.0, 20.0),
-                (40.0, 60.0),
-                (10.0, 60.0),
-                (10.0, 20.0)
-            ]]
-        );
-    }
-
-    #[test]
-    fn test_to_points_segment_after_rectangle_continues_from_current_point() {
-        // Per PDF §8.5.2 the current point after `re` is the rectangle's
-        // lower-left; a following segment continues from there as a new subpath. ~keep
-        let path = PathContent::from_operations(vec![
-            PathOperation::Rectangle(0.0, 0.0, 10.0, 10.0),
-            PathOperation::LineTo(20.0, 20.0),
-        ]);
-        let pts = path.to_points(1.0);
-        assert_eq!(pts.len(), 2);
-        assert_eq!(
-            pts[0],
-            vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]
-        );
-        assert_eq!(pts[1], vec![(0.0, 0.0), (20.0, 20.0)]);
-    }
-
-    #[test]
-    fn test_to_points_closepath_appends_start() {
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::LineTo(10.0, 0.0),
-            PathOperation::LineTo(10.0, 10.0),
-            PathOperation::ClosePath,
-        ]);
-        assert_eq!(
-            path.to_points(1.0),
-            vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0)]]
-        );
-    }
-
-    #[test]
-    fn test_to_points_closepath_terminates_subpath() {
-        // Per §8.5.2 Table 59, `h` terminates the subpath; a following segment
-        // begins a NEW subpath (seeded from the subpath start = current point),
-        // rather than extending the closed loop. ~keep
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::LineTo(10.0, 0.0),
-            PathOperation::ClosePath,
-            PathOperation::LineTo(5.0, 5.0),
-        ]);
-        let pts = path.to_points(1.0);
-        assert_eq!(pts.len(), 2, "h must terminate the subpath");
-        assert_eq!(pts[0], vec![(0.0, 0.0), (10.0, 0.0), (0.0, 0.0)]);
-        assert_eq!(pts[1], vec![(0.0, 0.0), (5.0, 5.0)]);
-    }
-
-    #[test]
-    fn test_to_points_consecutive_moveto_leaves_no_vestige() {
-        // Per §8.5.2 Table 59, a consecutive `m` overrides the previous one with
-        // no vestige; the orphaned start point must not appear as a subpath. ~keep
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(1.0, 1.0),
-            PathOperation::MoveTo(2.0, 2.0),
-            PathOperation::LineTo(3.0, 3.0),
-        ]);
-        assert_eq!(path.to_points(1.0), vec![vec![(2.0, 2.0), (3.0, 3.0)]]);
-    }
-
-    #[test]
-    fn test_to_points_lone_moveto_is_dropped() {
-        // A subpath that adds no segment paints nothing and yields no polyline. ~keep
-        let path = PathContent::from_operations(vec![PathOperation::MoveTo(5.0, 5.0)]);
-        assert!(path.to_points(1.0).is_empty());
-    }
-
-    #[test]
-    fn test_to_points_multiple_subpaths() {
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::LineTo(1.0, 0.0),
-            PathOperation::MoveTo(5.0, 5.0),
-            PathOperation::LineTo(6.0, 5.0),
-        ]);
-        assert_eq!(
-            path.to_points(1.0),
-            vec![vec![(0.0, 0.0), (1.0, 0.0)], vec![(5.0, 5.0), (6.0, 5.0)]]
-        );
-    }
-
-    #[test]
-    fn test_to_points_empty() {
-        let path = PathContent::from_operations(vec![]);
-        assert!(path.to_points(1.0).is_empty());
-    }
-
-    #[test]
-    fn test_to_points_nonpositive_tolerance_terminates() {
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::CurveTo(0.0, 100.0, 100.0, 100.0, 100.0, 0.0),
-        ]);
-        for tol in [0.0, -1.0, f32::NAN] {
-            let pts = path.to_points(tol);
-            assert_eq!(pts.len(), 1);
-            let n = pts[0].len();
-            assert!(
-                (2..100_000).contains(&n),
-                "tol={tol} produced {n} points (expected bounded)"
-            );
-            assert!(pts[0].iter().all(|(x, y)| x.is_finite() && y.is_finite()));
-        }
-    }
-
-    #[test]
-    fn test_to_points_curve_starts_at_current_point() {
-        // The curve's implicit P0 is the current point (here the LineTo endpoint),
-        // not the path origin. Guards against using the wrong start point. ~keep
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(0.0, 0.0),
-            PathOperation::LineTo(50.0, 0.0),
-            PathOperation::CurveTo(60.0, 20.0, 70.0, 20.0, 80.0, 0.0),
-        ]);
-        let sub = &path.to_points(0.5)[0];
-        assert_eq!(sub[0], (0.0, 0.0));
-        assert_eq!(sub[1], (50.0, 0.0));
-        // First flattened curve vertex departs from the LineTo endpoint (50,0),
-        // so it must sit to its right (x > 50), never back near the origin. ~keep
-        assert!(
-            sub[2].0 > 50.0,
-            "curve did not start at current point; sub[2]={:?}",
-            sub[2]
-        );
-        assert!((sub.last().unwrap().0 - 80.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn test_to_points_degenerate_curve() {
-        // All control points coincide: a zero-length curve must not subdivide forever. ~keep
-        let path = PathContent::from_operations(vec![
-            PathOperation::MoveTo(5.0, 5.0),
-            PathOperation::CurveTo(5.0, 5.0, 5.0, 5.0, 5.0, 5.0),
-        ]);
-        let sub = &path.to_points(0.1)[0];
-        assert!(sub.len() < 10, "degenerate curve over-subdivided: {} points", sub.len());
-        assert!(sub.iter().all(|&p| p == (5.0, 5.0)));
-    }
-}
+mod tests;

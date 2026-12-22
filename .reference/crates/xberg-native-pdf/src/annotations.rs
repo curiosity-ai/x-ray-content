@@ -15,7 +15,12 @@
 use crate::annotation_types::{AnnotationFlags, AnnotationSubtype, WidgetFieldType};
 use crate::document::PdfDocument;
 use crate::error::Result;
-use crate::object::Object;
+use crate::object::{Object, decode_pdf_text_string};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+mod geometry;
+pub use geometry::{MeasureDictionary, PageViewport, PolygonAnnotation};
 
 /// A PDF annotation.
 ///
@@ -99,13 +104,35 @@ pub struct Annotation {
     /// Appearance state for checkboxes/radios (AS entry)
     pub appearance_state: Option<String>,
 
+    /// Geometry vertices for Line, Polygon and PolyLine annotations.
+    ///
+    /// `Line` annotations use their `/L` entry (one segment, two points);
+    /// `Polygon` and `PolyLine` use `/Vertices`. Coordinates are in default user
+    /// space, the same frame as [`rect`](Self::rect). `None` for every other
+    /// subtype.
+    pub vertices: Option<Vec<[f64; 2]>>,
+
+    /// One point list per stroke of an Ink annotation (PDF `/InkList`, ISO
+    /// 32000-1 §12.5.6.13). Each inner vector is one freehand stroke in default
+    /// user space. `None` for every other subtype.
+    pub ink_list: Option<Vec<Vec<[f64; 2]>>>,
+
+    /// Measurement dictionary carried by a geometric annotation (PDF `/Measure`,
+    /// ISO 32000-1 §12.9). Measured takeoff tools use it to turn a polygon's
+    /// page-space coordinates into a real-world quantity.
+    pub measure: Option<MeasureDictionary>,
+
     /// Raw annotation dictionary for preserving unknown properties during round-trip.
     ///
     /// This contains the complete original PDF dictionary, enabling faithful
     /// preservation of properties that aren't explicitly parsed (appearance streams,
-    /// popup references, vendor-specific extensions, etc.).
-    pub raw_dict: Option<std::collections::HashMap<String, crate::object::Object>>,
+    /// popup references, vendor-specific extensions, etc.). The dictionary is shared
+    /// between every read of the same page's annotations rather than deep-copied.
+    pub raw_dict: Option<Arc<HashMap<String, crate::object::Object>>>,
 }
+
+mod summary;
+pub(crate) use summary::{CachedAnnotation, PageAnnotationSummary};
 
 /// Link destination within a PDF document.
 ///
@@ -148,6 +175,23 @@ pub enum LinkAction {
     },
 }
 
+struct FlatAnnotationFields {
+    annotation_type: String,
+    subtype: Option<String>,
+    subtype_enum: AnnotationSubtype,
+    contents: Option<String>,
+    rect: Option<[f64; 4]>,
+    author: Option<String>,
+    creation_date: Option<String>,
+    modification_date: Option<String>,
+    subject: Option<String>,
+    flags: AnnotationFlags,
+    color: Option<Vec<f64>>,
+    opacity: Option<f64>,
+    border: Option<[f64; 3]>,
+    interior_color: Option<Vec<f64>>,
+}
+
 impl PdfDocument {
     /// Get all annotations for a specific page.
     ///
@@ -179,170 +223,73 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn get_annotations(&self, page_index: usize) -> Result<Vec<Annotation>> {
-        let page_ref = self.get_page_ref(page_index)?;
-        let page_obj = self.load_object(page_ref)?;
+        let span = tracing::trace_span!(
+            "xberg_native_pdf::get_annotations",
+            page_index,
+            annotations = tracing::field::Empty
+        );
+        let _entered = span.enter();
+        let summary = self.page_annotation_summary(page_index)?;
+        let mut result = Vec::with_capacity(summary.entries().len());
 
-        let annots = match page_obj.as_dict() {
-            Some(dict) => match dict.get("Annots") {
-                Some(Object::Array(arr)) => arr.clone(),
-                Some(Object::Reference(annot_ref)) => match self.load_object(*annot_ref)? {
-                    Object::Array(arr) => arr,
-                    _ => return Ok(Vec::new()),
-                },
-                _ => return Ok(Vec::new()),
-            },
-            None => return Ok(Vec::new()),
-        };
-
-        let mut result = Vec::new();
-
-        for annot_obj in annots {
-            let annot_ref = match annot_obj {
-                Object::Reference(r) => r,
-                _ => continue,
-            };
-
-            if let Ok(annotation) = self.parse_annotation(annot_ref) {
-                result.push(annotation);
-            }
+        for entry in summary.entries() {
+            let annotation = entry.parsed().get_or_init(|| self.parse_annotation_dict(entry));
+            result.push(annotation.clone());
         }
 
+        span.record("annotations", result.len());
         Ok(result)
     }
 
-    /// Parse a single annotation object.
-    fn parse_annotation(&self, annot_ref: crate::object::ObjectRef) -> Result<Annotation> {
-        let annot_obj = self.load_object(annot_ref)?;
-
-        let dict = annot_obj
-            .as_dict()
-            .ok_or_else(|| crate::error::Error::InvalidPdf("Annotation is not a dictionary".to_string()))?;
-
-        let annotation_type = dict
-            .get("Type")
-            .and_then(|t| t.as_name())
-            .unwrap_or("Unknown")
-            .to_string();
-
-        let subtype = dict.get("Subtype").and_then(|s| s.as_name()).map(|s| s.to_string());
-
-        let subtype_enum = subtype
-            .as_deref()
-            .map(AnnotationSubtype::from_pdf_name)
-            .unwrap_or(AnnotationSubtype::Unknown);
-
-        let contents = dict.get("Contents").and_then(|c| match c {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
-            _ => None,
-        });
-
-        let rect = dict.get("Rect").and_then(|r| match r {
-            Object::Array(arr) if arr.len() == 4 => {
-                let mut rect_arr = [0.0; 4];
-                for (i, obj) in arr.iter().enumerate() {
-                    rect_arr[i] = match obj {
-                        Object::Integer(n) => *n as f64,
-                        Object::Real(f) => *f,
-                        _ => 0.0,
-                    };
-                }
-                Some(rect_arr)
-            }
-            _ => None,
-        });
-
-        let author = dict.get("T").and_then(|t| match t {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
-            _ => None,
-        });
-
-        let creation_date = dict.get("CreationDate").and_then(|d| match d {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
-            _ => None,
-        });
-
-        let modification_date = dict.get("M").and_then(|d| match d {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
-            _ => None,
-        });
-
-        let subject = dict.get("Subj").and_then(|s| match s {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
-            _ => None,
-        });
-
-        let flags = dict
-            .get("F")
-            .and_then(|f| match f {
-                Object::Integer(n) => Some(AnnotationFlags::new(*n as u32)),
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        let color = Self::parse_number_array(dict.get("C"));
-
-        let opacity = dict.get("CA").and_then(|o| match o {
-            Object::Real(f) => Some(*f),
-            Object::Integer(n) => Some(*n as f64),
-            _ => None,
-        });
-
-        let border = dict.get("Border").and_then(|b| match b {
-            Object::Array(arr) if arr.len() >= 3 => {
-                let mut border_arr = [0.0; 3];
-                for (i, obj) in arr.iter().take(3).enumerate() {
-                    border_arr[i] = match obj {
-                        Object::Integer(n) => *n as f64,
-                        Object::Real(f) => *f,
-                        _ => 0.0,
-                    };
-                }
-                Some(border_arr)
-            }
-            _ => None,
-        });
-
-        let interior_color = Self::parse_number_array(dict.get("IC"));
-
-        let quad_points = if subtype_enum.is_text_markup() {
+    /// Parse one cached annotation dictionary into the public shape.
+    fn parse_annotation_dict(&self, entry: &CachedAnnotation) -> Annotation {
+        let dict = entry.dict();
+        let f = Self::parse_flat_annotation_fields(dict);
+        let quad_points = if f.subtype_enum.is_text_markup() {
             Self::parse_quad_points(dict.get("QuadPoints"))
         } else {
             None
         };
-
-        let (destination, action) = if subtype_enum == AnnotationSubtype::Link {
-            let dest = dict.get("Dest").and_then(|d| self.parse_destination(d).ok());
-            let act = dict.get("A").and_then(|a| self.parse_action(a).ok());
-            (dest, act)
-        } else {
-            (None, None)
-        };
-
+        let (destination, action) = self.parse_link_destination_and_action(dict, f.subtype_enum);
         let (field_type, field_name, field_value, default_value, field_flags, options, appearance_state) =
-            if subtype_enum == AnnotationSubtype::Widget {
+            if f.subtype_enum == AnnotationSubtype::Widget {
                 self.parse_widget_fields(dict)
             } else {
                 (None, None, None, None, None, None, None)
             };
+        let vertices = if matches!(
+            f.subtype_enum,
+            AnnotationSubtype::Line | AnnotationSubtype::Polygon | AnnotationSubtype::PolyLine
+        ) {
+            Self::parse_annotation_vertices(dict, f.subtype_enum)
+        } else {
+            None
+        };
+        let ink_list = if f.subtype_enum == AnnotationSubtype::Ink {
+            self.parse_ink_list(dict)
+        } else {
+            None
+        };
+        let measure = Self::parse_measure_dictionary(dict.get("Measure"));
 
-        Ok(Annotation {
-            annotation_type,
-            subtype,
-            subtype_enum,
-            contents,
-            rect,
-            author,
-            creation_date,
-            modification_date,
-            subject,
+        Annotation {
+            annotation_type: f.annotation_type,
+            subtype: f.subtype,
+            subtype_enum: f.subtype_enum,
+            contents: f.contents,
+            rect: f.rect,
+            author: f.author,
+            creation_date: f.creation_date,
+            modification_date: f.modification_date,
+            subject: f.subject,
             destination,
             action,
             quad_points,
-            color,
-            opacity,
-            flags,
-            border,
-            interior_color,
+            color: f.color,
+            opacity: f.opacity,
+            flags: f.flags,
+            border: f.border,
+            interior_color: f.interior_color,
             field_type,
             field_name,
             field_value,
@@ -350,8 +297,24 @@ impl PdfDocument {
             field_flags,
             options,
             appearance_state,
-            raw_dict: Some(dict.clone()),
-        })
+            vertices,
+            ink_list,
+            measure,
+            raw_dict: Some(entry.raw_dict()),
+        }
+    }
+
+    fn parse_link_destination_and_action(
+        &self,
+        dict: &std::collections::HashMap<String, Object>,
+        subtype_enum: AnnotationSubtype,
+    ) -> (Option<LinkDestination>, Option<LinkAction>) {
+        if subtype_enum != AnnotationSubtype::Link {
+            return (None, None);
+        }
+        let dest = dict.get("Dest").and_then(|d| self.parse_destination(d).ok());
+        let act = dict.get("A").and_then(|a| self.parse_action(a).ok());
+        (dest, act)
     }
 
     /// Parse Widget annotation fields (form fields).
@@ -370,69 +333,89 @@ impl PdfDocument {
         Option<String>,
     ) {
         let mut ft = dict.get("FT").and_then(|f| f.as_name()).map(|s| s.to_string());
-
         let mut field_flags = dict.get("Ff").and_then(|f| match f {
             Object::Integer(n) => Some(*n as u32),
             _ => None,
         });
-
         let mut field_value = Self::parse_string_value(dict.get("V"));
-
         let mut default_value = Self::parse_string_value(dict.get("DV"));
 
-        // Walk up /Parent chain to inherit missing fields (PDF spec 12.7.3.1) ~keep
-        if ft.is_none() || field_flags.is_none() || field_value.is_none() || default_value.is_none() {
-            let mut parent_ref = dict
-                .get("Parent")
-                .and_then(|p| if let Object::Reference(r) = p { Some(*r) } else { None });
-            let mut depth = 0;
-            while let Some(pref) = parent_ref {
-                if depth >= 10 {
-                    break;
-                }
-                depth += 1;
-                match self.load_object(pref) {
-                    Ok(parent_obj) => {
-                        if let Some(parent_dict) = parent_obj.as_dict() {
-                            if ft.is_none() {
-                                ft = parent_dict.get("FT").and_then(|f| f.as_name()).map(|s| s.to_string());
-                            }
-                            if field_flags.is_none() {
-                                field_flags = parent_dict.get("Ff").and_then(|f| match f {
-                                    Object::Integer(n) => Some(*n as u32),
-                                    _ => None,
-                                });
-                            }
-                            if field_value.is_none() {
-                                field_value = Self::parse_string_value(parent_dict.get("V"));
-                            }
-                            if default_value.is_none() {
-                                default_value = Self::parse_string_value(parent_dict.get("DV"));
-                            }
-                            parent_ref = parent_dict
-                                .get("Parent")
-                                .and_then(|p| if let Object::Reference(r) = p { Some(*r) } else { None });
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => {
-                        break;
-                    }
-                }
-            }
-        }
+        self.inherit_widget_parent_fields(dict, &mut ft, &mut field_flags, &mut field_value, &mut default_value);
 
-        let field_name = dict.get("T").and_then(|t| match t {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
-            _ => None,
-        });
-
+        let field_name = Self::pdf_string_field(dict, "T");
         let appearance_state = dict.get("AS").and_then(|a| a.as_name()).map(|s| s.to_string());
-
         let options = Self::parse_options_array(dict.get("Opt"));
 
-        let field_type = match ft.as_deref() {
+        let field_type =
+            Self::resolve_widget_field_type(ft.as_deref(), field_flags, &appearance_state, &field_value, &options);
+
+        (
+            field_type,
+            field_name,
+            field_value,
+            default_value,
+            field_flags,
+            options,
+            appearance_state,
+        )
+    }
+
+    /// Walk up /Parent to inherit unset fields (PDF spec 12.7.3.1). ~keep
+    fn inherit_widget_parent_fields(
+        &self,
+        dict: &std::collections::HashMap<String, Object>,
+        ft: &mut Option<String>,
+        field_flags: &mut Option<u32>,
+        field_value: &mut Option<String>,
+        default_value: &mut Option<String>,
+    ) {
+        if ft.is_some() && field_flags.is_some() && field_value.is_some() && default_value.is_some() {
+            return;
+        }
+        let mut parent_ref = dict
+            .get("Parent")
+            .and_then(|p| if let Object::Reference(r) = p { Some(*r) } else { None });
+        let mut depth = 0;
+        while let Some(pref) = parent_ref {
+            if depth >= 10 {
+                break;
+            }
+            depth += 1;
+            let Ok(parent_obj) = self.load_object_shared(pref) else {
+                break;
+            };
+            let Some(parent_dict) = parent_obj.as_dict() else {
+                break;
+            };
+            if ft.is_none() {
+                *ft = parent_dict.get("FT").and_then(|f| f.as_name()).map(|s| s.to_string());
+            }
+            if field_flags.is_none() {
+                *field_flags = parent_dict.get("Ff").and_then(|f| match f {
+                    Object::Integer(n) => Some(*n as u32),
+                    _ => None,
+                });
+            }
+            if field_value.is_none() {
+                *field_value = Self::parse_string_value(parent_dict.get("V"));
+            }
+            if default_value.is_none() {
+                *default_value = Self::parse_string_value(parent_dict.get("DV"));
+            }
+            parent_ref = parent_dict
+                .get("Parent")
+                .and_then(|p| if let Object::Reference(r) = p { Some(*r) } else { None });
+        }
+    }
+
+    fn resolve_widget_field_type(
+        ft: Option<&str>,
+        field_flags: Option<u32>,
+        appearance_state: &Option<String>,
+        field_value: &Option<String>,
+        options: &Option<Vec<String>>,
+    ) -> Option<WidgetFieldType> {
+        match ft {
             Some("Tx") => Some(WidgetFieldType::Text),
             Some("Btn") => {
                 let ff = field_flags.unwrap_or(0);
@@ -458,23 +441,20 @@ impl PdfDocument {
             }),
             Some("Sig") => Some(WidgetFieldType::Signature),
             _ => None,
-        };
+        }
+    }
 
-        (
-            field_type,
-            field_name,
-            field_value,
-            default_value,
-            field_flags,
-            options,
-            appearance_state,
-        )
+    fn pdf_string_field(dict: &std::collections::HashMap<String, Object>, key: &str) -> Option<String> {
+        dict.get(key).and_then(|v| match v {
+            Object::String(s) => Some(decode_pdf_text_string(s)),
+            _ => None,
+        })
     }
 
     /// Parse a string value from various PDF object types.
     fn parse_string_value(obj: Option<&Object>) -> Option<String> {
         match obj {
-            Some(Object::String(s)) => Some(String::from_utf8_lossy(s).to_string()),
+            Some(Object::String(s)) => Some(decode_pdf_text_string(s)),
             Some(Object::Name(n)) => Some(n.clone()),
             Some(Object::Integer(i)) => Some(i.to_string()),
             Some(Object::Real(f)) => Some(f.to_string()),
@@ -489,12 +469,12 @@ impl PdfDocument {
                 let opts: Vec<String> = arr
                     .iter()
                     .filter_map(|o| match o {
-                        Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+                        Object::String(s) => Some(decode_pdf_text_string(s)),
                         Object::Name(n) => Some(n.clone()),
                         Object::Array(inner) if !inner.is_empty() => {
                             // Option can be [export_value, display_value] ~keep
                             inner.first().and_then(|first| match first {
-                                Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+                                Object::String(s) => Some(decode_pdf_text_string(s)),
                                 _ => None,
                             })
                         }
@@ -595,7 +575,7 @@ impl PdfDocument {
                 Ok(LinkDestination::Explicit { page, fit_type, params })
             }
             Object::Reference(r) => {
-                let dest_loaded = self.load_object(*r)?;
+                let dest_loaded = self.load_object_shared(*r)?;
                 self.parse_destination(&dest_loaded)
             }
             _ => Err(crate::error::Error::InvalidPdf(
@@ -608,10 +588,12 @@ impl PdfDocument {
     ///
     /// PDF Spec: ISO 32000-1:2008, Section 12.6 - Actions
     fn parse_action(&self, action_obj: &Object) -> Result<LinkAction> {
+        let loaded;
         let action = if let Object::Reference(r) = action_obj {
-            self.load_object(*r)?
+            loaded = self.load_object_shared(*r)?;
+            loaded.as_ref()
         } else {
-            action_obj.clone()
+            action_obj
         };
 
         let dict = action
@@ -714,6 +696,9 @@ mod tests {
             field_flags: None,
             options: None,
             appearance_state: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
             raw_dict: None,
         };
 
@@ -751,6 +736,9 @@ mod tests {
             field_flags: None,
             options: None,
             appearance_state: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
             raw_dict: None,
         };
 
@@ -827,6 +815,9 @@ mod tests {
             field_flags: None,
             options: None,
             appearance_state: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
             raw_dict: None,
         };
 
@@ -863,6 +854,9 @@ mod tests {
             field_flags: None,
             options: None,
             appearance_state: Some("Yes".to_string()),
+            vertices: None,
+            ink_list: None,
+            measure: None,
             raw_dict: None,
         };
 
@@ -908,6 +902,9 @@ mod tests {
                 "Option C".to_string(),
             ]),
             appearance_state: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
             raw_dict: None,
         };
 
@@ -963,3 +960,6 @@ mod tests {
         assert!(PdfDocument::parse_options_array(None).is_none());
     }
 }
+
+#[cfg(test)]
+mod geometry_tests;

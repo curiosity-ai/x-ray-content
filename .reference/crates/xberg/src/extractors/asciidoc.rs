@@ -7,14 +7,16 @@
 //! - **Document header**: `= Title`, the implicit author line, and `:attribute: value`
 //!   entries (attributes are also substituted into body text as `{name}` references).
 //! - **Sections**: `== `, `=== ` … `====== ` become real headings at the matching level.
-//! - **Lists**: `*`/`-` unordered and `.` ordered items, including nesting depth.
+//! - **Lists**: `*`/`-` unordered and `.` ordered items, including nesting depth, and
+//!   explicitly numbered ordered items (`1.`), which keep their source number.
 //! - **Delimited blocks**: `----` listing blocks (with the language from a preceding
 //!   `[source,lang]` attribute line), `....` literal blocks, `____` quote blocks and
 //!   `====` example blocks.
+//! - **Breaks**: `<<<` becomes a page break and the `'''` thematic break is dropped.
 //! - **Admonitions**: both the inline `NOTE: text` form and the `[NOTE]` + `====` block
 //!   form.
-//! - **Tables**: `|===` delimited tables, including multi-line rows, become structured
-//!   tables rather than pipe-noise paragraphs.
+//! - **Tables**: `|===` delimited tables, including multi-line rows and cell specifiers
+//!   (`2+|`, `.2+|`, `a|`), become structured tables rather than pipe-noise paragraphs.
 //! - **Inline markup**: constrained `*strong*`, `_emphasis_`, `` `mono` `` and the
 //!   `link:target[text]` / `https://url[text]` macros become text annotations.
 //!
@@ -37,19 +39,16 @@ use ahash::AHashMap;
 use async_trait::async_trait;
 use std::borrow::Cow;
 
-/// Minimum run length for a block delimiter line (`----`, `....`, `====`, `____`).
-const MIN_DELIMITER_RUN: usize = 4;
-
-/// Deepest section level AsciiDoc defines (`====== ` → level 6).
-const MAX_SECTION_LEVEL: usize = 6;
+mod syntax;
+use syntax::{
+    MathNotation, TableCell, block_list_marker, can_close_macro, count_columns, is_delimiter, is_layout_break,
+    list_marker, macro_delimiters, numbered_list_label, parse_attribute_entry, parse_block_attributes,
+    parse_block_title, parse_constrained_span, parse_inline_macro, parse_link_macro, parse_math_macro,
+    parse_passthrough, section_level, single_attribute, split_inline_admonition, split_table_row, starts_table_row,
+};
 
 /// Inline admonition labels recognised in the `LABEL: text` form.
 const ADMONITION_LABELS: [&str; 5] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"];
-
-/// Characters that may appear in an AsciiDoc table cell specifier (`2+|`, `.3+|`, `a|`).
-const CELL_SPEC_CHARS: [char; 15] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '*', '.', '<', '>',
-];
 
 /// AsciiDoc document extractor.
 ///
@@ -90,6 +89,8 @@ struct AsciiDocParser<'a> {
     builder: InternalDocumentBuilder,
     /// Open list nesting: one entry per level, `true` when that level is ordered.
     list_stack: Vec<bool>,
+    /// Whether the open run of lists holds an explicitly numbered item.
+    in_numbered_list: bool,
     /// Document attributes from `:name: value` entries, used for `{name}` substitution.
     attributes: AHashMap<String, String>,
     /// Comma-separated values of the most recent `[...]` block attribute line.
@@ -102,15 +103,37 @@ struct AsciiDocParser<'a> {
     warnings: Vec<ProcessingWarning>,
     title: Option<String>,
     authors: Option<Vec<String>>,
+    /// Shared security budget whose table-cell counter bounds every emitted table cell.
+    budget: SecurityBudget,
+    /// Whether the document has already emitted a warning about dropped table cells or spans.
+    warned_table_cells: bool,
 }
 
 impl<'a> AsciiDocParser<'a> {
+    #[cfg(test)]
     fn new(text: &'a str) -> Self {
+        Self::with_table_span_budget(
+            text,
+            crate::extractors::security::SecurityLimits::default().max_table_cells,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_table_span_budget(text: &'a str, max_table_cells: usize) -> Self {
+        let limits = crate::extractors::security::SecurityLimits {
+            max_table_cells,
+            ..Default::default()
+        };
+        Self::with_security_budget(text, SecurityBudget::from_limits(&limits))
+    }
+
+    fn with_security_budget(text: &'a str, budget: SecurityBudget) -> Self {
         Self {
             lines: text.lines().collect(),
             index: 0,
             builder: InternalDocumentBuilder::new("asciidoc"),
             list_stack: Vec::new(),
+            in_numbered_list: false,
             attributes: AHashMap::new(),
             pending_attrs: Vec::new(),
             pending_title: None,
@@ -120,6 +143,8 @@ impl<'a> AsciiDocParser<'a> {
             warnings: Vec::new(),
             title: None,
             authors: None,
+            budget,
+            warned_table_cells: false,
         }
     }
 
@@ -232,6 +257,9 @@ impl<'a> AsciiDocParser<'a> {
             self.index += 1;
             return;
         }
+        if self.parse_break(trimmed) {
+            return;
+        }
         if let Some(entry) = parse_attribute_entry(trimmed) {
             self.attributes.insert(entry.0, entry.1);
             self.index += 1;
@@ -279,11 +307,30 @@ impl<'a> AsciiDocParser<'a> {
             self.index += 1;
             return;
         }
-        if let Some((depth, ordered)) = list_marker(trimmed) {
+        if let Some((depth, ordered)) = block_list_marker(trimmed) {
             self.parse_list_item(depth, ordered, trimmed);
             return;
         }
         self.parse_paragraph();
+    }
+
+    /// Consume a `<<<` page break or `'''` thematic break line, returning whether it was one.
+    ///
+    /// Break lines are honored only where a block starts: inside a paragraph or a list
+    /// item Asciidoctor keeps them as text. ~keep
+    fn parse_break(&mut self, trimmed: &str) -> bool {
+        let page_break = is_layout_break(trimmed, '<');
+        if !page_break && !is_layout_break(trimmed, '\'') {
+            return false;
+        }
+        self.close_lists();
+        if page_break {
+            self.builder.push_page_break();
+        }
+        self.index += 1;
+        self.pending_attrs.clear();
+        self.pending_title = None;
+        true
     }
 
     fn parse_section_heading(&mut self, level: usize, trimmed: &str) {
@@ -445,7 +492,7 @@ impl<'a> AsciiDocParser<'a> {
         let idx = self.builder.push_admonition(kind, None, None);
         let (text, annotations) = self.parse_inline(body.trim());
         if !text.is_empty() {
-            self.builder.set_text(idx, &text);
+            self.builder.set_admonition_body(idx, &text);
         }
         if !annotations.is_empty() {
             self.builder.set_annotations(idx, annotations);
@@ -461,9 +508,11 @@ impl<'a> AsciiDocParser<'a> {
         let title = self.pending_title.take();
         self.index += 1;
 
-        let mut cells: Vec<String> = Vec::new();
-        let mut first_row_width = 0usize;
+        let mut cells: Vec<TableCell> = Vec::new();
+        let mut first_row_len = 0usize;
         let mut terminated = false;
+        let mut dropped = false;
+        let mut stopped = false;
         while let Some(raw) = self.lines.get(self.index).copied() {
             self.index += 1;
             let trimmed = raw.trim();
@@ -474,23 +523,53 @@ impl<'a> AsciiDocParser<'a> {
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.starts_with('|') {
-                let row = split_table_row(trimmed);
-                if first_row_width == 0 {
-                    first_row_width = row.len();
+            if stopped {
+                continue;
+            }
+            if starts_table_row(trimmed) {
+                let raw_row = split_table_row(trimmed);
+                if !charge_table_cells(&mut self.budget, raw_row.len()) {
+                    dropped = true;
+                    stopped = true;
+                    continue;
                 }
-                cells.extend(row.into_iter().map(|c| self.render_cell(&c)));
+                let row: Vec<TableCell> = raw_row
+                    .into_iter()
+                    .map(|cell| TableCell {
+                        text: self.render_cell(&cell.text),
+                        ..cell
+                    })
+                    .collect();
+                if first_row_len == 0 {
+                    first_row_len = row.len();
+                }
+                cells.extend(row);
             } else if let Some(last) = cells.last_mut() {
-                last.push(' ');
-                last.push_str(trimmed);
+                last.text.push(' ');
+                last.text.push_str(trimmed);
             }
         }
         if !terminated {
             self.warn("unterminated table block closed at end of input");
         }
 
+        // Inferred after the loop: continuation text lengthens the last first-row cell, which a `*` duplication is charged for.
+        let (first_row_width, first_row_dropped) =
+            infer_first_row_width(&cells[..first_row_len], self.budget.remaining_table_cells());
         let columns = expected_columns.unwrap_or(first_row_width).max(1);
-        let grid: Vec<Vec<String>> = cells.chunks(columns).map(<[String]>::to_vec).collect();
+        let (grid, layout_dropped) = lay_out_table_cells(cells, columns, &mut self.budget);
+        if (dropped || layout_dropped || (expected_columns.is_none() && first_row_dropped)) && !self.warned_table_cells
+        {
+            self.warned_table_cells = true;
+            let max = self.budget.max_table_cells();
+            self.warnings.push(crate::core::diagnostics::warning(
+                "asciidoc",
+                format!(
+                    "Table cells exceeded the {max}-cell limit (`security_limits.max_table_cells`); \
+                     the table stopped at the limit and remaining cells or span positions were dropped"
+                ),
+            ));
+        }
         if grid.is_empty() {
             self.pending_attrs.clear();
             return;
@@ -504,6 +583,8 @@ impl<'a> AsciiDocParser<'a> {
 
     fn parse_list_item(&mut self, depth: usize, ordered: bool, trimmed: &str) {
         self.open_lists(depth, ordered);
+        let label = numbered_list_label(trimmed);
+        self.in_numbered_list |= label.is_some();
         let content = trimmed
             .split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest)
@@ -512,7 +593,12 @@ impl<'a> AsciiDocParser<'a> {
         self.index += 1;
         while let Some(next) = self.lines.get(self.index).copied() {
             let next_trimmed = next.trim();
-            if next_trimmed.is_empty() || list_marker(next_trimmed).is_some() || section_level(next_trimmed).is_some() {
+            // Outside a numbered list, a wrapped line such as `2024. It grew.` is item text ~keep
+            if next_trimmed.is_empty()
+                || list_marker(next_trimmed).is_some()
+                || (self.in_numbered_list && numbered_list_label(next_trimmed).is_some())
+                || section_level(next_trimmed).is_some()
+            {
                 break;
             }
             text.push(' ');
@@ -520,7 +606,10 @@ impl<'a> AsciiDocParser<'a> {
             self.index += 1;
         }
         let (text, annotations) = self.parse_inline(&text);
-        self.builder.push_list_item(&text, ordered, annotations, None, None);
+        let index = self.builder.push_list_item(&text, ordered, annotations, None, None);
+        if let Some(label) = label {
+            self.builder.set_list_item_source_label(index, label);
+        }
         self.pending_attrs.clear();
         self.pending_title = None;
     }
@@ -533,17 +622,25 @@ impl<'a> AsciiDocParser<'a> {
             if trimmed.is_empty() || self.starts_new_block(trimmed) {
                 break;
             }
-            if !text.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
                 text.push(' ');
             }
-            text.push_str(trimmed);
+            // A line ending in ` +` ends with a hard line break ~keep
+            match trimmed.strip_suffix(" +") {
+                Some(line) => {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                None => text.push_str(trimmed),
+            }
             self.index += 1;
         }
+        let text = text.trim_end_matches('\n');
         if text.is_empty() {
             self.index += 1;
             return;
         }
-        let (text, annotations) = self.parse_inline(&text);
+        let (text, annotations) = self.parse_inline(text);
         self.builder.push_paragraph(&text, annotations, None, None);
         self.pending_attrs.clear();
         self.pending_title = None;
@@ -613,6 +710,7 @@ impl<'a> AsciiDocParser<'a> {
             self.builder.end_list();
             self.list_stack.pop();
         }
+        self.in_numbered_list = false;
     }
 
     fn pending_source_language(&self) -> Option<String> {
@@ -661,29 +759,53 @@ impl<'a> AsciiDocParser<'a> {
         }
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
-        while let Some(open) = rest.find('{') {
-            out.push_str(&rest[..open]);
-            let after = &rest[open + 1..];
-            match after.find('}') {
-                Some(close) => {
-                    let name = &after[..close];
-                    match self.attributes.get(name) {
-                        Some(value) => out.push_str(value),
-                        None => {
-                            out.push('{');
-                            out.push_str(name);
-                            out.push('}');
-                        }
-                    }
-                    rest = &after[close + 1..];
+        let last_delimiters = macro_delimiters(text);
+        // A passthrough macro opens a word, as in `parse_inline` ~keep
+        let mut at_boundary = true;
+        while let Some(ch) = rest.chars().next() {
+            // A passthrough keeps `{name}` unless it asks for attributes (`pass:a[...]`) ~keep
+            if (rest.starts_with("+++") || (at_boundary && rest.starts_with("pass:")))
+                && can_close_macro(rest, text.len() - rest.len(), last_delimiters)
+                && let Some(passthrough) = parse_passthrough(rest)
+            {
+                let source = &rest[..passthrough.consumed];
+                if passthrough.substitutes_attributes {
+                    // `pass:a[` and `]` around the substituted text ~keep
+                    out.push_str(&source[..source.len() - passthrough.text.len() - 1]);
+                    out.push_str(&self.substitute_attributes(&passthrough.text));
+                    out.push(']');
+                } else {
+                    out.push_str(source);
                 }
-                None => {
-                    out.push('{');
-                    rest = after;
+                rest = &rest[passthrough.consumed..];
+                at_boundary = false;
+                continue;
+            }
+            // `\{name}` is an escaped reference; `parse_inline` drops the backslash ~keep
+            if let Some(after) = rest.strip_prefix("\\{") {
+                out.push_str("\\{");
+                rest = after;
+                at_boundary = false;
+                continue;
+            }
+            if ch == '{' {
+                let after = &rest[1..];
+                let name_end = after
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(after.len());
+                if after[name_end..].starts_with('}')
+                    && let Some(value) = self.attributes.get(&after[..name_end])
+                {
+                    out.push_str(value);
+                    rest = &after[name_end + 1..];
+                    at_boundary = false;
+                    continue;
                 }
             }
+            out.push(ch);
+            at_boundary = ch.is_whitespace() || ch == '(' || ch == '[';
+            rest = &rest[ch.len_utf8()..];
         }
-        out.push_str(rest);
         out
     }
 
@@ -693,6 +815,7 @@ impl<'a> AsciiDocParser<'a> {
         let mut out = String::with_capacity(substituted.len());
         let mut annotations = Vec::new();
         let mut rest = substituted.as_str();
+        let last_delimiters = macro_delimiters(&substituted);
         // An AsciiDoc constrained span may only open at the start of the text or after
         // whitespace / an opening bracket, so `midword*not*bold` stays literal.
         let mut at_boundary = true;
@@ -707,6 +830,23 @@ impl<'a> AsciiDocParser<'a> {
                     out.push_str(&latex);
                     out.push('$');
                 }
+                rest = &rest[consumed..];
+                at_boundary = false;
+                continue;
+            }
+            // A backslash before markup keeps the markup character literal: `\*not bold*` ~keep
+            if let Some(after) = rest.strip_prefix('\\')
+                && let Some(escaped) = after.chars().next()
+                && "*_`#^~+<[{".contains(escaped)
+            {
+                out.push(escaped);
+                rest = &after[escaped.len_utf8()..];
+                at_boundary = false;
+                continue;
+            }
+            let offset = substituted.len() - rest.len();
+            if let Some((consumed, text)) = parse_inline_macro(rest, at_boundary, offset, last_delimiters) {
+                out.push_str(&text);
                 rest = &rest[consumed..];
                 at_boundary = false;
                 continue;
@@ -749,236 +889,145 @@ impl<'a> AsciiDocParser<'a> {
     }
 }
 
-/// Which notation a math macro or block carries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MathNotation {
-    Latex,
-    AsciiMath,
+/// Charge `count` cells to the shared `security_limits.max_table_cells` counter,
+/// returning `false` without changing it when the cells would exceed the limit.
+fn charge_table_cells(budget: &mut SecurityBudget, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if count > budget.remaining_table_cells() {
+        return false;
+    }
+    budget.add_cells(count).is_ok()
 }
 
-/// Parse an inline math macro: `latexmath:[...]`, `asciimath:[...]`, or
-/// `stem:[...]`, whose notation the document's `:stem:` attribute selects.
-///
-/// Returns the consumed length, the macro's content, and its notation. The
-/// content may hold nested brackets, so the scan tracks depth.
-fn parse_math_macro(text: &str, stem: MathNotation) -> Option<(usize, String, MathNotation)> {
-    let (name, notation) = ["latexmath", "asciimath", "stem"]
-        .iter()
-        .find(|name| text.starts_with(&format!("{name}:[")))
-        .map(|name| {
-            let notation = match *name {
-                "latexmath" => MathNotation::Latex,
-                "asciimath" => MathNotation::AsciiMath,
-                _ => stem,
-            };
-            (*name, notation)
-        })?;
-
-    let open = name.len() + 2;
-    let mut depth = 1usize;
-    for (offset, ch) in text[open..].char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((open + offset + 1, text[open..open + offset].to_string(), notation));
+/// Infer a table's column count from its first row using the same budget normalization
+/// as [`lay_out_table_cells`], so a rejected oversized span falls back to width 1.
+fn infer_first_row_width(row: &[TableCell], available_budget: usize) -> (usize, bool) {
+    let mut width = 0usize;
+    let mut budget = available_budget;
+    let mut dropped = false;
+    for cell in row {
+        for copy in 0..cell.repeat {
+            if copy > 0 {
+                if budget == 0 {
+                    dropped = true;
+                    break;
                 }
+                budget -= 1;
             }
-            _ => {}
+            let span_cost = cell.col_span.saturating_mul(cell.row_span).saturating_sub(1);
+            let effective_col_span = if span_cost > budget {
+                dropped = true;
+                1
+            } else {
+                budget -= span_cost;
+                cell.col_span.max(1)
+            };
+            width = width.saturating_add(effective_col_span);
         }
     }
-    None
+    (width, dropped)
 }
 
-/// Build a one-entry attribute map.
-fn single_attribute(key: &str, value: &str) -> AHashMap<String, String> {
-    let mut map = AHashMap::new();
-    map.insert(key.to_string(), value.to_string());
-    map
-}
+/// Lay a table's cells out row by row on a grid `columns` wide, charging every emitted
+/// cell against the document-wide `budget` (`security_limits.max_table_cells`).
+///
+/// Source cells are charged by the caller before layout; this adds the positions
+/// that spans and duplications create. A cell that spans columns or rows (`3+|`,
+/// `.2+|`) takes its first position and the positions it covers stay empty, so the
+/// cells after it keep their columns. A duplicated cell (`2*|`) fills that many
+/// positions with its text. Once the budget is used up, further spans and
+/// duplications are laid out as single cells. Returns the laid-out grid and whether
+/// any spanned or duplicated positions were dropped.
+fn lay_out_table_cells(cells: Vec<TableCell>, columns: usize, budget: &mut SecurityBudget) -> (Vec<Vec<String>>, bool) {
+    let mut grid = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    // Per column, how many more rows a row span from above still covers.
+    let mut covered: Vec<usize> = Vec::new();
+    let mut dropped = false;
 
-/// `true` when `line` is a run of at least [`MIN_DELIMITER_RUN`] copies of `ch`.
-fn is_delimiter(line: &str, ch: char) -> bool {
-    line.len() >= MIN_DELIMITER_RUN && line.chars().all(|c| c == ch)
-}
-
-/// Section level for a `== Heading` line: the number of leading `=` characters.
-fn section_level(line: &str) -> Option<usize> {
-    let equals = line.chars().take_while(|c| *c == '=').count();
-    if equals == 0 || equals > MAX_SECTION_LEVEL {
-        return None;
-    }
-    let rest = &line[equals..];
-    if rest.starts_with(' ') && !rest.trim().is_empty() {
-        Some(equals)
-    } else {
-        None
-    }
-}
-
-/// Parse a `:name: value` document attribute entry.
-fn parse_attribute_entry(line: &str) -> Option<(String, String)> {
-    let rest = line.strip_prefix(':')?;
-    let (name, value) = rest.split_once(':')?;
-    if name.is_empty() || name.contains(char::is_whitespace) {
-        return None;
-    }
-    Some((name.trim_matches('!').to_string(), value.trim().to_string()))
-}
-
-/// Split a `[source,rust]` / `[cols="2*",options="header"]` block attribute line.
-fn parse_block_attributes(line: &str) -> Vec<String> {
-    let inner = line.trim_start_matches('[').trim_end_matches(']');
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in inner.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                parts.push(current.trim().to_string());
-                current.clear();
+    for cell in cells {
+        for copy in 0..cell.repeat {
+            if copy > 0 && !charge_table_cells(budget, 1) {
+                dropped = true;
+                break;
             }
-            _ => current.push(ch),
+            advance_table_row(&mut row, &mut grid, &mut covered, columns);
+            dropped |= place_table_cell(&cell, &mut row, &mut covered, columns, budget);
         }
     }
-    parts.push(current.trim().to_string());
-    parts
-}
-
-/// Parse a `.Block title` line. `. item` (ordered list) and `..` are not titles.
-fn parse_block_title(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix('.')?;
-    let first = rest.chars().next()?;
-    if first.is_whitespace() || first == '.' {
-        return None;
+    if !row.is_empty() {
+        pad_final_row(&mut row, &mut covered, columns);
+        grid.push(row);
     }
-    Some(rest)
+    // Row spans reaching past the last row add no positions, so their charge is returned.
+    let unused: usize = covered.iter().sum();
+    budget.release_table_cells(unused);
+    (grid, dropped)
 }
 
-/// Split `NOTE: body` into its label and body.
-fn split_inline_admonition(line: &str) -> Option<(&'static str, &str)> {
-    ADMONITION_LABELS.iter().find_map(|label| {
-        line.strip_prefix(label)
-            .and_then(|rest| rest.strip_prefix(": "))
-            .map(|body| (*label, body.trim()))
-    })
-}
-
-/// List marker depth (1-based) and orderedness for `* `, `** `, `- `, `. `, `.. `.
-fn list_marker(line: &str) -> Option<(usize, bool)> {
-    let first = line.chars().next()?;
-    let ordered = match first {
-        '*' => false,
-        '.' => true,
-        '-' => {
-            return line.strip_prefix("- ").map(|_| (1, false));
-        }
-        _ => return None,
-    };
-    let depth = line.chars().take_while(|c| *c == first).count();
-    let rest = &line[depth..];
-    if depth > 0 && rest.starts_with(' ') && !rest.trim().is_empty() {
-        Some((depth, ordered))
-    } else {
-        None
-    }
-}
-
-/// Count declared table columns from a `cols` spec such as `">,<,^,"` or `"3*"`.
-fn count_columns(spec: &str) -> usize {
-    spec.split(',')
-        .map(|item| {
-            let item = item.trim();
-            match item.split_once('*') {
-                Some((repeat, _)) => repeat.trim().parse::<usize>().unwrap_or(1),
-                None => 1,
-            }
-        })
-        .sum()
-}
-
-/// Split a `|a |b |c` table row into cells, discarding cell specifiers such as `2+`.
-fn split_table_row(line: &str) -> Vec<String> {
-    let mut cells = Vec::new();
-    for fragment in line.split('|').skip(1) {
-        let trimmed = fragment.trim();
-        let is_spec = !trimmed.is_empty()
-            && trimmed.len() <= 4
-            && trimmed.chars().all(|c| CELL_SPEC_CHARS.contains(&c) || c == 'a');
-        if is_spec && trimmed.chars().any(|c| c == '+' || c == '*') {
+/// Close full rows and fill the positions a row span from above covers.
+fn advance_table_row(row: &mut Vec<String>, grid: &mut Vec<Vec<String>>, covered: &mut [usize], columns: usize) {
+    loop {
+        if row.len() >= columns {
+            grid.push(std::mem::take(row));
             continue;
         }
-        cells.push(trimmed.to_string());
+        match covered.get_mut(row.len()) {
+            Some(rows) if *rows > 0 => {
+                *rows -= 1;
+                row.push(String::new());
+            }
+            _ => break,
+        }
     }
-    cells
 }
 
-/// Parse `link:target[text]`, `https://url[text]` or a bare `https://url` at `rest`'s start.
-///
-/// Returns the consumed byte length, the display text and the target URL.
-fn parse_link_macro(rest: &str) -> Option<(usize, String, String)> {
-    const SCHEMES: [&str; 4] = ["link:", "https://", "http://", "mailto:"];
-    let scheme = SCHEMES.iter().find(|s| rest.starts_with(**s))?;
-    let after_scheme = &rest[scheme.len()..];
-    let target_end = after_scheme
-        .find(|c: char| c.is_whitespace() || c == '[')
-        .unwrap_or(after_scheme.len());
-    let target = &after_scheme[..target_end];
-    if target.is_empty() {
-        return None;
+/// Fill the positions a row span from above still covers in the final row.
+fn pad_final_row(row: &mut Vec<String>, covered: &mut [usize], columns: usize) {
+    while row.len() < columns {
+        match covered.get_mut(row.len()) {
+            Some(rows) if *rows > 0 => {
+                *rows -= 1;
+                row.push(String::new());
+            }
+            _ => break,
+        }
     }
-    let url = if *scheme == "link:" {
-        target.to_string()
-    } else {
-        format!("{scheme}{target}")
-    };
-
-    let remainder = &after_scheme[target_end..];
-    if let Some(inner) = remainder.strip_prefix('[')
-        && let Some(close) = inner.find(']')
-    {
-        let display = inner[..close].trim();
-        let display = if display.is_empty() {
-            url.clone()
-        } else {
-            display.to_string()
-        };
-        return Some((scheme.len() + target_end + close + 2, display, url));
-    }
-    if *scheme == "link:" {
-        // `link:` without a `[...]` target block is not a link macro.
-        return None;
-    }
-    // Bare URL with no macro brackets: display the URL itself. Trailing sentence
-    // punctuation is not part of the link.
-    let url = url.trim_end_matches(['.', ',', ';', ':', ')']).to_string();
-    if url.len() <= scheme.len() {
-        return None;
-    }
-    Some((url.len(), url.clone(), url))
 }
 
-/// Parse a constrained `*strong*`, `_emphasis_` or `` `mono` `` span at `rest`'s start.
-fn parse_constrained_span(rest: &str) -> Option<(usize, String, AnnotationKind)> {
-    let marker = rest.chars().next()?;
-    let kind = match marker {
-        '*' => AnnotationKind::Bold,
-        '_' => AnnotationKind::Italic,
-        '`' => AnnotationKind::Code,
-        _ => return None,
-    };
-    let after = &rest[marker.len_utf8()..];
-    if after.starts_with(char::is_whitespace) {
-        return None;
+/// Place one copy of `cell` in `row`, charging any spanned positions it adds, and return
+/// whether a requested span had to be dropped.
+fn place_table_cell(
+    cell: &TableCell,
+    row: &mut Vec<String>,
+    covered: &mut Vec<usize>,
+    columns: usize,
+    budget: &mut SecurityBudget,
+) -> bool {
+    let start = row.len();
+    let mut col_span = cell.col_span.min(columns - start).max(1);
+    let mut row_span = cell.row_span;
+    // Rejection uses the requested span so it agrees with `infer_first_row_width`.
+    let requested = cell.col_span.max(1).saturating_mul(row_span).saturating_sub(1);
+    let accepted = requested <= budget.remaining_table_cells()
+        && charge_table_cells(budget, col_span.saturating_mul(row_span).saturating_sub(1));
+    let dropped = !accepted;
+    if dropped {
+        (col_span, row_span) = (1, 1);
     }
-    let close = after.find(marker)?;
-    let inner = &after[..close];
-    if inner.is_empty() || inner.ends_with(char::is_whitespace) {
-        return None;
+    row.push(cell.text.clone());
+    row.resize(start + col_span, String::new());
+    if row_span > 1 {
+        if covered.len() < start + col_span {
+            covered.resize(start + col_span, 0);
+        }
+        for rows in &mut covered[start..start + col_span] {
+            *rows = (*rows).max(row_span - 1);
+        }
     }
-    Some((marker.len_utf8() * 2 + close, inner.to_string(), kind))
+    dropped
 }
 
 impl Plugin for AsciiDocExtractor {
@@ -1027,7 +1076,7 @@ impl InternalDocumentExtractor for AsciiDocExtractor {
         let decoded_lossily = outcome.replaced_characters;
         let source = normalize_line_endings(crate::utils::strip_bom(&outcome.text));
 
-        let parsed = AsciiDocParser::new(&source).parse();
+        let parsed = AsciiDocParser::with_security_budget(&source, budget).parse();
         let mut document = parsed.document;
         document.mime_type = mime_type.to_string();
         if decoded_lossily {
@@ -1071,223 +1120,4 @@ impl InternalDocumentExtractor for AsciiDocExtractor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::internal::ElementKind;
-
-    fn parse(source: &str) -> InternalDocument {
-        let normalized = normalize_line_endings(source);
-        AsciiDocParser::new(&normalized).parse().document
-    }
-
-    /// The LaTeX of every formula element, in document order.
-    fn formulas(source: &str) -> Vec<String> {
-        parse(source)
-            .elements
-            .iter()
-            .filter(|e| matches!(e.kind, ElementKind::Formula))
-            .map(|e| e.text.clone())
-            .collect()
-    }
-
-    /// The text of every paragraph, in document order.
-    fn paragraphs(source: &str) -> Vec<String> {
-        parse(source)
-            .elements
-            .iter()
-            .filter(|e| matches!(e.kind, ElementKind::Paragraph))
-            .map(|e| e.text.clone())
-            .collect()
-    }
-
-    #[test]
-    fn should_emit_a_latexmath_block_as_a_formula() {
-        let source = "[latexmath]\n++++\n\\int_0^1 x\\,dx = \\frac{1}{2}\n++++\n";
-        assert_eq!(formulas(source), vec!["\\int_0^1 x\\,dx = \\frac{1}{2}"]);
-    }
-
-    /// A `stem` block is AsciiMath unless the document says otherwise, so it
-    /// converts rather than passing through.
-    #[cfg(feature = "office")]
-    #[test]
-    fn should_convert_a_stem_block_from_asciimath() {
-        let source = "[stem]\n++++\nsqrt(4) = 2\n++++\n";
-        assert_eq!(formulas(source), vec!["\\sqrt{4}=2"]);
-    }
-
-    /// An `[asciimath]` block names its notation, whatever `:stem:` says.
-    #[cfg(feature = "office")]
-    #[test]
-    fn should_convert_an_asciimath_block_whatever_the_stem_attribute_says() {
-        let source = "= Doc\n:stem: latexmath\n\n[asciimath]\n++++\nsqrt(4) = 2\n++++\n";
-        assert_eq!(formulas(source), vec!["\\sqrt{4}=2"]);
-    }
-
-    /// Without the feature that provides the converter, an AsciiMath block keeps
-    /// its own notation rather than losing the mathematics.
-    #[cfg(not(feature = "office"))]
-    #[test]
-    fn should_keep_asciimath_source_when_the_converter_is_absent() {
-        let source = "[asciimath]\n++++\nsqrt(4) = 2\n++++\n";
-        assert_eq!(formulas(source), vec!["sqrt(4) = 2"]);
-    }
-
-    /// `:stem: latexmath` makes `stem` mean LaTeX, which passes through.
-    #[test]
-    fn should_treat_a_stem_block_as_latex_when_the_document_says_so() {
-        let source = "= Doc\n:stem: latexmath\n\n[stem]\n++++\n\\alpha + \\beta\n++++\n";
-        assert_eq!(formulas(source), vec!["\\alpha + \\beta"]);
-    }
-
-    /// A passthrough block with no math attribute is not math.
-    #[test]
-    fn should_leave_a_plain_passthrough_block_alone() {
-        let source = "++++\n<hr/>\n++++\n";
-        assert!(formulas(source).is_empty());
-    }
-
-    /// Inline math stays in the sentence, as it does for markdown, but reaches
-    /// the text as delimited LaTeX rather than as the raw macro.
-    #[test]
-    fn should_render_inline_math_macros_as_delimited_latex() {
-        let source = "The value latexmath:[E = mc^2] holds.\n";
-        assert_eq!(paragraphs(source), vec!["The value $E = mc^2$ holds."]);
-        assert!(formulas(source).is_empty());
-    }
-
-    #[cfg(feature = "office")]
-    #[test]
-    fn should_convert_an_inline_stem_macro_from_asciimath() {
-        let source = "Take stem:[sqrt(4)] as given.\n";
-        assert_eq!(paragraphs(source), vec!["Take $\\sqrt{4}$ as given."]);
-    }
-
-    /// Macro content may hold brackets of its own.
-    #[test]
-    fn should_read_a_math_macro_containing_brackets() {
-        let parsed = parse_math_macro("latexmath:[a[i] + b]rest", MathNotation::AsciiMath);
-        let (consumed, source, notation) = parsed.expect("macro parses");
-        assert_eq!(source, "a[i] + b");
-        assert_eq!(notation, MathNotation::Latex);
-        assert_eq!(&"latexmath:[a[i] + b]rest"[consumed..], "rest");
-    }
-
-    #[test]
-    fn should_map_equals_runs_to_section_levels() {
-        assert_eq!(section_level("= Title"), Some(1));
-        assert_eq!(section_level("=== Deep"), Some(3));
-        assert_eq!(section_level("======= Too deep"), None);
-        assert_eq!(section_level("=="), None);
-        assert_eq!(section_level("no heading"), None);
-    }
-
-    #[test]
-    fn should_detect_list_markers_with_depth() {
-        assert_eq!(list_marker("* one"), Some((1, false)));
-        assert_eq!(list_marker("*** three"), Some((3, false)));
-        assert_eq!(list_marker("- dash"), Some((1, false)));
-        assert_eq!(list_marker(". first"), Some((1, true)));
-        assert_eq!(list_marker(".. second"), Some((2, true)));
-        assert_eq!(list_marker(".Block title"), None);
-    }
-
-    #[test]
-    fn should_count_columns_from_cols_spec() {
-        assert_eq!(count_columns(">,<,^,"), 4);
-        assert_eq!(count_columns("3*"), 3);
-        assert_eq!(count_columns("^20%,<17%,>20%,<43%"), 4);
-    }
-
-    #[test]
-    fn should_push_document_title_and_headings() {
-        let doc = parse("= Doc Title\n\n== Section One\n\nBody text.\n");
-        assert_eq!(doc.elements[0].kind, ElementKind::Title);
-        assert_eq!(doc.elements[0].text, "Doc Title");
-        assert_eq!(doc.elements[1].kind, ElementKind::Heading { level: 2 });
-        assert_eq!(doc.elements[1].text, "Section One");
-        assert_eq!(doc.elements[2].kind, ElementKind::Paragraph);
-        assert_eq!(doc.elements[2].text, "Body text.");
-    }
-
-    #[test]
-    fn should_extract_source_block_language() {
-        let doc = parse("[source,rust]\n----\nfn main() {}\n----\n");
-        let code = doc.elements.iter().find(|e| e.kind == ElementKind::Code).expect("code");
-        assert_eq!(code.text, "fn main() {}");
-        assert_eq!(
-            code.attributes
-                .as_ref()
-                .and_then(|a| a.get("language"))
-                .map(String::as_str),
-            Some("rust")
-        );
-    }
-
-    #[test]
-    fn should_not_panic_on_unterminated_block() {
-        let doc = parse("[source,rust]\n----\nfn main() {}\n");
-        assert_eq!(doc.processing_warnings.len(), 1);
-        assert!(doc.elements.iter().any(|e| e.kind == ElementKind::Code));
-    }
-
-    /// Warnings emitted for a lossy decode specifically, identified by message content
-    /// since `"asciidoc"` is also the source of unrelated structural warnings (e.g. an
-    /// unterminated block).
-    fn decode_warnings(doc: &InternalDocument) -> Vec<String> {
-        doc.processing_warnings
-            .iter()
-            .filter(|w| w.message.contains("not valid UTF-8"))
-            .map(|w| w.message.to_string())
-            .collect()
-    }
-
-    /// #395: invalid UTF-8 bytes must be reported via `processing_warnings`, not just
-    /// silently replaced -- `decode_with_provenance` captures the loss at decode time
-    /// so it survives regardless of the `quality` feature's downstream mojibake cleanup.
-    ///
-    /// Deliberately not run under `quality`: there chardetng resolves these bytes to a
-    /// single-byte encoding that maps all of 0x00-0xFF, so nothing is *replaced* -- see
-    /// the identical note on `extractors::text::should_warn_when_text_source_is_not_valid_utf8`.
-    #[cfg(not(feature = "quality"))]
-    #[tokio::test]
-    async fn should_warn_when_asciidoc_source_is_not_valid_utf8() {
-        let extractor = AsciiDocExtractor::new();
-        let config = ExtractionConfig::default();
-        let content: &[u8] = &[b'A', 0xFF, 0xFE, b'B'];
-
-        let result = extractor
-            .extract_content(content, "text/asciidoc", &config)
-            .await
-            .expect("extraction of invalid UTF-8 must still succeed");
-
-        let warnings = decode_warnings(&result);
-        assert_eq!(
-            warnings.len(),
-            1,
-            "expected exactly one decode warning, got {warnings:?}"
-        );
-        assert!(
-            warnings[0].contains("replacement character"),
-            "warning must describe the lossy decode, got {warnings:?}"
-        );
-    }
-
-    /// A valid UTF-8 document must not produce a lossy-decode warning.
-    #[tokio::test]
-    async fn valid_utf8_asciidoc_source_produces_zero_decode_warnings() {
-        let extractor = AsciiDocExtractor::new();
-        let config = ExtractionConfig::default();
-        let content = "= Title\n\nBody text.\n".as_bytes();
-
-        let result = extractor
-            .extract_content(content, "text/asciidoc", &config)
-            .await
-            .expect("extraction should succeed");
-
-        assert!(
-            decode_warnings(&result).is_empty(),
-            "valid UTF-8 must not warn about a lossy decode, got {:?}",
-            decode_warnings(&result)
-        );
-    }
-}
+mod tests;

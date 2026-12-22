@@ -8,6 +8,7 @@ manifest, and README under `test_documents/`. Re-running with the same pins is d
     python build_corpus.py --stage all                 # acquire → normalize → gate → assemble → manifest
     python build_corpus.py --stage normalize           # run one stage
     python build_corpus.py --stage all --dry-run       # plan only, no writes to test_documents
+    python build_corpus.py --stage roles               # recompute fixture + manifest roles in place (no ledger)
 
 Design principles:
 - **Pinned + recorded provenance.** Each source has a repo id + revision; the resolved commit sha,
@@ -27,11 +28,13 @@ Stages: acquire | normalize | gate | assemble | manifest  (all = in order).
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -162,9 +165,32 @@ class DocRecord:
 
 
 def load_ledger() -> dict[str, dict]:
-    if LEDGER.exists():
-        return {r["id"]: r for r in json.loads(LEDGER.read_text())}
-    return {}
+    records = {r["id"]: r for r in json.loads(LEDGER.read_text())} if LEDGER.exists() else {}
+    _merge_overrides(records)
+    return records
+
+
+# A GT corrected by hand after review (e.g. text on the page that the upstream annotation leaves out) is
+# marked `gt_override` in the manifest. The published GT file is then the override: normalize keeps its
+# hashes and assemble rewrites it unchanged instead of regenerating it from upstream. ~keep
+OVERRIDE_FIELDS = ("gt_override", "out_gt_md_sha256", "gt_txt_sha256")
+
+
+def _merge_overrides(records: dict[str, dict]) -> None:
+    """Carry `gt_override` marks (and the override hashes) from the committed manifest into the ledger."""
+    if not MANIFEST.exists():
+        return
+    for doc in json.loads(MANIFEST.read_text()).get("documents", []):
+        if not doc.get("gt_override"):
+            continue
+        rec = records.setdefault(doc["id"], dict(doc))
+        for key in OVERRIDE_FIELDS:
+            rec[key] = doc[key]
+
+
+def _record_generated_gt(rec: dict, out: str) -> None:
+    if not rec.get("gt_override"):
+        rec["out_gt_md_sha256"] = sha256_bytes(out.encode())
 
 
 def save_ledger(records: dict[str, dict]) -> None:
@@ -214,7 +240,7 @@ def stage_normalize(records: dict, dry: bool) -> None:
                 )
             )
             rec["src_gt_sha256"] = sha256_bytes(raw.encode())
-            rec["out_gt_md_sha256"] = sha256_bytes(out.encode())
+            _record_generated_gt(rec, out)
             rec["transforms"] = report
             records[md.stem] = rec
             if not dry:
@@ -240,7 +266,7 @@ def stage_normalize(records: dict, dry: bool) -> None:
             )
         )
         rec["src_gt_sha256"] = sha256_bytes(html.encode())
-        rec["out_gt_md_sha256"] = sha256_bytes(out.encode())
+        _record_generated_gt(rec, out)
         rec["transforms"] = {"html_to_gfm": 1}
         records[pid] = rec
         count += 1
@@ -278,7 +304,7 @@ def _normalize_staged(records: dict, name: str, base: Path, dry: bool) -> None:
             )
         )
         rec["src_gt_sha256"] = sha256_bytes(raw.encode())
-        rec["out_gt_md_sha256"] = sha256_bytes(out.encode())
+        _record_generated_gt(rec, out)
         rec["transforms"] = report
         records[sid] = rec
         count += 1
@@ -427,6 +453,46 @@ def _hash01(s: str) -> float:
     return int(hashlib.sha256(s.encode()).hexdigest(), 16) / (16**64)
 
 
+# Tiers take the lowest unsalted `_hash01(id)`, so a role read from that same hash would make every active doc
+# tune. The salt makes the role independent of tier selection. ~keep
+ROLE_SALT = "pdf-role-v1:"
+GROUPS_RS = REPO_ROOT / "tools/benchmark-harness/src/groups.rs"
+_RUST_STR_ITEM = re.compile(r'concat!\(([^)]*)\)|"([^"]*)"')
+_RUST_STR_LITERAL = re.compile(r'"([^"]*)"')
+
+
+def _rust_str_items(body: str) -> list[str]:
+    """String items of a Rust `&[&str]` body: plain literals and `concat!("a", "b")` joined."""
+    return [
+        "".join(_RUST_STR_LITERAL.findall(m.group(1))) if m.group(1) is not None else m.group(2)
+        for m in _RUST_STR_ITEM.finditer(body)
+    ]
+
+
+def gate_docs(groups_rs: Path | None = None) -> frozenset[str]:
+    """Every document named by a benchmark group's exact `docs` list in `groups.rs` (inline or via a `const`).
+    Fast gates tune on these, so they must never be held out. Fails when the parse finds none.
+    """
+    groups_rs = groups_rs or GROUPS_RS
+    src = groups_rs.read_text("utf-8")
+    consts = {m.group(1): m.group(2) for m in re.finditer(r"const (\w+): &\[&str\] = &\[(.*?)\];", src, re.DOTALL)}
+    docs: set[str] = set()
+    for m in re.finditer(r"\bdocs: (?:&\[(.*?)\]|(\w+)),", src, re.DOTALL):
+        if m.group(2) is not None and m.group(2) not in consts:
+            raise RuntimeError(f"{groups_rs}: group docs reference {m.group(2)} is not a const string list")
+        docs.update(_rust_str_items(m.group(1) if m.group(1) is not None else consts[m.group(2)]))
+    if not docs:
+        raise RuntimeError(f"{groups_rs}: no group docs parsed; the gate exclusion would hold out gate documents")
+    return frozenset(docs)
+
+
+def role_for(doc_id: str, gates: frozenset[str]) -> str:
+    """Tune/eval role of a generated PDF: a salted hash of its id, and always tune for a gate document."""
+    if doc_id in gates:
+        return "tune"
+    return "tune" if _hash01(ROLE_SALT + doc_id) < TUNE_FRACTION else "eval"
+
+
 def _normalized_gt(rec: dict) -> Path:
     ds = rec["source_dataset"]
     if ds == "parsebench":
@@ -465,12 +531,13 @@ def diagnostic_strata(md: str, pages: int | None, pb_html: str | None) -> list[s
 
 def stage_curate(records: dict, dry: bool) -> None:
     """Tag diagnostic strata, then assign deterministic size tiers (smoke ⊂ core ⊂ extended) and a
-    70/30 tune/eval role to every accepted doc. Reproducible: all assignment is by hash(id).
+    70/30 tune/eval role to every accepted doc. Reproducible: tiers by hash(id), roles by `role_for`.
     """
     from collections import defaultdict
 
     pb_html = {pid: html for pid, _pdf, html in _parsebench_records()}
     accept = [r for r in records.values() if r["gate_verdict"] == "ACCEPT"]
+    gates = gate_docs()
 
     for r in accept:
         gt = _normalized_gt(r)
@@ -479,7 +546,7 @@ def stage_curate(records: dict, dry: bool) -> None:
         strata = diagnostic_strata(md, pages, pb_html.get(r["id"]))
         r["cohorts"] = list(dict.fromkeys([*r.get("cohorts", []), *strata]))
         r["size_tier"] = "extended"
-        r["role"] = "tune" if _hash01(r["id"]) < TUNE_FRACTION else "eval"
+        r["role"] = role_for(r["id"], gates)
         r["redistribute"] = doc_redistribute(r)
 
     by_stratum: dict[str, list] = defaultdict(list)
@@ -520,11 +587,29 @@ def _source_pdf(rec: dict) -> Path | None:
     return _readoc_pdf(rec["id"])
 
 
+# Code is text on the page, so its content stays in the plaintext GT; only the fences, the info string and the
+# backticks go. GFM math (```math blocks and $`...`$ spans, as pandoc's gfm writer emits it) is dropped like
+# $...$ math below. Code content is set aside before the markup rules run so they cannot eat `#`, `|` or `*`
+# inside it. ~keep
+_GFM_MATH = re.compile(r"^[ \t]*```+[ \t]*math[ \t]*\n.*?^[ \t]*```+[ \t]*$|\$`[^`\n]*`\$", re.DOTALL | re.MULTILINE)
+_CODE = re.compile(r"^[ \t]*(```+)[^\n]*\n(.*?)^[ \t]*\1[ \t]*$|`([^`\n]+)`", re.DOTALL | re.MULTILINE)
+_CODE_SLOT = "\x00{}\x00"
+_CODE_SLOT_RE = re.compile("\x00(\\d+)\x00")
+
 _STRIP = [
-    (re.compile(r"```.*?```", re.DOTALL), " "),
-    (re.compile(r"`[^`]*`"), " "),
     (re.compile(r"!?\[([^\]]*)\]\([^)]*\)"), r"\1"),
-    (re.compile(r"\$\$?[^$]*\$\$?"), " "),
+    # Pandoc tex_math_dollars: `$$..$$` display; inline `$` takes an unescaped opener with a non-space after
+    # it and a non-space before the closer; neither spans a blank line. Pandoc's no-digit-after-closer rule
+    # is left out: the READoc writer emits `$\sim$240`. A greedy `\$\$?[^$]*\$\$?` flips math/prose parity
+    # on a currency `$160` or on adjacent spans `$a$$b$`.
+    (
+        re.compile(
+            r"\$\$(?:(?!\n[ \t]*\n).)*?\$\$"
+            r"|(?<!\\)\$(?![\s$])(?:\\[^\n]|[^$\\\n]|\n(?![ \t]*\n))*?(?<!\s)\$",
+            re.DOTALL,
+        ),
+        " ",
+    ),
     (re.compile(r"^[#>\s]*\|?|[|>#]"), " "),
     (re.compile(r"[*_~`]+"), ""),
     (re.compile(r"[ \t]+"), " "),
@@ -532,10 +617,20 @@ _STRIP = [
 
 
 def strip_to_text(md: str) -> str:
-    """Derive plaintext GT (for text-F1) from GFM markdown by removing structural syntax."""
-    t = md
+    """Derive plaintext GT (for text-F1) from GFM markdown by removing structural syntax. Code keeps its text."""
+    code: list[str] = []
+
+    def stash(m: re.Match) -> str:
+        # An inline span keeps a space either side, as the old rule replaced it with one: READoc writes ~keep
+        # "the`iam:X`permission" for "the iam:X permission". ~keep
+        code.append(f"\n{m.group(2)}\n" if m.group(2) is not None else f" {m.group(3)} ")
+        return _CODE_SLOT.format(len(code) - 1)
+
+    t = _CODE.sub(stash, _GFM_MATH.sub(" ", md))
     for pat, repl in _STRIP:
         t = pat.sub(repl, t)
+    t = _CODE_SLOT_RE.sub(lambda m: code[int(m.group(1))], t)
+    t = re.sub(r"[ \t]+", " ", t)
     return "\n".join(line.strip() for line in t.splitlines() if line.strip()) + "\n"
 
 
@@ -561,18 +656,44 @@ def _dest(redistribute: str) -> tuple[Path, Path, str]:
     return CACHE_PDF, CACHE_GT, "../../../../test_documents/.corpus-cache"
 
 
-def _write_doc(r: dict) -> tuple[int, str] | None:
+def _read_overrides(records: list[dict]) -> dict[str, tuple[str, str]]:
+    """Read every `gt_override` doc's published GT (.md, .txt) before assemble prunes it. A missing file or a
+    hash that differs from the manifest fails loudly: regenerating would silently drop the correction.
+    """
+    found = {}
+    for r in records:
+        if not r.get("gt_override"):
+            continue
+        _, gt_dir, _ = _dest(doc_redistribute(r))
+        md_path, txt_path = gt_dir / f"{r['id']}.md", gt_dir / f"{r['id']}.txt"
+        if not md_path.exists() or not txt_path.exists():
+            raise RuntimeError(f"{r['id']}: gt_override is set but {md_path} or its .txt is missing")
+        md, txt = md_path.read_text("utf-8"), txt_path.read_text("utf-8")
+        if sha256_bytes(md.encode()) != r["out_gt_md_sha256"] or sha256_bytes(txt.encode()) != r["gt_txt_sha256"]:
+            raise RuntimeError(f"{r['id']}: gt_override GT on disk does not match the manifest hashes")
+        found[r["id"]] = (md, txt)
+    return found
+
+
+def _write_doc(r: dict, override: tuple[str, str] | None = None) -> tuple[int, str] | None:
     """Copy the source PDF + write GFM/.txt GT to the doc's redistribution destination (committed for
     vendor, gitignored cache for reference). Records redistribute + pdf/txt hashes. Returns (bytes, prefix).
+    `override` is a hand-corrected (md, txt) pair written verbatim instead of the normalized GT.
     """
     import shutil
 
     src_pdf, gt = _source_pdf(r), _normalized_gt(r)
-    if src_pdf is None or not src_pdf.exists() or not gt.exists():
+    if src_pdf is None or not src_pdf.exists() or (override is None and not gt.exists()):
         r["exclusion_reason"] = "missing source PDF or normalized GT"
         return None
-    md = gt.read_text("utf-8", "replace")
-    txt = strip_to_text(md)
+    if override is not None:
+        md, txt = override
+    elif r.get("gt_override"):
+        r["exclusion_reason"] = "gt_override GT not available"
+        return None
+    else:
+        md = gt.read_text("utf-8", "replace")
+        txt = strip_to_text(md)
     r["redistribute"] = doc_redistribute(r)
     pdf_dir, gt_dir, prefix = _dest(r["redistribute"])
     for d in (pdf_dir, gt_dir):
@@ -585,21 +706,44 @@ def _write_doc(r: dict) -> tuple[int, str] | None:
     return (pdf_dir / f"{r['id']}.pdf").stat().st_size, prefix
 
 
+@functools.lru_cache(maxsize=1)
+def _language_sidecar() -> dict[str, str]:
+    """Load the per-document language sidecar, or an empty map when it is absent.
+
+    `ground_truth/languages.json` is generated by `build_language_sidecar.py` (issue #1696's
+    corpus work) and is absent from most checkouts: it is an opt-in artifact the language
+    calibration flow produces on demand, not part of the base acquire/normalize/gate pipeline.
+    Cached because `_fixture` is called once per accepted doc, and re-reading + re-parsing the
+    same JSON file per doc would be pure overhead. ~keep
+    """
+    path = TEST_DOCS / "ground_truth" / "languages.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("languages", {})
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
 def _fixture(r: dict, nbytes: int, prefix: str) -> dict:
+    metadata = {
+        "description": f"{r['source_dataset']} {r['upstream_id']}",
+        "source": r["source_dataset"],
+        "redistribute": r["redistribute"],
+        "size_category": _size_category(nbytes),
+        "cohorts": r["cohorts"],
+        "size_tier": r["size_tier"],
+        "role": r["role"],
+    }
+    language = _language_sidecar().get(r["id"])
+    if language is not None:
+        metadata["language"] = language
     return {
         "document": f"{prefix}/pdf/{r['id']}.pdf",
         "file_type": "pdf",
         "file_size": nbytes,
         "expected_frameworks": ["xberg", "liteparse", "docling"],
-        "metadata": {
-            "description": f"{r['source_dataset']} {r['upstream_id']}",
-            "source": r["source_dataset"],
-            "redistribute": r["redistribute"],
-            "size_category": _size_category(nbytes),
-            "cohorts": r["cohorts"],
-            "size_tier": r["size_tier"],
-            "role": r["role"],
-        },
+        "metadata": metadata,
         "ground_truth": {
             "text_file": f"{prefix}/ground_truth/pdf/{r['id']}.txt",
             "markdown_file": f"{prefix}/ground_truth/pdf/{r['id']}.md",
@@ -608,16 +752,21 @@ def _fixture(r: dict, nbytes: int, prefix: str) -> dict:
     }
 
 
+def _is_managed(fixture: dict) -> bool:
+    """Whether this builder generated the fixture (and so owns its files and role)."""
+    return fixture.get("ground_truth", {}).get("source") in ("readoc", "parsebench", *STAGED_SOURCES)
+
+
 def _prune_managed() -> None:
     """Assemble owns the corpus files: clear prior readoc/parsebench outputs — committed AND cached —
     so tier/redistribute changes never leave stale files. Non-managed (e.g. manual) is kept.
     """
     for fx in FIXTURE_DIR.glob("*.json"):
         try:
-            src = json.loads(fx.read_text()).get("ground_truth", {}).get("source")
+            fixture = json.loads(fx.read_text())
         except (json.JSONDecodeError, OSError):
             continue
-        if src in ("readoc", "parsebench", *STAGED_SOURCES):
+        if _is_managed(fixture):
             stem = fx.stem
             fx.unlink(missing_ok=True)
             (PDF_DIR / f"{stem}.pdf").unlink(missing_ok=True)
@@ -641,6 +790,7 @@ def stage_assemble(records: dict, dry: bool) -> None:
     materialize before a run.
     """
     active = [r for r in records.values() if r["gate_verdict"] == "ACCEPT" and r.get("size_tier") in ("smoke", "core")]
+    overrides = _read_overrides(active) if not dry else {}
     if not dry:
         for d in (PDF_DIR, GT_DIR, FIXTURE_DIR, CACHE_PDF, CACHE_GT):
             d.mkdir(parents=True, exist_ok=True)
@@ -652,13 +802,65 @@ def stage_assemble(records: dict, dry: bool) -> None:
             if _source_pdf(r) and _normalized_gt(r).exists():
                 written[doc_redistribute(r)] += 1
             continue
-        res = _write_doc(r)
+        res = _write_doc(r, overrides.get(r["id"]))
         if res is None:
             continue
         nbytes, prefix = res
         (FIXTURE_DIR / f"{r['id']}.json").write_text(json.dumps(_fixture(r, nbytes, prefix), indent=2) + "\n")
         written[r["redistribute"]] += 1
     print(f"[assemble] vendor→committed {written['vendor']}, reference→gitignored-cache {written['reference']}")
+
+
+def reassign_roles(
+    dry: bool, fixture_dir: Path | None = None, groups_rs: Path | None = None, manifest_path: Path | None = None
+) -> Counter:
+    """Recompute the role of every generated fixture (`metadata.role`) and every accepted manifest document in
+    place with `role_for`, the rule curate applies, and refresh the manifest hash. Needs no ledger: the role
+    depends only on the id, the salt and gate membership. Fails before writing when the manifest is absent or
+    a generated fixture has no accepted manifest entry, so the two cannot disagree. Returns fixture
+    (size_tier, role) counts.
+    """
+    fixture_dir = fixture_dir or FIXTURE_DIR
+    manifest_path = manifest_path or MANIFEST
+    if not manifest_path.exists():
+        raise RuntimeError(f"{manifest_path} is missing; fixture and manifest roles must be updated together")
+    gates = gate_docs(groups_rs)
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    accepted = {d["id"]: d for d in manifest["documents"] if d.get("gate_verdict") == "ACCEPT"}
+    counts: Counter = Counter()
+    rewrites = []
+    for fx in sorted(fixture_dir.glob("*.json")):
+        fixture = json.loads(fx.read_text("utf-8"))
+        if not _is_managed(fixture):
+            continue
+        if fx.stem not in accepted:
+            raise RuntimeError(f"{fx}: generated fixture has no accepted document in {manifest_path}")
+        metadata = fixture["metadata"]
+        role = role_for(fx.stem, gates)
+        counts[(metadata.get("size_tier"), role)] += 1
+        if metadata.get("role") != role:
+            metadata["role"] = role
+            rewrites.append((fx, fixture))
+    if not counts:
+        raise RuntimeError(f"{fixture_dir}: no generated fixtures found")
+    manifest_changed = 0
+    for doc_id, doc in accepted.items():
+        role = role_for(doc_id, gates)
+        if doc.get("role") != role:
+            doc["role"] = role
+            manifest_changed += 1
+    if not dry:
+        for fx, fixture in rewrites:
+            fx.write_text(json.dumps(fixture, indent=2) + "\n")
+        if manifest_changed:
+            manifest["manifest_sha256"] = _manifest_sha256(manifest["documents"])
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    verb = "would change" if dry else "changed"
+    print(
+        f"[roles] {verb} {len(rewrites)} of {sum(counts.values())} fixtures; (tier, role)={dict(sorted(counts.items()))}"
+    )
+    print(f"[roles] {verb} {manifest_changed} of {len(accepted)} accepted manifest documents")
+    return counts
 
 
 def stage_materialize(records: dict, dry: bool) -> None:
@@ -688,16 +890,20 @@ def stage_materialize(records: dict, dry: bool) -> None:
     print(f"[materialize] {len(ref_fixtures)} reference fixtures — cached {have}, built {built}, missing {missing}")
 
 
+def _manifest_sha256(docs: list[dict]) -> str:
+    """The manifest's frozen top-level hash over its id-sorted documents."""
+    return sha256_bytes(json.dumps(docs, sort_keys=True).encode())
+
+
 def stage_manifest(records: dict, dry: bool) -> None:
     """Write the immutable corpus manifest (every gated doc, with a frozen top-level hash) and the
     generated README.
     """
     docs = sorted(records.values(), key=lambda r: r["id"])
-    payload = json.dumps(docs, sort_keys=True).encode()
     manifest = {
         "schema": 1,
         "sources": {k: {kk: v[kk] for kk in ("repo", "revision", "license", "url")} for k, v in SOURCES.items()},
-        "manifest_sha256": sha256_bytes(payload),
+        "manifest_sha256": _manifest_sha256(docs),
         "counts": _verdict_counts(records),
         "documents": docs,
     }
@@ -909,15 +1115,19 @@ STAGES = {
     "materialize": stage_materialize,
 }
 ORDER = ["acquire", "normalize", "gate", "curate", "assemble", "manifest"]
-# `materialize` is on-demand (harness pre-run step), not part of `all`. ~keep
+# `materialize` is on-demand (harness pre-run step), not part of `all`. `roles` rewrites the committed
+# fixtures' and manifest's roles without the ledger. ~keep
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Reproducible xberg GT corpus builder")
-    ap.add_argument("--stage", choices=[*ORDER, "all", "materialize"], default="all")
+    ap.add_argument("--stage", choices=[*ORDER, "all", "materialize", "roles"], default="all")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
+    if args.stage == "roles":
+        reassign_roles(args.dry_run)
+        return 0
     records = load_ledger()
     stages = ORDER if args.stage == "all" else [args.stage]
     for s in stages:

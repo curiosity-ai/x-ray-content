@@ -1,12 +1,37 @@
 //! API server startup functions.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use crate::{
     ExtractionConfig, Result, core::ServerConfig, extractors, plugins::startup_validation::validate_plugins_at_startup,
 };
 
-use super::{config::load_server_config, router::create_router_with_limits_and_server_config, types::ApiSizeLimits};
+use super::{
+    auth::ApiAuth,
+    config::load_server_config,
+    readiness::{Readiness, WarmFamily, families_from_selection, spawn_warming},
+    router::create_router_with_readiness,
+    types::ApiSizeLimits,
+};
+
+/// Resolve the startup warm selection (`--warm` over `XBERG_WARM`) and build the gate `/ready`
+/// reports: closed while families are warming.
+fn warm_plan(
+    config: &ExtractionConfig,
+    cli_warm: Option<&str>,
+) -> Result<(Vec<WarmFamily>, Arc<ExtractionConfig>, Readiness)> {
+    let env_warm = std::env::var(super::readiness::WARM_ENV).ok();
+    let families = families_from_selection(cli_warm, env_warm.as_deref(), config)?;
+    let readiness = if families.is_empty() {
+        Readiness::ready()
+    } else {
+        Readiness::warming()
+    };
+    Ok((families, Arc::new(config.clone()), readiness))
+}
 
 /// Wait for a shutdown signal: SIGTERM on Unix platforms or Ctrl-C on all platforms.
 ///
@@ -53,7 +78,7 @@ async fn shutdown_signal() {
 
 /// Start the API server with config file discovery.
 ///
-/// Searches for xberg.toml/yaml/json in current and parent directories.
+/// Searches for xberg.toml/yaml/yml/json in current and parent directories.
 /// If no config file is found, uses default configuration.
 ///
 /// # Arguments
@@ -92,9 +117,13 @@ async fn shutdown_signal() {
 /// export XBERG_HOST=0.0.0.0
 /// export XBERG_PORT=8000
 ///
-/// # CORS configuration (IMPORTANT for production security)
-/// # Default: allows all origins (permits CSRF attacks)
-/// # Production: set to comma-separated list of allowed origins
+/// # Authentication: bearer token or X-Api-Key header required on every route except
+/// # GET /health and GET /ready. Binding a non-loopback host without a token is refused unless
+/// # XBERG_ALLOW_UNAUTHENTICATED=true is set.
+/// export XBERG_API_TOKEN="<secret>"
+///
+/// # CORS: cross-origin requests are denied by default.
+/// # Set a comma-separated list of allowed origins ("*" allows every origin)
 /// export XBERG_CORS_ORIGINS="https://app.example.com,https://api.example.com"
 ///
 /// # Upload size limits (default: 100 MB)
@@ -167,6 +196,9 @@ pub async fn serve_with_config(host: impl AsRef<str>, port: u16, config: Extract
 
 /// Start the API server with explicit config and size limits.
 ///
+/// The host, port and limits come from the arguments; `XBERG_CORS_ORIGINS` and
+/// `XBERG_JOB_TIMEOUT_SECS` are still read from the environment.
+///
 /// # Arguments
 ///
 /// * `host` - IP address to bind to (e.g., "127.0.0.1" or "0.0.0.0")
@@ -198,17 +230,24 @@ pub async fn serve_with_config_and_limits(
         .as_ref()
         .parse()
         .map_err(|e| crate::error::XbergError::validation(format!("Invalid host address: {}", e)))?;
+    let auth = ApiAuth::from_env();
+    auth.validate()?;
+    auth.check_bind(ip)?;
 
+    let mut env_config = ServerConfig::default();
+    env_config.apply_cors_and_job_timeout_env_overrides()?;
     let server_config = ServerConfig {
         host: host.as_ref().to_string(),
         port,
         max_request_body_bytes: limits.max_request_body_bytes,
         max_multipart_field_bytes: limits.max_multipart_field_bytes,
-        ..Default::default()
+        cors_origins: env_config.cors_origins,
+        job_timeout_secs: env_config.job_timeout_secs,
     };
 
     let addr = SocketAddr::new(ip, port);
-    let app = create_router_with_limits_and_server_config(config, limits, server_config);
+    let (warm_families, warm_config, readiness) = warm_plan(&config, None)?;
+    let app = create_router_with_readiness(config, limits, server_config, readiness.clone());
 
     extractors::ensure_initialized()?;
     validate_plugins_at_startup()?;
@@ -218,6 +257,10 @@ pub async fn serve_with_config_and_limits(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(crate::XbergError::from)?;
+
+    if !warm_families.is_empty() {
+        spawn_warming(warm_families, warm_config, readiness);
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -258,10 +301,26 @@ pub async fn serve_with_config_and_limits(
 /// ```
 #[cfg_attr(alef, alef(skip))]
 pub async fn serve_with_server_config(extraction_config: ExtractionConfig, server_config: ServerConfig) -> Result<()> {
+    serve_with_server_config_and_warm(extraction_config, server_config, None).await
+}
+
+/// Like [`serve_with_server_config`], with an explicit startup warm selection equivalent to
+/// `XBERG_WARM` and taking precedence over it. `warm` is a comma-separated family list
+/// (`layout`, `embeddings`); `Some("")` disables startup warming and `None` falls back to
+/// `XBERG_WARM`.
+#[cfg_attr(alef, alef(skip))]
+pub async fn serve_with_server_config_and_warm(
+    extraction_config: ExtractionConfig,
+    server_config: ServerConfig,
+    warm: Option<&str>,
+) -> Result<()> {
     let ip: IpAddr = server_config
         .host
         .parse()
         .map_err(|e| crate::error::XbergError::validation(format!("Invalid host address: {}", e)))?;
+    let auth = ApiAuth::from_env();
+    auth.validate()?;
+    auth.check_bind(ip)?;
 
     let limits = ApiSizeLimits::new(
         server_config.max_request_body_bytes,
@@ -269,7 +328,8 @@ pub async fn serve_with_server_config(extraction_config: ExtractionConfig, serve
     );
 
     let addr = SocketAddr::new(ip, server_config.port);
-    let app = create_router_with_limits_and_server_config(extraction_config, limits, server_config.clone());
+    let (warm_families, warm_config, readiness) = warm_plan(&extraction_config, warm)?;
+    let app = create_router_with_readiness(extraction_config, limits, server_config.clone(), readiness.clone());
 
     extractors::ensure_initialized()?;
     validate_plugins_at_startup()?;
@@ -286,6 +346,10 @@ pub async fn serve_with_server_config(extraction_config: ExtractionConfig, serve
         .await
         .map_err(crate::XbergError::from)?;
 
+    if !warm_families.is_empty() {
+        spawn_warming(warm_families, warm_config, readiness);
+    }
+
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -298,7 +362,7 @@ pub async fn serve_with_server_config(extraction_config: ExtractionConfig, serve
 ///
 /// Defaults: host = "127.0.0.1", port = 8000
 ///
-/// Uses config file discovery (searches current/parent directories for xberg.toml/yaml/json).
+/// Uses config file discovery (searches current/parent directories for xberg.toml/yaml/yml/json).
 /// Validates plugins at startup to help diagnose configuration issues.
 #[cfg_attr(alef, alef(skip))]
 pub async fn serve_default() -> Result<()> {

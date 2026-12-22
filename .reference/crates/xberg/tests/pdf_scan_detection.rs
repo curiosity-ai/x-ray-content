@@ -6,8 +6,16 @@
 
 use std::path::{Path, PathBuf};
 
-use xberg::core::config::{DEFAULT_SCANNED_MIN_CONFIDENCE, ExtractInput, ExtractionConfig, OcrStrategy};
+use xberg::core::config::{DEFAULT_SCANNED_MIN_CONFIDENCE, ExtractInput, ExtractionConfig};
 use xberg::types::FormatMetadata;
+
+/// Detection reads through the extraction cache otherwise, so a stale entry could hide a fresh failure.
+fn no_cache() -> ExtractionConfig {
+    ExtractionConfig {
+        use_cache: false,
+        ..Default::default()
+    }
+}
 
 fn corpus(relative: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -19,6 +27,12 @@ fn corpus(relative: &str) -> PathBuf {
 
 /// Extract a corpus PDF and return `(scanned_confidence, scanned_pages)`.
 async fn scan_metadata(relative: &str, config: &ExtractionConfig) -> (Option<f32>, Option<Vec<u32>>) {
+    let (confidence, pages, _) = scan_document(relative, config).await;
+    (confidence, pages)
+}
+
+/// Like [`scan_metadata`], with the extracted text.
+async fn scan_document(relative: &str, config: &ExtractionConfig) -> (Option<f32>, Option<Vec<u32>>, String) {
     let input = ExtractInput::from_uri(corpus(relative).to_string_lossy().into_owned());
     let result = xberg::extract(input, config)
         .await
@@ -31,7 +45,11 @@ async fn scan_metadata(relative: &str, config: &ExtractionConfig) -> (Option<f32
         .unwrap_or_else(|| panic!("{relative}: no result"));
 
     match &document.metadata.format {
-        Some(FormatMetadata::Pdf(pdf)) => (pdf.scanned_confidence, pdf.scanned_pages.clone()),
+        Some(FormatMetadata::Pdf(pdf)) => (
+            pdf.scanned_confidence,
+            pdf.scanned_pages.clone(),
+            document.content.clone(),
+        ),
         other => panic!("expected PDF metadata for {relative}, got {other:?}"),
     }
 }
@@ -39,15 +57,20 @@ async fn scan_metadata(relative: &str, config: &ExtractionConfig) -> (Option<f32
 /// Every page of these fixtures is a full-page raster with no text layer.
 #[tokio::test]
 async fn scanned_fixtures_report_high_confidence() {
-    let config = ExtractionConfig::default();
+    let config = no_cache();
 
     for fixture in [
         "pdf_scanned/nougat_004_scanned.pdf",
         "pdf_scanned/nougat_009_scanned.pdf",
         "pdf_scanned/nougat_010_scanned.pdf",
     ] {
-        let (confidence, pages) = scan_metadata(fixture, &config).await;
+        let (confidence, pages, content) = scan_document(fixture, &config).await;
         let confidence = confidence.unwrap_or_else(|| panic!("{fixture}: no scanned_confidence"));
+        assert!(
+            !cfg!(any(feature = "ocr", feature = "ocr-pipeline")) || content.split_whitespace().count() > 50,
+            "{fixture}: a scan must come back with its text, got {} chars",
+            content.len()
+        );
 
         assert!(
             f64::from(confidence) >= DEFAULT_SCANNED_MIN_CONFIDENCE,
@@ -61,12 +84,36 @@ async fn scanned_fixtures_report_high_confidence() {
     }
 }
 
+/// nougat_010's page JPEG overflows the default content budget at full size; the render must still
+/// reach the requested resolution (a budget-driven retry at a lower DPI would not), which only the
+/// reduced JPEG decode allows.
+#[test]
+fn nougat_010_renders_at_the_requested_dpi_from_a_reduced_jpeg() {
+    const DPI: u32 = 50;
+    let bytes = std::fs::read(corpus("pdf_scanned/nougat_010_scanned.pdf")).unwrap();
+    let document = xberg_native_pdf::PdfDocument::from_bytes(bytes).unwrap();
+    let limit = xberg::extractors::security::SecurityLimits::default().max_content_size;
+    let (image, dpi, _) =
+        xberg_native_pdf::rendering::render_png_page_with_budget_evidence(&document, 0, DPI, DPI, limit)
+            .unwrap_or_else(|(error, exceeded)| panic!("budget refusal (exceeded: {exceeded}): {error}"));
+    assert_eq!(dpi, DPI, "the render must not fall back to a lower DPI");
+    assert!(
+        image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] != [255, 255, 255]),
+        "the scan must be painted, not a blank page"
+    );
+}
+
 /// A full-bleed background image with *visible* text over it is not a scan.
 #[tokio::test]
 async fn born_digital_slides_are_not_scans() {
     let (confidence, pages) = scan_metadata(
         "pdf/100_g_networking_technology_overview_slides_toronto_august_2016.pdf",
-        &ExtractionConfig::default(),
+        &no_cache(),
     )
     .await;
 
@@ -87,7 +134,7 @@ async fn born_digital_slides_are_not_scans() {
 async fn born_digital_text_document_has_no_scanned_pages() {
     let (_, pages) = scan_metadata(
         "pdf/a_brief_introduction_to_the_standard_annotation_language_sal_2006.pdf",
-        &ExtractionConfig::default(),
+        &no_cache(),
     )
     .await;
 
@@ -99,11 +146,12 @@ async fn born_digital_text_document_has_no_scanned_pages() {
 async fn min_confidence_controls_which_pages_are_reported() {
     let fixture = "pdf_scanned/nougat_004_scanned.pdf";
 
-    let (_, default_pages) = scan_metadata(fixture, &ExtractionConfig::default()).await;
+    let (_, default_pages) = scan_metadata(fixture, &no_cache()).await;
     assert_eq!(default_pages.as_deref(), Some(&[1_u32][..]));
 
     let strict = ExtractionConfig {
-        ocr_strategy: OcrStrategy::ScannedPages { min_confidence: 0.9 },
+        ocr_mode: xberg::OcrMode::ScannedPages { min_confidence: 0.9 },
+        use_cache: false,
         ..Default::default()
     };
     let (_, strict_pages) = scan_metadata(fixture, &strict).await;
@@ -121,7 +169,7 @@ async fn truncated_pdf_does_not_panic_during_detection() {
     let truncated = bytes[..bytes.len() / 2].to_vec();
 
     let input = ExtractInput::from_bytes(truncated, "application/pdf", None);
-    let outcome = xberg::extract(input, &ExtractionConfig::default()).await;
+    let outcome = xberg::extract(input, &no_cache()).await;
 
     if let Ok(result) = outcome
         && let Some(document) = result.results.first()
@@ -135,12 +183,16 @@ async fn truncated_pdf_does_not_panic_during_detection() {
     }
 }
 
-/// `ScannedPages` with `disable_ocr` is rejected at both entry points.
+/// `ScannedPages` with OCR switched off through `ocr.enabled = false` is rejected at both entry points.
 #[tokio::test]
-async fn scanned_pages_with_disable_ocr_is_rejected() {
+async fn scanned_pages_with_disabled_ocr_is_rejected() {
     let config = ExtractionConfig {
-        disable_ocr: true,
-        ocr_strategy: OcrStrategy::ScannedPages {
+        ocr: Some(xberg::OcrConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        use_cache: false,
+        ocr_mode: xberg::OcrMode::ScannedPages {
             min_confidence: DEFAULT_SCANNED_MIN_CONFIDENCE,
         },
         ..Default::default()
@@ -157,13 +209,13 @@ async fn scanned_pages_with_disable_ocr_is_rejected() {
     .await;
     assert!(
         from_uri.as_ref().is_err() || !from_uri.as_ref().unwrap().errors.is_empty(),
-        "the URI entry point must reject ocr_strategy=scanned_pages with disable_ocr"
+        "the URI entry point must reject ocr_mode=scanned_pages with OCR disabled"
     );
 
     let bytes = std::fs::read(corpus("pdf_scanned/nougat_004_scanned.pdf")).expect("read fixture");
     let from_bytes = xberg::extract(ExtractInput::from_bytes(bytes, "application/pdf", None), &config).await;
     assert!(
         from_bytes.as_ref().is_err() || !from_bytes.as_ref().unwrap().errors.is_empty(),
-        "the bytes entry point must reject ocr_strategy=scanned_pages with disable_ocr"
+        "the bytes entry point must reject ocr_mode=scanned_pages with OCR disabled"
     );
 }

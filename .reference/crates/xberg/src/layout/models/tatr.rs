@@ -14,6 +14,7 @@
 //! Classes (7): Table=0, Column=1, Row=2, ColumnHeader=3, ProjectedRowHeader=4,
 //!              SpanningCell=5, NoObject=6
 
+use crate::fork_safety::PidSession;
 use image::RgbImage;
 use ndarray::Array4;
 use ort::{inputs, session::Session, value::Tensor};
@@ -154,7 +155,7 @@ pub struct CellBBox {
 /// inference, and post-processing in a single `recognize` call.
 #[cfg_attr(alef, alef(skip))]
 pub struct TatrModel {
-    session: Session,
+    session: PidSession,
     input_name: String,
 }
 
@@ -188,16 +189,14 @@ impl TatrModel {
     }
 
     /// Build a CPU-only ORT session (no CoreML/CUDA).
-    fn build_cpu_session(path: &str, thread_budget: usize) -> Result<Session, LayoutError> {
+    fn build_cpu_session(path: &str, thread_budget: usize) -> Result<PidSession, LayoutError> {
         use ort::session::builder::GraphOptimizationLevel;
-        let mut builder = Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::All)
-            .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?
-            .with_intra_threads(thread_budget)
-            .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?
-            .with_inter_threads(1)
-            .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?;
-        Ok(builder.commit_from_file(path)?)
+        let builder =
+            Session::builder(crate::ort_discovery::ort_environment().map_err(LayoutError::from_ort_session)?)?
+                .with_optimization_level(GraphOptimizationLevel::All)
+                .map_err(|e| LayoutError::Ort(ort::Error::new(e.message())))?;
+        let mut builder = crate::ort_discovery::with_session_threads(builder, thread_budget)?;
+        Ok(PidSession::new(builder.commit_from_file(path)?))
     }
 
     /// Recognize table structure from a cropped table image.
@@ -215,7 +214,7 @@ impl TatrModel {
             self.input_name.as_str() => tensor
         ])?;
 
-        let mut float_outputs: Vec<(Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut float_outputs: Vec<TatrOutput> = Vec::new();
         for (_name, value) in outputs.iter() {
             if let Ok(view) = value.try_extract_tensor::<f32>() {
                 let shape: Vec<usize> = view.0.iter().map(|&d| d as usize).collect();
@@ -224,118 +223,113 @@ impl TatrModel {
             }
         }
 
-        if float_outputs.len() < 2 {
-            return Err(LayoutError::InvalidOutput(format!(
-                "TATR expected 2 float outputs, got {}",
-                float_outputs.len()
-            )));
-        }
-
-        let (logits_shape, logits_data, boxes_shape, boxes_data) = if float_outputs[0].0.last() == Some(&NUM_CLASSES) {
-            let (ls, ld) = float_outputs.remove(0);
-            let (bs, bd) = float_outputs.remove(0);
-            (ls, ld, bs, bd)
-        } else {
-            let (bs, bd) = float_outputs.remove(0);
-            let (ls, ld) = float_outputs.remove(0);
-            (ls, ld, bs, bd)
-        };
-
-        let num_queries = logits_shape.get(1).copied().unwrap_or(0);
-        let num_classes = logits_shape.last().copied().unwrap_or(0);
-        let box_dim = boxes_shape.last().copied().unwrap_or(0);
-
-        if num_queries == 0 || num_classes < NUM_CLASSES || box_dim < 4 {
-            return Ok(TatrResult {
-                rows: Vec::new(),
-                columns: Vec::new(),
-                headers: Vec::new(),
-                spanning: Vec::new(),
-                table_bbox: None,
-            });
-        }
-
-        let mut rows = Vec::new();
-        let mut columns = Vec::new();
-        let mut headers = Vec::new();
-        let mut spanning = Vec::new();
-        let mut table_bbox: Option<[f32; 4]> = None;
-        let mut table_confidence = 0.0f32;
-
-        for q in 0..num_queries {
-            let logit_offset = q * num_classes;
-            let logits_slice = &logits_data[logit_offset..logit_offset + num_classes];
-
-            let (class_idx, confidence) = softmax_argmax(logits_slice);
-
-            let class = match TatrClass::from_index(class_idx) {
-                Some(c) => c,
-                None => continue,
-            };
-
-            let threshold = match class {
-                TatrClass::SpanningCell => CONF_THRESHOLD_SPANNING,
-                TatrClass::Table => CONF_THRESHOLD_ROW_COL,
-                _ => CONF_THRESHOLD_ROW_COL,
-            };
-            if confidence < threshold {
-                continue;
-            }
-
-            let box_offset = q * box_dim;
-            let cx = boxes_data[box_offset];
-            let cy = boxes_data[box_offset + 1];
-            let w = boxes_data[box_offset + 2];
-            let h = boxes_data[box_offset + 3];
-
-            let bbox = cxcywh_to_xyxy(cx, cy, w, h, resized_w as f32, resized_h as f32);
-
-            let scale_x = img_w / resized_w as f32;
-            let scale_y = img_h / resized_h as f32;
-            let bbox = [
-                (bbox[0] * scale_x).clamp(0.0, img_w),
-                (bbox[1] * scale_y).clamp(0.0, img_h),
-                (bbox[2] * scale_x).clamp(0.0, img_w),
-                (bbox[3] * scale_y).clamp(0.0, img_h),
-            ];
-
-            let detection = TatrDetection {
-                bbox,
-                confidence,
-                class_name: class,
-            };
-
-            match class {
-                TatrClass::Row => rows.push(detection),
-                TatrClass::Column => columns.push(detection),
-                TatrClass::ColumnHeader | TatrClass::ProjectedRowHeader => {
-                    headers.push(detection);
-                }
-                TatrClass::SpanningCell => spanning.push(detection),
-                // Previously dropped: the model's own Table bbox is a more
-                // precise localization of the table within the crop than the
-                // full crop extent, and callers had no way to widen columns
-                // to it (xberg-io/xberg#193). Keep the highest-confidence one.
-                TatrClass::Table => {
-                    if detection.confidence > table_confidence {
-                        table_confidence = detection.confidence;
-                        table_bbox = Some(detection.bbox);
-                    }
-                }
-            }
-        }
-
-        rows.sort_by(|a, b| a.bbox[3].total_cmp(&b.bbox[3]));
-        columns.sort_by(|a, b| a.bbox[2].total_cmp(&b.bbox[2]));
-
-        Ok(TatrResult {
-            rows,
-            columns,
-            headers,
-            spanning,
-            table_bbox,
-        })
+        decode_tatr_outputs(float_outputs, (img_w, img_h), (resized_w, resized_h))
     }
+}
+
+type TatrOutput = (Vec<usize>, Vec<f32>);
+
+impl TatrResult {
+    fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            columns: Vec::new(),
+            headers: Vec::new(),
+            spanning: Vec::new(),
+            table_bbox: None,
+        }
+    }
+
+    fn push_detection(&mut self, detection: TatrDetection, table_confidence: &mut f32) {
+        match detection.class_name {
+            TatrClass::Row => self.rows.push(detection),
+            TatrClass::Column => self.columns.push(detection),
+            TatrClass::ColumnHeader | TatrClass::ProjectedRowHeader => self.headers.push(detection),
+            TatrClass::SpanningCell => self.spanning.push(detection),
+            // The model's own Table bbox locates the table inside the crop;
+            // retain the highest-confidence prediction (xberg-io/xberg#193). ~keep
+            TatrClass::Table => {
+                if detection.confidence > *table_confidence {
+                    *table_confidence = detection.confidence;
+                    self.table_bbox = Some(detection.bbox);
+                }
+            }
+        }
+    }
+}
+
+fn decode_tatr_outputs(
+    mut float_outputs: Vec<TatrOutput>,
+    image_size: (f32, f32),
+    resized_size: (u32, u32),
+) -> Result<TatrResult, LayoutError> {
+    if float_outputs.len() < 2 {
+        return Err(LayoutError::InvalidOutput(format!(
+            "TATR expected 2 float outputs, got {}",
+            float_outputs.len()
+        )));
+    }
+    let (logits, boxes) = if float_outputs[0].0.last() == Some(&NUM_CLASSES) {
+        (float_outputs.remove(0), float_outputs.remove(0))
+    } else {
+        let boxes = float_outputs.remove(0);
+        (float_outputs.remove(0), boxes)
+    };
+    let num_queries = logits.0.get(1).copied().unwrap_or(0);
+    let num_classes = logits.0.last().copied().unwrap_or(0);
+    let box_dim = boxes.0.last().copied().unwrap_or(0);
+    let mut result = TatrResult::empty();
+    if num_queries == 0 || num_classes < NUM_CLASSES || box_dim < 4 {
+        return Ok(result);
+    }
+    let mut table_confidence = 0.0f32;
+    for q in 0..num_queries {
+        let logit_offset = q * num_classes;
+        let logits_slice = &logits.1[logit_offset..logit_offset + num_classes];
+        if let Some(detection) = decode_tatr_query(logits_slice, &boxes.1, q * box_dim, (image_size, resized_size)) {
+            result.push_detection(detection, &mut table_confidence);
+        }
+    }
+    result.rows.sort_by(|a, b| a.bbox[3].total_cmp(&b.bbox[3]));
+    result.columns.sort_by(|a, b| a.bbox[2].total_cmp(&b.bbox[2]));
+    Ok(result)
+}
+
+fn decode_tatr_query(
+    logits: &[f32],
+    boxes: &[f32],
+    box_offset: usize,
+    dimensions: ((f32, f32), (u32, u32)),
+) -> Option<TatrDetection> {
+    let (class_idx, confidence) = softmax_argmax(logits);
+    let class = TatrClass::from_index(class_idx)?;
+    let threshold = match class {
+        TatrClass::SpanningCell => CONF_THRESHOLD_SPANNING,
+        TatrClass::Table => CONF_THRESHOLD_ROW_COL,
+        _ => CONF_THRESHOLD_ROW_COL,
+    };
+    if confidence < threshold {
+        return None;
+    }
+    let cx = boxes[box_offset];
+    let cy = boxes[box_offset + 1];
+    let w = boxes[box_offset + 2];
+    let h = boxes[box_offset + 3];
+    let ((img_w, img_h), (resized_w, resized_h)) = dimensions;
+    let bbox = cxcywh_to_xyxy(cx, cy, w, h, resized_w as f32, resized_h as f32);
+    let scale_x = img_w / resized_w as f32;
+    let scale_y = img_h / resized_h as f32;
+    let bbox = [
+        (bbox[0] * scale_x).clamp(0.0, img_w),
+        (bbox[1] * scale_y).clamp(0.0, img_h),
+        (bbox[2] * scale_x).clamp(0.0, img_w),
+        (bbox[3] * scale_y).clamp(0.0, img_h),
+    ];
+    Some(TatrDetection {
+        bbox,
+        confidence,
+        class_name: class,
+    })
 }
 
 /// Preprocess an image using DETR-standard preprocessing.
@@ -350,7 +344,7 @@ fn preprocess_detr(img: &RgbImage) -> (Array4<f32>, u32, u32) {
     let (orig_w, orig_h) = (img.width(), img.height());
     let (new_w, new_h) = compute_detr_resize(orig_w, orig_h);
 
-    let resized = image::imageops::resize(img, new_w, new_h, image::imageops::FilterType::Triangle);
+    let resized = crate::image::resize::resize_rgb_triangle(img, new_w, new_h);
 
     let w = new_w as usize;
     let h = new_h as usize;
@@ -489,6 +483,7 @@ fn iob(a: [f32; 4], b: [f32; 4]) -> f32 {
 /// 3. For each (row, column) pair, compute the intersection rectangle
 ///
 /// If `table_bbox` is provided, it is used to clip the row widening bounds.
+#[cfg(test)]
 pub(crate) fn build_cell_grid(result: &TatrResult, table_bbox: Option<[f32; 4]>) -> Vec<Vec<CellBBox>> {
     build_cell_grid_with_structure(result, table_bbox).0
 }
@@ -510,8 +505,8 @@ pub(crate) struct TableStructure {
 /// detection: more than half the row/column must be covered.
 const STRUCTURE_IOB_THRESHOLD: f32 = 0.5;
 
-/// Same as [`build_cell_grid`], but also returns the [`TableStructure`]
-/// (header rows + merged spans) derived from `result.headers` and
+/// Build a cell grid and return the [`TableStructure`] (header rows + merged spans)
+/// derived from `result.headers` and
 /// `result.spanning` against the same row/column bands used to build the
 /// grid.
 pub(crate) fn build_cell_grid_with_structure(
@@ -681,592 +676,4 @@ fn intersect_boxes(a: [f32; 4], b: [f32; 4]) -> CellBBox {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compute_detr_resize_landscape() {
-        let (w, h) = compute_detr_resize(1600, 1200);
-        assert_eq!((w, h), (1000, 750));
-    }
-
-    #[test]
-    fn test_compute_detr_resize_portrait() {
-        let (w, h) = compute_detr_resize(600, 1000);
-        assert_eq!((w, h), (600, 1000));
-    }
-
-    #[test]
-    fn test_compute_detr_resize_very_elongated() {
-        let (w, h) = compute_detr_resize(100, 3000);
-        assert_eq!((w, h), (33, 1000));
-    }
-
-    #[test]
-    fn test_compute_detr_resize_square() {
-        let (w, h) = compute_detr_resize(800, 800);
-        assert_eq!(w, 800);
-        assert_eq!(h, 800);
-    }
-
-    #[test]
-    fn test_compute_detr_resize_truncates_like_hugging_face() {
-        assert_eq!(compute_detr_resize(102, 101), (807, 800));
-        assert_eq!(compute_detr_resize(6, 17), (353, 1000));
-    }
-
-    #[test]
-    fn test_compute_detr_resize_small() {
-        let (w, h) = compute_detr_resize(200, 300);
-        assert_eq!((w, h), (666, 1000));
-    }
-
-    #[test]
-    fn test_cxcywh_to_xyxy_center() {
-        let bbox = cxcywh_to_xyxy(0.5, 0.5, 0.5, 0.5, 100.0, 100.0);
-        assert!((bbox[0] - 25.0).abs() < 1e-5, "x1={}", bbox[0]);
-        assert!((bbox[1] - 25.0).abs() < 1e-5, "y1={}", bbox[1]);
-        assert!((bbox[2] - 75.0).abs() < 1e-5, "x2={}", bbox[2]);
-        assert!((bbox[3] - 75.0).abs() < 1e-5, "y2={}", bbox[3]);
-    }
-
-    #[test]
-    fn test_cxcywh_to_xyxy_top_left() {
-        let bbox = cxcywh_to_xyxy(0.5, 0.5, 1.0, 1.0, 200.0, 100.0);
-        assert!((bbox[0] - 0.0).abs() < 1e-5);
-        assert!((bbox[1] - 0.0).abs() < 1e-5);
-        assert!((bbox[2] - 200.0).abs() < 1e-5);
-        assert!((bbox[3] - 100.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn test_cxcywh_to_xyxy_clamps_negative() {
-        let bbox = cxcywh_to_xyxy(0.0, 0.0, 0.5, 0.5, 100.0, 100.0);
-        assert_eq!(bbox[0], 0.0, "x1 should be clamped to 0");
-        assert_eq!(bbox[1], 0.0, "y1 should be clamped to 0");
-    }
-
-    #[test]
-    fn test_softmax_argmax_clear_winner() {
-        let logits = [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0];
-        let (idx, prob) = softmax_argmax(&logits);
-        assert_eq!(idx, 2);
-        assert!(prob > 0.99, "confidence should be ~1.0, got {prob}");
-    }
-
-    #[test]
-    fn test_softmax_argmax_uniform() {
-        let logits = [1.0; 7];
-        let (_, prob) = softmax_argmax(&logits);
-        assert!(
-            (prob - 1.0 / 7.0).abs() < 1e-5,
-            "uniform logits should give ~1/7 confidence, got {prob}"
-        );
-    }
-
-    #[test]
-    fn test_softmax_argmax_negative() {
-        let logits = [-10.0, -5.0, -1.0, -20.0, -30.0, -2.0, -100.0];
-        let (idx, _) = softmax_argmax(&logits);
-        assert_eq!(idx, 2, "should pick the least negative");
-    }
-
-    #[test]
-    fn test_iob_full_containment() {
-        let a = [10.0, 10.0, 20.0, 20.0];
-        let b = [0.0, 0.0, 100.0, 100.0];
-        let result = iob(a, b);
-        assert!((result - 1.0).abs() < 1e-5, "fully contained → IoB=1.0, got {result}");
-    }
-
-    #[test]
-    fn test_iob_no_overlap() {
-        let a = [0.0, 0.0, 10.0, 10.0];
-        let b = [20.0, 20.0, 30.0, 30.0];
-        let result = iob(a, b);
-        assert_eq!(result, 0.0);
-    }
-
-    #[test]
-    fn test_iob_partial_overlap() {
-        let a = [0.0, 0.0, 10.0, 10.0];
-        let b = [5.0, 0.0, 15.0, 10.0];
-        let result = iob(a, b);
-        assert!((result - 0.5).abs() < 1e-5, "expected 0.5, got {result}");
-    }
-
-    #[test]
-    fn test_iob_zero_area() {
-        let a = [5.0, 5.0, 5.0, 5.0];
-        let b = [0.0, 0.0, 10.0, 10.0];
-        let result = iob(a, b);
-        assert_eq!(result, 0.0, "zero-area box should return 0.0");
-    }
-
-    #[test]
-    fn test_nms_suppresses_overlapping() {
-        let detections = vec![
-            TatrDetection {
-                bbox: [0.0, 0.0, 100.0, 20.0],
-                confidence: 0.9,
-                class_name: TatrClass::Row,
-            },
-            TatrDetection {
-                bbox: [0.0, 2.0, 100.0, 22.0],
-                confidence: 0.7,
-                class_name: TatrClass::Row,
-            },
-        ];
-        let bboxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
-        let kept = nms_by_iob(&detections, &bboxes, NMS_IOB_THRESHOLD_ROWS);
-        assert_eq!(kept.len(), 1, "overlapping detection should be suppressed");
-        assert_eq!(kept[0], [0.0, 0.0, 100.0, 20.0]);
-    }
-
-    #[test]
-    fn test_nms_keeps_non_overlapping() {
-        let detections = vec![
-            TatrDetection {
-                bbox: [0.0, 0.0, 100.0, 20.0],
-                confidence: 0.9,
-                class_name: TatrClass::Row,
-            },
-            TatrDetection {
-                bbox: [0.0, 50.0, 100.0, 70.0],
-                confidence: 0.8,
-                class_name: TatrClass::Row,
-            },
-        ];
-        let bboxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
-        let kept = nms_by_iob(&detections, &bboxes, NMS_IOB_THRESHOLD_ROWS);
-        assert_eq!(kept.len(), 2, "non-overlapping detections should both be kept");
-    }
-
-    #[test]
-    fn test_nms_keeps_adjacent_rows_with_minor_overlap() {
-        let detections = vec![
-            TatrDetection {
-                bbox: [0.0, 0.0, 100.0, 20.0],
-                confidence: 0.9,
-                class_name: TatrClass::Row,
-            },
-            TatrDetection {
-                bbox: [0.0, 18.0, 100.0, 38.0],
-                confidence: 0.8,
-                class_name: TatrClass::Row,
-            },
-        ];
-        let bboxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
-        let kept = nms_by_iob(&detections, &bboxes, NMS_IOB_THRESHOLD_ROWS);
-        assert_eq!(kept.len(), 2, "adjacent rows with minor overlap should both be kept");
-    }
-
-    #[test]
-    fn test_build_cell_grid_2x2() {
-        let result = TatrResult {
-            rows: vec![
-                TatrDetection {
-                    bbox: [0.0, 0.0, 100.0, 20.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Row,
-                },
-                TatrDetection {
-                    bbox: [0.0, 20.0, 100.0, 40.0],
-                    confidence: 0.85,
-                    class_name: TatrClass::Row,
-                },
-            ],
-            columns: vec![
-                TatrDetection {
-                    bbox: [0.0, 0.0, 50.0, 40.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Column,
-                },
-                TatrDetection {
-                    bbox: [50.0, 0.0, 100.0, 40.0],
-                    confidence: 0.85,
-                    class_name: TatrClass::Column,
-                },
-            ],
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-
-        let grid = build_cell_grid(&result, None);
-        assert_eq!(grid.len(), 2, "should have 2 rows");
-        assert_eq!(grid[0].len(), 2, "should have 2 columns per row");
-
-        let tl = &grid[0][0];
-        assert!((tl.x1 - 0.0).abs() < 1e-5);
-        assert!((tl.y1 - 0.0).abs() < 1e-5);
-        assert!((tl.x2 - 50.0).abs() < 1e-5);
-        assert!((tl.y2 - 20.0).abs() < 1e-5);
-
-        let br = &grid[1][1];
-        assert!((br.x1 - 50.0).abs() < 1e-5);
-        assert!((br.y1 - 20.0).abs() < 1e-5);
-        assert!((br.x2 - 100.0).abs() < 1e-5);
-        assert!((br.y2 - 40.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn test_build_cell_grid_empty() {
-        let result = TatrResult {
-            rows: Vec::new(),
-            columns: Vec::new(),
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-        let grid = build_cell_grid(&result, None);
-        assert!(grid.is_empty());
-    }
-
-    #[test]
-    fn test_build_cell_grid_with_table_bbox() {
-        let result = TatrResult {
-            rows: vec![TatrDetection {
-                bbox: [10.0, 5.0, 90.0, 25.0],
-                confidence: 0.9,
-                class_name: TatrClass::Row,
-            }],
-            columns: vec![TatrDetection {
-                bbox: [0.0, 0.0, 50.0, 30.0],
-                confidence: 0.9,
-                class_name: TatrClass::Column,
-            }],
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-
-        let grid = build_cell_grid(&result, Some([0.0, 0.0, 100.0, 30.0]));
-        assert_eq!(grid.len(), 1);
-        assert_eq!(grid[0].len(), 1);
-        let cell = &grid[0][0];
-        assert!((cell.x1 - 0.0).abs() < 1e-5, "x1={}", cell.x1);
-        assert!((cell.x2 - 50.0).abs() < 1e-5, "x2={}", cell.x2);
-    }
-
-    #[test]
-    fn test_tatr_class_from_index() {
-        assert_eq!(TatrClass::from_index(0), Some(TatrClass::Table));
-        assert_eq!(TatrClass::from_index(1), Some(TatrClass::Column));
-        assert_eq!(TatrClass::from_index(2), Some(TatrClass::Row));
-        assert_eq!(TatrClass::from_index(3), Some(TatrClass::ColumnHeader));
-        assert_eq!(TatrClass::from_index(4), Some(TatrClass::ProjectedRowHeader));
-        assert_eq!(TatrClass::from_index(5), Some(TatrClass::SpanningCell));
-        assert_eq!(TatrClass::from_index(6), None);
-        assert_eq!(TatrClass::from_index(7), None);
-    }
-
-    #[test]
-    fn test_build_cell_grid_rows_sorted_spatially() {
-        let result = TatrResult {
-            rows: vec![
-                TatrDetection {
-                    bbox: [0.0, 30.0, 100.0, 50.0],
-                    confidence: 0.95,
-                    class_name: TatrClass::Row,
-                },
-                TatrDetection {
-                    bbox: [0.0, 0.0, 100.0, 20.0],
-                    confidence: 0.80,
-                    class_name: TatrClass::Row,
-                },
-            ],
-            columns: vec![TatrDetection {
-                bbox: [0.0, 0.0, 100.0, 50.0],
-                confidence: 0.9,
-                class_name: TatrClass::Column,
-            }],
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-
-        let grid = build_cell_grid(&result, None);
-        assert_eq!(grid.len(), 2, "should have 2 rows");
-        assert!(
-            grid[0][0].y1 < grid[1][0].y1,
-            "grid rows should be sorted top-to-bottom: row0.y1={} row1.y1={}",
-            grid[0][0].y1,
-            grid[1][0].y1,
-        );
-    }
-
-    #[test]
-    fn test_build_cell_grid_columns_sorted_spatially() {
-        let result = TatrResult {
-            rows: vec![TatrDetection {
-                bbox: [0.0, 0.0, 100.0, 20.0],
-                confidence: 0.9,
-                class_name: TatrClass::Row,
-            }],
-            columns: vec![
-                TatrDetection {
-                    bbox: [60.0, 0.0, 100.0, 20.0],
-                    confidence: 0.95,
-                    class_name: TatrClass::Column,
-                },
-                TatrDetection {
-                    bbox: [0.0, 0.0, 50.0, 20.0],
-                    confidence: 0.80,
-                    class_name: TatrClass::Column,
-                },
-            ],
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-
-        let grid = build_cell_grid(&result, None);
-        assert_eq!(grid[0].len(), 2, "should have 2 columns");
-        assert!(
-            grid[0][0].x1 < grid[0][1].x1,
-            "grid columns should be sorted left-to-right: col0.x1={} col1.x1={}",
-            grid[0][0].x1,
-            grid[0][1].x1,
-        );
-    }
-
-    #[test]
-    fn test_preprocess_detr_output_shape() {
-        let img = RgbImage::new(640, 480);
-        let (tensor, rw, rh) = preprocess_detr(&img);
-        let shape = tensor.shape();
-        assert_eq!(shape[0], 1, "batch dim");
-        assert_eq!(shape[1], 3, "channel dim");
-        assert_eq!(shape[2], rh as usize, "height dim");
-        assert_eq!(shape[3], rw as usize, "width dim");
-        assert_eq!(rh, 750);
-        assert_eq!(rw, 1000);
-    }
-
-    #[test]
-    fn test_nms_col_threshold_preserves_narrow_adjacent_columns() {
-        let col_width = 20.0;
-        let overlap = 7.0;
-        let detections = vec![
-            TatrDetection {
-                bbox: [0.0, 0.0, col_width, 100.0],
-                confidence: 0.9,
-                class_name: TatrClass::Column,
-            },
-            TatrDetection {
-                bbox: [col_width - overlap, 0.0, 2.0 * col_width - overlap, 100.0],
-                confidence: 0.85,
-                class_name: TatrClass::Column,
-            },
-        ];
-        let bboxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
-
-        let kept_row = nms_by_iob(&detections, &bboxes, NMS_IOB_THRESHOLD_ROWS);
-        assert_eq!(kept_row.len(), 2, "row threshold should keep both");
-
-        let kept_col = nms_by_iob(&detections, &bboxes, NMS_IOB_THRESHOLD_COLS);
-        assert_eq!(
-            kept_col.len(),
-            1,
-            "column threshold should suppress heavily overlapping column"
-        );
-    }
-
-    #[test]
-    fn test_nms_col_threshold_keeps_well_separated_columns() {
-        let detections = vec![
-            TatrDetection {
-                bbox: [0.0, 0.0, 20.0, 100.0],
-                confidence: 0.9,
-                class_name: TatrClass::Column,
-            },
-            TatrDetection {
-                bbox: [17.0, 0.0, 37.0, 100.0],
-                confidence: 0.85,
-                class_name: TatrClass::Column,
-            },
-        ];
-        let bboxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
-
-        let kept = nms_by_iob(&detections, &bboxes, NMS_IOB_THRESHOLD_COLS);
-        assert_eq!(kept.len(), 2, "well-separated columns should both be kept");
-    }
-
-    #[test]
-    fn test_min_col_width_filter_removes_noise_columns() {
-        let result = TatrResult {
-            rows: vec![TatrDetection {
-                bbox: [0.0, 0.0, 100.0, 20.0],
-                confidence: 0.9,
-                class_name: TatrClass::Row,
-            }],
-            columns: vec![
-                TatrDetection {
-                    bbox: [0.0, 0.0, 50.0, 20.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Column,
-                },
-                TatrDetection {
-                    bbox: [60.0, 0.0, 60.5, 20.0],
-                    confidence: 0.5,
-                    class_name: TatrClass::Column,
-                },
-                TatrDetection {
-                    bbox: [70.0, 0.0, 100.0, 20.0],
-                    confidence: 0.85,
-                    class_name: TatrClass::Column,
-                },
-            ],
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-
-        let grid = build_cell_grid(&result, Some([0.0, 0.0, 100.0, 20.0]));
-        assert_eq!(
-            grid[0].len(),
-            2,
-            "noise column should be filtered, leaving 2 real columns"
-        );
-    }
-
-    #[test]
-    fn test_build_cell_grid_uses_per_class_nms() {
-        let result = TatrResult {
-            rows: vec![
-                TatrDetection {
-                    bbox: [0.0, 0.0, 100.0, 25.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Row,
-                },
-                TatrDetection {
-                    bbox: [0.0, 15.0, 100.0, 40.0],
-                    confidence: 0.85,
-                    class_name: TatrClass::Row,
-                },
-            ],
-            columns: vec![TatrDetection {
-                bbox: [0.0, 0.0, 50.0, 40.0],
-                confidence: 0.9,
-                class_name: TatrClass::Column,
-            }],
-            headers: Vec::new(),
-            spanning: Vec::new(),
-            table_bbox: None,
-        };
-
-        let grid = build_cell_grid(&result, None);
-        assert_eq!(
-            grid.len(),
-            2,
-            "rows with 0.4 IoB should both survive row NMS (threshold 0.5)"
-        );
-    }
-
-    fn header_detection(bbox: [f32; 4]) -> TatrDetection {
-        TatrDetection {
-            bbox,
-            confidence: 0.9,
-            class_name: TatrClass::ColumnHeader,
-        }
-    }
-
-    fn spanning_detection(bbox: [f32; 4]) -> TatrDetection {
-        TatrDetection {
-            bbox,
-            confidence: 0.9,
-            class_name: TatrClass::SpanningCell,
-        }
-    }
-
-    #[test]
-    fn test_compute_header_row_count_single_header_row() {
-        let rows = [[0.0, 0.0, 100.0, 20.0], [0.0, 20.0, 100.0, 40.0]];
-        let headers = [header_detection([0.0, 0.0, 100.0, 20.0])];
-        assert_eq!(compute_header_row_count(&headers, &rows), 1);
-    }
-
-    #[test]
-    fn test_compute_header_row_count_multi_row_header() {
-        let rows = [
-            [0.0, 0.0, 100.0, 20.0],
-            [0.0, 20.0, 100.0, 40.0],
-            [0.0, 40.0, 100.0, 60.0],
-        ];
-        let headers = [header_detection([0.0, 0.0, 100.0, 40.0])];
-        assert_eq!(
-            compute_header_row_count(&headers, &rows),
-            2,
-            "a header detection spanning two row bands must mark both as header rows"
-        );
-    }
-
-    #[test]
-    fn test_compute_header_row_count_no_headers_returns_zero() {
-        let rows = [[0.0, 0.0, 100.0, 20.0]];
-        assert_eq!(
-            compute_header_row_count(&[], &rows),
-            0,
-            "absence of TATR header detections must not be conflated with an explicit single header row"
-        );
-    }
-
-    #[test]
-    fn test_compute_spans_merges_two_columns() {
-        let rows = [[0.0, 0.0, 100.0, 20.0]];
-        let cols = [[0.0, 0.0, 50.0, 20.0], [50.0, 0.0, 100.0, 20.0]];
-        let spanning = [spanning_detection([0.0, 0.0, 100.0, 20.0])];
-        let spans = compute_spans(&spanning, &rows, &cols);
-        assert_eq!(spans, vec![(0, 1, 0, 2)]);
-    }
-
-    #[test]
-    fn test_compute_spans_skips_single_cell_overlap() {
-        let rows = [[0.0, 0.0, 100.0, 20.0]];
-        let cols = [[0.0, 0.0, 50.0, 20.0], [50.0, 0.0, 100.0, 20.0]];
-        // Covers only the first column: not an actual merge.
-        let spanning = [spanning_detection([0.0, 0.0, 50.0, 20.0])];
-        let spans = compute_spans(&spanning, &rows, &cols);
-        assert!(spans.is_empty(), "a detection covering a single cell is not a span");
-    }
-
-    #[test]
-    fn test_build_cell_grid_with_structure_reports_header_and_span() {
-        let result = TatrResult {
-            rows: vec![
-                TatrDetection {
-                    bbox: [0.0, 0.0, 100.0, 20.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Row,
-                },
-                TatrDetection {
-                    bbox: [0.0, 20.0, 100.0, 40.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Row,
-                },
-            ],
-            columns: vec![
-                TatrDetection {
-                    bbox: [0.0, 0.0, 50.0, 40.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Column,
-                },
-                TatrDetection {
-                    bbox: [50.0, 0.0, 100.0, 40.0],
-                    confidence: 0.9,
-                    class_name: TatrClass::Column,
-                },
-            ],
-            headers: vec![header_detection([0.0, 0.0, 100.0, 20.0])],
-            spanning: vec![spanning_detection([0.0, 0.0, 100.0, 20.0])],
-            table_bbox: Some([0.0, 0.0, 100.0, 40.0]),
-        };
-
-        let (grid, structure) = build_cell_grid_with_structure(&result, result.table_bbox);
-        assert_eq!(grid.len(), 2, "grid shape must be unaffected by structure metadata");
-        assert_eq!(grid[0].len(), 2);
-        assert_eq!(structure.header_row_count, 1);
-        assert_eq!(structure.spans, vec![(0, 1, 0, 2)]);
-    }
-}
+mod tests;

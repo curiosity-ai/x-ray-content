@@ -47,13 +47,16 @@ pub mod postprocessing;
 /// Image preprocessing (resize, normalization) for layout model input. Letterbox
 /// preprocessing (ORT-only, YOLO/YOLOX) lives under `feature = "layout-detection"`.
 pub mod preprocessing;
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")))]
+/// Optional page rectification from PP-DocLayout-V4's predicted deformation.
+pub(crate) mod rectify;
 #[cfg(feature = "layout-detection")]
 /// ONNX Runtime session creation and configuration helpers. ORT-only — used by the
 /// bare-`ort::Session` models (YOLO, TATR, SLANeXT); the seam-based models (RT-DETR,
 /// table classifier, PP-DocLayout-V3) go through `crate::inference` instead.
 pub mod session;
 
-pub use types::{BBox, DetectionResult, LayoutClass, LayoutDetection};
+pub use types::{BBox, DetectionResult, LayoutClass, LayoutDetection, PageDeformation, Point2D};
 
 #[cfg(layout_detection)]
 pub use engine::{CustomModelVariant, DetectTimings, LayoutEngine, LayoutEngineConfig, ModelBackend};
@@ -70,9 +73,15 @@ pub use models::table_classifier::{TableClassifier, TableType};
 #[cfg(feature = "layout-detection")]
 pub use models::yolo::{YoloModel, YoloVariant};
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 use std::ops::{Deref, DerefMut};
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 #[cfg(all(
@@ -88,18 +97,22 @@ use crate::model_cache::{ModelCache, ModelLease};
 
 /// Bound retained layout sessions by model size and primary-path concurrency.
 ///
-/// Layout detection and the primary TATR path retain two sessions for batch
-/// overlap. Large optional SLANet models retain one session per variant, and
-/// additional callers wait for an RAII lease to keep RSS bounded.
+/// Layout detection and the primary table-structure paths retain two sessions
+/// for batch overlap. Large optional SLANet models also retain two sessions so
+/// table pages overlap, and additional callers wait for an RAII lease to keep
+/// RSS bounded.
 #[cfg(all(
     feature = "layout-detection",
     any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
 ))]
 const LAYOUT_ENGINE_POOL_CAPACITY: usize = 2;
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+pub(crate) const TATR_MODEL_POOL_CAPACITY: usize = 2;
 #[cfg(all(feature = "layout-detection", feature = "pdf"))]
-const TATR_MODEL_POOL_CAPACITY: usize = 2;
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
-const SLANET_MODEL_POOL_CAPACITY: usize = 1;
+pub(crate) const SLANET_MODEL_POOL_CAPACITY: usize = 2;
 #[cfg(all(feature = "layout-detection", feature = "pdf"))]
 const TABLE_CLASSIFIER_POOL_CAPACITY: usize = 1;
 
@@ -114,34 +127,69 @@ const TABLE_CLASSIFIER_POOL_CAPACITY: usize = 1;
 static CACHED_ENGINE: ModelCache<LayoutEngine> = ModelCache::with_capacity(LAYOUT_ENGINE_POOL_CAPACITY);
 
 /// Global cached TATR table structure recognition model.
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 static CACHED_TATR: ModelCache<ConfiguredModel<models::tatr::TatrModel>> =
     ModelCache::with_capacity(TATR_MODEL_POOL_CAPACITY);
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 type ModelAccelerationKey = Option<crate::core::config::acceleration::AccelerationConfig>;
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 #[derive(Clone, PartialEq)]
 struct ModelSessionKey {
     acceleration: ModelAccelerationKey,
-    thread_budget: usize,
+    /// Intra-op threads the session was built with, or 0 when it runs on the shared ONNX Runtime
+    /// pool, where the budget is ignored and so cannot tell two sessions apart. Without that
+    /// pool (`sceptre-ocr-ort` supplies its own environment) each session owns its threads, so a
+    /// pooled session built for another budget must not be handed out.
+    threads: usize,
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+impl ModelSessionKey {
+    fn new(acceleration: ModelAccelerationKey, thread_budget: usize) -> Self {
+        Self {
+            acceleration,
+            threads: crate::ort_discovery::session_threads_key(thread_budget),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 pub(crate) struct ConfiguredModel<T> {
     session_key: ModelSessionKey,
     model: T,
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 impl<T> ConfiguredModel<T> {
     fn matches_session(&self, session_key: &ModelSessionKey) -> bool {
         self.session_key == *session_key
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 impl<T> Deref for ConfiguredModel<T> {
     type Target = T;
 
@@ -150,21 +198,30 @@ impl<T> Deref for ConfiguredModel<T> {
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 impl<T> DerefMut for ConfiguredModel<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.model
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 pub(crate) type TatrLease = ModelLease<'static, ConfiguredModel<models::tatr::TatrModel>>;
 #[cfg(all(feature = "layout-detection", feature = "pdf"))]
 pub(crate) type SlanetLease = ModelLease<'static, ConfiguredModel<models::slanet::SlanetModel>>;
 #[cfg(all(feature = "layout-detection", feature = "pdf"))]
 pub(crate) type TableClassifierLease = ModelLease<'static, ConfiguredModel<models::table_classifier::TableClassifier>>;
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 #[derive(Clone, Copy)]
 enum AvailabilityState {
     Unknown,
@@ -173,37 +230,71 @@ enum AvailabilityState {
     Failed,
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+struct Availability {
+    owner_pid: u32,
+    state: AvailabilityState,
+}
+
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 struct ModelAvailability {
-    state: Mutex<AvailabilityState>,
+    state: Mutex<Availability>,
     changed: Condvar,
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 struct AvailabilityAttempt<'a> {
     availability: &'a ModelAvailability,
     completed: bool,
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 impl ModelAvailability {
     const fn new() -> Self {
         Self {
-            state: Mutex::new(AvailabilityState::Unknown),
+            state: Mutex::new(Availability {
+                owner_pid: 0,
+                state: AvailabilityState::Unknown,
+            }),
             changed: Condvar::new(),
         }
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, AvailabilityState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_state(&self) -> MutexGuard<'_, Availability> {
+        self.lock_state_for_pid(crate::fork_safety::current_pid())
+    }
+
+    fn lock_state_for_pid(&self, pid: u32) -> MutexGuard<'_, Availability> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner_pid != pid {
+            state.owner_pid = pid;
+            // A parent fork during a load leaves `Loading` set with no thread in the child to
+            // finish it; retry in the child instead of waiting on the parent's dead Condvar.
+            if matches!(state.state, AvailabilityState::Loading) {
+                state.state = AvailabilityState::Unknown;
+            }
+        }
+        state
     }
 
     fn begin_default_attempt(&self) -> Option<AvailabilityAttempt<'_>> {
         let mut state = self.lock_state();
         loop {
-            match *state {
+            match state.state {
                 AvailabilityState::Unknown => {
-                    *state = AvailabilityState::Loading;
+                    state.state = AvailabilityState::Loading;
                     return Some(AvailabilityAttempt {
                         availability: self,
                         completed: false,
@@ -228,23 +319,32 @@ impl ModelAvailability {
 
     fn record_default_result(&self, succeeded: bool) -> bool {
         let mut state = self.lock_state();
-        match (*state, succeeded) {
+        match (state.state, succeeded) {
             (AvailabilityState::Available, _) | (AvailabilityState::Failed, _) => false,
             (_, true) => {
-                *state = AvailabilityState::Available;
+                state.state = AvailabilityState::Available;
                 self.changed.notify_all();
                 false
             }
             (AvailabilityState::Unknown | AvailabilityState::Loading, false) => {
-                *state = AvailabilityState::Failed;
+                state.state = AvailabilityState::Failed;
                 self.changed.notify_all();
                 true
             }
         }
     }
 
+    fn abandon_default_attempt(&self) {
+        let mut state = self.lock_state();
+        if matches!(state.state, AvailabilityState::Loading) {
+            state.state = AvailabilityState::Unknown;
+            self.changed.notify_all();
+        }
+    }
+
+    #[cfg(feature = "pdf")]
     fn settled(&self) -> Option<bool> {
-        match *self.lock_state() {
+        match self.lock_state().state {
             AvailabilityState::Available => Some(true),
             AvailabilityState::Failed => Some(false),
             AvailabilityState::Unknown | AvailabilityState::Loading => None,
@@ -252,15 +352,28 @@ impl ModelAvailability {
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 impl AvailabilityAttempt<'_> {
     fn finish(mut self, succeeded: bool) -> bool {
         self.completed = true;
         self.availability.record_default_result(succeeded)
     }
+
+    /// Give the attempt up without a verdict: a `Loading` state returns to `Unknown` so a later
+    /// request retries, and waiters are woken.
+    fn abandon(mut self) {
+        self.completed = true;
+        self.availability.abandon_default_attempt();
+    }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 impl Drop for AvailabilityAttempt<'_> {
     fn drop(&mut self) {
         if !self.completed {
@@ -269,7 +382,10 @@ impl Drop for AvailabilityAttempt<'_> {
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 fn begin_model_attempt<'a>(
     availability: &'a ModelAvailability,
     acceleration: &ModelAccelerationKey,
@@ -281,7 +397,10 @@ fn begin_model_attempt<'a>(
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 fn finish_model_attempt(attempt: Option<AvailabilityAttempt<'_>>, succeeded: bool) -> bool {
     match attempt {
         Some(attempt) => attempt.finish(succeeded),
@@ -289,8 +408,43 @@ fn finish_model_attempt(attempt: Option<AvailabilityAttempt<'_>>, succeeded: boo
     }
 }
 
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+/// Settle an attempt after a failed pool checkout or load. A pool-wait timeout says nothing about
+/// the model, so the attempt is abandoned and the default path stays retryable; any other error is
+/// a load failure and settles it as unavailable. Returns whether the caller should log the failure.
+fn finish_failed_model_attempt(attempt: Option<AvailabilityAttempt<'_>>, error: &LayoutError) -> bool {
+    if matches!(error, LayoutError::PoolTimeout { .. }) {
+        if let Some(attempt) = attempt {
+            attempt.abandon();
+        }
+        tracing::warn!("timed out waiting for a pooled layout model, will retry on the next request: {error}");
+        return false;
+    }
+    finish_model_attempt(attempt, false)
+}
+
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 static TATR_AVAILABILITY: ModelAvailability = ModelAvailability::new();
+
+/// Map the user-facing model selection to the engine backend.
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+pub(crate) fn backend_for_model(model: crate::core::config::layout::LayoutDetectionModel) -> ModelBackend {
+    use crate::core::config::layout::LayoutDetectionModel;
+    match model {
+        LayoutDetectionModel::RtDetr => ModelBackend::RtDetr,
+        LayoutDetectionModel::PpDocLayoutV3 => ModelBackend::PpDocLayoutV3,
+        LayoutDetectionModel::PpDocLayoutV4 => ModelBackend::PpDocLayoutV4,
+    }
+}
 
 /// Convert a [`LayoutDetectionConfig`] into a [`LayoutEngineConfig`].
 #[cfg(all(
@@ -299,7 +453,7 @@ static TATR_AVAILABILITY: ModelAvailability = ModelAvailability::new();
 ))]
 pub(crate) fn config_from_extraction(layout_config: &LayoutDetectionConfig) -> LayoutEngineConfig {
     LayoutEngineConfig {
-        backend: ModelBackend::RtDetr,
+        backend: backend_for_model(layout_config.model),
         confidence_threshold: layout_config.confidence_threshold,
         apply_heuristics: layout_config.apply_heuristics,
         cache_dir: None,
@@ -323,13 +477,16 @@ pub(crate) fn take_or_create_engine(
     let desired_config = config_from_extraction(layout_config);
     let create_config = desired_config.clone();
     let thread_budget = thread_budget.max(1);
-    CACHED_ENGINE.take_or_create_matching(
+    let engine = CACHED_ENGINE.take_or_create_matching(
         |engine| engine.matches_config(&desired_config, thread_budget),
         || {
             crate::ort_discovery::ensure_ort_available();
             LayoutEngine::from_config_with_thread_budget(create_config, thread_budget)
         },
-    )
+        LayoutError::pool_wait_timeout,
+    )?;
+    tracing::debug!(layout_model = engine.model_name(), "layout engine acquired");
+    Ok(engine)
 }
 
 /// Return a layout engine to the global cache for reuse by future extractions.
@@ -346,15 +503,17 @@ pub(crate) fn return_engine(engine: ModelLease<'static, LayoutEngine>) {
 /// Returns `None` if the model cannot be loaded. A failed default-acceleration
 /// load is cached to avoid repeated download attempts. Explicit acceleration
 /// configurations remain retryable and log each construction failure.
-#[cfg(all(feature = "layout-detection", feature = "pdf"))]
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
 pub(crate) fn take_or_create_tatr(
     accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
     thread_budget: usize,
 ) -> Option<TatrLease> {
-    let session_key = ModelSessionKey {
-        acceleration: accel.cloned(),
-        thread_budget: thread_budget.max(1),
-    };
+    // Under the shared ONNX Runtime pool the budget is not part of the key (see
+    // `ModelSessionKey::threads`), so a pooled session is reusable at any budget. ~keep
+    let session_key = ModelSessionKey::new(accel.cloned(), thread_budget);
     let attempt = begin_model_attempt(&TATR_AVAILABILITY, &session_key.acceleration)?;
 
     let create_key = session_key.clone();
@@ -367,13 +526,16 @@ pub(crate) fn take_or_create_tatr(
             let model = models::tatr::TatrModel::from_file(
                 &model_path.to_string_lossy(),
                 create_key.acceleration.as_ref(),
-                create_key.thread_budget,
+                thread_budget.max(1),
             )?;
+            // Keyed after the build: the first model creates the environment that decides whether
+            // the budget matters. ~keep
             Ok::<_, LayoutError>(ConfiguredModel {
-                session_key: create_key,
+                session_key: ModelSessionKey::new(create_key.acceleration, thread_budget),
                 model,
             })
         },
+        LayoutError::pool_wait_timeout,
     );
 
     match result {
@@ -382,7 +544,7 @@ pub(crate) fn take_or_create_tatr(
             Some(model)
         }
         Err(e) => {
-            if finish_model_attempt(attempt, false) {
+            if finish_failed_model_attempt(attempt, &e) {
                 tracing::warn!("TATR table structure model unavailable, table structure recognition disabled: {e}");
             }
             None
@@ -440,10 +602,9 @@ pub(crate) fn take_or_create_slanet(
         _ => return None,
     };
 
-    let session_key = ModelSessionKey {
-        acceleration: accel.cloned(),
-        thread_budget: thread_budget.max(1),
-    };
+    // Under the shared ONNX Runtime pool the budget is not part of the key (see
+    // `ModelSessionKey::threads`), so a pooled session is reusable at any budget. ~keep
+    let session_key = ModelSessionKey::new(accel.cloned(), thread_budget);
     let attempt = begin_model_attempt(availability, &session_key.acceleration)?;
 
     let create_key = session_key.clone();
@@ -456,13 +617,16 @@ pub(crate) fn take_or_create_slanet(
             let model = models::slanet::SlanetModel::from_file(
                 &model_path.to_string_lossy(),
                 create_key.acceleration.as_ref(),
-                create_key.thread_budget,
+                thread_budget.max(1),
             )?;
+            // Keyed after the build: the first model creates the environment that decides whether
+            // the budget matters. ~keep
             Ok::<_, LayoutError>(ConfiguredModel {
-                session_key: create_key,
+                session_key: ModelSessionKey::new(create_key.acceleration, thread_budget),
                 model,
             })
         },
+        LayoutError::pool_wait_timeout,
     );
 
     match result {
@@ -471,11 +635,32 @@ pub(crate) fn take_or_create_slanet(
             Some(model)
         }
         Err(e) => {
-            if finish_model_attempt(attempt, false) {
+            if finish_failed_model_attempt(attempt, &e) {
                 tracing::warn!(variant, "SLANeXT model unavailable: {e}");
             }
             None
         }
+    }
+}
+
+/// ~keep The processing warning for a document whose layout pass found table regions while the table model
+/// is not available. `source` names the extraction path that skipped table recognition. Also keeps
+/// the document out of the extraction cache.
+#[cfg(all(
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+pub(crate) fn table_model_unavailable_warning(
+    source: &'static str,
+    model_name: &str,
+) -> crate::types::ProcessingWarning {
+    crate::core::extractor::cacheability::block_publication_after_untyped_stage_failure();
+    crate::types::ProcessingWarning {
+        source: std::borrow::Cow::Borrowed(source),
+        message: std::borrow::Cow::Owned(format!(
+            "layout detection found table regions but the {model_name} table model is not available; \
+             table structure recognition was skipped; check that the model is downloaded"
+        )),
     }
 }
 
@@ -522,10 +707,9 @@ pub(crate) fn take_or_create_table_classifier(
     accel: Option<&crate::core::config::acceleration::AccelerationConfig>,
     thread_budget: usize,
 ) -> Option<TableClassifierLease> {
-    let session_key = ModelSessionKey {
-        acceleration: accel.cloned(),
-        thread_budget: thread_budget.max(1),
-    };
+    // Under the shared ONNX Runtime pool the budget is not part of the key (see
+    // `ModelSessionKey::threads`), so a pooled session is reusable at any budget. ~keep
+    let session_key = ModelSessionKey::new(accel.cloned(), thread_budget);
     let attempt = begin_model_attempt(&TABLE_CLASSIFIER_AVAILABILITY, &session_key.acceleration)?;
 
     let create_key = session_key.clone();
@@ -538,13 +722,16 @@ pub(crate) fn take_or_create_table_classifier(
             let model = models::table_classifier::TableClassifier::from_file_with_thread_budget(
                 &model_path.to_string_lossy(),
                 create_key.acceleration.as_ref(),
-                create_key.thread_budget,
+                thread_budget.max(1),
             )?;
+            // Keyed after the build: the first model creates the environment that decides whether
+            // the budget matters. ~keep
             Ok::<_, LayoutError>(ConfiguredModel {
-                session_key: create_key,
+                session_key: ModelSessionKey::new(create_key.acceleration, thread_budget),
                 model,
             })
         },
+        LayoutError::pool_wait_timeout,
     );
 
     match result {
@@ -553,11 +740,70 @@ pub(crate) fn take_or_create_table_classifier(
             Some(model)
         }
         Err(e) => {
-            if finish_model_attempt(attempt, false) {
+            if finish_failed_model_attempt(attempt, &e) {
                 tracing::warn!("Table classifier unavailable: {e}");
             }
             None
         }
+    }
+}
+
+#[cfg(all(test, feature = "layout-detection", feature = "pdf"))]
+static TEST_SLANET_POOL: ModelCache<ConfiguredModel<models::slanet::SlanetModel>> = ModelCache::with_capacity(16);
+#[cfg(all(test, feature = "layout-detection", feature = "pdf"))]
+static TEST_TABLE_CLASSIFIER_POOL: ModelCache<ConfiguredModel<models::table_classifier::TableClassifier>> =
+    ModelCache::with_capacity(16);
+
+/// A loaded SLANeXT lease backed by a stub that recognizes no cells, for pipeline tests.
+#[cfg(all(test, feature = "layout-detection", feature = "pdf"))]
+pub(crate) fn test_slanet_lease() -> SlanetLease {
+    let cache: &'static _ = &TEST_SLANET_POOL;
+    cache
+        .take_or_create(|| {
+            Ok::<_, ()>(ConfiguredModel {
+                session_key: ModelSessionKey::new(None, 1),
+                model: models::slanet::SlanetModel::stub(),
+            })
+        })
+        .expect("stub SLANeXT lease")
+}
+
+/// A loaded table-classifier lease backed by a stub, for pipeline tests.
+#[cfg(all(test, feature = "layout-detection", feature = "pdf"))]
+pub(crate) fn test_table_classifier_lease() -> TableClassifierLease {
+    let cache: &'static _ = &TEST_TABLE_CLASSIFIER_POOL;
+    cache
+        .take_or_create(|| {
+            Ok::<_, ()>(ConfiguredModel {
+                session_key: ModelSessionKey::new(None, 1),
+                model: models::table_classifier::TableClassifier::stub(),
+            })
+        })
+        .expect("stub table classifier lease")
+}
+
+#[cfg(all(
+    test,
+    feature = "layout-detection",
+    any(feature = "pdf", feature = "ocr", feature = "ocr-wasm")
+))]
+mod model_selection_tests {
+    use super::*;
+    use crate::core::config::layout::LayoutDetectionModel;
+
+    #[test]
+    fn default_config_selects_the_rtdetr_backend() {
+        let engine_config = config_from_extraction(&LayoutDetectionConfig::default());
+        assert_eq!(engine_config.backend, ModelBackend::RtDetr);
+    }
+
+    #[test]
+    fn selected_model_reaches_the_engine_backend() {
+        let layout = LayoutDetectionConfig {
+            model: LayoutDetectionModel::PpDocLayoutV3,
+            ..LayoutDetectionConfig::default()
+        };
+        assert_eq!(config_from_extraction(&layout).backend, ModelBackend::PpDocLayoutV3);
     }
 }
 
@@ -583,6 +829,21 @@ mod availability_tests {
 
         let failing = availability.begin_default_attempt().unwrap();
         failing.finish(false);
+        assert_eq!(availability.settled(), Some(true));
+    }
+
+    #[test]
+    fn an_inherited_loading_state_is_retried_instead_of_waiting_forever() {
+        let availability = ModelAvailability::new();
+        {
+            let parent_pid = crate::fork_safety::current_pid().wrapping_add(1);
+            let mut state = availability.lock_state_for_pid(parent_pid);
+            state.state = AvailabilityState::Loading;
+        }
+        let attempt = availability
+            .begin_default_attempt()
+            .expect("a child retries an inherited Loading state instead of waiting");
+        attempt.finish(true);
         assert_eq!(availability.settled(), Some(true));
     }
 
@@ -622,6 +883,32 @@ mod availability_tests {
     }
 
     #[test]
+    fn pool_wait_timeout_leaves_the_default_path_retryable() {
+        let availability = ModelAvailability::new();
+        let attempt = availability.begin_default_attempt().unwrap();
+
+        let timeout = LayoutError::pool_wait_timeout(std::time::Duration::from_secs(300));
+        assert!(!finish_failed_model_attempt(Some(attempt), &timeout));
+        assert_eq!(availability.settled(), None);
+
+        let retry = availability
+            .begin_default_attempt()
+            .expect("a timed-out attempt is retryable");
+        assert!(!retry.finish(true));
+        assert_eq!(availability.settled(), Some(true));
+    }
+
+    #[test]
+    fn load_failure_still_settles_the_default_path_as_failed() {
+        let availability = ModelAvailability::new();
+        let attempt = availability.begin_default_attempt().unwrap();
+
+        let failure = LayoutError::Inference("broken".to_owned());
+        assert!(finish_failed_model_attempt(Some(attempt), &failure));
+        assert_eq!(availability.settled(), Some(false));
+    }
+
+    #[test]
     fn explicit_acceleration_is_not_negative_cached() {
         let availability = ModelAvailability::new();
         availability.begin_default_attempt().unwrap().finish(false);
@@ -633,18 +920,15 @@ mod availability_tests {
         assert!(finish_model_attempt(None, false));
     }
 
-    fn session_key(acceleration: ModelAccelerationKey, thread_budget: usize) -> ModelSessionKey {
-        ModelSessionKey {
-            acceleration,
-            thread_budget,
-        }
+    fn session_key(acceleration: ModelAccelerationKey) -> ModelSessionKey {
+        ModelSessionKey::new(acceleration, 1)
     }
 
     #[test]
     fn configured_model_pool_does_not_cross_acceleration_keys() {
         let cache = ModelCache::with_capacity(1);
-        let cpu = session_key(acceleration_key(0), 2);
-        let other_device = session_key(acceleration_key(1), 2);
+        let cpu = session_key(acceleration_key(0));
+        let other_device = session_key(acceleration_key(1));
         drop(
             cache
                 .take_or_create(|| {
@@ -665,6 +949,7 @@ mod availability_tests {
                         model: 2,
                     })
                 },
+                |_| (),
             )
             .unwrap();
 
@@ -672,16 +957,27 @@ mod availability_tests {
         assert_eq!(**lease, 2);
     }
 
+    #[cfg(any(feature = "onnx-runtime", all(inference_ort, model_download, unix)))]
     #[test]
-    fn configured_model_pool_does_not_cross_thread_budgets() {
+    fn configured_model_pool_is_shared_across_thread_budgets() {
+        let name = "configured_model_pool_is_shared_across_thread_budgets";
+        if crate::ort_discovery::test_ort_environment(name).is_none() {
+            return;
+        }
+        // Under the shared ONNX Runtime pool the key carries no thread budget, so a session
+        // built for one budget serves another instead of evicting and rebuilding it.
         let cache = ModelCache::with_capacity(1);
-        let two_threads = session_key(acceleration_key(0), 2);
-        let four_threads = session_key(acceleration_key(0), 4);
+        let stored = ModelSessionKey::new(acceleration_key(0), 1);
+        let lookup = ModelSessionKey::new(acceleration_key(0), 8);
+        assert!(
+            stored == lookup,
+            "sessions under the shared pool must share a key across thread budgets"
+        );
         drop(
             cache
                 .take_or_create(|| {
                     Ok::<_, ()>(ConfiguredModel {
-                        session_key: two_threads,
+                        session_key: stored.clone(),
                         model: 1,
                     })
                 })
@@ -690,17 +986,18 @@ mod availability_tests {
 
         let lease = cache
             .take_or_create_matching(
-                |model| model.matches_session(&four_threads),
+                |model| model.matches_session(&lookup),
                 || {
                     Ok::<_, ()>(ConfiguredModel {
-                        session_key: four_threads.clone(),
+                        session_key: lookup.clone(),
                         model: 2,
                     })
                 },
+                |_| (),
             )
             .unwrap();
 
-        assert!(lease.matches_session(&four_threads));
-        assert_eq!(**lease, 2);
+        assert!(lease.matches_session(&lookup));
+        assert_eq!(**lease, 1, "the pooled session must be reused, not rebuilt");
     }
 }

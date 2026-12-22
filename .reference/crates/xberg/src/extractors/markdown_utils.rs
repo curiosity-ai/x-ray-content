@@ -1,12 +1,65 @@
 //! Shared utilities for Markdown and MDX extractors.
 //!
 //! Provides the data-URI image decoding used by both the Markdown and MDX extractors while they
-//! build their `InternalDocument`.
+//! build their `InternalDocument`, and the footnote-reference queue they share with the Djot
+//! extractor.
 
 use crate::types::ExtractedImage;
+use crate::types::internal_builder::InternalDocumentBuilder;
 use base64::Engine;
 use bytes::Bytes;
 use std::borrow::Cow;
+
+/// The open block a footnote reference was read in: the block whose text surrounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FootnoteRefHolder {
+    Heading,
+    Paragraph,
+    /// A list item at this nesting depth, so a sublist item never takes its parent's references.
+    ListItem(usize),
+    Table,
+    TableCaption,
+    DefinitionTerm,
+    DefinitionDescription,
+}
+
+/// Footnote references waiting for the block that holds them.
+///
+/// These extractors push a block when it closes, and renderers attach a `FootnoteRef` to the
+/// block it follows. A reference pushed the moment it was read therefore landed on the block
+/// before. Each reference waits for its own holder: a list item's reference still follows that
+/// item when a heading or a table nested in it closes first.
+#[derive(Debug, Default)]
+pub(crate) struct PendingFootnoteRefs(Vec<(FootnoteRefHolder, String)>);
+
+impl PendingFootnoteRefs {
+    pub(crate) fn hold(&mut self, holder: FootnoteRefHolder, name: &str) {
+        self.0.push((holder, name.to_string()));
+    }
+
+    /// Push the references read in `holder`, in reading order, once `holder` itself is pushed.
+    pub(crate) fn flush(&mut self, builder: &mut InternalDocumentBuilder, holder: FootnoteRefHolder) {
+        self.0.retain(|(owner, name)| {
+            if *owner != holder {
+                return true;
+            }
+            builder.push_footnote_ref(name, name, None);
+            false
+        });
+    }
+
+    /// Drop the references read in `holder`, because `holder` itself is dropped.
+    pub(crate) fn discard(&mut self, holder: FootnoteRefHolder) {
+        self.0.retain(|(owner, _)| *owner != holder);
+    }
+
+    /// Push every reference still waiting, so a holder that never closed loses none.
+    pub(crate) fn flush_all(&mut self, builder: &mut InternalDocumentBuilder) {
+        for (_, name) in self.0.drain(..) {
+            builder.push_footnote_ref(&name, &name, None);
+        }
+    }
+}
 
 /// Decode a data URI into an `ExtractedImage`.
 ///
@@ -46,7 +99,15 @@ pub(crate) fn decode_data_uri_image(uri: &str, index: u32) -> Option<ExtractedIm
     let decoded = base64::engine::general_purpose::STANDARD.decode(&cleaned).ok()?;
 
     let (image_kind, kind_confidence) =
-        crate::extraction::image_kind::classify(&decoded, format, None, None, None, None, false);
+        crate::extraction::image_kind::classify(crate::extraction::image_kind::ImageClassifyInput {
+            bytes: &decoded,
+            format,
+            width: None,
+            height: None,
+            colorspace: None,
+            bits_per_component: None,
+            is_mask: false,
+        });
 
     Some(ExtractedImage {
         data: Bytes::from(decoded),
@@ -67,6 +128,88 @@ pub(crate) fn decode_data_uri_image(uri: &str, index: u32) -> Option<ExtractedIm
         cluster_id: None,
         caption: None,
         qr_codes: None,
-        data_base64: None,
     })
+}
+
+/// Prefer CommonMark links over wikilinks when their labels contain brackets. ~keep
+pub(crate) fn markdown_events(content: &str) -> Vec<pulldown_cmark::Event<'_>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let options = super::markdown::markdown_options();
+    if !content.contains("[[") {
+        return Parser::new_ext(content, options).collect();
+    }
+    let mut in_link = false;
+    let mut escaped = Vec::new();
+    for (event, range) in Parser::new_ext(content, options - Options::ENABLE_WIKILINKS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { .. }) => in_link = true,
+            Event::End(TagEnd::Link) => in_link = false,
+            Event::Text(_) if in_link && matches!(&content[range.clone()], "[" | "]") => {
+                escaped.push(range.start);
+            }
+            _ => {}
+        }
+    }
+    if escaped.is_empty() {
+        return Parser::new_ext(content, options).collect();
+    }
+    let mut protected = String::with_capacity(content.len() + escaped.len());
+    let mut consumed = 0;
+    for offset in escaped {
+        protected.push_str(&content[consumed..offset]);
+        protected.push('\\');
+        consumed = offset;
+    }
+    protected.push_str(&content[consumed..]);
+    Parser::new_ext(&protected, options).map(Event::into_static).collect()
+}
+
+/// Image text waits for its containing block; formatted text stays unchanged. ~keep
+#[derive(Default)]
+pub(crate) struct PendingInlineImages(Vec<(FootnoteRefHolder, usize, String)>);
+
+impl PendingInlineImages {
+    pub(crate) fn hold(&mut self, holder: FootnoteRefHolder, offset: usize, alt: &str) {
+        self.0.push((holder, offset, alt.to_string()));
+    }
+
+    pub(crate) fn contains(&self, holder: FootnoteRefHolder) -> bool {
+        self.0.iter().any(|(owner, _, _)| *owner == holder)
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        builder: &mut InternalDocumentBuilder,
+        holder: FootnoteRefHolder,
+        index: u32,
+        raw_text: &str,
+    ) {
+        if !self.contains(holder) {
+            return;
+        }
+        let mut text = String::with_capacity(raw_text.len());
+        let mut consumed = 0;
+        let mut entries = self.0.iter().filter(|(owner, _, _)| *owner == holder).peekable();
+        while let Some((_, offset, alt)) = entries.next() {
+            let mut label = alt.clone();
+            while let Some((_, _, next_alt)) = entries.next_if(|(_, next_offset, _)| next_offset == offset) {
+                label.push_str(next_alt);
+            }
+            text.push_str(&raw_text[consumed..*offset]);
+            text.push_str(&label);
+            // Remove only the doubled bridge at an omitted image, never global whitespace. ~keep
+            consumed = if label.is_empty() && text.ends_with(' ') && raw_text[*offset..].starts_with(' ') {
+                offset + 1
+            } else {
+                *offset
+            };
+        }
+        text.push_str(&raw_text[consumed..]);
+        builder.merge_attribute(
+            index,
+            crate::types::internal::MARKDOWN_PLAIN_TEXT_ATTRIBUTE,
+            text.trim(),
+        );
+        self.0.retain(|(owner, _, _)| *owner != holder);
+    }
 }

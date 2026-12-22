@@ -12,7 +12,9 @@ pub(crate) mod pixels {
     /// should be used instead.
     #[allow(unused)]
     pub(crate) fn unaligned_rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
-        rgb.chunks_exact(BYTES_PER_THREE_CHANNEL_PIXEL)
+        rgb.as_chunks::<BYTES_PER_THREE_CHANNEL_PIXEL>()
+            .0
+            .iter()
             .flat_map(|channels| [channels[0], channels[1], channels[2], 255])
             .collect::<Vec<_>>()
     }
@@ -32,7 +34,10 @@ pub(crate) mod pixels {
     pub(crate) fn aligned_rgb_to_rgba(rgb: &[u8], width: usize, stride: usize) -> Vec<u8> {
         rgb.chunks_exact(stride)
             .flat_map(|scanline| {
-                scanline[..width * BYTES_PER_THREE_CHANNEL_PIXEL].chunks_exact(BYTES_PER_THREE_CHANNEL_PIXEL)
+                scanline[..width * BYTES_PER_THREE_CHANNEL_PIXEL]
+                    .as_chunks::<BYTES_PER_THREE_CHANNEL_PIXEL>()
+                    .0
+                    .iter()
             })
             .flat_map(|channels| [channels[0], channels[1], channels[2], 255])
             .collect::<Vec<_>>()
@@ -46,7 +51,9 @@ pub(crate) mod pixels {
     /// should be used instead.
     #[inline]
     pub(crate) fn unaligned_bgr_to_rgba(bgr: &[u8]) -> Vec<u8> {
-        bgr.chunks_exact(BYTES_PER_THREE_CHANNEL_PIXEL)
+        bgr.as_chunks::<BYTES_PER_THREE_CHANNEL_PIXEL>()
+            .0
+            .iter()
             .flat_map(|channels| [channels[2], channels[1], channels[0], 255])
             .collect::<Vec<_>>()
     }
@@ -66,7 +73,10 @@ pub(crate) mod pixels {
     pub(crate) fn aligned_bgr_to_rgba(bgr: &[u8], width: usize, stride: usize) -> Vec<u8> {
         bgr.chunks_exact(stride)
             .flat_map(|scanline| {
-                scanline[..width * BYTES_PER_THREE_CHANNEL_PIXEL].chunks_exact(BYTES_PER_THREE_CHANNEL_PIXEL)
+                scanline[..width * BYTES_PER_THREE_CHANNEL_PIXEL]
+                    .as_chunks::<BYTES_PER_THREE_CHANNEL_PIXEL>()
+                    .0
+                    .iter()
             })
             .flat_map(|channels| [channels[2], channels[1], channels[0], 255])
             .collect::<Vec<_>>()
@@ -76,7 +86,9 @@ pub(crate) mod pixels {
     /// into pixel data encoded as four-channel RGBA.
     #[inline]
     pub(crate) fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
-        bgra.chunks_exact(BYTES_PER_FOUR_CHANNEL_PIXEL)
+        bgra.as_chunks::<BYTES_PER_FOUR_CHANNEL_PIXEL>()
+            .0
+            .iter()
             .flat_map(|channels| [channels[2], channels[1], channels[0], channels[3]])
             .collect::<Vec<_>>()
     }
@@ -142,24 +154,26 @@ pub(crate) mod pixels {
 }
 
 pub(crate) mod dates {
-    use chrono::prelude::*;
-    use std::fmt::Display;
+    use jiff::tz::TimeZone;
+    use jiff::{Timestamp, ZonedDateTime};
 
-    /// Converts a [DateTime] to a formatted PDF date string, as defined in The PDF Reference
+    /// Converts a [ZonedDateTime] date and time to a formatted PDF date string, as defined in The PDF Reference
     /// Manual, sixth edition, section 3.8.3, on page 160.
     #[inline]
-    pub(crate) fn date_time_to_pdf_string<T, O>(date: DateTime<T>) -> String
-    where
-        T: TimeZone<Offset = O>,
-        O: Display,
-    {
-        let date_part = date.format("%Y%m%d%H%M%S");
+    pub(crate) fn date_time_to_pdf_string(date: &ZonedDateTime) -> String {
+        let date_part = date.strftime("%Y%m%d%H%M%S");
 
-        let timezone_part = format!("{}'", date.format("%:z"))
+        let timezone_part = format!("{}'", date.strftime("%:z"))
             .replace("+00:00'", "Z00'00'")
             .replace(':', "'");
 
         format!("D:{date_part}{timezone_part}")
+    }
+
+    /// Converts a UTC [Timestamp] to a formatted PDF date string.
+    #[inline]
+    pub(crate) fn timestamp_to_pdf_string(date: Timestamp) -> String {
+        date_time_to_pdf_string(&date.to_zoned_datetime(TimeZone::UTC))
     }
 }
 
@@ -225,6 +239,29 @@ pub(crate) mod utf16le {
             if !result.is_empty() { Some(result) } else { None }
         } else {
             None
+        }
+    }
+
+    /// As [get_string_from_pdfium_utf16le_bytes], but decodes straight from the UTF-16 code units
+    /// Pdfium wrote, without first copying them into an owned byte buffer. On wasm32 it still copies
+    /// them into the byte buffer the wasm decode path takes.
+    #[inline]
+    pub(crate) fn get_string_from_pdfium_utf16_units(units: &[u16]) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            get_string_from_pdfium_utf16le_bytes(bytemuck::cast_slice(units).to_vec())
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let string = String::from_utf16(units).ok()?;
+            let result = string.trim_end_matches(char::from(0));
+
+            if !result.is_empty() {
+                Some(result.to_owned())
+            } else {
+                None
+            }
         }
     }
 }
@@ -410,7 +447,28 @@ mod tests {
     use crate::utils::dates::*;
     use crate::utils::pixels::*;
     use crate::utils::utf16le::*;
-    use chrono::prelude::*;
+
+    #[test]
+    fn test_utf16_units_match_utf16le_bytes_decoding() {
+        let cases: [&str; 4] = ["Hello", "caf\u{e9} \u{1f600} \u{4e2d}\u{6587}", "", "trailing\0\0"];
+
+        for text in cases {
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            units.push(0);
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+
+            assert_eq!(
+                get_string_from_pdfium_utf16_units(&units),
+                get_string_from_pdfium_utf16le_bytes(bytes)
+            );
+        }
+
+        assert_eq!(
+            get_string_from_pdfium_utf16_units(&[0x48, 0x69, 0]),
+            Some("Hi".to_owned())
+        );
+        assert_eq!(get_string_from_pdfium_utf16_units(&[0xD800, 0x41]), None);
+    }
 
     #[test]
     fn test_unaligned_bgr_to_rgba() {
@@ -513,25 +571,26 @@ mod tests {
 
     #[test]
     fn test_date_time_to_pdf_date_string() {
-        assert_eq!(
-            date_time_to_pdf_string(Utc.with_ymd_and_hms(1998, 12, 23, 19, 52, 00).unwrap()),
-            "D:19981223195200Z00'00'"
-        );
+        let utc = jiff::civil::date(1998, 12, 23).at(19, 52, 0, 0).in_tz("UTC").unwrap();
+        assert_eq!(date_time_to_pdf_string(&utc), "D:19981223195200Z00'00'");
 
-        assert_eq!(
-            date_time_to_pdf_string(
-                FixedOffset::west_opt(8 * 3600)
-                    .unwrap()
-                    .from_local_datetime(
-                        &NaiveDate::from_ymd_opt(1998, 12, 23)
-                            .unwrap()
-                            .and_hms_opt(19, 52, 00)
-                            .unwrap()
-                    )
-                    .unwrap()
-            ),
-            "D:19981223195200-08'00'"
-        )
+        let west = jiff::civil::date(1998, 12, 23)
+            .at(19, 52, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(-8)))
+            .unwrap();
+        assert_eq!(date_time_to_pdf_string(&west), "D:19981223195200-08'00'");
+
+        let east = jiff::civil::date(1998, 12, 23)
+            .at(19, 52, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(5)))
+            .unwrap();
+        assert_eq!(date_time_to_pdf_string(&east), "D:19981223195200+05'00'");
+    }
+
+    #[test]
+    fn test_timestamp_to_pdf_date_string_is_utc() {
+        let ts = jiff::Timestamp::new(914_442_720, 0).unwrap();
+        assert_eq!(timestamp_to_pdf_string(ts), "D:19981223195200Z00'00'");
     }
 
     #[test]

@@ -5,6 +5,82 @@
 //! `impl` is the same inherent impl and sees the parent's private items unchanged. ~keep
 
 use super::*;
+use crate::text::cjk_ranges::is_vertical_text_cjk;
+
+/// The rotated reading frame a page's spans were mapped into.
+///
+/// A landscape table typeset on a portrait page carries a dominant text-matrix
+/// rotation, and the row-major assembler only reads it once the spans are
+/// rotated upright. Every other page-space value compared against those spans (a
+/// widget `/Rect`, a table's boxes) must be mapped with the same frame, so the
+/// frame is a value a consumer can apply rather than a convention of whichever
+/// variable holds the mapped spans.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReadingFrame {
+    /// Quadrant rotation applied: 90, 180 or 270.
+    rot: u16,
+    /// The media box the map was built against.
+    llx: f32,
+    lly: f32,
+    w: f32,
+    h: f32,
+}
+
+impl ReadingFrame {
+    fn map_point(&self, x: f32, y: f32) -> (f32, f32) {
+        let (rx, ry) = (x - self.llx, y - self.lly);
+        let (mx, my) = match self.rot {
+            90 => (ry, self.w - rx),
+            180 => (self.w - rx, self.h - ry),
+            270 => (self.h - ry, rx),
+            _ => (rx, ry),
+        };
+        (self.llx + mx, self.lly + my)
+    }
+
+    /// A quadrant rotation takes an axis-aligned rectangle to an axis-aligned
+    /// rectangle, so mapping two opposite corners and normalising is exact.
+    fn map_rect(&self, r: &crate::geometry::Rect) -> crate::geometry::Rect {
+        let (x0, y0) = self.map_point(r.x, r.y);
+        let (x1, y1) = self.map_point(r.x + r.width, r.y + r.height);
+        crate::geometry::Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
+    }
+
+    /// The runs a cell draws travel with it: ownership is decided by measuring a
+    /// page span against the spans a cell renders, so both sides must share a frame.
+    fn map_table(&self, table: &mut crate::structure::table_extractor::Table) {
+        if let Some(ref b) = table.bbox {
+            table.bbox = Some(self.map_rect(b));
+        }
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                if let Some(ref b) = cell.bbox {
+                    cell.bbox = Some(self.map_rect(b));
+                }
+                for span in &mut cell.spans {
+                    self.map_span_origin(span);
+                }
+            }
+        }
+    }
+
+    /// A widget's `/Rect` is a page-space rectangle, so its extents turn with
+    /// the frame, unlike a rotated run's text-local ones.
+    fn map_widget_span(&self, span: &mut crate::layout::TextSpan) {
+        span.bbox = self.map_rect(&span.bbox);
+        span.rotation_degrees = 0.0;
+    }
+
+    /// Rotated spans store text-local extents (origin, advance-along-the-run as
+    /// `width`, font size as `height`) that already describe the run in its own
+    /// upright frame, so only the origin moves.
+    fn map_span_origin(&self, span: &mut crate::layout::TextSpan) {
+        let (x, y) = self.map_point(span.bbox.x, span.bbox.y);
+        span.bbox.x = x;
+        span.bbox.y = y;
+        span.rotation_degrees = 0.0;
+    }
+}
 
 impl PdfDocument {
     /// Circular references and recursion limit errors are handled gracefully
@@ -69,26 +145,52 @@ impl PdfDocument {
         Ok(Self::apply_mixed_rtl_line_pass(text))
     }
 
-    /// [`Self::map_dominant_rotation_into_reading_frame`] with the
-    /// mapped/unchanged distinction collapsed, for the call sites that only
-    /// want "spans as a reader sees them".
+    /// The page's spans in the frame the text reads in, together with the frame
+    /// itself when one was applied.
     ///
-    /// Every library text surface goes through this — via
-    /// [`Self::assemble_text_from_spans`] or the converter pipelines. Applying
-    /// the frame at one call site made the same page read correctly through
-    /// `extract_text` and incorrectly through `to_markdown` / `to_html` /
-    /// `to_plain_text`. Callers must apply `ConversionOptions` region filters
-    /// BEFORE this: region rects are page-space coordinates, and the map
-    /// rewrites the geometry they select against.
+    /// Every library text surface goes through this. Callers must apply
+    /// `ConversionOptions` region filters BEFORE it (region rects are page-space
+    /// coordinates, and the map rewrites the geometry they select against), and
+    /// must map any other page-space geometry they compare these spans against,
+    /// widget rectangles and detected tables included, with the returned frame.
     fn spans_in_reading_frame(
         &self,
         page_index: usize,
         spans: Vec<crate::layout::TextSpan>,
-    ) -> Vec<crate::layout::TextSpan> {
+    ) -> (Vec<crate::layout::TextSpan>, Option<ReadingFrame>) {
         match self.map_dominant_rotation_into_reading_frame(page_index, spans) {
-            Ok(mapped) => mapped,
-            Err(original) => original,
+            Ok((mapped, frame)) => (mapped, Some(frame)),
+            Err(original) => (original, None),
         }
+    }
+
+    /// Detected tables in the same frame as the caller's page spans.
+    /// `extract_page_tables` works from page-space words and paths, so without
+    /// this every ownership test between a table and the spans it renders
+    /// compares two frames and the cells are emitted twice.
+    fn tables_in_frame(
+        mut tables: Vec<crate::structure::table_extractor::Table>,
+        frame: Option<ReadingFrame>,
+    ) -> Vec<crate::structure::table_extractor::Table> {
+        if let Some(f) = frame {
+            for t in &mut tables {
+                f.map_table(t);
+            }
+        }
+        tables
+    }
+
+    /// Widget spans in the same frame as the caller's page spans. A widget's
+    /// `/Rect` is page space (ISO 32000-1:2008 §12.5.2); appending it unmapped
+    /// to mapped page spans puts two frames in one vector.
+    fn widget_spans_in_frame(&self, page_index: usize, frame: Option<ReadingFrame>) -> Vec<TextSpan> {
+        let mut spans = self.extract_widget_spans(page_index);
+        if let Some(f) = frame {
+            for s in &mut spans {
+                f.map_widget_span(s);
+            }
+        }
+        spans
     }
 
     /// Map a dominant-rotation page's spans into their rotated reading
@@ -112,7 +214,7 @@ impl PdfDocument {
         &self,
         page_index: usize,
         spans: Vec<crate::layout::TextSpan>,
-    ) -> std::result::Result<Vec<crate::layout::TextSpan>, Vec<crate::layout::TextSpan>> {
+    ) -> std::result::Result<(Vec<crate::layout::TextSpan>, ReadingFrame), Vec<crate::layout::TextSpan>> {
         if self.get_page_rotation(page_index).unwrap_or(0) != 0 {
             return Err(spans);
         }
@@ -133,26 +235,18 @@ impl PdfDocument {
         };
         tracing::debug!(target: LOG_TARGET, "page {page_index}: dominant text rotation {deg}° — assembling text in rotated frame");
         let (llx, lly, urx, ury) = self.get_page_media_box(page_index).unwrap_or((0.0, 0.0, 612.0, 792.0));
-        let (w, h) = (urx - llx, ury - lly);
+        let frame = ReadingFrame {
+            rot,
+            llx,
+            lly,
+            w: urx - llx,
+            h: ury - lly,
+        };
         let mut spans = spans;
-        // Rotated spans store TEXT-LOCAL extents (origin + advance-along-
-        // the-run as `width` + font size as `height`): rotate the ORIGIN
-        // as a point and keep the extents, which already describe the run
-        // in its own upright frame (same convention as
-        // `order_rotated_blocks`). ~keep
         for s in &mut spans {
-            let (rx, ry) = (s.bbox.x - llx, s.bbox.y - lly);
-            let (mx, my) = match rot {
-                90 => (ry, w - rx),
-                180 => (w - rx, h - ry),
-                270 => (h - ry, rx),
-                _ => (rx, ry),
-            };
-            s.bbox.x = llx + mx;
-            s.bbox.y = lly + my;
-            s.rotation_degrees = 0.0;
+            frame.map_span_origin(s);
         }
-        Ok(spans)
+        Ok((spans, frame))
     }
 
     /// Assemble page text from the page's native spans **plus** caller-supplied
@@ -194,17 +288,10 @@ impl PdfDocument {
     /// glyph width) and top-to-bottom within a column (Y descending), matching
     /// how the script is read.
     pub(super) fn try_assemble_vertical_cjk(spans: &[TextSpan]) -> Option<String> {
-        fn is_cjk(c: char) -> bool {
-            matches!(
-                c as u32,
-                0x3040..=0x30FF
-                | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xF900..=0xFAFF
-                | 0xFF66..=0xFF9F
-            )
-        }
-        let cjk: Vec<&TextSpan> = spans.iter().filter(|s| s.text.chars().any(is_cjk)).collect();
+        let cjk: Vec<&TextSpan> = spans
+            .iter()
+            .filter(|s| s.text.chars().any(is_vertical_text_cjk))
+            .collect();
         if cjk.len() < 8 {
             return None;
         }
@@ -212,7 +299,7 @@ impl PdfDocument {
             .iter()
             .filter(|s| {
                 let t = s.text.trim();
-                t.chars().count() == 1 && t.chars().all(is_cjk)
+                t.chars().count() == 1 && t.chars().all(is_vertical_text_cjk)
             })
             .count();
         if single_glyph_cjk * 2 < cjk.len() {
@@ -222,7 +309,10 @@ impl PdfDocument {
             .iter()
             .map(|s| s.text.chars().filter(|c| !c.is_whitespace()).count())
             .sum();
-        let cjk_chars: usize = cjk.iter().map(|s| s.text.chars().filter(|c| is_cjk(*c)).count()).sum();
+        let cjk_chars: usize = cjk
+            .iter()
+            .map(|s| s.text.chars().filter(|c| is_vertical_text_cjk(*c)).count())
+            .sum();
         if total_chars == 0 || cjk_chars * 2 < total_chars {
             return None;
         }
@@ -279,7 +369,7 @@ impl PdfDocument {
     /// Gated inside `reorder_mixed_rtl_line`, so pure-RTL, pure-LTR, and
     /// non-RTL lines are returned byte-for-byte unchanged; the ASCII fast path
     /// keeps all Latin-only extraction identical.
-    fn apply_mixed_rtl_line_pass(text: String) -> String {
+    pub(super) fn apply_mixed_rtl_line_pass(text: String) -> String {
         if text.is_ascii() {
             return text;
         }
@@ -322,13 +412,21 @@ impl PdfDocument {
         }
 
         let base_spans = Self::apply_region_filters(base_spans, options);
+        // Table detection reads page-space words and paths, and a tagged table
+        // derives its box from the spans it is given, so it runs on the
+        // unmapped spans and its result moves into the frame afterwards. ~keep
+        let page_tables = options.extract_tables.then(|| {
+            // text_fallback=false: extract_text preserves the prior behaviour
+            // where line-less pages return no tables. Only the structured-output
+            // converters (to_markdown, to_html) opt in to text-only spatial fallback. ~keep
+            self.extract_page_tables(page_index, &base_spans, options, false)
+        });
         // Dominant text-matrix rotation (a landscape table typeset on a
         // portrait page): the row-major assembler groups lines in the
         // portrait frame and interleaves every rotated row. Assemble such
         // pages in their rotated reading frame instead — after the region
-        // filters, whose rects select in page space, and before table
-        // detection, which consumes the geometry this maps. ~keep
-        let base_spans = self.spans_in_reading_frame(page_index, base_spans);
+        // filters, whose rects select in page space. ~keep
+        let (base_spans, reading_frame) = self.spans_in_reading_frame(page_index, base_spans);
         // Struct-tree-scope `/ActualText` is applied per branch below
         // — the structure-order assembler handles it natively via the
         // per-page action map, and the geometric branch applies the
@@ -344,22 +442,15 @@ impl PdfDocument {
         // AND /MarkInfo /Suspects is not true. Suspect documents fall through to
         // the geometric `else` arm below, the spec-correct behaviour. ~keep
         let cached_tree = self.struct_tree_trustworthy();
-        let widget_spans = self.extract_widget_spans(page_index);
+        let widget_spans = self.widget_spans_in_frame(page_index, reading_frame);
 
-        let tables = if options.extract_tables {
-            // text_fallback=false: extract_text preserves the prior behaviour
-            // where line-less pages return no tables. Only the structured-output
-            // converters (to_markdown, to_html) opt in to text-only spatial fallback. ~keep
-            self.extract_page_tables(page_index, &base_spans, options, false)
-        } else {
-            Vec::new()
-        };
+        let tables = page_tables.map_or_else(Vec::new, |t| Self::tables_in_frame(t, reading_frame));
 
         let mut all_spans = base_spans;
         all_spans.extend(widget_spans);
 
         if all_spans.is_empty() {
-            let page = self.get_page(page_index)?;
+            let page = self.get_page_shared(page_index)?;
             let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
                 offset: 0,
                 reason: "Page is not a dictionary".to_string(),
@@ -367,7 +458,7 @@ impl PdfDocument {
             let no_content_text = if self.page_cannot_have_text(page_dict) {
                 true
             } else {
-                match self.get_page_content_data(page_index) {
+                match self.get_page_content_shared(page_index) {
                     Ok(ref content_data) => !Self::may_contain_text(content_data),
                     Err(_) => false, // Can't read content stream — be conservative ~keep
                 }
@@ -381,10 +472,7 @@ impl PdfDocument {
 
         let text = if let Some(ref struct_tree) = cached_tree {
             // Build per-page traversal cache once, then O(1) lookup per page. ~keep
-            if self.structure_content_cache.lock_or_recover().is_none() {
-                let all_content = crate::structure::traverse_structure_tree_all_pages(struct_tree);
-                *self.structure_content_cache.lock_or_recover() = Some(all_content);
-            }
+            self.structure_content_for(struct_tree);
             self.extract_text_structure_order_cached_with_spans(page_index, all_spans, options.include_artifacts)?
         } else {
             // Untagged or Suspects=true PDF: use page content
@@ -544,73 +632,6 @@ impl PdfDocument {
                         m
                     })
                     .collect();
-                // The detector runs on `extract_words` output, so a budget
-                // token can itself be a glued compound of several flow spans
-                // drawn with no gap ("12,3" + "45" -> "12,345"). A contained
-                // span may therefore consume a substring of one budget
-                // token; the unmatched remainder returns to the budget so
-                // the sibling fragments can follow. Absorption stays bounded
-                // by the material the cell was built from. The text-fallback
-                // path keeps whole-token matching: it has no containment
-                // evidence, so fragments would let distant same-substring
-                // text vanish. ~keep
-                fn take_one(
-                    work: &mut std::collections::HashMap<&str, usize>,
-                    tok: &str,
-                    allow_fragment: bool,
-                ) -> bool {
-                    if let Some(r) = work.get_mut(tok)
-                        && *r > 0
-                    {
-                        *r -= 1;
-                        return true;
-                    }
-                    if !allow_fragment {
-                        return false;
-                    }
-                    // Shortest host wins: splits are deterministic (HashMap
-                    // iteration order is not) and minimal. ~keep
-                    let Some(host) = work
-                        .iter()
-                        .filter(|(k, n)| **n > 0 && k.len() > tok.len() && k.contains(tok))
-                        .map(|(k, _)| *k)
-                        .min_by_key(|k| (k.len(), *k))
-                    else {
-                        return false;
-                    };
-                    *work.get_mut(host).unwrap() -= 1;
-                    let start = host.find(tok).unwrap();
-                    let before = &host[..start];
-                    let after = &host[start + tok.len()..];
-                    if !before.is_empty() {
-                        *work.entry(before).or_insert(0) += 1;
-                    }
-                    if !after.is_empty() {
-                        *work.entry(after).or_insert(0) += 1;
-                    }
-                    true
-                }
-                // Test plus decrement, in one place so the containment and
-                // text-fallback paths cannot drift apart — they must draw on
-                // the SAME accounting. All-or-nothing: a span either fits
-                // the cell's remaining budget whole or leaves it untouched. ~keep
-                fn try_consume(
-                    remaining: &mut std::collections::HashMap<&str, usize>,
-                    span_tokens: &[(&str, usize)],
-                    allow_fragment: bool,
-                ) -> bool {
-                    let mut work = remaining.clone();
-                    for (tok, n) in span_tokens {
-                        for _ in 0..*n {
-                            if !take_one(&mut work, tok, allow_fragment) {
-                                return false;
-                            }
-                        }
-                    }
-                    *remaining = work;
-                    true
-                }
-
                 let preserved_label_indices: std::collections::HashSet<usize> = Self::identify_multi_row_labels(&spans)
                     .into_iter()
                     .filter(|&idx| {
@@ -700,6 +721,37 @@ impl PdfDocument {
                                 if try_consume(&mut cell_remaining[ci], &span_tokens, true) {
                                     decided = true;
                                     break 'cells;
+                                }
+                            }
+                        }
+                        if !decided {
+                            let (sx0, sx1) = (s.bbox.x, s.bbox.x + s.bbox.width);
+                            let mut spanned: Vec<usize> = Vec::new();
+                            for bin in slo..=shi {
+                                for &ci in cell_y_index.get(&bin).into_iter().flatten() {
+                                    let (b, _) = &flushed_cells[ci];
+                                    if !spanned.contains(&ci)
+                                        && b.y - RETAIN_TOLERANCE <= s.bbox.y
+                                        && s.bbox.y + s.bbox.height <= b.y + b.height + RETAIN_TOLERANCE
+                                        && b.x < sx1
+                                        && b.x + b.width > sx0
+                                    {
+                                        spanned.push(ci);
+                                    }
+                                }
+                            }
+                            spanned.sort_by(|&a, &b| {
+                                crate::utils::safe_float_cmp(flushed_cells[a].0.x, flushed_cells[b].0.x)
+                            });
+                            if spanned.len() > 1 {
+                                let right = spanned
+                                    .iter()
+                                    .map(|&ci| flushed_cells[ci].0.x + flushed_cells[ci].0.width)
+                                    .fold(f32::MIN, f32::max);
+                                if flushed_cells[spanned[0]].0.x <= sx0 + RETAIN_TOLERANCE
+                                    && right >= sx1 - RETAIN_TOLERANCE
+                                {
+                                    decided = try_consume_across(&mut cell_remaining, &spanned, &span_tokens);
                                 }
                             }
                         }
@@ -804,9 +856,25 @@ impl PdfDocument {
                 // plain-text path. Tightly gated (≥30 spans, narrow sidebar with
                 // ≥2 furniture labels), so it is a no-op (None) on ordinary pages. ~keep
                 spans = ordered;
-            } else if let Some(gutter_x) =
-                Self::prose_two_column_gutter(&spans).or_else(|| Self::classifier_column_gutter(&spans))
-            {
+            } else if let Some(gutter_x) = Self::prose_two_column_gutter(&spans).or_else(|| {
+                // The fallback detector is not consulted when the page's only
+                // multi-column signal is a table. A data grid's own inter-column
+                // gap is a real empty vertical corridor that neither half of a
+                // numeric grid classifies Table/Form, so the classifier admits
+                // it and every grid row is cut at that x, its right-hand cells
+                // surfacing a whole column-run below their label. A grid row is
+                // one reading unit (ISO 32000-1:2008 §14.8.4.3.4: TR holds its
+                // TD cells). `multicol_signal_is_tabular` cannot see a right
+                // column sharing bands with the left one, so a body with exactly
+                // two column starts outside the tables still opens the gate.
+                // `prose_two_column_gutter` is content-balance gated and keeps
+                // deciding genuine two-column bodies on its own. ~keep
+                (tables.is_empty()
+                    || !Self::multicol_signal_is_tabular(&spans, &tables)
+                    || Self::two_column_starts_outside_tables(&spans, &tables))
+                .then(|| Self::classifier_column_gutter(&spans))
+                .flatten()
+            }) {
                 // Genuine two-column prose (content-balance gated — forms /
                 // TOC / tables / figures are rejected), OR a ragged
                 // reference list / dense results body that the clean corridor
@@ -831,7 +899,9 @@ impl PdfDocument {
                 // (bibliography interleave) or shattering wrapped hyphenated
                 // lines in dense two-column bodies. ~keep
             } else if !Self::is_multi_column_page(&spans)
-                || (!tables.is_empty() && Self::multicol_signal_is_tabular(&spans, &tables))
+                || (!tables.is_empty()
+                    && Self::multicol_signal_is_tabular(&spans, &tables)
+                    && !Self::two_column_starts_outside_tables(&spans, &tables))
             {
                 // Either a genuine single-column page, OR a single-column page
                 // whose only multi-column geometric signal comes from a TABLE
@@ -857,7 +927,12 @@ impl PdfDocument {
                     a.sequence.cmp(&b.sequence)
                 });
 
-                Self::reorder_rowspan_labels(&mut spans);
+                // Only where the page has a table: the promotion reasons in table
+                // terms and finds the same shape on prose, promoting display
+                // equation glyphs ahead of the line they belong to. ~keep
+                if !tables.is_empty() {
+                    Self::reorder_rowspan_labels(&mut spans);
+                }
 
                 // Restore intra-line reading order after the row-aware band sort.
                 // Off-baseline glyphs (e.g. superscripts/subscripts) can land in
@@ -938,7 +1013,7 @@ impl PdfDocument {
             };
 
             let mut text = String::with_capacity(spans.len() * 20);
-            let mut prev_span: Option<TextSpan> = None;
+            let mut prev_span: Option<&TextSpan> = None;
 
             for span in &spans {
                 // Flush any tables that sit above this span in PDF
@@ -958,7 +1033,12 @@ impl PdfDocument {
                     }
                 }
 
-                if let Some(prev) = &prev_span {
+                if prev_span.is_some_and(|prev| Self::apply_soft_hyphen_seam(&mut text, prev, span)) {
+                    prev_span = Some(span);
+                    continue;
+                }
+
+                if let Some(prev) = prev_span {
                     let prev_end_x = prev.bbox.x + prev.bbox.width;
                     let span_end_x = span.bbox.x + span.bbox.width;
                     // Containment check: skip a span only if it is geometrically
@@ -984,7 +1064,31 @@ impl PdfDocument {
                     // y-line break OR (when the two halves share a baseline band) as a
                     // large backward X jump, so it is gated at each break site below. ~keep
                     let hangul_midword_wrap = Self::hangul_midword_line_wrap(&text, prev, span);
-                    if y_diff > Self::same_line_threshold(prev, span) {
+                    // A blank run is on no axis: its `rotation_degrees` records
+                    // the matrix in force, not evidence about the page, and a
+                    // rotated watermark scatters blanks across the rows it
+                    // crosses. Only two inked runs on different writing axes
+                    // are not one line (ISO 32000-1:2008 §9.4.4); the gap
+                    // arithmetic below reads an axis-aligned `bbox.width` and
+                    // cannot see it. ~keep
+                    let both_carry_ink = !prev.text.trim().is_empty() && !span.text.trim().is_empty();
+                    if both_carry_ink && (prev.rotation_degrees - span.rotation_degrees).abs() > 0.5 {
+                        // `dehyphenate_line_breaks` rejoins `<lowercase>-` across
+                        // a single line break; a run on another axis is never the
+                        // continuation of a hyphenated word, so end the paragraph
+                        // rather than the line. ~keep
+                        let ends_on_a_wrap_hyphen = {
+                            let t = text.trim_end_matches([' ', '\t']);
+                            let mut back = t.chars().rev();
+                            back.next() == Some('-') && back.next().is_some_and(|c| c.is_ascii_lowercase())
+                        };
+                        if !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        if ends_on_a_wrap_hyphen && !text.ends_with("\n\n") {
+                            text.push('\n');
+                        }
+                    } else if y_diff > Self::same_line_threshold(prev, span) {
                         let font_size = prev.font_size.max(span.font_size).max(10.0);
                         let line_height = font_size * 1.2;
                         let num_breaks = (y_diff / line_height).round() as usize;
@@ -1123,6 +1227,32 @@ impl PdfDocument {
                             if !hangul_midword_wrap && !text.ends_with('\n') {
                                 text.push('\n');
                             }
+                        } else if gap < -fs * 3.0
+                            && delta_x.abs() <= fs * 0.5
+                            && !hangul_midword_wrap
+                            && !prev.rtl_draw_logical
+                            && !span.rtl_draw_logical
+                            && !text.ends_with(' ')
+                            && !text.ends_with('\n')
+                        {
+                            // Two runs over the same extent from the same
+                            // origin: a second line drawn in the same place
+                            // (overlaid labels, a stamped duplicate), neither
+                            // kerning nor a wrap. Superscripts advance forward,
+                            // kerning overlaps stay above -fs, and a fraction
+                            // denominator sits ~2 em back. ~keep
+                            text.push('\n');
+                        }
+                    } else if y_diff >= prev.font_size.max(span.font_size).max(1.0)
+                        && gap < FORWARD_GAP_K * prev.font_size.max(span.font_size).max(1.0)
+                    {
+                        // Stacked lines one em or more apart: `same_line_threshold`
+                        // admits 1.2x the smaller font, and stacked labels that
+                        // start at or right of the line above have a ~0 gap that
+                        // no arm above separates ("Latency" over "Efficiency").
+                        // One em bounds it: a superscript shift is smaller. ~keep
+                        if !text.ends_with('\n') {
+                            text.push('\n');
                         }
                     } else if y_diff > 2.0 && gap > FORWARD_GAP_K * prev.font_size.max(span.font_size).max(1.0) {
                         // Forward-gap guard: pairs newly admitted to same-line
@@ -1158,7 +1288,7 @@ impl PdfDocument {
                 }
 
                 Self::push_span_text(&mut text, span);
-                prev_span = Some(span.clone());
+                prev_span = Some(span);
             }
 
             // Drain any tables that sit below all flow spans (or the
@@ -1199,18 +1329,6 @@ impl PdfDocument {
         // /Differences / AGL lookup returned the UTF-8 byte sequence
         // re-interpreted as Latin-1. Re-decode those runs in place. ~keep
         let cleaned_text = Self::repair_utf8_mojibake(&cleaned_text);
-
-        let cleaned_text = if options.expand_ligatures {
-            cleaned_text
-                .replace('\u{FB00}', "ff")
-                .replace('\u{FB01}', "fi")
-                .replace('\u{FB02}', "fl")
-                .replace('\u{FB03}', "ffi")
-                .replace('\u{FB04}', "ffl")
-                .replace(['\u{FB05}', '\u{FB06}'], "st")
-        } else {
-            cleaned_text
-        };
 
         // Drop stray spaces a producer inserted between a CJK ideograph and an
         // embedded ASCII number (e.g. "公元前 1000 年" → "公元前1000年"). ~keep
@@ -1311,5 +1429,237 @@ impl PdfDocument {
         }
 
         Ok(result)
+    }
+}
+
+// The detector runs on `extract_words` output, so a budget
+// token can itself be a glued compound of several flow spans
+// drawn with no gap ("12,3" + "45" -> "12,345"). A contained
+// span may therefore consume a substring of one budget
+// token; the unmatched remainder returns to the budget so
+// the sibling fragments can follow. Absorption stays bounded
+// by the material the cell was built from. The text-fallback
+// path keeps whole-token matching: it has no containment
+// evidence, so fragments would let distant same-substring
+// text vanish. ~keep
+fn take_one(work: &mut std::collections::HashMap<&str, usize>, tok: &str, allow_fragment: bool) -> bool {
+    if let Some(r) = work.get_mut(tok)
+        && *r > 0
+    {
+        *r -= 1;
+        return true;
+    }
+    if !allow_fragment {
+        return false;
+    }
+    // Shortest host wins: splits are deterministic (HashMap
+    // iteration order is not) and minimal. ~keep
+    let Some(host) = work
+        .iter()
+        .filter(|(k, n)| **n > 0 && k.len() > tok.len() && k.contains(tok))
+        .map(|(k, _)| *k)
+        .min_by_key(|k| (k.len(), *k))
+    else {
+        return false;
+    };
+    *work.get_mut(host).unwrap() -= 1;
+    let start = host.find(tok).unwrap();
+    let before = &host[..start];
+    let after = &host[start + tok.len()..];
+    if !before.is_empty() {
+        *work.entry(before).or_insert(0) += 1;
+    }
+    if !after.is_empty() {
+        *work.entry(after).or_insert(0) += 1;
+    }
+    true
+}
+
+// How many times this thread entered `take_concatenation`'s cover search, so a test can bound the search
+// without timing it. ~keep
+#[cfg(test)]
+thread_local! {
+    static COVER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The search is exponential when several budget tokens tile the same text
+// ({"a": 40, "aa": 40} against "aaaa...z"), so it is capped: past the cap
+// the span is not a concatenation and stays in flow. ~keep
+const COVER_STEP_LIMIT: usize = 10_000;
+
+// The mirror of `take_one`'s containment case: one span token
+// may be the concatenation of several budget tokens. Word
+// clustering and the flow assembler split at different
+// distances, so a cell yielding {"abc", "def"} faces a flow
+// span "abcdef" that no single budget token contains. Consumes
+// the covering sequence only when the whole token is covered
+// exactly, so nothing is spent on a partial match. ~keep
+fn take_concatenation(work: &mut std::collections::HashMap<&str, usize>, tok: &str) -> bool {
+    // Longest available prefix first, ties by text: HashMap
+    // iteration order is not stable and this decides what the
+    // page emits. ~keep
+    fn cover<'a>(work: &mut std::collections::HashMap<&'a str, usize>, rest: &str, steps: &mut usize) -> bool {
+        #[cfg(test)]
+        COVER_CALLS.set(COVER_CALLS.get() + 1);
+        if rest.is_empty() {
+            return true;
+        }
+        if *steps == 0 {
+            return false;
+        }
+        *steps -= 1;
+        let mut candidates: Vec<&'a str> = work
+            .iter()
+            .filter(|(k, n)| **n > 0 && !k.is_empty() && rest.starts_with(**k))
+            .map(|(k, _)| *k)
+            .collect();
+        candidates.sort_by_key(|k| (std::cmp::Reverse(k.len()), *k));
+        for cand in candidates {
+            if let Some(slot) = work.get_mut(cand) {
+                *slot -= 1;
+            }
+            if cover(work, &rest[cand.len()..], steps) {
+                return true;
+            }
+            *work.entry(cand).or_insert(0) += 1;
+        }
+        false
+    }
+
+    cover(work, tok, &mut COVER_STEP_LIMIT.clone())
+}
+// Test plus decrement, in one place so the containment and
+// text-fallback paths cannot drift apart — they must draw on
+// the SAME accounting. All-or-nothing: a span either fits
+// the cell's remaining budget whole or leaves it untouched. ~keep
+fn try_consume(
+    remaining: &mut std::collections::HashMap<&str, usize>,
+    span_tokens: &[(&str, usize)],
+    allow_fragment: bool,
+) -> bool {
+    let mut work = remaining.clone();
+    for (tok, n) in span_tokens {
+        for _ in 0..*n {
+            if !take_one(&mut work, tok, allow_fragment) && !(allow_fragment && take_concatenation(&mut work, tok)) {
+                return false;
+            }
+        }
+    }
+    *remaining = work;
+    true
+}
+
+// A flow span can run across a column rule and so lie inside no
+// single cell (one text run drawn cell after cell on a row).
+// Such a span is absorbed from the pooled budgets of the cells
+// it covers, so the table's rendering stays the only copy.
+// Spending is leftmost-first and a fragment remainder returns
+// to the cell whose token it was split from, so the pool is conserved. ~keep
+fn try_consume_across<'a>(
+    remaining: &mut [std::collections::HashMap<&'a str, usize>],
+    cells: &[usize],
+    span_tokens: &[(&str, usize)],
+) -> bool {
+    let mut pooled: std::collections::HashMap<&'a str, usize> = std::collections::HashMap::new();
+    for &ci in cells {
+        for (tok, n) in &remaining[ci] {
+            *pooled.entry(*tok).or_insert(0) += n;
+        }
+    }
+    let before = pooled.clone();
+    if !try_consume(&mut pooled, span_tokens, true) {
+        return false;
+    }
+    let mut spent_from: Vec<(usize, &'a str)> = Vec::new();
+    for (tok, was) in &before {
+        let mut spend = was.saturating_sub(pooled.get(tok).copied().unwrap_or(0));
+        for &ci in cells {
+            if spend == 0 {
+                break;
+            }
+            if let Some(left) = remaining[ci].get_mut(tok) {
+                let taken = (*left).min(spend);
+                if taken > 0 {
+                    spent_from.push((ci, *tok));
+                }
+                *left -= taken;
+                spend -= taken;
+            }
+        }
+    }
+    for (tok, now) in &pooled {
+        let was = before.get(tok).copied().unwrap_or(0);
+        if *now > was {
+            let owner = spent_from
+                .iter()
+                .filter(|(_, host)| host.len() > tok.len() && host.contains(*tok))
+                .map(|(ci, _)| *ci)
+                .min()
+                .unwrap_or(cells[0]);
+            *remaining[owner].entry(*tok).or_insert(0) += *now - was;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod cell_budget_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn concatenation_joins_budget_tokens_that_tile_the_span() {
+        let mut work: HashMap<&str, usize> = HashMap::from([("abc", 1), ("def", 1)]);
+        assert!(take_concatenation(&mut work, "abcdef"));
+        assert_eq!(work.values().sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn concatenation_search_is_bounded_on_a_token_that_cannot_be_covered() {
+        let tok = format!("{}z", "a".repeat(34));
+        let mut work: HashMap<&str, usize> = HashMap::from([("a", 40), ("aa", 40)]);
+        COVER_CALLS.set(0);
+        assert!(!take_concatenation(&mut work, &tok));
+        // Each counted step tries at most the two candidates, so the capped search makes at most
+        // 2 * cap + 1 calls; uncapped it walks all ~9 million tilings of 34 `a`s by "a" and "aa".
+        let calls = COVER_CALLS.get();
+        assert!(
+            (COVER_STEP_LIMIT..=2 * COVER_STEP_LIMIT + 1).contains(&calls),
+            "uncoverable token made {calls} cover calls"
+        );
+        assert_eq!((work["a"], work["aa"]), (40, 40));
+    }
+
+    #[test]
+    fn fragment_remainder_returns_to_the_cell_it_was_split_from() {
+        let mut cells: Vec<HashMap<&str, usize>> = vec![HashMap::from([("x", 1)]), HashMap::from([("abc", 1)])];
+        assert!(try_consume_across(&mut cells, &[0, 1], &[("ab", 1)]));
+        assert_eq!(cells[1].get("c"), Some(&1), "remainder must return to the right cell");
+        assert_eq!(cells[0].get("c"), None);
+        assert_eq!(cells[0].get("x"), Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::ReadingFrame;
+
+    #[test]
+    fn widget_rect_extents_turn_with_the_frame() {
+        let frame = ReadingFrame {
+            rot: 90,
+            llx: 0.0,
+            lly: 0.0,
+            w: 612.0,
+            h: 792.0,
+        };
+        let mut span = crate::layout::TextSpan {
+            bbox: crate::geometry::Rect::new(100.0, 200.0, 80.0, 20.0),
+            ..Default::default()
+        };
+
+        frame.map_widget_span(&mut span);
+
+        assert_eq!((span.bbox.width, span.bbox.height), (20.0, 80.0));
     }
 }

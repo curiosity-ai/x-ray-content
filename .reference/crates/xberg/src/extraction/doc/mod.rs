@@ -5,11 +5,35 @@
 //!
 //! Supports Word 97, 2000, XP, and 2003 (.doc) files.
 
-mod papx;
-
 use crate::error::{Result, XbergError};
 use crate::types::ProcessingWarning;
 use std::io::Cursor;
+
+mod chpx;
+mod cp1252;
+mod images;
+mod list_numbers;
+mod papx;
+
+use cp1252::cp1252_to_char;
+
+pub(crate) use images::{DocPicture, DocWithImages};
+pub(crate) use papx::MAX_TABLE_DEPTH;
+
+#[cfg(test)]
+mod list_numbers_tests;
+#[cfg(test)]
+mod test_chpx;
+#[cfg(test)]
+mod test_floating_images;
+#[cfg(test)]
+pub(crate) mod test_images;
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod test_prm_scripts;
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod test_scripts;
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod test_tracked_deletions;
 
 /// Warning source tag for `.doc` extraction diagnostics (#171 convention).
 const DOC_WARNING_SOURCE: &str = "doc";
@@ -18,17 +42,40 @@ const DOC_WARNING_SOURCE: &str = "doc";
 ///
 /// #1550: the extractor previously returned text only, so a paragraph Word
 /// numbers automatically was indistinguishable from prose. This carries
-/// membership and depth; the number Word paints is deliberately not resolved
-/// (that needs `PlfLst`/`PlfLfo` and a counter walk). ~keep
+/// membership, depth and -- since #2857 -- the number Word paints for it,
+/// counted from the list tables (`PlfLst`/`PlfLfo`). ~keep
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DocParagraph {
     pub content: String,
+    #[serde(default)]
+    pub annotations: Vec<crate::types::TextAnnotation>,
     /// `Some(..)` when the paragraph is bound to an automatic list. `None`
     /// means ordinary prose.
     pub list: Option<DocListMembership>,
     /// `Some(level)` when the paragraph's style resolves to `heading 1`..
     /// `heading 9`, directly or through its base style.
     pub heading_level: Option<u8>,
+    /// `Some(..)` when the paragraph is in a table.
+    #[serde(default)]
+    pub table: Option<DocTableMark>,
+}
+
+/// Where a table paragraph falls in its table.
+///
+/// Word ends the last paragraph of each cell with a cell mark instead of a
+/// paragraph mark, and ends each row with a paragraph holding only a row
+/// mark. A paragraph that is neither is one of several in its cell. A nested
+/// table's cells and rows end with paragraph marks flagged by inner-table
+/// sprms, and `depth` (`sprmPItap`) says which table the paragraph is in. ~keep
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DocTableMark {
+    /// The paragraph ends a cell.
+    pub cell_end: bool,
+    /// The paragraph ends a row.
+    pub row_end: bool,
+    /// Table depth, 1 for an outermost table; 0 (the serde default) reads as 1.
+    #[serde(default)]
+    pub depth: u8,
 }
 
 /// What the Word97+ text path produces: the assembled text plus the paragraph
@@ -36,6 +83,9 @@ pub(crate) struct DocParagraph {
 struct MainText {
     content: String,
     paragraphs: Vec<DocParagraph>,
+    subdocuments: Vec<DocSubdocument>,
+    picture_positions: Vec<images::PicturePosition>,
+    unsupported_pictures: bool,
 }
 
 impl MainText {
@@ -45,19 +95,38 @@ impl MainText {
         Self {
             content,
             paragraphs: Vec::new(),
+            subdocuments: Vec::new(),
+            picture_positions: Vec::new(),
+            unsupported_pictures: false,
         }
     }
 }
 
-/// A paragraph's place in an automatic list.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) struct DocListMembership {
-    /// Zero-based nesting depth (`ilvl`).
-    pub level: u8,
-    /// Whether the level paints numbers rather than bullets, resolved from the
-    /// list tables' `nfc`.
-    pub ordered: bool,
+/// One header, footer, footnote, comment or the text-box subdocument.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DocSubdocument {
+    pub kind: DocSubdocumentKind,
+    /// Normalized text, paragraphs separated by `\n`.
+    pub text: String,
+    #[serde(default)]
+    pub annotations: Vec<crate::types::TextAnnotation>,
 }
+
+/// Where a [`DocSubdocument`] comes from. Headers and footers share one
+/// subdocument; `PlcfHdd` tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DocSubdocumentKind {
+    Header,
+    Footer,
+    HeaderFooter,
+    Footnote,
+    Comment,
+    TextBox,
+}
+
+/// A paragraph's place in an automatic list: [`DocListMembership`], defined
+/// with the list tables that resolve it (`list_numbers`).
+pub(crate) use list_numbers::DocListMembership;
 
 /// Result of DOC text extraction.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -73,6 +142,13 @@ pub(crate) struct DocExtractionResult {
     /// carries no paragraph properties (Word 6/95, or the contiguous
     /// fallback), in which case callers keep using `content`. ~keep
     pub paragraphs: Vec<DocParagraph>,
+    /// Header, footer, footnote, comment and text-box text, one entry per
+    /// story or note. `content` carries the same text as labelled sections;
+    /// `paragraphs` does not. Empty on the paths that carry no paragraph
+    /// properties (Word 6/95, the contiguous fallback). On the piece-table
+    /// path it can be non-empty while `paragraphs` is empty: a document whose
+    /// only text is a header or footer.
+    pub subdocuments: Vec<DocSubdocument>,
 }
 
 /// Metadata extracted from DOC files.
@@ -91,7 +167,26 @@ pub(crate) struct DocMetadata {
 ///
 /// Parses the OLE/CFB compound document, reads the FIB (File Information Block),
 /// and extracts text from the piece table.
+#[cfg(test)]
 pub(crate) fn extract_doc_text(content: &[u8]) -> Result<DocExtractionResult> {
+    extract_doc_with_images(content, None).map(|result| result.text)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_doc_with_images(
+    content: &[u8],
+    image_limits: Option<&crate::extractors::security::SecurityLimits>,
+) -> Result<images::DocWithImages> {
+    extract_doc_with_limits(content, image_limits, image_limits.unwrap_or(&Default::default()), true)
+}
+
+pub(crate) fn extract_doc_with_limits(
+    content: &[u8],
+    image_limits: Option<&crate::extractors::security::SecurityLimits>,
+    limits: &crate::extractors::security::SecurityLimits,
+    include_hidden_text: bool,
+) -> Result<images::DocWithImages> {
+    let mut budget = crate::extractors::security::SecurityBudget::from_limits(limits);
     let cursor = Cursor::new(content);
     let mut comp = cfb::CompoundFile::open(cursor)
         .map_err(|e| XbergError::parsing(format!("Failed to open DOC as OLE container: {e}")))?;
@@ -99,44 +194,113 @@ pub(crate) fn extract_doc_text(content: &[u8]) -> Result<DocExtractionResult> {
     let metadata = extract_doc_metadata(&mut comp);
 
     let word_doc = read_stream(&mut comp, "/WordDocument")?;
-    if word_doc.len() < 12 {
-        return Err(XbergError::parsing("WordDocument stream too short"));
+    let (legacy, flags_a) = read_doc_header(&word_doc)?;
+    if legacy {
+        return extract_legacy_doc(&word_doc, flags_a, metadata, image_limits.is_some());
     }
-
-    let w_ident = u16::from_le_bytes([word_doc[0], word_doc[1]]);
-    if w_ident != 0xA5EC {
-        return Err(XbergError::parsing(format!(
-            "Invalid DOC magic number: 0x{w_ident:04X}, expected 0xA5EC"
-        )));
-    }
-
-    let n_fib = u16::from_le_bytes([word_doc[2], word_doc[3]]);
-
-    let flags_a = u16::from_le_bytes([word_doc[0x0A], word_doc[0x0B]]);
-    let use_1table = (flags_a & 0x0200) != 0;
-
-    let table_stream_name = if use_1table { "/1Table" } else { "/0Table" };
+    let table_stream_name = if flags_a & 0x0200 != 0 { "/1Table" } else { "/0Table" };
 
     let table_stream = read_stream(&mut comp, table_stream_name)?;
 
     let mut processing_warnings = Vec::new();
 
-    if n_fib >= 101 {
-        extract_text_word97(&word_doc, &table_stream, &mut processing_warnings).map(|main| DocExtractionResult {
+    let main = extract_text_word97(
+        &word_doc,
+        &table_stream,
+        &mut processing_warnings,
+        image_limits,
+        include_hidden_text,
+        &mut budget,
+    )?;
+    let pictures = extract_main_pictures(
+        &mut comp,
+        &word_doc,
+        &table_stream,
+        &main,
+        image_limits,
+        &mut processing_warnings,
+    )?;
+    Ok(images::DocWithImages {
+        text: DocExtractionResult {
             content: main.content,
             metadata,
             processing_warnings,
             paragraphs: main.paragraphs,
-        })
+            subdocuments: main.subdocuments,
+        },
+        pictures,
+    })
+}
+
+fn read_doc_header(word_doc: &[u8]) -> Result<(bool, u16)> {
+    if word_doc.len() < 12 {
+        return Err(XbergError::parsing("WordDocument stream too short"));
+    }
+
+    let w_ident = u16::from_le_bytes([word_doc[0], word_doc[1]]);
+    if !matches!(w_ident, 0xA5DC | 0xA5EC) {
+        return Err(XbergError::parsing(format!(
+            "Invalid DOC magic number: 0x{w_ident:04X}, expected 0xA5DC or 0xA5EC"
+        )));
+    }
+
+    let n_fib = u16::from_le_bytes([word_doc[2], word_doc[3]]);
+    let flags_a = u16::from_le_bytes([word_doc[0x0A], word_doc[0x0B]]);
+    Ok((w_ident == 0xA5DC || (0x0065..=0x0068).contains(&n_fib), flags_a))
+}
+
+fn extract_main_pictures(
+    comp: &mut cfb::CompoundFile<Cursor<&[u8]>>,
+    word_doc: &[u8],
+    table_stream: &[u8],
+    main: &MainText,
+    image_limits: Option<&crate::extractors::security::SecurityLimits>,
+    processing_warnings: &mut Vec<ProcessingWarning>,
+) -> Result<Vec<DocPicture>> {
+    let pictures = if let Some(limits) = image_limits {
+        if main.unsupported_pictures {
+            images::warn(
+                processing_warnings,
+                "Embedded pictures in DOC subdocuments are not extracted",
+            );
+        }
+        images::extract_pictures(
+            comp,
+            word_doc,
+            table_stream,
+            &main.picture_positions,
+            limits,
+            processing_warnings,
+        )?
     } else {
-        extract_text_word6(&word_doc).map(|text| DocExtractionResult {
+        Vec::new()
+    };
+    Ok(pictures)
+}
+
+fn extract_legacy_doc(
+    word_doc: &[u8],
+    flags_a: u16,
+    metadata: DocMetadata,
+    images_requested: bool,
+) -> Result<images::DocWithImages> {
+    if flags_a & 0x0004 != 0 {
+        return Err(XbergError::parsing(
+            "Fast-saved Word 6/95 documents are not supported; save the document without fast-save history and retry",
+        ));
+    }
+    let mut processing_warnings = Vec::new();
+    images::warn_unsupported_fallback(images_requested, &mut processing_warnings, "Word 6/95 documents");
+    extract_text_word6(word_doc).map(|text| images::DocWithImages {
+        text: DocExtractionResult {
             content: text,
             metadata,
             processing_warnings,
-            // Word 6/95 has no FKP paragraph properties this reader understands.
             paragraphs: Vec::new(),
-        })
-    }
+            subdocuments: Vec::new(),
+        },
+        pictures: Vec::new(),
+    })
 }
 
 /// Index of `ccpText` (main document CP count) in the FIB's `FibRgLw97`
@@ -151,6 +315,14 @@ const FIB_LW_IDX_CCP_TEXT: usize = 3;
 /// document and the piece table was never walked -- the whole `Clx` path was
 /// unreachable at runtime and only the contiguous fallback ever ran. ~keep
 const FIB_FC_LCB_IDX_CLX: usize = 33;
+/// Index of the `fcPlcffndTxt`/`lcbPlcffndTxt` pair: where each footnote starts
+/// in the footnote subdocument.
+const FIB_FC_LCB_IDX_PLCFFND_TXT: usize = 3;
+/// Index of the `fcPlcfandTxt`/`lcbPlcfandTxt` pair: where each comment starts.
+const FIB_FC_LCB_IDX_PLCFAND_TXT: usize = 5;
+/// Index of the `fcPlcfHdd`/`lcbPlcfHdd` pair: where each header and footer
+/// story starts in the header subdocument.
+const FIB_FC_LCB_IDX_PLCF_HDD: usize = 11;
 /// Index of `ccpFtn` (footnote subdocument CP count) in the FIB's `FibRgLw97`
 /// long-word array.
 const FIB_LW_IDX_CCP_FTN: usize = 4;
@@ -295,470 +467,235 @@ impl SubdocRanges {
 struct SubdocumentText {
     main: String,
     /// Byte offset one past each character in `main`, same length as its char
-    /// count. Only the main document needs it: #1550 binds paragraph
-    /// properties for body text, and subdocument paragraphs carry no list
-    /// numbering a reader would see. ~keep
+    /// count. Character properties are addressed by physical source FC. ~keep
     main_fc_ends: Vec<u32>,
+    main_scripts: Vec<chpx::Script>,
+    /// CP of each character in `main`, same length as `main_fc_ends`.
+    /// Floating pictures are anchored by CP (`PlcSpaMom`). ~keep
+    main_cps: Vec<u32>,
     footnote: String,
+    footnote_scripts: Vec<chpx::Script>,
+    footnote_cps: Vec<u32>,
     header: String,
+    header_scripts: Vec<chpx::Script>,
+    header_cps: Vec<u32>,
     annotation: String,
+    annotation_scripts: Vec<chpx::Script>,
+    annotation_cps: Vec<u32>,
     textbox: String,
+    textbox_scripts: Vec<chpx::Script>,
 }
 
-/// Extract text from Word 97/2000/XP/2003 files using the piece table.
-fn extract_text_word97(
-    word_doc: &[u8],
-    table_stream: &[u8],
-    warnings: &mut Vec<ProcessingWarning>,
-) -> Result<MainText> {
-    let fib_base_size = 32;
-    let csw_offset = fib_base_size;
-
-    if word_doc.len() < csw_offset + 2 {
-        return Err(XbergError::parsing("FIB too short for csw"));
-    }
-
-    let csw = u16::from_le_bytes([word_doc[csw_offset], word_doc[csw_offset + 1]]) as usize;
-    let rg_w_offset = csw_offset + 2;
-    let cslw_offset = rg_w_offset + csw * 2;
-
-    if word_doc.len() < cslw_offset + 2 {
-        return Err(XbergError::parsing("FIB too short for cslw"));
-    }
-
-    let cslw = u16::from_le_bytes([word_doc[cslw_offset], word_doc[cslw_offset + 1]]) as usize;
-    let rg_lw_offset = cslw_offset + 2;
-
-    let ccp_text_offset = rg_lw_offset + FIB_LW_IDX_CCP_TEXT * 4;
-    if word_doc.len() < ccp_text_offset + 4 {
-        return Err(XbergError::parsing("FIB too short for ccpText"));
-    }
-
-    let ccp_text = u32::from_le_bytes([
-        word_doc[ccp_text_offset],
-        word_doc[ccp_text_offset + 1],
-        word_doc[ccp_text_offset + 2],
-        word_doc[ccp_text_offset + 3],
-    ]) as usize;
-
-    let subdoc_ranges = SubdocRanges::from_fib(word_doc, rg_lw_offset, ccp_text);
-    let mut total_cp = subdoc_ranges.total_cp();
-    if total_cp > 0 {
-        total_cp += 1;
-    }
-
-    let cbrgfclcb_offset = rg_lw_offset + cslw * 4;
-    if word_doc.len() < cbrgfclcb_offset + 2 {
-        return Err(XbergError::parsing("FIB too short for cbRgFcLcb"));
-    }
-
-    let _ = u16::from_le_bytes([word_doc[cbrgfclcb_offset], word_doc[cbrgfclcb_offset + 1]]) as usize;
-    let rg_fc_lcb_offset = cbrgfclcb_offset + 2;
-
-    let fc_clx_offset = rg_fc_lcb_offset + FIB_FC_LCB_IDX_CLX * 8;
-    let lcb_clx_offset = fc_clx_offset + 4;
-
-    if word_doc.len() < lcb_clx_offset + 4 {
-        return Err(XbergError::parsing("FIB too short for fcClx/lcbClx"));
-    }
-
-    let fc_clx = u32::from_le_bytes([
-        word_doc[fc_clx_offset],
-        word_doc[fc_clx_offset + 1],
-        word_doc[fc_clx_offset + 2],
-        word_doc[fc_clx_offset + 3],
-    ]) as usize;
-    let lcb_clx = u32::from_le_bytes([
-        word_doc[lcb_clx_offset],
-        word_doc[lcb_clx_offset + 1],
-        word_doc[lcb_clx_offset + 2],
-        word_doc[lcb_clx_offset + 3],
-    ]) as usize;
-
-    if fc_clx == 0 || lcb_clx == 0 {
-        return extract_text_contiguous(word_doc, ccp_text).map(MainText::text_only);
-    }
-
-    if table_stream.len() < fc_clx + lcb_clx {
-        return Err(XbergError::parsing("CLX extends beyond table stream"));
-    }
-
-    let clx = &table_stream[fc_clx..fc_clx + lcb_clx];
-
-    let mut pos = 0;
-    while pos < clx.len() {
-        let clxt = clx[pos];
-        if clxt == 0x02 {
-            pos += 1;
-            if pos + 4 > clx.len() {
-                return Err(XbergError::parsing("Pcdt truncated at lcb"));
-            }
-            let _ = u32::from_le_bytes([clx[pos], clx[pos + 1], clx[pos + 2], clx[pos + 3]]) as usize;
-            pos += 4;
-
-            let plc_pcd = &clx[pos..];
-            let list_tables = papx::ListTables::build(word_doc, table_stream, rg_fc_lcb_offset);
-            return extract_text_from_piece_table(word_doc, plc_pcd, &subdoc_ranges, total_cp, warnings, &list_tables);
-        } else if clxt == 0x01 {
-            pos += 1;
-            if pos + 2 > clx.len() {
-                break;
-            }
-            let cb_grpprl = u16::from_le_bytes([clx[pos], clx[pos + 1]]) as usize;
-            pos += 2 + cb_grpprl;
-        } else {
-            break;
-        }
-    }
-
-    extract_text_fallback(word_doc, ccp_text).map(MainText::text_only)
-}
-
-/// Record that a piece's declared byte range runs past the end of the
-/// WordDocument stream (#92). The piece table on a malformed or truncated
-/// `.doc` can declare an FC/length pair that overruns the stream; previously
-/// this was silently clamped (compressed pieces) or dropped entirely
-/// (uncompressed pieces), producing a document that looked complete but was
-/// truncated.
-fn push_piece_overrun_warning(
-    warnings: &mut Vec<ProcessingWarning>,
-    piece_index: usize,
-    declared_end: usize,
-    stream_len: usize,
-) {
-    let message = format!(
-        "Piece {piece_index} in the .doc piece table declares a byte range ending at \
-         byte {declared_end}, past the end of the WordDocument stream ({stream_len} bytes); \
-         the piece's text beyond the stream end was dropped"
-    );
-    crate::core::diagnostics::push_warning(warnings, DOC_WARNING_SOURCE, message);
-}
-
-/// Decode up to `char_count` characters for one piece-table piece, mirroring
-/// the compressed (CP1252, 1 byte/char) vs. uncompressed (UTF-16LE, 2
-/// bytes/char) layouts used by the legacy `.doc` piece table, plus the
-/// CJK-heuristic fallback for uncompressed pieces that decode as mostly CJK
-/// ideographs (a strong signal the piece is actually CP1252, not UTF-16).
-///
-/// Returns fewer than `char_count` characters -- and records a warning via
-/// [`push_piece_overrun_warning`] -- when the piece's declared FC/length
-/// A decoded piece: its characters, plus for each character the byte offset
-/// (`FC`) in the WordDocument stream it was read from.
-///
-/// The two vectors are always the same length. Paragraph properties are
-/// FC-addressed while text is CP-addressed, so #1550 needs this pairing to
-/// bind a paragraph to its `PAPX`; the uncompressed path can drop a code unit
-/// that is not a scalar value, which is why the offsets are recorded during
-/// decoding rather than recomputed from an index afterwards.
-///
-/// `fc_ends` holds the offset one *past* each character, because that is what
-/// an FKP's `rgfc` entry stores for a paragraph. Recording the end during
-/// decoding avoids re-deriving it as `fc + 1`, which is only correct for
-/// compressed pieces -- an uncompressed character is two bytes wide. ~keep
-#[derive(Default)]
-struct DecodedPiece {
-    chars: Vec<char>,
-    fc_ends: Vec<u32>,
-}
-
-impl DecodedPiece {
-    fn len(&self) -> usize {
-        self.chars.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.chars.is_empty()
-    }
-}
-
-/// Decode one piece's characters, recording each character's `FC`.
-fn decode_piece_chars(
-    word_doc: &[u8],
-    fc_raw: u32,
-    char_count: usize,
-    piece_index: usize,
-    warnings: &mut Vec<ProcessingWarning>,
-) -> DecodedPiece {
-    let is_compressed = (fc_raw & 0x4000_0000) != 0;
-    let fc = (fc_raw & 0x3FFF_FFFF) as usize;
-    // Compressed (CP1252) pieces address `word_doc` at half the raw FC value;
-    // uncompressed (UTF-16LE) pieces address it directly. ~keep
-    let byte_offset = if is_compressed { fc / 2 } else { fc };
-
-    let decode_cp1252 = |start: usize, end: usize| -> DecodedPiece {
-        if start >= end {
-            return DecodedPiece::default();
-        }
-        DecodedPiece {
-            chars: word_doc[start..end].iter().map(|&b| cp1252_to_char(b)).collect(),
-            fc_ends: (start..end).map(|fc| (fc + 1) as u32).collect(),
-        }
-    };
-
-    if is_compressed {
-        let end = byte_offset + char_count;
-        let available_end = if end > word_doc.len() {
-            push_piece_overrun_warning(warnings, piece_index, end, word_doc.len());
-            word_doc.len()
-        } else {
-            end
-        };
-        decode_cp1252(byte_offset, available_end)
-    } else {
-        let end = byte_offset + char_count * 2;
-        let available_end = if end > word_doc.len() {
-            push_piece_overrun_warning(warnings, piece_index, end, word_doc.len());
-            byte_offset + ((word_doc.len().saturating_sub(byte_offset)) / 2) * 2
-        } else {
-            end
-        };
-        let piece: DecodedPiece = if byte_offset >= available_end {
-            DecodedPiece::default()
-        } else {
-            let mut chars = Vec::new();
-            let mut fc_ends = Vec::new();
-            for (i, unit) in word_doc[byte_offset..available_end].chunks_exact(2).enumerate() {
-                if let Some(c) = char::from_u32(u16::from_le_bytes([unit[0], unit[1]]) as u32) {
-                    chars.push(c);
-                    fc_ends.push((byte_offset + i * 2 + 2) as u32);
-                }
-            }
-            DecodedPiece { chars, fc_ends }
-        };
-
-        let suspicious = piece
-            .chars
-            .iter()
-            .filter(|c| (0x4E00..=0x9FFF).contains(&(**c as u32)))
-            .count();
-        if piece.len() > 4 && suspicious > piece.len() / 4 {
-            let cp1252_end = (byte_offset + char_count).min(word_doc.len());
-            return decode_cp1252(byte_offset, cp1252_end);
-        }
-        piece
-    }
-}
-
-/// Append the overlap between `[cp_start, cp_start + chars.len())` and `range`
-/// to `out`, translating the overlap into an index range on `chars`.
-fn append_range_overlap(
-    piece: &DecodedPiece,
-    cp_start: usize,
-    range: SubdocRange,
-    out: &mut String,
-    out_fcs: Option<&mut Vec<u32>>,
-) {
-    if range.len() == 0 {
-        return;
-    }
-    let piece_end = cp_start + piece.len();
-    let overlap_start = cp_start.max(range.start);
-    let overlap_end = piece_end.min(range.end);
-    if overlap_start < overlap_end {
-        let from = overlap_start - cp_start;
-        let to = overlap_end - cp_start;
-        out.extend(&piece.chars[from..to]);
-        if let Some(out_fcs) = out_fcs {
-            out_fcs.extend_from_slice(&piece.fc_ends[from..to]);
-        }
-    }
-}
-
-/// Extract text from the piece table (PlcPcd), bucketing each piece's
-/// characters into the subdocument range they fall in (#77: previously any
-/// piece whose CP range started at or after `ccpText` -- i.e. every
-/// footnote, header/footer, comment and text-box piece -- was silently
-/// skipped).
-fn extract_text_from_piece_table(
-    word_doc: &[u8],
-    plc_pcd: &[u8],
-    ranges: &SubdocRanges,
-    total_cp: usize,
-    warnings: &mut Vec<ProcessingWarning>,
-    list_tables: &papx::ListTables,
-) -> Result<MainText> {
-    let plc_size = plc_pcd.len();
-    if plc_size < 16 {
-        return Err(XbergError::parsing("PlcPcd too small"));
-    }
-
-    let n = (plc_size - 4) / 12;
-    if n == 0 {
-        return Ok(MainText::text_only(String::new()));
-    }
-
-    let mut text = SubdocumentText::default();
-
-    for i in 0..n {
-        let cp_start_off = i * 4;
-        let cp_end_off = (i + 1) * 4;
-        let pcd_off = (n + 1) * 4 + i * 8;
-
-        if cp_end_off + 4 > plc_size || pcd_off + 8 > plc_size {
-            crate::core::diagnostics::push_warning(
-                warnings,
-                DOC_WARNING_SOURCE,
-                format!(
-                    "Piece table truncated after {i} of {n} declared pieces; remaining document text was not extracted"
-                ),
-            );
-            break;
-        }
-
-        let cp_start = u32::from_le_bytes([
-            plc_pcd[cp_start_off],
-            plc_pcd[cp_start_off + 1],
-            plc_pcd[cp_start_off + 2],
-            plc_pcd[cp_start_off + 3],
-        ]) as usize;
-
-        let cp_end = u32::from_le_bytes([
-            plc_pcd[cp_end_off],
-            plc_pcd[cp_end_off + 1],
-            plc_pcd[cp_end_off + 2],
-            plc_pcd[cp_end_off + 3],
-        ]) as usize;
-
-        if cp_start >= total_cp {
-            break;
-        }
-
-        let fc_raw = u32::from_le_bytes([
-            plc_pcd[pcd_off + 2],
-            plc_pcd[pcd_off + 3],
-            plc_pcd[pcd_off + 4],
-            plc_pcd[pcd_off + 5],
-        ]);
-
-        let mut char_count = cp_end.saturating_sub(cp_start);
-        if cp_start + char_count > total_cp {
-            char_count = total_cp.saturating_sub(cp_start);
-        }
-        if char_count == 0 {
-            continue;
-        }
-
-        let piece = decode_piece_chars(word_doc, fc_raw, char_count, i, warnings);
-        if piece.is_empty() {
-            continue;
-        }
-
-        append_range_overlap(
-            &piece,
-            cp_start,
-            ranges.main,
-            &mut text.main,
-            Some(&mut text.main_fc_ends),
-        );
-        append_range_overlap(&piece, cp_start, ranges.footnote, &mut text.footnote, None);
-        append_range_overlap(&piece, cp_start, ranges.header, &mut text.header, None);
-        append_range_overlap(&piece, cp_start, ranges.annotation, &mut text.annotation, None);
-        append_range_overlap(&piece, cp_start, ranges.textbox, &mut text.textbox, None);
-    }
-
-    if ranges.has_unextracted_subdocument() {
-        crate::core::diagnostics::push_warning(
-            warnings,
-            DOC_WARNING_SOURCE,
-            "Document contains endnote and/or header-text-box content that is not extracted",
-        );
-    }
-
-    let mut content = normalize_doc_text(&text.main);
-    for (label, section) in [
-        ("Footnotes", &text.footnote),
-        ("Headers and Footers", &text.header),
-        ("Comments", &text.annotation),
-        ("Text Boxes", &text.textbox),
-    ] {
-        let normalized_section = normalize_doc_text(section);
-        if !normalized_section.is_empty() {
-            if !content.is_empty() {
-                content.push_str("\n\n");
-            }
-            content.push_str(label);
-            content.push_str("\n\n");
-            content.push_str(&normalized_section);
-        }
-    }
-
-    Ok(MainText {
-        paragraphs: split_main_paragraphs(&text.main, &text.main_fc_ends, list_tables),
-        content,
-    })
-}
+mod piece_table;
+use piece_table::extract_text_word97;
 
 /// Word's paragraph mark. Splitting the raw main text on it gives the
 /// document's own paragraph granularity, which is finer than the blank-line
 /// chunking `content` consumers use. ~keep
 const PARAGRAPH_MARK: char = '\r';
 
+/// Word's cell mark, which ends a cell's last paragraph and a table row.
+const CELL_MARK: char = '\x07';
+
+#[derive(Default)]
+struct ParagraphBuffer {
+    raw: String,
+    scripts: Vec<chpx::Script>,
+}
+
+struct ParagraphContext<'a> {
+    lists: &'a papx::ListTables,
+    picture_limits: Option<&'a crate::extractors::security::SecurityLimits>,
+    scripts: &'a [chpx::Script],
+}
+
+#[derive(Default)]
+struct ParagraphOutput {
+    paragraphs: Vec<DocParagraph>,
+    pictures: Vec<images::PicturePosition>,
+    pending_pictures: Vec<(images::PictureReference, usize)>,
+    buffer: ParagraphBuffer,
+    picture_count: usize,
+    /// The main story's list counters, advanced by the paragraphs as the walk
+    /// meets them in document order. ~keep
+    numbering: list_numbers::NumberingState,
+}
+
+/// What the paragraph mark resolves to: the paragraph's list membership (the
+/// counter having advanced with it), whether the paragraph is list-bound at
+/// all, and its style's heading level.
+struct ResolvedMark {
+    list: Option<DocListMembership>,
+    /// The paragraph carries a list binding (`sprmPIlfo`) whether or not the
+    /// list tables resolve it to a sequence: a picture's supported location
+    /// keys on the binding (#1550), the numbering on the resolution.
+    list_bound: bool,
+    heading_level: Option<u8>,
+}
+
+impl ParagraphOutput {
+    fn finish(
+        &mut self,
+        mark_fc_end: Option<u32>,
+        table: Option<DocTableMark>,
+        lists: &papx::ListTables,
+        budget: &mut crate::extractors::security::SecurityBudget,
+    ) -> Result<()> {
+        let index = self.paragraphs.len();
+        // The mark's properties are resolved *before* the empty-text drop in
+        // `push_paragraph`: an empty numbered paragraph still advances its
+        // list's counter, so dropping the paragraph must not drop its number
+        // ([MS-DOC] numbers every paragraph of the sequence, however it is
+        // rendered). ~keep
+        let mark = mark_fc_end.map(|fc_end| ResolvedMark {
+            list: lists.membership_for_paragraph_end(fc_end, &mut self.numbering),
+            list_bound: lists.is_list_bound_paragraph_end(fc_end),
+            heading_level: lists.heading_level_for_paragraph_end(fc_end),
+        });
+        let supported = push_paragraph(&mut self.paragraphs, &self.buffer, mark, table, budget)?;
+        images::place_pictures(
+            &mut self.pictures,
+            &mut self.pending_pictures,
+            &self.buffer.raw,
+            index,
+            self.paragraphs.get(index),
+            supported,
+        );
+        self.buffer.raw.clear();
+        self.buffer.scripts.clear();
+        Ok(())
+    }
+
+    fn consume(
+        &mut self,
+        value: char,
+        is_markup: bool,
+        position: (Option<u32>, Option<u32>, chpx::Script),
+        context: &ParagraphContext<'_>,
+        budget: &mut crate::extractors::security::SecurityBudget,
+    ) -> Result<bool> {
+        let (fc_end, cp, script) = position;
+        if value == PARAGRAPH_MARK || value == CELL_MARK {
+            let table = fc_end.and_then(|fc| context.lists.table_for_paragraph_end(fc));
+            if value == PARAGRAPH_MARK || table.is_some() {
+                // Nested cell and row ends are told apart by sprm, not mark character.
+                let table = table.map(|table| DocTableMark {
+                    cell_end: if table.depth > 1 {
+                        table.inner_cell_end && !table.row_end
+                    } else {
+                        value == CELL_MARK && !table.row_end
+                    },
+                    row_end: (table.depth > 1 || value == CELL_MARK) && table.row_end,
+                    depth: table.depth,
+                });
+                self.finish(fc_end, table, context.lists, budget)?;
+                return Ok(false);
+            }
+        }
+        if matches!(value, '\x01' | '\x08') && !is_markup {
+            images::record_position(
+                &mut self.pending_pictures,
+                images::PictureReference::new(value, fc_end, cp),
+                self.buffer.raw.len(),
+                context.picture_limits,
+                &mut self.picture_count,
+            )?;
+        }
+        if !is_markup {
+            self.buffer.raw.push(value);
+            self.buffer.scripts.push(script);
+        }
+        Ok(true)
+    }
+}
+
 /// Split the raw main text into paragraphs and attach each one's list binding.
 ///
 /// Operates on the *raw* text so that character positions still line up with
 /// `main_fcs`; each paragraph's text is normalized individually afterwards.
 /// `content` is still produced by normalizing the whole main text in one pass,
-/// so it stays byte-identical to what this module produced before #1550 --
-/// `normalize_doc_text` carries a field stack across the whole string, and a
-/// field that opens before a paragraph mark and closes after it would
-/// normalize differently piecewise. No document in the corpus does that, but
-/// deriving `content` from these paragraphs would make that an unstated
-/// assumption rather than a measured one. ~keep
-fn split_main_paragraphs(main: &str, main_fc_ends: &[u32], list_tables: &papx::ListTables) -> Vec<DocParagraph> {
-    let mut paragraphs = Vec::new();
-    let mut start = 0usize;
-
-    for (i, c) in main.chars().enumerate() {
-        if c != PARAGRAPH_MARK {
-            continue;
+/// so it stays byte-identical to what this module produced before #1550.
+///
+/// Fields are matched over the whole text too, before it is split: a field
+/// can open before a paragraph mark and close after it -- Word ends a
+/// hyperlink laid over a whole paragraph after that paragraph's mark, and a
+/// `TOC` result holds every entry's paragraph -- and on its own the paragraph
+/// holding the begin would see it unterminated and keep the instruction as
+/// text.
+///
+/// A cell mark ends a paragraph too when the paragraph is in a table, so each
+/// cell is its own paragraph instead of the row's cells running together. ~keep
+fn split_paragraphs_and_pictures(
+    main: &str,
+    main_fc_ends: &[u32],
+    main_cps: &[u32],
+    context: &ParagraphContext<'_>,
+    budget: &mut crate::extractors::security::SecurityBudget,
+) -> Result<(Vec<DocParagraph>, Vec<images::PicturePosition>)> {
+    let markup = field_markup_mask(main);
+    let mut output = ParagraphOutput::default();
+    let mut after_last_mark = false;
+    let mut char_count = 0usize;
+    let mut picture_budget = context
+        .picture_limits
+        .map(crate::extractors::security::SecurityBudget::from_limits);
+    for (i, (c, is_markup)) in main.chars().zip(markup).enumerate() {
+        char_count = i + 1;
+        budget
+            .step()
+            .map_err(|error| XbergError::validation(error.to_string()))?;
+        if let Some(budget) = picture_budget.as_mut() {
+            budget
+                .step()
+                .map_err(|error| XbergError::validation(error.to_string()))?;
         }
-        push_paragraph(
-            &mut paragraphs,
-            main,
-            start,
-            i,
-            main_fc_ends.get(i).copied(),
-            list_tables,
-        );
-        start = i + 1;
+        after_last_mark = output.consume(
+            c,
+            is_markup,
+            (
+                main_fc_ends.get(i).copied(),
+                main_cps.get(i).copied(),
+                context.scripts.get(i).copied().unwrap_or_default(),
+            ),
+            context,
+            budget,
+        )?;
     }
-
-    let char_count = main.chars().count();
-    if start < char_count {
-        // A final run with no paragraph mark still has properties keyed on the
-        // FC one past its last character.
+    if after_last_mark {
         let last_fc = main_fc_ends.get(char_count.saturating_sub(1)).copied();
-        push_paragraph(&mut paragraphs, main, start, char_count, last_fc, list_tables);
+        output.finish(last_fc, None, context.lists, budget)?;
     }
-
-    paragraphs
+    Ok((output.paragraphs, output.pictures))
 }
 
-/// Normalize one paragraph's raw text and record it when it survives.
+/// Normalize one paragraph's raw text, field markup already taken out, and
+/// record it when it survives. A table paragraph always does: an empty cell
+/// still holds its column, and a row's end mark is empty. The mark's
+/// resolved properties arrive with it (see [`ParagraphOutput::finish`]): the
+/// list membership is what distinguishes a numbered paragraph from prose.
 fn push_paragraph(
     out: &mut Vec<DocParagraph>,
-    main: &str,
-    start: usize,
-    end: usize,
-    mark_fc_end: Option<u32>,
-    list_tables: &papx::ListTables,
-) {
-    let raw: String = main.chars().skip(start).take(end.saturating_sub(start)).collect();
-    let content = normalize_doc_text(&raw);
-    if content.is_empty() {
-        return;
+    buffer: &ParagraphBuffer,
+    mark: Option<ResolvedMark>,
+    table: Option<DocTableMark>,
+    budget: &mut crate::extractors::security::SecurityBudget,
+) -> Result<bool> {
+    let (content, annotations) = chpx::normalize(&buffer.raw, &buffer.scripts, budget)?;
+    let (list, heading_level, list_bound) = mark.map_or((None, None, false), |mark| {
+        (mark.list, mark.heading_level, mark.list_bound)
+    });
+    let supported = table.is_none() && !list_bound;
+    if content.is_empty() && table.is_none() {
+        return Ok(supported);
     }
-    // Word keys a paragraph's PAPX on the FC one past its paragraph mark,
-    // which is exactly what `fc_ends` recorded for that character.
-    let list = mark_fc_end
-        .and_then(|fc_end| list_tables.membership_for_paragraph_end(fc_end))
-        .map(|(level, ordered)| DocListMembership { level, ordered });
-    let heading_level = mark_fc_end.and_then(|fc_end| list_tables.heading_level_for_paragraph_end(fc_end));
     out.push(DocParagraph {
         content,
+        annotations,
         list,
         heading_level,
+        table,
     });
+    Ok(supported)
 }
 
 /// Extract text from a "simple" DOC file where text is stored contiguously.
@@ -789,7 +726,9 @@ fn extract_text_contiguous(word_doc: &[u8], ccp_text: usize) -> Result<String> {
 
     let text = if is_unicode {
         let chars: Vec<u16> = text_data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(ccp_text)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
@@ -849,15 +788,20 @@ fn extract_text_word6(word_doc: &[u8]) -> Result<String> {
         return Err(XbergError::parsing("Word 6/95 file too short"));
     }
 
-    let ccp_text = u32::from_le_bytes([word_doc[0x4C], word_doc[0x4D], word_doc[0x4E], word_doc[0x4F]]) as usize;
+    let ccp_text = u32::from_le_bytes([word_doc[0x34], word_doc[0x35], word_doc[0x36], word_doc[0x37]]) as usize;
 
     let fc_min = u32::from_le_bytes([word_doc[0x18], word_doc[0x19], word_doc[0x1A], word_doc[0x1B]]) as usize;
 
-    if fc_min + ccp_text > word_doc.len() {
+    let Some(fc_mac) = fc_min.checked_add(ccp_text) else {
+        return Err(XbergError::parsing(
+            "Word 6/95 text range overflows the document stream",
+        ));
+    };
+    if fc_mac > word_doc.len() {
         return extract_text_fallback(word_doc, ccp_text);
     }
 
-    let text_bytes = &word_doc[fc_min..fc_min + ccp_text];
+    let text_bytes = &word_doc[fc_min..fc_mac];
     let mut result = String::with_capacity(ccp_text);
 
     for &b in text_bytes {
@@ -928,13 +872,20 @@ fn scan_field_begin_termination(text: &str) -> Vec<bool> {
 
 /// Normalize extracted DOC text: strip field instructions, convert special
 /// characters and clean up whitespace.
+fn normalize_doc_text(text: &str) -> String {
+    let stripped = strip_doc_field_instructions(text);
+    collapse_excess_newlines(&stripped).trim().to_string()
+}
+
+/// Mark, for each character of `text`, whether it is field markup rather than
+/// document text: a field marker, or part of a field instruction.
 ///
 /// Field handling (#1460): the text between [`FIELD_BEGIN`] and [`FIELD_SEPARATOR`]
 /// is the field instruction and is markup, not document text, so it is dropped;
 /// the result between [`FIELD_SEPARATOR`] and [`FIELD_END`] is kept. A terminated
 /// field with no separator has no result and therefore contributes nothing.
-fn normalize_doc_text(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
+fn field_markup_mask(text: &str) -> Vec<bool> {
+    let mut markup = Vec::with_capacity(text.len());
 
     let begin_terminated = scan_field_begin_termination(text);
     let mut begin_ordinal = 0usize;
@@ -956,7 +907,7 @@ fn normalize_doc_text(text: &str) -> String {
                     field_stack.push(true);
                     instruction_depth += 1;
                 }
-                continue;
+                markup.push(true);
             }
             FIELD_SEPARATOR => {
                 if let Some(in_instruction) = field_stack.last_mut()
@@ -965,7 +916,7 @@ fn normalize_doc_text(text: &str) -> String {
                     *in_instruction = false;
                     instruction_depth -= 1;
                 }
-                continue;
+                markup.push(true);
             }
             FIELD_END => {
                 if let Some(in_instruction) = field_stack.pop()
@@ -973,35 +924,50 @@ fn normalize_doc_text(text: &str) -> String {
                 {
                     instruction_depth -= 1;
                 }
-                continue;
+                markup.push(true);
             }
-            _ => {}
-        }
-
-        if instruction_depth > 0 {
-            continue;
-        }
-
-        match c {
-            '\r' => result.push('\n'),
-            '\x07' => result.push('\t'),
-            '\x0B' => result.push('\n'),
-            '\x0C' => result.push('\n'),
-            '\x01' | '\x08' => {}
-            '\x1E' => result.push(NON_BREAKING_HYPHEN),
-            // `0x1F` is the *optional* (soft) hyphen: invisible unless the line
-            // happens to break there, so discarding it is correct and must stay
-            // that way — emitting it would insert a hyphen the reader never saw.
-            c if c < '\x20' && c != '\n' && c != '\t' => {}
-            _ => result.push(c),
+            _ => markup.push(instruction_depth > 0),
         }
     }
 
+    markup
+}
+
+/// Strip field instructions and convert DOC's special control characters to their
+/// plain-text equivalents (see [`field_markup_mask`] for what a field leaves).
+fn strip_doc_field_instructions(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+
+    for (c, is_markup) in text.chars().zip(field_markup_mask(text)) {
+        if is_markup {
+            continue;
+        }
+
+        if let Some(character) = normalized_doc_character(c) {
+            result.push(character);
+        }
+    }
+
+    result
+}
+
+fn normalized_doc_character(character: char) -> Option<char> {
+    match character {
+        '\r' | '\x0B' | '\x0C' => Some('\n'),
+        '\x07' => Some('\t'),
+        '\x1E' => Some(NON_BREAKING_HYPHEN),
+        character if character < '\x20' && character != '\n' && character != '\t' => None,
+        character => Some(character),
+    }
+}
+
+/// Collapse three or more consecutive newlines down to two (a single blank line).
+fn collapse_excess_newlines(text: &str) -> String {
     let mut prev_newline = false;
     let mut prev_prev_newline = false;
-    let mut cleaned = String::with_capacity(result.len());
+    let mut cleaned = String::with_capacity(text.len());
 
-    for c in result.chars() {
+    for c in text.chars() {
         if c == '\n' {
             if prev_prev_newline && prev_newline {
                 continue;
@@ -1015,41 +981,7 @@ fn normalize_doc_text(text: &str) -> String {
         cleaned.push(c);
     }
 
-    cleaned.trim().to_string()
-}
-
-/// Convert CP1252 byte to Unicode char.
-fn cp1252_to_char(b: u8) -> char {
-    match b {
-        0x80 => '\u{20AC}',
-        0x82 => '\u{201A}',
-        0x83 => '\u{0192}',
-        0x84 => '\u{201E}',
-        0x85 => '\u{2026}',
-        0x86 => '\u{2020}',
-        0x87 => '\u{2021}',
-        0x88 => '\u{02C6}',
-        0x89 => '\u{2030}',
-        0x8A => '\u{0160}',
-        0x8B => '\u{2039}',
-        0x8C => '\u{0152}',
-        0x8E => '\u{017D}',
-        0x91 => '\u{2018}',
-        0x92 => '\u{2019}',
-        0x93 => '\u{201C}',
-        0x94 => '\u{201D}',
-        0x95 => '\u{2022}',
-        0x96 => '\u{2013}',
-        0x97 => '\u{2014}',
-        0x98 => '\u{02DC}',
-        0x99 => '\u{2122}',
-        0x9A => '\u{0161}',
-        0x9B => '\u{203A}',
-        0x9C => '\u{0153}',
-        0x9E => '\u{017E}',
-        0x9F => '\u{0178}',
-        b => b as char,
-    }
+    cleaned
 }
 
 /// Read a named stream from the CFB compound file.
@@ -1065,580 +997,8 @@ fn read_stream(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>, name: &str) -> Resul
     Ok(data)
 }
 
-/// Extract metadata from OLE summary information streams.
-fn extract_doc_metadata(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>) -> DocMetadata {
-    let mut meta = DocMetadata::default();
-
-    if let Ok(data) = read_stream(comp, "/\x05SummaryInformation") {
-        parse_summary_info(&data, &mut meta);
-    }
-
-    if let Ok(data) = read_stream(comp, "/\x05DocumentSummaryInformation") {
-        parse_doc_summary_info(&data, &mut meta);
-    }
-
-    meta
-}
-
-/// Parse OLE SummaryInformation property set.
-fn parse_summary_info(data: &[u8], meta: &mut DocMetadata) {
-    if data.len() < 28 {
-        return;
-    }
-
-    let offset = 24;
-    if data.len() < offset + 4 {
-        return;
-    }
-
-    let num_sets = u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]) as usize;
-    if num_sets == 0 {
-        return;
-    }
-
-    if data.len() < 48 {
-        return;
-    }
-    let set_offset = u32::from_le_bytes([data[44], data[45], data[46], data[47]]) as usize;
-
-    parse_property_set(data, set_offset, meta, false);
-}
-
-/// Parse OLE DocumentSummaryInformation property set.
-fn parse_doc_summary_info(data: &[u8], meta: &mut DocMetadata) {
-    if data.len() < 48 {
-        return;
-    }
-
-    let set_offset = u32::from_le_bytes([data[44], data[45], data[46], data[47]]) as usize;
-
-    parse_property_set(data, set_offset, meta, true);
-}
-
-/// Parse a single property set from OLE property data.
-fn parse_property_set(data: &[u8], set_offset: usize, meta: &mut DocMetadata, _is_doc_summary: bool) {
-    if set_offset + 8 > data.len() {
-        return;
-    }
-
-    let num_props = u32::from_le_bytes([
-        data[set_offset + 4],
-        data[set_offset + 5],
-        data[set_offset + 6],
-        data[set_offset + 7],
-    ]) as usize;
-
-    let props_start = set_offset + 8;
-
-    for i in 0..num_props {
-        let entry_offset = props_start + i * 8;
-        if entry_offset + 8 > data.len() {
-            break;
-        }
-
-        let prop_id = u32::from_le_bytes([
-            data[entry_offset],
-            data[entry_offset + 1],
-            data[entry_offset + 2],
-            data[entry_offset + 3],
-        ]);
-        let prop_offset = u32::from_le_bytes([
-            data[entry_offset + 4],
-            data[entry_offset + 5],
-            data[entry_offset + 6],
-            data[entry_offset + 7],
-        ]) as usize;
-
-        let abs_offset = set_offset + prop_offset;
-        if abs_offset + 8 > data.len() {
-            continue;
-        }
-
-        if let Some(value) = read_property_value(data, abs_offset) {
-            match prop_id {
-                2 => meta.title = Some(value),
-                3 => meta.subject = Some(value),
-                4 => meta.author = Some(value),
-                8 => meta.last_author = Some(value),
-                9 => meta.revision_number = Some(value),
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Read a property value from an OLE property entry.
-fn read_property_value(data: &[u8], offset: usize) -> Option<String> {
-    if offset + 8 > data.len() {
-        return None;
-    }
-
-    let vt_type = u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]);
-
-    match vt_type {
-        30 => {
-            let len =
-                u32::from_le_bytes([data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]]) as usize;
-            if len == 0 || offset + 8 + len > data.len() {
-                return None;
-            }
-            let bytes = &data[offset + 8..offset + 8 + len];
-            let trimmed = bytes.iter().take_while(|&&b| b != 0).copied().collect::<Vec<_>>();
-            Some(String::from_utf8_lossy(&trimmed).to_string())
-        }
-        31 => {
-            let len =
-                u32::from_le_bytes([data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]]) as usize;
-            if len == 0 || offset + 8 + len * 2 > data.len() {
-                return None;
-            }
-            let bytes = &data[offset + 8..offset + 8 + len * 2];
-            let chars: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .take_while(|&c| c != 0)
-                .collect();
-            Some(String::from_utf16_lossy(&chars))
-        }
-        _ => None,
-    }
-}
+mod metadata;
+use metadata::extract_doc_metadata;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cp1252_to_char_ascii() {
-        assert_eq!(cp1252_to_char(b'A'), 'A');
-        assert_eq!(cp1252_to_char(b' '), ' ');
-        assert_eq!(cp1252_to_char(b'\n'), '\n');
-    }
-
-    #[test]
-    fn test_cp1252_to_char_special() {
-        assert_eq!(cp1252_to_char(0x80), '\u{20AC}');
-        assert_eq!(cp1252_to_char(0x93), '\u{201C}');
-        assert_eq!(cp1252_to_char(0x94), '\u{201D}');
-        assert_eq!(cp1252_to_char(0x96), '\u{2013}');
-    }
-
-    #[test]
-    fn test_normalize_doc_text() {
-        assert_eq!(normalize_doc_text("Hello\rWorld"), "Hello\nWorld");
-        assert_eq!(normalize_doc_text("A\x07B"), "A\tB");
-        assert_eq!(normalize_doc_text("A\x0BB"), "A\nB");
-        assert_eq!(normalize_doc_text("A\n\n\n\nB"), "A\n\nB");
-    }
-
-    #[test]
-    fn test_normalize_doc_text_field_codes() {
-        // The instruction between BEGIN and SEPARATOR is markup; only the result survives.
-        assert_eq!(normalize_doc_text("A\x13FIELD\x14result\x15B"), "AresultB");
-    }
-
-    #[test]
-    fn should_drop_hyperlink_instruction_and_keep_result_text() {
-        let text = "See \x13 HYPERLINK \"http://example.com/spec\" \\o \"Spec\" \x14the specification\x15 for details.";
-        assert_eq!(
-            normalize_doc_text(text),
-            "See the specification for details.",
-            "HYPERLINK instruction must not appear in extracted text"
-        );
-    }
-
-    #[test]
-    fn should_strip_nested_pageref_fields_inside_a_toc_field() {
-        // A TOC field whose result contains PAGEREF fields, exactly as Word writes it.
-        let text = concat!(
-            "\x13 TOC \\o \"1-3\" \\h \\z \\u \x14",
-            "\x13 PAGEREF _Toc101 \\h \x141\x15\tIntroduction\n",
-            "\x13 PAGEREF _Toc102 \\h \x142\x15\tMethods\n",
-            "\x15",
-            "Body text."
-        );
-        assert_eq!(
-            normalize_doc_text(text),
-            "1\tIntroduction\n2\tMethods\nBody text.",
-            "nested PAGEREF/TOC instructions must be stripped without corrupting the result"
-        );
-    }
-
-    #[test]
-    fn should_keep_text_after_an_unterminated_field_begin() {
-        // BEGIN with no END at all: treated as inert so the document tail is never lost.
-        let text = "Intro.\n\x13PAGEREF _Toc1 \\h \x14";
-        assert_eq!(
-            normalize_doc_text(text),
-            "Intro.\nPAGEREF _Toc1 \\h",
-            "an unterminated field must degrade, not swallow the rest of the document"
-        );
-    }
-
-    #[test]
-    fn should_ignore_a_stray_field_end_without_a_begin() {
-        assert_eq!(normalize_doc_text("Before\x15After"), "BeforeAfter");
-        assert_eq!(
-            normalize_doc_text("\x15\x13 SEQ Figure \\* ARABIC \x147\x15\x15Tail"),
-            "7Tail",
-            "unbalanced END markers must not underflow the field stack"
-        );
-    }
-
-    #[test]
-    fn should_emit_nothing_for_a_terminated_field_without_a_separator() {
-        // BEGIN..END with no SEPARATOR: the field has no result, so there is
-        // nothing for a reader to see and nothing to emit.
-        assert_eq!(
-            normalize_doc_text("A\x13 SEQ Figure \\* MERGEFORMAT \x15B"),
-            "AB",
-            "a resultless field must contribute no text"
-        );
-    }
-
-    #[test]
-    fn should_keep_non_breaking_hyphen_as_a_visible_character() {
-        // 0x1E is a hyphen the reader SEES; dropping it welds the compound together.
-        assert_eq!(
-            normalize_doc_text("Section twenty\x1Eone of the sub\x1Esection"),
-            "Section twenty\u{2011}one of the sub\u{2011}section",
-            "the non-breaking hyphen is visible text and must not be discarded"
-        );
-    }
-
-    #[test]
-    fn should_keep_non_breaking_hyphen_but_drop_optional_hyphen() {
-        // The two are one byte apart and must stay on opposite sides of the line:
-        // 0x1E is always rendered, 0x1F only when the line breaks there.
-        assert_eq!(
-            normalize_doc_text("self\x1Econtained extra\x1Fordinary"),
-            "self\u{2011}contained extraordinary",
-            "0x1E must survive as U+2011 while 0x1F stays discarded"
-        );
-    }
-
-    #[test]
-    fn should_keep_non_breaking_hyphen_inside_a_field_result() {
-        // Field-code stripping runs before character mapping; a cross-reference
-        // result such as a clause number must keep its hyphen.
-        assert_eq!(
-            normalize_doc_text("See \x13 REF _Ref1 \\h \x14clause 3\x1E4\x15."),
-            "See clause 3\u{2011}4.",
-            "hyphen mapping must apply to text kept from a field result"
-        );
-    }
-
-    #[test]
-    fn test_extract_doc_real_file() {
-        let test_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test_documents/vendored/unstructured/doc/simple.doc");
-        if !test_file.exists() {
-            return;
-        }
-        let content = std::fs::read(&test_file).expect("Failed to read test DOC");
-        let result = extract_doc_text(&content).expect("Failed to extract DOC text");
-        assert!(!result.content.is_empty(), "DOC extraction should produce text");
-    }
-
-    #[test]
-    fn test_extract_doc_fake_file() {
-        let test_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test_documents/vendored/unstructured/doc/fake.doc");
-        if !test_file.exists() {
-            return;
-        }
-        let content = std::fs::read(&test_file).expect("Failed to read test DOC");
-        let result = extract_doc_text(&content).expect("Failed to extract DOC text");
-        assert!(!result.content.is_empty(), "DOC extraction should produce text");
-    }
-
-    #[test]
-    fn test_extract_doc_invalid_magic() {
-        let result = extract_doc_text(b"not a doc file");
-        assert!(result.is_err());
-    }
-
-    // --- Synthetic `.doc` byte-fixture helpers for issue #77 / #92 ---
-    //
-    // No vendored fixture under `test_documents/` has non-empty
-    // ccpFtn/ccpAtn or a deliberately-overrunning piece, so these build a
-    // minimal OLE compound file directly, matching the exact FIB layout this
-    // module reads (fib_base_size=32, csw=14, cslw=22; see
-    // `extract_text_word97`). ~keep
-
-    const TEST_CSW: usize = 14;
-    const TEST_CSLW: usize = 22;
-    const TEST_FIB_BASE: usize = 32;
-
-    fn write_u16(buf: &mut [u8], offset: usize, val: u16) {
-        buf[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
-    }
-
-    fn write_u32(buf: &mut [u8], offset: usize, val: u32) {
-        buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
-    }
-
-    /// `rg_lw_offset` for the layout built by `build_fib`.
-    fn test_rg_lw_offset() -> usize {
-        let csw_offset = TEST_FIB_BASE;
-        let rg_w_offset = csw_offset + 2;
-        let cslw_offset = rg_w_offset + TEST_CSW * 2;
-        cslw_offset + 2
-    }
-
-    /// `fc_clx_offset` for the layout built by `build_fib` (`lcb_clx_offset`
-    /// is always `fc_clx_offset + 4`).
-    fn test_fc_clx_offset() -> usize {
-        let rg_lw_offset = test_rg_lw_offset();
-        let cbrgfclcb_offset = rg_lw_offset + TEST_CSLW * 4;
-        let rg_fc_lcb_offset = cbrgfclcb_offset + 2;
-        rg_fc_lcb_offset + FIB_FC_LCB_IDX_CLX * 8
-    }
-
-    /// Build a `len`-byte WordDocument-stream FIB header with the given
-    /// `ccp*` fields set. `len` must be large enough to hold the header
-    /// (at least `test_fc_clx_offset() + 8`) plus any text placed after it.
-    fn build_fib(len: usize, ccp_text: u32, ccp_ftn: u32, ccp_atn: u32, ccp_txbx: u32) -> Vec<u8> {
-        let mut buf = vec![0u8; len];
-        write_u16(&mut buf, 0, 0xA5EC); // wIdent
-        write_u16(&mut buf, 2, 101); // nFib >= 101 selects the Word97+ path ~keep
-        write_u16(&mut buf, 0x0A, 0x0200); // fWhichTblStm: use 1Table
-        write_u16(&mut buf, TEST_FIB_BASE, TEST_CSW as u16);
-        let cslw_offset = TEST_FIB_BASE + 2 + TEST_CSW * 2;
-        write_u16(&mut buf, cslw_offset, TEST_CSLW as u16);
-        let rg_lw_offset = test_rg_lw_offset();
-        write_u32(&mut buf, rg_lw_offset + FIB_LW_IDX_CCP_TEXT * 4, ccp_text);
-        write_u32(&mut buf, rg_lw_offset + FIB_LW_IDX_CCP_FTN * 4, ccp_ftn);
-        write_u32(&mut buf, rg_lw_offset + FIB_LW_IDX_CCP_ATN * 4, ccp_atn);
-        write_u32(&mut buf, rg_lw_offset + FIB_LW_IDX_CCP_TXBX * 4, ccp_txbx);
-        buf
-    }
-
-    struct TestPiece {
-        cp_start: u32,
-        cp_end: u32,
-        fc_raw: u32,
-    }
-
-    /// Build a `PlcPcd` (piece table) from a run of contiguous pieces.
-    fn build_plc_pcd(pieces: &[TestPiece]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        for p in pieces {
-            buf.extend_from_slice(&p.cp_start.to_le_bytes());
-        }
-        buf.extend_from_slice(&pieces.last().expect("at least one piece").cp_end.to_le_bytes());
-        for p in pieces {
-            buf.extend_from_slice(&[0u8, 0u8]);
-            buf.extend_from_slice(&p.fc_raw.to_le_bytes());
-            buf.extend_from_slice(&[0u8, 0u8]);
-        }
-        buf
-    }
-
-    /// Wire a piece table's `fcClx`/`lcbClx` into `word_doc` and return the
-    /// matching `1Table`-stream bytes.
-    fn build_table_stream(word_doc: &mut [u8], plc_pcd: &[u8]) -> Vec<u8> {
-        const FC_CLX: u32 = 8;
-        let mut clx = vec![0x02u8]; // Pcdt marker
-        clx.extend_from_slice(&0u32.to_le_bytes()); // lcb (unused by the reader)
-        clx.extend_from_slice(plc_pcd);
-
-        let fc_clx_offset = test_fc_clx_offset();
-        write_u32(word_doc, fc_clx_offset, FC_CLX);
-        write_u32(word_doc, fc_clx_offset + 4, clx.len() as u32);
-
-        let mut table_stream = vec![0u8; FC_CLX as usize];
-        table_stream.extend_from_slice(&clx);
-        table_stream
-    }
-
-    /// A compressed (CP1252, 1 byte/char) FC pointing at `byte_offset` in the
-    /// WordDocument stream.
-    fn compressed_fc(byte_offset: u32) -> u32 {
-        0x4000_0000 | (byte_offset * 2)
-    }
-
-    /// Assemble a minimal `.doc` OLE container from prebuilt streams.
-    fn build_doc_ole(word_doc: &[u8], table_stream: &[u8]) -> Vec<u8> {
-        let cursor = Cursor::new(Vec::new());
-        let mut comp = cfb::CompoundFile::create(cursor).expect("create CFB container");
-        {
-            let mut stream = comp.create_stream("/WordDocument").expect("create WordDocument stream");
-            std::io::Write::write_all(&mut stream, word_doc).expect("write WordDocument stream");
-        }
-        {
-            let mut stream = comp.create_stream("/1Table").expect("create 1Table stream");
-            std::io::Write::write_all(&mut stream, table_stream).expect("write 1Table stream");
-        }
-        comp.into_inner().into_inner()
-    }
-
-    /// #77: footnotes, headers, comments and text boxes live in subdocument
-    /// CP ranges addressed by the FIB's `ccpFtn`/`ccpHdd`/`ccpAtn`/`ccpTxbx`
-    /// fields. Previously any piece whose CP range started at or after
-    /// `ccpText` was silently skipped, so this content never appeared.
-    #[test]
-    fn test_extract_doc_includes_footnote_and_comment_subdocuments() {
-        let main_text = b"Hello";
-        let footnote_text = b"Note one";
-        let comment_text = b"See me";
-
-        let ccp_text = main_text.len() as u32;
-        let ccp_ftn = footnote_text.len() as u32;
-        let ccp_atn = comment_text.len() as u32;
-
-        let word_doc_len = 2048;
-        let mut word_doc = build_fib(word_doc_len, ccp_text, ccp_ftn, ccp_atn, 0);
-
-        let main_offset = 900usize;
-        let footnote_offset = 950usize;
-        let comment_offset = 1000usize;
-        word_doc[main_offset..main_offset + main_text.len()].copy_from_slice(main_text);
-        word_doc[footnote_offset..footnote_offset + footnote_text.len()].copy_from_slice(footnote_text);
-        word_doc[comment_offset..comment_offset + comment_text.len()].copy_from_slice(comment_text);
-
-        let pieces = vec![
-            TestPiece {
-                cp_start: 0,
-                cp_end: ccp_text,
-                fc_raw: compressed_fc(main_offset as u32),
-            },
-            TestPiece {
-                cp_start: ccp_text,
-                cp_end: ccp_text + ccp_ftn,
-                fc_raw: compressed_fc(footnote_offset as u32),
-            },
-            TestPiece {
-                cp_start: ccp_text + ccp_ftn,
-                cp_end: ccp_text + ccp_ftn + ccp_atn,
-                fc_raw: compressed_fc(comment_offset as u32),
-            },
-        ];
-        let plc_pcd = build_plc_pcd(&pieces);
-        let table_stream = build_table_stream(&mut word_doc, &plc_pcd);
-        let doc_bytes = build_doc_ole(&word_doc, &table_stream);
-
-        let result = extract_doc_text(&doc_bytes).expect("DOC extraction should succeed");
-
-        assert_eq!(result.content, "Hello\n\nFootnotes\n\nNote one\n\nComments\n\nSee me");
-        assert!(
-            result.processing_warnings.is_empty(),
-            "a complete, well-formed document should not warn: {:?}",
-            result.processing_warnings
-        );
-    }
-
-    /// #92: a piece table entry that declares a byte range past the end of
-    /// the WordDocument stream must be reported, not silently clamped or
-    /// dropped.
-    #[test]
-    fn test_extract_doc_warns_when_piece_range_overruns_stream() {
-        let ccp_text = 10u32;
-        let word_doc_len = 700usize;
-        let mut word_doc = build_fib(word_doc_len, ccp_text, 0, 0, 0);
-
-        // Only 3 bytes are actually available at this offset; the piece
-        // claims 10 compressed (1 byte/char) characters.
-        let byte_offset = (word_doc_len - 3) as u32;
-        word_doc[word_doc_len - 3..word_doc_len].copy_from_slice(b"Hi!");
-
-        let pieces = vec![TestPiece {
-            cp_start: 0,
-            cp_end: ccp_text,
-            fc_raw: compressed_fc(byte_offset),
-        }];
-        let plc_pcd = build_plc_pcd(&pieces);
-        let table_stream = build_table_stream(&mut word_doc, &plc_pcd);
-        let doc_bytes = build_doc_ole(&word_doc, &table_stream);
-
-        let result = extract_doc_text(&doc_bytes).expect("DOC extraction should succeed despite the overrun");
-
-        assert_eq!(
-            result.content, "Hi!",
-            "should keep the bytes that ARE available, dropping only the overrun tail"
-        );
-        assert_eq!(result.processing_warnings.len(), 1);
-        assert_eq!(result.processing_warnings[0].source, "doc");
-        assert!(
-            result.processing_warnings[0]
-                .message
-                .contains("past the end of the WordDocument stream"),
-            "warning should name the overrun: {:?}",
-            result.processing_warnings[0].message
-        );
-    }
-
-    /// #1551: `fcClx` was read from `FibRgFcLcb97` pair 66 (`fcBkdFtnOldOld`,
-    /// an obsolete field Word writes as zero) instead of pair 33. `fc_clx == 0`
-    /// therefore held for every real document, the piece table was never walked,
-    /// and extraction silently fell back to reading `reserved5`/`reserved6` at
-    /// `0x18`/`0x1C` -- bytes [MS-DOC] says a reader must ignore.
-    ///
-    /// The pair index is written here as a literal rather than through
-    /// [`FIB_FC_LCB_IDX_CLX`], deliberately. Both the reader and `build_fib`'s
-    /// helper use that constant, so a test that positioned the `Clx` through the
-    /// helper would move with a regression and stay green -- which is exactly why
-    /// the original defect survived a suite that already covered the piece table.
-    /// Pinning 33 independently is what makes this guard able to fail. ~keep
-    #[test]
-    fn fc_clx_is_read_at_ms_doc_pair_33_not_the_obsolete_pair_66() {
-        const MS_DOC_SPEC_FC_CLX_PAIR: usize = 33;
-        const OBSOLETE_PAIR_THE_READER_USED_TO_USE: usize = 66;
-        const TEXT: &str = "lorem ipsum dolor sit amet";
-        /// Placed where the contiguous fallback looks, so the two paths cannot be
-        /// confused for one another: whichever string comes back names the path
-        /// that ran. ~keep
-        const FALLBACK_DECOY: &str = "FALLBACK DECOY TEXT NOT THE DOCUMENT BODY";
-        const TEXT_OFFSET: usize = 2048;
-        const DECOY_OFFSET: usize = 1536;
-
-        let mut word_doc = build_fib(TEXT_OFFSET + TEXT.len(), TEXT.len() as u32, 0, 0, 0);
-        word_doc[TEXT_OFFSET..TEXT_OFFSET + TEXT.len()].copy_from_slice(TEXT.as_bytes());
-        word_doc[DECOY_OFFSET..DECOY_OFFSET + FALLBACK_DECOY.len()].copy_from_slice(FALLBACK_DECOY.as_bytes());
-
-        // reserved5/reserved6 -- what the fallback reads as fcMin/fcMac.
-        write_u32(&mut word_doc, 0x18, DECOY_OFFSET as u32);
-        write_u32(&mut word_doc, 0x1C, (DECOY_OFFSET + FALLBACK_DECOY.len()) as u32);
-
-        let plc_pcd = build_plc_pcd(&[TestPiece {
-            cp_start: 0,
-            cp_end: TEXT.len() as u32,
-            fc_raw: compressed_fc(TEXT_OFFSET as u32),
-        }]);
-
-        const FC_CLX: u32 = 8;
-        let mut clx = vec![0x02u8];
-        clx.extend_from_slice(&0u32.to_le_bytes());
-        clx.extend_from_slice(&plc_pcd);
-
-        let rg_fc_lcb_offset = test_rg_lw_offset() + TEST_CSLW * 4 + 2;
-        let spec_pair = rg_fc_lcb_offset + MS_DOC_SPEC_FC_CLX_PAIR * 8;
-        write_u32(&mut word_doc, spec_pair, FC_CLX);
-        write_u32(&mut word_doc, spec_pair + 4, clx.len() as u32);
-
-        let obsolete_pair = rg_fc_lcb_offset + OBSOLETE_PAIR_THE_READER_USED_TO_USE * 8;
-        assert_eq!(
-            u32::from_le_bytes(word_doc[obsolete_pair..obsolete_pair + 4].try_into().expect("4 bytes")),
-            0,
-            "pair 66 must stay zero -- it is what every real document holds, and the defect \
-             was invisible precisely because reading it yields 0"
-        );
-
-        let mut table_stream = vec![0u8; FC_CLX as usize];
-        table_stream.extend_from_slice(&clx);
-
-        let doc_bytes = build_doc_ole(&word_doc, &table_stream);
-        let result = extract_doc_text(&doc_bytes).expect("DOC extraction should succeed");
-
-        assert_eq!(
-            result.content, TEXT,
-            "text must come from the piece table at pair 33; got {:?}",
-            result.content
-        );
-        assert!(
-            !result.content.contains("FALLBACK DECOY"),
-            "the contiguous fallback ran, so fcClx read as 0: {:?}",
-            result.content
-        );
-    }
-}
+pub(crate) mod tests;

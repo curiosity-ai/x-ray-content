@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "High-performance document intelligence library for Rust. Extract text, metadata, and structured data from PDFs, Office documents, images, and 107 formats and 371 programming languages via tree-sitter code intelligence with async/sync APIs."
+description = "High-performance document intelligence library for Rust. Extract text, metadata, and structured data from PDFs, Office documents, images, and 116 formats and 426 programming languages via tree-sitter code intelligence with async/sync APIs."
 license.workspace = true
 repository = "https://github.com/xberg-io/xberg"
 homepage = "https://xberg.io"
@@ -12,6 +12,80 @@ documentation = "https://docs.rs/xberg"
 keywords = ["document", "extraction", "pdf", "ocr", "parser"]
 categories = ["parser-implementations", "text-processing"]
 readme = "README.md"
+include = [
+  "/src/**",
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/LICENSE*",
+  "/README*",
+  "/build.rs",
+  "/stopwords/*.json",
+  "!/src/candle_ocr/glm_ocr_backend/tests.rs",
+  "!/src/core/config/llm/tests.rs",
+  "!/src/core/config/processing/tests.rs",
+  "!/src/core/image_encode/tests.rs",
+  "!/src/core/pipeline/initialization/registry_state.rs",
+  "!/src/core/pipeline/tests.rs",
+  "!/src/core/server_config/tests/**",
+  "!/src/engine/extract_impl/tests.rs",
+  "!/src/extraction/archive/tests/**",
+  "!/src/extraction/derive/test_support.rs",
+  "!/src/extraction/derive/tests.rs",
+  "!/src/extraction/derive/tests_extraction_result.rs",
+  "!/src/extraction/diagram/tests.rs",
+  "!/src/extraction/doc/tests.rs",
+  "!/src/extraction/docx/math/tests.rs",
+  "!/src/extraction/docx/styles/test_support.rs",
+  "!/src/extraction/docx/styles/tests.rs",
+  "!/src/extraction/docx/table/tests.rs",
+  "!/src/extraction/email/tests.rs",
+  "!/src/extraction/excel/tests.rs",
+  "!/src/extraction/html/structure/tests.rs",
+  "!/src/extraction/image/jp2_decode_tests.rs",
+  "!/src/extraction/image/tests.rs",
+  "!/src/extraction/image_decode/tests.rs",
+  "!/src/extraction/image_kind/tests.rs",
+  "!/src/extraction/mathml/tests.rs",
+  "!/src/extraction/ooxml_embedded/tests.rs",
+  "!/src/extraction/ppt/tests/**",
+  "!/src/extraction/pptx/tests.rs",
+  "!/src/extraction/pst/tests.rs",
+  "!/src/extractors/csv/tests.rs",
+  "!/src/extractors/epub/content/tests.rs",
+  "!/src/extractors/pdf/ocr/numeric_repair_tests.rs",
+  "!/src/extractors/pdf/ocr/plausibility_tests.rs",
+  "!/src/extractors/pdf/ocr/recognition_noise_tests.rs",
+  "!/src/extractors/pdf/ocr/tests.rs",
+  "!/src/extractors/pdf/ocr/tests/**",
+  "!/src/extractors/rtf/parser/text_extract_tests.rs",
+  "!/src/extractors/security/tests.rs",
+  "!/src/extractors/security_tests.rs",
+  "!/src/extractors/structured/tests.rs",
+  "!/src/extractors/wordperfect/tests.rs",
+  "!/src/language_detection/tests.rs",
+  "!/src/layout/models/tatr/tests.rs",
+  "!/src/paddle_ocr/tract_parity.rs",
+  "!/src/pdf/native/images/decode_skip_tests.rs",
+  "!/src/pdf/native/images/parallel_tests.rs",
+  "!/src/pdf/native/images/tests.rs",
+  "!/src/pdf/scan_detect/tests.rs",
+  "!/src/pdf/scan_detect_type3_tests.rs",
+  "!/src/pdf/structure/pipeline/list_marker_tests.rs",
+  "!/src/pdf/structure/pipeline/tests.rs",
+  "!/src/pdf/structure/pipeline/tests/**",
+  "!/src/plugins/ocr/tests.rs",
+  "!/src/rendering/common/tests.rs",
+  "!/src/rendering/doctags/tests.rs",
+  "!/src/rendering/pdf/tests.rs",
+  "!/src/types/document_structure/tests.rs",
+  "!/src/types/formats/tests.rs",
+  "!/src/types/internal/tests.rs",
+  "!/src/utils/test_support.rs",
+  "!/src/extraction/excel/tests/**",
+  "!/src/chunking/testdata/**",
+  "!/src/pdf/testdata/**",
+  "!/src/text/testdata/**",
+]
 
 [package.metadata.cargo-machete]
 # Only crates that are genuinely never named in Rust source belong here. Deps that are
@@ -26,9 +100,6 @@ ignored = [
     # Declared to pin `serde_json/preserve_order` semantics (#165); the format crate itself
     # is never imported.
     "serde_toon_format",
-    # tokenizers-model2vec is declared purely to activate a feature on model2vec-rs's tokenizers
-    # 0.21 instance (GH#1389); it is deliberately never imported, so machete cannot see a use.
-    "tokenizers-model2vec",
     # The three wasm32 getrandom majors are declared only to force-enable the wasm_js backend
     # across every getrandom in the graph (see the comment on the wasm32 dependency block);
     # none of them is ever imported.
@@ -47,7 +118,7 @@ default = ["tokio-runtime", "simd-utf8"]
 # `LayoutEngine::detect_batch_for_benchmark` hook (layout/engine.rs) that the
 # pdf_layout_microbatch bench requires. The actual pprof flamegraph capture lives
 # in tools/benchmark-harness, which owns its own `profiling`/`pprof` pair;
-# `task rust:build:profiling` turns both on in one workspace build.
+# `mise run rust:build:profiling` turns both on in one workspace build.
 profiling = []
 
 simd-utf8 = ["dep:simdutf8"]
@@ -58,7 +129,15 @@ tokio-runtime = ["dep:tokio"]
 # build profile already lists; it now forwards to `pdf-native` so none of them
 # need to change. `pdf-native` carries the native engine dependency set,
 # unchanged from before this split.
-pdf = ["pdf-native"]
+# `stopwords` backs the ligature-space language check in `pdf::structure::text_repair`.
+pdf = ["pdf-native", "dep:tracing-subscriber", "stopwords"]
+# Closed-region recovery on a PDF page's vector paths: joins line segments into
+# a planar graph, closes door-sized gaps and returns each face with its area and
+# contained text. Opt-in because it only makes sense with a drawing sheet and
+# because `geo` is the one added dependency. It builds on the PDF extractor's
+# config and native types, so it forwards the umbrella `pdf` feature: a bare
+# `--features plan-regions` must compile on its own. ~keep
+plan-regions = ["pdf", "dep:geo"]
 pdf-native = [
     "dep:xberg-native-pdf",
     "dep:lopdf",
@@ -81,27 +160,32 @@ pdf-pdfium = ["dep:pdfium-render", "tokio-runtime"]
 # `zip` and `quick-xml` are not optional extras here: an .xlsx *is* a zip, and the
 # parts calamine does not model — revision headers, cell comments — are read out of
 # it directly. Without them a bare `--features excel` build did not compile at all.
-excel = ["dep:calamine", "dep:roxmltree", "dep:zip", "dep:quick-xml", "tokio-runtime"]
-excel-wasm = ["dep:calamine", "dep:roxmltree", "dep:zip"]
+excel = ["dep:calamine", "dep:cfb", "dep:roxmltree", "dep:zip", "dep:quick-xml", "tokio-runtime"]
+excel-wasm = ["dep:calamine", "dep:cfb", "dep:roxmltree", "dep:zip", "dep:quick-xml"]
 office = [
     "dep:cfb",
+    "dep:flate2",
     "dep:roxmltree",
     "dep:zip",
     "dep:quick-xml",
     "dep:biblatex",
     "dep:biblib",
+    "dep:unicode-normalization",
     "dep:org",
     "dep:dbase",
     "dep:typst-syntax",
     "dep:mathemascii",
     "dep:html-escape",
+    "dep:codepage",
+    "dep:urlencoding",
+    "dep:unicode-width",
     "html",
     "notebook",
 ]
 # Jupyter notebook (.ipynb) extraction. Pure-Rust JSON parsing; needs the light
 # `html` dep for markdown/HTML cell output rendering. Split out of `office` so it
 # can be built standalone; `office` re-includes it for backward compatibility.
-notebook = ["html"]
+notebook = ["html", "dep:unicode-width"]
 hwp = ["dep:cfb", "dep:flate2"]
 hwpx = ["dep:unhwp", "dep:zip", "dep:quick-xml"]
 iwork = ["dep:zip", "dep:snap"]
@@ -110,8 +194,9 @@ email = [
     "dep:cfb",
     "dep:outlook-pst",
     "dep:tempfile",
-    "dep:chrono",
+    "dep:jiff",
     "dep:chardetng",
+    "dep:codepage",
     "html",
 ]
 html = ["dep:html-to-markdown-rs", "dep:v_htmlescape"]
@@ -120,7 +205,16 @@ archives = ["dep:zip", "dep:tar", "dep:sevenz-rust2", "dep:flate2"]
 sqlite = ["dep:rusqlite", "tokio-runtime"]
 mdx = []
 
-liter-llm = ["dep:liter-llm", "dep:minijinja", "dep:ureq", "dep:secrecy", "ocr-pipeline"]
+liter-llm = [
+    "dep:liter-llm",
+    "dep:lru",
+    "dep:minijinja",
+    "dep:ureq",
+    "dep:secrecy",
+    "dep:jsonschema",
+    "ocr-pipeline",
+    "tokio-runtime",
+]
 
 # ~keep Forward to liter-llm's `bedrock` feature (SigV4 request signing for
 # ~keep `bedrock/...` model routing — see BedrockProvider). Weak-optional (`?/`)
@@ -143,8 +237,15 @@ image-encode = ["dep:image"]
 # Lightweight marker feature: shared OCR pipeline infrastructure (quality scoring,
 # page rendering, multi-backend pipeline) usable without the Tesseract binary.
 # Implied by `liter-llm` so VLM-only OCR works without enabling the full `ocr` feature.
-# Also implied by `ocr` and `ocr-wasm` (see those feature definitions).
-ocr-pipeline = ["dep:image", "image-encode", "dep:fast_image_resize"]
+# Also implied by `ocr` and `ocr-wasm` (see those feature definitions). Implies
+# `language-detection`: the language/dictionary-plausibility OCR-routing signal
+# (`extractors::pdf::ocr::plausibility`, issue #1696) is gated the same as the rest of this
+# module (`ocr`/`ocr-pipeline`) and would otherwise be a silent hole under the VLM-only,
+# Tesseract-free pipeline that enables only `ocr-pipeline`. whatlang (behind
+# `language-detection`) depends only on `hashbrown`, so this is wasm/Android-safe -- both
+# `wasm-target` and `android-target` already carry `language-detection` independently via
+# `no-ort-target`. ~keep
+ocr-pipeline = ["dep:image", "image-encode", "dep:fast_image_resize", "dep:strsim", "language-detection"]
 
 tree-sitter = ["dep:tree-sitter-language-pack"]
 tree-sitter-wasm = ["tree-sitter"]
@@ -153,13 +254,16 @@ ocr = [
     "ocr-pipeline",
     "tokio-runtime",
     "dep:xberg-tesseract",
+    "dep:tempfile",
     "dep:image",
     "dep:tiff",
     "dep:fast_image_resize",
     "dep:nom-exif",
     "dep:hayro-jpeg2000",
     "dep:hayro-jbig2",
+    "dep:jpeg-decoder",
     "dep:ureq",
+    "dep:sha2",
     "html",
 ]
 # Embed the English `eng.traineddata` blob (tessdata_fast, ~4 MB) at compile time
@@ -182,20 +286,17 @@ ocr-wasm = [
     "dep:hayro-jpeg2000",
     "dep:hayro-jbig2",
 ]
-# HEIF / HEIC / AVIF / HEICS / AVCS decoding via vendored libheif bindings.
-# Native-only — libheif is a C library with no working WASM/Android story.
+# HEIF / HEIC / AVIF decoding and HEIF output via the pure-Rust `heifer` crate: no system library.
 # Pulls in `nom-exif` so HEIC EXIF blocks are readable even without the full `ocr` feature.
-# libheif is provisioned as a system library by the `install-system-deps` composite action (built
-# from source + cached on Linux/macOS, vcpkg on Windows). Any CI/publish job that builds `heic` must
-# run that action first. An embedded source build was tried (commit c16b101ffe) but libheif 1.23.0's
-# bundled dav1d plugin fails to compile against current libdav1d, and it stripped the libheif version
-# feature on Windows — see CHANGELOG and the `system-libheif-provisioning` note.
-heic = ["dep:xberg-libheif", "dep:image", "dep:nom-exif", "image-encode"]
+heic = ["dep:heifer", "dep:image", "dep:nom-exif", "image-encode"]
+# Same as `heic`. It opened libheif on the first HEIF decode (ADR-0019); heifer needs no library,
+# so it is kept only so existing feature lists still build. ~keep
+heic-dynamic = ["heic"]
 # WordPerfect (.wpd) extraction via the vendored libwpd/librevenge shim in
-# xberg-libwpd. Native C++ dependency (vendors boost), same shape as `heic`.
+# xberg-libwpd. Native C++ dependency (vendors boost).
 wordperfect = ["dep:xberg-libwpd"]
-# PaddleOCR type definitions only — pure-Rust config structs, no ORT dependency.
-# Exposes PaddleOcrConfig, PaddleLanguage, ModelPaths. Safe on Android/WASM.
+# Deprecated no-op compatibility alias; PaddleOCR config types compile in every build.
+# Planned for removal in 2.0.
 paddle-ocr-types = []
 # Candle-based VLM OCR backends. Pure-Rust transformer inference via candle —
 # no ORT, no native binaries. Compatible with `ort-bundled` / `paddle-ocr`;
@@ -211,6 +312,7 @@ candle-ocr = [
     "dep:reqwest",
     "dep:sha2",
     "dep:fs2",
+    "dep:lru",
     "ocr-pipeline",
     "tokio-runtime",
 ]
@@ -287,16 +389,18 @@ paddle-ocr-tract = [
     "tract",
 ]
 # Sceptre keeps its historical feature as the zero-config native ORT mode. The
-# explicit engine features also support native parity benchmarks and mobile tract. ~keep
+# explicit engine features also support native parity benchmarks and mobile tract.
+# The direct ORT dependency shares the loader with Sceptre and the macOS CoreML table. ~keep
 sceptre-ocr = ["sceptre-ocr-ort"]
 sceptre-ocr-ort = [
     "dep:sceptre",
+    "dep:ort",
     "sceptre/ort-bundled",
     "sceptre/download",
     "ocr-pipeline",
     "tokio-runtime",
 ]
-sceptre-ocr-tract = ["dep:sceptre", "sceptre/tract", "ocr-pipeline", "tokio-runtime"]
+sceptre-ocr-tract = ["dep:sceptre", "sceptre/tract", "sceptre/download", "ocr-pipeline", "tokio-runtime"]
 # sceptre-ocr-candle: hand-written CRAFT/CRNN networks over candle's native tensors
 # (sceptre 0.6.0, see crates.io/sceptre `src/inference/candle/`). Unlike `ort`/`tract`
 # this backend does not interpret an ONNX graph — it reads the same ONNX files for
@@ -310,7 +414,7 @@ sceptre-ocr-tract = ["dep:sceptre", "sceptre/tract", "ocr-pipeline", "tokio-runt
 # Deliberately NOT named `candle-metal`/`candle-cuda`: those top-level feature names
 # already belong to the unrelated `xberg-candle-ocr` VLM backend (see `candle-vlm-ocr`
 # above); the `sceptre-ocr-` prefix keeps the two candle integrations distinct.
-sceptre-ocr-candle = ["dep:sceptre", "sceptre/candle", "ocr-pipeline", "tokio-runtime"]
+sceptre-ocr-candle = ["dep:sceptre", "sceptre/candle", "sceptre/download", "ocr-pipeline", "tokio-runtime"]
 # Opt-in Apple Metal acceleration for the sceptre candle backend (sceptre's own
 # `candle-metal` feature, forwarded to `candle-core?/metal` / `candle-nn?/metal`).
 # UNTESTED: no CI leg builds or runs this combination yet.
@@ -326,8 +430,15 @@ sceptre-wasm = ["dep:sceptre", "sceptre/tract", "image-encode"]
 # Release links Microsoft's runtime instead (system strategy) — see publish.yaml (#1284).
 ort-bundled = ["ort?/download-binaries", "ort?/tls-rustls", "xberg-gliner?/ort-bundled"]
 # Build-time only: configures ORT to load ONNX Runtime dynamically at runtime.
-# No #[cfg] gates — passed through to the `ort` crate.
+# Dynamic ORT consumers use it to preload discovered native libraries. This
+# takes precedence when their features also select ort-bundled. ~keep
 ort-dynamic = ["ort?/load-dynamic", "xberg-gliner?/ort-dynamic"]
+# `ort-dynamic` for an executable that ships ONNX Runtime beside itself (the release CLI): the
+# library is searched for only at absolute, owner-checked paths, never through the platform
+# loader's search path, and `ORT_DYLIB_PATH` must be absolute. Without it, a library consumer
+# (the language bindings) searches beside the image that holds xberg, then the system paths,
+# then the platform loader (`ort_discovery::resolve_ort_library`, ADR-0017). ~keep
+ort-strict-discovery = ["ort-dynamic"]
 # CoreML EP opt-in. On macOS the target-specific `ort` dependency table already enables
 # `ort/coreml` unconditionally, and `ort_discovery.rs` gates the CoreML EP code behind
 # `target_os = "macos"`; this feature exists for parity with `cuda`/`tensorrt` below and to
@@ -351,6 +462,7 @@ tensorrt = ["ort?/tensorrt"]
 auto-rotate = [
     "auto-rotate-types",
     "tokio-runtime",
+    "dep:fast_image_resize",
     "dep:ort",
     "dep:ndarray",
     "dep:hf-hub",
@@ -363,6 +475,7 @@ auto-rotate = [
 ]
 layout-detection = [
     "layout-types",
+    "dep:fast_image_resize",
     "dep:fs2",
     "dep:ort",
     "dep:ndarray",
@@ -389,6 +502,7 @@ formula-recognition = ["layout-detection", "ocr-pipeline", "dep:tokenizers", "de
 layout-tract = [
     "layout-types",
     "tract",
+    "dep:fast_image_resize",
     "dep:fs2",
     "dep:ndarray",
     "dep:hf-hub",
@@ -406,6 +520,7 @@ layout-tract = [
 auto-rotate-tract = [
     "auto-rotate-types",
     "tract",
+    "dep:fast_image_resize",
     "dep:ndarray",
     "dep:hf-hub",
     "dep:reqwest",
@@ -440,9 +555,12 @@ auto-rotate-types = []
 transcription-types = []
 transcription = [
     "transcription-types",
-    "dep:mel_spec",
+    "dep:lru",
+    "dep:realfft",
     "dep:ndarray",
     "dep:ort",
+    "ort/half",
+    "dep:half",
     "dep:hf-hub",
     "dep:reqwest",
     "dep:sha2",
@@ -456,6 +574,7 @@ transcription = [
 
 chunking = [
     "dep:auto_enums",
+    "dep:bitvec",
     "dep:either",
     "dep:icu_provider",
     "dep:icu_segmenter",
@@ -464,6 +583,7 @@ chunking = [
 ]
 chunking-tokenizers = [
     "chunking",
+    "dep:lru",
     "tokio-runtime",
     "dep:tokenizers",
     "dep:hf-hub",
@@ -480,6 +600,8 @@ onnx-runtime = [
     "dep:hf-hub",
     "dep:reqwest",
     "dep:ort",
+    "ort/half",
+    "dep:half",
     "dep:tokenizers",
     "dep:sha2",
     "dep:fs2",
@@ -492,6 +614,7 @@ embedding-presets = []
 embeddings = [
     "onnx-runtime",
     "dep:ndarray",
+    "dep:lru",
     "chunking",
     "tokio-runtime",
     "embedding-presets",
@@ -502,11 +625,9 @@ embeddings = [
 static-embeddings = [
     "embedding-presets",
     "tokio-runtime",
-    "dep:model2vec-rs",
-    # Supplies model2vec-rs's tokenizers 0.21 instance a regex backend without esaxx_fast (GH#1389).
-    "dep:tokenizers-model2vec",
+    "dep:lru",
+    "dep:xberg-model2vec",
     "dep:tokenizers",
-    "dep:ndarray",
     "dep:hf-hub",
     "dep:reqwest",
     "dep:sha2",
@@ -517,21 +638,24 @@ static-embeddings = [
 reranker-presets = []
 # reranker: full cross-encoder inference via ONNX Runtime (ORT-dependent,
 # WASM-incompatible). NOTE: reranker-presets is a subset of reranker; always implied.
-reranker = ["reranker-presets", "onnx-runtime", "dep:ndarray", "tokio-runtime"]
+reranker = ["reranker-presets", "onnx-runtime", "dep:ndarray", "dep:lru", "tokio-runtime"]
 # v5.0.0: SPLADE sparse embeddings for hybrid dense+sparse retrieval.
 # sparse-embedding-presets: static preset metadata (WASM/Android-safe, no ORT).
 sparse-embedding-presets = []
 # sparse-embeddings: SPLADE inference via ONNX Runtime (ORT-dependent,
 # WASM-incompatible). Builds on the shared crate::onnx helper (onnx-runtime).
-sparse-embeddings = ["sparse-embedding-presets", "onnx-runtime", "dep:ndarray", "tokio-runtime"]
+sparse-embeddings = ["sparse-embedding-presets", "onnx-runtime", "dep:ndarray", "dep:lru", "tokio-runtime"]
 # v5.0.0: ColBERT late-interaction (multi-vector) embeddings for MaxSim retrieval.
 # late-interaction-presets: static preset metadata + pure-CPU MaxSim (WASM/Android-safe, no ORT).
 late-interaction-presets = []
 # late-interaction: ColBERT multi-vector inference via ONNX Runtime (ORT-dependent,
 # WASM-incompatible). Builds on the shared crate::onnx helper (onnx-runtime).
-late-interaction = ["late-interaction-presets", "onnx-runtime", "dep:ndarray", "tokio-runtime"]
+late-interaction = ["late-interaction-presets", "onnx-runtime", "dep:ndarray", "dep:lru", "tokio-runtime"]
 stopwords = []
-quality = ["dep:unicode-normalization", "dep:chardetng", "stopwords"]
+# heuristics: the OCR-confidence fold quality_processor's evidence-floor cap shares with
+# ConfidenceSignals::ocr_aggregate (issue #1694). heuristics itself has zero deps, so this
+# costs nothing on WASM/Android.
+quality = ["dep:unicode-normalization", "dep:chardetng", "stopwords", "heuristics"]
 
 # Cloud-upstreamed infrastructure (pure-Rust; see gap-closing plan). Generic overridable
 # defaults only — no domain knowledge. `heuristics` text-layer detection is gated separately
@@ -553,7 +677,7 @@ diff = ["dep:similar"]
 # post-processor under `crates/xberg/src/plugins/processor/builtin/`.
 # The candle GLiNER2 backend (`crate::text::ner::candle`), runtime-neutral. Enable one
 # of the two siblings below rather than this directly; they differ only in tokio.
-ner-candle-backend = ["ner", "dep:xberg-gliner", "xberg-gliner/candle"]
+ner-candle-backend = ["ner", "dep:xberg-gliner", "dep:lru", "xberg-gliner/candle"]
 # Needs the multi-threaded runtime: `CandleBackend::detect` uses `block_in_place`.
 ner-candle = ["ner-candle-backend", "tokio-runtime"]
 # The sibling that does not pull `tokio-runtime` in, mirroring `layout-tract` /
@@ -566,7 +690,9 @@ ner-llm = ["ner", "liter-llm"] # LLM-driven zero-shot NER (no ORT).
 ner-onnx = [
     # xberg-gliner ONNX backend with Hugging Face model download.
     "ner",
+    "dep:lru",
     "dep:xberg-gliner",
+    "dep:ort",
     "dep:hf-hub",
     "dep:reqwest",
     "dep:sha2",
@@ -601,9 +727,16 @@ translation = ["liter-llm"]
 # tokio-runtime is required by chunk-classification's bounded-concurrency batch scheduler
 # (tokio::sync::Semaphore / tokio::task::JoinSet).
 classification = ["liter-llm", "tokio-runtime"]
+classification-onnx-types = []
+classification-onnx = ["classification-onnx-types", "onnx-runtime", "dep:ndarray"]
 # tokio-runtime powers captioning's bounded-concurrency scheduler (JoinSet), which
 # captions embedded images in parallel instead of one-at-a-time (#1378).
 captioning = ["liter-llm", "tokio-runtime"]
+# Experimental local CPU image captioning (SmolVLM / Florence-2). Portable DTOs live
+# behind `captioning-onnx-types`; the inference adapter adds ONNX Runtime and image decoding.
+# Off by default and not part of `full`: no graph is a supported preset until #2334 qualifies it.
+captioning-onnx-types = []
+captioning-onnx = ["captioning-onnx-types", "onnx-runtime", "dep:image", "tokio-runtime"]
 qr-codes = ["dep:rqrr", "dep:image"] # Pure-Rust QR decoding via rqrr.
 
 # SVG support: parse, sanitize (strip external hrefs/JS/foreignObject), re-serialize,
@@ -614,7 +747,7 @@ svg = ["dep:resvg", "dep:usvg", "image-encode"]
 
 tower-service = ["dep:tower", "tokio-runtime"]
 url-config-types = ["dep:crawlberg"]
-url-ingestion = ["url-config-types", "crawlberg/native-runtime"]
+url-ingestion = ["url-config-types"]
 url-ingestion-browser = ["url-ingestion", "crawlberg/browser"]
 
 api-types = []
@@ -622,9 +755,11 @@ api = [
     "api-types",
     "tower-service",
     "dep:axum",
-    "dep:chrono",
+    "dep:jiff",
     "dep:moka",
+    "dep:serde_toon_format",
     "dep:tower-http",
+    "dep:urlencoding",
     "dep:utoipa",
     "dep:uuid",
     "tokio-runtime",
@@ -632,26 +767,25 @@ api = [
     "tokio?/signal",
     "chunking",
 ]
-mcp = ["tower-service", "dep:rmcp", "tokio-runtime"]
+mcp = ["tower-service", "dep:rmcp", "dep:serde_toon_format", "tokio-runtime"]
 mcp-http = ["mcp", "api"]
 
 # ~keep Forward otel to optional sibling libs that expose it (weak `?` so enabling otel
-# ~keep never force-activates the optional dep). html-to-markdown-rs and
+# ~keep never force-activates the optional dep). crawlberg, html-to-markdown-rs and
 # ~keep tree-sitter-language-pack are pure emitters with no otel feature — their spans
 # ~keep reach the collector through the consumer's tracing-opentelemetry layer.
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
     "dep:tracing-opentelemetry",
-    "crawlberg?/otel",
     "liter-llm?/otel",
 ]
 
 # Opt-in Prometheus `/metrics` endpoint (#1391). Needs BOTH `api` (the HTTP route) and
 # `otel` (the OTel meter instruments actually being fed) — neither implies the other, so
 # both are listed explicitly rather than relying on `services` (which bundles `api` + `mcp`
-# + `otel` together and would needlessly pull in `mcp`). `opentelemetry-prometheus` 0.32.0
-# matches this crate's pinned `opentelemetry`/`opentelemetry_sdk` 0.32 exactly and requests
+# + `otel` together and would needlessly pull in `mcp`). The exporter shares the
+# `opentelemetry`/`opentelemetry_sdk` minor version and requests
 # `opentelemetry_sdk`'s unstable `experimental_metrics_custom_reader` feature itself (via
 # Cargo feature unification), so it does not need to be declared again here. `prometheus`
 # is pulled with `default-features = false` so its `protobuf` dependency is never enabled —
@@ -705,6 +839,8 @@ no-ort-target = [
     "summarization",
     "qr-codes",
     "svg",
+    # HEIF / HEIC / AVIF through heifer, pure Rust (no ONNX Runtime, no C).
+    "heic",
     "transcription-types",
 ]
 # wasm-target: no-ort-target plus WASM-specific overrides (excel-wasm, ocr-wasm),
@@ -722,13 +858,13 @@ no-ort-target = [
 # bytes-based constructors do. Table STRUCTURE recognition (TATR, SLANeXT) and PP-DocLayout-V3
 # stay ORT-only and are therefore unavailable here too (see the `layout-tract` feature doc above).
 # NOTE: tree-sitter is intentionally EXCLUDED from wasm-target. The statically
-# linked tree-sitter grammar pack (371 languages) pushed the browser wasm binary
+# linked tree-sitter grammar pack (426 languages) pushed the browser wasm binary
 # past ~100 MB, over jsDelivr's 50 MB per-file limit, which broke the live demo
 # (the CDN 403s the oversized .wasm). Code intelligence is therefore unavailable
 # in the WASM build; native targets keep `tree-sitter`. See docs (WASM limitations).
 # NOTE: the `tree-sitter-wasm` feature defined above (`tree-sitter-wasm = ["tree-sitter"]`)
 # is currently ORPHANED — it is not enabled by `wasm-target` or by anything else in this
-# manifest, and as defined it is a plain alias for the full 371-language `tree-sitter`
+# manifest, and as defined it is a plain alias for the full 426-language `tree-sitter`
 # feature (no curated/lite parser subset), so enabling it today would hit the exact
 # jsDelivr size limit and Clang OOM problems described above. It appears to be a stub
 # left over from an abandoned plan to ship a curated "lite" parser set (markdown,
@@ -790,14 +926,11 @@ android-target = [
     "url-ingestion",
 ]
 # windows-target: curated feature set for Windows host builds across every
-# binding crate. Native libheif/libheif-sys is not installed on the standard
-# GitHub `windows-latest` runner image (no libheif.pc on the pkg-config path,
-# no vcpkg integration wired into our publish workflow), so this aggregate
-# drops `heic`. Windows links the full ONNX Runtime ML surface: pyke ships a
+# binding crate. Windows links the full ONNX Runtime ML surface: pyke ships a
 # win-x64 ORT prebuilt, so every ORT-dependent feature below resolves via
 # `ort-bundled` (downloaded at build time — no system ORT required), matching
 # the ML surface every other native (non-WASM/Android) target carries. `heic`
-# is the only capability still excluded, for the libheif runner reason above.
+# is included: heifer is pure Rust.
 # CAUTION (xberg-io/xberg#1456): "no system ORT required" describes what this
 # feature set alone controls, not the whole story. pyke's Windows download
 # strategy (the one this comment says needs no system ORT) always links
@@ -857,18 +990,13 @@ windows-target = [
     # CPU candle links cleanly on Windows MSVC (no cudarc/metal-kernels). Parity with other platforms.
     "candle-vlm-ocr",
     "embeddings",
-    # static-embeddings = [embedding-presets, tokio-runtime, dep:model2vec-rs,
-    # dep:tokenizers-model2vec, dep:tokenizers, dep:ndarray, dep:hf-hub, dep:reqwest,
-    # dep:sha2, dep:fs2]: embedding-presets/tokio-runtime/ndarray/hf-hub/reqwest/sha2/fs2/
-    # tokenizers are all already pulled on Windows by `embeddings`/`chunking-tokenizers`
-    # above. The only two crates this adds that nothing else here reaches are
-    # model2vec-rs and the `tokenizers-model2vec` alias (feature-activation-only, see
-    # the cargo-machete ignore list) — both verified pure Rust with no build script
-    # (model2vec-rs 0.2.1 and tokenizers 0.21.4 Cargo.toml: `build = false`, no native
-    # deps). model2vec-rs's own default features (`onig`, `hf-hub`) are explicitly
-    # disabled by the target-independent `not(wasm32)` dependency block above precisely
-    # to dodge `esaxx_fast`'s C++ build, which breaks Windows MSVC linking (GH#1389) —
-    # see that block's comment. This is the only dense embedder available without ORT.
+    # static-embeddings = [embedding-presets, tokio-runtime, dep:xberg-model2vec, dep:tokenizers,
+    # dep:hf-hub, dep:reqwest, dep:sha2, dep:fs2]: embedding-presets/tokio-runtime/hf-hub/
+    # reqwest/sha2/fs2/tokenizers are all already pulled on Windows by `embeddings`/
+    # `chunking-tokenizers` above. The only crate this adds is the vendored
+    # `xberg-model2vec` — pure Rust with no build script, and its tokenizers dependency
+    # uses `fancy-regex` without `esaxx_fast`, whose C++ build breaks Windows MSVC
+    # linking (GH#1389). This is the only dense embedder available without ORT.
     "static-embeddings",
     "reranker",
     "sparse-embeddings",
@@ -936,22 +1064,19 @@ windows-target = [
     "markdown-footnotes",
     # otel = [dep:opentelemetry, dep:opentelemetry_sdk, dep:tracing-opentelemetry,
     # crawlberg?/otel, liter-llm?/otel] (GH#1443). All three direct deps verified pure
-    # Rust with no build script (opentelemetry 0.32.0, opentelemetry_sdk 0.32.1,
-    # tracing-opentelemetry 0.33.0 — their only target-specific blocks are wasm32 deps
+    # Rust with no build script (their only target-specific blocks are wasm32 deps
     # and non-Windows dev-dependencies, neither of which apply here). The two weak (`?/`)
     # forwards add nothing new: `crawlberg/otel` only forwards to crawlberg's own
     # optional `liter-llm` dep, which isn't enabled here (windows-target enables
     # crawlberg via `url-ingestion` -> `native-runtime` only, not crawlberg's `ai`
     # feature), so it is a no-op; `liter-llm/otel` pulls `dep:tracing-opentelemetry` +
-    # `dep:opentelemetry` at the exact same 0.33/0.32 versions already declared above,
+    # `dep:opentelemetry` at compatible minor versions already declared above,
     # so Cargo unifies them into the instances already being built — no new crate.
     "otel",
-    # wordperfect = [dep:xberg-libwpd]: xberg-libwpd vendors its boost header
-    # subset (no vcpkg boost needed, unlike `heic`'s libheif), but its build.rs
-    # still links vcpkg-provided `zlib` on Windows. That zlib install and the
-    # `-v4` dep cache are already wired into
-    # scripts/ci/install-system-deps/install-windows.ps1 — do not remove them.
+    # WordPerfect vendors its Boost subset and builds zlib through libz-sys, so this
+    # feature needs a C++ toolchain but no system Boost or zlib installation. ~keep
     "wordperfect",
+    "heic",
 ]
 # windows-gnu-target: Ruby-on-Windows only (gem platform x64-mingw-ucrt).
 # RubyInstaller's Windows Ruby is a MinGW/UCRT build, not MSVC, so
@@ -964,8 +1089,7 @@ windows-target = [
 # never for -gnu ("no prebuilt binaries available for target
 # x86_64-pc-windows-gnu"), which is task #507's build failure.
 #
-# Unlike `macos-intel-target`, switching to `ort-dynamic` is not a safe
-# substitute here: that trades a build failure for a runtime one. The Ruby
+# Switching to `ort-dynamic` is not a safe substitute here: that trades a build failure for a runtime one. The Ruby
 # gem pipeline (../actions/build-ruby-gem, this repo's `ruby-gem` publish
 # job) never runs a setup-onnx-runtime step and never stages, vendors, or
 # points ORT_DYLIB_PATH at an onnxruntime.dll for Windows, so a
@@ -1005,9 +1129,8 @@ windows-gnu-target = [
     "layout-types",
     "paddle-ocr-types",
     "embedding-presets",
-    # static-embeddings = [embedding-presets, tokio-runtime, dep:model2vec-rs,
-    # dep:tokenizers-model2vec, dep:tokenizers, dep:ndarray, dep:hf-hub, dep:reqwest,
-    # dep:sha2, dep:fs2]: no `dep:ort`/`onnx-runtime`, so unlike `reranker` /
+    # static-embeddings = [embedding-presets, tokio-runtime, dep:xberg-model2vec,
+    # dep:tokenizers, dep:hf-hub, dep:reqwest, dep:sha2, dep:fs2]: no `dep:ort`/`onnx-runtime`, so unlike `reranker` /
     # `sparse-embeddings` / `late-interaction` / `transcription` / `ner-onnx` it is not
     # part of the ORT-prebuilt-unavailable-on-gnu exclusion above. Every dep here is
     # already pulled by `embedding-presets` (this list) or is pure Rust with no build
@@ -1057,21 +1180,8 @@ windows-gnu-target = [
     # see `windows-target`'s identical entry for the full per-crate verification).
     "otel",
     "wordperfect",
+    "heic",
 ]
-# macos-intel-target: native Intel macOS (x86_64-apple-darwin). FULL feature
-# parity with every other platform — including all ONNX Runtime ML (paddle-ocr,
-# layout-detection, embeddings, reranker, transcription, ner-onnx, auto-rotate).
-#
-# ort dropped its prebuilt x86_64-apple-darwin *static* binaries in v2.0.0-rc.11
-# and Microsoft stopped shipping onnxruntime-osx-x86_64 after 1.23, so the
-# `download-binaries` (static) strategy has no artifact for this target. Instead
-# we select `ort-dynamic` (ort/load-dynamic): ONNX Runtime is loaded at runtime
-# from a bundled libonnxruntime.dylib via ORT_DYLIB_PATH, so no build-time
-# prebuilt is needed. ort-sys `disable-linking` (pulled by load-dynamic) short-
-# circuits its build script before any download resolution, so pairing it with
-# `full-no-heic` (whose ML features still name `ort-bundled`) is safe: dynamic
-# wins workspace-wide. Same combo CI already exercises in ci-gpu.yaml.
-macos-intel-target = ["full-no-heic", "ort-dynamic"]
 # Mobile deployment preset — formats + analysis + Tesseract OCR + code intelligence + API types.
 # Excludes ORT-dependent features (paddle-ocr, layout-detection, embeddings, reranker,
 # auto-rotate, transcription)
@@ -1098,10 +1208,8 @@ formats = [
     "heic",
     "wordperfect",
 ]
-# `formats` minus `heic`. Exists solely so `full-no-heic` (below) can express
-# "everything `full` has, except `heic`" without duplicating cargo's inability
-# to subtract a feature from an already-aggregated one. Keep in sync with
-# `formats` (same list, `heic` omitted).
+# `formats` minus `heic`, for xberg-cli's `formats-no-heic` opt-out and `binstall`
+# profiles. Keep in sync with `formats` (same list, `heic` omitted).
 formats-no-heic = [
     "pdf",
     "excel",
@@ -1174,16 +1282,13 @@ full = [
     "heic",
     "wordperfect",
 ]
-# `full` minus `heic` — for targets that must cross-compile (no pkg-config
-# support for `libheif-sys`) but otherwise want full feature parity. See
-# `macos-intel-target` for the canonical consumer and rationale. Keep in sync
-# with `full` (same list, `formats` swapped for `formats-no-heic`, `heic`
-# omitted). Candle is intentionally EXCLUDED here: `full-no-heic` feeds the
-# cross-compiled Swift-bundle and Intel-macOS targets, and we keep candle off the
-# Swift binding (and out of that CI cross-build). Candle stays on the native
-# `full` / `windows-target` paths (arm64-macOS, Linux, Windows).
-full-no-heic = [
-    "formats-no-heic",
+# `full` minus candle. Keep in sync with `full` (same list, `candle-vlm-ocr` omitted). Candle
+# is intentionally EXCLUDED here: `full-no-candle` feeds the cross-compiled
+# Swift-bundle target, and we keep candle off the Swift binding
+# (and out of that CI cross-build). Candle stays on the native `full` /
+# `windows-target` paths (arm64-macOS, Linux, Windows).
+full-no-candle = [
+    "formats",
     "analysis",
     "services",
     "url-ingestion",
@@ -1217,6 +1322,7 @@ full-no-heic = [
     "classification",
     "captioning",
     "qr-codes",
+    "heic",
     "wordperfect",
 ]
 # Server deployment preset — formats + analysis + services + OCR.
@@ -1236,41 +1342,43 @@ cli = ["services", "chunking", "url-ingestion"]
 [dependencies]
 aes-gcm = { version = "0.11", optional = true }
 ahash = { workspace = true }
+aho-corasick = "1.1.5"
 async-trait = { workspace = true }
 auto_enums = { version = "0.8", optional = true }
 axum = { version = "0.8", features = ["macros", "json", "multipart"], optional = true }
 base64 = { workspace = true }
 biblatex = { version = "0.12", optional = true }
 # 0.8 moved regex matching to an unconditional `regex-lite`, so the old `regex`
-# feature is gone; it also carries quick-xml ^0.41, which unifies with the rest
-# of the graph and clears RUSTSEC-2026-0194/0195.
-biblib = { version = "0.8", default-features = false, features = ["ris", "pubmed", "xml"], optional = true }
-bitvec = "1.1"
+# feature is gone; it also carries quick-xml ^0.41 (the only shipped crate still on
+# 0.41), which clears RUSTSEC-2026-0194/0195.
+biblib = { version = "0.10", default-features = false, features = ["ris", "pubmed", "xml"], optional = true }
+bitvec = { version = "1.1", optional = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
-# calamine carries quick-xml 0.41 with the `encoding` feature, as do biblib,
-# crawlberg and unhwp. Our own quick-xml (here and in xberg-native-pdf) is
-# 0.42; the two are semver-incompatible, so Cargo keeps both in the lock rather
-# than unifying them and `encoding` never reaches our copy. Do not collapse
-# them onto one version without checking what `encoding` gates out — it
-# compiles away `Attribute::unescape_value`, among others.
-calamine = { version = "0.36.1", features = ["dates"], optional = true }
+# calamine, crawlberg and unhwp are on quick-xml 0.42, as are our own uses here and in
+# xberg-native-pdf; only biblib is on 0.41. The two are semver-incompatible, so Cargo
+# keeps both in the lock. Do not collapse them onto one version without checking what the
+# `encoding` feature gates out — it compiles away `Attribute::unescape_value`, among others.
+calamine = { version = "0.40.0", optional = true }
 cfb = { workspace = true, optional = true }
 chardetng = { version = "1.0.0", optional = true }
-chrono = { workspace = true, optional = true }
-codepage = "0.1.2"
+codepage = { version = "0.1.3", optional = true }
 comrak = { workspace = true }
 crawlberg = { workspace = true, optional = true }
 dbase = { workspace = true, optional = true }
 dirs = "7"
 either = { version = "1", optional = true }
-encoding_rs = { version = "0.8.40" }
-fast_image_resize = { version = "6.1.0", optional = true }
+encoding_rs = { version = "0.8.44" }
+fast_image_resize = { version = "6.2.0", optional = true }
 flate2 = { version = "1.1", optional = true }
-hayro-jbig2 = { version = "0.3", default-features = false, features = ["std"], optional = true }
-hayro-jpeg2000 = { version = "0.4", default-features = false, features = ["std", "simd"], optional = true }
+geo = { workspace = true, optional = true }
+half = { version = "2.7", optional = true }
+hayro-jbig2 = { version = "0.5", default-features = false, features = ["std"], optional = true }
+hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = ["std", "simd"], optional = true }
+# Pure-Rust HEIC/HEIF/AVIF decoder and HEVC encoder behind `heic` (xberg-io/xberg#3478). ~keep
+heifer = { version = "1.7.0", default-features = false, features = ["avif", "encoder"], optional = true }
 hex = { workspace = true }
-html-escape = { version = "0.2.15", optional = true }
+html-escape = { version = "0.3.1", optional = true }
 html-to-markdown-rs = { workspace = true, features = ["inline-images", "metadata"], optional = true }
 icu_provider = { version = "2", features = ["sync"], optional = true }
 icu_segmenter = { version = "2", optional = true }
@@ -1285,25 +1393,31 @@ image = { workspace = true, default-features = false, features = [
     "rayon",
 ], optional = true }
 include_dir = { version = "0.7", optional = true }
-indexmap = "2.14.2"
+indexmap = "2.15.0"
 infer = "0.22.0"
 itertools = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 jotdown = "0.10"
-jsonschema = { version = "0.55", optional = true, default-features = false }
+# Reduced OCR decodes scale in the IDCT; same version as xberg-native-pdf. Without `rayon` the decoder
+# queues coefficient rows to worker threads without a bound; the rayon worker finishes each row first. ~keep
+# The reduced-decode memory bound follows the decoder's internals, and
+# `tests/bounded_jpeg_peak.rs` measures it. Re-run that test after a bump. ~keep
+jpeg-decoder = { version = "0.3.2", default-features = false, features = ["rayon"], optional = true }
+jsonschema = { version = "0.66", optional = true, default-features = false }
 libc = { workspace = true }
 # lofty: pure-Rust audio tag reader (ID3v1/v2, MP4 atoms, Vorbis comments, FLAC, etc.)
 # MIT license. Used for metadata extraction independent of the inference backend.
-lofty = { version = "0.25", optional = true }
+lofty = { version = "0.26", optional = true }
 # liter-llm is declared per-target in the platform-conditional dependencies blocks below (it
 # pulls reqwest/rustls → aws-lc-rs → aws-lc-sys; the MSVC build is handled by the fix shipped in
 # xberg-io/liter-llm). hf-hub 1.0 now rides the same reqwest/aws-lc-rs stack.
 log = { workspace = true }
-lopdf = { version = "0.44.0", optional = true, default-features = false }
-mail-parser = { version = "0.11.8", features = ["full_encoding"], optional = true }
+lopdf = { version = "0.48.0", optional = true, default-features = false }
+lru = { version = "0.19", optional = true }
+mail-parser = { version = "1.0.6", features = ["full_encoding"], optional = true }
 # AsciiMath parser, used to reach LaTeX through the shared MathML converter.
 mathemascii = { version = "0.4.0", optional = true }
-mel_spec = { version = "0.4", optional = true }
-memchr = "2.8.3"
+memchr = "2.8.4"
 memmap2 = { workspace = true }
 mime = { workspace = true }
 mime_guess = "2.0"
@@ -1313,20 +1427,22 @@ ndarray = { version = "0.17", optional = true }
 nom-exif = { workspace = true, optional = true }
 num_cpus = { workspace = true }
 once_cell = { workspace = true }
-opentelemetry = { version = "0.32", features = ["trace"], optional = true }
+# Keep the OTel API, SDK, exporter, and tracing bridge on matching minor versions;
+# mixing OTel minors gives the layer and tracer incompatible Rust types. ~keep
+opentelemetry = { version = "0.33", features = ["trace"], optional = true }
 # Bridges the OTel `SdkMeterProvider` to a `prometheus::Registry` for the opt-in `/metrics`
-# endpoint (#1391). 0.32.0 matches the `opentelemetry`/`opentelemetry_sdk` 0.32 pin exactly.
-opentelemetry-prometheus = { version = "0.32", optional = true }
+# endpoint (#1391); keep its minor version aligned with both OTel dependencies. ~keep
+opentelemetry-prometheus = { version = "0.33", optional = true }
 # `testing` supplies `metrics::InMemoryMetricExporter`, which the #332 regression test
 # uses to read back real counter/histogram deltas instead of asserting on a mock. It is
 # a small module and only reachable from otel builds, which already pull this crate in;
 # declaring it as a dev-dependency instead would compile the whole SDK for every test
 # build, including the ones with `otel` off.
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "testing"], optional = true }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "testing"], optional = true }
 org = { version = "0.3", optional = true }
 # ort 2.0.0-rc.13 gates ort::ep::CoreML/CUDA/TensorRT behind same-named Cargo features
 # (previously ungated in rc.12). Do NOT blanket-enable coreml/cuda/tensorrt here: ort's
-# `download-binaries` (`ort-bundled`, used by every target except macos-intel) branches on
+# `download-binaries` (`ort-bundled`) branches on
 # the enabled EP feature set to pick a prebuilt archive, and no `coreml,cuda,tensorrt`
 # prebuilt exists (macOS arm64 only ships `coreml` / `coreml,webgpu` prebuilts) — enabling
 # all three unconditionally compiles fine but fails at runtime with a dyld
@@ -1335,7 +1451,7 @@ org = { version = "0.3", optional = true }
 # `[features] cuda`/`tensorrt`) that callers must explicitly request together with a
 # matching CUDA/TensorRT-enabled ONNX Runtime build. `ort_discovery.rs` #[cfg]-gates the
 # corresponding EP construction code to match.
-ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "api-18"], optional = true }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-24"], optional = true }
 outlook-pst = { version = "1.2.0", optional = true }
 parking_lot = { workspace = true }
 pastey = "0.2"
@@ -1347,9 +1463,10 @@ pulldown-cmark = { version = "0.13" }
 quick-xml = { version = "0.42.0", features = ["serialize"], optional = true }
 rake = { version = "0.3.6", optional = true }
 rayon = { workspace = true }
-regex = "1.13.1"
+realfft = { version = "3.5", optional = true }
+regex = "1.13.2"
 resvg = { workspace = true, optional = true }
-rmcp = { version = "3.2.0", features = [
+rmcp = { version = "3.16.0", default-features = false, features = [
     "server",
     "macros",
     "base64",
@@ -1359,7 +1476,7 @@ rmcp = { version = "3.2.0", features = [
 ], optional = true }
 rmp-serde = "1.3"
 
-roxmltree = { version = "0.21.1", optional = true }
+roxmltree = { version = "0.21.3", optional = true }
 rqrr = { package = "rqrr-zeroize", version = "0.10.1", optional = true }
 rusqlite = { workspace = true, optional = true }
 sceptre = { workspace = true, optional = true }
@@ -1373,14 +1490,15 @@ serde = { workspace = true }
 # extraction emit keys in document order rather than alphabetically (#165). It was already
 # active, but only as a side effect of `serde_toon_format` requesting it — declaring it here
 # means the guarantee survives that dependency changing. See `issue_165_json_key_order`.
-serde_json = { workspace = true, features = ["preserve_order"] }
-serde_toon_format = { workspace = true }
-serde_yaml_ng = "0.10.0"
-sevenz-rust2 = { version = "0.20.2", optional = true }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+serde_toon_format = { workspace = true, optional = true }
+sevenz-rust2 = { version = "0.28.0", optional = true }
 sha2 = { version = "0.11", optional = true }
 simdutf8 = { version = "0.1", optional = true }
 similar = { workspace = true, optional = true }
 snap = { version = "1.1", optional = true }
+# The character similarity that tells an OCR row that misreads a native row from another row. ~keep
+strsim = { version = "0.11.1", optional = true }
 strum = { version = "0.28", features = ["derive"], optional = true }
 # Symphonia: pure-Rust audio decoder for mp3, wav, m4a/mp4, webm etc.
 # MPL-2.0 (file-scoped copyleft, safe for our use). Exception granted in deny.toml.
@@ -1413,39 +1531,32 @@ tower-http = { version = "0.7", features = [
     "compression-zstd",
 ], optional = true }
 tracing = { workspace = true }
-tracing-opentelemetry = { version = "0.33", optional = true }
+tracing-opentelemetry = { version = "0.34", optional = true }
 # Needed in the LIBRARY (not just dev) so the PDF glyph-drop capture can be exposed as a
 # composable `Layer` rather than seizing the process's single global `tracing` dispatcher.
 # `xberg-cli` already installs its own `fmt()` subscriber in `main()`, so a capture that
 # called `set_global_default` would simply lose the race and go dark in the CLI while every
 # test binary — which has no `fmt` subscriber — still passed. See `pdf::render`.
 # Trimmed to what the layer needs: no `fmt`, `ansi` or `tracing-log` in the core crate.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"], optional = true }
 # Pure-Rust ONNX engine — the inference-seam backend on no-ORT targets (WASM,
 # Android x86_64). `tract-onnx` (not the `tract` facade) is CPU-only + wasm-safe.
 tract-onnx = { workspace = true, optional = true }
 # Typst's own parser, used to convert Typst math to LaTeX.
 typst-syntax = { version = "0.15.1", optional = true }
-unhwp = { version = "0.9.1", default-features = false, features = ["hwpx"], optional = true }
-unicode-normalization = { version = "0.1.25", optional = true }
+unhwp = { version = "0.26.0", default-features = false, features = ["hwpx"], optional = true }
+unicode-normalization = { version = "0.1.26", optional = true }
+unicode-width = { version = "0.2", optional = true }
 url = { workspace = true }
-urlencoding = "2"
+urlencoding = { version = "2", optional = true }
 usvg = { workspace = true, optional = true }
-utoipa = { version = "5.5", features = ["axum_extras"], optional = true }
+utoipa = { version = "6.0", features = ["axum_extras"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
-v_htmlescape = { version = "0.17", optional = true }
+v_htmlescape = { version = "1.1", optional = true }
+web-time = "1.1"
 whatlang = { version = "0.18.0", optional = true }
 xberg-gliner = { workspace = true, optional = true }
-# `default-features = false` + `v1_19`, pinned explicitly rather than inherited: the
-# prebuilt artifacts link libheif dynamically, so every symbol they reference must exist in the
-# oldest libheif a supported distro ships. Debian 13 (trixie, current stable) has 1.19.8 and
-# bookworm-backports only 1.19.7, so a `v1_20`+ floor makes the PHP/PIE extension unloadable
-# there -- `undefined symbol: heif_image_get_plane_readonly2`, which libheif added in 1.20
-# (xberg-io/xberg#1541). `xberg-libheif` gates every version-dependent call, including a
-# `#[cfg(not(feature = "v1_20"))]` fallback to `heif_image_get_plane_readonly`, so this only
-# gives up newer libheif APIs, not functionality. ~keep
-xberg-libheif = { path = "../xberg-libheif", version = "1.1.3", optional = true, default-features = false, features = ["v1_19"] }
-xberg-libwpd = { path = "../xberg-libwpd", version = "1.1.3", optional = true }
+xberg-libwpd = { path = "../xberg-libwpd", version = "2.0.0", optional = true }
 xberg-native-pdf = { workspace = true, optional = true }
 # No `version` on this path-dep: xberg-tesseract carries `links =
 # "xberg_tesseract"`, and a versioned path-dep makes the maturin sdist
@@ -1454,8 +1565,9 @@ xberg-native-pdf = { workspace = true, optional = true }
 # action injects the version at cargo-publish time, so crates.io still gets a
 # version requirement. Do not re-pin it here.
 xberg-tesseract = { path = "../xberg-tesseract", optional = true }
+yaml_serde = "0.10.7"
 zeroize = { version = "1", optional = true }
-zip = { version = ">=7.0.0", optional = true, default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.0", optional = true, default-features = false, features = ["deflate-flate2"] }
 
 # `tower` (GH#1381) unlocks the `cache`/`budget`/`rate_limit`/`cost_tracking`/`tracing`/
 # `cooldown_secs`/`health_check_secs` fields on liter-llm's `client::ClientConfigBuilder` —
@@ -1505,10 +1617,10 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # why `candle-vlm-ocr` is safe in `full`/`windows-target`. GPU acceleration (cudarc / metal) is
 # strictly opt-in via candle-cuda/metal/mkl/accelerate and must be enabled with platform awareness.
 # CI uses `--features full` which keeps GPU accel off.
-xberg-candle-ocr = { path = "../xberg-candle-ocr", version = "1.1.3", optional = true }
+xberg-candle-ocr = { path = "../xberg-candle-ocr", version = "2.0.0", optional = true }
 # PaddleOCR via ONNX Runtime or tract (vendored from paddle-ocr-rs). The backend is selected
 # by the enabling feature (`paddle-ocr-ort` / `paddle-ocr-tract`), never by a default.
-xberg-paddle-ocr = { path = "../xberg-paddle-ocr", version = "1.1.3", optional = true, default-features = false }
+xberg-paddle-ocr = { path = "../xberg-paddle-ocr", version = "2.0.0", optional = true, default-features = false }
 
 # Desktop / server hosts (Linux + macOS, NOT Android): xberg's direct `ureq` client uses
 # ring-backed rustls plus `platform-verifier`, which trusts the OS certificate store
@@ -1516,7 +1628,7 @@ xberg-paddle-ocr = { path = "../xberg-paddle-ocr", version = "1.1.3", optional =
 # SSL_CERT_DIR — satisfying corporate TLS-MITM proxies (#1146). hf-hub is declared once in the
 # target-independent `not(wasm32)` block below (1.0 uses its own reqwest/rustls stack).
 [target.'cfg(all(not(target_os = "windows"), not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
-ureq = { version = "3.4", default-features = false, features = [
+ureq = { version = "3.6", default-features = false, features = [
     "rustls",
     "platform-verifier",
     "json",
@@ -1541,16 +1653,18 @@ liter-llm = { workspace = true, optional = true, features = [
 # Keep tokenizers' separate `http` client disabled; Xberg uses the shared hf-hub 1 resolver.
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
 # ureq on Windows: ring-backed rustls + platform-verifier (WinCrypt OS trust store, no openssl).
-ureq = { version = "3.4", default-features = false, features = [
+ureq = { version = "3.6", default-features = false, features = [
     "rustls",
     "platform-verifier",
     "json",
 ], optional = true }
+# File ID and change time of an open tessdata pack, so its digest memo is as safe as Unix's inode and ctime.
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 # Candle-based VLM OCR backends - pure-Rust transformer inference, not on WASM yet.
-xberg-candle-ocr = { path = "../xberg-candle-ocr", version = "1.1.3", optional = true }
+xberg-candle-ocr = { path = "../xberg-candle-ocr", version = "2.0.0", optional = true }
 # PaddleOCR via ONNX Runtime or tract (vendored from paddle-ocr-rs). The backend is selected
 # by the enabling feature (`paddle-ocr-ort` / `paddle-ocr-tract`), never by a default.
-xberg-paddle-ocr = { path = "../xberg-paddle-ocr", version = "1.1.3", optional = true, default-features = false }
+xberg-paddle-ocr = { path = "../xberg-paddle-ocr", version = "2.0.0", optional = true, default-features = false }
 
 # tokio OS features (every native target, including Android and Windows): `process`, `fs`, and
 # `rt-multi-thread` all fail to compile on wasm32 — tokio's own wasm32 gate only allows
@@ -1578,29 +1692,6 @@ default-features = false
 features = ["blocking"]
 optional = true
 
-# model2vec-rs (native, including Android). Its tokenizers 0.21 instance needs a regex
-# backend — tokenizers refuses to compile with neither `onig` nor `fancy-regex` — but BOTH
-# of model2vec-rs's own regex features additionally pull `tokenizers/esaxx_fast`, and
-# `esaxx_fast` = `esaxx-rs/cpp`, whose build.rs forces `.static_crt(true)` (/MT). Rust
-# defaults to /MD on x86_64-pc-windows-msvc, so linking the two aborts with LNK2038 and any
-# `cargo add xberg --features full` build dies on Windows (GH#1389).
-#
-# esaxx_fast only accelerates BPE *training*; inference-only consumers never reach it. So we
-# take neither model2vec-rs regex feature and instead hand the shared tokenizers 0.21
-# instance `fancy-regex` directly, via the alias below. Note `esaxx-rs` resolves to a single
-# instance shared with tokenizers 0.22/0.23 (candle, gliner) — those depend on it with
-# `default-features = false`, so `cpp` stays off for everyone once model2vec-rs stops asking.
-#
-# This has to be a manifest change rather than a `[patch.crates-io]`: patches do not
-# propagate to downstream consumers, so patching esaxx-rs would fix our own builds and leave
-# the reported failure exactly as-is for anyone depending on the published crate.
-# See the wasm32 block below for the WASM-safe alternative.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.model2vec-rs]
-version = "0.2"
-default-features = false
-features = []
-optional = true
-
 # reqwest is pulled transitively by hf-hub 1.0 but not re-exported, so we declare it directly to
 # inject a `reqwest::Client` with a bounded `connect_timeout` into `HFClientBuilder` (see
 # `model_download::hf_client_builder`). Without it, a blackholed IPv6 route parks each connect in
@@ -1612,19 +1703,18 @@ version = "0.13"
 default-features = false
 optional = true
 
-# Feature activation only — never imported from Rust (see the cargo-machete ignore list).
-# Same crate and semver range as model2vec-rs's own `tokenizers` dependency, so Cargo unifies
-# both onto one instance and this supplies the required regex backend WITHOUT `esaxx_fast`.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.tokenizers-model2vec]
-package = "tokenizers"
-version = "0.21"
-default-features = false
-features = ["fancy-regex"]
-optional = true
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.tree-sitter-language-pack]
 workspace = true
 features = ["dynamic-loading", "download", "serde"]
+optional = true
+
+# xberg-model2vec: vendored model2vec-rs 0.6.0 (vendored/model2vec-rs), ported to tokenizers 0.23 /
+# safetensors 0.8. Its tokenizers dependency uses `fancy-regex` without `esaxx_fast`
+# (esaxx-rs/cpp forces `/MT`, which breaks Windows MSVC linking, GH#1389), so no feature
+# workaround is needed here. Path dependency with an explicit version, like xberg-libwpd.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.xberg-model2vec]
+path = "../../vendored/model2vec-rs"
+version = "2.0.0"
 optional = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -1635,12 +1725,11 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 liter-llm = { workspace = true, optional = true, features = ["wasm-http"] }
-# model2vec-rs (WASM): the `wasm` feature is `local-only` (no hf-hub/ureq) plus
-# `tokenizers/unstable_wasm`, which avoids the `esaxx_fast` C++ build entirely.
-# Model acquisition is `StaticEmbeddingEngine::from_bytes`-only on this target —
-# see `embeddings/static_engine.rs`.
-model2vec-rs = { version = "0.2", default-features = false, features = ["wasm"], optional = true }
 tree-sitter-language-pack = { workspace = true, default-features = false, features = ["serde"], optional = true }
+# xberg-model2vec (WASM): the `wasm` feature enables `tokenizers/unstable_wasm` (pure-Rust
+# regex, no `esaxx_fast` C++ build). Model acquisition is `StaticEmbeddingEngine::from_bytes`-only
+# on this target — see `embeddings/static_engine.rs`.
+xberg-model2vec = { path = "../../vendored/model2vec-rs", version = "2.0.0", features = ["wasm"], optional = true }
 # On wasm32, swap xberg-tesseract from its native default ("static-linking" -> "build-tesseract")
 # to the WASI-SDK build path ("build-tesseract-wasm") and bundle eng.traineddata so OCR works
 # in-memory with no filesystem.
@@ -1658,15 +1747,15 @@ xberg-tesseract = { path = "../xberg-tesseract", default-features = false, featu
 # trust (#1146) is a desktop/server concern; mobile apps ship their own trust configuration.
 # hf-hub is declared in the target-independent `not(wasm32)` block above.
 [target.'cfg(target_os = "android")'.dependencies]
-ureq = { version = "3.4", default-features = false, features = ["rustls", "json"], optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "json"], optional = true }
 
 # ort CoreML EP (macOS only): Cargo unions this dependency's `features` additively with the
 # base `ort` declaration above for the matching platform, so this only adds `coreml` to the
-# feature set actually compiled on macOS — linux/windows stay on the plain std/ndarray/api-18
+# feature set actually compiled on macOS — linux/windows stay on the plain std/ndarray/api-24
 # feature set and resolve the CPU-only `download-binaries` prebuilt. See the comment on the
 # base `ort` dependency for why this must NOT be a blanket feature.
 [target.'cfg(target_os = "macos")'.dependencies.ort]
-version = "2.0.0-rc.13"
+version = "2.0.0-rc.15"
 default-features = false
 features = ["coreml"]
 optional = true
@@ -1677,27 +1766,54 @@ optional = true
 criterion = { workspace = true }
 dotenvy = "0.15"
 filetime = "0.2"
+futures = { workspace = true }
 image = { workspace = true, default-features = false, features = ["png"] }
+# Test-only: encodes progressive and chroma-subsampled JPEG fixtures. ~keep
+jpeg-encoder = "0.7.1"
 # Test retrieval features prove runtime compilation stays offline under Cargo feature unification. ~keep
-jsonschema = { version = "0.55", default-features = false, features = ["resolve-file", "resolve-http", "tls-ring"] }
-qrcode = { version = "0.14", default-features = false, features = ["image"] }
+jsonschema = { version = "0.66", default-features = false, features = ["resolve-file", "resolve-http", "tls-ring"] }
+qrcode = { version = "0.15", default-features = false, features = ["image"] }
 # Test-only: builds an in-memory model2vec fixture (safetensors bytes) for the
 # static_engine unit tests, without a network fetch.
 safetensors = "0.8"
-serial_test = "3.5.0"
+serial_test = "4.0.1"
+# Test-only: pins a bundled fixture's bytes by SHA256 so a regression test provably
+# exercises the exact reported sample rather than a substitute. ~keep
+sha2 = { workspace = true }
 syn = { version = "3", features = ["full", "visit"] }
 tar = "^0.4"
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["macros", "time", "test-util"] }
 tokio-test = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"
 wiremock = "0.6"
-zip = { version = ">=7.0.0, <8.7.0", default-features = false, features = ["deflate-flate2"] }
+xberg-child-test = { workspace = true }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+
+[[test]]
+name = "table_markdown_corpus_golden"
+required-features = ["formats"]
+
+[[test]]
+name = "bounded_jpeg_peak"
+required-features = ["ocr"]
+
+[[test]]
+name = "docx_path_input_allocation"
+required-features = ["office", "tokio-runtime"]
 
 [[test]]
 name = "captioning_smoke"
 required-features = ["captioning", "pdf"]
+
+[[test]]
+name = "structured_schema_validation"
+required-features = ["liter-llm", "tokio-runtime"]
+
+[[test]]
+name = "structured_failure_metadata"
+required-features = ["liter-llm", "tokio-runtime"]
 
 [[test]]
 name = "structured_pipeline"
@@ -1708,8 +1824,38 @@ name = "structured_live"
 required-features = ["structured", "pdf"]
 
 [[test]]
+name = "llm_response_byte_cap"
+required-features = ["structured"]
+
+# Each test in this target needs one stage feature. Naming them here makes `--test` fail instead of
+# running zero tests when a feature set loses one. ~keep
+[[test]]
+name = "llm_stage_failure_cache"
+required-features = [
+    "captioning",
+    "chunking",
+    "classification",
+    "ner-llm",
+    "structured",
+    "summarization-llm",
+    "translation",
+]
+
+[[test]]
+name = "sqlite_input_copy_peak"
+required-features = ["sqlite"]
+
+[[test]]
 name = "sqlite_geopackage_extraction"
 required-features = ["sqlite"]
+
+[[test]]
+name = "spreadsheet_page_output_pins"
+required-features = ["office", "excel", "tokio-runtime"]
+
+[[test]]
+name = "pdf_inline_math_volume_limit_pins"
+required-features = ["pdf", "formula-recognition", "tokio-runtime"]
 
 [[bench]]
 name = "text_quality"
@@ -1722,9 +1868,42 @@ harness = false
 required-features = ["pdf", "layout-detection", "ocr", "profiling"]
 
 [[bench]]
+name = "pdf_extract_e2e"
+harness = false
+required-features = ["pdf", "pdf-pdfium"]
+
+[[bench]]
 name = "concurrency_scaling"
 harness = false
 required-features = ["pdf", "layout-detection", "ocr"]
+
+[[bench]]
+name = "batch_config_resolution"
+harness = false
+
+[[bench]]
+name = "engine_noop_cache_batch"
+harness = false
+
+[[bench]]
+name = "markdown_chunking"
+harness = false
+required-features = ["chunking"]
+
+[[bench]]
+name = "chunking_scaling"
+harness = false
+required-features = ["chunking"]
+
+[[bench]]
+name = "heif_decode"
+harness = false
+required-features = ["heic"]
+
+[[bench]]
+name = "redaction_literals"
+harness = false
+required-features = ["redaction", "tokio-runtime"]
 
 [lints]
 workspace = true

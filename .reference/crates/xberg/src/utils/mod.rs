@@ -52,6 +52,43 @@ pub(crate) fn read_test_fixture(relative: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Ascending order over floats in which every NaN (either sign) sorts below all other values.
+///
+/// `f32::total_cmp` places a positive NaN above `+inf`, so a descending sort or a `max_by` would
+/// rank a NaN score first and let it take a top-k slot from a finite result. Use this as the
+/// `max_by` comparator, or swap its arguments for a descending sort, so NaN always ranks last.
+// Callers are feature-gated (`reranker`, `late-interaction`, `keywords-yake`, ...), so a narrow
+// build compiles this with no users and `-D warnings` rejects it. ~keep
+#[allow(dead_code)]
+pub(crate) fn cmp_nan_lowest(a: impl Into<f64>, b: impl Into<f64>) -> std::cmp::Ordering {
+    let (a, b) = (a.into(), b.into());
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.total_cmp(&b),
+    }
+}
+
+/// Descending order over floats in which every NaN sorts after all other values.
+// ~keep: see `cmp_nan_lowest` for the dead-code reason.
+#[allow(dead_code)]
+pub(crate) fn cmp_desc_nan_last(a: impl Into<f64>, b: impl Into<f64>) -> std::cmp::Ordering {
+    cmp_nan_lowest(b, a)
+}
+
+/// Ascending order over floats in which every NaN sorts after all other values.
+// ~keep: see `cmp_nan_lowest` for the dead-code reason.
+#[allow(dead_code)]
+pub(crate) fn cmp_asc_nan_last(a: impl Into<f64>, b: impl Into<f64>) -> std::cmp::Ordering {
+    let (a, b): (f64, f64) = (a.into(), b.into());
+    if a.is_nan() || b.is_nan() {
+        a.is_nan().cmp(&b.is_nan())
+    } else {
+        a.total_cmp(&b)
+    }
+}
+
 /// Strip a leading Unicode byte-order mark (U+FEFF) if present.
 ///
 /// `encoding_rs` removes a BOM when it drives the encoding choice, but detected
@@ -70,6 +107,10 @@ pub mod string_pool;
 /// XML helper utilities for tag-name extraction and attribute traversal.
 pub mod xml_utils;
 
+/// Helpers for a test that runs one ignored test in a child process with its own environment.
+#[cfg(test)]
+pub(crate) mod test_support;
+
 #[cfg(feature = "quality")]
 pub(crate) use string_utils::safe_decode;
 #[cfg(any(feature = "xml", feature = "office"))]
@@ -78,9 +119,10 @@ pub(crate) use xml_utils::xml_tag_name;
 /// Result of decoding raw bytes into UTF-8, reporting how the text was produced.
 ///
 /// Callers used to infer a lossy decode by checking the returned string for
-/// U+FFFD, but that check silently stops working under the `quality` feature: its
-/// mojibake cleanup strips every replacement character from the result before a
-/// caller can see it. `DecodeOutcome` records provenance at the point where a
+/// U+FFFD, but that check silently stops working under the `quality` feature: for a
+/// non-UTF-8 decode its mojibake cleanup strips every replacement character from the
+/// result before a caller can see it (valid UTF-8 is returned as written, so a
+/// U+FFFD there is real content). `DecodeOutcome` records provenance at the point where a
 /// fallback or replacement actually happens, before any such cleanup runs, so it
 /// reports the same thing regardless of which build produced it (#395).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +200,51 @@ pub(crate) fn decode_with_provenance(byte_data: &[u8], encoding: Option<&str>) -
         fell_back: false,
         replaced_characters,
     }
+}
+
+/// Lossy UTF-8 decode for input that is mostly valid UTF-8 with a few stray bytes.
+///
+/// Returns `None` unless the invalid bytes are at most 25% of the multi-byte UTF-8 content.
+/// Encoding detection on such input can read valid multi-byte text as a legacy single-byte
+/// encoding and turn it into mojibake, while a legacy-encoded file has almost no valid
+/// multi-byte sequences. The outcome reports `replaced_characters` because the stray bytes
+/// become U+FFFD.
+pub(crate) fn decode_if_mostly_utf8(content: &[u8]) -> Option<DecodeOutcome> {
+    let (mut valid_non_ascii, mut invalid) = (0usize, 0usize);
+    for chunk in content.utf8_chunks() {
+        valid_non_ascii += chunk.valid().bytes().filter(|b| !b.is_ascii()).count();
+        invalid += chunk.invalid().len();
+    }
+    if valid_non_ascii == 0 || invalid * 4 > valid_non_ascii {
+        return None;
+    }
+    Some(DecodeOutcome {
+        text: String::from_utf8_lossy(content).into_owned(),
+        fell_back: false,
+        replaced_characters: invalid > 0,
+    })
+}
+
+/// Decode the source of a plain-text markup format (Markdown, MDX, reStructuredText,
+/// Org, Djot, Typst) and strip a leading byte-order mark.
+///
+/// Valid UTF-8 is used exactly as before, and so is input that is mostly valid UTF-8
+/// (see [`decode_if_mostly_utf8`]). Other bytes go through [`decode_with_provenance`],
+/// the decoder plain text uses, so that a Markdown file saved as CP949, Shift_JIS or GBK
+/// is read in its encoding under `quality` instead of becoming replacement characters.
+/// Without `quality` the result is unchanged: a lossy UTF-8 decode. The outcome carries
+/// the provenance so the caller can warn about a lossy decode.
+pub(crate) fn decode_markup_source(content: &[u8]) -> DecodeOutcome {
+    let mut outcome = match std::str::from_utf8(content) {
+        Ok(text) => DecodeOutcome {
+            text: text.to_owned(),
+            fell_back: false,
+            replaced_characters: false,
+        },
+        Err(_) => decode_if_mostly_utf8(content).unwrap_or_else(|| decode_with_provenance(content, None)),
+    };
+    outcome.text = strip_bom(&outcome.text).to_owned();
+    outcome
 }
 
 #[cfg(any(
@@ -355,5 +442,71 @@ mod decode_provenance_tests {
         assert_eq!(outcome.text, "");
         assert!(!outcome.fell_back);
         assert!(!outcome.replaced_characters);
+    }
+    #[test]
+    fn nan_comparators_rank_every_nan_last() {
+        let mut desc = [1.0_f32, f32::NAN, 3.0, -f32::NAN, 2.0];
+        desc.sort_by(|a, b| cmp_desc_nan_last(*a, *b));
+        assert_eq!(&desc[..3], &[3.0, 2.0, 1.0]);
+        assert!(desc[3].is_nan() && desc[4].is_nan());
+
+        let mut asc = [1.0_f64, f64::NAN, 3.0, -f64::NAN, 2.0];
+        asc.sort_by(|a, b| cmp_asc_nan_last(*a, *b));
+        assert_eq!(&asc[..3], &[1.0, 2.0, 3.0]);
+        assert!(asc[3].is_nan() && asc[4].is_nan());
+
+        let best = [f32::NAN, 0.5, -f32::NAN]
+            .into_iter()
+            .max_by(|a, b| cmp_nan_lowest(*a, *b));
+        assert_eq!(best, Some(0.5));
+    }
+}
+
+#[cfg(test)]
+mod decode_markup_source_tests {
+    use super::*;
+
+    /// A Korean Markdown file as a Windows editor saves it in the legacy code page.
+    const KOREAN_MARKDOWN: &str = "# 건강검진 안내\n\n국민건강보험공단은 올해 건강검진 대상자에게 안내문을 보냈다. \
+검진은 가까운 지정 병원에서 받을 수 있으며, 비용은 공단이 부담한다. 문의는 고객센터로 하면 된다.\n";
+
+    fn cp949(text: &str) -> Vec<u8> {
+        let (bytes, _, had_errors) = encoding_rs::EUC_KR.encode(text);
+        assert!(!had_errors);
+        bytes.into_owned()
+    }
+
+    #[test]
+    fn should_keep_valid_utf8_and_strip_a_byte_order_mark() {
+        let source = format!("\u{FEFF}{KOREAN_MARKDOWN}");
+        assert_eq!(decode_markup_source(source.as_bytes()).text, KOREAN_MARKDOWN);
+    }
+
+    #[test]
+    fn should_keep_mostly_utf8_markup_with_one_stray_byte_as_utf8() {
+        let mut bytes = KOREAN_MARKDOWN.as_bytes().to_vec();
+        bytes.push(0xFF);
+        let outcome = decode_markup_source(&bytes);
+        assert_eq!(outcome.text, format!("{KOREAN_MARKDOWN}\u{FFFD}"));
+        assert!(outcome.replaced_characters);
+        assert!(!outcome.fell_back);
+    }
+
+    #[test]
+    fn should_not_treat_cp949_as_mostly_utf8() {
+        assert!(decode_if_mostly_utf8(&cp949(KOREAN_MARKDOWN)).is_none());
+    }
+
+    #[cfg(feature = "quality")]
+    #[test]
+    fn should_read_cp949_markup_in_its_encoding() {
+        assert_eq!(decode_markup_source(&cp949(KOREAN_MARKDOWN)).text, KOREAN_MARKDOWN);
+    }
+
+    #[cfg(not(feature = "quality"))]
+    #[test]
+    fn should_decode_non_utf8_markup_lossily_without_quality() {
+        let bytes = cp949(KOREAN_MARKDOWN);
+        assert_eq!(decode_markup_source(&bytes).text, String::from_utf8_lossy(&bytes));
     }
 }

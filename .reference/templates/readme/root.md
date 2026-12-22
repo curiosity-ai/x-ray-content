@@ -15,7 +15,7 @@
 
 Point Xberg at anything — a PDF, a scanned image, a spreadsheet, an audio file, a URL, a whole archive, or a source tree — and get back clean text, tables, metadata, and structured data. One engine handles format detection, reading, OCR, and extraction, so you never stitch a pipeline together from a dozen libraries.
 
-**107 formats · 141 file extensions** · **371 code languages** · **15 language bindings** · **6 output formats** · OCR · transcription · embeddings
+**116 formats · 152 file extensions** · **426 code languages** · **15 language bindings** · **6 output formats** · OCR · transcription · embeddings
 
 The fastest, most precise open-source document and PDF-to-Markdown engine — [see the benchmarks](https://xberg.io/benchmarks).
 
@@ -27,19 +27,41 @@ The fastest, most precise open-source document and PDF-to-Markdown engine — [s
 
 ---
 
+## Sponsors
+
+Xberg is MIT licensed and maintained in the open. Sponsorship funds its maintenance, benchmarks and releases.
+
+<p align="center">
+  <a href="https://mangoproxy.com/prod-isp-static/?utm_source=xberg_io&utm_medium=partner&utm_campaign=xberg_io_github">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/xberg-io/xberg/main/docs-site/public/assets/sponsors/mangoproxy-dark.svg">
+      <img alt="MangoProxy" height="48" src="https://raw.githubusercontent.com/xberg-io/xberg/main/docs-site/public/assets/sponsors/mangoproxy-light.svg">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://mangoproxy.com/prod-isp-static/?utm_source=xberg_io&utm_medium=partner&utm_campaign=xberg_io_github">MangoProxy</a> — Static ISP proxies. Use code <code>XBERG</code> for 7% off.</p>
+
+- **Xberg sponsor** ($250/month): your logo and link here and on the [Xberg docs](https://docs.xberg.io).
+- **Org sponsor** ($500/month): your logo and link in every xberg-io library and docs site, plus a release-notes mention.
+
+[Become a sponsor](https://github.com/sponsors/xberg-io).
+
+---
+
 ## What you get
 
 Point Xberg at anything — a PDF, a spreadsheet, a scanned image, an audio file, a URL, an archive, a source tree — and get back clean, structured content you can use right away. One core does the format detection, reading, and extraction, so you don't assemble a pipeline yourself. Call it from Rust, Python, Node.js, Go, Java, C#, Ruby, PHP, Elixir, Dart, Swift, Zig, WASM, Kotlin, or C FFI, and run it as a library, CLI tool, REST API, or MCP server.
 
 | Capability | What you get |
 |---|---|
-| **107 document formats** | PDFs, Office, images, HTML, email, e-books, scientific publications, and structured data across 141 file extensions, with intelligent MIME detection and bounded extraction controls. |
+| **116 document formats** | PDFs, Office, images, HTML, email, e-books, scientific publications, and structured data across 152 file extensions, with intelligent MIME detection and bounded extraction controls. |
 | **URLs & the web** | Point Xberg at an `http(s)` URL — it fetches and extracts a single document, or crawls and follows links (Auto / Document / Crawl modes via the [crawlberg](https://github.com/xberg-io/crawlberg) engine). *Requires the `url-ingestion` feature.* |
 | **Audio & video transcription** | Speech-to-text from MP3, M4A, WAV, WebM, and MP4 tracks via Whisper ONNX (tiny → large-v3). *Requires the `transcription` feature.* |
 | **Archives, traversed** | List and **recursively** extract nested `.zip`, `.tar`, `.gz`, `.7z` — documents inside documents — guarded by zip-bomb, compression-ratio, and nesting-depth limits. |
 | **OCR on demand** | Tesseract, PaddleOCR, Candle, or VLM backends — fallback chains, confidence scores, language auto-detection, extensible via plugins. |
 | **Layout & tables** | ML layout models (PP-DocLayout-V3, RT-DETR) and table structure (TATR, SLANet) reconstruct reading order and cell grids for clean Markdown. |
-| **Code intelligence** | Functions, classes, imports, symbols, docstrings from 371 programming languages. Syntax-aware chunking for RAG pipelines. |
+| **Code intelligence** | Functions, classes, imports, symbols, docstrings from 426 programming languages. Syntax-aware chunking for RAG pipelines. |
 | **Embeddings & search** | Local (ONNX) or provider-hosted embeddings (165 providers via liter-llm), sparse and late-interaction, cross-encoder reranking. |
 | **Enrichment** | NER, keyword extraction (YAKE/RAKE), summarization, translation, redaction, page classification, QR detection, language detection, token reduction (TOON). |
 | **Structured extraction** | Schema-driven JSON straight from any document via local (Ollama, LM Studio, vLLM) or hosted LLMs — no prompt engineering. |
@@ -60,6 +82,15 @@ Point Xberg at anything — a PDF, a spreadsheet, a scanned image, an audio file
 ```sh
 pip install xberg
 ```
+
+For archived versions and the PyPI storage fallback:
+
+```sh
+pip install xberg --extra-index-url https://xberg-io.github.io/python-wheels/simple/
+```
+
+PyPI keeps all releases in the current minor and the latest stable patch of each
+older minor. See the [permanent archive and retention policy](https://github.com/xberg-io/python-wheels#pypi-retention-policy).
 
 See [Python README](https://github.com/xberg-io/xberg/tree/main/packages/python) for full documentation.
 
@@ -91,7 +122,7 @@ See [Rust README](https://github.com/xberg-io/xberg/tree/main/crates/xberg) for 
 <summary><strong>Go</strong></summary>
 
 ```sh
-go get github.com/xberg-io/xberg/packages/go@latest
+go get github.com/xberg-io/xberg/packages/go/v2@latest
 ```
 
 > ⚠️ The repository root is not a Go module — `go get github.com/xberg-io/xberg` will fail.
@@ -269,6 +300,23 @@ See [MCP integration guide](https://docs.xberg.io/guides/mcp-integration/).
 
 Install the Xberg plugin from [`xberg-io/xberg`](https://github.com/xberg-io/xberg). Ships extraction APIs, OCR backends, configuration, and language conventions.
 
+The bundle targets Claude Code, Codex, Cursor, Gemini CLI, Kimi, OpenCode, Factory Droid,
+Hermes, Pi, Agent Plugins and GitHub Copilot CLI. Read [the plugin guide](https://github.com/xberg-io/xberg/blob/main/plugin/README.md)
+for runtime resources, CLI prerequisites and configuration. MCP-capable adapters expose the
+product's tools; Hermes uses a local stdio bridge and explicitly selected skills. Pi loads
+skills and prompt templates and requires the product CLI for executable operations.
+
+Install only the public [Agent Skills](https://github.com/xberg-io/xberg/tree/main/skills),
+without a plugin or MCP registration, using the [skills CLI](https://github.com/vercel-labs/skills):
+
+```sh
+npx skills add xberg-io/xberg --list
+npx skills add xberg-io/xberg
+```
+
+Choose the skills and target agents interactively. Installing instructions does not install the
+product CLI or configure provider credentials.
+
 <details open>
 <summary><strong>Claude Code</strong></summary>
 
@@ -300,9 +348,14 @@ Settings → Plugins → Add from URL → `https://github.com/xberg-io/xberg`, t
 <details>
 <summary><strong>Gemini CLI</strong></summary>
 
-```text
-gemini extensions install https://github.com/xberg-io/xberg
+From a checkout of this repository:
+
+```sh
+gemini extensions install ./plugin
 ```
+
+The manifest is inside `plugin/`. See the [Gemini extension reference](https://geminicli.com/docs/extensions/reference/)
+for local installation and updates.
 
 </details>
 
@@ -323,6 +376,28 @@ droid plugin install xberg@xberg
 copilot plugin marketplace add https://github.com/xberg-io/xberg
 copilot plugin install xberg@xberg
 ```
+
+</details>
+
+<details>
+<summary><strong>Pi</strong></summary>
+
+Install from a local checkout now:
+
+```bash
+pi install ./plugin
+```
+
+After the next plugin release, install the same package used by OpenCode:
+
+```bash
+pi install npm:@xberg-io/opencode-xberg
+```
+
+Pi loads the bundled skills and prompt templates. Use `/xberg-extract` and `/xberg-ocr`
+to start a task. Install the CLI separately as
+shown in [the plugin README](https://github.com/xberg-io/xberg/blob/main/plugin/README.md).
+This package does not register MCP servers, hooks, or executable extensions in Pi.
 
 </details>
 
@@ -371,9 +446,9 @@ Common use cases — see [Quick start guide](https://docs.xberg.io/getting-start
 <details>
 <summary><strong>Full feature list</strong></summary>
 
-### Supported File Formats (107 formats · 141 file extensions · 56 MIME aliases)
+### Supported File Formats (116 formats · 152 file extensions · 56 MIME aliases)
 
-107 formats across 140 unique file extensions, with 56 compatibility MIME aliases, intelligent format detection, and comprehensive metadata extraction.
+116 formats across 140 unique file extensions, with 56 compatibility MIME aliases, intelligent format detection, and comprehensive metadata extraction.
 
 #### Office Documents
 
@@ -429,9 +504,9 @@ Common use cases — see [Quick start guide](https://docs.xberg.io/getting-start
 | **Text notebooks** | `.ipynb`, `.md`, `.py`, `.R`, `.jl` | Jupyter, MyST-NB, Jupytext percent/light, saved outputs, cell visibility tags |
 | **Publishing** | `.fb2`, `.docbook`, `.dbk`, `.docbook4`, `.docbook5`, `.opml` | FictionBook, DocBook XML, OPML outlines |
 
-### Code Intelligence (371 Languages)
+### Code Intelligence (426 Languages)
 
-Extract structure from 371 programming languages via tree-sitter:
+Extract structure from 426 programming languages via tree-sitter:
 
 | Feature | Description |
 |---------|-------------|
@@ -595,9 +670,9 @@ Join our [Discord community](https://discord.gg/xt9WY3GnKR) for questions and di
 
 ## Part of Xberg.io
 
-- [Xberg](https://github.com/xberg-io/xberg) — the open-source content-intelligence engine: text, tables, and metadata from 107 formats (141 file extensions), with OCR, transcription, and code intelligence. MIT.
-- [Xberg Pro](https://xberg.io) — a complete self-hosted content-intelligence backend in a single container. Commercial.
-- [Xberg Enterprise](https://xberg.io) — the distributed, governed content-intelligence platform, scaled on Kubernetes with team governance and support. Commercial.
+- [Xberg](https://github.com/xberg-io/xberg) — the open-source content-intelligence engine: text, tables, and metadata from 116 formats (152 file extensions), with OCR, transcription, and code intelligence. MIT.
+- [Xberg Pro](https://pro.xberg.io) — a complete self-hosted content-intelligence backend in a single container. Commercial.
+- [Xberg Enterprise](https://pro.xberg.io) — the distributed, governed content-intelligence platform, scaled on Kubernetes with team governance and support. Commercial.
 - [crawlberg](https://github.com/xberg-io/crawlberg) — web crawling and scraping with HTML→Markdown and headless-Chrome fallback.
 - [html-to-markdown](https://github.com/xberg-io/html-to-markdown) — fast, lossless HTML→Markdown engine.
 - [liter-llm](https://github.com/xberg-io/liter-llm) — universal LLM API client with native bindings for 14 languages and 165 providers.

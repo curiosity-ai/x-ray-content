@@ -11,9 +11,13 @@
 //!
 //! PDF Spec: ISO 32000-1:2008 §7.4.6 (CCITTFaxDecode); algorithm: ITU-T T.6/T.4.
 
+use crate::decoders::ccitt_tables::{BLACK_CODES, WHITE_CODES};
 use crate::decoders::{CcittParams, StreamDecoder};
 use crate::error::{Error, Result};
 use crate::extractors::ccitt_bilevel::{append_transition_row, transitions_to_bytes};
+
+mod strict;
+pub use strict::decode_complete_group4;
 
 /// CCITTFaxDecode stream filter (pass-through).
 ///
@@ -22,8 +26,8 @@ use crate::extractors::ccitt_bilevel::{append_transition_row, transitions_to_byt
 pub struct CcittFaxDecoder;
 
 impl StreamDecoder for CcittFaxDecoder {
-    fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
-        tracing::debug!(filter = "CCITTFaxDecode", bytes = input.len(), "pass-through");
+    fn decode(&self, input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
+        super::check_output_cap(self.name(), input.len(), max_output_bytes)?;
         Ok(input.to_vec())
     }
 
@@ -53,19 +57,26 @@ pub struct CcittDecoded {
 /// undecodable) — the caller may then fall back.
 /// `BlackIs1` is NOT applied here; the caller owns that inversion.
 pub fn decode(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
-    let width = params.columns as u16;
+    decode_with_cap(data, params, default_output_cap())
+}
+
+/// [`decode`] with an explicit output cap, enforced both on the declared `/Rows`
+/// reservation and on the bytes accumulated as rows are appended, so a stream with
+/// no `/Rows` cannot grow past it either.
+fn decode_with_cap(data: &[u8], params: &CcittParams, max_output_bytes: usize) -> Result<CcittDecoded> {
+    let width = column_width(params)?;
     if width == 0 {
         return Err(Error::Decode("CCITT decode requires /Columns".to_string()));
     }
     if !params.is_group_4() {
-        return decode_g3(data, params);
+        return decode_g3(data, params, max_output_bytes);
     }
 
     let bytes_per_row = (width as usize).div_ceil(8);
     let mut reader = BitReader::new(data);
     let mut reference = transition_buffer(width)?;
     let mut current = transition_buffer(width)?;
-    let mut out = packed_output_buffer(bytes_per_row, params.rows)?;
+    let mut out = packed_output_buffer_with_cap(bytes_per_row, params.rows, max_output_bytes)?;
     let mut decoded_rows = 0usize;
     let mut byte_align = params.encoded_byte_align;
     let mut recovered = false;
@@ -94,7 +105,7 @@ pub fn decode(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
         }
 
         current.clear();
-        match decode_row_g4(&mut reader, &reference, width, &mut current) {
+        match decode_row_g4::<false>(&mut reader, &reference, width, &mut current) {
             RowStatus::EndOfBlock => break,
             RowStatus::AllocationFailed => {
                 return Err(Error::Decode("Unable to grow CCITT row transition buffer".to_string()));
@@ -108,24 +119,14 @@ pub fn decode(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
             }
             RowStatus::Ok => {
                 append_transition_row(&mut out, &current, width as usize)?;
+                super::check_output_cap("CCITTFaxDecode", out.len(), max_output_bytes)?;
                 std::mem::swap(&mut reference, &mut current);
                 decoded_rows += 1;
             }
         }
     }
 
-    if let Some(h) = params.rows {
-        let white_row = transitions_to_bytes::<u16>(&[], width as usize)?;
-        while out.len() / bytes_per_row.max(1) < h as usize {
-            out.try_reserve(white_row.len()).map_err(|_| {
-                Error::Decode(format!(
-                    "Unable to grow CCITT output by {} padding bytes",
-                    white_row.len()
-                ))
-            })?;
-            out.extend_from_slice(&white_row);
-        }
-    }
+    pad_to_declared_rows(&mut out, bytes_per_row, width, params.rows)?;
 
     if out.is_empty() {
         return Err(Error::Decode("CCITT: no output produced".to_string()));
@@ -145,14 +146,14 @@ pub fn decode(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
 /// tolerated whether or not `/EndOfLine` is declared; six consecutive EOLs is the
 /// return-to-control terminator. Shares the run tables, reference-line walk and
 /// recovery contract with the Group 4 path. `BlackIs1` is the caller's to apply.
-fn decode_g3(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
-    let width = params.columns as u16;
+fn decode_g3(data: &[u8], params: &CcittParams, max_output_bytes: usize) -> Result<CcittDecoded> {
+    let width = column_width(params)?;
     let two_dimensional = params.k > 0;
     let bytes_per_row = (width as usize).div_ceil(8);
     let mut reader = BitReader::new(data);
     let mut reference = transition_buffer(width)?;
     let mut current = transition_buffer(width)?;
-    let mut out = packed_output_buffer(bytes_per_row, params.rows)?;
+    let mut out = packed_output_buffer_with_cap(bytes_per_row, params.rows, max_output_bytes)?;
     let mut decoded_rows = 0usize;
     let mut byte_align = params.encoded_byte_align;
     let mut recovered = false;
@@ -179,23 +180,15 @@ fn decode_g3(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
             break;
         }
 
-        let one_d = if two_dimensional {
-            match reader.peek(1) {
-                Some(b) => {
-                    reader.consume(1);
-                    b == 1
-                }
-                None => break,
-            }
-        } else {
-            true
+        let Some(one_d) = decide_one_d(&mut reader, two_dimensional) else {
+            break;
         };
 
         current.clear();
         let status = if one_d {
             decode_row_g3_1d(&mut reader, width, &mut current)
         } else {
-            decode_row_g4(&mut reader, &reference, width, &mut current)
+            decode_row_g4::<false>(&mut reader, &reference, width, &mut current)
         };
         match status {
             RowStatus::EndOfBlock => break,
@@ -211,24 +204,14 @@ fn decode_g3(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
             }
             RowStatus::Ok => {
                 append_transition_row(&mut out, &current, width as usize)?;
+                super::check_output_cap("CCITTFaxDecode", out.len(), max_output_bytes)?;
                 std::mem::swap(&mut reference, &mut current);
                 decoded_rows += 1;
             }
         }
     }
 
-    if let Some(h) = params.rows {
-        let white_row = transitions_to_bytes::<u16>(&[], width as usize)?;
-        while out.len() / bytes_per_row.max(1) < h as usize {
-            out.try_reserve(white_row.len()).map_err(|_| {
-                Error::Decode(format!(
-                    "Unable to grow CCITT output by {} padding bytes",
-                    white_row.len()
-                ))
-            })?;
-            out.extend_from_slice(&white_row);
-        }
-    }
+    pad_to_declared_rows(&mut out, bytes_per_row, width, params.rows)?;
     if out.is_empty() {
         return Err(Error::Decode("CCITT G3: no output produced".to_string()));
     }
@@ -240,7 +223,25 @@ fn decode_g3(data: &[u8], params: &CcittParams) -> Result<CcittDecoded> {
     })
 }
 
+fn column_width(params: &CcittParams) -> Result<u16> {
+    u16::try_from(params.columns).map_err(|_| {
+        Error::Decode(format!(
+            "CCITT /Columns {} exceeds the supported maximum of {}",
+            params.columns,
+            u16::MAX
+        ))
+    })
+}
+
+fn default_output_cap() -> usize {
+    usize::try_from(super::flate::DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap_or(usize::MAX)
+}
+
 fn packed_output_buffer(bytes_per_row: usize, rows: Option<u32>) -> Result<Vec<u8>> {
+    packed_output_buffer_with_cap(bytes_per_row, rows, default_output_cap())
+}
+
+fn packed_output_buffer_with_cap(bytes_per_row: usize, rows: Option<u32>, cap: usize) -> Result<Vec<u8>> {
     let Some(rows) = rows else {
         return Ok(Vec::new());
     };
@@ -249,6 +250,7 @@ fn packed_output_buffer(bytes_per_row: usize, rows: Option<u32>) -> Result<Vec<u
     let capacity = bytes_per_row
         .checked_mul(rows)
         .ok_or_else(|| Error::Decode("CCITT packed output size overflow".to_string()))?;
+    super::check_output_cap("CCITTFaxDecode", capacity, cap)?;
     let mut output = Vec::new();
     output
         .try_reserve_exact(capacity)
@@ -263,6 +265,39 @@ fn transition_buffer(width: u16) -> Result<Vec<u16>> {
         .try_reserve_exact(capacity)
         .map_err(|_| Error::Decode(format!("Unable to allocate {capacity} CCITT row transitions")))?;
     Ok(transitions)
+}
+
+/// Pad `out` with white rows until it holds `rows` (a no-op if `rows` is `None`, meaning the
+/// declared height is unknown). Shared by [`decode`] and [`decode_g3`], which both decode fewer
+/// rows than `/Rows` declares on a truncated/damaged stream and must fill the remainder.
+fn pad_to_declared_rows(out: &mut Vec<u8>, bytes_per_row: usize, width: u16, rows: Option<u32>) -> Result<()> {
+    let Some(rows) = rows else {
+        return Ok(());
+    };
+    let white_row = transitions_to_bytes::<u16>(&[], width as usize)?;
+    while out.len() / bytes_per_row.max(1) < rows as usize {
+        out.try_reserve(white_row.len()).map_err(|_| {
+            Error::Decode(format!(
+                "Unable to grow CCITT output by {} padding bytes",
+                white_row.len()
+            ))
+        })?;
+        out.extend_from_slice(&white_row);
+    }
+    Ok(())
+}
+
+/// Determine whether the next Group 3 row uses 1-D or 2-D coding: always 1-D
+/// when the stream isn't mixed (`K <= 0`), otherwise read the tag bit that
+/// follows the row's EOL (`1` = 1-D, `0` = 2-D-relative). `None` means the
+/// stream ended before the tag bit could be read.
+fn decide_one_d(reader: &mut BitReader, two_dimensional: bool) -> Option<bool> {
+    if !two_dimensional {
+        return Some(true);
+    }
+    let b = reader.peek(1)?;
+    reader.consume(1);
+    Some(b == 1)
 }
 
 /// Decode one Group 3 1-D (Modified Huffman) row: runs alternate white→black
@@ -523,7 +558,12 @@ fn try_push_transition(transitions: &mut Vec<u16>, position: u16) -> bool {
 /// Decode one G4 (T.6) row relative to `reference`, pushing color-flip column
 /// positions (first run white) into `current`. Ported from the verified `fax`
 /// crate `Group4Decoder::advance`.
-fn decode_row_g4(reader: &mut BitReader, reference: &[u16], width: u16, current: &mut Vec<u16>) -> RowStatus {
+fn decode_row_g4<const STRICT: bool>(
+    reader: &mut BitReader,
+    reference: &[u16],
+    width: u16,
+    current: &mut Vec<u16>,
+) -> RowStatus {
     let mut pos = 0usize;
     let mut a0: u16 = 0;
     let mut black = false;
@@ -541,17 +581,25 @@ fn decode_row_g4(reader: &mut BitReader, reference: &[u16], width: u16, current:
                 } else if next_color(reference, &mut pos, a0, !black, false).is_none() {
                     return RowStatus::Error;
                 }
-                if let Some(b2) = ref_next(reference, &mut pos) {
-                    a0 = b2;
+                match ref_next(reference, &mut pos) {
+                    Some(b2) if !STRICT || b2 > a0 => a0 = b2,
+                    _ if STRICT => return RowStatus::Error,
+                    _ => {}
                 }
             }
             Mode::Vertical(delta) => {
                 let b1 = next_color(reference, &mut pos, a0, !black, start_of_row).unwrap_or(width);
                 let a1i = b1 as i32 + delta as i32;
                 if a1i < 0 || a1i > width as i32 {
+                    if STRICT {
+                        return RowStatus::Error;
+                    }
                     break;
                 }
                 let a1 = a1i as u16;
+                if STRICT && !advances_at_row_edge(a0, a1, start_of_row) {
+                    return RowStatus::Error;
+                }
                 if a1 < width && !try_push_transition(current, a1) {
                     return RowStatus::AllocationFailed;
                 }
@@ -561,34 +609,11 @@ fn decode_row_g4(reader: &mut BitReader, reference: &[u16], width: u16, current:
                     seek_back(reference, &mut pos, a0);
                 }
             }
-            Mode::Horizontal => {
-                let r1 = match read_run(reader, !black) {
-                    Some(v) => v,
-                    None => return RowStatus::Error,
-                };
-                let r2 = match read_run(reader, black) {
-                    Some(v) => v,
-                    None => return RowStatus::Error,
-                };
-                let a1 = match a0.checked_add(r1) {
-                    Some(v) => v,
-                    None => return RowStatus::Error,
-                };
-                let a2 = match a1.checked_add(r2) {
-                    Some(v) => v,
-                    None => return RowStatus::Error,
-                };
-                if a1 < width && !try_push_transition(current, a1) {
-                    return RowStatus::AllocationFailed;
-                }
-                if a2 >= width {
-                    break;
-                }
-                if !try_push_transition(current, a2) {
-                    return RowStatus::AllocationFailed;
-                }
-                a0 = a2;
-            }
+            Mode::Horizontal => match decode_horizontal::<STRICT>(reader, current, width, black, a0, start_of_row) {
+                HorizontalStep::Advance(new_a0) => a0 = new_a0,
+                HorizontalStep::EndOfRow => break,
+                HorizontalStep::Status(status) => return status,
+            },
             Mode::Extension => return RowStatus::Error,
             Mode::Eof => return RowStatus::EndOfBlock,
         }
@@ -600,224 +625,62 @@ fn decode_row_g4(reader: &mut BitReader, reference: &[u16], width: u16, current:
     RowStatus::Ok
 }
 
-// ---------------------------------------------------------------------------
-// Modified-Huffman run tables (generated from ITU-T T.4, verified prefix-free).
-// (len_bits, code, run_length); make-up codes have run >= 64.
-// --------------------------------------------------------------------------- ~keep
+fn advances_at_row_edge(previous: u16, next: u16, start_of_row: bool) -> bool {
+    next > previous || (start_of_row && next == previous)
+}
 
-static WHITE_CODES: &[(u8, u16, u16)] = &[
-    (4, 0b0111, 2),
-    (4, 0b1000, 3),
-    (4, 0b1011, 4),
-    (4, 0b1100, 5),
-    (4, 0b1110, 6),
-    (4, 0b1111, 7),
-    (5, 0b00111, 10),
-    (5, 0b01000, 11),
-    (5, 0b10010, 128),
-    (5, 0b10011, 8),
-    (5, 0b10100, 9),
-    (5, 0b11011, 64),
-    (6, 0b000011, 13),
-    (6, 0b000111, 1),
-    (6, 0b001000, 12),
-    (6, 0b010111, 192),
-    (6, 0b011000, 1664),
-    (6, 0b101010, 16),
-    (6, 0b101011, 17),
-    (6, 0b110100, 14),
-    (6, 0b110101, 15),
-    (7, 0b0000011, 22),
-    (7, 0b0000100, 23),
-    (7, 0b0001000, 20),
-    (7, 0b0001100, 19),
-    (7, 0b0010011, 26),
-    (7, 0b0010111, 21),
-    (7, 0b0011000, 28),
-    (7, 0b0100100, 27),
-    (7, 0b0100111, 18),
-    (7, 0b0101000, 24),
-    (7, 0b0101011, 25),
-    (7, 0b0110111, 256),
-    (8, 0b00000010, 29),
-    (8, 0b00000011, 30),
-    (8, 0b00000100, 45),
-    (8, 0b00000101, 46),
-    (8, 0b00001010, 47),
-    (8, 0b00001011, 48),
-    (8, 0b00010010, 33),
-    (8, 0b00010011, 34),
-    (8, 0b00010100, 35),
-    (8, 0b00010101, 36),
-    (8, 0b00010110, 37),
-    (8, 0b00010111, 38),
-    (8, 0b00011010, 31),
-    (8, 0b00011011, 32),
-    (8, 0b00100100, 53),
-    (8, 0b00100101, 54),
-    (8, 0b00101000, 39),
-    (8, 0b00101001, 40),
-    (8, 0b00101010, 41),
-    (8, 0b00101011, 42),
-    (8, 0b00101100, 43),
-    (8, 0b00101101, 44),
-    (8, 0b00110010, 61),
-    (8, 0b00110011, 62),
-    (8, 0b00110100, 63),
-    (8, 0b00110101, 0),
-    (8, 0b00110110, 320),
-    (8, 0b00110111, 384),
-    (8, 0b01001010, 59),
-    (8, 0b01001011, 60),
-    (8, 0b01010010, 49),
-    (8, 0b01010011, 50),
-    (8, 0b01010100, 51),
-    (8, 0b01010101, 52),
-    (8, 0b01011000, 55),
-    (8, 0b01011001, 56),
-    (8, 0b01011010, 57),
-    (8, 0b01011011, 58),
-    (8, 0b01100100, 448),
-    (8, 0b01100101, 512),
-    (8, 0b01100111, 640),
-    (8, 0b01101000, 576),
-    (9, 0b010011000, 1472),
-    (9, 0b010011001, 1536),
-    (9, 0b010011010, 1600),
-    (9, 0b010011011, 1728),
-    (9, 0b011001100, 704),
-    (9, 0b011001101, 768),
-    (9, 0b011010010, 832),
-    (9, 0b011010011, 896),
-    (9, 0b011010100, 960),
-    (9, 0b011010101, 1024),
-    (9, 0b011010110, 1088),
-    (9, 0b011010111, 1152),
-    (9, 0b011011000, 1216),
-    (9, 0b011011001, 1280),
-    (9, 0b011011010, 1344),
-    (9, 0b011011011, 1408),
-    (11, 0b00000001000, 1792),
-    (11, 0b00000001100, 1856),
-    (11, 0b00000001101, 1920),
-    (12, 0b000000010010, 1984),
-    (12, 0b000000010011, 2048),
-    (12, 0b000000010100, 2112),
-    (12, 0b000000010101, 2176),
-    (12, 0b000000010110, 2240),
-    (12, 0b000000010111, 2304),
-    (12, 0b000000011100, 2368),
-    (12, 0b000000011101, 2432),
-    (12, 0b000000011110, 2496),
-    (12, 0b000000011111, 2560),
-];
+/// Outcome of decoding one Horizontal-mode code pair within a G4/G3 row.
+enum HorizontalStep {
+    /// Row continues; `a0` advances to this position.
+    Advance(u16),
+    /// The second run reached or passed the right edge — the row is complete.
+    EndOfRow,
+    /// A terminal row failure (bad run code or buffer growth failure).
+    Status(RowStatus),
+}
 
-static BLACK_CODES: &[(u8, u16, u16)] = &[
-    (2, 0b10, 3),
-    (2, 0b11, 2),
-    (3, 0b010, 1),
-    (3, 0b011, 4),
-    (4, 0b0010, 6),
-    (4, 0b0011, 5),
-    (5, 0b00011, 7),
-    (6, 0b000100, 9),
-    (6, 0b000101, 8),
-    (7, 0b0000100, 10),
-    (7, 0b0000101, 11),
-    (7, 0b0000111, 12),
-    (8, 0b00000100, 13),
-    (8, 0b00000111, 14),
-    (9, 0b000011000, 15),
-    (10, 0b0000001000, 18),
-    (10, 0b0000001111, 64),
-    (10, 0b0000010111, 16),
-    (10, 0b0000011000, 17),
-    (10, 0b0000110111, 0),
-    (11, 0b00000001000, 1792),
-    (11, 0b00000001100, 1856),
-    (11, 0b00000001101, 1920),
-    (11, 0b00000010111, 24),
-    (11, 0b00000011000, 25),
-    (11, 0b00000101000, 23),
-    (11, 0b00000110111, 22),
-    (11, 0b00001100111, 19),
-    (11, 0b00001101000, 20),
-    (11, 0b00001101100, 21),
-    (12, 0b000000010010, 1984),
-    (12, 0b000000010011, 2048),
-    (12, 0b000000010100, 2112),
-    (12, 0b000000010101, 2176),
-    (12, 0b000000010110, 2240),
-    (12, 0b000000010111, 2304),
-    (12, 0b000000011100, 2368),
-    (12, 0b000000011101, 2432),
-    (12, 0b000000011110, 2496),
-    (12, 0b000000011111, 2560),
-    (12, 0b000000100100, 52),
-    (12, 0b000000100111, 55),
-    (12, 0b000000101000, 56),
-    (12, 0b000000101011, 59),
-    (12, 0b000000101100, 60),
-    (12, 0b000000110011, 320),
-    (12, 0b000000110100, 384),
-    (12, 0b000000110101, 448),
-    (12, 0b000000110111, 53),
-    (12, 0b000000111000, 54),
-    (12, 0b000001010010, 50),
-    (12, 0b000001010011, 51),
-    (12, 0b000001010100, 44),
-    (12, 0b000001010101, 45),
-    (12, 0b000001010110, 46),
-    (12, 0b000001010111, 47),
-    (12, 0b000001011000, 57),
-    (12, 0b000001011001, 58),
-    (12, 0b000001011010, 61),
-    (12, 0b000001011011, 256),
-    (12, 0b000001100100, 48),
-    (12, 0b000001100101, 49),
-    (12, 0b000001100110, 62),
-    (12, 0b000001100111, 63),
-    (12, 0b000001101000, 30),
-    (12, 0b000001101001, 31),
-    (12, 0b000001101010, 32),
-    (12, 0b000001101011, 33),
-    (12, 0b000001101100, 40),
-    (12, 0b000001101101, 41),
-    (12, 0b000011001000, 128),
-    (12, 0b000011001001, 192),
-    (12, 0b000011001010, 26),
-    (12, 0b000011001011, 27),
-    (12, 0b000011001100, 28),
-    (12, 0b000011001101, 29),
-    (12, 0b000011010010, 34),
-    (12, 0b000011010011, 35),
-    (12, 0b000011010100, 36),
-    (12, 0b000011010101, 37),
-    (12, 0b000011010110, 38),
-    (12, 0b000011010111, 39),
-    (12, 0b000011011010, 42),
-    (12, 0b000011011011, 43),
-    (13, 0b0000001001010, 640),
-    (13, 0b0000001001011, 704),
-    (13, 0b0000001001100, 768),
-    (13, 0b0000001001101, 832),
-    (13, 0b0000001010010, 1280),
-    (13, 0b0000001010011, 1344),
-    (13, 0b0000001010100, 1408),
-    (13, 0b0000001010101, 1472),
-    (13, 0b0000001011010, 1536),
-    (13, 0b0000001011011, 1600),
-    (13, 0b0000001100100, 1664),
-    (13, 0b0000001100101, 1728),
-    (13, 0b0000001101100, 512),
-    (13, 0b0000001101101, 576),
-    (13, 0b0000001110010, 896),
-    (13, 0b0000001110011, 960),
-    (13, 0b0000001110100, 1024),
-    (13, 0b0000001110101, 1088),
-    (13, 0b0000001110110, 1152),
-    (13, 0b0000001110111, 1216),
-];
+/// T.6/T.4 Horizontal mode: read two runs (opposite-color-first) and push up
+/// to two transition columns. Split out of [`decode_row_g4`] purely to bring
+/// that function's cyclomatic complexity under the repo's linter cap; the
+/// logic is unchanged from the inline `Mode::Horizontal` arm.
+fn decode_horizontal<const STRICT: bool>(
+    reader: &mut BitReader,
+    current: &mut Vec<u16>,
+    width: u16,
+    black: bool,
+    a0: u16,
+    start_of_row: bool,
+) -> HorizontalStep {
+    let r1 = match read_run(reader, !black) {
+        Some(v) => v,
+        None => return HorizontalStep::Status(RowStatus::Error),
+    };
+    let r2 = match read_run(reader, black) {
+        Some(v) => v,
+        None => return HorizontalStep::Status(RowStatus::Error),
+    };
+    let a1 = match a0.checked_add(r1) {
+        Some(v) => v,
+        None => return HorizontalStep::Status(RowStatus::Error),
+    };
+    let a2 = match a1.checked_add(r2) {
+        Some(v) => v,
+        None => return HorizontalStep::Status(RowStatus::Error),
+    };
+    if STRICT && (a2 > width || (r1 == 0 && !start_of_row) || (r2 == 0 && a1 != width)) {
+        return HorizontalStep::Status(RowStatus::Error);
+    }
+    if a1 < width && !try_push_transition(current, a1) {
+        return HorizontalStep::Status(RowStatus::AllocationFailed);
+    }
+    if a2 >= width {
+        return HorizontalStep::EndOfRow;
+    }
+    if !try_push_transition(current, a2) {
+        return HorizontalStep::Status(RowStatus::AllocationFailed);
+    }
+    HorizontalStep::Advance(a2)
+}
 
 #[cfg(test)]
 mod tests {
@@ -827,7 +690,7 @@ mod tests {
     fn test_ccitt_decode_passthrough() {
         let decoder = CcittFaxDecoder;
         let ccitt_data = b"\x00\x01\x02\x03";
-        assert_eq!(decoder.decode(ccitt_data).unwrap(), ccitt_data);
+        assert_eq!(decoder.decode(ccitt_data, 0).unwrap(), ccitt_data);
     }
 
     #[test]
@@ -849,6 +712,10 @@ mod tests {
     }
 
     fn p(params: CcittParams, bits: &str) -> Result<CcittDecoded> {
+        decode(&pack_bits(bits), &params)
+    }
+
+    fn pack_bits(bits: &str) -> Vec<u8> {
         // Pack an MSB-first bit string into bytes (zero-padded to a byte). ~keep
         let mut bytes = Vec::new();
         let mut acc = 0u8;
@@ -865,7 +732,38 @@ mod tests {
         if n > 0 {
             bytes.push(acc << (8 - n));
         }
-        decode(&bytes, &params)
+        bytes
+    }
+
+    #[test]
+    fn strict_group4_requires_exact_rows_trailer_and_padding() {
+        let valid = pack_bits("001 1000 11 1 000000000001 000000000001");
+        assert_eq!(decode_complete_group4(&valid, 8, 1, 1024).unwrap(), [0x18]);
+        assert!(decode_complete_group4(&valid, 8, 2, 1024).is_err());
+        assert!(decode_complete_group4(&valid, 8, 1, 32).is_err());
+        assert!(decode_complete_group4(&valid[..valid.len() - 1], 8, 1, 1024).is_err());
+        let mut nonzero_padding = valid.clone();
+        *nonzero_padding.last_mut().unwrap() |= 1;
+        assert!(decode_complete_group4(&nonzero_padding, 8, 1, 1024).is_err());
+        let mut extra = valid;
+        extra.push(0);
+        assert!(decode_complete_group4(&extra, 8, 1, 1024).is_err());
+    }
+
+    #[test]
+    fn strict_group4_rejects_rows_the_renderer_can_recover() {
+        let params = CcittParams {
+            k: -1,
+            columns: 8,
+            rows: Some(1),
+            ..Default::default()
+        };
+        for row in ["011", "001 10100 010", "001 00110101 0000110111 1"] {
+            let stream = pack_bits(&format!("{row} 000000000001 000000000001"));
+            let recovered = decode(&stream, &params).unwrap();
+            assert_eq!(recovered.rows_decoded, 1);
+            assert!(decode_complete_group4(&stream, 8, 1, 1024).is_err(), "{row}");
+        }
     }
 
     #[test]
@@ -1099,5 +997,67 @@ mod tests {
     fn packed_output_buffer_rejects_size_overflow() {
         let result = packed_output_buffer(usize::MAX, Some(2));
         assert!(matches!(result, Err(Error::Decode(message)) if message.contains("size overflow")));
+    }
+
+    #[test]
+    fn huge_declared_rows_are_rejected_before_allocating() {
+        let params = CcittParams {
+            k: -1,
+            columns: 65535,
+            rows: Some(2_000_000),
+            ..Default::default()
+        };
+        let result = p(params, "1");
+        assert!(matches!(result, Err(Error::Decode(message)) if message.contains("safety limit")));
+    }
+
+    #[test]
+    fn huge_declared_rows_are_rejected_for_group3() {
+        let params = CcittParams {
+            k: 0,
+            columns: 65535,
+            rows: Some(2_000_000),
+            ..Default::default()
+        };
+        let result = p(params, "1");
+        assert!(matches!(result, Err(Error::Decode(message)) if message.contains("safety limit")));
+    }
+
+    #[test]
+    fn accumulated_rows_are_capped_when_rows_is_absent() {
+        // Four all-white 8-wide rows (1 byte each): G4 codes each as V0 (`1`), G3 1-D as white run 8.
+        for (k, bits) in [(-1, "1 1 1 1"), (0, "10011 10011 10011 10011")] {
+            let params = CcittParams {
+                k,
+                columns: 8,
+                rows: None,
+                ..Default::default()
+            };
+            let stream = pack_bits(bits);
+            let err = decode_with_cap(&stream, &params, 3).err();
+            assert!(
+                matches!(&err, Some(Error::Decode(m)) if m.contains("safety limit")),
+                "k={k}: {err:?}"
+            );
+            let ok = decode_with_cap(&stream, &params, 4).unwrap();
+            assert_eq!((ok.rows_decoded, ok.data.len()), (4, 4), "k={k}");
+        }
+    }
+
+    #[test]
+    fn columns_wider_than_u16_are_rejected_not_truncated() {
+        // 65536 would truncate to 0 and 65544 to 8, decoding at the wrong width.
+        for columns in [65_536u32, 65_544] {
+            for k in [-1, 0] {
+                let params = CcittParams {
+                    k,
+                    columns,
+                    rows: Some(1),
+                    ..Default::default()
+                };
+                let result = p(params, "1");
+                assert!(matches!(&result, Err(Error::Decode(message)) if message.contains("/Columns")));
+            }
+        }
     }
 }

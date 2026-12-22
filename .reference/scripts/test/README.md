@@ -8,6 +8,12 @@ This directory contains comprehensive testing scripts for validating Docker conf
 
 A comprehensive local Docker testing script that validates all configuration volume mount scenarios.
 
+This is an image integration harness, run by `ci-docker.yaml` through
+`scripts/ci/docker/run-config-tests.sh`. It requires actual built images, Docker and HTTP health
+checks; it stays outside the offline Bats shell contract suite. The shell contracts, including
+Dockerfile tessdata checks, run in `ci-scripts.yaml` (locally:
+`BATS_LIB_PATH=scripts/tests/lib bats --recursive scripts/tests/bats`).
+
 #### Purpose
 
 Tests Docker configuration in various scenarios:

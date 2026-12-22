@@ -4,7 +4,8 @@
 //! rest of the crate speaks only in [`Tensor`]s; `ort` types are referenced only here
 //! and in [`crate::base_net`]'s session-builder customization hook.
 
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use ndarray::{ArrayD, IxDyn};
 use ort::session::Session;
@@ -12,7 +13,46 @@ use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::Tensor as OrtTensor;
 
 use super::{ModelBackend, Tensor};
+use crate::fork_safety::PidSession;
 use crate::ocr_error::OcrError;
+
+static ENVIRONMENT: OnceLock<ort::environment::Environment> = OnceLock::new();
+static ENVIRONMENT_INIT: Mutex<()> = Mutex::new(());
+
+/// Make this crate build its sessions under `environment` instead of creating its own.
+///
+/// ONNX Runtime permits one environment per process, so a host that also runs other `ort`
+/// consumers must hand them all the same one. Returns `false` when this crate already holds an
+/// environment (its own, or an earlier adoption), in which case `environment` is not used.
+/// Call before the first model load.
+pub fn adopt_environment(environment: &ort::environment::Environment) -> bool {
+    ENVIRONMENT.set(environment.clone()).is_ok()
+}
+
+static SHARED_THREAD_POOL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this crate adopted an environment backed by ONNX Runtime's shared global thread pool.
+pub fn shared_thread_pool_active() -> bool {
+    SHARED_THREAD_POOL.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// [`adopt_environment`] for an environment built with ONNX Runtime's global thread pool.
+///
+/// Sessions then compute on that pool, so this crate stops setting per-session thread counts and
+/// spinning. Returns `false`, using nothing, when this crate already holds an environment.
+pub fn adopt_environment_with_shared_thread_pool(environment: &ort::environment::Environment) -> bool {
+    let adopted = adopt_environment(environment);
+    if adopted {
+        SHARED_THREAD_POOL.store(true, std::sync::atomic::Ordering::Release);
+    }
+    adopted
+}
+
+#[cfg(test)]
+thread_local! {
+    static APPLIED_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SPINNING_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// ONNX Runtime session wrapper.
 ///
@@ -21,7 +61,7 @@ use crate::ocr_error::OcrError;
 /// so the backend stays `Send + Sync` without the raw-pointer cast the pre-seam code
 /// used to work around this (borrowing `&self` as a mutable session pointer).
 pub(crate) struct OrtBackend {
-    session: Mutex<Session>,
+    session: Mutex<PidSession>,
 }
 
 impl OrtBackend {
@@ -29,38 +69,94 @@ impl OrtBackend {
     ///
     /// Mirrors the pre-seam `BaseNet::init_model_from_memory` exactly, including its
     /// `catch_unwind` guard around session construction (ONNX Runtime's native
-    /// library can panic on a malformed model): `builder_fn` fully replaces the
-    /// default session configuration when supplied (matching today's
-    /// `init_models_custom` behavior); otherwise the session runs at `All` graph
-    /// optimization with `num_thread` intra-op threads and one inter-op thread.
+    /// library can panic on a malformed model): the session always gets
+    /// `num_thread` intra-op threads and one inter-op thread; `builder_fn` then customizes
+    /// the builder (it replaces only the `All` graph optimization default).
     pub(crate) fn load(
         model_bytes: &[u8],
         num_thread: usize,
         builder_fn: Option<fn(SessionBuilder) -> Result<SessionBuilder, ort::Error>>,
     ) -> Result<Self, OcrError> {
+        Self::build(num_thread, builder_fn, |builder| {
+            builder.commit_from_memory(model_bytes)
+        })
+    }
+
+    /// Build a session from an ONNX file that ONNX Runtime reads itself.
+    ///
+    /// The same session [`Self::load`] builds from the file's bytes. Parsing a buffer keeps the
+    /// whole file in memory beside ONNX Runtime's own copy of the model until the session is
+    /// built; here the parser streams the file, so the model is never held twice.
+    pub(crate) fn load_file(
+        model_path: &Path,
+        num_thread: usize,
+        builder_fn: Option<fn(SessionBuilder) -> Result<SessionBuilder, ort::Error>>,
+    ) -> Result<Self, OcrError> {
+        Self::build(num_thread, builder_fn, |builder| builder.commit_from_file(model_path))
+    }
+
+    fn build(
+        num_thread: usize,
+        builder_fn: Option<fn(SessionBuilder) -> Result<SessionBuilder, ort::Error>>,
+        commit: impl FnOnce(&mut SessionBuilder) -> Result<Session, ort::Error>,
+    ) -> Result<Self, OcrError> {
         let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut builder = Self::session_builder(num_thread, builder_fn)?;
-            builder.commit_from_memory(model_bytes).map_err(OcrError::from)
+            commit(&mut builder).map_err(OcrError::from)
         }))
         .map_err(|_| OcrError::Ort(ort::Error::new("ORT session initialization panicked")))??;
         Ok(Self {
-            session: Mutex::new(session),
+            session: Mutex::new(PidSession::new(session)),
         })
+    }
+
+    fn environment() -> Result<&'static ort::environment::Environment, OcrError> {
+        if let Some(environment) = ENVIRONMENT.get() {
+            return Ok(environment);
+        }
+        // ONNX Runtime allows one environment per process, so a second concurrent `build()`
+        // would fail rather than merely duplicate work; serialize the first creation. ~keep
+        let _init = ENVIRONMENT_INIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(environment) = ENVIRONMENT.get() {
+            return Ok(environment);
+        }
+        let environment = ort::init().build()?;
+        Ok(ENVIRONMENT.get_or_init(|| environment))
+    }
+
+    /// Thread limits are set before `builder_fn` runs so a custom builder (execution-provider
+    /// registration) cannot leave the session on ONNX Runtime's automatic thread pools.
+    ///
+    /// Intra-op spinning is off because idle ONNX Runtime workers otherwise busy-wait between
+    /// operators and take CPU from the host's own worker threads. The single inter-op thread
+    /// runs no pool in sequential execution, so it has nothing to spin.
+    fn apply_thread_limits(builder: SessionBuilder, num_thread: usize) -> Result<SessionBuilder, OcrError> {
+        if SHARED_THREAD_POOL.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(builder);
+        }
+        #[cfg(test)]
+        APPLIED_THREADS.with(|cell| cell.set(Some(num_thread)));
+        let builder = builder
+            .with_intra_threads(num_thread)
+            .map_err(|e| OcrError::Ort(ort::Error::new(e.message())))?
+            .with_inter_threads(1)
+            .map_err(|e| OcrError::Ort(ort::Error::new(e.message())))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| OcrError::Ort(ort::Error::new(e.message())))?;
+        #[cfg(test)]
+        SPINNING_DISABLED.with(|cell| cell.set(true));
+        Ok(builder)
     }
 
     fn session_builder(
         num_thread: usize,
         builder_fn: Option<fn(SessionBuilder) -> Result<SessionBuilder, ort::Error>>,
     ) -> Result<SessionBuilder, OcrError> {
-        let builder = Session::builder()?;
+        let builder = Self::apply_thread_limits(Session::builder(Self::environment()?)?, num_thread)?;
         let builder = match builder_fn {
             Some(custom) => custom(builder)?,
             None => builder
                 .with_optimization_level(GraphOptimizationLevel::All)
-                .map_err(|e| OcrError::Ort(ort::Error::new(e.message())))?
-                .with_intra_threads(num_thread)
-                .map_err(|e| OcrError::Ort(ort::Error::new(e.message())))?
-                .with_inter_threads(1)
                 .map_err(|e| OcrError::Ort(ort::Error::new(e.message())))?,
         };
 
@@ -146,6 +242,50 @@ fn array_from_output(dims: &[i64], data: &[f32]) -> Result<Tensor, OcrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity_builder(builder: SessionBuilder) -> Result<SessionBuilder, ort::Error> {
+        Ok(builder)
+    }
+
+    /// GH#2649: a custom builder replaced the default recipe, leaving thread pools automatic.
+    #[test]
+    fn custom_builder_still_receives_the_thread_limit() {
+        APPLIED_THREADS.with(|cell| cell.set(None));
+        OrtBackend::session_builder(3, Some(identity_builder)).expect("session builder");
+        assert_eq!(APPLIED_THREADS.with(|cell| cell.get()), Some(3));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_model_fails_to_load_like_its_bytes_do() {
+        let dir = tempfile::tempdir().expect("private scratch directory");
+        let path = dir.path().join("not-a-model.onnx");
+        std::fs::write(&path, b"not an ONNX model").expect("write the scratch file");
+
+        let from_file = OrtBackend::load_file(&path, 1, None).err();
+        let from_memory = OrtBackend::load(b"not an ONNX model", 1, None).err();
+
+        for error in [from_file, from_memory] {
+            let error = error.expect("garbage is not a model");
+            assert!(matches!(error, OcrError::Ort(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_model_file_fails_to_load() {
+        let dir = tempfile::tempdir().expect("private scratch directory");
+        let error = OrtBackend::load_file(&dir.path().join("missing.onnx"), 1, None)
+            .err()
+            .expect("a missing file is not a model");
+
+        assert!(matches!(error, OcrError::Ort(_)), "{error:?}");
+    }
+
+    #[test]
+    fn custom_builder_still_runs_without_intra_op_spinning() {
+        SPINNING_DISABLED.with(|cell| cell.set(false));
+        OrtBackend::session_builder(3, Some(identity_builder)).expect("session builder");
+        assert!(SPINNING_DISABLED.with(|cell| cell.get()));
+    }
 
     #[test]
     fn shape_to_i64_converts_dims() {

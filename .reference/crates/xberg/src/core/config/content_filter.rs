@@ -22,8 +22,11 @@ pub struct ContentFilterConfig {
     ///
     /// - PDF: Disables top-margin furniture stripping and prevents the layout
     ///   model from treating `PageHeader`-classified regions as furniture.
-    /// - DOCX: Includes document headers in text output.
-    /// - RTF/ODT: Headers already included; this is a no-op when true.
+    /// - DOC/DOCX/ODT/RTF/HWPX/WordPerfect: Appends header text after the body, in
+    ///   markdown and plain output, on the `Header` content layer. DOCX
+    ///   emits each distinct header variant (first-page, even, odd) once, not once
+    ///   per page.
+    /// - ODP: No effect; header text is not emitted.
     /// - HTML/EPUB: Keeps `<header>` element content.
     ///
     /// Default: `false` (headers are stripped or excluded).
@@ -34,8 +37,11 @@ pub struct ContentFilterConfig {
     ///
     /// - PDF: Disables bottom-margin furniture stripping and prevents the layout
     ///   model from treating `PageFooter`-classified regions as furniture.
-    /// - DOCX: Includes document footers in text output.
-    /// - RTF/ODT: Footers already included; this is a no-op when true.
+    /// - DOC/DOCX/ODT/RTF/HWPX/WordPerfect: Appends footer text after the body, in
+    ///   markdown and plain output, on the `Footer` content layer. DOCX
+    ///   emits each distinct footer variant (first-page, even, odd) once, not once
+    ///   per page.
+    /// - ODP: No effect; footer text is not emitted.
     /// - HTML/EPUB: Keeps `<footer>` element content.
     ///
     /// Default: `false` (footers are stripped or excluded).
@@ -44,13 +50,16 @@ pub struct ContentFilterConfig {
 
     /// Include footnote bodies in extraction output.
     ///
-    /// - PDF: Prevents the layout model from treating `Footnote`-classified
-    ///   regions as furniture, so footnote bodies survive alongside the main
-    ///   text instead of being silently dropped.
-    /// - Other formats: No effect currently.
+    /// - PDF. Includes footnotes recognized during structured extraction in
+    ///   the body, including layout-model footnotes and short native notes
+    ///   identified by a superscript reference and a tagged bottom rule. By
+    ///   default, those native notes stay on the `Footnote` content layer
+    ///   while Plain and Markdown omit them from the body. Flat Plain
+    ///   extraction does not use this classifier.
+    /// - DOC. Includes footnote definitions in extracted output.
+    /// - Other formats. No effect currently.
     ///
-    /// Default: `false` (footnotes are stripped), matching the existing
-    /// `include_headers` / `include_footers` defaults.
+    /// Defaults to `false`, like `include_headers` and `include_footers`.
     #[serde(default)]
     #[cfg_attr(feature = "alef-meta", alef(since = "1.1.0"))]
     pub include_footnotes: bool,
@@ -60,6 +69,13 @@ pub struct ContentFilterConfig {
     /// When `true` (default), text that repeats verbatim across a supermajority
     /// of pages is classified as furniture and stripped.  Disable this if brand
     /// names or repeated headings are being incorrectly removed by the heuristic.
+    ///
+    /// This flag also gates a same-page rule: a body paragraph is removed when
+    /// its text is also carried by a table detected on the same page (catches
+    /// table content that PDF extraction renders both as a table and as body
+    /// text). The comparison preserves case and never touches headings, list
+    /// items, code blocks, formulas, or captions, so it cannot delete a body
+    /// sentence merely for repeating an earlier heading's words (GH#1623).
     ///
     /// Note: when a layout-detection model is active, the model may independently
     /// classify page-header / page-footer / footnote regions as furniture on a
@@ -81,6 +97,41 @@ pub struct ContentFilterConfig {
     /// Default: `false` (watermarks are stripped).
     #[serde(default)]
     pub include_watermarks: bool,
+
+    /// Include text the document marks as hidden.
+    ///
+    /// Set to `false` to extract the text a reader sees in the printed
+    /// document.
+    ///
+    /// - DOCX: Drops runs hidden with `w:vanish`, set on the run or through
+    ///   its character style, its paragraph style or the document defaults.
+    ///   This covers the body, tables, headers, footers, notes, comments and
+    ///   text boxes. Paragraphs that hold no visible text are dropped with
+    ///   them.
+    /// - DOC: Drops characters hidden with `sprmCFVanish`, set on the run or
+    ///   through its character or paragraph style. This covers the body and
+    ///   every subdocument of Word 97 and later files. Word 6/95 files, and
+    ///   files read without their character properties, keep hidden text.
+    /// - Other formats: No effect currently.
+    ///
+    /// Default: `true` (hidden text is included).
+    #[serde(default = "default_true")]
+    #[cfg_attr(feature = "alef-meta", alef(since = "1.5.5"))]
+    pub include_hidden_text: bool,
+
+    /// Include the bodies of reviewer comments.
+    ///
+    /// Set to `false` to leave comments out, as the printed document does.
+    /// The document text a comment is attached to is always kept.
+    ///
+    /// - DOC/DOCX: Drops each comment definition and its reference marker in
+    ///   the body.
+    /// - Other formats: No effect currently.
+    ///
+    /// Default: `true` (comment bodies are included).
+    #[serde(default = "default_true")]
+    #[cfg_attr(feature = "alef-meta", alef(since = "1.5.5"))]
+    pub include_comments: bool,
 }
 
 impl Default for ContentFilterConfig {
@@ -91,6 +142,34 @@ impl Default for ContentFilterConfig {
             include_footnotes: false,
             strip_repeating_text: true,
             include_watermarks: false,
+            include_hidden_text: true,
+            include_comments: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentFilterConfig;
+
+    #[test]
+    fn hidden_text_and_comments_default_to_included_in_every_spelling() {
+        for config in [
+            ContentFilterConfig::default(),
+            serde_json::from_str::<ContentFilterConfig>("{}").unwrap(),
+            serde_json::from_str::<ContentFilterConfig>(r#"{"include_headers": true}"#).unwrap(),
+        ] {
+            assert!(config.include_hidden_text && config.include_comments, "{config:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_text_and_comments_round_trip_on_the_wire() {
+        let config: ContentFilterConfig =
+            serde_json::from_str(r#"{"include_hidden_text": false, "include_comments": false}"#).unwrap();
+        assert!(!config.include_hidden_text && !config.include_comments);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["include_hidden_text"], false);
+        assert_eq!(json["include_comments"], false);
     }
 }

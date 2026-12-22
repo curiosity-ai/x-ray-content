@@ -3,7 +3,6 @@
 use super::metadata::JatsMetadataExtracted;
 use super::parser::{extract_formula_latex, extract_text_content};
 use crate::Result;
-use crate::extraction::cells_to_markdown;
 use crate::extractors::security::SecurityBudget;
 use crate::types::Table;
 use quick_xml::events::Event;
@@ -236,7 +235,8 @@ pub(super) fn extract_jats_all_in_one(content: &str) -> Result<(JatsMetadataExtr
                     "tbody" if in_table => {
                         in_tbody = true;
                     }
-                    "tr" if (in_thead || in_tbody) && in_table => {
+                    // A row can sit in `thead`, `tbody` or `tfoot`, or directly in `table` ~keep
+                    "tr" if in_table => {
                         in_row = true;
                         current_row.clear();
                     }
@@ -350,10 +350,8 @@ pub(super) fn extract_jats_all_in_one(content: &str) -> Result<(JatsMetadataExtr
                     }
                     "table" if in_table => {
                         if !current_table.is_empty() {
-                            let markdown = cells_to_markdown(&current_table);
                             tables.push(Table {
                                 cells: current_table.clone(),
-                                markdown,
                                 page_number: table_index + 1,
                                 bounding_box: None,
                                 ..Default::default()
