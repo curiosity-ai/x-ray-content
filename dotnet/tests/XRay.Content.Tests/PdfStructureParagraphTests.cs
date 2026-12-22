@@ -40,6 +40,17 @@ public sealed class PdfStructureParagraphTests
     }
 
     [Fact]
+    public void ALargerFolioTakesNoHeadingLevel()
+    {
+        // The folio's size falls in the cluster of the title's, so the title is level 1, not 2.
+        var page = new List<SegmentData> { Seg("207", 500, 760, 22), Seg("Annual Review", 72, 760, 20), Seg("Scope of Work", 72, 720, 16) };
+        page.AddRange(Block(690, 10));
+        page.AddRange(new[] { Seg("Measured in the spring of last year.", 72, 540, 9), Seg("a", 72, 510, 6) });
+        Assert.Equal(new byte?[] { 1, 2 }, Elements(page.ToArray())
+            .Where(e => e.Text is "Annual Review" or "Scope of Work").Select(Level));
+    }
+
+    [Fact]
     public void AScriptStaysInItsParagraph()
     {
         var elements = Elements(

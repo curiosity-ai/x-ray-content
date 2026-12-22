@@ -141,6 +141,9 @@ internal sealed class PdfParagraph
 
 public static partial class PdfStructure
 {
+    /// <summary>Two heading sizes and the body (`HierarchyConfig::default().k_clusters`).</summary>
+    private const int DEFAULT_FONT_CLUSTERS = 3;
+
     // constants.rs
     internal const int MAX_HEADING_WORD_COUNT = 20;
     private const float MAX_HEADING_DISTANCE_MULTIPLIER = 2.0f;
@@ -241,14 +244,14 @@ public static partial class PdfStructure
     /// <paramref name="ruledTables"/>, which is what it is whenever nothing was joined.
     /// </param>
     public static InternalDocument? Build(
-        List<List<SegmentData>> allPageSegments, int kClusters = 4, List<Table>? ruledTables = null,
+        List<List<SegmentData>> allPageSegments, int kClusters = DEFAULT_FONT_CLUSTERS, List<Table>? ruledTables = null,
         List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null) =>
         BuildWithFrames(allPageSegments, null, kClusters, ruledTables, outlineEntries, ruledCoverage);
 
     /// <summary><see cref="Build"/>, with the visible top and bottom of each page: running heads
     /// are looked for in the tenth of the page a reader sees, not of its paper.</summary>
     internal static InternalDocument? BuildWithFrames(
-        List<List<SegmentData>> allPageSegments, List<PageBandFrame>? pageFrames, int kClusters = 4,
+        List<List<SegmentData>> allPageSegments, List<PageBandFrame>? pageFrames, int kClusters = DEFAULT_FONT_CLUSTERS,
         List<Table>? ruledTables = null, List<PdfOutlineEntry>? outlineEntries = null, List<Table>? ruledCoverage = null,
         List<List<SegmentData>>? tableSegments = null, bool taggedHeadings = false)
     {
@@ -506,10 +509,7 @@ public static partial class PdfStructure
         var clusters = ClusterFontSizes(blockFonts, effectiveK);
         var map = AssignHeadingLevelsSmart(clusters, MIN_HEADING_FONT_RATIO);
 
-        // Rust has no cluster-level H1 fallback: its equivalent is the paragraph-level rescue in
-        // RefineHeadingHierarchy, which is gated on the document having enough blocks to judge.
-        // Without the same gate a one-paragraph document promotes its only text to H1, where
-        // Rust leaves the cluster path empty and the bold pass calls it H2.
+        // No cluster stands out: the text that opens the document may still be its title.
         bool hasAnyHeading = map.Any(m => m.level.HasValue);
         if (!hasAnyHeading && allPageSegments.Count > 0 && blockFonts.Count >= MIN_BLOCKS_FOR_FONT_HEADING)
         {
