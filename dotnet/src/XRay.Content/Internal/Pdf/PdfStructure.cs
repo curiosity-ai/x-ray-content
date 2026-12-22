@@ -34,6 +34,15 @@ public sealed class SegmentData
     internal (string Text, List<int> Offsets)? InferredSpaces;
 
     /// <summary>
+    /// Where the visible glyphs start and end, with the <see cref="X"/> and <see cref="Width"/> the
+    /// range was measured for: it is void once the segment moved or was resized.
+    /// </summary>
+    internal (float Start, float End, float X, float Width)? InkXRange;
+
+    /// <summary>What <see cref="PdfScriptEvidence"/> proved this run to be, if anything.</summary>
+    internal PdfScriptPart? ScriptPart;
+
+    /// <summary>
     /// Heading level (1-6) the PDF structure tree assigned, or <c>null</c> when it is unknown and
     /// must be inferred from font-size clustering.
     /// </summary>
@@ -86,6 +95,14 @@ public sealed class SegmentData
         float start = UprightOrigin().Advance;
         return (start, start + Width);
     }
+
+    /// <summary>
+    /// (start, end) of the visible glyphs, without the spacing after the last one and the padding
+    /// spaces the advance holds (Rust <c>upright_ink_extent</c>).
+    /// </summary>
+    internal (float Start, float End) UprightInkExtent() =>
+        InkXRange is { } ink && IsUnrotated && ink.X == X && ink.Width == Width
+            ? (ink.Start, ink.End) : UprightAdvanceExtent();
 
     /// <summary>(low, high) along the axis its visual lines stack on.</summary>
     public (float Low, float High) UprightCrossExtent()
@@ -346,8 +363,8 @@ public static partial class PdfStructure
             // the unfiltered page segments upstream, `filter_segments_by_table_bboxes` only
             // afterwards).
             var gapYs = ComputeParagraphGapYs(allPageSegments[i]);
-            var segs = OrderSegmentsInReadingFrames(
-                PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i])));
+            var segs = PdfScriptStack.PlaceAfterBases(OrderSegmentsInReadingFrames(
+                PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i]))));
             var paras = new List<PdfParagraph>();
             foreach (var (prose, listing) in PdfNumberedListing.Split(segs))
                 if (prose is null) paras.Add(listing!);
@@ -386,6 +403,7 @@ public static partial class PdfStructure
         }
 
         MarkAuthorYearBibliographyEntries(allPageParagraphs);
+        foreach (var page in allPageParagraphs) PdfScriptEvidence.Attach(page);
         PdfDisplayMath.Split(allPageParagraphs);
         PdfTableSources.Reconcile(allPageParagraphs, allPageSegments, coverageByPage);
         if (footnoteRule is not null)
@@ -1592,7 +1610,15 @@ public static partial class PdfStructure
             if (para.HeadingLevel is byte level && level >= 3) para.HeadingLevel = (byte)(level - 1);
     }
 
-    private static void RefineHeadingHierarchy(List<List<PdfParagraph>> allPages)
+    internal static void RefineHeadingHierarchy(List<List<PdfParagraph>> allPages)
+    {
+        if (!HasChangelogTitle(allPages)) { RefineTitleLevels(allPages); return; }
+        foreach (var page in allPages) SplitCombinedChangelogHeadings(page);
+        RefineTitleLevels(allPages);
+        foreach (var page in allPages) PromoteChangelogVersionHeadings(page);
+    }
+
+    private static void RefineTitleLevels(List<List<PdfParagraph>> allPages)
     {
         int H1Count() => allPages.SelectMany(p => p).Count(p => p.HeadingLevel == 1);
 
@@ -1622,7 +1648,8 @@ public static partial class PdfStructure
                 if (totalParagraphs >= MIN_BLOCKS_FOR_FONT_HEADING
                     && clearsFontGate
                     && firstP.DominantFontSize >= maxFont && firstWc <= 10 && firstWc > 0
-                    && !firstP.IsPageFurniture && !LooksLikeBareUrl(firstText))
+                    && !firstP.IsPageFurniture && !LooksLikeBareUrl(firstText)
+                    && !IsChangelogHierarchyMember(page0, 0))
                     page0[0].HeadingLevel = 1;
             }
         }
@@ -1701,7 +1728,8 @@ public static partial class PdfStructure
         if (allPages.Count == 0) return;
         var page = allPages[0];
         var headings = new List<(int idx, float fs)>();
-        for (int i = 0; i < page.Count; i++) if (page[i].HeadingLevel.HasValue) headings.Add((i, page[i].DominantFontSize));
+        for (int i = 0; i < page.Count; i++)
+            if (page[i].HeadingLevel.HasValue && !IsChangelogHierarchyMember(page, i)) headings.Add((i, page[i].DominantFontSize));
         if (headings.Count == 0) return;
         if (headings.Count == 1) { page[headings[0].idx].HeadingLevel = 1; return; }
         float maxSize = headings.Max(h => h.fs);

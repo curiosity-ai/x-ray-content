@@ -18,17 +18,26 @@ public static partial class PdfStructure
         public readonly bool HasScripts;
         private readonly HashSet<SegmentData> _lineStarts = new(ReferenceEqualityComparer.Instance);
 
+        /// <summary>The line each of <see cref="Segments"/> is in.</summary>
+        public readonly List<int> LineOf;
+
         public ParagraphRuns(PdfParagraph para)
         {
             Segments = para.Lines.SelectMany(l => l.Segments).ToList();
-            foreach (var line in para.Lines) if (line.Segments.Count > 0) _lineStarts.Add(line.Segments[0]);
+            LineOf = new List<int>(Segments.Count);
+            for (int li = 0; li < para.Lines.Count; li++)
+            {
+                var line = para.Lines[li].Segments;
+                if (line.Count > 0) _lineStarts.Add(line[0]);
+                for (int i = 0; i < line.Count; i++) LineOf.Add(li);
+            }
             Scripts = PdfScripts.Of(Segments);
             HasScripts = Scripts.Any(s => s.Kind != PdfScripts.Kind.None);
         }
 
         /// <summary>A script joins its base without a space, whatever the gap between their boxes.</summary>
         public bool JoinsAsScript(SegmentData previous, SegmentData next) =>
-            !PdfSegmentSpacing.HasBoundarySpace(previous, next)
+            PdfScriptPart.Joins(previous, next) || !PdfSegmentSpacing.HasBoundarySpace(previous, next)
             && !(_lineStarts.Contains(previous) && PdfScripts.RaisedNumberHasWordGap(previous, next))
             && (PdfScriptRun.IsScriptRunOf(previous, next) || PdfScripts.IsEdgePlaced(previous, next));
     }
@@ -236,7 +245,7 @@ public static partial class PdfStructure
                     {
                         int length = text.Length;
                         char last = text[^1];
-                        AppendJoint(text, p.Word, all[p.Segment], word, all[i], witnesses, runs);
+                        AppendJoint(text, p.Word, all[p.Segment], word, all[i], witnesses, runs.LineOf[p.Segment] == runs.LineOf[i], runs);
                         if (text.Length > length) bytes++;
                         else if (text.Length < length)
                         {
@@ -297,7 +306,7 @@ public static partial class PdfStructure
                         if (wordsPerLine[p].Count > 0) { prev = wordsPerLine[p][^1]; break; }
                 if (prev is not { } previous) { result.Append(word); continue; }
 
-                AppendJoint(result, previous.Word, previous.Segment, word, seg, witnesses);
+                AppendJoint(result, previous.Word, previous.Segment, word, seg, witnesses, sameLine: wi > 0);
                 result.Append(word);
             }
         }
@@ -312,6 +321,7 @@ public static partial class PdfStructure
         string word,
         SegmentData next,
         PdfTextRepairWitnesses witnesses,
+        bool sameLine,
         ParagraphRuns? runs = null)
     {
         if (ReferenceEquals(previous, next))
@@ -320,7 +330,8 @@ public static partial class PdfStructure
             return;
         }
 
-        switch (ClassifyLineBreakHyphen(previousWord, word, previous, next, witnesses))
+        // Within one line a raised run changes the baseline, not the line.
+        switch (sameLine ? WrapHyphen.NotApplicable : ClassifyLineBreakHyphen(previousWord, word, previous, next, witnesses))
         {
             case WrapHyphen.Weld:
                 if (text.Length > 0) text.Remove(text.Length - 1, 1);
@@ -329,7 +340,7 @@ public static partial class PdfStructure
                 break;
             default:
                 if (runs?.JoinsAsScript(previous, next) != true
-                    && PdfSegmentSpacing.SegmentsNeedSpace(previous, previousWord, next, word))
+                    && PdfSegmentSpacing.SegmentsNeedSpace(previous, previousWord, next, word, sameLine ? true : null))
                     text.Append(' ');
                 break;
         }

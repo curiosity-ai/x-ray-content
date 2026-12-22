@@ -7,9 +7,8 @@ namespace XRay.Content.Internal.Pdf;
 /// Which runs of a paragraph are superscripts or subscripts.
 /// Ported from <c>xberg/src/pdf/structure/assembly.rs</c> (<c>segment_script</c>,
 /// <c>merge_adjacent_scripts</c>, <c>scripts_as_tex</c>) and the predicates of <c>pipeline.rs</c>
-/// (<c>is_edge_placed</c>, <c>is_script_unit_of</c>, <c>is_oversized_bracket_base</c>). Not ported:
-/// nested script stacks (<c>xberg-native-pdf/src/extractors/text/script_stack.rs</c>) and the
-/// span-provenance owners of <c>native/hierarchy/script_evidence.rs</c>.
+/// (<c>is_edge_placed</c>, <c>is_script_unit_of</c>, <c>is_oversized_bracket_base</c>). Nested
+/// stacks are <see cref="PdfScriptStack"/>'s. Scripts proved from the page's spans are <see cref="PdfScriptEvidence"/>'s.
 /// </summary>
 internal static class PdfScripts
 {
@@ -46,35 +45,48 @@ internal static class PdfScripts
     public static Script[] Of(IReadOnlyList<SegmentData> segments)
     {
         var scripts = new Script[segments.Count];
+        // The nested stacks by the index of their base; null, as on most lines, when there is none.
+        List<int>?[]? stacks = null;
+        for (int i = 0; i < scripts.Length; i++)
+            if (PdfScriptStack.MembersAt(segments, i) is { } members)
+                (stacks ??= new List<int>?[scripts.Length])[i] = members;
         for (int i = 0; i < scripts.Length; i++)
         {
             Cancel.Every(i, 0xFF);
-            scripts[i] = Of(segments, i);
+            scripts[i] = Of(segments, i, stacks);
         }
         return scripts;
     }
 
-    private static Script Of(IReadOnlyList<SegmentData> segments, int index)
+    private static Script Of(IReadOnlyList<SegmentData> segments, int index, List<int>?[]? stacks)
     {
         if (IsFullSizeAfterBracket(segments, index)) return default;
-        var (script, _) = Based(segments, index);
-        return script.Kind != Kind.None ? script : InUnit(segments, index);
+        if (PdfScriptPart.IsAttached(segments[index])) return new Script(Kind.Superscript, true);
+        var (script, _) = Based(segments, index, stacks);
+        return script.Kind != Kind.None ? script : InUnit(segments, index, stacks);
     }
 
     private static Kind KindOfShift(float shift) => shift > 0f ? Kind.Superscript : Kind.Subscript;
 
-    private static (Script Script, int Base) Based(IReadOnlyList<SegmentData> segments, int index)
+    private static (Script Script, int Base) Based(
+        IReadOnlyList<SegmentData> segments, int index, List<int>?[]? stacks)
     {
         var script = segments[index];
-        for (int b = index - 1; b >= 0 && b >= index - PdfScriptRun.BaseLookback; b--)
+        if (stacks is not null && PdfScriptStack.OuterSignParent(segments, index) is { } parent)
+            return (new Script(script.UprightBaseline() > parent.UprightBaseline() ? Kind.Superscript : Kind.Subscript, true), -1);
+        // A member of a stack may follow its base by more runs than a single script does.
+        int lookback = stacks is null ? PdfScriptRun.BaseLookback : PdfScriptStack.Window;
+        for (int b = index - 1; b >= 0 && b >= index - lookback; b--)
         {
             var candidate = segments[b];
             if (!(script.FontSize < candidate.FontSize)) continue;
-            bool placed = PdfScriptRun.IsScriptRunOf(candidate, script)
-                || (IsEdgePlaced(candidate, script)
-                    && !(index + 1 < segments.Count && OpensStack(candidate, script, segments[index + 1]))
-                    && IsUnitOf(segments, candidate, index));
-            if (!placed || IsOversizedBracketBase(segments, b, index)) continue;
+            bool placed = b >= index - PdfScriptRun.BaseLookback
+                && (PdfScriptRun.IsScriptRunOf(candidate, script)
+                    || (IsEdgePlaced(candidate, script)
+                        && !(index + 1 < segments.Count && OpensStack(candidate, script, segments[index + 1]))
+                        && IsUnitOf(segments, candidate, index)))
+                && !IsOversizedBracketBase(segments, b, index);
+            if (!placed && !(stacks?[b] is { } members && members.Contains(index))) continue;
 
             float shift = script.UprightBaseline() - candidate.UprightBaseline();
             // A smaller font of the same measured height with ordinary baseline drift is a style.
@@ -87,13 +99,13 @@ internal static class PdfScripts
     }
 
     /// <summary>A run without a base of its own that belongs to a neighbour's script (`i` of `−i`).</summary>
-    private static Script InUnit(IReadOnlyList<SegmentData> segments, int index)
+    private static Script InUnit(IReadOnlyList<SegmentData> segments, int index, List<int>?[]? stacks)
     {
         if (UnitAround(segments, index) is not { } unit || unit.Start == unit.End) return default;
         for (int member = unit.Start; member <= unit.End; member++)
         {
             if (member == index) continue;
-            var (script, b) = Based(segments, member);
+            var (script, b) = Based(segments, member, stacks);
             if (b < 0) continue;
             return IsUnitOf(segments, segments[b], index) ? script : default;
         }
@@ -217,7 +229,7 @@ internal static class PdfScripts
     /// <summary>Whether <paramref name="run"/> starts at the end of <paramref name="script"/>, raised or lowered.</summary>
     public static bool IsEdgePlaced(SegmentData script, SegmentData run)
     {
-        float offset = run.UprightAdvanceExtent().Start - script.UprightAdvanceExtent().End;
+        float offset = run.UprightAdvanceExtent().Start - script.UprightInkExtent().End;
         return Math.Abs(offset) <= script.FontSize * EdgeMaxOffsetEm
             && IsScriptBase(script) && IsSizedAndShifted(script, run);
     }

@@ -168,6 +168,8 @@ public sealed class OxTextSpan
     /// <summary>The baseline is upright and the glyphs are slanted by the text matrix.</summary>
     internal bool Sheared;
     /// <summary>The text rendering matrix mirrors the glyphs.</summary>
+    /// <summary>Where the font takes the characters of this text from; null when the font is unknown.</summary>
+    internal Fonts.OxMappingProvenance? Provenance;
     internal bool Mirrored;
     private (float Start, float End, float X, float Width)? _ink;
 

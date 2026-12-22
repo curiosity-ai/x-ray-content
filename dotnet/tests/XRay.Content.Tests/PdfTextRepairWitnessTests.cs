@@ -42,6 +42,21 @@ public sealed class PdfTextRepairWitnessTests
             Repair("relief for the victims", PdfTextRepairWitnesses.Empty));
     }
 
+    /// <summary>Between <c>of</c>/<c>if</c> and an <c>i</c>- or <c>l</c>-word an inferred space is a word
+    /// boundary in English only: whose function words the text uses decides which it is.</summary>
+    [Theory]
+    [InlineData("la of icina del of icial", "la oficina del oficial")]
+    [InlineData("uma of icina das of iciais", "uma oficina das oficiais")]
+    [InlineData("il of idio della valle", "il ofidio della valle")]
+    [InlineData("to jest of icjalny dokument", "to jest oficjalny dokument")]
+    [InlineData("el of icial firma el acta", "el oficial firma el acta")]
+    [InlineData("the of inbound call", "the of inbound call")]
+    [InlineData("60% of inbound PDFs if late", "60% of inbound PDFs if late")]
+    [InlineData("of lines", "of lines")]
+    [InlineData("Los Angeles of inbound", "Los Angeles of inbound")]
+    public void OfBeforeAnIWordWeldsInTextThatIsNotEnglish(string split, string expected) =>
+        Assert.Equal(expected, Repair(split, PdfTextRepairWitnesses.Empty));
+
     /// <summary>A space the document encoded is a word boundary whatever the witnesses say.</summary>
     [Fact]
     public void AnEncodedSpaceIsNeverWelded()

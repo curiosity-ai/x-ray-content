@@ -269,6 +269,8 @@ internal static class OxPageAssembler
     // ── Inline fragment reattachment (order_spans_with_inline_fragments) ────────
 
     private const float InlineFragmentGapRatio = 0.1f;
+    /// <summary>A fragment below this part of its anchor's size is a script of it.</summary>
+    private const float InlineScriptMaxSizeRatio = 0.85f;
     /// <summary>Detached glyphs are stream-local; bounding the lookup avoids quadratic work
     /// on dense pages.</summary>
     private const int MaxInlineFragmentAnchorLookback = 256;
@@ -290,13 +292,17 @@ internal static class OxPageAssembler
     /// baseline test <see cref="SpanSeparator"/> uses to tell a continuation from a new row,
     /// which separates the two cases with room to spare: the stacked display rows sit 19.8pt
     /// apart against a 10.25pt bound, while a subscript that genuinely belongs to the word
-    /// before it — the "3" of "HCO3" — sits 3.3pt below a 5.0pt bound.
+    /// before it — the "3" of "HCO3" — sits 3.3pt below a 5.0pt bound. A fragment in smaller type is
+    /// a script however far it is raised or lowered, and needs the overlap only.
     /// </remarks>
     private static bool SpansOverlapOnCrossAxis(OxTextSpan first, OxTextSpan second)
     {
         var (firstLow, firstHigh) = UprightCrossExtent(first);
         var (secondLow, secondHigh) = UprightCrossExtent(second);
         if (MathF.Min(firstHigh, secondHigh) <= MathF.Max(firstLow, secondLow)) return false;
+
+        // A script is smaller than its base, so it is no neighbour row set in the same type.
+        if (second.FontSize < first.FontSize * InlineScriptMaxSizeRatio) return true;
 
         float effectiveHeight = MathF.Max(
             MathF.Max(second.Bbox.Height, first.Bbox.Height), second.FontSize * 0.5f);

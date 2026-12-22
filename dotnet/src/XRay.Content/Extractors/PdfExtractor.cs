@@ -185,7 +185,9 @@ public sealed class PdfExtractor : IExtractor
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }
 
-        if (structured is not null && structured.Elements.Count > 0)
+        // The page text has none of them left, and a leader of unmapped dots would weld its entry to the page number.
+        if (structured is not null) lostGlyphs += PdfLostGlyphs.Strip(structured);
+        if (structured is not null && structured.Elements.Count > 0 && PdfStructureFidelity.KeepsText(structured, nativeText))
         {
             doc = structured;
         }
@@ -216,6 +218,11 @@ public sealed class PdfExtractor : IExtractor
 
         doc.MimeType = mimeType;
 
+        // Text whose font maps nothing is a guess: such a page is one to read as an image, as a scan is.
+        var unmappedPages = PdfPageFacts.UnmappedPages(pdf);
+        var scannedPages = scanDetection.ScannedPageNumbers(PdfScanDetect.DefaultScannedMinConfidence);
+        if (unmappedPages.Count > 0) scannedPages = [.. new SortedSet<uint>([.. scannedPages, .. unmappedPages])];
+
         doc.Metadata = new Metadata
         {
             Title = meta.Title,
@@ -239,7 +246,8 @@ public sealed class PdfExtractor : IExtractor
                     Height = meta.Height,
                     PageCount = meta.PageCount,
                     ScannedConfidence = (float)scanDetection.Confidence,
-                    ScannedPages = scanDetection.ScannedPageNumbers(PdfScanDetect.DefaultScannedMinConfidence),
+                    ScannedPages = scannedPages,
+                    FabricatedTextPages = unmappedPages,
                     RequiresPassword = meta.Encryption?.RequiresPassword,
                     AuthenticatedAs = meta.Encryption is { Supported: true } ea && ea.Authenticated != PdfAuthentication.None
                         ? ea.Authenticated.ToString().ToLowerInvariant() : null,
@@ -254,6 +262,7 @@ public sealed class PdfExtractor : IExtractor
         };
         doc.Metadata.Additional["extraction_method"] =
             System.Text.Json.JsonSerializer.SerializeToElement("native");
+        doc.Metadata.Additional["pdf_page_coordinate_frames"] = PdfPageFacts.CoordinateFrames(pdf);
 
         if (meta.CatalogVersion is not null)
             doc.Metadata.Additional["pdf_catalog_version"] =
@@ -823,6 +832,7 @@ public sealed class PdfExtractor : IExtractor
                     List<PdfPageText.LineSeg> lines;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null, preservedSpans = null;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? wordSpans = null;
+                    bool inTreeOrder = false;
                     float structurePageWidth = 0f, structurePageHeight = 0f;
                     if (options.UsePortedPdfSpans)
                     {
@@ -847,6 +857,7 @@ public sealed class PdfExtractor : IExtractor
                         // see PdfOxideSegments — so it keeps the spans whole rather than the
                         // assembler's lines.
                         structureSpans = oxResult.HierarchySpans;
+                        inTreeOrder = oxResult.InTreeOrder;
                         preservedSpans = oxResult.PreservedScriptSpans;
                         structurePageWidth = oxPage.PageWidth;
                         structurePageHeight = oxPage.PageHeight;
@@ -860,7 +871,7 @@ public sealed class PdfExtractor : IExtractor
                     // those yet.
                     segs = structureSpans is not null
                         ? PdfOxideSegments.FromPage(
-                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i))
+                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i), ordered: inTreeOrder)
                         : PdfStructure.SegmentsFromLines(lines);
                     // Paragraphs mark raised and lowered text; tables read it folded into its line.
                     if (preservedSpans is not null)
@@ -868,7 +879,7 @@ public sealed class PdfExtractor : IExtractor
                         marks = PdfTableScripts.Of(preservedSpans);
                         marked = PdfOxideSegments.FromPage(
                             preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
-                            preserveScripts: true, headingRoles?.GetValueOrDefault(i));
+                            preserveScripts: true, headingRoles?.GetValueOrDefault(i), inTreeOrder);
                     }
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word

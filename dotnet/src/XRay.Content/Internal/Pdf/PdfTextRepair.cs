@@ -179,13 +179,10 @@ internal static class PdfTextRepair
     /// so only a space the extractor <em>inferred</em> from glyph positions is a candidate; one the
     /// document encoded is never touched. An inferred one survives too when either fragment is
     /// attested in <paramref name="witnesses"/>, and between <c>of</c>/<c>if</c> and an <c>i</c>-
-    /// or <c>l</c>-word unless the document writes the joined word.
+    /// or <c>l</c>-word, unless the document writes the joined word or the text is not English
+    /// ("la of icina" is "la oficina").
     /// </para>
-    /// <para>
-    /// Ports <c>repair_ligature_spaces</c> (<c>pdf/structure/text_repair.rs</c>) without its last
-    /// arm, which welds after <c>of</c>/<c>if</c> in text its stop-word lists call not English:
-    /// the port carries no stop-word lists, and keeping the space is the harmless side.
-    /// </para>
+    /// <para>Ports <c>repair_ligature_spaces</c> (<c>pdf/structure/text_repair.rs</c>).</para>
     /// </remarks>
     public static string RepairLigatureSpaces(
         string text, PdfTextRepairWitnesses witnesses, IReadOnlyList<int>? inferredSpaceOffsets)
@@ -197,6 +194,7 @@ internal static class PdfTextRepair
         var inferred = new HashSet<int>(inferredSpaceOffsets);
         var result = new StringBuilder(text.Length);
         int wordStart = 0;
+        bool? notEnglish = null;
         for (int i = 0; i < text.Length; i++)
         {
             char ch = text[i];
@@ -210,7 +208,8 @@ internal static class PdfTextRepair
                         witnesses.IsWitnessedWord(leftWord) || witnesses.IsWitnessedWord(rightWord);
                     if (!weldsAWitnessedWord
                         && (!IsFunctionWordBeforeIOrL(leftWord, rightWord)
-                            || witnesses.IsWitnessedWord(string.Concat(leftWord, rightWord))))
+                            || witnesses.IsWitnessedWord(string.Concat(leftWord, rightWord))
+                            || (notEnglish ??= PdfStopWords.IsNotEnglish(text))))
                     {
                         result.Append(ch);
                         i++; // swallow the space
