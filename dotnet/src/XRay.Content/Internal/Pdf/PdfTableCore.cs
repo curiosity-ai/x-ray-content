@@ -162,8 +162,18 @@ internal static class PdfTableCore
         uint half = medianHeight / 2, top = word.Top, bottom = Add(word.Top, word.Height), center = (uint)word.YCenter;
         if (half > 0 && bottom > top)
         {
-            int first = Partition(rowPositions, row => Add(row, half) <= top);
-            int end = Partition(rowPositions, row => Sub(row, half) < bottom);
+            // Runs once a word and table candidate, so the two bounds are searched without a delegate.
+            int first = 0, end = 0;
+            for (int high = rowPositions.Count; first < high;)
+            {
+                int mid = (first + high) / 2;
+                if (Add(rowPositions[mid], half) <= top) first = mid + 1; else high = mid;
+            }
+            for (int high = rowPositions.Count; end < high;)
+            {
+                int mid = (end + high) / 2;
+                if (Sub(rowPositions[mid], half) < bottom) end = mid + 1; else high = mid;
+            }
             int best = -1;
             uint bestOverlap = 0, bestDistance = 0;
             for (int i = first; i < end; i++)
@@ -376,26 +386,35 @@ internal static class PdfTableCore
                 if (!IsPurePunctuation(words[word].Text) && !IsPurePunctuation(words[previous].Text))
                     candidates.Add((words[word].Left, row, previous, word));
             }
-        candidates = candidates.OrderBy(c => c.Left).ToList();
-
-        var rowsSeen = new Dictionary<int, int>();
-        var wordsSeen = new Dictionary<string, int>(StringComparer.Ordinal);
-        var neighboursSeen = new Dictionary<string, int>(StringComparer.Ordinal);
         var blocked = new HashSet<int>();
+        // An edge needs its rows, and the rows' words number the texts once instead of hashing them in every window.
+        if (rows.Count(row => row.Count > 1) < ColumnEdgeMinRows) return blocked;
+        candidates = candidates.OrderBy(c => c.Left).ToList();
+        var numbers = new Dictionary<string, int>(StringComparer.Ordinal);
+        var textOf = new int[words.Count];
+        foreach (var (_, _, previous, word) in candidates)
+        {
+            textOf[previous] = NumberOf(numbers, words[previous].Text);
+            textOf[word] = NumberOf(numbers, words[word].Text);
+        }
+
+        var rowsSeen = new Tally(rows.Count);
+        var wordsSeen = new Tally(numbers.Count);
+        var neighboursSeen = new Tally(numbers.Count);
         int start = 0, end = 0;
         while (start < candidates.Count)
         {
             Cancel.ThrowIfRequested();
             for (; end < candidates.Count && candidates[end].Left - candidates[start].Left <= tolerance; end++)
             {
-                Count(rowsSeen, candidates[end].Row, 1);
-                Count(wordsSeen, words[candidates[end].Word].Text, 1);
-                Count(neighboursSeen, words[candidates[end].Previous].Text, 1);
+                rowsSeen.Add(candidates[end].Row, 1);
+                wordsSeen.Add(textOf[candidates[end].Word], 1);
+                neighboursSeen.Add(textOf[candidates[end].Previous], 1);
             }
             int window = end - start;
-            bool isColumnEdge = rowsSeen.Count >= ColumnEdgeMinRows && wordsSeen.Count * 2 >= window
-                && neighboursSeen.Count * 2 >= window
-                && (!rejectCrossedEdges || RowsCrossingEdge(words, rows, candidates[start].Left, candidates[end - 1].Left, tolerance) * 2 < rowsSeen.Count);
+            bool isColumnEdge = rowsSeen.Distinct >= ColumnEdgeMinRows && wordsSeen.Distinct * 2 >= window
+                && neighboursSeen.Distinct * 2 >= window
+                && (!rejectCrossedEdges || RowsCrossingEdge(words, rows, candidates[start].Left, candidates[end - 1].Left, tolerance) * 2 < rowsSeen.Distinct);
             int next = start;
             if (isColumnEdge)
             {
@@ -407,19 +426,34 @@ internal static class PdfTableCore
             }
             for (int i = start; i < next; i++)
             {
-                Count(rowsSeen, candidates[i].Row, -1);
-                Count(wordsSeen, words[candidates[i].Word].Text, -1);
-                Count(neighboursSeen, words[candidates[i].Previous].Text, -1);
+                rowsSeen.Add(candidates[i].Row, -1);
+                wordsSeen.Add(textOf[candidates[i].Word], -1);
+                neighboursSeen.Add(textOf[candidates[i].Previous], -1);
             }
             start = next;
         }
         return blocked;
 
-        static void Count<T>(Dictionary<T, int> counts, T key, int by) where T : notnull
+        static int NumberOf(Dictionary<string, int> numbers, string text)
         {
-            ref int count = ref CollectionsMarshal.GetValueRefOrAddDefault(counts, key, out _);
-            count += by;
-            if (count == 0) counts.Remove(key);
+            if (!numbers.TryGetValue(text, out int number)) numbers[text] = number = numbers.Count;
+            return number;
+        }
+    }
+
+    /// <summary>How often each number is in a sliding window, and how many different ones are.</summary>
+    private sealed class Tally(int size)
+    {
+        private readonly int[] _counts = new int[size];
+
+        public int Distinct { get; private set; }
+
+        public void Add(int number, int by)
+        {
+            int before = _counts[number], after = before + by;
+            _counts[number] = after;
+            if (before == 0) Distinct++;
+            else if (after == 0) Distinct--;
         }
     }
 

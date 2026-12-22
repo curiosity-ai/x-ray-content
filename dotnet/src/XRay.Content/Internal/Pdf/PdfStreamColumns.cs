@@ -321,11 +321,14 @@ internal static class PdfStreamColumns
     /// </summary>
     private static bool HasRepeatedHalves(List<OxTextSpan> inked)
     {
+        // Few pages print a text twice, and the rest are settled here.
+        var repeated = inked.Where(s => HasLetters(s.Text, MinRepeatedTextLetters))
+            .GroupBy(s => s.Text.Trim(), StringComparer.Ordinal).Select(g => g.ToList()).Where(g => g.Count > 1).ToList();
+        if (repeated.Count == 0) return false;
         float width = inked.Max(s => s.Bbox.X + s.Bbox.Width) - inked.Min(s => s.Bbox.X);
         float tolerance = LineYTolerance * inked.Select(TypeSize).Order().ElementAt(inked.Count / 2);
         var candidates = new List<(float Offset, OxTextSpan Left, OxTextSpan Right)>();
-        foreach (var texts in inked.Where(s => s.Text.Count(char.IsLetter) >= MinRepeatedTextLetters)
-                     .GroupBy(s => s.Text.Trim(), StringComparer.Ordinal).Select(g => g.ToList()))
+        foreach (var texts in repeated)
         {
             if (texts.Count > MaxRepeatsPerText) continue;
             for (int i = 0; i < texts.Count; i++)
@@ -361,5 +364,12 @@ internal static class PdfStreamColumns
         int changes = 0;
         for (int i = 1; i < sides.Count; i++) if (sides[i] != sides[i - 1]) changes++;
         return changes == 1;
+    }
+
+    private static bool HasLetters(string text, int least)
+    {
+        foreach (char c in text)
+            if (char.IsLetter(c) && --least <= 0) return true;
+        return least <= 0;
     }
 }

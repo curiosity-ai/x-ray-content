@@ -57,6 +57,9 @@ internal static class OxPageExtractor
         /// </remarks>
         public List<OxTextSpan> HierarchySpans = new();
 
+        /// <summary>Whether every span list has the order of the structure tree, as a tagged right-to-left page does.</summary>
+        public bool InTreeOrder;
+
         /// <summary><see cref="HierarchySpans"/> with raised and lowered text on its own baseline.</summary>
         public List<OxTextSpan> PreservedScriptSpans = new();
 
@@ -99,6 +102,7 @@ internal static class OxPageExtractor
         var (spans, mcWins, placedPdfKeep, preserved) = ExtractSpans(doc, pageIndex, page, painted, result.ScriptBaselines);
         doc.NativeText[pageIndex] = TextCoverage(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         if (spans.Count == 0) return result;
+        doc.MappingCounts[pageIndex] = PdfPageFacts.MappingCounts(spans);
 
         var chars = ExtractChars(doc, pageIndex, page, painted, placedPdfKeep);
 
@@ -119,12 +123,14 @@ internal static class OxPageExtractor
         // inline-script rejoin measures character positions from the advance widths instead.
         var hierarchySpans = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) hierarchySpans.Add(s.Clone());
-        OxReadingOrder.DropOffpageSpans(hierarchySpans, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, hierarchySpans);
+        OxPageBounds.DropBaselinesOutside(doc, pageIndex, hierarchySpans);
         OxSpanCompare.SortSpansByVisualRows(hierarchySpans);
         OxActualText.ApplyToSpans(doc, pageIndex, hierarchySpans, mcWins);
         result.HierarchySpans = hierarchySpans;
 
-        OxReadingOrder.DropOffpageSpans(preserved, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, preserved);
+        OxPageBounds.DropBaselinesOutside(doc, pageIndex, preserved);
         OxActualText.ApplyToSpans(doc, pageIndex, preserved, mcWins);
         result.PreservedScriptSpans = preserved;
 
@@ -134,7 +140,8 @@ internal static class OxPageExtractor
         // spans, so the alignment sees the same text the consumers do.
         OxCharXOffsets.Stamp(doc, pageIndex, spans, chars);
 
-        OxReadingOrder.DropOffpageSpans(spans, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, spans);
+        OxPageBounds.DropBaselinesOutside(doc, pageIndex, spans);
         result.Text.Spans = OxReadingOrder.OrderSpansColumnAware(spans);
         OxKeyValueRows.Reorder(result.Text.Spans);
 
@@ -149,9 +156,17 @@ internal static class OxPageExtractor
             ? OxStructureOrder.McidOrderForPage(doc, pageIndex)
             : null;
         if (mcidOrder is { Count: > 0 })
-            result.Text.Spans = OxPageOrder.PageReadingOrder(
-                result.Text.Spans, OxCharXOffsets.GetPageRotation(doc, pageIndex),
+        {
+            List<OxTextSpan> InTreeOrder(List<OxTextSpan> page) => OxPageOrder.PageReadingOrder(
+                page, OxCharXOffsets.GetPageRotation(doc, pageIndex),
                 ((float)llx, (float)lly, (float)urx, (float)ury), mcidOrder);
+            result.Text.Spans = InTreeOrder(result.Text.Spans);
+            result.HierarchySpans = InTreeOrder(hierarchySpans);
+            result.PreservedScriptSpans = InTreeOrder(preserved);
+            OxRtlOrder.KeepWordBoundaries(result.HierarchySpans);
+            OxRtlOrder.KeepWordBoundaries(result.PreservedScriptSpans);
+            result.InTreeOrder = true;
+        }
         else
         {
             result.TextFlow = new List<OxTextSpan>(hierarchySpans);
@@ -262,6 +277,21 @@ internal static class OxPageExtractor
         extractor.PaintedRegions = painted;
 
         return (extractor, content);
+    }
+
+    /// <summary>One page's glyphs, read again for a table that needs them (`cached_page_chars`).</summary>
+    internal static List<OxTextChar> ReadGlyphs(PdfDocument doc, int pageIndex) =>
+        ExtractChars(doc, pageIndex, doc.Pages[pageIndex], null, false);
+
+    /// <summary>An extractor of single glyphs with the fonts of a page, to be fed its operators one by one.</summary>
+    internal static OxTextExtractor NewGlyphExtractor(PdfDocument doc, int pageIndex, PdfObject resources)
+    {
+        var extractor = new OxTextExtractor { ExtractSpans = false };
+        extractor.SetPageIndex(pageIndex);
+        extractor.SetResources(resources);
+        extractor.SetDocument(doc);
+        extractor.LoadFontsForResources(extractor, resources);
+        return extractor;
     }
 
     /// <summary>

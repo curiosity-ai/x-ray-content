@@ -1078,10 +1078,20 @@ internal sealed partial class OxTextExtractor
 
         // The structure pipeline marks raised and lowered text, so it reads the spans at the
         // baselines they were drawn on (interpret_and_finish_both, run.rs).
+        var drawn = Spans.ConvertAll(span => span.Bbox.Y);
+        // Super/subscript glyphs are snapped onto an adjacent baseline before the row-aware
+        // sort, or every raised glyph forms its own Y-band above the body.
+        if (!SnapSuperscriptBaselines(RawScriptBaselines))
+        {
+            // Without a script both readings are the same one.
+            List<OxTextSpan> only = FinishSpans(null);
+            PreservedScriptSpans = only.ConvertAll(span => span.Clone());
+            return only;
+        }
         var interpreted = Spans.ConvertAll(span => span.Clone());
-        List<OxTextSpan> flattened = FinishSpans(preserveScripts: false);
+        List<OxTextSpan> flattened = FinishSpans(null);
         Spans = interpreted;
-        PreservedScriptSpans = FinishSpans(preserveScripts: true);
+        PreservedScriptSpans = FinishSpans(drawn);
         return flattened;
     }
 
@@ -1094,43 +1104,39 @@ internal sealed partial class OxTextExtractor
     /// </summary>
     internal Dictionary<(float X, float Y, float Size), float> RawScriptBaselines { get; } = new();
 
-    private List<OxTextSpan> FinishSpans(bool preserveScripts)
+    /// <param name="drawn">The baseline each of <see cref="Spans"/> goes back to once they are sorted, or null to
+    /// keep the snapped ones.</param>
+    private List<OxTextSpan> FinishSpans(List<float>? drawn)
     {
-        var baselines = new Dictionary<OxTextSpan, float>(ReferenceEqualityComparer.Instance);
-        if (preserveScripts)
+        var moved = new List<(OxTextSpan Span, float Y)>();
+        if (drawn is not null)
         {
-            foreach (var span in Spans) baselines[span] = span.Bbox.Y;
+            for (int i = 0; i < Spans.Count; i++)
+                if (!Spans[i].Bbox.Y.Equals(drawn[i])) moved.Add((Spans[i], drawn[i]));
         }
-
-        // Super/subscript glyphs are snapped onto an adjacent baseline before the row-aware
-        // sort, or every raised glyph forms its own Y-band above the body.
-        SnapSuperscriptBaselines(preserveScripts ? null : RawScriptBaselines);
 
         SortSpansByReadingOrder();
-        foreach (var span in Spans)
-        {
-            if (baselines.TryGetValue(span, out float y)) span.Bbox = WithY(span.Bbox, y);
-        }
+        foreach (var (span, y) in moved) span.Bbox = WithY(span.Bbox, y);
         DeduplicateOverlappingSpans();
         MergeAdjacentSpans();
 
         // Resolve each span's font resource alias ("F1") to the /BaseFont name the char-level
         // API already reports. After merging, so span reconstruction still keys off the raw
         // alias exactly as before.
-        var resolvedFonts = new List<string?>(Spans.Count);
+        // Neighbouring spans mostly share one alias, so its answer is kept for the next.
+        string? alias = null, baseFont = null;
+        OxMappingProvenance? provenance = null;
         foreach (var span in Spans)
         {
-            resolvedFonts.Add(
-                Fonts.TryGetValue(span.FontName, out var font) && font.BaseFont.Length > 0
-                    ? font.BaseFont
-                    : null);
-        }
-        for (int i = 0; i < Spans.Count; i++)
-        {
-            if (resolvedFonts[i] is { } baseFont)
+            if (alias != span.FontName)
             {
-                Spans[i].FontName = baseFont;
+                alias = span.FontName;
+                bool known = Fonts.TryGetValue(alias, out var font);
+                baseFont = known && font!.BaseFont.Length > 0 ? font.BaseFont : null;
+                provenance = known ? font!.Provenance() : null;
             }
+            span.Provenance = provenance;
+            if (baseFont is not null) span.FontName = baseFont;
         }
 
         var result = Spans;

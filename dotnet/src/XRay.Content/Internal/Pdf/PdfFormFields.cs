@@ -32,13 +32,13 @@ internal static class PdfFormFields
         var fields = pdf.Resolve(acroForm?.Get("Fields")).AsArray();
         if (fields is null) return result;
         var visited = new HashSet<PdfDict>(ReferenceEqualityComparer.Instance);
-        foreach (var field in fields.Items) ExtractRecursive(pdf, field, "", result, visited, 0);
+        foreach (var field in fields.Items) ExtractRecursive(pdf, field, "", default, result, visited, 0);
         return result;
     }
 
     private static void ExtractRecursive(
-        PdfDocument pdf, PdfObject? fieldRef, string parentName, List<PdfAcroFormField> result,
-        HashSet<PdfDict> visited, int depth)
+        PdfDocument pdf, PdfObject? fieldRef, string parentName, (PdfObject? Type, PdfObject? Value, PdfObject? Options) inherited,
+        List<PdfAcroFormField> result, HashSet<PdfDict> visited, int depth)
     {
         if (depth > MaxFieldDepth) return;
         var dict = pdf.Resolve(fieldRef).AsDict();
@@ -54,12 +54,15 @@ internal static class PdfFormFields
             : partialName.Length == 0 ? parentName
             : parentName + "." + partialName;
 
+        // A field takes the type, value and options it does not state from the fields above it (`inherited_attr`).
+        inherited = (dict.Get("FT") ?? inherited.Type, dict.Get("V") ?? inherited.Value, dict.Get("Opt") ?? inherited.Options);
+
         // Kids are visited before the parent is judged, so a grouping node that is itself
         // skipped still contributes its name to the children's qualified names.
         if (pdf.Resolve(dict.Get("Kids")).AsArray() is { } kids)
-            foreach (var kid in kids.Items) ExtractRecursive(pdf, kid, fullName, result, visited, depth + 1);
+            foreach (var kid in kids.Items) ExtractRecursive(pdf, kid, fullName, inherited, result, visited, depth + 1);
 
-        string? fieldType = pdf.Resolve(dict.Get("FT")).AsName();
+        string? fieldType = pdf.Resolve(inherited.Type).AsName();
         // A parent carrying /T but no /FT (a logical grouping such as a multi-box SSN field)
         // is still surfaced; only a node with neither is nothing to report.
         if (fieldType is null && partialName.Length == 0) return;
@@ -68,8 +71,35 @@ internal static class PdfFormFields
         {
             Name = partialName,
             FullName = fullName,
-            Value = MapFieldValue(pdf.Resolve(dict.Get("V")), fieldType),
+            Value = fieldType == "Ch"
+                ? ChoiceText(pdf, pdf.Resolve(inherited.Value), inherited.Options)
+                : MapFieldValue(pdf.Resolve(inherited.Value), fieldType),
         });
+    }
+
+    /// <summary>
+    /// The text a choice field shows for its value: /Opt pairs each stored value with its display text
+    /// (`map_choice_value`). A value without a pair, and a name, stays as it is.
+    /// </summary>
+    private static string? ChoiceText(PdfDocument pdf, PdfObject? value, PdfObject? options)
+    {
+        string[] stored = value switch
+        {
+            PdfString s => [DecodeTextString(s.Bytes)],
+            PdfArray a => [.. a.Items.Select(item => item switch { PdfString s => DecodeTextString(s.Bytes), PdfName n => n.Value, _ => null }).OfType<string>()],
+            _ => [],
+        };
+        if (stored.Length == 0 || pdf.Resolve(options).AsArray() is not { } pairs) return MapFieldValue(value, "Ch");
+
+        // The first pair of a stored value counts.
+        var shown = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var option in pairs.Items)
+        {
+            if (pdf.Resolve(option).AsArray() is { Items.Count: >= 2 } pair
+                && pdf.Resolve(pair.Items[0]) is PdfString key && pdf.Resolve(pair.Items[1]) is PdfString text)
+                shown.TryAdd(DecodeTextString(key.Bytes), DecodeTextString(text.Bytes));
+        }
+        return string.Join(", ", stored.Select(text => shown.GetValueOrDefault(text, text)));
     }
 
     /// <summary>

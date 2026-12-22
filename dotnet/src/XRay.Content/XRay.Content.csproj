@@ -50,6 +50,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Upstream's stop-word lists; Internal/Pdf/PdfStopWords says what is in the file. -->
+    <EmbeddedResource Include="Internal/Pdf/stopwords.txt.gz" LogicalName="XRay.Content.stopwords.txt.gz" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="XRay.Content.Tests" />
     <!-- Matches the tool's AssemblyName, not its project name. -->
     <InternalsVisibleTo Include="xray-content-onnx-parity" />

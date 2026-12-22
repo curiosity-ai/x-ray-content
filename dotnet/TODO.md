@@ -978,14 +978,16 @@ Files that match upstream 2.0.0, before and after, on the corpus at `dbf69e9` (`
 |---|---|---|---|---|
 | docx | 46 | 14 → 46 | 26 → 46 | 17 → 46 |
 | pptx | 11 | 1 → 11 | 3 → 11 | 3 → 11 |
-| pdf | 751 | 141 → 706 | 101 → 577 | 96 → 582 |
-| html | 160 | 13 → 79 | 35 → 141 | 18 → 121 |
+| pdf | 751 | 141 → 729 | 101 → 652 | 96 → 643 |
+| html | 160 | 13 → 79 | 35 → 146 | 18 → 121 |
 
 Files that match in every dimension: md 345 → 773 of 775, json 5 → 285 of 285, txt 861 → 978 of 991, eml 71 → 90 of 112, epub 18 → 25 of 45,
 rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of them.
 
-- **PDF is slower**: 90 corpus files take 16.1 s in Markdown against 10.7 s for 26.12.9798 (best of three, .NET 11).
-- PDF metadata matches no golden because upstream adds `pdf_page_coordinate_frames` and `fabricated_text_pages`, which the port does not write.
+- PDF tables match in 629 of 751 files, JSON in 716, metadata in 743. The comparison reads `&#95;` and `\_` as one spelling.
+- **PDF is a little slower** than 26.12.9798: 90 corpus files take 6% more CPU time in Markdown and 4% more in plain text once warm
+  (thread time, best of six, .NET 11). It was 27% and 40%: page content was inflated by every pass, spans were cleaned up twice and
+  column cuts grouped the same lines four times. The first pass of a process takes about 40% longer, for the code there is to compile.
 - `tar` and `tgz` differ on purpose: binary `._*` members go through charset detection.
 
 ### Decided: not followed
@@ -996,6 +998,8 @@ rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of th
 - A literal underscore is `\_` in Markdown and `_` in HTML, not `&#95;`; see "Deviation: literal underscores" in `CLAUDE.md`.
 - HTML input: the text of a table nested in a cell stays in plain output (upstream drops it), and words of neighbouring blocks in a
   cell are separated by a space (upstream joins them). This accounts for most of the remaining HTML differences.
+- PDF: where headings and paragraphs hold under 70% of the words of the page text, Markdown and HTML are the page text, as upstream
+  does. Words are counted by white space, so some Chinese files lose their headings with no text missing. Open for a decision.
 - GeoJSON keeps its full JSON. TIFF frames are copied as TIFF. EMF and WMF text is read only with `OcrMode.AllImages`.
 
 ## Upstream sync, 2026-09-09

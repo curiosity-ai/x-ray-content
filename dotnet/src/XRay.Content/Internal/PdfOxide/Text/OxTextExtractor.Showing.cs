@@ -1485,6 +1485,17 @@ internal sealed partial class OxTextExtractor
     /// <summary>The number of extracted characters.</summary>
     internal int CharCount() => Chars.Count;
 
+    /// <summary>The glyphs shown since the last call, in the order they were shown (`take_body_paint_chars`).</summary>
+    internal List<OxTextChar> TakeChars()
+    {
+        var chars = Chars;
+        Chars = new List<OxTextChar>();
+        return chars;
+    }
+
+    /// <summary>Where set, receives the glyph count at each `TJ` displacement that moves the pen.</summary>
+    internal List<int>? PaintRestarts;
+
     /// <summary>Discard the extracted characters.</summary>
     internal void Clear() => Chars.Clear();
 

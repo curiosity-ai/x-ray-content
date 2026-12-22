@@ -32,6 +32,9 @@ internal sealed class OxWord
     public float RotationDegrees;
     public int CharCount;
 
+    /// <summary>Where the last decimal point of the word starts.</summary>
+    public float? PointX;
+
     /// <summary>The word's first glyph follows a white-space character of its own run.</summary>
     public bool SpaceBefore;
 
@@ -50,6 +53,7 @@ internal sealed class OxWord
         if (Mcid != word.Mcid) Mcid = null;
         Text += word.Text;
         CharCount += word.CharCount;
+        PointX = word.PointX ?? PointX;
     }
 }
 
@@ -95,22 +99,31 @@ internal static class OxWordExtraction
     /// </remarks>
     internal static List<OxGlyph> ToChars(OxTextSpan span)
     {
-        var runes = span.Text.EnumerateRunes().ToList();
-        int charCount = runes.Count;
+        var result = new List<OxGlyph>(span.Text.Length);
+        AddChars(span, result);
+        return result;
+    }
+
+    private static void AddChars(OxTextSpan span, List<OxGlyph> result)
+    {
+        int charCount = 0;
+        foreach (Rune _ in span.Text.EnumerateRunes()) charCount++;
         if (charCount == 0)
         {
-            return new List<OxGlyph>();
+            return;
         }
-
-        var result = new List<OxGlyph>(charCount);
+        var runes = span.Text.EnumerateRunes();
 
         const float OffsetBboxTolerance = 0.5f;
-        bool offsetsFitBbox = span.CharXOffsets.All(x =>
-            !float.IsNaN(x) && !float.IsInfinity(x)
-            && x >= span.Bbox.X - OffsetBboxTolerance
-            && x <= span.Bbox.X + span.Bbox.Width + OffsetBboxTolerance);
+        bool offsetsFitBbox = span.CharXOffsets.Count == charCount;
+        float least = span.Bbox.X - OffsetBboxTolerance, most = span.Bbox.X + span.Bbox.Width + OffsetBboxTolerance;
+        for (int i = 0; offsetsFitBbox && i < charCount; i++)
+        {
+            float x = span.CharXOffsets[i];
+            offsetsFitBbox = float.IsFinite(x) && x >= least && x <= most;
+        }
 
-        if (span.CharXOffsets.Count == charCount && offsetsFitBbox)
+        if (offsetsFitBbox)
         {
             bool hasWidths = span.CharWidths.Count == charCount;
             for (int i = 0; i < charCount; i++)
@@ -121,9 +134,10 @@ internal static class OxWordExtraction
                     : i + 1 < charCount
                         ? MathF.Max(span.CharXOffsets[i + 1] - charX, 0.0f)
                         : MathF.Max(span.Bbox.X + span.Bbox.Width - charX, 0.0f);
-                result.Add(MakeChar(span, runes[i], charX, w));
+                runes.MoveNext();
+                result.Add(MakeChar(span, runes.Current, charX, w));
             }
-            return result;
+            return;
         }
 
         if (span.CharWidths.Count == charCount)
@@ -132,18 +146,19 @@ internal static class OxWordExtraction
             for (int i = 0; i < charCount; i++)
             {
                 float w = span.CharWidths[i];
-                result.Add(MakeChar(span, runes[i], x, w));
+                runes.MoveNext();
+                result.Add(MakeChar(span, runes.Current, x, w));
                 x += w;
             }
-            return result;
+            return;
         }
 
         float uniform = span.Bbox.Width / charCount;
         for (int i = 0; i < charCount; i++)
         {
-            result.Add(MakeChar(span, runes[i], span.Bbox.X + uniform * i, uniform));
+            runes.MoveNext();
+            result.Add(MakeChar(span, runes.Current, span.Bbox.X + uniform * i, uniform));
         }
-        return result;
     }
 
     private static OxGlyph MakeChar(OxTextSpan span, Rune rune, float charX, float width) =>
@@ -170,23 +185,34 @@ internal static class OxWordExtraction
             return clusters;
         }
 
-        var indices = Enumerable.Range(0, chars.Count).ToList();
+        // Read once: a glyph is a wide struct, and this runs over every glyph of the page.
+        var centers = new OxPoint[chars.Count];
+        var lefts = new float[chars.Count];
+        var rights = new float[chars.Count];
+        var sizes = new float[chars.Count];
+        var indices = new List<int>(chars.Count);
+        for (int i = 0; i < chars.Count; i++)
+        {
+            var c = chars[i];
+            (centers[i], lefts[i], rights[i], sizes[i]) = (c.Bbox.Center, c.Bbox.Left, c.Bbox.Right, c.FontSize);
+            indices.Add(i);
+        }
         OxSpanCompare.SortStable(indices, (a, b) =>
         {
-            int yCmp = OxSpanCompare.SafeFloatCmp(chars[b].Bbox.Center.Y, chars[a].Bbox.Center.Y);
-            return yCmp != 0 ? yCmp : OxSpanCompare.SafeFloatCmp(chars[a].Bbox.Center.X, chars[b].Bbox.Center.X);
+            int yCmp = OxSpanCompare.SafeFloatCmp(centers[b].Y, centers[a].Y);
+            return yCmp != 0 ? yCmp : OxSpanCompare.SafeFloatCmp(centers[a].X, centers[b].X);
         });
 
         // Lines first: glyphs within half a font size vertically.
         var lines = new List<List<int>>();
         var currentLine = new List<int> { indices[0] };
-        float lineY = chars[indices[0]].Bbox.Center.Y;
+        float lineY = centers[indices[0]].Y;
         for (int i = 1; i < indices.Count; i++)
         {
             int idx = indices[i];
-            float y = chars[idx].Bbox.Center.Y;
-            float fontHalf = chars[idx].FontSize * 0.5f;
-            if (MathF.Abs(y - lineY) < MathF.Max(fontHalf, chars[currentLine[0]].FontSize * 0.5f))
+            float y = centers[idx].Y;
+            float fontHalf = sizes[idx] * 0.5f;
+            if (MathF.Abs(y - lineY) < MathF.Max(fontHalf, sizes[currentLine[0]] * 0.5f))
             {
                 currentLine.Add(idx);
             }
@@ -210,7 +236,7 @@ internal static class OxWordExtraction
             {
                 int idx = line[i];
                 int prevIdx = cluster[^1];
-                float xGap = MathF.Max(chars[idx].Bbox.Left - chars[prevIdx].Bbox.Right, 0.0f);
+                float xGap = MathF.Max(lefts[idx] - rights[prevIdx], 0.0f);
                 if (xGap <= epsilon)
                 {
                     cluster.Add(idx);
@@ -236,9 +262,10 @@ internal static class OxWordExtraction
         {
             return 6.0f;
         }
-        var widths = chars.Select(c => c.Bbox.Width).ToList();
-        widths.Sort((a, b) => OxSpanCompare.SafeFloatCmp(a, b));
-        return widths[widths.Count / 2];
+        var widths = new long[chars.Count];
+        for (int i = 0; i < widths.Length; i++) widths[i] = OxSpanCompare.SortKey(chars[i].Bbox.Width, i);
+        Array.Sort(widths);
+        return chars[(int)widths[widths.Length / 2]].Bbox.Width;
     }
 
     /// <summary>
@@ -255,12 +282,14 @@ internal static class OxWordExtraction
 
         // Materialised once: the clustering loop below reads the same glyphs the page
         // statistics were computed from.
-        var allChars = new List<OxGlyph>();
+        int length = 0;
+        foreach (var s in spans) length += s.Text.Length;
+        var allChars = new List<OxGlyph>(length);
         var spanRanges = new List<(int Start, int End)>(spans.Count);
         foreach (var s in spans)
         {
             int start = allChars.Count;
-            allChars.AddRange(ToChars(s));
+            AddChars(s, allChars);
             spanRanges.Add((start, allChars.Count));
         }
         if (allChars.Count == 0)
@@ -288,11 +317,7 @@ internal static class OxWordExtraction
             {
                 continue;
             }
-            var spanChars = new List<OxGlyph>(end - start);
-            for (int i = start; i < end; i++)
-            {
-                spanChars.Add(allChars[i]);
-            }
+            var spanChars = allChars.GetRange(start, end - start);
 
             // Clustering per span, not across the page: a PDF span is usually a word or a line
             // fragment, so its own glyphs are the safe neighbourhood.
@@ -439,6 +464,7 @@ internal static class OxWordExtraction
         float fontSum = 0.0f;
         var fontCounts = new Dictionary<string, int>();
         bool isBold = false, isItalic = false;
+        float? pointX = null;
         foreach (var c in chars)
         {
             bbox = bbox.Union(c.Bbox);
@@ -447,6 +473,7 @@ internal static class OxWordExtraction
             fontCounts[c.FontName] = n + 1;
             isBold |= c.FontWeight == OxFontWeight.Bold;
             isItalic |= c.IsItalic;
+            if (c.CodePoint == '.') pointX = c.Bbox.X;
         }
 
         string dominantFont = "";
@@ -476,6 +503,7 @@ internal static class OxWordExtraction
 
         return new OxWord
         {
+            PointX = pointX,
             Text = sb.ToString(),
             Bbox = bbox,
             AvgFontSize = fontSum / chars.Count,

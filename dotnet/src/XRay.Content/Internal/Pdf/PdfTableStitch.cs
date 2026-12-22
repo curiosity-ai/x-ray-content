@@ -7,7 +7,7 @@ namespace XRay.Content.Internal.Pdf;
 
 /// <summary>
 /// Port of `pdf/structure/pipeline.rs`'s `stitch_fragmented_tables` and friends
-/// (crates/xberg/src/pdf/structure/pipeline.rs:2553-2843).
+/// (crates/xberg/src/pdf/structure/pipeline/tables.rs).
 /// </summary>
 /// <remarks>
 /// The word-region clustering that feeds heuristic table reconstruction splits a page's
@@ -71,17 +71,53 @@ internal static class PdfTableStitch
 
         var result = new List<Table>(unbboxed);
         foreach (uint pageNumber in byPage.Keys.OrderBy(p => p))
-            result.AddRange(StitchPageTables(byPage[pageNumber], allPageSegments));
+            result.AddRange(StitchByReadingFrame(byPage[pageNumber], allPageSegments));
         return result;
     }
 
-    /// <summary>Stitch one page's table fragments.</summary>
-    private static List<Table> StitchPageTables(List<Table> fragments, List<List<SegmentData>> allPageSegments)
+    /// <summary>
+    /// Stitch one page's fragments, comparing those of turned text in that text's upright frame: the page's own height
+    /// does not order them. Trailing rows are looked for down the page, so only upright ones have them recovered.
+    /// </summary>
+    private static List<Table> StitchByReadingFrame(List<Table> fragments, List<List<SegmentData>> allPageSegments)
     {
+        int page = (int)fragments[0].PageNumber - 1;
+        if (fragments.Count < 2 || page < 0 || page >= allPageSegments.Count || allPageSegments[page].TrueForAll(static s => s.IsUnrotated))
+            return StitchPageTables(fragments, allPageSegments);
+
+        var upright = new List<Table>();
+        var turned = new List<(float Degrees, List<Table> Tables)>();
+        foreach (var table in fragments)
+        {
+            // At any other angle than a quarter turn the box of the turned corners grows with every turn.
+            var degrees = PdfStructure.MajorityRotation(
+                allPageSegments[page].Where(s => PdfTableCoverage.CoveredFraction(s, table.BoundingBox!) >= 0.5f));
+            if (degrees is not { } angle || angle % 90f != 0f) { upright.Add(table); continue; }
+            int at = turned.FindIndex(group => group.Degrees == angle);
+            if (at < 0) turned.Add((angle, [table]));
+            else turned[at].Tables.Add(table);
+        }
+
+        var output = StitchPageTables(upright, allPageSegments);
+        foreach (var (degrees, tables) in turned) output.AddRange(StitchPageTables(tables, [], degrees));
+        return output;
+    }
+
+    /// <summary>Stitch one page's table fragments.</summary>
+    private static List<Table> StitchPageTables(List<Table> fragments, List<List<SegmentData>> allPageSegments, float turned = 0f)
+    {
+        // The boxes in the frame the text reads in; a table that joins no other keeps the one it has.
+        BoundingBox? Frame(Table t) => turned == 0f || t.BoundingBox is not { } box ? t.BoundingBox : PdfStructure.TurnBox(box, -turned);
+
         // Topmost first. `sort_by` upstream is stable, as is OrderByDescending here.
         var sorted = fragments
-            .OrderByDescending(t => t.BoundingBox is { } b ? b.Y1 : double.MinValue)
+            .Select(t => (Table: t, Box: Frame(t)))
+            .OrderByDescending(t => t.Box is { } b ? b.Y1 : double.MinValue)
             .ToList();
+
+        List<BoundingBox>? complete = null;
+        foreach (var (table, box) in sorted)
+            if (table.IsComplete && box is not null) (complete ??= new()).Add(box);
 
         var output = new List<Table>(sorted.Count);
         int index = 0;
@@ -94,23 +130,32 @@ internal static class PdfTableStitch
                 chainEnd++;
 
             if (chainEnd - index >= 2)
-                output.Add(MergeTableChain(sorted.GetRange(index, chainEnd - index), allPageSegments));
+            {
+                var merged = MergeTableChain(sorted.GetRange(index, chainEnd - index), allPageSegments, complete);
+                if (turned != 0f) merged.BoundingBox = PdfStructure.TurnBox(merged.BoundingBox!, turned);
+                output.Add(merged);
+            }
             else
-                output.Add(sorted[index]);
+                output.Add(sorted[index].Table);
             index = chainEnd;
         }
         return output;
     }
 
     /// <summary>
-    /// Whether <paramref name="next"/> is the vertically-adjacent continuation of
-    /// <paramref name="prev"/>: same page, same column count, near-zero row gap, matching
+    /// Whether <paramref name="below"/> is the vertically-adjacent continuation of
+    /// <paramref name="above"/>: same page, same column count, near-zero row gap, matching
     /// left/right edges.
     /// </summary>
-    private static bool FragmentsAreStitchable(Table prev, Table next)
+    private static bool FragmentsAreStitchable((Table Table, BoundingBox? Box) above, (Table Table, BoundingBox? Box) below)
     {
+        var (prev, next) = (above.Table, below.Table);
         if (prev.PageNumber != next.PageNumber) return false;
-        if (prev.BoundingBox is not { } a || next.BoundingBox is not { } b) return false;
+        // The rows of a complete table would become one row of the joined one.
+        if (prev.IsComplete || next.IsComplete) return false;
+        if (above.Box is not { } a || below.Box is not { } b) return false;
+        // Two ruled grids that share a border are two tables, whose rows would be lost in one.
+        if (prev.IsRuled && next.IsRuled && a.Y0 == b.Y1) return false;
 
         int prevCols = prev.Cells.Count > 0 ? prev.Cells[0].Count : 0;
         int nextCols = next.Cells.Count > 0 ? next.Cells[0].Count : 0;
@@ -126,21 +171,21 @@ internal static class PdfTableStitch
     /// fragment's rows collapse into the header, every other fragment's rows into one data
     /// row apiece.
     /// </summary>
-    private static Table MergeTableChain(List<Table> chain, List<List<SegmentData>> allPageSegments)
+    private static Table MergeTableChain(List<(Table Table, BoundingBox? Box)> chain, List<List<SegmentData>> allPageSegments, List<BoundingBox>? complete)
     {
         int columnCount = 0;
-        foreach (var table in chain)
+        foreach (var (table, _) in chain)
             if (table.Cells.Count > 0) columnCount = Math.Max(columnCount, table.Cells[0].Count);
 
-        uint pageNumber = chain[0].PageNumber;
+        uint pageNumber = chain[0].Table.PageNumber;
 
         BoundingBox bbox = new BoundingBox { X0 = 0.0, Y0 = 0.0, X1 = 0.0, Y1 = 0.0 };
-        foreach (var table in chain)
-            if (table.BoundingBox is { } first) { bbox = new BoundingBox { X0 = first.X0, Y0 = first.Y0, X1 = first.X1, Y1 = first.Y1 }; break; }
+        foreach (var (_, box) in chain)
+            if (box is { } first) { bbox = new BoundingBox { X0 = first.X0, Y0 = first.Y0, X1 = first.X1, Y1 = first.Y1 }; break; }
 
-        foreach (var table in chain)
+        foreach (var (_, box) in chain)
         {
-            if (table.BoundingBox is not { } b) continue;
+            if (box is not { } b) continue;
             bbox.X0 = Math.Min(bbox.X0, b.X0);
             bbox.X1 = Math.Max(bbox.X1, b.X1);
             bbox.Y0 = Math.Min(bbox.Y0, b.Y0);
@@ -148,14 +193,14 @@ internal static class PdfTableStitch
         }
 
         var rows = new List<List<string>>(chain.Count);
-        foreach (var table in chain)
+        foreach (var (table, _) in chain)
             rows.Add(PdfTableReconstruct.MergeRowsColumnwise(table.Cells, columnCount));
 
         // `page_number.saturating_sub(1)`: an unnumbered fragment reads page 0's segments,
         // as upstream does, rather than skipping recovery.
         int pageIndex = pageNumber == 0 ? 0 : (int)pageNumber - 1;
         if (pageIndex < allPageSegments.Count)
-            RecoverTrailingContinuationRows(rows, bbox, columnCount, allPageSegments[pageIndex]);
+            RecoverTrailingContinuationRows(rows, bbox, columnCount, allPageSegments[pageIndex], complete);
 
         return new Table
         {
@@ -175,7 +220,7 @@ internal static class PdfTableStitch
     /// count; any mismatch stops recovery rather than skipping past it.
     /// </summary>
     private static void RecoverTrailingContinuationRows(
-        List<List<string>> rows, BoundingBox bbox, int columnCount, List<SegmentData> pageSegments)
+        List<List<string>> rows, BoundingBox bbox, int columnCount, List<SegmentData> pageSegments, List<BoundingBox>? complete)
     {
         if (columnCount == 0 || pageSegments.Count == 0) return;
 
@@ -204,6 +249,15 @@ internal static class PdfTableStitch
             var (entityWords, entityBottomImageY) = TakeNextEntityBand(bandWords);
             if (entityWords is null) break;
 
+            // A complete table below owns its text: a band that crosses its top edge gives up only the rows above it.
+            float? completeTop = complete is null ? null : CompleteTopInBand(entityWords, pageHeight, xLo, xHi, complete);
+            if (completeTop is { } top)
+            {
+                entityWords.RemoveAll(w => !(pageHeight - w.Bottom > top + (float)YGapTolerancePts));
+                if (entityWords.Count == 0) break;
+                entityBottomImageY = entityWords.Max(static w => w.Bottom);
+            }
+
             uint colGap = PdfLayoutTables.ComputeAdaptiveColumnGap(entityWords, Math.Max(xHi - xLo, 1.0f));
             var grid = PdfTableReconstruct.ReconstructTable(entityWords, colGap, 0.5);
             if (grid.Count == 0 || grid[0].Count != columnCount) break;
@@ -215,7 +269,25 @@ internal static class PdfTableStitch
             rows.Add(mergedRow);
             bbox.Y0 = Math.Min(bbox.Y0, entityBottomPdfY);
             searchFloor = entityBottomPdfY;
+            if (completeTop is not null) break;
         }
+    }
+
+    /// <summary>The top edge of the highest complete table a band of words reaches into (`completed_table_top_in_band`).</summary>
+    private static float? CompleteTopInBand(List<HocrWord> band, float pageHeight, float xLo, float xHi, List<BoundingBox> complete)
+    {
+        double high = double.NegativeInfinity, low = double.PositiveInfinity;
+        foreach (var word in band)
+        {
+            high = Math.Max(high, pageHeight - (float)word.Top);
+            low = Math.Min(low, pageHeight - (float)word.Bottom);
+        }
+        float? top = null;
+        foreach (var box in complete)
+            if (box.X1 + YGapTolerancePts >= xLo && box.X0 - YGapTolerancePts <= xHi && low <= box.Y1 + YGapTolerancePts
+                && high >= box.Y0 - YGapTolerancePts)
+                top = Math.Max(top ?? float.NegativeInfinity, (float)box.Y1);
+        return top;
     }
 
     /// <summary>

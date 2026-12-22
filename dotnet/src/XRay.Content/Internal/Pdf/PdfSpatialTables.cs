@@ -54,6 +54,11 @@ internal sealed class TableSpan
     public PathRect Bbox;
     public double FontSize;
     public bool IsBold;
+    public string Font = "";
+    /// <summary>Whether the page marks the word's content for its structure tree.</summary>
+    public bool IsMarked;
+    /// <summary>Where the point of a decimal number starts, for a level word that has exactly one.</summary>
+    public float? PointX;
     public OxRect Box => new((float)Bbox.X, (float)Bbox.Y, (float)Bbox.Width, (float)Bbox.Height);
     public double CenterX => Bbox.CenterX;
     public double CenterY => Bbox.CenterY;
@@ -95,8 +100,12 @@ internal sealed class GridRow
 /// Whether the band was too small to stand on its own and is offered only as the continuation
 /// of a table on a neighbouring page.
 /// </param>
+/// <param name="LeavesPageOpen">
+/// Whether nothing but the paint shows the page's only ruled table, so that the page still goes to the tier that
+/// reads tables without rules, for what lies clear of this one (`RuledTableExtraction::recovered_only`).
+/// </param>
 internal readonly record struct RuledTable(
-    Table Table, double[]? ColumnBoundaries, bool IsContinuationCandidate);
+    Table Table, double[]? ColumnBoundaries, bool IsContinuationCandidate, bool LeavesPageOpen = false);
 
 internal sealed class GridTable
 {
@@ -172,6 +181,10 @@ internal static partial class PdfSpatialTables
                 Bbox = new PathRect(w.Bbox.X, w.Bbox.Y, w.Bbox.Width, w.Bbox.Height),
                 FontSize = w.AvgFontSize,
                 IsBold = w.IsBold,
+                Font = w.DominantFont,
+                IsMarked = w.Mcid is not null,
+                PointX = w.PointX is { } x && w.RotationDegrees == 0f && x >= w.Bbox.Left && x <= w.Bbox.Right
+                    && w.Text.IndexOf('.') == w.Text.LastIndexOf('.') ? x : null,
             });
         }
         return words;
@@ -299,10 +312,80 @@ internal static partial class PdfSpatialTables
     /// of a table whose rows are all on the other side of it.
     /// </summary>
     public static List<RuledTable> DetectPageRuledTables(
-        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, TableDetectionConfig config)
+        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, TableDetectionConfig config,
+        List<PdfDecimalRoles.Witness>? decimalRoles = null, Func<RuledGrid, RuledGrid?>? readBodyPaint = null,
+        Func<List<OxTextChar>>? glyphs = null)
     {
         var result = new List<RuledTable>();
-        if (spans.Count == 0) return result;
+        if (CannotBoundACell(paths, config)) return result;
+        var lines = RulingPaths(spans, paths);
+        if (lines.Count == 0) return result;
+
+        List<RuledPath>? rulings = null;
+        var tables = PdfRuledTables.Detect(spans, lines, config);
+        ReplaceCollapsed(tables, lines, readBodyPaint, ref rulings);
+        foreach (var found in tables)
+        {
+            // document.rs applies the same prose-rejection filter this public API gets. The
+            // size-shaped half of it (two rows, two filled cells to a row) is what a
+            // continuation candidate is exempt from, since being too small is what makes it
+            // one; the prose rejection still applies to both.
+            if (!IsPublic(found, lines, ref rulings)) continue;
+            if (decimalRoles is not null) PdfDecimalRoles.Retain(found, decimalRoles);
+            bool open = found.FromDoubleRule && !ReadsWithoutPaint(spans, lines, ref rulings);
+            foreach (var t in PdfRuledTables.SplitTitledSections(found))
+            {
+                if (glyphs is not null) PdfRuledDecimalRows.Restore(t, glyphs, paths);
+                PdfOpenColumns.Restore(t, spans, paths);
+                if (PdfRuledTables.ToTable(t, pageNumber) is not { } table) continue;
+                if (!t.BelowThreshold && table.Cells.Count < 2) continue;
+                if (table.SourceReread is { } reread) reread.IsNewRoute = open;
+                result.Add(new RuledTable(table, t.ColumnBoundaries, t.BelowThreshold, open));
+            }
+        }
+        return result;
+    }
+
+    /// <summary>`replace_collapsed_grids`: the page's one table, where its body was read as one row, as its paint shows it.</summary>
+    private static void ReplaceCollapsed(
+        List<RuledGrid> tables, List<PdfPath> lines, Func<RuledGrid, RuledGrid?>? read, ref List<RuledPath>? rulings)
+    {
+        if (read is null || !tables.Exists(PdfBodyPaint.MayBeCollapsed)) return;
+        int only = -1;
+        for (int i = 0; i < tables.Count; i++)
+        {
+            if (tables[i].BelowThreshold || !IsPublic(tables[i], lines, ref rulings)) continue;
+            if (only >= 0) return;
+            only = i;
+        }
+        if (only < 0 || tables[only].IsRecovered || !PdfBodyPaint.MayBeCollapsed(tables[only])
+            || tables[only].AllCells.Any(static c => c.OverhangsPaint))
+            return;
+        if (read(tables[only]) is { } table && IsPublic(table, lines, ref rulings)) tables[only] = table;
+    }
+
+    /// <summary>
+    /// Whether a page has a few horizontal rules at most, as under a running head and over a foot: no column can be
+    /// drawn with them, whatever the words are (`rulings_cannot_bound_a_cell`).
+    /// </summary>
+    internal static bool CannotBoundACell(List<PdfPath> paths, TableDetectionConfig config)
+    {
+        int rules = 0;
+        foreach (var path in paths)
+        {
+            if (!path.IsTablePrimitive()) continue;
+            if (++rules >= config.MinTableCells) return false;
+            var rule = new RuledPath(path);
+            if (!rule.IsHorizontal((float)LineAxisTol) || rule.IsVertical((float)LineAxisTol)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>The paths of a page that may be the rules of a table; none where the page is a drawing.</summary>
+    private static List<PdfPath> RulingPaths(List<TableSpan> spans, List<PdfPath> paths)
+    {
+        var lines = new List<PdfPath>();
+        if (spans.Count == 0) return lines;
 
         // A page carrying thousands of line/rect paths is a drawing or a chart, not a ruled
         // table; the collinear-join and intersection sweeps that follow are O(E²), and no real
@@ -311,29 +394,43 @@ internal static partial class PdfSpatialTables
         foreach (var p in paths)
             if (IsHorizontalLine(p, LineAxisTol) || IsVerticalLine(p, LineAxisTol) || IsRectangle(p))
                 edgeCount++;
-        if (edgeCount > MaxTableEdges) return result;
+        if (edgeCount > MaxTableEdges) return lines;
 
-        var lines = new List<PdfPath>();
         foreach (var p in paths) if (p.IsTablePrimitive()) lines.Add(p);
-        lines = WithoutTextDecoration(lines, spans);
-        if (lines.Count == 0) return result;
+        return WithoutTextDecoration(lines, spans);
+    }
 
-        foreach (var found in PdfRuledTables.Detect(spans, lines, config))
-        {
-            // document.rs applies the same prose-rejection filter this public API gets. The
-            // size-shaped half of it (two rows, two filled cells to a row) is what a
-            // continuation candidate is exempt from, since being too small is what makes it
-            // one; the prose rejection still applies to both.
-            if (PdfRuledTables.LooksLikeProse(found)) continue;
-            if (!found.BelowThreshold && !PdfRuledTables.IsRealGrid(found)) continue;
-            foreach (var t in PdfRuledTables.SplitTitledSections(found))
-            {
-                if (PdfRuledTables.ToTable(t, pageNumber) is not { } table) continue;
-                if (!t.BelowThreshold && table.Cells.Count < 2) continue;
-                result.Add(new RuledTable(table, t.ColumnBoundaries, t.BelowThreshold));
-            }
-        }
-        return result;
+    /// <summary>
+    /// `is_public_ruled_table`: a real grid that does not read as prose. A grid whose every cell is drawn closed is
+    /// let off the lower-case starts, whose premise is a column inferred in the middle of a clause.
+    /// </summary>
+    private static bool IsPublic(RuledGrid table, List<PdfPath> lines, ref List<RuledPath>? rulings) =>
+        (table.BelowThreshold || PdfRuledTables.IsRealGrid(table))
+        && (!PdfRuledTables.LooksLikeProse(table)
+            || (!PdfRuledTables.LooksLikeProse(table, closedGrid: true)
+                && PdfRuledTables.EveryCellClosed(table, rulings ??= lines.ConvertAll(static l => new RuledPath(l)))));
+
+    /// <summary>Whether either pass finds a table on the page without what its paint adds (`certify_empty_legacy_routes`).</summary>
+    private static bool ReadsWithoutPaint(List<TableSpan> spans, List<PdfPath> lines, ref List<RuledPath>? rulings)
+    {
+        foreach (var config in new[] { TableDetectionConfig.Strict(), TableDetectionConfig.Bordered() })
+            foreach (var table in PdfRuledTables.Detect(spans, lines, config, recover: false))
+                if (!table.BelowThreshold && IsPublic(table, lines, ref rulings)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// The wide table of a page neither pass found one on; see <see cref="PdfRuledTables.RecoverWideTable"/>.
+    /// </summary>
+    public static RuledTable? DetectWideTable(
+        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, Func<OxRect?> page)
+    {
+        if (!PdfRuledTables.MayHoldWideTable(spans, paths)
+            || PdfRuledTables.RecoverWideTable(spans, RulingPaths(spans, paths), TableDetectionConfig.Bordered(), page) is not { } found
+            || PdfRuledTables.ToTable(found, pageNumber) is not { } table)
+            return null;
+        if (table.SourceReread is { } reread) reread.IsNewRoute = true;
+        return new RuledTable(table, found.ColumnBoundaries, false, LeavesPageOpen: true);
     }
 
     /// <summary>

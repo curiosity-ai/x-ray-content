@@ -372,7 +372,7 @@ internal sealed partial class OxTextExtractor
                 StateStack.Restore();
                 ForgetDrawnEnd();
 
-                var restored = StateStack.Current;
+                var restored = StateStack.Seen;
                 CachedCurrentFont = restored.FontName is { } fontName && Fonts.TryGetValue(fontName, out var font)
                     ? font
                     : null;
@@ -702,6 +702,8 @@ internal sealed partial class OxTextExtractor
     {
         var state = StateStack.Current;
         float tx = -offset / 1000.0f * state.FontSize * state.HorizontalScaling / 100.0f;
+
+        if (PaintRestarts is { } restarts && tx != 0.0f) restarts.Add(Chars.Count);
 
         float threshold = CalculateAdaptiveTjThreshold();
         if (offset < threshold)

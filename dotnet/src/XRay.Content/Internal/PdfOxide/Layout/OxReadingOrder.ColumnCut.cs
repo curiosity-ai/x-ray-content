@@ -140,10 +140,10 @@ internal static partial class OxReadingOrder
         return null;
     }
 
-    private static int StraddlingLineCount(IReadOnlyList<OxTextSpan> all, List<int> indices, float splitX)
+    private static int StraddlingLineCount(IReadOnlyList<OxTextSpan> all, List<List<int>> lines, float splitX)
     {
         int count = 0;
-        foreach (var line in GroupLines(all, indices, bridgeScripts: true))
+        foreach (var line in lines)
         {
             var (left, right) = LineInk(all, line, splitX);
             if (left >= MinStraddlingInkPt && right >= MinStraddlingInkPt) count++;
@@ -152,10 +152,9 @@ internal static partial class OxReadingOrder
     }
 
     private static List<(List<int> Left, List<int> Right)> TopRowColumnSeams(
-        IReadOnlyList<OxTextSpan> all, List<int> indices, float splitX)
+        IReadOnlyList<OxTextSpan> all, List<List<int>> lines, float splitX)
     {
         var seams = new List<(List<int>, List<int>)>();
-        var lines = GroupLines(all, indices, bridgeScripts: true);
         var rows = RowsTopDown(all, lines);
         if (rows.Count == 0) return seams;
         var lefts = SortedLineLefts(all, lines);
@@ -170,10 +169,9 @@ internal static partial class OxReadingOrder
     /// The flag says the band is read row by row, as a letterhead with fields on both sides is.
     /// </summary>
     private static (List<int> Spans, bool InRows) HeaderBandSpans(
-        IReadOnlyList<OxTextSpan> all, List<int> indices, float splitX)
+        IReadOnlyList<OxTextSpan> all, List<int> indices, List<List<int>> lines, float splitX)
     {
         var none = (new List<int>(), false);
-        var lines = GroupLines(all, indices, bridgeScripts: true);
         var rows = RowsTopDown(all, lines);
         var lefts = SortedLineLefts(all, lines);
 
@@ -285,9 +283,8 @@ internal static partial class OxReadingOrder
 
     /// <summary>The top row when a line of it runs across the cut: a title over both columns.</summary>
     private static List<int> LeadingCrossingRowSpans(
-        IReadOnlyList<OxTextSpan> all, List<int> indices, float splitX, bool mergedOnly)
+        IReadOnlyList<OxTextSpan> all, List<List<int>> lines, float splitX, bool mergedOnly)
     {
-        var lines = GroupLines(all, indices, bridgeScripts: true);
         var rows = RowsTopDown(all, lines);
         if (rows.Count < 2) return new List<int>();
         bool crosses = rows[0].Lines.Exists(l =>
@@ -368,18 +365,23 @@ internal static partial class OxReadingOrder
         var header = new List<int>();
         bool headerInRows = false, headerIsLeadingRow = false;
         var seams = new List<(List<int> Left, List<int> Right)>();
-        if (StraddlingLineCount(all, indices, splitX) >= MinPeeledFullWidthLines)
+        // Every test below reads the same lines, grouped with the gaps that scripts fill closed.
+        var bridged = HasScriptSizedSpans(all, indices) ? GroupLines(all, indices, bridgeScripts: true) : lines;
+        if (StraddlingLineCount(all, bridged, splitX) >= MinPeeledFullWidthLines)
         {
-            (header, headerInRows) = HeaderBandSpans(all, indices, splitX);
+            (header, headerInRows) = HeaderBandSpans(all, indices, bridged, splitX);
             var above = new HashSet<int>(header);
             var body = indices.Where(i => !above.Contains(i)).ToList();
-            if (header.Count > 0) seams = TopRowColumnSeams(all, body, splitX);
+            if (header.Count > 0) seams = TopRowColumnSeams(all, GroupLines(all, body, bridgeScripts: true), splitX);
             var seamed = new HashSet<int>(seams.SelectMany(s => s.Left.Concat(s.Right)));
-            if (StraddlingLineCount(all, body.Where(i => !seamed.Contains(i)).ToList(), splitX) > 0) return null;
+            var unseamed = header.Count == 0 && seamed.Count == 0
+                ? bridged
+                : GroupLines(all, body.FindAll(i => !seamed.Contains(i)), bridgeScripts: true);
+            if (StraddlingLineCount(all, unseamed, splitX) > 0) return null;
         }
         else
         {
-            var leading = LeadingCrossingRowSpans(all, indices, splitX, mergedOnly: !inHeader);
+            var leading = LeadingCrossingRowSpans(all, bridged, splitX, mergedOnly: !inHeader);
             if (leading.Count > 0)
             {
                 var onRight = new HashSet<int>(PartitionLinesAt(all, indices, lines, splitX).Right);

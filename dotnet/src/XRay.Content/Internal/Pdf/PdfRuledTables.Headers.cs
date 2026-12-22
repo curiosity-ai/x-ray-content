@@ -119,19 +119,19 @@ internal sealed partial class PdfRuledTables
         for (int i = 0; i < paths.Count; i++)
         {
             if (!IsShading(paths[i]) || paths[i].Drawn.Intersection(box) is not { } shaded || !(shaded.Area >= required)) continue;
-            if (StaysVisible(shaded, paths, i, required)) return true;
+            if (StaysVisible(shaded, paths, i, required, _work)) return true;
         }
         return false;
     }
 
     /// <summary>Whether enough of a shaded area is left once the paths painted after it are taken away.</summary>
-    private bool StaysVisible(OxRect shaded, List<RuledPath> paths, int index, float required)
+    private static bool StaysVisible(OxRect shaded, List<RuledPath> paths, int index, float required, RuledWork work)
     {
         var visible = new List<OxRect> { shaded };
         for (int i = index + 1; i < paths.Count; i++)
         {
             if (paths[i].HasFill && SameColor(paths[i].Fill, paths[index].Fill)) continue;
-            _work.Spend(visible.Count);
+            work.Spend(visible.Count);
             var cover = paths[i].Drawn;
             var left = new List<OxRect>();
             foreach (var r in visible)
@@ -246,13 +246,15 @@ internal sealed partial class PdfRuledTables
 
     private bool HasGroupedHeader(RuledRow groups, RuledRow leaves, RuledRow body, List<RuledPath> paths, int columns)
     {
-        if (groups.IsHeader || !IsCompleteBand(body, columns, false) || !IsCompleteBand(leaves, columns, true)) return false;
+        if (groups.IsHeader || !IsCompleteBand(body, columns, false)) return false;
         if (leaves.Cells[0].Bbox is not { } first || leaves.Cells[^1].Bbox is not { } last || body.Cells[0].Bbox is not { } value)
             return false;
         // The same rule under every row says nothing about which of them is the header.
         var under = VisibleRuleStyles(paths, first.Left, last.Right, first.Y, false);
         var below = VisibleRuleStyles(paths, first.Left, last.Right, value.Y, false);
-        if (under is not null && below is not null && under.Count == below.Count && under.TrueForAll(below.Contains)) return false;
+        if (under is not null && below is not null && under.Count == below.Count && under.TrueForAll(below.Contains))
+            return HasCenteredDecimalLeaves(groups, leaves, body, paths, columns);
+        if (!IsCompleteBand(leaves, columns, true)) return false;
         if (GroupedLeaves(groups, leaves) is not { } grouped) return false;
         return under is not null && grouped.TrueForAll(g =>
                 g.Group.Bbox is { } box && VisibleRule(paths, box.Left, box.Right, box.Y))

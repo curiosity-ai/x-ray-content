@@ -141,9 +141,37 @@ public sealed class PdfLexer
             else if (b == (byte)'e' || b == (byte)'E') { isInt = false; Pos++; }
             else break;
         }
-        string s = Encoding.ASCII.GetString(_buf, start, Pos - start);
-        double val = ParseLenientDouble(s);
+        var token = _buf.AsSpan(start, Pos - start);
+        if (TryParsePlain(token, out double plain)) return new PdfNumber(plain, isInt);
+        double val = ParseLenientDouble(Encoding.ASCII.GetString(token));
         return new PdfNumber(val, isInt);
+    }
+
+    private static readonly double[] PowersOfTen =
+        [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+
+    /// <summary>
+    /// A sign, digits and one point, at most fifteen digits: the digits and the power of ten are then both exact as
+    /// doubles, so their quotient is the correctly rounded value the general parser gives, without a string for each
+    /// number of a content stream.
+    /// </summary>
+    internal static bool TryParsePlain(ReadOnlySpan<byte> token, out double value)
+    {
+        value = 0.0;
+        int at = token.Length > 0 && (token[0] == (byte)'-' || token[0] == (byte)'+') ? 1 : 0;
+        long digits = 0;
+        int count = 0, point = -1;
+        for (int i = at; i < token.Length; i++)
+        {
+            byte b = token[i];
+            if (b == (byte)'.' && point < 0) { point = count; continue; }
+            if (b < (byte)'0' || b > (byte)'9' || ++count > 15) return false;
+            digits = digits * 10 + (b - (byte)'0');
+        }
+        if (count == 0) return false;
+        value = point < 0 ? digits : digits / PowersOfTen[count - point];
+        if (token[0] == (byte)'-') value = -value;
+        return true;
     }
 
     internal static double ParseLenientDouble(string s)
@@ -382,7 +410,18 @@ public sealed class PdfLexer
         int start = Pos;
         while (Pos < _buf.Length && !IsWhite(_buf[Pos]) && !IsDelim(_buf[Pos])) Pos++;
         if (Pos == start) { Pos++; return ((char)_buf[start]).ToString(); }
+        if (Pos - start <= 2) return ShortToken(_buf[start], Pos - start == 2 ? _buf[start + 1] : (byte)0);
         return Encoding.ASCII.GetString(_buf, start, Pos - start);
+    }
+
+    private static readonly string?[] ShortTokens = new string?[128 * 128];
+
+    /// <summary>Most operators are one or two letters, and a content stream is mostly operators.</summary>
+    private static string ShortToken(byte first, byte second)
+    {
+        if (first >= 128 || second >= 128)
+            return Encoding.ASCII.GetString(second == 0 ? [first] : [first, second]);
+        return ShortTokens[first * 128 + second] ??= second == 0 ? ((char)first).ToString() : $"{(char)first}{(char)second}";
     }
 
     private static bool IsHex(byte b) => (b >= (byte)'0' && b <= (byte)'9') || (b >= (byte)'a' && b <= (byte)'f') || (b >= (byte)'A' && b <= (byte)'F');

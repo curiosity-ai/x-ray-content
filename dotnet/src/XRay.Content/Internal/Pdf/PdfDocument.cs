@@ -605,18 +605,27 @@ public sealed partial class PdfDocument
     }
 
     /// <summary>Concatenated, decoded content stream bytes for a page.</summary>
+    /// <remarks>
+    /// Several passes read the same page one after the other, so the last page read is kept. Callers must not write to it.
+    /// </remarks>
     public byte[] GetPageContent(int pageIndex)
+    {
+        if (_lastContent is { } last && last.Item1 == pageIndex) return last.Item2;
+        byte[] content = ReadPageContent(pageIndex);
+        _lastContent = Tuple.Create(pageIndex, content);
+        return content;
+    }
+
+    private Tuple<int, byte[]>? _lastContent;
+
+    private byte[] ReadPageContent(int pageIndex)
     {
         if (pageIndex < 0 || pageIndex >= Pages.Count) return Array.Empty<byte>();
         var contents = Pages[pageIndex].Get("Contents");
         var resolved = Resolve(contents);
+        if (resolved is PdfStream st) return PdfFilters.Decode(st, this);
         using var ms = new MemoryStream();
-        if (resolved is PdfStream st)
-        {
-            var d = PdfFilters.Decode(st, this);
-            ms.Write(d, 0, d.Length);
-        }
-        else if (resolved is PdfArray arr)
+        if (resolved is PdfArray arr)
         {
             foreach (var it in arr.Items)
             {
@@ -648,8 +657,14 @@ public sealed partial class PdfDocument
     /// </summary>
     internal Dictionary<int, (int Glyphs, float AreaRatio)> NativeText { get; } = new();
 
+    /// <summary>What each page read so far has of characters no font maps (<see cref="PdfPageFacts.MappingCounts"/>).</summary>
+    internal Dictionary<int, (int Unmapped, int Total)> MappingCounts { get; } = new();
+
     /// <summary>The tables the structure tree declares, collected as the pages are read.</summary>
     internal List<XRay.Content.Types.Table> TaggedTables { get; } = new();
+
+    /// <summary>The declared tables that can settle the header rows of a ruled one, by zero-based page.</summary>
+    internal Dictionary<int, List<PdfDecimalRoles.Witness>> DecimalRoles { get; } = new();
 
     private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
     private long _decodedBytes;

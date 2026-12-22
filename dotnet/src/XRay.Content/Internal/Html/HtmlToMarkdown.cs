@@ -1496,11 +1496,12 @@ internal static class HtmlToMarkdown
             case "summary":
                 HandleSummary(node, output, ctx);
                 break;
+            // A table walks its own rows and cells, so a part met here is stray: its tag is ignored, its text kept.
             case "time": case "data":
+            case "thead": case "tbody": case "tfoot": case "tr": case "th": case "td":
                 WalkChildren(node, output, ctx);
                 break;
-            case "wbr": case "thead": case "tbody": case "tfoot": case "tr": case "th": case "td":
-            case "source": case "track": case "param": case "col": case "colgroup":
+            case "wbr": case "source": case "track": case "param": case "col": case "colgroup":
                 break; // no-op outside table context
             case "head": case "script": case "style":
                 break; // metadata / non-content

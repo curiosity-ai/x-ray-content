@@ -211,12 +211,18 @@ internal sealed class OxInkRows
     private const float MaxScriptHeightRatio = 0.9f;
     private const long MaxBuckets = 64;
 
+    private readonly List<OxRect> _boxes;
     private readonly Dictionary<long, List<OxRect>> _rows = new();
     private readonly List<OxRect> _oversized = new();
+    private bool _filled;
 
-    internal OxInkRows(List<OxRect> boxes)
+    /// <summary>Nothing is sorted into rows before a gap asks: most lines are drawn without one.</summary>
+    internal OxInkRows(List<OxRect> boxes) => _boxes = boxes;
+
+    private void Fill()
     {
-        foreach (OxRect ink in boxes)
+        _filled = true;
+        foreach (OxRect ink in _boxes)
         {
             if (BucketRange(ink.Y, ink.Y + ink.Height) is not { } range) continue;
             if (range.Last - range.First >= MaxBuckets)
@@ -247,6 +253,7 @@ internal sealed class OxInkRows
         float gapStart = left.X + left.Width, gapEnd = right.X;
         float gapWidth = gapEnd - gapStart;
         if (!(gapWidth > MinScriptGapPt)) return false;
+        if (!_filled) Fill();
 
         float bandBottom = MathF.Min(left.Y, right.Y);
         float bandTop = MathF.Max(left.Y + left.Height, right.Y + right.Height);

@@ -649,7 +649,13 @@ foreach (var goldenPath in goldenFiles)
         string want = golden["content"]?[name]?.GetValue<string>() ?? "";
         string have = got[name];
         // The port writes a literal underscore as `\_` (`_` in HTML) where upstream writes a character reference.
-        if (name is "markdown" or "html") want = want.Replace("&#95;", name == "html" ? "_" : "\\_");
+        // A formula keeps the reference in both, so both sides are brought to one spelling.
+        if (name is "markdown" or "html")
+        {
+            string underscore = name == "html" ? "_" : "\\_";
+            want = want.Replace("&#95;", underscore);
+            have = have.Replace("&#95;", underscore);
+        }
         bool soft = name is "markdown" or "html" && !opts.StrictMd;
         bool match = name is "plain" or "json"
             ? want == have
@@ -681,7 +687,10 @@ foreach (var goldenPath in goldenFiles)
     if (tablesMatch) es.TablesMatch++; else { es.TablesMismatch++; allHard = false; failedDims.Add("tables"); AddExample(examples, "tables", rel, Compact(golden["tables"]), Compact(SerializeToNode(plainDoc?.Tables)), opts); }
 
     if (allHard) { es.Ok++; stats.Ok++; if (opts.ListOk) Console.WriteLine($"  ok  {rel}"); }
-    else if (opts.ListFail)
+    // A page that differs in its markup alone passes, but a change that loses one has to be seen.
+    if (allHard && opts.ListFail && failedDims.Count > 0)
+        Console.WriteLine($"SOFT\t{Path.GetExtension(rel).TrimStart('.').ToLowerInvariant()}\t{rel}\t{string.Join(",", failedDims)}");
+    if (!allHard && opts.ListFail)
         Console.WriteLine($"FAIL\t{Path.GetExtension(rel).TrimStart('.').ToLowerInvariant()}\t{rel}\t{string.Join(",", failedDims)}");
 
     // ── Content-parity (separate from byte-parity) ──────────────────────────
