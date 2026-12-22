@@ -26,12 +26,14 @@ internal static class ArchiveDocument
         // Recursively extract children through the public pipeline, bounded by MaxArchiveDepth.
         var children = new List<ArchiveEntry>();
         var warnings = new List<ProcessingWarning>();
+        var filtered = new SortedSet<string>(StringComparer.Ordinal);
         if (_depth < MaxArchiveDepth && read.FileBytes.Count > 0)
         {
             int entryIndex = 0;
             foreach (var (path, bytes) in read.FileBytes)
             {
                 Cancel.Every(entryIndex++, 0x07);
+                if (IsBookkeeping(path)) { filtered.Add(path); continue; }
                 string? mime = DetectChildMime(path, bytes);
                 if (mime is null || mime == Mime.OctetStream) continue;
 
@@ -75,12 +77,39 @@ internal static class ArchiveDocument
 
         // Text file contents.
         foreach (var (path, content) in read.TextContents)
+        {
+            // Upstream keeps these here and filters the children only. A resource fork is binary
+            // whatever its name ends in, so it is no more text than it is a child; the listing has it.
+            if (IsBookkeeping(path)) { filtered.Add(path); continue; }
             builder.PushParagraph($"=== {path} ===\n{content}", new(), null, null);
+        }
+        if (filtered.Count > 0)
+            warnings.Add(new ProcessingWarning
+            {
+                Source = "archive_extraction",
+                Message = $"Left out {filtered.Count} file(s) that belong to an operating system or a tool, not to the contents: "
+                    + string.Join(", ", filtered.Take(10)) + (filtered.Count > 10 ? ", ..." : ""),
+            });
 
         var doc = builder.Build();
         doc.Children = children.Count == 0 ? null : children;
         foreach (var w in warnings) doc.ProcessingWarnings.Add(w);
         return doc;
+    }
+
+    /// <summary>
+    /// Port of <c>is_archive_metadata_path</c>: macOS's <c>__MACOSX/</c> and <c>._name</c> resource forks and
+    /// <c>.DS_Store</c>, Windows's <c>Thumbs.db</c> and <c>desktop.ini</c>, and Python's compiled files.
+    /// </summary>
+    internal static bool IsBookkeeping(string path)
+    {
+        string[] parts = path.Split('/', '\\');
+        string name = parts[^1];
+        return parts.Contains("__MACOSX") || parts.Contains("__pycache__")
+            || name is ".DS_Store" or "Thumbs.db" or "desktop.ini"
+            || name.StartsWith("._", StringComparison.Ordinal)
+            || name.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith(".pyo", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
