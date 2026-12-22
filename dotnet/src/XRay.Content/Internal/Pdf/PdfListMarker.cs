@@ -20,7 +20,7 @@ internal static class PdfListMarker
     public static OrderedListMarker? Parse(string text)
     {
         string trimmed = text.TrimStart();
-        if (trimmed.Length == 0) return null;
+        if (trimmed.Length == 0 || OpensWithDayAndMonth(trimmed)) return null;
         int leadingWhitespace = text.Length - trimmed.Length;
 
         var parsed = ParseBracketedNumericMarker(trimmed)
@@ -46,7 +46,7 @@ internal static class PdfListMarker
         int closing = text.IndexOf(')', 1);
         if (closing < 0) return null;
         string marker = text[1..closing];
-        if (marker.Length == 0 || !marker.All(char.IsLetterOrDigit)) return null;
+        if (!IsParenthesizedEnumerator(marker)) return null;
         return (closing + 1, NumericMarkerValue(marker));
     }
 
@@ -60,6 +60,63 @@ internal static class PdfListMarker
             || (marker.Length == 1 && char.IsLetterOrDigit(marker[0]))
             || IsRomanMarker(marker);
         return valid ? (delimiter + 1, value) : null;
+    }
+
+    /// <summary>
+    /// What a pair of parentheses at the start of a line may enumerate with: up to three digits,
+    /// one letter, a roman numeral, or a doubled letter (`(aa)`). A bracketed word such as
+    /// `(see)` or `(continued)` is prose (Rust <c>is_parenthesized_enumerator</c>).
+    /// </summary>
+    internal static bool IsParenthesizedEnumerator(string marker)
+    {
+        if (marker.Length == 0) return false;
+        if (NumericMarkerValue(marker) is not null) return true;
+        if (!char.IsLetter(marker[0])) return false;
+        return marker.Length == 1
+            || (IsRomanMarker(marker) && (marker.All(char.IsLower) || PdfStructure.IsValidRoman(marker)))
+            || (marker.Length == 2 && marker[1] == marker[0]);
+    }
+
+    private static readonly HashSet<string> DayPeriodMonths = new(StringComparer.Ordinal)
+    {
+        "Januar", "Jänner", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
+        "Oktober", "November", "Dezember", "Jan", "Feb", "Mär", "Mrz", "Apr", "Jun", "Jul", "Aug",
+        "Sep", "Sept", "Okt", "Nov", "Dez",
+    };
+
+    /// <summary>`14. März`: German writes the day of a date with a period, which is not a list marker.</summary>
+    private static bool OpensWithDayAndMonth(string text)
+    {
+        int dot = text.IndexOf('.');
+        if (dot is < 1 or > 2 || dot + 1 >= text.Length || !char.IsWhiteSpace(text[dot + 1])) return false;
+        if (!int.TryParse(text.AsSpan(0, dot), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int day) || day is < 1 or > 31)
+            return false;
+        int start = dot + 1;
+        while (start < text.Length && char.IsWhiteSpace(text[start])) start++;
+        int end = start;
+        while (end < text.Length && !char.IsWhiteSpace(text[end])) end++;
+        return DayPeriodMonths.Contains(text[start..end].TrimEnd('.', ',', ':', ';'));
+    }
+
+    /// <summary>The glyphs that open an unordered list item (Rust <c>BULLET_GLYPHS</c>).</summary>
+    public static bool IsBulletGlyph(char c) =>
+        c is '\u2022' or '\u00B7' or '\u25E6' or '\u25AA' or '\u2023' or '\u27A2' or '\u27A4'
+            or '\u25BA' or '\u25B6' or '\u25CB' or '\u25CF';
+
+    /// <summary>`· · ·`: middle dots in a row are an ellipsis, none of them a bullet.</summary>
+    public static bool IsMiddleDotEllipsis(char glyph, ReadOnlySpan<char> left, ReadOnlySpan<char> right)
+    {
+        if (glyph != '\u00B7') return false;
+        left = left.TrimEnd();
+        right = right.TrimStart();
+        return (left.Length > 0 && left[^1] == '\u00B7') || (right.Length > 0 && right[0] == '\u00B7');
+    }
+
+    public static bool OpensMiddleDotEllipsis(string text)
+    {
+        var trimmed = text.AsSpan().TrimStart();
+        return trimmed.Length > 0 && trimmed[0] == '\u00B7' && IsMiddleDotEllipsis('\u00B7', default, trimmed[1..]);
     }
 
     private static OrderedListMarker FinishMarker(string text, int markerEnd, int? numericValue)

@@ -108,7 +108,7 @@ internal static partial class PdfTableReconstruct
             var left = perSegment[boundary];
             var right = perSegment[boundary + 1];
             if (left.Count == 0 || right.Count == 0) continue;
-            if (!PdfStructure.SegmentsAreTouching(
+            if (!PdfSegmentSpacing.SegmentsAreTouching(
                     segments[boundary], left[^1].Text, segments[boundary + 1], right[0].Text))
                 continue;
 

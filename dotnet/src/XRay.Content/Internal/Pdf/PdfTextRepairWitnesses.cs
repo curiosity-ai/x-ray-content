@@ -63,7 +63,7 @@ internal sealed class PdfTextRepairWitnesses
         if (text.Length < 3) return;
         for (int position = 1; position < text.Length - 1; position++)
         {
-            if (text[position] != '-') continue;
+            if (!PdfWrapHyphen.IsWordHyphen(text[position])) continue;
 
             int leftStart = position;
             while (leftStart > 0 && char.IsLetter(text[leftStart - 1])) leftStart--;

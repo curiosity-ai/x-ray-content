@@ -59,7 +59,16 @@ public readonly struct OxMcidScope : IEquatable<OxMcidScope>
 }
 
 /// <summary>Artifact classification for content marked outside the logical flow (§14.8.2.2).</summary>
-public enum OxArtifactType { Pagination, Layout, Page, Background }
+public enum OxArtifactType
+{
+    Pagination,
+    Layout,
+    Page,
+    Background,
+
+    /// <summary>A pagination artifact with no subtype: only its position says what it is.</summary>
+    UntypedPagination,
+}
 
 public enum OxPaginationSubtype { Header, Footer, Watermark, PageNumber, Other }
 

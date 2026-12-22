@@ -83,6 +83,20 @@ public sealed class SegmentData
     /// <summary>Baseline coordinate in this segment's own upright frame.</summary>
     public float UprightBaseline() => IsUnrotated ? BaselineY : UprightOrigin().Cross;
 
+    /// <summary>The least angle to every quarter turn that counts as diagonal text.</summary>
+    private const float ObliqueMinDegrees = 10.0f;
+
+    /// <summary>Whether the run is set diagonally, as a watermark or a slanted column label is.</summary>
+    internal bool IsOblique
+    {
+        get
+        {
+            float offset = RotationDegrees % 90.0f;
+            if (offset < 0f) offset += 90.0f;
+            return offset >= ObliqueMinDegrees && offset <= 90.0f - ObliqueMinDegrees;
+        }
+    }
+
     public SegmentData Clone() => (SegmentData)MemberwiseClone();
 }
 
@@ -299,9 +313,11 @@ public static class PdfStructure
             // continuation and dehyphenation rules read the last and first characters of
             // neighbouring segments — a trailing soft hyphen or control character left in place
             // would be read as ordinary text and change the decision.
+            // The bullets are read first: the repair turns a bullet into a middle dot.
+            var sourceBullets = PdfEmbeddedLists.SourceBulletGlyphs(paras);
             ApplyToAllSegments(paras, text => PdfTextRepair.RepairSegment(text, witnesses));
-            DehyphenateParagraphs(paras, witnesses);
-            SplitEmbeddedListItems(paras);
+            PdfWrapHyphen.Dehyphenate(paras, witnesses, FULL_LINE_FRACTION);
+            PdfEmbeddedLists.Split(paras, sourceBullets);
             SynchronizeParagraphTextMetadata(paras);
             MergeContinuationParagraphs(paras);
             SynchronizeParagraphTextMetadata(paras);
@@ -318,27 +334,20 @@ public static class PdfStructure
         // strip_repeating_text default true
         MarkCrossPageRepeatingText(allPageParagraphs, pageHeights);
         MarkCrossPageRepeatingShortText(allPageParagraphs);
-        MarkArxivNoise(allPageParagraphs);
+        PdfArxivStamp.MarkNoise(allPageParagraphs, ParagraphPlainText);
         if (outlineEntries is { Count: > 0 }) RecoverHeadingsFromOutline(allPageParagraphs, outlineEntries);
         // After heading recovery, so recovered headings are excluded, and immediately before the
         // deletion pass it feeds.
         MarkValidatedPageNumbers(allPageParagraphs, pageHeights);
         foreach (var page in allPageParagraphs) RetainPageFurnitureSafely(page);
-        DeduplicateParagraphs(allPageParagraphs);
+        DeduplicateParagraphs(allPageParagraphs, coverageByPage);
         CompactFinalHeadingHierarchy(allPageParagraphs);
         PdfBodySizeBoldHeadings.Promote(allPageParagraphs, docBodyFontSize);
 
-        var doc = AssembleInternalDocument(allPageParagraphs, tablesByPage);
+        var doc = AssembleInternalDocument(allPageParagraphs, tablesByPage, witnesses);
 
         // Stage 5: element-level text normalization.
-        foreach (var elem in doc.Elements)
-        {
-            if (string.IsNullOrEmpty(elem.Text)) continue;
-            string t = RepairContextualLigatures(elem.Text);
-            t = ExpandLigaturesWithSpaceAbsorption(t);
-            t = NormalizeUnicodeText(t);
-            elem.Text = t;
-        }
+        foreach (var elem in doc.Elements) PdfElementText.Normalize(elem);
 
         if (doc.Elements.Count == 0) return null;
         return doc;
@@ -1075,7 +1084,7 @@ public static class PdfStructure
                         string nextWord = FirstWhitespaceSeparatedWord(segment.Text);
                         if (!(text.Length > 0 && char.IsWhiteSpace(text[^1]))
                             && !(segment.Text.Length > 0 && char.IsWhiteSpace(segment.Text[0]))
-                            && SegmentsNeedSpace(previous, previousWord, segment, nextWord))
+                            && PdfSegmentSpacing.SegmentsNeedSpace(previous, previousWord, segment, nextWord))
                             text.Append(' ');
                     }
                     else text.Append('\n');
@@ -1205,7 +1214,7 @@ public static class PdfStructure
 
     private static int WordCount(string s) => s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
 
-    private static int ComputeWordCount(string text, List<PdfLine> lines)
+    internal static int ComputeWordCount(string text, List<PdfLine> lines)
     {
         if (text.Length > 0) return WordCount(text);
         int sum = 0;
@@ -1260,188 +1269,6 @@ public static class PdfStructure
     /// <summary>Largest fraction of a paragraph's own right edge a line may fall short of and
     /// still count as reaching the margin.</summary>
     private const float FULL_LINE_FRACTION = 0.85f;
-
-    /// <summary>
-    /// Compounds whose hyphen is lexical and must survive a line break. A trailing ASCII hyphen
-    /// is otherwise indistinguishable from a discretionary wrap hyphen; matching whole pairs is
-    /// deliberately narrower than any prefix or suffix rule, so <c>soft-</c> + <c>ware</c> is
-    /// still rejoined.
-    /// </summary>
-    private static readonly (string Left, string Right)[] PRESERVED_LEXICAL_COMPOUNDS =
-    {
-        ("cost", "effective"), ("evidence", "based"), ("high", "level"), ("long", "term"),
-        ("low", "level"), ("real", "time"), ("short", "term"), ("state", "of-the-art"),
-        ("user", "defined"), ("well", "known"),
-    };
-
-    private static bool ShouldPreserveLexicalHyphen(
-        string trailingWord, string leadingWord, PdfTextRepairWitnesses witnesses)
-    {
-        static string Trim(string s)
-        {
-            int start = 0, end = s.Length;
-            while (start < end && !char.IsLetterOrDigit(s[start]) && s[start] != '-') start++;
-            while (end > start && !char.IsLetterOrDigit(s[end - 1]) && s[end - 1] != '-') end--;
-            return s.Substring(start, end - start);
-        }
-        string left = Trim(trailingWord), right = Trim(leadingWord);
-        foreach (var (expectedLeft, expectedRight) in PRESERVED_LEXICAL_COMPOUNDS)
-            if (string.Equals(left, expectedLeft, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(right, expectedRight, StringComparison.OrdinalIgnoreCase))
-                return true;
-        // The static list covers common English compounds; a hyphen the document itself writes
-        // mid-run elsewhere is the document's own evidence that this one is authored rather than
-        // a line-wrap artefact (xberg-io/xberg#1543).
-        return witnesses.Hyphens.Contains((left.ToLowerInvariant(), right.ToLowerInvariant()));
-    }
-
-    /// <summary>
-    /// Rejoin words a line break split across a discretionary hyphen, at the segment level and
-    /// before the paragraphs are merged (Rust <c>dehyphenate_paragraphs</c>).
-    /// </summary>
-    /// <remarks>
-    /// The assembly layer already drops a wrap hyphen when it joins two lines' text, but that
-    /// happens too late for anything reading the segments themselves — the continuation and
-    /// list tests, and every downstream classifier — and it cannot move the second half of the
-    /// word onto the first. Here the halves are actually spliced: the trailing segment absorbs
-    /// the leading word and the following segment gives it up.
-    /// </remarks>
-    private static void DehyphenateParagraphs(List<PdfParagraph> paragraphs, PdfTextRepairWitnesses witnesses)
-    {
-        foreach (var para in paragraphs)
-        {
-            if (para.IsCodeBlock || para.Lines.Count < 2) continue;
-            DehyphenateParagraphLines(para, witnesses);
-        }
-    }
-
-    private static void DehyphenateParagraphLines(PdfParagraph para, PdfTextRepairWitnesses witnesses)
-    {
-        float maxRightEdge = 0f;
-        foreach (var line in para.Lines)
-            foreach (var s in line.Segments)
-                maxRightEdge = Math.Max(maxRightEdge, s.X + s.Width);
-
-        // Without usable geometry every boundary is a candidate, gated on the hyphen alone.
-        float threshold = maxRightEdge > 0f ? maxRightEdge * FULL_LINE_FRACTION : float.NegativeInfinity;
-
-        for (int i = 0; i + 1 < para.Lines.Count; i++)
-        {
-            var trailingSegments = para.Lines[i].Segments;
-            var leadingSegments = para.Lines[i + 1].Segments;
-            if (trailingSegments.Count == 0 || leadingSegments.Count == 0) continue;
-
-            var trailingSeg = trailingSegments[^1];
-            // A paragraph line boundary is not always a visual one: inline style and
-            // font-resource splitting introduce them mid-line, so a suspended hyphen
-            // ("vracht- en verzendkosten") can end one logical line and begin the next while
-            // both runs share a baseline. Joining is licensed only across a real line break
-            // (xberg-io/xberg#1561).
-            if (!CrossesVisualLineBreak(trailingSeg, leadingSegments[0])) continue;
-            if (maxRightEdge > 0f && trailingSeg.X + trailingSeg.Width < threshold) continue;
-
-            string trailingText = trailingSeg.Text;
-            if (trailingText.Length == 0 || !trailingText.EndsWith('-')) continue;
-            string leadingText = leadingSegments[0].Text;
-            if (leadingText.Length == 0) continue;
-
-            string leadingWord = FirstWhitespaceSeparatedWord(leadingText);
-            if (leadingWord.Length > 0 && char.IsUpper(leadingWord[0])) continue;
-
-            string trailingWord = LastWhitespaceSeparatedWord(trailingText.TrimEnd('-'));
-            if (trailingWord.Length > 0 && IsCjkChar(trailingWord[^1])) continue;
-
-            string preservedHyphen = ShouldPreserveLexicalHyphen(trailingWord, leadingWord, witnesses) ? "-" : "";
-            string joinedWord = trailingWord + preservedHyphen + leadingWord;
-
-            // The characters dropped off the trailing segment are counted in UTF-8 bytes, as
-            // upstream counts them, so a word carrying multi-byte glyphs eats further back into
-            // the segment than its character count alone would.
-            int drop = System.Text.Encoding.UTF8.GetByteCount(trailingWord) + 1;
-            string withoutWord = drop >= trailingSeg.Text.Length
-                ? "" : trailingSeg.Text.Substring(0, trailingSeg.Text.Length - drop);
-            trailingSeg.Text = withoutWord + joinedWord;
-
-            var leadSeg = leadingSegments[0];
-            string rest = leadSeg.Text;
-            if (leadingWord.Length > 0)
-                while (rest.StartsWith(leadingWord, StringComparison.Ordinal))
-                    rest = rest.Substring(leadingWord.Length);
-            leadSeg.Text = rest.TrimStart();
-        }
-    }
-
-    /// <summary>
-    /// Break a body paragraph that swallowed a whole bullet list into the list items it is
-    /// made of (Rust <c>split_embedded_list_items</c>).
-    /// </summary>
-    /// <remarks>
-    /// A producer that draws its bullets as ordinary glyphs inside the running text leaves the
-    /// line grouper nothing to break on, so a five-item list arrives as one paragraph with five
-    /// bullet characters in the middle of it. Two bullets are required before the split fires,
-    /// because a single one is far more likely to be a mid-sentence separator than a list.
-    /// The pieces are rebuilt from text alone and carry no geometry, which is why the pass runs
-    /// after everything that measures the page.
-    /// </remarks>
-    private static void SplitEmbeddedListItems(List<PdfParagraph> paragraphs)
-    {
-        var old = new List<PdfParagraph>(paragraphs);
-        paragraphs.Clear();
-        foreach (var para in old)
-        {
-            if (para.HeadingLevel is not null || para.IsListItem || para.IsCodeBlock || para.IsFormula)
-            {
-                paragraphs.Add(para);
-                continue;
-            }
-
-            var pieces = new List<string>();
-            foreach (var line in para.Lines)
-                foreach (var seg in line.Segments)
-                    pieces.Add(seg.Text);
-            string fullText = string.Join(" ", pieces);
-
-            int bulletCount = 0;
-            foreach (var c in fullText) if (c is '\u2022' or '\u00B7') bulletCount++;
-            if (bulletCount < 2) { paragraphs.Add(para); continue; }
-
-            float fontSize = para.DominantFontSize;
-            bool isBold = para.IsBold;
-
-            var parts = fullText.Split('\u2022', '\u00B7');
-            // A UTF-8 bullet mis-decoded as Latin-1 leaves its lead byte stranded beside the
-            // marker; strip it where it lands rather than letting it open a list item.
-            string before = parts[0].Trim().TrimEnd('\u00C2').Trim();
-            if (before.Length > 0) paragraphs.Add(TextToParagraph(before, fontSize, isBold, false));
-            for (int i = 1; i < parts.Length; i++)
-            {
-                string itemText = parts[i].Trim().TrimStart('\u00C2').TrimEnd('\u00C2').Trim();
-                if (itemText.Length > 0) paragraphs.Add(TextToParagraph(itemText, fontSize, isBold, true));
-            }
-        }
-    }
-
-    /// <summary>A paragraph built from text alone: one zero-geometry segment per word.</summary>
-    private static PdfParagraph TextToParagraph(string text, float fontSize, bool isBold, bool isListItem)
-    {
-        var segments = new List<SegmentData>();
-        foreach (var word in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-            segments.Add(new SegmentData { Text = word, FontSize = fontSize, IsBold = isBold });
-
-        var lines = new List<PdfLine>
-        {
-            new PdfLine { Segments = segments, BaselineY = 0f, DominantFontSize = fontSize, IsBold = isBold },
-        };
-        return new PdfParagraph
-        {
-            Text = "",
-            Lines = lines,
-            DominantFontSize = fontSize,
-            IsBold = isBold,
-            IsListItem = isListItem,
-            WordCount = ComputeWordCount("", lines),
-        };
-    }
 
     /// <summary>Structure-tree heading tags that were really parameter metadata.</summary>
     private static readonly string[] SAL_DIRECTION_PREFIXES =
@@ -2449,77 +2276,115 @@ public static class PdfStructure
             }
     }
 
-    private static readonly Regex ArxivRe = new(@"arXiv:\d{4}\.\d{4,5}", RegexOptions.Compiled);
-    private static readonly Regex ArxivTrailingRe = new(
-        @"(?:\s+(?:\S+\s+){0,8})?arXiv:\d{4}\.\d{4,5}(?:v\d+)?(?:\s*\[[\w.-]+\])?\s*(?:\d{1,2}\s+\w+\s+\d{4})?\s*$",
-        RegexOptions.Compiled);
-
-    private static void MarkArxivNoise(List<List<PdfParagraph>> allPages)
+    /// <summary>
+    /// Remove a paragraph that was drawn or read twice (Rust <c>deduplicate_paragraphs</c>).
+    /// </summary>
+    /// <remarks>
+    /// Two neighbours are one only when they say the same thing in the same place. Anywhere else
+    /// on the page a repeat is content — a form's rows, a refrain, a table set as text — unless a
+    /// table on that page carries the same words, which is where one of the copies came from.
+    /// </remarks>
+    private static void DeduplicateParagraphs(List<List<PdfParagraph>> allPages, List<List<Table>> coverageByPage)
     {
-        for (int pi = 0; pi < Math.Min(2, allPages.Count); pi++)
-            foreach (var para in allPages[pi])
-            {
-                if (para.IsPageFurniture) continue;
-                string trimmed = ParagraphPlainText(para).Trim();
-                int wc = WordCount(trimmed);
-                if (!ArxivRe.IsMatch(trimmed)) continue;
-                if (wc <= 25) { para.IsPageFurniture = true; para.HeadingLevel = null; }
-                else
-                {
-                    var m = ArxivTrailingRe.Match(trimmed);
-                    if (m.Success) StripTrailingTextFromParagraph(para, trimmed.Substring(m.Index).Trim());
-                }
-            }
-    }
-
-    private static void StripTrailingTextFromParagraph(PdfParagraph para, string noise)
-    {
-        for (int li = para.Lines.Count - 1; li >= 0; li--)
+        for (int pageIndex = 0; pageIndex < allPages.Count; pageIndex++)
         {
-            var line = para.Lines[li];
-            for (int si = line.Segments.Count - 1; si >= 0; si--)
-            {
-                var seg = line.Segments[si];
-                int pos = seg.Text.IndexOf(noise, StringComparison.Ordinal);
-                if (pos >= 0) { seg.Text = seg.Text.Substring(0, pos).TrimEnd(); return; }
-                string segTrimmed = seg.Text.Trim();
-                if (segTrimmed.Length > 0 && noise.Contains(segTrimmed, StringComparison.Ordinal)) seg.Text = "";
-                else return;
-            }
-        }
-    }
-
-    private static void DeduplicateParagraphs(List<List<PdfParagraph>> allPages)
-    {
-        foreach (var page in allPages)
-        {
+            var page = allPages[pageIndex];
             if (page.Count < 2) continue;
-            int i = 0;
-            while (i + 1 < page.Count)
+
+            int kept = 1;
+            for (int i = 1; i < page.Count; i++)
+                if (!IsRedrawnParagraph(page[kept - 1], page[i])) page[kept++] = page[i];
+            page.RemoveRange(kept, page.Count - kept);
+
+            var tables = coverageByPage[pageIndex];
+            if (tables.Count == 0) continue;
+            var cellText = tables.Select(TableGlyphs).ToList();
+            var boxes = tables.Select(t => t.BoundingBox).OfType<BoundingBox>().ToList();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            page.RemoveAll(para =>
             {
-                string a = ParagraphTextNormalized(page[i]);
-                string b = ParagraphTextNormalized(page[i + 1]);
-                if (a.Length >= 5 && a == b) page.RemoveAt(i + 1);
-                else i++;
-            }
-            var seen = new HashSet<string>();
-            var toRemove = new List<int>();
-            for (int idx = 0; idx < page.Count; idx++)
-            {
-                if (!IsDedupCandidate(page[idx])) continue;
-                string text = ParagraphTextNormalized(page[idx]);
-                if (text.Length < 15) continue;
-                if (!seen.Add(text)) toRemove.Add(idx);
-            }
-            for (int r = toRemove.Count - 1; r >= 0; r--) page.RemoveAt(toRemove[r]);
+                if (!IsDedupCandidate(para)) return false;
+                string text = ParagraphTextCollapsed(para);
+                if (Utf8Len(text) < 15) return false;
+                string glyphs = GlyphsForTableCoverage(text);
+                if (glyphs.Length == 0 || !cellText.Any(cells => cells.Contains(glyphs, StringComparison.Ordinal)))
+                    return false;
+                // A copy a table's box covers is the table's to suppress at assembly.
+                if (para.BlockBbox is { } bb && boxes.Any(box => IsCoveredByBox(bb, box))) return false;
+                return !seen.Add(text);
+            });
         }
     }
 
-    private static string ParagraphTextNormalized(PdfParagraph p)
+    private static bool IsRedrawnParagraph(PdfParagraph previous, PdfParagraph next)
     {
-        string raw = p.Text.Length == 0 ? ParagraphPlainText(p) : p.Text;
-        return string.Join(" ", raw.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+        if (!IsDedupCandidate(previous) || !IsDedupCandidate(next)) return false;
+        if (ArtifactBbox(previous) is not { } slot || ArtifactBbox(next) != slot) return false;
+        string text = ParagraphTextCollapsed(previous);
+        return Utf8Len(text) >= 5 && text == ParagraphTextCollapsed(next);
     }
+
+    /// <summary>The paragraph's box, or null when it has none that can be compared (Rust <c>rendering_artifact_bbox</c>).</summary>
+    private static (float L, float B, float R, float T)? ArtifactBbox(PdfParagraph paragraph)
+    {
+        if (GeometryBbox(paragraph) is not { } box) return null;
+        if (paragraph.BlockBbox is null)
+            foreach (var line in paragraph.Lines)
+                foreach (var s in line.Segments)
+                    if (!(float.IsFinite(s.X) && float.IsFinite(s.Y) && float.IsFinite(s.BaselineY)
+                          && float.IsFinite(s.Width) && float.IsFinite(s.Height) && s.Width > 0f && s.Height > 0f))
+                        return null;
+        return float.IsFinite(box.L) && float.IsFinite(box.B) && float.IsFinite(box.R) && float.IsFinite(box.T)
+            && box.L < box.R && box.B < box.T ? box : null;
+    }
+
+    /// <summary>The paragraph's block box, or the union of its runs (Rust <c>paragraph_geometry_bbox</c>).</summary>
+    internal static (float L, float B, float R, float T)? GeometryBbox(PdfParagraph paragraph)
+    {
+        if (paragraph.BlockBbox is { } block) return (block.L, block.B, block.R, block.T);
+        (float L, float B, float R, float T)? union = null;
+        foreach (var line in paragraph.Lines)
+            foreach (var s in line.Segments)
+            {
+                var box = (L: s.X, B: Math.Min(s.Y, s.BaselineY), R: s.X + s.Width,
+                    T: Math.Max(s.Y + s.Height, s.BaselineY + s.Height));
+                union = union is { } u
+                    ? (Math.Min(u.L, box.L), Math.Min(u.B, box.B), Math.Max(u.R, box.R), Math.Max(u.T, box.T))
+                    : box;
+            }
+        return union;
+    }
+
+    /// <summary>Whether at least half of a paragraph's box lies in a table's box (Rust <c>rect_is_covered_by_box</c>).</summary>
+    private static bool IsCoveredByBox((float L, float B, float R, float T) rect, BoundingBox box)
+    {
+        float area = (rect.R - rect.L) * (rect.T - rect.B);
+        if (!(float.IsFinite(area) && area > 0f)) return false;
+        float left = Math.Max(rect.L, (float)box.X0), right = Math.Min(rect.R, (float)box.X1);
+        float bottom = Math.Max(rect.B, (float)box.Y0), top = Math.Min(rect.T, (float)box.Y1);
+        return left < right && bottom < top && (right - left) * (top - bottom) / area >= 0.5f;
+    }
+
+    private static string GlyphsForTableCoverage(string text)
+    {
+        var glyphs = new StringBuilder(text.Length);
+        foreach (char c in text) if (char.IsLetterOrDigit(c)) glyphs.Append(char.ToLowerInvariant(c));
+        return glyphs.ToString();
+    }
+
+    private static string TableGlyphs(Table table)
+    {
+        var glyphs = new StringBuilder();
+        foreach (var row in table.Cells)
+            foreach (var cell in row)
+                foreach (char c in cell)
+                    if (char.IsLetterOrDigit(c)) glyphs.Append(char.ToLowerInvariant(c));
+        return glyphs.ToString();
+    }
+
+    private static string ParagraphTextCollapsed(PdfParagraph p) =>
+        string.Join(" ", (p.Text.Length == 0 ? ParagraphPlainText(p) : p.Text)
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private static bool IsDedupCandidate(PdfParagraph p) =>
         p.HeadingLevel is null && !p.IsListItem && !p.IsCodeBlock && !p.IsFormula && !p.IsPageFurniture;
@@ -2530,18 +2395,8 @@ public static class PdfStructure
     {
         string t = text.Trim();
         if (t.Length == 0 || t.Length > 5) return false;
-        if (t is "•" or "·" or "◦" or "▪" or "–" or "—" or "-" or "*") return true;
-        if (t.StartsWith('(') && t.EndsWith(')'))
-        {
-            string inner = t.Substring(1, t.Length - 2);
-            return inner.Length > 0 && inner.All(char.IsLetterOrDigit);
-        }
-        if (t.EndsWith('.') || t.EndsWith(')'))
-        {
-            string body = t.Substring(0, t.Length - 1);
-            return body.Length > 0 && body.Length <= 2 && body.All(char.IsLetterOrDigit);
-        }
-        return false;
+        if (t.Length == 1 && (PdfListMarker.IsBulletGlyph(t[0]) || t[0] is '–' or '—' or '-' or '*')) return true;
+        return PdfListMarker.Parse(t) is { HasContent: false };
     }
 
     /// <summary>
@@ -2554,7 +2409,8 @@ public static class PdfStructure
         string t = text.TrimStart();
         if (t.Length == 0) return false;
 
-        if (t[0] is '\u2022' or '\u00b7' or '\u25e6' or '\u25aa') return true;
+        if (PdfListMarker.OpensMiddleDotEllipsis(t)) return false;
+        if (PdfListMarker.IsBulletGlyph(t[0])) return true;
 
         if (t[0] is '\u2013' or '\u2014')
         {
@@ -2767,7 +2623,7 @@ public static class PdfStructure
         return false;
     }
 
-    private static bool IsValidRoman(string s) => s switch
+    internal static bool IsValidRoman(string s) => s switch
     {
         "I" or "II" or "III" or "IV" or "V" or "VI" or "VII" or "VIII" or "IX" or "X"
         or "XI" or "XII" or "XIII" or "XIV" or "XV" or "XVI" or "XVII" or "XVIII" or "XIX" or "XX" => true,
@@ -2802,7 +2658,7 @@ public static class PdfStructure
     }
 
     private static InternalDocument AssembleInternalDocument(
-        List<List<PdfParagraph>> pages, List<List<Table>> tablesByPage)
+        List<List<PdfParagraph>> pages, List<List<Table>> tablesByPage, PdfTextRepairWitnesses witnesses)
     {
         var builder = new InternalDocumentBuilder("pdf");
         bool hasEmitted = false;
@@ -2816,21 +2672,22 @@ public static class PdfStructure
             uint pageNum = (uint)(pageIdx + 1);
             bool pageHasContent = paragraphs.Count > 0 || pageTables.Count > 0;
             if (pageHasContent && hasEmitted) builder.PushPageBreak();
-            if (pageTables.Count > 0) AssemblePageElementsWithTables(builder, paragraphs, pageTables, pageNum);
-            else AssemblePageElements(builder, paragraphs, pageNum);
+            if (pageTables.Count > 0) AssemblePageElementsWithTables(builder, paragraphs, pageTables, pageNum, witnesses);
+            else AssemblePageElements(builder, paragraphs, pageNum, witnesses);
             if (pageHasContent) hasEmitted = true;
         }
         return builder.Build();
     }
 
-    private static void AssemblePageElements(InternalDocumentBuilder builder, List<PdfParagraph> paragraphs, uint page)
+    private static void AssemblePageElements(
+        InternalDocumentBuilder builder, List<PdfParagraph> paragraphs, uint page, PdfTextRepairWitnesses witnesses)
     {
         bool inList = false;
         foreach (var para in paragraphs)
         {
             if (para.IsListItem && !inList) { builder.PushList(ListItemIsOrdered(para)); inList = true; }
             else if (!para.IsListItem && inList) { builder.EndList(); inList = false; }
-            PushParagraphElement(builder, para, page);
+            PushParagraphElement(builder, para, page, witnesses);
         }
         if (inList) builder.EndList();
     }
@@ -2840,7 +2697,8 @@ public static class PdfStructure
     /// -order boundary its top edge falls on.
     /// </summary>
     private static void AssemblePageElementsWithTables(
-        InternalDocumentBuilder builder, List<PdfParagraph> paragraphs, List<Table> tables, uint page)
+        InternalDocumentBuilder builder, List<PdfParagraph> paragraphs, List<Table> tables, uint page,
+        PdfTextRepairWitnesses witnesses)
     {
         var positioned = new List<(float Top, Table Table)>();
         var unpositioned = new List<Table>();
@@ -2869,7 +2727,7 @@ public static class PdfStructure
             var para = paragraphs[slot];
             if (para.IsListItem && !inList) { builder.PushList(ListItemIsOrdered(para)); inList = true; }
             else if (!para.IsListItem && inList) { builder.EndList(); inList = false; }
-            PushParagraphElement(builder, para, page);
+            PushParagraphElement(builder, para, page, witnesses);
         }
         if (inList) builder.EndList();
 
@@ -2944,13 +2802,14 @@ public static class PdfStructure
     private static BoundingBox? Bbox(PdfParagraph p) => p.BlockBbox is { } bb
         ? new BoundingBox { X0 = bb.L, Y0 = bb.B, X1 = bb.R, Y1 = bb.T } : null;
 
-    private static string GetText(PdfParagraph para) =>
-        FinalizeHyphens(para.Text.Length > 0 ? para.Text : JoinLineTextsPlain(para.Lines));
+    private static string GetText(PdfParagraph para, PdfTextRepairWitnesses witnesses) =>
+        para.Text.Length > 0 ? para.Text : JoinLineTextsPlain(para.Lines, witnesses);
 
-    private static void PushParagraphElement(InternalDocumentBuilder builder, PdfParagraph para, uint page)
+    private static void PushParagraphElement(
+        InternalDocumentBuilder builder, PdfParagraph para, uint page, PdfTextRepairWitnesses witnesses)
     {
         var bbox = Bbox(para);
-        if (para.HeadingLevel is byte level) { builder.PushHeading(level, GetText(para), page, bbox); return; }
+        if (para.HeadingLevel is byte level) { builder.PushHeading(level, GetText(para, witnesses), page, bbox); return; }
 
         if (para.IsCodeBlock)
         {
@@ -2960,11 +2819,11 @@ public static class PdfStructure
             return;
         }
 
-        if (para.IsFormula) { builder.PushFormula(GetText(para), page, bbox); return; }
+        if (para.IsFormula) { builder.PushFormula(GetText(para, witnesses), page, bbox); return; }
 
         if (para.IsListItem)
         {
-            string text = GetText(para);
+            string text = GetText(para, witnesses);
             bool ordered = ListItemIsOrdered(para);
             List<TextAnnotation> anns;
             if (para.Text.Length == 0)
@@ -2972,7 +2831,7 @@ public static class PdfStructure
                 // Segment-derived annotations are byte offsets into the segment-derived text.
                 // Where that text and the emitted text disagree — hyphen finalization moved a
                 // byte — an offset into the wrong string is worse than no emphasis at all.
-                var (annotatedText, segmentAnnotations) = ExtractTextAndAnnotations(para);
+                var (annotatedText, segmentAnnotations) = ExtractTextAndAnnotations(para, witnesses);
                 anns = annotatedText == text ? segmentAnnotations : new List<TextAnnotation>();
             }
             else if (para.IsBold)
@@ -2991,7 +2850,7 @@ public static class PdfStructure
 
         if (para.IsPageFurniture)
         {
-            string text = GetText(para);
+            string text = GetText(para, witnesses);
             uint idx = builder.PushParagraph(text, new(), page, bbox);
             builder.SetLayer(idx, GuessFurnitureLayer(para));
             return;
@@ -3003,11 +2862,11 @@ public static class PdfStructure
             var anns = para.IsBold
                 ? new List<TextAnnotation> { new TextAnnotation { Start = 0, End = (uint)Utf8Len(para.Text), Kind = AnnotationKind.Bold } }
                 : new List<TextAnnotation>();
-            builder.PushParagraph(FinalizeHyphens(para.Text), anns, page, bbox);
+            builder.PushParagraph(para.Text, anns, page, bbox);
         }
         else
         {
-            var (text, anns) = ExtractTextAndAnnotations(para);
+            var (text, anns) = ExtractTextAndAnnotations(para, witnesses);
             builder.PushParagraph(text, anns, page, bbox);
         }
     }
@@ -3020,7 +2879,8 @@ public static class PdfStructure
         return ContentLayer.Header;
     }
 
-    private static (string, List<TextAnnotation>) ExtractTextAndAnnotations(PdfParagraph para)
+    private static (string, List<TextAnnotation>) ExtractTextAndAnnotations(
+        PdfParagraph para, PdfTextRepairWitnesses witnesses)
     {
         var all = para.Lines.SelectMany(l => l.Segments).ToList();
         if (all.Count == 0) return ("", new());
@@ -3043,12 +2903,8 @@ public static class PdfStructure
 
             if (text.Length > 0 && runWords.Count > 0)
             {
-                var prevSeg = all[runStart - 1];
-                var nextSeg = all[runStart];
-                string prevLast = prevSeg.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
-                string nextFirst = nextSeg.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-                if (ShouldDehyphenate(prevLast, nextFirst, prevSeg, nextSeg)) { if (text.Length > 0) text.Remove(text.Length - 1, 1); }
-                else if (SegmentsNeedSpace(prevSeg, prevLast, nextSeg, nextFirst)) text.Append(' ');
+                string prevLast = all[runStart - 1].Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
+                AppendJoint(text, prevLast, all[runStart - 1], runWords[0].Word, all[runWords[0].Segment], witnesses);
             }
 
             int spanStart = Utf8Len(text.ToString());
@@ -3058,9 +2914,7 @@ public static class PdfStructure
                 {
                     var (prev, prevIdx) = runWords[wi - 1];
                     var (word, wordIdx) = runWords[wi];
-                    if (ShouldDehyphenate(prev, word, all[prevIdx], all[wordIdx])) { if (text.Length > 0) text.Remove(text.Length - 1, 1); }
-                    else if (prevIdx == wordIdx) { if (NeedsSpaceBetween(prev, word)) text.Append(' '); }
-                    else if (SegmentsNeedSpace(all[prevIdx], prev, all[wordIdx], word)) text.Append(' ');
+                    AppendJoint(text, prev, all[prevIdx], word, all[wordIdx], witnesses);
                 }
                 text.Append(runWords[wi].Word);
             }
@@ -3075,7 +2929,7 @@ public static class PdfStructure
         return (text.ToString(), annotations);
     }
 
-    private static string JoinLineTextsPlain(List<PdfLine> lines)
+    private static string JoinLineTextsPlain(List<PdfLine> lines, PdfTextRepairWitnesses witnesses)
     {
         if (lines.Count == 0) return "";
         var wordsPerLine = lines
@@ -3100,16 +2954,7 @@ public static class PdfStructure
                         if (wordsPerLine[p].Count > 0) { prev = wordsPerLine[p][^1]; break; }
                 if (prev is not { } previous) { result.Append(word); continue; }
 
-                if (ShouldDehyphenate(previous.Word, word, previous.Segment, seg))
-                {
-                    if (result.Length > 0) result.Remove(result.Length - 1, 1);
-                    result.Append(word);
-                    continue;
-                }
-                bool insertSpace = ReferenceEquals(previous.Segment, seg)
-                    ? NeedsSpaceBetween(previous.Word, word)
-                    : SegmentsNeedSpace(previous.Segment, previous.Word, seg, word);
-                if (insertSpace) result.Append(' ');
+                AppendJoint(result, previous.Word, previous.Segment, word, seg, witnesses);
                 result.Append(word);
             }
         }
@@ -3117,164 +2962,46 @@ public static class PdfStructure
     }
 
     /// <summary>
-    /// Whether a space belongs between the last word of one segment and the first of the next.
+    /// Put what belongs between two words at the end of the text: nothing, a space, or, where the
+    /// first ends in a hyphen that only marks a line break, nothing and that hyphen taken off.
     /// </summary>
-    /// <remarks>
-    /// The producer splits a single word into several spans at kerning-run boundaries
-    /// ("elit" becomes "eli" + "t"). Those spans sit flush on one baseline, unlike spans a real
-    /// space character separates, so geometry is what tells them apart. Segments on different
-    /// lines, in different styles, or with an explicit space at the boundary always take one.
-    /// Ports Rust <c>segments_need_space</c>.
-    /// </remarks>
-    /// <summary>
-    /// Maximum horizontal gap between two same-line, same-font-size segments, as a fraction of
-    /// the larger font size, that identifies them as one word split across a font-resource
-    /// change rather than a genuine inter-word space.
-    /// </summary>
-    /// <remarks>
-    /// Chosen for headroom on both sides rather than to sit at either bound: the reported defect
-    /// measures 0.008 em, and a gap the rest of the pipeline treats as a real word boundary sits
-    /// at 0.05 em. At 0.05 the outcome would be decided by how <c>fontSize * ratio</c> rounds,
-    /// which flips with the font size — and a threshold that flips on font size is not a
-    /// threshold. 0.025 em sits about 3x above the defect and 2x below the word-boundary bound
-    /// at every font size (xberg-io/xberg#1566).
-    /// </remarks>
-    private const float TOUCHING_SPAN_GAP_EM_RATIO = 0.025f;
-
-    /// <summary>Maximum baseline difference, in points, for two spans to count as touching.
-    /// Tighter than the same-line test, which must tolerate wrapped-line reflow noise.</summary>
-    private const float TOUCHING_SPAN_BASELINE_TOLERANCE = 0.05f;
-
-    /// <summary>Maximum font-size difference for two spans to count as touching, as a fraction
-    /// of the larger of the two.</summary>
-    private const float TOUCHING_SPAN_FONT_SIZE_TOLERANCE_RATIO = 0.01f;
-
-    /// <summary>
-    /// Whether two segments are the two halves of one word split across a mid-word font-resource
-    /// change: same rotation frame, same baseline, same font size, a gap far below a genuine word
-    /// space, and a word character immediately on each side of the boundary.
-    /// </summary>
-    /// <remarks>
-    /// A word drawn as two spans 0.069 pt apart — 0.008 em at 9 pt, against a 2.5 pt space glyph
-    /// — came back as "pri js" instead of "prijs". No gap threshold could produce that space,
-    /// because the style comparison returns first: a mid-word switch between two embedded subset
-    /// fonts whose descriptors disagree reads as a style change with no geometric signal. So this
-    /// is checked <em>before</em> any bold/italic/monospace comparison. It can only ever join two
-    /// spans, never split them, so it cannot regress a document that already reads correctly
-    /// (xberg-io/xberg#1566).
-    /// </remarks>
-    internal static bool SegmentsAreTouching(
-        SegmentData prevSeg, string prevWord, SegmentData nextSeg, string nextWord)
+    private static void AppendJoint(
+        StringBuilder text,
+        string previousWord,
+        SegmentData previous,
+        string word,
+        SegmentData next,
+        PdfTextRepairWitnesses witnesses)
     {
-        if (prevWord.Length == 0 || nextWord.Length == 0) return false;
-        if (!char.IsLetterOrDigit(prevWord[^1]) || !char.IsLetterOrDigit(nextWord[0])) return false;
+        if (ReferenceEquals(previous, next))
+        {
+            if (PdfSegmentSpacing.NeedsSpaceBetween(previousWord, word)) text.Append(' ');
+            return;
+        }
 
-        // An explicitly drawn space at the boundary outranks any geometry: the producer emitted a
-        // space glyph, and its advance is already inside the previous segment's extent, so the
-        // measured gap collapses to ~0 and reads as "touching" — exactly the shape this fires on.
-        // Words are whitespace-split, so neither word can reveal it; only the segment text can.
-        if ((prevSeg.Text.Length > 0 && char.IsWhiteSpace(prevSeg.Text[^1]))
-            || (nextSeg.Text.Length > 0 && char.IsWhiteSpace(nextSeg.Text[0])))
-            return false;
-
-        if (!prevSeg.HasSameRotation(nextSeg)) return false;
-
-        if (Math.Abs(prevSeg.UprightBaseline() - nextSeg.UprightBaseline()) > TOUCHING_SPAN_BASELINE_TOLERANCE)
-            return false;
-
-        float maxFontSize = Math.Max(Math.Max(prevSeg.FontSize, nextSeg.FontSize), 1.0f);
-        if (Math.Abs(prevSeg.FontSize - nextSeg.FontSize) > maxFontSize * TOUCHING_SPAN_FONT_SIZE_TOLERANCE_RATIO)
-            return false;
-
-        float gap = nextSeg.UprightAdvanceExtent().Start - prevSeg.UprightAdvanceExtent().End;
-        return Math.Abs(gap) < maxFontSize * TOUCHING_SPAN_GAP_EM_RATIO;
+        switch (ClassifyLineBreakHyphen(previousWord, word, previous, next, witnesses))
+        {
+            case WrapHyphen.Weld:
+                if (text.Length > 0) text.Remove(text.Length - 1, 1);
+                break;
+            case WrapHyphen.KeepHyphen:
+                break;
+            default:
+                if (PdfSegmentSpacing.SegmentsNeedSpace(previous, previousWord, next, word)) text.Append(' ');
+                break;
+        }
     }
 
-    private static bool SegmentsNeedSpace(SegmentData prevSeg, string prevWord, SegmentData nextSeg, string nextWord)
+    /// <summary>Rust <c>classify_line_break_hyphen</c> (<c>structure/assembly.rs</c>).</summary>
+    private static WrapHyphen ClassifyLineBreakHyphen(
+        string previousWord, string word, SegmentData previous, SegmentData next, PdfTextRepairWitnesses witnesses)
     {
-        if (!NeedsSpaceBetween(prevWord, nextWord)) return false;
-
-        if (SegmentsAreTouching(prevSeg, prevWord, nextSeg, nextWord)) return false;
-
-        bool explicitBoundarySpace =
-            (prevSeg.Text.Length > 0 && char.IsWhiteSpace(prevSeg.Text[^1]))
-            || (nextSeg.Text.Length > 0 && char.IsWhiteSpace(nextSeg.Text[0]));
-        if (explicitBoundarySpace) return true;
-
-        if (prevSeg.IsBold != nextSeg.IsBold
-            || prevSeg.IsItalic != nextSeg.IsItalic
-            || prevSeg.IsMonospace != nextSeg.IsMonospace)
-            return true;
-
-        // Runs in different frames are never adjacent glyphs, whatever their page coordinates
-        // say, so they always take a separator.
-        if (!prevSeg.HasSameRotation(nextSeg)) return true;
-
-        float effHeight = Math.Max(Math.Max(nextSeg.Height, prevSeg.Height), nextSeg.FontSize * 0.5f);
-        bool sameLine = Math.Abs(prevSeg.UprightBaseline() - nextSeg.UprightBaseline()) < effHeight * 0.5f;
-        if (!sameLine) return true;
-
-        float advanceGap = nextSeg.UprightAdvanceExtent().Start - prevSeg.UprightAdvanceExtent().End;
-        return advanceGap > nextSeg.FontSize * SEGMENT_GAP_SPACE_RATIO;
-    }
-
-    /// <summary>
-    /// Whether a line-ending hyphen should be dropped and the two words joined.
-    /// </summary>
-    /// <remarks>
-    /// The text pattern alone — trailing <c>-</c>, a letter before it, lowercase after — is
-    /// also what a <em>suspended</em> hyphen looks like mid-line: Dutch "onderhouds- en" and
-    /// "CV- en" matched it and were welded into "onderhoudsen" and "CVen", neither of which is a
-    /// word. So the two runs must additionally sit on genuinely different visual lines
-    /// (xberg-io/xberg#1581). The check strictly narrows the predicate, so it cannot create a
-    /// join anywhere one did not already happen.
-    /// </remarks>
-    private static bool ShouldDehyphenate(string prev, string next, SegmentData prevSeg, SegmentData nextSeg)
-    {
-        if (prev.Length < 2 || !prev.EndsWith('-')) return false;
-        char? beforeHyphen = prev.Length >= 2 ? prev[^2] : (char?)null;
-        if (!(beforeHyphen.HasValue && char.IsLetter(beforeHyphen.Value))) return false;
-        if (!(next.Length > 0 && char.IsLower(next[0]))) return false;
-        return CrossesVisualLineBreak(prevSeg, nextSeg);
-    }
-
-    /// <summary>
-    /// Maximum baseline difference, in points, for two runs to count as one visual line rather
-    /// than two split by a real line break.
-    /// </summary>
-    /// <remarks>
-    /// Deliberately its own constant rather than a reuse of
-    /// <see cref="INLINE_STYLE_BASELINE_TOLERANCE"/> (same value): that one drives the
-    /// inline-style grouping call sites, and coupling dehyphenation to it would let an unrelated
-    /// change there silently retune this.
-    /// </remarks>
-    private const float LINE_BREAK_BASELINE_TOLERANCE = 0.5f;
-
-    /// <summary>
-    /// Whether two runs sit on genuinely different visual lines, rather than being one line
-    /// split by a style-run or font-resource boundary.
-    /// </summary>
-    private static bool CrossesVisualLineBreak(SegmentData trailing, SegmentData leading)
-    {
-        if (!trailing.HasSameRotation(leading)) return false;
-        float trailingBaseline = trailing.UprightBaseline();
-        float leadingBaseline = leading.UprightBaseline();
-        return float.IsFinite(trailingBaseline) && float.IsFinite(leadingBaseline)
-            && Math.Abs(trailingBaseline - leadingBaseline) > LINE_BREAK_BASELINE_TOLERANCE;
-    }
-
-    private static bool NeedsSpaceBetween(string prev, string next)
-    {
-        bool prevCjk = prev.Length > 0 && IsCjkChar(prev[^1]);
-        bool nextCjk = next.Length > 0 && IsCjkChar(next[0]);
-        return !(prevCjk && nextCjk);
-    }
-
-    private static bool IsCjkChar(char c)
-    {
-        int cp = c;
-        return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF)
-            || (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF);
+        if (previousWord.Length == 0 || !PdfWrapHyphen.IsWrapHyphen(previousWord[^1])) return WrapHyphen.NotApplicable;
+        if (!PdfSegmentSpacing.CrossesVisualLineBreak(previous, next) && PdfWrapHyphen.IsWordHyphen(previousWord[^1]))
+            return PdfSegmentSpacing.SameLineSegmentsAreAdjacent(previous, next)
+                ? WrapHyphen.KeepHyphen
+                : WrapHyphen.NotApplicable;
+        return PdfWrapHyphen.Classify(previousWord, word, witnesses);
     }
 
     private static string CollapseInnerSpaces(string line)
@@ -3307,7 +3034,7 @@ public static class PdfStructure
         return PdfListMarker.Parse(text) is not null;
     }
 
-    private static readonly char[] DashBullets = { '–', '—', '−', '‐', '‑', '‒', '―', '➤', '►', '▶', '○', '●', '◦' };
+    private static readonly char[] DashBullets = { '–', '—', '−', '‒', '―' };
 
     /// <summary>
     /// The item's text with its marker removed, and how many bytes that removal took off the
@@ -3322,10 +3049,12 @@ public static class PdfStructure
             return (text[marker.ContentStart..], Utf8Len(text[..marker.ContentStart]));
 
         string trimmed = text.TrimStart();
-        if (trimmed.StartsWith('•')) return Removed(trimmed.Substring(1).TrimStart());
-        if (trimmed.StartsWith('·')) return Removed(trimmed.Substring(1).TrimStart());
+        if (trimmed.Length > 0 && PdfListMarker.IsBulletGlyph(trimmed[0]))
+            return Removed(trimmed.Substring(1).TrimStart());
         if (trimmed.StartsWith("* ")) return Removed(trimmed.Substring(2).TrimStart());
-        if (trimmed.StartsWith("- ")) return Removed(trimmed.Substring(2));
+        // U+2010 and U+2011 become `-` in the element text pass, which runs after this.
+        if (trimmed.Length > 1 && PdfWrapHyphen.IsWordHyphen(trimmed[0]) && trimmed[1] == ' ')
+            return Removed(trimmed.Substring(2));
         foreach (char ch in DashBullets) if (trimmed.StartsWith(ch)) return Removed(trimmed.Substring(1).TrimStart());
         // Numbered prefix "1. " / "1) "
         int digitEnd = 0;
@@ -3356,130 +3085,4 @@ public static class PdfStructure
     }
 
     private static int Utf8Len(string s) => Encoding.UTF8.GetByteCount(s);
-
-    // ── text repair (text_repair.rs) ─────────────────────────────────────────────
-
-    private static string RepairContextualLigatures(string text)
-    {
-        if (text.Length < 2) return text;
-        var bytes = Encoding.UTF8.GetBytes(text);
-        var result = new StringBuilder(text.Length + 16);
-        bool repaired = false;
-        bool prevIsAlpha = false;
-        bool prevIsSpaceOrStart = true;
-        int byteIdx = 0;
-
-        // Iterate by Unicode scalar (mirrors Rust `chars()`); next-char tests read the raw
-        // next UTF-8 byte cast to char, so they are only true for ASCII letters.
-        foreach (var rune in text.EnumerateRunes())
-        {
-            string chStr = rune.ToString();
-            int charLen = Encoding.UTF8.GetByteCount(chStr);
-            int nextByteIdx = byteIdx + charLen;
-            char ch = chStr[0];
-
-            bool nextIsAlpha = nextByteIdx < bytes.Length && char.IsLetter((char)bytes[nextByteIdx]);
-            bool nextIsLower = nextByteIdx < bytes.Length && char.IsLower((char)bytes[nextByteIdx]);
-            bool nextIsVowel = nextByteIdx < bytes.Length && "aeiouAEIOU".IndexOf((char)bytes[nextByteIdx]) >= 0;
-
-            switch (ch)
-            {
-                case '!' when prevIsAlpha && nextIsVowel: result.Append("ff"); repaired = true; break;
-                case '!' when prevIsAlpha && nextIsAlpha: result.Append("fi"); repaired = true; break;
-                case '"' when prevIsAlpha && nextIsAlpha: result.Append("ffi"); repaired = true; break;
-                case '#' when prevIsAlpha && nextIsAlpha: result.Append("fi"); repaired = true; break;
-                case '#' when prevIsSpaceOrStart && nextIsLower: result.Append("fi"); repaired = true; break;
-                case '!' when prevIsSpaceOrStart && nextIsLower: result.Append("fi"); repaired = true; break;
-                case '*' when prevIsAlpha && nextIsAlpha: result.Append("tt"); repaired = true; break;
-                case ':' when prevIsAlpha && nextIsLower: result.Append("ti"); repaired = true; break;
-                case 'M' when prevIsAlpha && !prevIsSpaceOrStart:
-                    bool prevWasLower = byteIdx > 0 && char.IsLower((char)bytes[byteIdx - 1]);
-                    if (prevWasLower && nextIsLower) { result.Append("tti"); repaired = true; }
-                    else result.Append(ch);
-                    break;
-                default: result.Append(chStr); break;
-            }
-
-            prevIsAlpha = char.IsLetter(chStr, 0);
-            prevIsSpaceOrStart = chStr.Length == 1 && char.IsWhiteSpace(ch);
-            byteIdx = nextByteIdx;
-        }
-        return repaired ? result.ToString() : text;
-    }
-
-    private static string ExpandLigaturesWithSpaceAbsorption(string text)
-    {
-        if (text.IndexOfAny(new[] { 'ﬀ', 'ﬁ', 'ﬂ', 'ﬃ', 'ﬄ', 'ﬅ', 'ﬆ' }) < 0)
-            return text;
-        var result = new StringBuilder(text.Length);
-        int i = 0;
-        while (i < text.Length)
-        {
-            char ch = text[i];
-            string? expansion = ch switch
-            {
-                'ﬀ' => "ff", 'ﬁ' => "fi", 'ﬂ' => "fl",
-                'ﬃ' => "ffi", 'ﬄ' => "ffl", 'ﬅ' => "st", 'ﬆ' => "st",
-                _ => null,
-            };
-            if (expansion is null) { result.Append(ch); i++; continue; }
-            result.Append(expansion);
-            i++;
-            if (i < text.Length && text[i] == ' ')
-            {
-                if (i + 1 < text.Length && (char.IsLetterOrDigit(text[i + 1]) || text[i + 1] == '_')) i++; // absorb space
-            }
-        }
-        return result.ToString();
-    }
-
-    private static string NormalizeUnicodeText(string text)
-    {
-        if (text.IndexOfAny(new[] { '‘', '’', '“', '”', '⁄', '•' }) < 0)
-            return text;
-        return text
-            .Replace('‘', '\'').Replace('’', '\'')
-            .Replace('“', '"').Replace('”', '"')
-            .Replace('⁄', '/')
-            .Replace('•', '·');
-    }
-
-    private static string FinalizeHyphens(string text)
-    {
-        string collapsed = CollapseSpacedHyphens(text);
-        if (collapsed.IndexOfAny(new[] { '‐', '‑' }) < 0) return collapsed;
-        return collapsed.Replace('‐', '-').Replace('‑', '-');
-    }
-
-    private static string CollapseSpacedHyphens(string text)
-    {
-        if (text.IndexOfAny(new[] { '‐', '‑' }) < 0) return text;
-        bool IsGap(char c) => c is ' ' or ' ' or '\n' or '\r' or '\t';
-        var chars = text.ToCharArray();
-        var result = new StringBuilder(text.Length);
-        int i = 0;
-        while (i < chars.Length)
-        {
-            if (char.IsLetterOrDigit(chars[i]))
-            {
-                int j = i + 1;
-                while (j < chars.Length && IsGap(chars[j])) j++;
-                if (j > i + 1 && j < chars.Length && (chars[j] is '‐' or '‑'))
-                {
-                    int k = j + 1;
-                    while (k < chars.Length && IsGap(chars[k])) k++;
-                    if (k > j + 1 && k < chars.Length && char.IsLetterOrDigit(chars[k]))
-                    {
-                        result.Append(chars[i]);
-                        result.Append('-');
-                        i = k;
-                        continue;
-                    }
-                }
-            }
-            result.Append(chars[i]);
-            i++;
-        }
-        return result.ToString();
-    }
 }

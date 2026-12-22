@@ -50,7 +50,8 @@ internal static class PdfOxideSegments
     /// <param name="spans">The page's spans as the extractor produced them.</param>
     /// <param name="pageWidth">MediaBox width, used only by the two-column tests.</param>
     /// <param name="pageHeight">MediaBox height, likewise.</param>
-    public static List<SegmentData> FromPage(IReadOnlyList<OxTextSpan> spans, float pageWidth, float pageHeight)
+    public static List<SegmentData> FromPage(
+        IReadOnlyList<OxTextSpan> spans, float pageWidth, float pageHeight, PdfPageView? view = null)
     {
         if (spans.Count == 0) return new List<SegmentData>();
 
@@ -64,6 +65,7 @@ internal static class PdfOxideSegments
         OxSpanCompare.SortSpansRowAware(work);
 
         ReorderPageReadingOrder(work, pageWidth, pageHeight);
+        PdfArtifactTyping.ResolveUntypedPagination(work, view ?? PdfPageView.Upright(pageWidth, pageHeight));
         work = RejoinInlineScripts(work);
 
         var segments = new List<SegmentData>(work.Count);
@@ -88,7 +90,42 @@ internal static class PdfOxideSegments
                 RotationDegrees = span.RotationDegrees,
             });
         }
-        return PdfStructure.DedupeRedrawnSegments(segments);
+        return PdfStructure.DedupeRedrawnSegments(WithoutObliqueWatermarks(segments));
+    }
+
+    /// <summary>
+    /// The least ratio of an oblique run's size to the page's median upright size for it to read
+    /// as a watermark. A diagonal column label is set in the body size.
+    /// </summary>
+    private const float WATERMARK_MIN_FONT_RATIO = 1.5f;
+
+    /// <summary>
+    /// The page's runs without a watermark that carries no <c>/Artifact</c> tag: large diagonal
+    /// text over upright text (<c>without_oblique_watermarks</c>). A page whose oblique text
+    /// outweighs the rest keeps everything, because there the oblique text is the page.
+    /// </summary>
+    internal static List<SegmentData> WithoutObliqueWatermarks(List<SegmentData> segments)
+    {
+        if (!HasObliqueOverlay(segments)) return segments;
+        var sizes = segments.Where(s => !s.IsOblique && s.FontSize > 0f).Select(s => s.FontSize).ToList();
+        if (sizes.Count == 0) return segments;
+        sizes.Sort();
+        float bodySize = sizes[sizes.Count / 2];
+        return segments.FindAll(s =>
+            s.AssignedRole is not null || !s.IsOblique || !(s.FontSize >= bodySize * WATERMARK_MIN_FONT_RATIO));
+    }
+
+    /// <summary>Whether diagonal text lies over a page whose other text outweighs it (<c>has_oblique_overlay</c>).</summary>
+    internal static bool HasObliqueOverlay(List<SegmentData> segments)
+    {
+        int oblique = 0, other = 0;
+        foreach (var segment in segments)
+        {
+            int chars = segment.Text.Count(c => !char.IsWhiteSpace(c));
+            if (segment.IsOblique) oblique += chars;
+            else other += chars;
+        }
+        return oblique > 0 && oblique < other;
     }
 
     // ── reading order ───────────────────────────────────────────────────────────────

@@ -732,7 +732,8 @@ public sealed class PdfExtractor : IExtractor
                     // ruling-line table tiers read, and nothing in the ported pipeline collects
                     // those yet.
                     segs = structureSpans is not null
-                        ? PdfOxideSegments.FromPage(structureSpans, structurePageWidth, structurePageHeight)
+                        ? PdfOxideSegments.FromPage(
+                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i))
                         : PdfStructure.SegmentsFromLines(lines);
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word

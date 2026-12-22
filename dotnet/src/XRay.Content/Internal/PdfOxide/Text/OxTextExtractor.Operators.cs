@@ -641,7 +641,9 @@ internal sealed partial class OxTextExtractor
                 {
                     Tag = bdc.Tag,
                     IsArtifact = isArtifact,
-                    ArtifactType = artifactType?.Type,
+                    ArtifactType = artifactType is (OxArtifactType.Pagination, OxPaginationSubtype.Other)
+                        ? OxArtifactType.UntypedPagination
+                        : artifactType?.Type,
                     ActualText = actualText,
                     Expansion = expansion,
                     IsExcludedLayer = isExcludedLayer,
