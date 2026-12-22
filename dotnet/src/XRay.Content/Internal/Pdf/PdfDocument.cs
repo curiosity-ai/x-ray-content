@@ -625,6 +625,12 @@ public sealed partial class PdfDocument
     /// <summary>Streams left out because they inflate past what the file's size can justify.</summary>
     internal int SkippedStreams { get; set; }
 
+    /// <summary><see cref="PdfOptions.KeepWhiteText"/> for this document.</summary>
+    internal bool KeepWhiteText { get; set; }
+
+    /// <summary>White text spans left out, by page index.</summary>
+    internal SortedDictionary<int, int> DroppedWhiteText { get; } = new();
+
     private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
     private long _decodedBytes;
 

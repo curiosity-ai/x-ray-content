@@ -631,6 +631,42 @@ internal static class OxPageAssembler
         return true;
     }
 
+    // ── Untagged watermarks (native/hierarchy.rs, without_oblique_watermarks) ───
+
+    /// <summary>Degrees from every quarter turn at which a run is on no text axis.</summary>
+    private const float ObliqueMinDegrees = 10.0f;
+
+    /// <summary>
+    /// The least ratio of an oblique run's size to the page's median upright size for it to read
+    /// as a watermark. A diagonal column label is set in the body size.
+    /// </summary>
+    private const float WatermarkMinFontRatio = 1.5f;
+
+    private static bool IsOblique(OxTextSpan span)
+    {
+        float offset = span.RotationDegrees % 90.0f;
+        if (offset < 0.0f) offset += 90.0f;
+        return offset is >= ObliqueMinDegrees and <= 90.0f - ObliqueMinDegrees;
+    }
+
+    /// <summary>
+    /// The page's runs without a watermark that no tag marks as one: large diagonal text over
+    /// upright text. Where oblique text, of any size, outweighs the rest it is the page, and
+    /// everything stays.
+    /// </summary>
+    internal static List<OxTextSpan> WithoutObliqueWatermarks(List<OxTextSpan> spans)
+    {
+        if (!spans.Exists(IsOblique)) return spans;
+        var sizes = spans.Where(s => !IsOblique(s) && s.FontSize > 0.0f).Select(s => s.FontSize).ToList();
+        if (sizes.Count == 0) return spans;
+        OxSpanCompare.SortStable(sizes, OxSpanCompare.SafeFloatCmp);
+        float minSize = sizes[sizes.Count / 2] * WatermarkMinFontRatio;
+
+        static int Ink(OxTextSpan span) => span.Text.EnumerateRunes().Count(rune => !System.Text.Rune.IsWhiteSpace(rune));
+        if (spans.Where(IsOblique).Sum(Ink) >= spans.Where(s => !IsOblique(s)).Sum(Ink)) return spans;
+        return spans.FindAll(s => !IsOblique(s) || !(s.FontSize >= minSize));
+    }
+
     // ── Dense two-column repair (reorder_dense_two_column_page) ─────────────────
     //
     // A dense two-column body (a full page of prose, not the guarded four-span sentence

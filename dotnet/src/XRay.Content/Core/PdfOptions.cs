@@ -63,6 +63,14 @@ public sealed class PdfOptions
     [JsonPropertyName("attach_embedded_file_bytes")]
     public bool AttachEmbeddedFileBytes { get; set; }
 
+    /// <summary>
+    /// Keep white text that sits on nothing but the page. Off by default, as upstream's
+    /// <c>keep_white_text</c> is: such text is not visible, and is usually a hidden duplicate or a
+    /// blanked value. What was left out is reported as a <c>pdf_white_text</c> warning.
+    /// </summary>
+    [JsonPropertyName("keep_white_text")]
+    public bool KeepWhiteText { get; set; }
+
     /// <summary>The passwords to try, in order, without the implicit empty one.</summary>
     internal List<string> CandidatePasswords()
     {

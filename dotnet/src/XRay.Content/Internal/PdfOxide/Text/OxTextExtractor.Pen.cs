@@ -751,6 +751,48 @@ internal sealed partial class OxTextExtractor
         }
     }
 
+    /// <summary>
+    /// What the page paints that is not white, read only once a white run asks; it answers
+    /// <c>null</c> to keep them all. Unset keeps them too.
+    /// </summary>
+    internal Func<List<OxRect>?>? PaintedRegions;
+
+    /// <summary>How many white spans the page lost.</summary>
+    internal int DroppedWhiteSpans { get; private set; }
+
+    /// <summary>
+    /// Drop white text over which nothing else is painted: hidden duplicate headers, blanked
+    /// cells, stamps. A white label on a dark box or a photo stays. Ports
+    /// <c>drop_unpainted_invisible_text</c> (extractors/text/marked_content.rs).
+    /// </summary>
+    private void DropUnpaintedWhiteText()
+    {
+        if (!Spans.Exists(span => span.PaintsWhite) || PaintedRegions?.Invoke() is not { } painted) return;
+        long budget = MaxRegionComparisons;
+        DroppedWhiteSpans = Spans.RemoveAll(span => span.PaintsWhite && IsUnpainted(span.Bbox, painted, ref budget));
+    }
+
+    /// <summary>The same for the glyph pass, glyph by glyph.</summary>
+    private void DropUnpaintedWhiteChars()
+    {
+        if (!Chars.Exists(glyph => glyph.PaintsWhite) || PaintedRegions?.Invoke() is not { } painted) return;
+        long budget = MaxRegionComparisons;
+        Chars.RemoveAll(glyph => glyph.PaintsWhite && IsUnpainted(glyph.Bbox, painted, ref budget));
+    }
+
+    /// <summary>Region tests one page may take; text past them is kept.</summary>
+    private const long MaxRegionComparisons = 50_000_000;
+
+    private static bool IsUnpainted(in OxRect box, List<OxRect> painted, ref long budget)
+    {
+        foreach (var region in painted)
+        {
+            if (--budget < 0 || region.Intersects(box)) return false;
+            Cancel.Every((int)(budget & 0x7FFFFFFF), 0xFFFF);
+        }
+        return true;
+    }
+
     /// <summary>The least value of every channel that still prints as white.</summary>
     internal const float WhitePaintMin = 0.999f;
 }

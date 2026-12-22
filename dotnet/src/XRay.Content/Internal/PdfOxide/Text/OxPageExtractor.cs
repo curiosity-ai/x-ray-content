@@ -11,6 +11,7 @@
 // the operator dispatch that also needs them for Form XObjects.
 using System;
 using System.Collections.Generic;
+using XRay.Content.Internal.PdfOxide.Content;
 using System.Linq;
 using XRay.Content.Internal.Pdf;
 using XRay.Content.Internal.PdfOxide.Fonts;
@@ -73,10 +74,20 @@ internal static class OxPageExtractor
         var result = new OxPage { Text = new OxPageText { PageWidth = (float)urx, PageHeight = (float)ury } };
         if (page is null) return result;
 
-        var (spans, mcWins) = ExtractSpans(doc, pageIndex, page);
+        // Both passes ask for the painted regions, and only a page with white text reads them.
+        List<OxRect>? regions = null;
+        bool regionsRead = false;
+        Func<List<OxRect>?>? painted = doc.KeepWhiteText ? null : () =>
+        {
+            if (!regionsRead) regions = ReadPaintedRegions(doc, pageIndex, page);
+            regionsRead = true;
+            return regions;
+        };
+
+        var (spans, mcWins) = ExtractSpans(doc, pageIndex, page, painted);
         if (spans.Count == 0) return result;
 
-        var chars = ExtractChars(doc, pageIndex, page);
+        var chars = ExtractChars(doc, pageIndex, page, painted);
 
         // The word path works from its own copies: `postprocess_spans` rewrites text and
         // geometry in place, and the text path must not see either.
@@ -123,9 +134,10 @@ internal static class OxPageExtractor
     /// One page's glyphs, in the order `extract_chars_impl` (document.rs:16508) leaves them:
     /// top-to-bottom, then left-to-right.
     /// </summary>
-    private static List<OxTextChar> ExtractChars(PdfDocument doc, int pageIndex, PdfDict page)
+    private static List<OxTextChar> ExtractChars(
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
     {
-        var prepared = NewPageExtractor(doc, pageIndex, page);
+        var prepared = NewPageExtractor(doc, pageIndex, page, painted);
         if (prepared is null) return new List<OxTextChar>();
 
         List<OxTextChar> chars;
@@ -146,17 +158,24 @@ internal static class OxPageExtractor
     /// upstream stashes on the document for the struct-tree applier to defer to.
     /// </summary>
     private static (List<OxTextSpan> Spans, HashSet<int> McWins) ExtractSpans(
-        PdfDocument doc, int pageIndex, PdfDict page)
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
     {
-        var prepared = NewPageExtractor(doc, pageIndex, page);
+        var prepared = NewPageExtractor(doc, pageIndex, page, painted);
         if (prepared is null) return (new List<OxTextSpan>(), new HashSet<int>());
 
         try
         {
             var spans = prepared.Value.Extractor.ExtractTextSpans(prepared.Value.Content);
+            if (prepared.Value.Extractor.DroppedWhiteSpans is > 0 and var dropped) doc.DroppedWhiteText[pageIndex] = dropped;
             return (spans, prepared.Value.Extractor.TakeMcActualTextMcids());
         }
         catch (Exception) when (Cancel.NotCancelling) { return (new List<OxTextSpan>(), new HashSet<int>()); }
+    }
+
+    private static List<OxRect>? ReadPaintedRegions(PdfDocument doc, int pageIndex, PdfDict page)
+    {
+        try { return OxPaintedRegions.Read(doc, doc.GetPageContent(pageIndex), page.Get("Resources")); }
+        catch (Exception) when (Cancel.NotCancelling) { return null; }
     }
 
     /// <summary>
@@ -165,7 +184,7 @@ internal static class OxPageExtractor
     /// diverge. Null when the page cannot carry text at all.
     /// </summary>
     private static (OxTextExtractor Extractor, byte[] Content)? NewPageExtractor(
-        PdfDocument doc, int pageIndex, PdfDict page)
+        PdfDocument doc, int pageIndex, PdfDict page, Func<List<OxRect>?>? painted)
     {
         if (PageCannotHaveText(doc, page)) return null;
 
@@ -185,6 +204,8 @@ internal static class OxPageExtractor
             extractor.SetDocument(doc);
             extractor.LoadFontsForResources(extractor, resources);
         }
+
+        extractor.PaintedRegions = painted;
 
         return (extractor, content);
     }

@@ -1145,6 +1145,7 @@ internal sealed partial class OxTextExtractor
         }
 
         FlushTjSpanBuffer();
+        DropUnpaintedWhiteText();
 
         // RTL draw direction is read off the raw stream order, before the reading-order sort
         // destroys it (§14.8.2.3.3 method 1).
@@ -1224,6 +1225,7 @@ internal sealed partial class OxTextExtractor
 
         // Content streams are in rendering order, not reading order, and some PDFs render the
         // same glyph several times for weight or shadow effects.
+        DropUnpaintedWhiteChars();
         SortByReadingOrder();
         DeduplicateOverlappingChars();
     }

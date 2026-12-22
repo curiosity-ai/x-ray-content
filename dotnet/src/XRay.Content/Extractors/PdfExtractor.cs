@@ -59,6 +59,7 @@ public sealed class PdfExtractor : IExtractor
             || config.OutputFormat.Equals(OutputFormat.Djot)
             || config.OutputFormat.Equals(OutputFormat.Html);
 
+        pdf.KeepWhiteText = pdfOptions.KeepWhiteText;
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
             out var pageWords, out var pagePaths);
 
@@ -292,6 +293,15 @@ public sealed class PdfExtractor : IExtractor
         // the codes are letters — so the only place it can be caught is the finished text.
         if (Internal.Text.UndecodedTextDetection.Diagnose(nativeText) is { } undecoded)
             doc.ProcessingWarnings.Add(new ProcessingWarning { Source = "pdf", Message = undecoded });
+
+        if (pdf.DroppedWhiteText.Count > 0)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf_white_text",
+                Message = $"Dropped {pdf.DroppedWhiteText.Values.Sum()} white text span(s) that sit on no painted content, by page (spans): "
+                    + string.Join(", ", pdf.DroppedWhiteText.Select(page => $"{page.Key + 1} ({page.Value})"))
+                    + ". Set PdfOptions.KeepWhiteText to keep them.",
+            });
 
         if (pdf.SkippedStreams > 0)
             doc.ProcessingWarnings.Add(new ProcessingWarning
@@ -739,7 +749,7 @@ public sealed class PdfExtractor : IExtractor
                         var oxSpans = oxPage.Spans;
                         wordSpans = oxResult.WordSpans;
                         var assembly = XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.Assemble(
-                            oxSpans, (float)pageWidth);
+                            XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(oxSpans), (float)pageWidth);
                         pageText = assembly.Text;
                         lines = PdfPageText.LineSegsFromOx(assembly.Lines);
                         // Bridged AFTER assembly, so the word grid sees the column repairs' order.

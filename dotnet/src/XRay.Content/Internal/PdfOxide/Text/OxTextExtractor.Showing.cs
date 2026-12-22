@@ -1439,6 +1439,7 @@ internal sealed partial class OxTextExtractor
 
                 var textChar = new OxTextChar
                 {
+                    PaintsWhite = PaintsInvisibleText(StateStack.Current),
                     // OxTextChar carries a UTF-16 char; a supplementary glyph is recorded by
                     // its lead surrogate, which is what the char-level consumers index by.
                     Char = unicodeChar.IsBmp ? (char)unicodeChar.Value : unicodeChar.ToString()[0],

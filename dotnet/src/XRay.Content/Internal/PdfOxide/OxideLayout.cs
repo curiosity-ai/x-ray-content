@@ -85,6 +85,9 @@ public sealed class OxTextChar
     public float Ascent;
     public float Descent;
     public float[]? Matrix;
+
+    /// <summary>White where the page may be white: invisible unless something is painted under it.</summary>
+    internal bool PaintsWhite;
 }
 
 /// <summary>A run of glyphs sharing one text state, as the span merger left it.</summary>

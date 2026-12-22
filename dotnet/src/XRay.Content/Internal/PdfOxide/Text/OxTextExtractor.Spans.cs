@@ -39,7 +39,7 @@ internal delegate OxSpaceDecision OxShouldInsertSpaceFn(
     float gapPt,
     float fontSize,
     string fontName,
-    IOxSpanFonts? fonts,
+    IOxSpanFonts fonts,
     bool tjOffsetTriggered,
     OxSpanMergingConfig config,
     OxRect? prevBbox,

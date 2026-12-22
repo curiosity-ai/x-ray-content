@@ -730,6 +730,7 @@ internal sealed partial class OxTextExtractor
 
             var spaceChar = new OxTextChar
             {
+                PaintsWhite = PaintsInvisibleText(state),
                 Char = ' ',
                 Bbox = new OxRect(pos.X, pos.Y, MathF.Abs(tx), effectiveFontSize),
                 FontName = fontNameStr,
@@ -1393,7 +1394,7 @@ internal sealed partial class OxTextExtractor
         int spansBefore = Spans.Count;
 
         // §8.10.1: the form is painted as if inside q … Q.
-        StateStack.Save();
+        var outerFloor = StateStack.BeginForm();
         StateStack.Current.Ctm = formMatrix.Multiply(StateStack.Current.Ctm);
 
         // The effective form-to-page transform every span inside the form is drawn under; the
@@ -1446,11 +1447,7 @@ internal sealed partial class OxTextExtractor
         }
 
         // The implicit Q.
-        StateStack.Restore();
-        var restoredState = StateStack.Current;
-        CachedCurrentFont = restoredState.FontName is { } restoredFont && Fonts.TryGetValue(restoredFont, out var font2)
-            ? font2
-            : null;
+        StateStack.EndForm(outerFloor);
 
         if (savedFonts is not null)
         {
@@ -1472,6 +1469,11 @@ internal sealed partial class OxTextExtractor
                 CachedXObjectRefs[entry.Key] = entry.Value;
             }
         }
+
+        // Looked up once the caller's fonts are back: the form may bind the same name to another.
+        CachedCurrentFont = StateStack.Current.FontName is { } restoredFont && Fonts.TryGetValue(restoredFont, out var font2)
+            ? font2
+            : null;
 
         // An excluded ink the form set must not leak into the caller's scope, and the resources
         // the name resolves against have changed back.
