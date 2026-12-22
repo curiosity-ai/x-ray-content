@@ -42,7 +42,9 @@ port of it — off by default, opt-in, and a different engine. See
 [Deviation: optional OCR](#deviation-optional-ocr). A second, much smaller deviation
 renders a spreadsheet's cells the way the spreadsheet shows them — see
 [Deviation: formatted Excel cells](#deviation-formatted-excel-cells). A third is how a literal
-underscore is written: [Deviation: literal underscores](#deviation-literal-underscores).
+underscore is written: [Deviation: literal underscores](#deviation-literal-underscores). A fourth keeps
+the speaker notes of a deck in its text: [Deviation: speaker notes](#deviation-speaker-notes). A fifth
+keeps what was read when a limit is reached: [Deviation: limits that keep and warn](#deviation-limits-that-keep-and-warn).
 
 **Photoshop documents are an addition beyond upstream**, not a port: xberg has no PSD
 extractor. See [Addition: Photoshop documents](#addition-photoshop-documents-psdpsb).
@@ -479,8 +481,8 @@ the feature, and the TestRunner's metadata normaliser ignores the PDF keys the p
 - **Document facts:** outline into `PdfMetadata.Outline`; catalog `/Lang` into `Metadata.Language`;
   non-standard Info entries and extra XMP properties into `Metadata.Additional`. `PdfVersion` stays the
   header's, as upstream reports it.
-- **Gzip** now has upstream's decompressed-size ceiling (`MaxArchiveSize`, a `ValidationException`
-  past it), which it lacked.
+- **Gzip** has a decompressed-size ceiling (`MaxArchiveSize`). Past it upstream raises an error; the port
+  keeps the start of the file and warns, as every archive limit here does.
 
 Fixtures for all of it are generated, not committed here: `test_documents/pdf/encrypted/` and
 `pdf/features/` each carry a `generate.py` and a README (see `.claude/skills/test-documents`).
@@ -596,6 +598,29 @@ are a different language from Excel's format codes, and nothing above would be r
 Upstream writes an underscore that would open emphasis as `&#95;`, in Markdown and in HTML. The port writes `\_` and `_`, so that a
 name such as `_config` is found by a search of the written text. `MdNode.LiteralUnderscore()` is the node for it. Inside a formula the
 reference stays, because there `\_` is TeX's own escape. The TestRunner rewrites the goldens accordingly.
+
+---
+
+## Deviation: speaker notes
+
+Upstream leaves the notes of a `.pptx` out of the text. The port has them, for `.pptx`, `.ppt` and `.odp` alike:
+a `RawBlock` element after its slide with the `format` attribute `speaker-notes` (`odp-speaker-notes` in an ODP,
+upstream's own name). `Rendering/SpeakerNotes.cs` writes it in each format: a comment that opens with
+`<!-- Speaker notes:` in Markdown (Marp's convention; an end of comment inside the notes is escaped),
+`<aside class="notes">` in HTML (reveal.js), a `::: notes` div in Djot (Pandoc), paragraphs in plain text.
+`PageContent.SpeakerNotes` holds them too, and the page's own `Content` does not. A Rust golden of a deck
+with notes therefore differs in its text.
+
+---
+
+## Deviation: limits that keep and warn
+
+Upstream fails a file that goes over a limit. In the port the limits on cells, text, steps, HTML elements and
+archives keep what was read, and `LimitWarnings` adds one processing warning per limit. `MaxPages`, the nesting
+limits and `MaxEntityLength` still refuse the file. The defaults of `SecurityLimits` are higher than upstream's
+(1,000,000 cells, 2 GiB and 100,000 files per archive), and the compression ratio is only looked at for an
+entry of 32 MiB or more. The container of an Office, OpenDocument, EPUB, HWPX or iWork file is held to the
+archive limits too. New code that stops early must warn; a silent cut is a bug.
 
 ---
 
