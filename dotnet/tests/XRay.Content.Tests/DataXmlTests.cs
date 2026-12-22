@@ -107,7 +107,7 @@ public class DataXmlTests
         Assert.Equal(
             new[]
             {
-                "application/xml", "text/xml", Mime.KmlMimeType, "image/svg+xml",
+                "application/xml", "text/xml", Mime.KmlMimeType, "application/gpx+xml", "application/gml+xml", "image/svg+xml",
                 "application/x-endnote+xml", Mime.OdgFlatMimeType,
             },
             mimes);

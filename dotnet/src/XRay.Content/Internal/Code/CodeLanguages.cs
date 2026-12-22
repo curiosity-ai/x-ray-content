@@ -41,6 +41,7 @@ internal static class CodeLanguages
         ["avdl"] = "avro",
         ["awk"] = "awk",
         ["bal"] = "ballerina",
+        ["baml"] = "baml",
         ["bash"] = "bash",
         ["sh"] = "bash",
         ["bat"] = "batch",

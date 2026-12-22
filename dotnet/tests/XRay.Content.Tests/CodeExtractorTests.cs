@@ -107,7 +107,7 @@ public class CodeExtractorTests
     [Theory]
     [InlineData("notes.md", "text/markdown")]
     [InlineData("data.json", "application/json")]
-    [InlineData("conf.yaml", "application/x-yaml")]
+    [InlineData("conf.yaml", "application/yaml")]
     [InlineData("page.html", "text/html")]
     [InlineData("main.py", Mime.CodeMimeType)]
     [InlineData("app.js", Mime.CodeMimeType)]

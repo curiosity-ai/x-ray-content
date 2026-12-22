@@ -14,6 +14,8 @@ public sealed class PlainTextExtractor : IExtractor
         "text/x-mdoc",
         "text/x-pod",
         "text/x-dokuwiki",
+        // Exchange files whose own extractor outranks this one where there is one: all are readable text.
+        Mime.DxfMimeType, Mime.IgesMimeType, Mime.StepMimeType, Mime.IfcMimeType,
     };
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)

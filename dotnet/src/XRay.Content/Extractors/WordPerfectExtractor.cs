@@ -16,7 +16,7 @@ namespace XRay.Content.Extractors;
 /// </remarks>
 public sealed class WordPerfectExtractor : IExtractor
 {
-    public IEnumerable<string> SupportedMimeTypes => new[] { "application/vnd.wordperfect" };
+    public IEnumerable<string> SupportedMimeTypes => new[] { "application/vnd.wordperfect", "application/wordperfect" };
 
     public int Priority => 50;
 

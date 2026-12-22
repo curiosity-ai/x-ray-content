@@ -14,7 +14,7 @@ namespace XRay.Content.Extractors;
 /// </summary>
 public sealed partial class TypstExtractor : IExtractor
 {
-    public IEnumerable<string> SupportedMimeTypes => new[] { "application/x-typst", "text/x-typst" };
+    public IEnumerable<string> SupportedMimeTypes => new[] { "text/vnd.typst", "application/x-typst", "text/x-typst" };
     public int Priority => 50;
 
     // The hash is optional: inside `#figure(...)` the call is written bare, as `image("…")`.

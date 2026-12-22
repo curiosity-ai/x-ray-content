@@ -11,7 +11,7 @@ namespace XRay.Content.Extractors;
 /// </summary>
 public sealed class DbfExtractor : IExtractor
 {
-    public IEnumerable<string> SupportedMimeTypes => new[] { "application/x-dbf", "application/dbase" };
+    public IEnumerable<string> SupportedMimeTypes => new[] { "application/vnd.dbf", "application/x-dbf", "application/dbase" };
     public int Priority => 50;
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
