@@ -42,9 +42,13 @@ internal sealed class PageLabelRange
         (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
     };
 
+    /// <summary>Roman numerals grow by a letter per thousand; past this they are written as digits.</summary>
+    private const uint MaxRoman = 10_000;
+
     private static string ToRoman(uint n, bool uppercase)
     {
         if (n == 0) return "";
+        if (n > MaxRoman) return n.ToString();
         var sb = new StringBuilder();
         foreach (var (value, numeral) in RomanNumerals)
             while (n >= value) { sb.Append(numeral); n -= value; }
@@ -71,6 +75,9 @@ internal static class PdfPageLabels
 {
     private const int MaxTreeDepth = 50;
 
+    /// <summary>A prefix is repeated on every page of its range.</summary>
+    private const int MaxPrefixLength = 1024;
+
     /// <summary>
     /// One display label per page, or null when the document defines no /PageLabels —
     /// in which case every page uses its plain 1-based number, which callers already have.
@@ -81,29 +88,28 @@ internal static class PdfPageLabels
         if (catalog?.Get("PageLabels") is not { } pageLabels) return null;
 
         var ranges = new List<PageLabelRange>();
-        ParseNumberTree(doc, pageLabels, ranges, 0);
+        ParseNumberTree(doc, pageLabels, ranges, new HashSet<PdfDict>(ReferenceEqualityComparer.Instance), 0);
         if (ranges.Count == 0) return null;
         ranges.Sort((a, b) => a.StartPage.CompareTo(b.StartPage));
 
         int pageCount = doc.PageCount;
         var labels = new List<string>(pageCount);
-        for (int i = 0; i < pageCount; i++) labels.Add(LabelFor(ranges, i));
+        int next = 0;
+        for (int i = 0; i < pageCount; i++)
+        {
+            // The last range starting at or before this page decides its label.
+            while (next < ranges.Count && ranges[next].StartPage <= i) next++;
+            labels.Add(next == 0 ? (i + 1).ToString() : ranges[next - 1].FormatLabel(i));
+        }
         return labels;
     }
 
-    /// <summary>The last range starting at or before this page decides its label.</summary>
-    private static string LabelFor(List<PageLabelRange> ranges, int pageIndex)
-    {
-        for (int i = ranges.Count - 1; i >= 0; i--)
-            if (ranges[i].StartPage <= pageIndex) return ranges[i].FormatLabel(pageIndex);
-        return (pageIndex + 1).ToString();
-    }
-
-    private static void ParseNumberTree(PdfDocument doc, PdfObject treeObj, List<PageLabelRange> ranges, int depth)
+    private static void ParseNumberTree(PdfDocument doc, PdfObject treeObj, List<PageLabelRange> ranges, HashSet<PdfDict> visited, int depth)
     {
         if (depth > MaxTreeDepth) return;
         var tree = doc.Resolve(treeObj).AsDict();
-        if (tree is null) return;
+        if (tree is null || !visited.Add(tree)) return;
+        Cancel.ThrowIfRequested();
 
         // A leaf node's /Nums is [pageIndex, labelDict, pageIndex, labelDict, …].
         if (doc.Resolve(tree.Get("Nums")).AsArray() is { } nums)
@@ -117,7 +123,7 @@ internal static class PdfPageLabels
             }
 
         if (doc.Resolve(tree.Get("Kids")).AsArray() is { } kids)
-            foreach (var kid in kids.Items) ParseNumberTree(doc, kid, ranges, depth + 1);
+            foreach (var kid in kids.Items) ParseNumberTree(doc, kid, ranges, visited, depth + 1);
     }
 
     private static PageLabelRange? ParseLabelDict(PdfDocument doc, PdfObject dictObj)
@@ -143,7 +149,10 @@ internal static class PdfPageLabels
         else range.Style = PageLabelStyle.None;
 
         if (doc.Resolve(dict.Get("P")).AsStringBytes() is { } prefixBytes)
-            range.Prefix = DecodeTextString(prefixBytes);
+        {
+            string prefix = DecodeTextString(prefixBytes);
+            range.Prefix = prefix.Length > MaxPrefixLength ? prefix[..MaxPrefixLength] : prefix;
+        }
 
         if (doc.Resolve(dict.Get("St")).AsLong() is { } start && start > 0)
             range.StartValue = (uint)start;

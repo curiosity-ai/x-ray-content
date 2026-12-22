@@ -109,6 +109,7 @@ public sealed class PdfContentExtractor
     private Matrix _tm = Matrix.Identity;
     private Matrix _tlm = Matrix.Identity;
     private readonly long _deadline;
+    private readonly PdfFormBudget _forms = new();
 
     // Show-op span buffer, mirroring pdf_oxide's TjBuffer (extractors/text.rs).
     // A whole TJ array — and consecutive Tj operators — accumulate into ONE
@@ -601,7 +602,7 @@ public sealed class PdfContentExtractor
     {
         var xobj = _doc.Resolve(xobjects?.Get(name));
         if (xobj is not PdfStream st) return;
-        if (_doc.Resolve(st.Dict.Get("Subtype")).AsName() != "Form") return;
+        if (_doc.Resolve(st.Dict.Get("Subtype")).AsName() != "Form" || !_forms.TryEnter(st)) return;
         // Save state, apply form Matrix, run form content with its resources.
         _stack.Push(_gs.Clone());
         // A Form XObject is path-isolated at both boundaries: pdf_oxide discards whatever
@@ -622,7 +623,14 @@ public sealed class PdfContentExtractor
             _gs.PathCtm = RoundToSingle(m).MultiplySingle(_gs.PathCtm);
         }
         var formRes = _doc.Resolve(st.Dict.Get("Resources")).AsDict();
-        try { Run(_doc.DecodeStream(st), formRes, depth + 1); } catch (Exception) when (Cancel.NotCancelling) { }
+        try
+        {
+            byte[] content = _doc.DecodeStream(st);
+            _forms.Charge(content);
+            Run(content, formRes, depth + 1);
+        }
+        catch (Exception) when (Cancel.NotCancelling) { }
+        finally { _forms.Leave(st); }
         EndPath();
         FlushBuffer();
         if (_stack.Count > 0) _gs = _stack.Pop();

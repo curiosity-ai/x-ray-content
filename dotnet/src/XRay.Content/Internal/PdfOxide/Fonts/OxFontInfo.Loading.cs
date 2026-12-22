@@ -751,6 +751,9 @@ internal sealed partial class OxFontInfo
     // /W, /W2, /DW2
     // -----------------------------------------------------------------------
 
+    /// <summary>Entries written by ranges, each a few bytes long and free to overlap: every CID, sixteen times over.</summary>
+    private const int MaxRangeEntries = 16 * 0x10000;
+
     /// <summary>
     /// Parse a CIDFont's /W array (§9.7.4.3). Two forms, freely intermixed:
     /// <c>c [w1 w2 …]</c> assigns successive CIDs, <c>cfirst clast w</c> a whole range.
@@ -761,10 +764,12 @@ internal sealed partial class OxFontInfo
 
         var widths = new Dictionary<ushort, float>();
         var items = wArray.Items;
+        int written = 0;
         int i = 0;
 
-        while (i < items.Count)
+        while (i < items.Count && written < MaxRangeEntries)
         {
+            Cancel.Every(i, 0x3FF);
             if (items[i] is not PdfNumber { IsInteger: true } startNum) { i++; continue; }
             ushort cidStart = unchecked((ushort)startNum.AsLong);
             i++;
@@ -791,7 +796,7 @@ internal sealed partial class OxFontInfo
                 float width = (float)widthNum.Value;
                 i++;
 
-                for (int cid = cidStart; cid <= cidEnd; cid++) widths[(ushort)cid] = width;
+                for (int cid = cidStart; cid <= cidEnd; cid++, written++) widths[(ushort)cid] = width;
             }
             else
             {
@@ -812,10 +817,12 @@ internal sealed partial class OxFontInfo
 
         var metrics = new Dictionary<ushort, OxVerticalMetrics>();
         var items = w2Array.Items;
+        int written = 0;
         int i = 0;
 
-        while (i < items.Count)
+        while (i < items.Count && written < MaxRangeEntries)
         {
+            Cancel.Every(i, 0x3FF);
             if (items[i] is not PdfNumber { IsInteger: true } startNum) { i++; continue; }
             ushort cidStart = unchecked((ushort)startNum.AsLong);
             i++;
@@ -862,7 +869,7 @@ internal sealed partial class OxFontInfo
                 i += 3;
 
                 var metric = new OxVerticalMetrics((float)w1y.Value, (float)vx.Value, (float)vy.Value);
-                for (int cid = cidStart; cid <= cidEnd; cid++) metrics[(ushort)cid] = metric;
+                for (int cid = cidStart; cid <= cidEnd; cid++, written++) metrics[(ushort)cid] = metric;
             }
             else
             {
