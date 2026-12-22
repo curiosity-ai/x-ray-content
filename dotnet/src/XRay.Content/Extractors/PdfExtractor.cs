@@ -181,7 +181,9 @@ public sealed class PdfExtractor : IExtractor
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }
 
-        if (structured is not null && structured.Elements.Count > 0)
+        // The page text has none of them left, and a leader of unmapped dots would weld its entry to the page number.
+        if (structured is not null) lostGlyphs += PdfLostGlyphs.Strip(structured);
+        if (structured is not null && structured.Elements.Count > 0 && PdfStructureFidelity.KeepsText(structured, nativeText))
         {
             doc = structured;
         }
