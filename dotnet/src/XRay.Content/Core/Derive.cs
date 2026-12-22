@@ -255,6 +255,7 @@ public static class Derive
                 Content = content.ToString(),
                 Tables = tables,
                 ImageIndices = imageIndices,
+                Viewports = doc.PageViewports?.GetValueOrDefault(pageNum),
             });
         }
         return pages;

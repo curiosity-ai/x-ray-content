@@ -284,6 +284,14 @@ public sealed class PdfExtractor : IExtractor
 
         if (pdfOptions.ExtractAnnotations)
             AttachAnnotations(doc, pdf, pageWords, pdfOptions.AnnotationsInContent);
+        try { doc.PageViewports = PdfAnnotations.Viewports(pdf); }
+        catch (Exception e) when (Cancel.NotCancelling)
+        {
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf_viewports", Message = $"skipping PDF viewports that could not be read: {e.Message}",
+            });
+        }
         if (pdfOptions.ExtractEmbeddedFiles)
             AttachEmbeddedFiles(doc, pdf, config);
 
