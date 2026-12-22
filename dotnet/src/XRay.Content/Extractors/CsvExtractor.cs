@@ -69,6 +69,7 @@ public sealed partial class CsvExtractor : IExtractor
             PageNumber = 1,
             BoundingBox = null,
             Columns = hasHeader && rows.Count > 0 ? new List<string>(rows[0]) : null,
+            HasHeader = hasHeader,
         };
 
         // The table is pushed as a real element (so every renderer sees a table, not a

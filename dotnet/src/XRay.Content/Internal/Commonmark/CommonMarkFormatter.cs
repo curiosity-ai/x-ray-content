@@ -268,7 +268,11 @@ internal sealed class CommonMarkFormatter
             case NodeType.LineBreak: FormatLineBreak(entering, nextIsBlock); break;
             case NodeType.SoftBreak: FormatSoftBreak(entering); break;
             case NodeType.Code: FormatCode(node.Code.Literal, entering); break;
-            case NodeType.Raw: if (entering) W(node.Literal); break;
+            case NodeType.Raw:
+            case NodeType.HtmlInline: if (entering) W(node.Literal); break;
+            case NodeType.HtmlBlock:
+                if (entering) { Blankline(); W(node.Literal); Blankline(); }
+                break;
             case NodeType.Strong:
                 if (parent is null || parent.Type != NodeType.Strong) W("**");
                 break;

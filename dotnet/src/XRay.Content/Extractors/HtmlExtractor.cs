@@ -264,12 +264,12 @@ public sealed class HtmlExtractor : IExtractor
                     break;
                 }
                 case StructureKind.Table:
-                    if (node.Cells is { Count: > 0 })
+                    if (node.Table is { Cells.Count: > 0 } table)
                     {
                         long cellCount = 0;
-                        foreach (var row in node.Cells) cellCount += row.Count;
+                        foreach (var row in table.Cells) cellCount += row.Count;
                         budget.AddCells(cellCount);
-                        b.PushTableFromCells(node.Cells, null, null);
+                        b.PushTableFromGrid(table.Cells, table.Grid, null, null);
                     }
                     break;
                 case StructureKind.Image:
