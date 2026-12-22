@@ -253,6 +253,7 @@ internal static class ComrakBridge
                 }
                 case ElementKindTag.FootnoteRef:
                 {
+                    if (origIdx is int marked && RenderCommon.HasInlineMarker(doc.Elements[marked])) break;
                     uint? n = origIdx is int oi ? footnotes.RefNumber((uint)oi) : null;
                     if (n is uint num)
                     {
@@ -816,7 +817,18 @@ internal static class ComrakBridge
                 break;
             }
             default: // Color, FontSize, Custom
-                parent.Append(MkText(trimmed));
+                if (kind.MathIn(trimmed) is { } latex)
+                    parent.Append(new MdNode(NodeType.Math)
+                    {
+                        Math = new NodeMath { DollarMath = true, DisplayMath = false, Literal = latex },
+                    });
+                else if (kind.NoteLabelIn(trimmed) is { } label && int.TryParse(label, out int number))
+                    parent.Append(new MdNode(NodeType.FootnoteReference)
+                    {
+                        FootnoteReference = new NodeFootnoteReference { Name = label, RefNum = number, Ix = number },
+                    });
+                else
+                    parent.Append(MkText(trimmed));
                 break;
         }
 

@@ -68,6 +68,15 @@ public sealed class RenderState
 /// <summary>Shared rendering helpers ported from Rust `rendering/common.rs`.</summary>
 public static class RenderCommon
 {
+    /// <summary>
+    /// Attribute of a <see cref="ElementKind.FootnoteRef"/> whose marker its paragraph or table already holds at
+    /// the place it belongs, so a renderer that writes markers must not write it a second time.
+    /// </summary>
+    internal const string InlineMarkerAttribute = "inline_marker";
+
+    internal static bool HasInlineMarker(InternalElement elem) =>
+        elem.Attributes is { } attributes && attributes.ContainsKey(InlineMarkerAttribute);
+
     // ------------------------------------------------------------------
     // Document-level PDF annotations (upstream issue #63): one section appended to the rendering.
     // ------------------------------------------------------------------

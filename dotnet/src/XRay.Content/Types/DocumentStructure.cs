@@ -74,6 +74,27 @@ public sealed class AnnotationKind
     public static AnnotationKind Bold => new() { Which = Tag.Bold };
     public static AnnotationKind Italic => new() { Which = Tag.Italic };
 
+    // Custom annotations the renderers understand. The names are reserved; the first is upstream's.
+    private const string MathName = "xberg.math";
+    private const string NoteReferenceName = "xray.note_reference";
+
+    /// <summary>A span holding an inline equation, written <c>$latex$</c>.</summary>
+    internal static AnnotationKind InlineMath => new() { Which = Tag.Custom, Name = MathName, Value = "inline" };
+
+    /// <summary>A span holding the marker of a footnote or endnote, written <c>[^label]</c>.</summary>
+    internal static AnnotationKind NoteReference(string label) =>
+        new() { Which = Tag.Custom, Name = NoteReferenceName, Value = label };
+
+    /// <summary>The LaTeX of a span that is an inline equation, else null.</summary>
+    internal string? MathIn(string span) =>
+        Which == Tag.Custom && Name == MathName && span.Length > 2 && span[0] == '$' && span[^1] == '$'
+            ? span[1..^1]
+            : null;
+
+    /// <summary>The label of the note a span refers to, else null.</summary>
+    internal string? NoteLabelIn(string span) =>
+        Which == Tag.Custom && Name == NoteReferenceName && span == $"[^{Value}]" ? Value : null;
+
     public static string TagString(Tag t) => t switch
     {
         Tag.Bold => "bold",
