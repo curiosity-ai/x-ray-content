@@ -60,7 +60,7 @@ public class FictionBookExtractorTests
         var refs = doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.FootnoteRef).ToList();
         Assert.Single(refs);
         var paragraphs = doc.Elements.Where(e => e.Kind.Tag == ElementKindTag.Paragraph).Select(e => e.Text).ToList();
-        Assert.Equal(new[] { "A claim  and more text." }, paragraphs);
+        Assert.Equal(new[] { "A claim and more text." }, paragraphs);
     }
 
     [Fact]

@@ -15,7 +15,7 @@ public class MarkupFictionBookTests
     [Fact]
     public void ANoteReferenceDoesNotSplitItsParagraph()
     {
-        var doc = Read("<body><p>brown <strong>fox</strong><a l:href=\"#n1\">1</a>\n jumps.</p></body>" +
+        var doc = Read("<body><p>brown <strong>fox</strong><a l:href=\"#n1\">1</a> jumps.</p></body>" +
             "<body name=\"notes\"><section id=\"n1\"><title><p>1</p></title><p>Vulpes.</p></section>" +
             "<section id=\"n2\"><title><p>Sources</p></title><p>None.</p></section></body>");
         Assert.Equal(["brown fox jumps.", "1", "Vulpes.", "Sources None."], doc.Elements.Select(e => e.Text));

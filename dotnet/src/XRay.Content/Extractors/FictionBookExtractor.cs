@@ -567,20 +567,19 @@ public sealed class FictionBookExtractor : IExtractor
         return "";
     }
 
+    /// <summary>Single spaces between words and none around them; text that already is that way is kept.</summary>
     private static string NormalizeWhitespace(string s)
     {
-        byte[] b = Encoding.UTF8.GetBytes(s);
-        bool needs = false;
-        for (int i = 0; i + 1 < b.Length; i++)
-            if (IsAsciiWs(b[i]) && IsAsciiWs(b[i + 1])) { needs = true; break; }
-        if (!needs)
-            foreach (var by in b) if (by != (byte)' ' && IsAsciiWs(by)) { needs = true; break; }
-        if (!needs) return s;
-        var parts = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        return string.Join(" ", parts);
+        bool space = true, normal = true;
+        foreach (char c in s)
+        {
+            bool isSpace = c is ' ' or '\t' or '\n' or '\r' or '\f';
+            if (isSpace && (space || c != ' ')) normal = false;
+            space = isSpace;
+        }
+        if (s.Length == 0 || normal && !space) return s;
+        return string.Join(" ", s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
     }
-
-    private static bool IsAsciiWs(byte b) => b == (byte)' ' || b == (byte)'\t' || b == (byte)'\n' || b == (byte)'\r' || b == 0x0C || b == 0x0B;
 
     // ── minimal quick_xml-style pull reader ─────────────────────────────────
 
