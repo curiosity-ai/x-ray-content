@@ -129,7 +129,7 @@ public static class DjotRenderer
             AnnotationKind.Tag.Code => "`" + span + "`",
             AnnotationKind.Tag.Strikethrough => "{-" + span + "-}",
             AnnotationKind.Tag.Link => "[" + span + "](" + (kind.Url ?? "") + ")",
-            _ => span,
+            _ => kind.MathIn(span) is { } latex ? "$`" + latex + "`" : span,
         });
     }
 }

@@ -4,6 +4,7 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
 using XRay.Content.Internal.Ooxml;
+using XRay.Content.Rendering;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
@@ -79,11 +80,12 @@ public sealed class DocxExtractor : IExtractor
                     uint? elementIdx = null;
                     if (headingLevel is { } level)
                     {
-                        // Headings do not emit standalone math formulas (matches Rust).
                         CloseLists();
                         string headingText = text.Length == 0 ? RunsToMarkdown(para.Runs) : text;
                         uint headingIdx = b.PushHeading(level, headingText, null, null);
                         if (annotations.Count > 0) b.SetAnnotations(headingIdx, annotations);
+                        // Behind the heading, so they stay in its section.
+                        if (text.Length != 0) foreach (var f in mathFormulas) b.PushFormula(f, null, null);
                         elementIdx = headingIdx;
                     }
                     else if (isQuote)
@@ -148,14 +150,7 @@ public sealed class DocxExtractor : IExtractor
                             b.PushUri(new ExtractedUri { Url = url, Label = run.Text, Kind = UriKind.Hyperlink });
                         }
 
-                        // Footnote and endnote markers were written into the run text as `[^N]`
-                        // when the reference was walked; the definitions live in a separate part,
-                        // so the reference elements are recovered by scanning the assembled text.
-                        foreach (var refId in ScanMarkers(text, "[^"))
-                        {
-                            if (refId.Length == 0 || !refId.All(char.IsAsciiDigit)) continue;
-                            b.PushFootnoteRef(refId, $"fn{refId}", null);
-                        }
+                        PushNoteRefs(b, para.Runs);
 
                         // Comment markers (`[cmt:N]`) work the same way, but get their own element
                         // kind so a consumer can tell a reviewer comment from an authored footnote.
@@ -175,17 +170,22 @@ public sealed class DocxExtractor : IExtractor
                         b.PushParagraph(table.Caption!, new(), null, null);
                     var cells = BuildTableCells(table);
                     if (cells.Count > 0) b.PushTableFromCells(cells, null, null);
+                    // A continued cell of a vertical merge is not written, so neither are its references.
+                    foreach (var cell in table.Rows.SelectMany(r => r.Cells))
+                        if (!cell.VMergeContinue)
+                            foreach (var cellParagraph in cell.Paragraphs) PushNoteRefs(b, cellParagraph.Runs);
                     break;
                 }
                 case DocElementKind.Drawing:
                 {
                     var draw = el.Drawing!;
                     uint idx = drawingIndex++;
-                    // A text box contributes one paragraph carrying all of its lines: its inner
+                    // Each text box contributes one paragraph carrying all of its lines: its inner
                     // `w:p` elements are layout, not document structure, so they must not become
                     // headings or list items of their own.
-                    if (draw.TextBoxContent is { } boxText && boxText.Trim().Length != 0)
+                    foreach (var boxText in draw.TextBoxes.Append(draw.PartText ?? ""))
                     {
+                        if (boxText.Trim().Length == 0) continue;
                         CloseLists();
                         b.PushParagraph(boxText, new(), null, null);
                     }
@@ -236,6 +236,20 @@ public sealed class DocxExtractor : IExtractor
         }
 
         return b.Build();
+    }
+
+    /// <summary>
+    /// Record the footnotes and endnotes a paragraph refers to. The marker is in the text already, at its place,
+    /// so the element is marked as written and the renderers do not write it again.
+    /// </summary>
+    private static void PushNoteRefs(InternalDocumentBuilder b, List<DocxRun> runs)
+    {
+        foreach (var run in runs)
+        {
+            if (run.NoteLabel is not { } label) continue;
+            uint idx = b.PushFootnoteRef(label, $"fn{label}", null);
+            b.SetAttributes(idx, new Dictionary<string, string> { [RenderCommon.InlineMarkerAttribute] = "true" });
+        }
     }
 
     /// <summary>Build one <see cref="ExtractedImage"/> per drawing (index = image_index) so the
@@ -319,7 +333,7 @@ public sealed class DocxExtractor : IExtractor
     /// <summary>
     /// Ports <c>Paragraph::to_text</c>: run text with each math run replaced by its LaTeX. This is
     /// the text the page-boundary offsets are measured against, and unlike
-    /// <see cref="CollectText"/> it counts equations — a document made mostly of formulas would
+    /// <see cref="CollectText"/> it counts display equations — a document made mostly of formulas would
     /// otherwise report boundaries far short of its real length.
     /// </summary>
     private static string ParagraphPlainText(List<DocxRun> runs)
@@ -421,17 +435,15 @@ public sealed class DocxExtractor : IExtractor
         }
     }
 
-    /// <summary>Plain text: concatenate non-math run text.</summary>
-    private static string CollectText(List<DocxRun> runs)
-    {
-        var sb = new StringBuilder();
-        foreach (var run in runs)
-        {
-            if (run.MathLatex is not null) continue;
-            sb.Append(run.Text);
-        }
-        return sb.ToString();
-    }
+    /// <summary>
+    /// What a run adds to its paragraph's text. An inline equation stays where the sentence has it, as
+    /// <c>$latex$</c>; a display equation is an element of its own.
+    /// </summary>
+    private static string TextOf(DocxRun run) =>
+        run.MathLatex is not { } latex ? run.Text : run.MathDisplay || latex.Length == 0 ? "" : $"${latex}$";
+
+    /// <summary>The paragraph's text, without its display equations.</summary>
+    private static string CollectText(List<DocxRun> runs) => string.Concat(runs.Select(TextOf));
 
     /// <summary>
     /// Collect byte-offset-based formatting annotations for the plain text produced by
@@ -445,16 +457,18 @@ public sealed class DocxExtractor : IExtractor
 
         foreach (var run in runs)
         {
-            if (run.MathLatex is not null) continue;
-            if (run.Text.Length == 0) continue;
+            string runText = TextOf(run);
+            if (runText.Length == 0) continue;
 
             uint start = offset;
-            offset += (uint)Encoding.UTF8.GetByteCount(run.Text);
+            offset += (uint)Encoding.UTF8.GetByteCount(runText);
             uint end = offset;
 
             void Add(AnnotationKind kind) =>
                 annotations.Add(new TextAnnotation { Start = start, End = end, Kind = kind });
 
+            if (run.MathLatex is not null) { Add(AnnotationKind.InlineMath); continue; }
+            if (run.NoteLabel is { } label) { Add(AnnotationKind.NoteReference(label)); continue; }
             if (run.Bold) Add(new AnnotationKind { Which = AnnotationKind.Tag.Bold });
             if (run.Italic) Add(new AnnotationKind { Which = AnnotationKind.Tag.Italic });
             if (run.Underline) Add(new AnnotationKind { Which = AnnotationKind.Tag.Underline });
@@ -552,13 +566,13 @@ public sealed class DocxExtractor : IExtractor
         annotations.AddRange(merged);
     }
 
-    /// <summary>Non-empty LaTeX strings from math runs, emitted as standalone Formula nodes
+    /// <summary>Non-empty LaTeX strings from display math runs, emitted as standalone Formula nodes
     /// (matches Rust `collect_run_annotations` math_formulas).</summary>
     private static List<string> CollectMathFormulas(List<DocxRun> runs)
     {
         var list = new List<string>();
         foreach (var run in runs)
-            if (run.MathLatex is { Length: > 0 } latex) list.Add(latex);
+            if (run is { MathDisplay: true, MathLatex: { Length: > 0 } latex }) list.Add(latex);
         return list;
     }
 

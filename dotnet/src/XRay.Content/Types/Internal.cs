@@ -223,6 +223,12 @@ public sealed class InternalDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PageContent>? PrebuiltPages { get; set; }
 
+    /// <summary>
+    /// The number of pages, for a format that states it. A page no element is on (an empty slide) is then a page
+    /// of the result all the same, so the numbers match the document's.
+    /// </summary>
+    [JsonIgnore] internal uint PageCount { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PreRenderedContent { get; set; }
 
