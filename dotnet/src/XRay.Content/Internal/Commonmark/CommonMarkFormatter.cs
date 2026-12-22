@@ -310,6 +310,10 @@ internal sealed class CommonMarkFormatter
             case NodeType.LineBreak: if (entering) FormatLineBreak(node); break;
             case NodeType.SoftBreak: if (entering) FormatSoftBreak(node); break;
             case NodeType.Code: if (entering) FormatCode(node, node.Code.Literal); break;
+            case NodeType.Raw when node.IsLiteralUnderscore:
+                // A span, or the passes over the written text would drop the backslash again.
+                if (entering) W(LiteralSpan.Mark("\\_"));
+                break;
             case NodeType.Raw:
             case NodeType.HtmlInline: if (entering) W(node.Literal); break;
             case NodeType.HtmlBlock:

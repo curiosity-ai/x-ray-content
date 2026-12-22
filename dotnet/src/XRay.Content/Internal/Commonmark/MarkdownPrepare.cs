@@ -13,8 +13,6 @@ namespace XRay.Content.Internal.Commonmark;
 /// </summary>
 internal static class MarkdownPrepare
 {
-    private const string Underscore = "&#95;";
-
     public static void Prepare(MdNode root)
     {
         foreach (var node in root.Descendants())
@@ -75,7 +73,7 @@ internal static class MarkdownPrepare
     // ---- lines of underscores --------------------------------------------
 
     /// <summary>
-    /// Writes the first underscore run of a line that holds nothing else as character references:
+    /// Writes the first underscore run of a line that holds nothing else as literal ones:
     /// CommonMark reads such a line back as a thematic break and drops its text.
     /// </summary>
     private static void KeepUnderscoreLinesAsText(MdNode root)
@@ -134,7 +132,7 @@ internal static class MarkdownPrepare
             int end = start;
             while (end < text.Length && text[end] == '_') end++;
             if (start > 0) node.InsertBefore(Text(text[..start]));
-            for (int i = start; i < end; i++) node.InsertBefore(Raw(Underscore));
+            for (int i = start; i < end; i++) node.InsertBefore(MdNode.LiteralUnderscore());
             if (end < text.Length) node.Literal = text[end..];
             else node.Detach();
             return;
@@ -466,7 +464,8 @@ internal static class MarkdownPrepare
                     break;
                 case '$': sb.Append(@"\$"); break;
                 case '*' or '[' or ']' or '`': sb.Append("&#").Append((int)c).Append(';'); break;
-                case '_' when i == 0 || !char.IsLetterOrDigit(tex[i - 1]): sb.Append(Underscore); break;
+                // Not `\_`: a reader that leaves math alone would take that for TeX's own escape.
+                case '_' when i == 0 || !char.IsLetterOrDigit(tex[i - 1]): sb.Append("&#95;"); break;
                 case '~': sb.Append(@"\~"); break;
                 case '<' when char.IsAsciiLetter(next) || next is '/' or '!' or '?': sb.Append(@"\<"); break;
                 case '&' when char.IsAsciiLetterOrDigit(next) || next == '#': sb.Append(@"\&"); break;

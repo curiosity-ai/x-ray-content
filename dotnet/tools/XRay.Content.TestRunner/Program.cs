@@ -648,6 +648,8 @@ foreach (var goldenPath in goldenFiles)
     {
         string want = golden["content"]?[name]?.GetValue<string>() ?? "";
         string have = got[name];
+        // The port writes a literal underscore as `\_` (`_` in HTML) where upstream writes a character reference.
+        if (name is "markdown" or "html") want = want.Replace("&#95;", name == "html" ? "_" : "\\_");
         bool soft = name is "markdown" or "html" && !opts.StrictMd;
         bool match = name is "plain" or "json"
             ? want == have

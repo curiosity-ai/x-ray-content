@@ -176,6 +176,15 @@ public sealed class MdNode
     /// <summary>A raw node whose literal the bridge already marked as a <see cref="LiteralSpan"/>.</summary>
     internal bool IsLiteralSpan;
 
+    /// <summary>
+    /// A <see cref="NodeType.Raw"/> node that stands for one underscore that must not become markup. Markdown writes
+    /// <c>\_</c> and HTML <c>_</c>. Upstream writes <c>&amp;#95;</c> in both; this keeps a name such as <c>_config</c>
+    /// readable and searchable in the written text.
+    /// </summary>
+    internal bool IsLiteralUnderscore;
+
+    internal static MdNode LiteralUnderscore() => new(NodeType.Raw) { Literal = "_", IsLiteralUnderscore = true };
+
     public MdNode? Parent;
     public MdNode? FirstChild;
     public MdNode? LastChild;
