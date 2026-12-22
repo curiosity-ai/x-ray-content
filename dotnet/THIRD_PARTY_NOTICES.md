@@ -21,6 +21,9 @@ crates ships a `NOTICE` file, so §4(d) does not apply.
 > [`third_party/`](third_party/LICENSE-Apache-2.0.txt); removing the last
 > Apache-2.0-derived file is what would let the expression narrow back to MIT.
 
+`Internal/Html/` derives from the MIT-licensed `html-to-markdown-rs` 4.1.1
+(<https://github.com/xberg-io/html-to-markdown>, Na'aman Hirschfeld, Tobias Perlstein and contributors).
+
 ## typst-syntax 0.15.1 — Apache-2.0
 
 - Copyright: The Typst Project Developers

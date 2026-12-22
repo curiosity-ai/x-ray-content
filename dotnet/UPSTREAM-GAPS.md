@@ -73,7 +73,8 @@ the working lists and mean nothing outside this file. C# paths are under `dotnet
 
 ## Not on the changelog, found on the way
 
-- HTML input: upstream builds plain text and HTML from a newer structure with annotations.
+- HTML input: white space from page layout in plain output, attribute order in `XmlExtractor`, separators between adjacent lists of
+  one kind, empty task items, ruby.
 - SQLite and GeoPackage (they need a managed reader), Jupytext scripts (upstream uses tree-sitter), FictionBook images and links.
 - E-mail: nested `message/rfc822` bodies, RFC 2231 continued file names, encoded words split inside a character.
 - DOCX and PPTX revisions and comments, and OOXML embedded objects as child documents.
