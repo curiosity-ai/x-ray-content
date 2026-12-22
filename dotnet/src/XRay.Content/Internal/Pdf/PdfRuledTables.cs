@@ -27,9 +27,11 @@ internal sealed partial class PdfRuledTables
     private readonly List<TableSpan> _spans;
     private readonly List<OxPoint> _textCenters;
     private readonly TableDetectionConfig _config;
+    private readonly bool _recover;
 
-    private PdfRuledTables(List<TableSpan> spans, TableDetectionConfig config, RuledWork? work)
+    private PdfRuledTables(List<TableSpan> spans, TableDetectionConfig config, RuledWork? work, bool recover)
     {
+        _recover = recover;
         _spans = spans;
         _config = config;
         _work = work ?? new RuledWork();
@@ -39,19 +41,30 @@ internal sealed partial class PdfRuledTables
     /// <summary>
     /// The tables the rules of a page draw, each valid on its own, and the bands too small to be
     /// one that <see cref="RuledGrid.BelowThreshold"/> marks. Empty where the page asks for more
-    /// work than <see cref="RuledWork"/> allows.
+    /// work than <see cref="RuledWork"/> allows. With <paramref name="recover"/> false, a grid that only its paint
+    /// makes a table is left as its rules alone read it.
     /// </summary>
     public static List<RuledGrid> Detect(
-        List<TableSpan> spans, List<PdfPath> paths, TableDetectionConfig config, RuledWork? work = null)
+        List<TableSpan> spans, List<PdfPath> paths, TableDetectionConfig config, RuledWork? work = null, bool recover = true)
     {
         if (spans.Count == 0 || paths.Count == 0) return new List<RuledGrid>();
-        try { return new PdfRuledTables(spans, config, work).Run(paths); }
+        try { return new PdfRuledTables(spans, config, work, recover).Run(paths); }
         catch (RuledWorkExceededException) { return new List<RuledGrid>(); }
     }
 
     private List<RuledGrid> Run(List<PdfPath> paths)
     {
-        var lines = paths.ConvertAll(p => new RuledPath(p));
+        var lines = paths.ConvertAll(static p => new RuledPath(p));
+        if (PdfPaintedCells.Prepare(_spans, lines, _config) is { } painted)
+        {
+            var read = Read(painted.Paths);
+            if (painted.Accepts(read)) return read;
+        }
+        return Read(lines);
+    }
+
+    private List<RuledGrid> Read(List<RuledPath> lines)
+    {
         var (h, v) = ExtractEdges(lines);
         var columnRules = new List<Edge>(v);
         var tables = DetectIntersections(lines, h, v);
@@ -61,7 +74,7 @@ internal sealed partial class PdfRuledTables
         var real = tables.FindAll(t => !t.BelowThreshold);
         if (real.TrueForAll(t => t.Rows.Count < 2))
         {
-            var clustered = PdfSpatialTables.DetectTablesInClusters(_spans, paths, _config).ConvertAll(FromCluster);
+            var clustered = PdfSpatialTables.DetectTablesInClusters(_spans, lines.ConvertAll(static l => l.Source), _config).ConvertAll(FromCluster);
             var body = HeaderOnlyBodyBounds(real, columnRules);
             bool Within(RuledGrid t) => t.Bbox is { } box && body is { } b ? box.Y >= b.Low && box.Bottom <= b.High : real.Count == 0;
             if (real.Count == 0 || (clustered.Count > 0 && clustered.TrueForAll(Within))) real = clustered;
@@ -77,7 +90,8 @@ internal sealed partial class PdfRuledTables
         var grid = BuildGridCells(h, v);
         var tables = new List<RuledGrid>();
         var closedBoxes = new List<OxRect>();
-        foreach (var group in TableGroups(grid))
+        var groups = TableGroups(grid);
+        foreach (var group in groups)
         {
             var rows = AssignSpans(group, grid.VEdges, grid.CellsAreIntersections);
             if (grid.CellsAreIntersections) RetainDrawnHeaderBands(rows, group.Cells, lines);
@@ -86,7 +100,17 @@ internal sealed partial class PdfRuledTables
                 closedBoxes.Add(GroupBox(group.Cells));
                 MarkClosedBoxLabelRows(rows, group.Cells);
             }
-            tables.AddRange(FinalizeTables(rows, group, grid.CellsAreIntersections ? lines : null));
+            if (_recover && grid.CellsAreIntersections && groups.Count == 1
+                && PdfPaintedCells.PreserveRecordBands(rows, _spans, lines, _config) is { } records)
+                return new List<RuledGrid> { records };
+            var found = FinalizeTables(rows, group, grid.CellsAreIntersections ? lines : null);
+            if (_recover && grid.CellsAreIntersections && !found.Exists(static t => !t.BelowThreshold && IsRealGrid(t))
+                && RecoverDoubleRuleGrid(group, lines) is { } recovered)
+            {
+                recovered.FromDoubleRule = groups.Count == 1;
+                found = new List<RuledGrid> { recovered };
+            }
+            tables.AddRange(found);
         }
         var candidates = tables.FindAll(t => t.BelowThreshold);
         tables.RemoveAll(t => t.BelowThreshold);

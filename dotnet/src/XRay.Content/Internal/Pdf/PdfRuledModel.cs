@@ -73,6 +73,12 @@ internal sealed class RuledGrid
     /// </summary>
     public bool BelowThreshold;
 
+    /// <summary>
+    /// The page's one grid was read as a table only by the double rule painted under it
+    /// (`RecoveredIntersection::double_rule`).
+    /// </summary>
+    public bool FromDoubleRule;
+
     public IEnumerable<RuledCell> AllCells => Rows.SelectMany(r => r.Cells);
 }
 
