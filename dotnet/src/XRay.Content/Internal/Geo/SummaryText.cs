@@ -9,10 +9,14 @@ namespace XRay.Content.Internal.Geo;
 /// <summary>What the extractors that summarise a geographic or CAD file share.</summary>
 internal static class SummaryText
 {
+    private static readonly JsonSerializerOptions JsonOptions = new() { Converters = { new SerdeDoubleConverter() } };
+
     /// <summary>The text trimmed and cut to <paramref name="maxBytes"/> of UTF-8 at a character boundary.</summary>
-    public static string Clip(string text, int maxBytes = 1024)
+    public static string Clip(string text, int maxBytes = 1024) => Cut(text.Trim(), maxBytes);
+
+    /// <summary>The text cut to <paramref name="maxBytes"/> of UTF-8 at a character boundary.</summary>
+    public static string Cut(string text, int maxBytes)
     {
-        text = text.Trim();
         if (text.Length <= maxBytes / 3) return text;
         int bytes = 0, at = 0;
         foreach (var rune in text.EnumerateRunes())
@@ -41,10 +45,22 @@ internal static class SummaryText
         double.TryParse(text?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double value) && double.IsFinite(value)
             ? value : null;
 
+    /// <summary>A table of names and how often each occurs.</summary>
+    public static void PushCounts<TKey>(
+        InternalDocumentBuilder builder, string heading, string nameLabel, string countLabel, IEnumerable<KeyValuePair<TKey, int>> counts)
+    {
+        var rows = new List<List<string>> { new() { nameLabel, countLabel } };
+        foreach (var (name, count) in counts) rows.Add([name!.ToString()!, count.ToString(CultureInfo.InvariantCulture)]);
+        if (rows.Count == 1) return;
+        builder.PushHeading(2, heading, null, null);
+        builder.PushTableFromCells(rows, null, null);
+    }
+
     /// <summary>JSON has no infinities.</summary>
     public static double? Finite(double value) => double.IsFinite(value) ? value : null;
 
-    public static JsonElement Json(object? value) => JsonSerializer.SerializeToElement(value);
+    /// <summary>A value of <see cref="Metadata.Additional"/>; a whole number that is a coordinate keeps its <c>.0</c>.</summary>
+    public static JsonElement Json(object? value) => JsonSerializer.SerializeToElement(value, JsonOptions);
 
     /// <summary>"Only the first … are listed", when some are not.</summary>
     public static void WarnTruncated(InternalDocumentBuilder builder, string source, string kind, long total, long limit)

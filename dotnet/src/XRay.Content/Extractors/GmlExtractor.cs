@@ -79,8 +79,8 @@ public sealed class GmlExtractor : IExtractor
         if (lower is not null && upper is not null) entries.Add(("Envelope", $"{lower} to {upper}"));
         entries.Add(("Features", features.Count.ToString()));
         builder.PushMetadataBlock(entries, null);
-        PushCounts(builder, "Feature types", typeCounts);
-        PushCounts(builder, "Geometry types", geometryCounts);
+        PushCounts(builder, "Feature types", "Type", "Count", typeCounts);
+        PushCounts(builder, "Geometry types", "Type", "Count", geometryCounts);
         if (features.Count > 0)
         {
             builder.PushHeading(2, $"Features ({Math.Min(features.Count, MaxFeatures)} of {features.Count})", null, null);
@@ -141,15 +141,6 @@ public sealed class GmlExtractor : IExtractor
     {
         if (!counts.ContainsKey(name) && counts.Count >= MaxTypes) name = "(other)";
         counts[name] = counts.GetValueOrDefault(name) + 1;
-    }
-
-    private static void PushCounts(InternalDocumentBuilder builder, string heading, SortedDictionary<string, int> counts)
-    {
-        if (counts.Count == 0) return;
-        builder.PushHeading(2, heading, null, null);
-        var rows = new List<List<string>> { new() { "Type", "Count" } };
-        rows.AddRange(counts.Select(c => new List<string> { c.Key, c.Value.ToString() }));
-        builder.PushTableFromCells(rows, null, null);
     }
 
     /// <summary>The corners of an envelope; GML 2's <c>Box</c> has one <c>coordinates</c> element holding both.</summary>

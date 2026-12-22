@@ -67,6 +67,14 @@ internal static class MimeSniffers
             : default;
     }
 
+    /// <summary>A first record of the <c>S</c> section, whatever its number and whatever comes last.</summary>
+    internal static bool HasIgesStart(ReadOnlySpan<byte> b)
+    {
+        int end = b.IndexOfAny((byte)'\n', (byte)'\r');
+        var first = end < 0 ? b[..Math.Min(b.Length, IgesRecord)] : b[..end];
+        return first.Length > IgesSectionColumn && first[IgesSectionColumn] == (byte)'S';
+    }
+
     /// <summary>A first record <c>S</c> 1 and a last record <c>T</c>.</summary>
     internal static bool LooksLikeIges(ReadOnlySpan<byte> b)
     {
