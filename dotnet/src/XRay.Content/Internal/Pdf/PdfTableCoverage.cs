@@ -22,9 +22,13 @@ internal sealed class PdfTableCoverage
     private const int MinCrossCellRunGlyphs = 8;
 
     private readonly BoundingBox _box;
-    private readonly List<string> _rows = new();
+
+    /// <summary>Where each row's glyphs end in <see cref="CellText"/>.</summary>
+    private readonly List<int> _rowEnds = new();
     private readonly List<HashSet<string>> _rowWords = new();
-    private readonly HashSet<string> _words = new(StringComparer.Ordinal);
+
+    /// <summary>The rows each word occurs in, so that a run is compared with those and not with all of them.</summary>
+    private readonly Dictionary<string, List<int>> _wordRows = new(StringComparer.Ordinal);
     private readonly HashSet<string> _runSequences = new(StringComparer.Ordinal);
 
     /// <summary>Every cell's letters and digits, in row order.</summary>
@@ -33,21 +37,25 @@ internal sealed class PdfTableCoverage
     private PdfTableCoverage(BoundingBox box, IEnumerable<IReadOnlyList<string>> rows)
     {
         _box = box;
+        var text = new StringBuilder();
         foreach (var row in rows)
         {
             var words = new HashSet<string>(StringComparer.Ordinal);
-            var text = new StringBuilder();
             foreach (string cell in row)
             {
                 text.Append(Glyphs(cell));
                 words.UnionWith(Words(cell));
                 AddRunSequences(cell);
             }
-            _rows.Add(text.ToString());
+            foreach (string word in words)
+            {
+                if (!_wordRows.TryGetValue(word, out var found)) _wordRows[word] = found = new List<int>();
+                found.Add(_rowWords.Count);
+            }
+            _rowEnds.Add(text.Length);
             _rowWords.Add(words);
-            _words.UnionWith(words);
         }
-        CellText = string.Concat(_rows);
+        CellText = text.ToString();
     }
 
     public static List<PdfTableCoverage> Of(IEnumerable<Table> tables) =>
@@ -121,10 +129,29 @@ internal sealed class PdfTableCoverage
         if (glyphs.Length == 0) return true;
         var words = Words(text).ToList();
         if (glyphs.Length < MinCrossCellRunGlyphs)
-            return words.TrueForAll(_words.Contains) || _runSequences.Contains(string.Join(' ', Runs(text)));
-        for (int r = 0; r < _rows.Count; r++)
-            if (_rows[r].Contains(glyphs, StringComparison.Ordinal) || words.TrueForAll(_rowWords[r].Contains)) return true;
+            return words.TrueForAll(_wordRows.ContainsKey) || _runSequences.Contains(string.Join(' ', Runs(text)));
+        return IsWithinOneRow(glyphs) || AreInOneRow(words);
+    }
+
+    private bool IsWithinOneRow(string glyphs)
+    {
+        for (int at = 0; (at = CellText.IndexOf(glyphs, at, StringComparison.Ordinal)) >= 0; at++)
+        {
+            int row = _rowEnds.BinarySearch(at + 1); // the first row that ends past where the match starts
+            if (at + glyphs.Length <= _rowEnds[row < 0 ? ~row : row]) return true;
+        }
         return false;
+    }
+
+    private bool AreInOneRow(List<string> words)
+    {
+        List<int>? fewest = null;
+        foreach (string word in words)
+        {
+            if (!_wordRows.TryGetValue(word, out var rows)) return false;
+            if (fewest is null || rows.Count < fewest.Count) fewest = rows;
+        }
+        return fewest is not null && fewest.Exists(r => words.TrueForAll(_rowWords[r].Contains));
     }
 
     /// <summary>
