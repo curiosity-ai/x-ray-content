@@ -93,10 +93,10 @@ internal static class HtmlToMarkdown
     {
         html = NormalizeInput(html);
         string prepared = StripHiddenElements(StripBogusComments(StripScriptAndStyleTags(html)));
-        var root = HtmlDom.Parse(prepared, out bool flattened);
+        var root = HtmlDom.Parse(prepared, out bool flattened, out bool repaired);
         if (structure is not null) structure.DepthLimitReached = flattened;
         if (filter is not null) DropFurniture(root, filter);
-        return WithRoomFor(root, () => Convert(html, prepared, root, structure, plainText, options));
+        return WithRoomFor(root, () => Convert(html, repaired || HasCustomElementTags(prepared), root, structure, plainText, options));
     }
 
     /// <summary>Empties the <c>header</c> and <c>footer</c> elements the filter excludes (<c>apply_content_filter_to_html_options</c>).</summary>
@@ -115,10 +115,10 @@ internal static class HtmlToMarkdown
         }
     }
 
-    private static string Convert(string source, string prepared, HNode root, HtmlStructureCollector? structure, bool plainText,
+    private static string Convert(string source, bool repaired, HNode root, HtmlStructureCollector? structure, bool plainText,
         HtmlConversionOptions? options)
     {
-        if (HasCustomElementTags(prepared) || HasInlineBlockMisnest(root))
+        if (repaired || HasInlineBlockMisnest(root))
         {
             MarkCanonicalAttributes(root);
             DropLeadingDocumentWhitespace(root);
@@ -2187,6 +2187,8 @@ internal static class HtmlToMarkdown
         // covers both the block and the inline case.
         if (label.Length == 0 && rawText.Length > 0)
             label = NormalizeLinkLabel(rawText);
+        if (label.Length == 0 && !LeadsNowhereElse(node, href) && AccessibleName(node, title) is { } name)
+            label = NormalizeLinkLabel(MarkdownEscapes.Text(name));
         // An address that is itself an inline data: URL goes the way of the image it could be.
         bool dropAddress = InlineDataTreatment(ctx, href) != InlineDataMedia.Keep;
         // A link that holds only empty text wrappers has no words to give, and its address is none of the page's.
@@ -2208,6 +2210,18 @@ internal static class HtmlToMarkdown
         if (!ctx.InCode && label.Length > 0 && outer.Length > 0 && outer[^1] is not '\n' && char.IsWhiteSpace(outer[^1]))
             AppendInlineSuffix(output, " ", true, node);
     }
+
+    /// <summary>What a link without words says of itself: its <c>aria-label</c>, else its <c>title</c> (<c>link_accessible_name</c>).</summary>
+    private static string? AccessibleName(HNode node, string? title)
+    {
+        string? label = DecodedAttr(node, "aria-label")?.Trim();
+        if (string.IsNullOrEmpty(label)) label = title?.Trim();
+        return string.IsNullOrEmpty(label) ? null : label;
+    }
+
+    /// <summary>Whether a link goes to a place on its own page (<c>leads_nowhere_else</c>).</summary>
+    private static bool LeadsNowhereElse(HNode node, string href) =>
+        href.StartsWith('#') && (href.Length > 1 || node.Children.Any(child => !IsEmptyTextWrapper(child, 0)));
 
     /// <summary>
     /// Whether a link's child is white space or a wrapper around nothing else (<c>empty_text_wrapper_child</c>). An
@@ -4530,7 +4544,7 @@ internal static class HtmlDom
         "script", "style", "textarea",
     };
 
-    public static HNode Parse(string src) => Parse(src, out _);
+    public static HNode Parse(string src) => Parse(src, out _, out _);
 
     /// <summary>How deep the elements nest, without recursion.</summary>
     public static int Depth(HNode root)
@@ -4547,23 +4561,13 @@ internal static class HtmlDom
         return deepest;
     }
 
-    /// <summary>Parses a page. An element at <see cref="HtmlToMarkdown.MaxDepth"/> takes no children: what follows
-    /// becomes its siblings, so the text is kept and only the nesting is lost.</summary>
-    public static HNode Parse(string src, out bool flattened)
+    /// <summary>Parses a page (<see cref="HtmlTreeBuilder"/>). An element at <see cref="HtmlToMarkdown.MaxDepth"/> takes no
+    /// children: what follows becomes its siblings, so the text is kept and only the nesting is lost.</summary>
+    public static HNode Parse(string src, out bool flattened, out bool repaired)
     {
-        flattened = false;
-        var root = new HNode { Tag = "#root" };
-        var stack = new List<HNode> { root };
+        var tree = new HtmlTreeBuilder();
         int pos = 0;
         int n = src.Length;
-
-        void AddChild(HNode child)
-        {
-            var parent = stack[^1];
-            child.Parent = parent;
-            child.Index = parent.Children.Count;
-            parent.Children.Add(child);
-        }
 
         while (pos < n)
         {
@@ -4576,7 +4580,7 @@ internal static class HtmlDom
                 int lt = pos;
                 if (src[lt] == '<') lt++;
                 while (lt < n && !(src[lt] == '<' && HtmlWalker.OpensTag(src, lt))) lt++;
-                AddChild(new HNode { Tag = null, Text = src[pos..lt] });
+                tree.Text(src[pos..lt]);
                 pos = lt;
                 continue;
             }
@@ -4600,6 +4604,7 @@ internal static class HtmlDom
             if (pos + 1 < n && src[pos + 1] == '!')
             {
                 int gtd = src.IndexOf('>', pos);
+                if (gtd > pos && src.AsSpan(pos).StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase)) tree.Doctype(src[pos..gtd]);
                 pos = gtd < 0 ? n : gtd + 1;
                 continue;
             }
@@ -4614,7 +4619,7 @@ internal static class HtmlDom
                 // office/regression/000_000061.html an unclosed `<input … value="" </span>` was
                 // hiding every heading and paragraph that followed it.
                 if (stop > pos && stop < n) { pos = stop; continue; }
-                AddChild(new HNode { Tag = null, Text = src[pos..] });
+                tree.Text(src[pos..]);
                 break;
             }
             string tagContent = src[(pos + 1)..gt];
@@ -4634,80 +4639,13 @@ internal static class HtmlDom
 
             if (isClosing)
             {
-                // pop to matching open tag if present
-                for (int i = stack.Count - 1; i >= 1; i--)
-                {
-                    if (stack[i].Tag == tag)
-                    {
-                        stack.RemoveRange(i, stack.Count - i);
-                        break;
-                    }
-                }
+                tree.EndTag(tag);
                 continue;
             }
 
-            // `<body>` closes an unterminated `<head>`. Without this the body nests inside the
-            // head, and head content is deliberately not content — the whole document is lost.
-            if (tag is "body")
-            {
-                for (int i = stack.Count - 1; i >= 1; i--)
-                    if (stack[i].Tag == "head") { stack.RemoveRange(i, stack.Count - i); break; }
-            }
-
-            // implied close of li/dt/dd (normalize_unclosed_list_items) and p-in-p leniency
-            if (tag is "li")
-            {
-                for (int i = stack.Count - 1; i >= 1; i--)
-                {
-                    if (stack[i].Tag == "li") { stack.RemoveRange(i, stack.Count - i); break; }
-                    if (stack[i].Tag is "ul" or "ol") break;
-                }
-            }
-            else if (tag is "dt" or "dd")
-            {
-                for (int i = stack.Count - 1; i >= 1; i--)
-                {
-                    if (stack[i].Tag is "dt" or "dd") { stack.RemoveRange(i, stack.Count - i); break; }
-                    if (stack[i].Tag == "dl") break;
-                }
-            }
-            else if (tag is "td" or "th" or "tr" or "thead" or "tbody" or "tfoot")
-            {
-                // Table sections close each other the way the HTML5 insertion modes say, and a
-                // cell that opens with no row around it gets one. Old hand-written pages write
-                // `<table><td>…</td><td>…</td></table>`, and without the implied row every cell
-                // hangs off the table where no consumer looks for it — on one fixture that is the
-                // table holding 99% of the document.
-                for (int i = stack.Count - 1; i >= 1; i--)
-                {
-                    string? open = stack[i].Tag;
-                    if (open is "table") break;
-                    if (tag is "td" or "th")
-                    {
-                        if (open is "tr") break;
-                        if (open is "td" or "th") { stack.RemoveRange(i, stack.Count - i); break; }
-                    }
-                    else if (open is "tr" or "td" or "th"
-                             || (tag is "thead" or "tbody" or "tfoot" && open is "thead" or "tbody" or "tfoot"))
-                    {
-                        stack.RemoveRange(i, stack.Count - i);
-                    }
-                    else break;
-                }
-
-                if (tag is "td" or "th" && stack[^1].Tag is not "tr"
-                    && stack[^1].Tag is "table" or "thead" or "tbody" or "tfoot")
-                {
-                    var impliedRow = new HNode { Tag = "tr", AttrString = "" };
-                    AddChild(impliedRow);
-                    stack.Add(impliedRow);
-                }
-            }
-
-            var node = new HNode { Tag = tag, AttrString = attrs };
-            AddChild(node);
-
-            if (VoidTags.Contains(tag) || selfClosing) continue;
+            if (tag == "image") tag = "img";
+            var node = tree.StartTag(tag, attrs, VoidTags.Contains(tag) || selfClosing || RawTextTags.Contains(tag));
+            if (selfClosing) continue;
 
             if (RawTextTags.Contains(tag))
             {
@@ -4724,7 +4662,7 @@ internal static class HtmlDom
                     if (k < n && src[k] == '>') break;
                     searchFrom = close + 1;
                 }
-                if (tag == "textarea" && close > pos)
+                if (tag == "textarea" && close > pos && node is not null)
                 {
                     var text = new HNode { Tag = null, Text = src[pos..Math.Min(close, n)] };
                     text.Parent = node;
@@ -4740,11 +4678,10 @@ internal static class HtmlDom
                 continue;
             }
 
-            node.Containers = stack[^1].Containers + tag switch { "table" => 5, "ul" or "ol" => 1, _ => 0 };
-            if (stack.Count < HtmlToMarkdown.MaxDepth && node.Containers <= HtmlToMarkdown.MaxContainers) stack.Add(node);
-            else flattened = true;
         }
 
+        var root = tree.Finish();
+        (flattened, repaired) = (tree.Flattened, tree.Repaired);
         return root;
     }
 
