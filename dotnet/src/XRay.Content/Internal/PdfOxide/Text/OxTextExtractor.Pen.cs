@@ -745,6 +745,31 @@ internal sealed partial class OxTextExtractor
     internal static bool OverlapsAsOneGlyph(float advance, float dx) =>
         MathF.Abs(dx) < MathF.Min(advance * DedupOverlapRatio, DedupOverlapCapPt);
 
+    /// <summary>Where an ideographic glyph's baseline lies from the middle of its column, in ems.</summary>
+    private const float ColumnBaselineEm = 0.38f;
+
+    /// <summary>
+    /// Restate a run of a vertical font as a line turned a quarter clockwise. The two are laid out alike, reading down
+    /// with the next line to the left, and everything after this reads turned lines in their own frame.
+    /// </summary>
+    /// <remarks>
+    /// Upstream writes the column's length as the box's width, to the left of the pen: a long column then lies outside
+    /// the page and is dropped, and the rest sort by its far end.
+    /// </remarks>
+    private static void TurnColumn(OxTextSpan span, float penX, float penY, float advance)
+    {
+        float turned = span.RotationDegrees - 90.0f;
+        if (turned <= -180.0f) turned += 360.0f;
+        // The pen of a vertical font runs through the middle of the column, its baseline beside it.
+        (float sin, float cos) = MathF.SinCos(turned * (MathF.PI / 180.0f));
+        float drop = ColumnBaselineEm * span.FontSize;
+        span.Bbox = new OxRect(penX + drop * sin, penY - drop * cos, MathF.Abs(advance), span.FontSize);
+        span.RotationDegrees = turned;
+        span.Wmode = 0;
+        span.InkXRange = null;
+        for (int i = 0; i < span.CharWidths.Count; i++) span.CharWidths[i] = MathF.Abs(span.CharWidths[i]);
+    }
+
     /// <summary>Add a finished span unless marked content hides it.</summary>
     /// <param name="invisible">It paints white, so it counts only where something was painted under it.</param>
     private void PushSpan(OxTextSpan span, bool invisible, byte renderMode)

@@ -73,7 +73,7 @@ internal static class PdfStructureFidelity
 
     /// <summary>
     /// The words between white space without the ASCII punctuation around them; one with no letter or digit is none.
-    /// Each character of Chinese, Japanese, Thai and Lao is a word of its own.
+    /// Each character of Chinese, Japanese, Thai, Lao, Burmese and Khmer is a word of its own.
     /// </summary>
     /// <remarks>
     /// The last rule is not upstream's. These are written without spaces between words, so a line there is one word, which
@@ -111,7 +111,7 @@ internal static class PdfStructureFidelity
         {
             if (text[0] < '\u0E00') return 0;
             Rune.DecodeFromUtf16(text, out var rune, out int length);
-            return PdfSegmentSpacing.IsThaiOrLao(rune)
+            return PdfSegmentSpacing.IsSoutheastAsian(rune)
                 || rune.Value is (>= 0x3040 and <= 0x30FF) or (>= 0x31F0 and <= 0x31FF) or (>= 0xFF66 and <= 0xFF9D)
                 or (>= 0x3400 and <= 0x4DBF) or (>= 0x4E00 and <= 0x9FFF) or (>= 0xF900 and <= 0xFAFF) or (>= 0x20000 and <= 0x323AF)
                 ? length : 0;

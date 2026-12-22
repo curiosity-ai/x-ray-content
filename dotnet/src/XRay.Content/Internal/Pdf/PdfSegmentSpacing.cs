@@ -132,9 +132,9 @@ internal static class PdfSegmentSpacing
             && IsUnspacedScript(first));
 
     /// <summary>
-    /// Whether a paragraph's line wraps between the two words with no space there: Thai and Lao, and Chinese and Japanese
-    /// beside their punctuation. Not upstream's, which writes a space at each of these wraps. It holds for a wrap only:
-    /// Thai and Lao put a space between phrases, and within a line that one is drawn. It is no part of
+    /// Whether a paragraph's line wraps between the two words with no space there: Thai, Lao, Burmese and Khmer, and
+    /// Chinese and Japanese beside their punctuation. Not upstream's, which writes a space at each of these wraps. It holds for a wrap only:
+    /// the first four put a space between phrases, and within a line that one is drawn. It is no part of
     /// <see cref="SegmentsNeedSpace"/>, which also decides whether two paragraphs are one.
     /// </summary>
     public static bool WrapsWithoutSpace(SegmentData prevRun, string prev, SegmentData nextRun, string next)
@@ -142,11 +142,13 @@ internal static class PdfSegmentSpacing
         if (!CrossesVisualLineBreak(prevRun, nextRun) || HasBoundarySpace(prevRun, nextRun)) return false;
         Rune.DecodeLastFromUtf16(prev, out var last, out _);
         Rune.DecodeFromUtf16(next, out var first, out _);
-        return (IsThaiOrLao(last) && IsThaiOrLao(first))
+        return (IsSoutheastAsian(last) && IsSoutheastAsian(first))
             || (PdfTableCore.IsUnspacedScriptChar(last) && PdfTableCore.IsUnspacedScriptChar(first));
     }
 
-    public static bool IsThaiOrLao(Rune rune) => rune.Value is >= 0x0E00 and <= 0x0EFF;
+    /// <summary>Thai, Lao, Burmese or Khmer: written with spaces between phrases and none between words.</summary>
+    public static bool IsSoutheastAsian(Rune rune) => rune.Value is (>= 0x0E00 and <= 0x0EFF) or (>= 0x1000 and <= 0x109F)
+        or (>= 0x1780 and <= 0x17FF) or (>= 0xA9E0 and <= 0xA9FF) or (>= 0xAA60 and <= 0xAA7F);
 
     /// <param name="sameLine">Whether the caller already knows the two runs share a line; <c>null</c> measures it.</param>
     public static bool SegmentsNeedSpace(
