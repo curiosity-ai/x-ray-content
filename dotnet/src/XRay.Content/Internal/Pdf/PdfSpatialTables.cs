@@ -336,6 +336,7 @@ internal static partial class PdfSpatialTables
             foreach (var t in PdfRuledTables.SplitTitledSections(found))
             {
                 if (glyphs is not null) PdfRuledDecimalRows.Restore(t, glyphs, paths);
+                PdfOpenColumns.Restore(t, spans, paths);
                 if (PdfRuledTables.ToTable(t, pageNumber) is not { } table) continue;
                 if (!t.BelowThreshold && table.Cells.Count < 2) continue;
                 if (table.SourceReread is { } reread) reread.IsNewRoute = open;
