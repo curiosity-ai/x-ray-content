@@ -655,7 +655,7 @@ public static class HtmlMeta
         "strong" or "b" => "**",
         "code" => "`",
         "del" or "s" or "strike" => "~~",
-        "mark" or "ins" => "==",
+        "mark" => "==",
         _ => null,
     };
 

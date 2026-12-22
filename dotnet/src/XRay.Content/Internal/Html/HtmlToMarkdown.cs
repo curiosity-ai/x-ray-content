@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using XRay.Content.Types;
 
+using XRay.Content.Core;
+
 namespace XRay.Content.Internal.Html;
 
 /// <summary>
@@ -41,10 +43,11 @@ internal static class HtmlToMarkdown
     /// structure collector — and only swaps the returned string for
     /// <see cref="HtmlPlainText"/>'s when the caller asked for plain output.
     /// </remarks>
-    public static string ConvertWithStructure(string html, bool plainText, out HtmlStructureCollector structure)
+    public static string ConvertWithStructure(string html, bool plainText, out HtmlStructureCollector structure,
+        HtmlConversionOptions? options = null)
     {
         structure = new HtmlStructureCollector();
-        return Convert(html, structure, plainText);
+        return Convert(html, structure, plainText, options);
     }
 
     /// <summary>
@@ -85,16 +88,17 @@ internal static class HtmlToMarkdown
         return result;
     }
 
-    private static string Convert(string html, HtmlStructureCollector? structure, bool plainText = false)
+    private static string Convert(string html, HtmlStructureCollector? structure, bool plainText = false, HtmlConversionOptions? options = null)
     {
         html = NormalizeInput(html);
         string prepared = StripHiddenElements(StripScriptAndStyleTags(html));
         var root = HtmlDom.Parse(prepared, out bool flattened);
         if (structure is not null) structure.DepthLimitReached = flattened;
-        return WithRoomFor(root, () => Convert(prepared, root, structure, plainText));
+        return WithRoomFor(root, () => Convert(prepared, root, structure, plainText, options));
     }
 
-    private static string Convert(string prepared, HNode root, HtmlStructureCollector? structure, bool plainText)
+    private static string Convert(string prepared, HNode root, HtmlStructureCollector? structure, bool plainText,
+        HtmlConversionOptions? options)
     {
         if (HasCustomElementTags(prepared) || HasInlineBlockMisnest(root))
         {
@@ -106,7 +110,7 @@ internal static class HtmlToMarkdown
         string front = ExtractFrontmatter(root);
         sb.Append(front);
 
-        var ctx = new Ctx { Structure = structure };
+        var ctx = new Ctx { Structure = structure, Options = options ?? new HtmlConversionOptions() };
         foreach (var child in root.Children)
             WalkNode(child, sb, ctx);
 
@@ -645,6 +649,7 @@ internal static class HtmlToMarkdown
     // ── context (mirrors converter::Context) ────────────────────────────────
     internal sealed record Ctx
     {
+        public HtmlConversionOptions Options { get; init; } = new();
         public bool ConvertAsInline { get; init; }
         public bool InTableCell { get; init; }
         public bool InListItem { get; init; }
@@ -912,10 +917,12 @@ internal static class HtmlToMarkdown
                 HandleStrikethrough(node, output, ctx);
                 break;
             case "mark":     // HighlightStyle::DoubleEqual (default) → ==…==
-            case "ins":      // inserted text → ==…== (marks.rs handle_inserted)
                 HandleHighlight(node, output, ctx);
                 break;
-            case "u": case "small": case "bdi": case "bdo":
+            case "u" or "ins" when ctx.Options.UnderlineSymbol.Length > 0 && !ctx.InCode:
+                HandleUnderline(node, output, ctx);
+                break;
+            case "u": case "ins": case "small": case "bdi": case "bdo":
             case "rb": case "rtc":
                 WalkChildren(node, output, ctx);
                 break;
@@ -1482,7 +1489,26 @@ internal static class HtmlToMarkdown
     }
 
     // ins / mark → ==content== (marks.rs handle_inserted / handle_mark, DoubleEqual default)
-    private static void HandleHighlight(HNode node, StringBuilder output, Ctx ctx)
+    private static void HandleHighlight(HNode node, StringBuilder output, Ctx ctx) =>
+        HandleWrapped(node, output, ctx, "==", "==");
+
+    /// <summary>
+    /// A start tag as the symbol (<c>&lt;u&gt;</c>, <c>&lt;span class="underline"&gt;</c>) closes with the end tag
+    /// of its element, any other symbol with itself (<c>marks.rs::resolve_underline_delimiters</c>).
+    /// </summary>
+    private static void HandleUnderline(HNode node, StringBuilder output, Ctx ctx)
+    {
+        string open = ctx.Options.UnderlineSymbol, close = open;
+        if (open.StartsWith('<') && !open.StartsWith("</", StringComparison.Ordinal))
+        {
+            int end = open.AsSpan(1).IndexOfAny(" \t\n\r>/");
+            string name = end < 0 ? open[1..] : open.Substring(1, end);
+            if (name.Length > 0) close = $"</{name}>";
+        }
+        HandleWrapped(node, output, ctx, open, close);
+    }
+
+    private static void HandleWrapped(HNode node, StringBuilder output, Ctx ctx, string open, string close)
     {
         if (ctx.InCode) { WalkChildren(node, output, ctx); return; }
         var content = new StringBuilder();
@@ -1490,7 +1516,7 @@ internal static class HtmlToMarkdown
         var (prefix, suffix, trimmed) = ChompInline(content.ToString());
         if (content.ToString().Trim().Length > 0)
         {
-            output.Append(prefix).Append("==").Append(trimmed).Append("==");
+            output.Append(prefix).Append(open).Append(trimmed).Append(close);
             AppendInlineSuffix(output, suffix, trimmed.Length > 0, node);
         }
         else if (content.Length > 0)
@@ -1688,6 +1714,7 @@ internal static class HtmlToMarkdown
         }
 
         string label;
+        string edges = "";
         if (sawBlock)
         {
             var content = new StringBuilder();
@@ -1711,20 +1738,54 @@ internal static class HtmlToMarkdown
             var content = new StringBuilder();
             var lctx = ctx with { InlineDepth = ctx.InlineDepth + 1, InLink = true };
             foreach (var child in node.Children) WalkNode(child, content, lctx);
-            label = NormalizeLinkLabel(content.ToString());
+            edges = content.ToString();
+            label = NormalizeLinkLabel(edges);
         }
 
         // `rawText` is already the whole-subtree text when `sawBlock`, so this one fallback
         // covers both the block and the inline case.
         if (label.Length == 0 && rawText.Length > 0)
             label = NormalizeLinkLabel(rawText);
-        if (label.Length == 0 && href.Length > 0 && node.Children.Count > 0)
+        // An address that is itself an inline data: URL goes the way of the image it could be.
+        bool dropAddress = InlineDataTreatment(ctx, href) != InlineDataMedia.Keep;
+        // A link that holds only empty text wrappers has no words to give, and its address is none of the page's.
+        bool emptyWrappers = node.Children.Count > 0 && node.Children.All(child => IsEmptyTextWrapper(child, 0));
+        if (label.Length == 0 && href.Length > 0 && node.Children.Count > 0 && !emptyWrappers && !dropAddress)
             label = href;
 
         if (label == "^" && href.StartsWith('#')) label = "↑";
 
-        AppendMarkdownLink(output, EscapeLinkLabel(label), href, title);
+        // White space at the ends of a label separates the words around the link, also when the label is nothing
+        // else (`link_label_edges`, `write_link_with_edges`).
+        string outer = label.Length == 0 && emptyWrappers ? inlineLabel : edges;
+        if (!ctx.InCode && outer.Length > 0 && outer[0] is not '\n' && char.IsWhiteSpace(outer[0])
+            && output.Length > 0 && !char.IsWhiteSpace(output[^1]))
+            output.Append(' ');
+        if (href.Length == 0 || dropAddress) output.Append(label);
+        else AppendMarkdownLink(output, EscapeLinkLabel(label), href, title);
+        if (!ctx.InCode && label.Length > 0 && outer.Length > 0 && outer[^1] is not '\n' && char.IsWhiteSpace(outer[^1]))
+            AppendInlineSuffix(output, " ", true, node);
     }
+
+    /// <summary>
+    /// Whether a link's child is white space or a wrapper around nothing else (<c>empty_text_wrapper_child</c>). An
+    /// <c>i</c> or a <c>div</c> with a class is an icon a style sheet draws, so it is not empty.
+    /// </summary>
+    private static bool IsEmptyTextWrapper(HNode node, int depth)
+    {
+        if (node.IsComment) return true;
+        if (node.Tag is null) return HtmlWalker.DecodeEntitiesFull(node.Text, node.CanonicalAttrs).Trim().Length == 0;
+        return depth < 32
+            && (node.Tag is "span" or "b" or "strong" or "em" or "mark" or "del" or "s" or "strike" or "ins" or "u" or "small"
+                    or "sub" or "sup" or "code" or "kbd" or "samp"
+                || node.Tag is "i" or "div" && node.Attr("class") is null)
+            && node.Children.All(child => IsEmptyTextWrapper(child, depth + 1));
+    }
+
+    private static InlineDataMedia InlineDataTreatment(Ctx ctx, string address) =>
+        address.AsSpan().TrimStart().StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            ? ctx.Options.InlineDataMedia
+            : InlineDataMedia.Keep;
 
     private static void AppendMarkdownLink(StringBuilder output, string label, string href, string? title)
     {
@@ -2100,7 +2161,8 @@ internal static class HtmlToMarkdown
             if (child.Tag == "title") { title = TextContent(child).Trim(); break; }
         }
 
-        if (ctx.ConvertAsInline) { output.Append(title); return; }
+        if (ctx.Options.InlineDataMedia == InlineDataMedia.DropElement) return;
+        if (ctx.ConvertAsInline || ctx.Options.InlineDataMedia == InlineDataMedia.AltTextOnly) { output.Append(title); return; }
 
         string svgHtml = SerializeElement(node);
         string base64 = System.Convert.ToBase64String(Encoding.UTF8.GetBytes(svgHtml));
@@ -2196,6 +2258,13 @@ internal static class HtmlToMarkdown
         string src = SanitizeMarkdownUrl(node.Attr("src") ?? "");
         string alt = node.Attr("alt") ?? "";
         string? title = node.Attr("title");
+
+        var inlineData = InlineDataTreatment(ctx, node.Attr("src") ?? "");
+        if (inlineData != InlineDataMedia.Keep)
+        {
+            if (inlineData == InlineDataMedia.AltTextOnly) output.Append(alt);
+            return;
+        }
 
         // Structure-collector side effect: report every <img> so cell images become nodes
         // (the crate's push_image runs unconditionally, once per handler invocation).
@@ -3289,7 +3358,7 @@ internal static class HtmlToMarkdown
         return false;
     }
 
-    private static bool NextSiblingIsWhitespaceText(HNode node)
+    private static bool NextTextStartsWithWhitespace(HNode node)
     {
         var parent = node.Parent;
         if (parent is null) return false;
@@ -3299,7 +3368,7 @@ internal static class HtmlToMarkdown
             var s = siblings[i];
             if (s.IsComment) continue;
             if (s.Tag is not null) return false;
-            return s.Text.Trim().Length == 0;
+            if (s.Text.Length > 0) return char.IsWhiteSpace(s.Text[0]);
         }
         return false;
     }
@@ -3307,7 +3376,7 @@ internal static class HtmlToMarkdown
     private static void AppendInlineSuffix(StringBuilder output, string suffix, bool hasCoreContent, HNode node)
     {
         if (suffix.Length == 0) return;
-        if (suffix == " " && hasCoreContent && NextSiblingIsWhitespaceText(node)) return;
+        if (suffix == " " && hasCoreContent && NextTextStartsWithWhitespace(node)) return;
         output.Append(suffix);
     }
 

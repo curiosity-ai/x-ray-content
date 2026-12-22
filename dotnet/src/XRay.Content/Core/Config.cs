@@ -205,6 +205,11 @@ public sealed class ExtractionConfig
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public HtmlOutputConfig? HtmlOutput { get; set; }
 
+    /// <summary>How an HTML page is converted. Upstream's <c>html_options</c>, of which this holds the choices below.</summary>
+    [JsonPropertyName("html_options")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public HtmlConversionOptions? Html { get; set; }
+
     /// <summary>
     /// The input's file name, when the caller knows it. Used to fall back to extension-based
     /// language detection where content-based detection — a shebang — says nothing.
