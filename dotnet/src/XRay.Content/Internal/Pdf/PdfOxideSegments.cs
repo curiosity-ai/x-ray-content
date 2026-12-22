@@ -287,6 +287,17 @@ internal static class PdfOxideSegments
 
     /// <summary>Per-character left edges, from the producer's own offsets where they are
     /// trustworthy and from the advance widths, rescaled onto the bbox, where they are not.</summary>
+    /// <summary>The text of <paramref name="baseSpan"/> ahead of a script drawn into or after it; empty when that is unknown.</summary>
+    internal static string TextBefore(OxTextSpan baseSpan, OxTextSpan script)
+    {
+        if (baseSpan.RotationDegrees != 0f || script.Bbox.X >= baseSpan.Bbox.X + baseSpan.Bbox.Width - baseSpan.FontSize * INLINE_SCRIPT_MAX_SUFFIX_OVERLAP_EM)
+            return baseSpan.Text;
+        if (CharacterOrigins(baseSpan) is not { } origins) return "";
+        int partition = 0;
+        while (partition < origins.Count && origins[partition] < script.Bbox.X) partition++;
+        return baseSpan.Text[..partition];
+    }
+
     private static List<float>? CharacterOrigins(OxTextSpan span)
     {
         int charCount = span.Text.Length;

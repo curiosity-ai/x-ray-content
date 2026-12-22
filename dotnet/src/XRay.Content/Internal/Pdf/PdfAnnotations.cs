@@ -359,7 +359,7 @@ internal static class PdfAnnotations
             {
                 if (w.Text.Length == 0) continue;
                 if (!Covers(quad, w.Bbox)) continue;
-                hit.Add((w.Bbox.Left, w.Text));
+                hit.Add((w.Bbox.Left, w.Text.Trim()));
             }
             if (hit.Count == 0) continue;
             // Words arrive in reading order already; a stable sort by x keeps a line left to right

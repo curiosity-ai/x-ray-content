@@ -192,4 +192,37 @@ public class OxWordExtractionTests
 
         Assert.Equal(new[] { "head", "body" }, words.Select(w => w.Text));
     }
+
+    [Fact]
+    public void WordsASpaceSeparatesStayApartHoweverNarrowItIs()
+    {
+        // Half a point of type: the space is a tenth of a point, less than any gap measured in points.
+        var span = Span("ab cd", 10.0f, 50.0f, 1.1f, height: 0.5f, fontSize: 0.5f,
+            charWidths: new[] { 0.25f, 0.25f, 0.1f, 0.25f, 0.25f });
+
+        var words = OxWordExtraction.ExtractWords(new[] { span });
+
+        Assert.Equal(new[] { "ab", "cd" }, words.Select(w => w.Text));
+        Assert.True(words[1].SpaceBefore);
+        Assert.False(words[1].ContinuesPrevious);
+        Assert.Equal(new[] { "ab", " cd" }, XRay.Content.Internal.Pdf.PdfSpatialTables.WordsFromOxSpans(new[] { span }).Select(w => w.Text));
+    }
+
+    [Fact]
+    public void PiecesOfAWordAWideKernSetsApartAreOneTableWord()
+    {
+        static OxTextSpan Kerned(float gap) => Span("abcd", 0.0f, 50.0f, 40.0f + gap,
+            charOffsets: new[] { 0.0f, 10.0f, 20.0f + gap, 30.0f + gap }, charWidths: new[] { 10.0f, 10.0f, 10.0f, 10.0f });
+
+        Assert.Equal(2, OxWordExtraction.ExtractWords(new[] { Kerned(7.0f) }).Count);
+        Assert.Equal("abcd", Assert.Single(XRay.Content.Internal.Pdf.PdfSpatialTables.WordsFromOxSpans(new[] { Kerned(7.0f) })).Text);
+        Assert.Equal(2, XRay.Content.Internal.Pdf.PdfSpatialTables.WordsFromOxSpans(new[] { Kerned(12.0f) }).Count);
+    }
+
+    [Fact]
+    public void AWordWhollyLeftOfTheOneBeforeItIsAnotherWord()
+    {
+        var words = OxWordExtraction.ExtractWords(new[] { Span("42", 60.0f, 50.0f, 12.0f), Span("17", 40.0f, 50.4f, 12.0f) });
+        Assert.Equal(new[] { "42", "17" }, words.Select(w => w.Text));
+    }
 }

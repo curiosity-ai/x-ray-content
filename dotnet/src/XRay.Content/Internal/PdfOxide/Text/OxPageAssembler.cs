@@ -19,6 +19,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using XRay.Content.Internal.Pdf;
 using XRay.Content.Internal.PdfOxide.Layout;
 
 namespace XRay.Content.Internal.PdfOxide.Text;
@@ -98,7 +99,8 @@ internal static class OxPageAssembler
     /// Assembles <paramref name="spans"/>, or <paramref name="textFlow"/>, the same page in the order the structured
     /// output reads it, unless the page is turned or drawn glyph by glyph (Rust `extract_page_text_column_aware`).
     /// </summary>
-    public static PageAssembly Assemble(List<OxTextSpan> spans, List<OxTextSpan>? textFlow, float pageWidth)
+    public static PageAssembly Assemble(List<OxTextSpan> spans, List<OxTextSpan>? textFlow, float pageWidth,
+        Dictionary<(float X, float Y, float Size), float>? scriptBaselines = null)
     {
         if (spans.Count == 0) return new PageAssembly();
 
@@ -115,8 +117,9 @@ internal static class OxPageAssembler
             : null;
 
         var assembly = rotated is null && IsFragmentedSpanList(spans)
-            ? RebuildTextFromFragmentedSpans(spans)
-            : AssemblePageText(rotated is null && textFlow is not null ? textFlow : spans);
+            ? RebuildTextFromFragmentedSpans(PdfMathLatex.RewriteForPlainText(spans, scriptBaselines))
+            : AssemblePageText(PdfMathLatex.RewriteForPlainText(
+                rotated is null && textFlow is not null ? textFlow : spans, scriptBaselines));
         assembly.Text = OxLineWrapHyphens.Rejoin(assembly.Text);
 
         // The repaired text replaces the assembly's, but the line decomposition still

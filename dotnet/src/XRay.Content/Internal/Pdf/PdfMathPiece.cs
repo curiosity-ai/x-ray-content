@@ -47,7 +47,7 @@ internal sealed class PdfMathPiece
     public bool HasOperator { get; private init; }
     private string _sourceText = "";
 
-    public static PdfMathPiece? Of(int index, OxTextSpan source)
+    public static PdfMathPiece? Of(int index, OxTextSpan source, float? drawnBaseline = null)
     {
         if (source.RotationDegrees != 0f || source.Wmode != 0 || source.RtlDrawLogical
             || !float.IsFinite(source.FontSize) || source.FontSize <= 0f || !float.IsFinite(source.Bbox.X)
@@ -55,7 +55,7 @@ internal sealed class PdfMathPiece
             || string.IsNullOrWhiteSpace(source.Text)) return null;
         bool radical = PdfMathGlyphs.IsRadicalGlyph(source.FontName, source.Text);
         var (x0, x1) = InkExtent(source);
-        float baseline = source.Bbox.Y + source.TextRise * source.FontSize;
+        float baseline = (drawnBaseline ?? source.Bbox.Y) + source.TextRise * source.FontSize;
         if (!float.IsFinite(baseline)) return null;
         return Create(index, radical ? RadicalSign : source.Text, source.Text, x0, x1, baseline, source.FontSize,
             PdfMathGlyphs.FontOf(source.FontName), radical, PdfMathGlyphs.IsExtensionFont(source.FontName));

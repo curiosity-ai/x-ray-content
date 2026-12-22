@@ -1088,6 +1088,12 @@ internal sealed partial class OxTextExtractor
     /// <summary>The last extraction's spans with raised and lowered text on its own baseline.</summary>
     internal List<OxTextSpan> PreservedScriptSpans { get; private set; } = new();
 
+    /// <summary>
+    /// Where each script the flattened spans hold on its base's baseline was drawn, by origin x, that
+    /// baseline and font size (Rust <c>flattened_script_baselines</c>).
+    /// </summary>
+    internal Dictionary<(float X, float Y, float Size), float> RawScriptBaselines { get; } = new();
+
     private List<OxTextSpan> FinishSpans(bool preserveScripts)
     {
         var baselines = new Dictionary<OxTextSpan, float>(ReferenceEqualityComparer.Instance);
@@ -1098,7 +1104,7 @@ internal sealed partial class OxTextExtractor
 
         // Super/subscript glyphs are snapped onto an adjacent baseline before the row-aware
         // sort, or every raised glyph forms its own Y-band above the body.
-        SnapSuperscriptBaselines();
+        SnapSuperscriptBaselines(preserveScripts ? null : RawScriptBaselines);
 
         SortSpansByReadingOrder();
         foreach (var span in Spans)

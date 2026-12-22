@@ -455,6 +455,17 @@ public class PdfExtractorTests
         Assert.Equal(180u, words[1].Left);
     }
 
+    [Fact]
+    public void SegmentsToWords_ATurnedWordTakesHalfOfTheSpaceAfterIt()
+    {
+        SegmentData Turned(float degrees) =>
+            new() { Text = "Col B A", X = 100, Y = 500, Width = 140, Height = 12, RotationDegrees = degrees };
+        var upright = PdfTableReconstruct.SegmentsToWords(new List<SegmentData> { Turned(0) }, 800f);
+        var turned = PdfTableReconstruct.SegmentsToWords(new List<SegmentData> { Turned(90) }, 800f);
+        Assert.Equal(new uint[] { 60, 20, 20 }, upright.Select(w => w.Width));
+        Assert.Equal(new uint[] { 70, 30, 20 }, turned.Select(w => w.Width));
+    }
+
     // ---- Double-drawn / duplicate-glyph de-duplication (issue #71 / #1114) ----
 
     private static TextSpan Sp(string text, double x, double y, double w, double h = 10)

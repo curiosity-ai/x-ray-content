@@ -33,6 +33,7 @@ internal sealed partial class PdfTableCoverage
     private readonly Dictionary<string, int> _wordCounts = new(StringComparer.Ordinal);
     private readonly List<List<TextRun>> _cellRuns = new();
     private readonly List<(int Start, int End)> _rowCells = new();
+    private readonly List<int> _cellRow = new();
     private readonly Dictionary<string, List<(int Cell, int Position)>> _runIndex = new(StringComparer.Ordinal);
     private long _rowCharacters;
 
@@ -56,6 +57,7 @@ internal sealed partial class PdfTableCoverage
                 if (runs.Count == 0) continue;
                 for (int i = 0; i < runs.Count; i++) Listed(_runIndex, runs[i].Run).Add((_cellRuns.Count, i));
                 _cellRuns.Add(runs);
+                _cellRow.Add(index);
             }
             foreach (string word in words)
             {
@@ -264,9 +266,21 @@ internal sealed partial class PdfTableCoverage
     private bool? RowPlaces(List<string> words, List<TextRun> piece, HashSet<string> beside)
     {
         if (beside.Count == 0 || !OneRowHoldsEveryWord(words)) return null;
+
+        // Two ways to the same answer: from the rows holding a word beside the run, or from the rows holding the run.
+        // A word or a value repeated down the table is in most rows, so the way with fewer rows is taken.
+        var besideRows = beside.Select(word => _wordRows.GetValueOrDefault(word) ?? []).OrderBy(rows => rows.Count).ToList();
+        var holding = words.Select(word => _wordRows[word]).MinBy(rows => rows.Count)!;
+        var places = piece.Count > 0 && _runIndex.TryGetValue(piece[0].Run, out var found) ? found : [];
+        if (holding.Count + places.Count < besideRows.Sum(rows => (long)rows.Count))
+        {
+            return holding.Exists(row => _rowWords[row].Overlaps(beside) && words.All(_rowWords[row].Contains))
+                || places.Exists(place => Matches(_cellRuns[place.Cell], place.Position, piece, separators: false)
+                    && _rowWords[_cellRow[place.Cell]].Overlaps(beside));
+        }
         var seen = new HashSet<int>();
-        foreach (string word in beside)
-            foreach (int row in _wordRows.GetValueOrDefault(word) ?? [])
+        foreach (var rows in besideRows)
+            foreach (int row in rows)
             {
                 if (!seen.Add(row)) continue;
                 if (words.All(_rowWords[row].Contains)) return true;

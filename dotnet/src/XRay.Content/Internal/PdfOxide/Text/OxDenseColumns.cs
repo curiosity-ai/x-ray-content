@@ -673,17 +673,23 @@ internal static class OxDenseColumns
         if (extents.Count == 0) return corridors;
 
         var edges = extents.SelectMany(extent => new[] { extent.Left, extent.Right }).Distinct().Order().ToList();
+        // One sweep over the edges: a run enters at its left edge and leaves at its right one.
+        extents.Sort((a, b) => a.Left.CompareTo(b.Left));
+        var leaving = extents.ConvertAll(extent => (extent.Right, extent.Line));
+        leaving.Sort((a, b) => a.Right.CompareTo(b.Right));
+        var runsOfLine = new int[bodyLines.Count];
+        int entered = 0, left = 0, crossing = 0;
         float? open = null;
-        var crossing = new HashSet<int>();
         for (int i = 1; i < edges.Count; i++)
         {
             Cancel.Every(i, 0xFF);
             float lo = edges[i - 1], hi = edges[i];
-            crossing.Clear();
-            foreach (var (left, right, line) in extents)
-                if (left < hi && right > lo && crossing.Add(line) && crossing.Count > MaxGutterCrossingLines) break;
+            for (; entered < extents.Count && extents[entered].Left < hi; entered++)
+                if (runsOfLine[extents[entered].Line]++ == 0) crossing++;
+            for (; left < leaving.Count && leaving[left].Right <= lo; left++)
+                if (--runsOfLine[leaving[left].Line] == 0) crossing--;
 
-            if (crossing.Count <= MaxGutterCrossingLines)
+            if (crossing <= MaxGutterCrossingLines)
             {
                 open ??= lo;
             }

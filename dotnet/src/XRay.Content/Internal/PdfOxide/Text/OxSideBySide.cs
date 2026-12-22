@@ -181,10 +181,12 @@ internal static class OxSideBySide
         if (spans.Count(s => IsStatement(s.Text.AsSpan().Trim())) < 2 * MinListingRows) return;
         var rows = SequenceRows(spans);
         float minCorridor = Median(spans, OxDenseColumns.HasInk) * 2.0f;
+        var evidence = CodeEvidence(spans, rows);
+        var extents = new RowExtents(spans, rows, 0.0f, touching: true, wholeRows: true);
         for (int first = 0; first < rows.Count;)
         {
             Cancel.Every(first, 0xF);
-            if (ListingBand(spans, rows, first, minCorridor) is not var (start, end, corridor))
+            if (!MayHoldListings(evidence, first) || ListingBand(spans, rows, extents, first, minCorridor) is not var (start, end, corridor))
             {
                 first++;
                 continue;
@@ -192,6 +194,35 @@ internal static class OxSideBySide
             ReadListingBand(spans, rows[start].Start, rows[end].End, corridor);
             first = end + 1;
         }
+    }
+
+    /// <summary>For each row the runs before it that end as a statement, end in <c>{</c> and start with <c>}</c>.</summary>
+    private static (int Statements, int Opens, int Closes)[] CodeEvidence(List<OxTextSpan> spans, List<Row> rows)
+    {
+        var before = new (int Statements, int Opens, int Closes)[rows.Count + 1];
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var (statements, opens, closes) = before[r];
+            for (int i = rows[r].Start; i < rows[r].End; i++)
+            {
+                var text = spans[i].Text.AsSpan().Trim();
+                if (text.IsEmpty) continue;
+                if (IsStatement(text)) statements++;
+                if (text[^1] == '{') opens++;
+                if (text[0] == '}') closes++;
+            }
+            before[r + 1] = (statements, opens, closes);
+        }
+        return before;
+    }
+
+    /// <summary>Whether the rows a band from <paramref name="first"/> can reach hold what two listings need.</summary>
+    private static bool MayHoldListings((int Statements, int Opens, int Closes)[] before, int first)
+    {
+        var from = before[first];
+        var to = before[Math.Min(before.Length - 1, first + MaxBandRows)];
+        return to.Statements - from.Statements >= 2 * MinListingRows
+            && to.Opens - from.Opens >= 2 && to.Closes - from.Closes >= 2;
     }
 
     private static bool IsStatement(ReadOnlySpan<char> line) => !line.IsEmpty && line[^1] is '{' or '}' or ';';
@@ -205,22 +236,15 @@ internal static class OxSideBySide
         span.Bbox.X + span.Bbox.Width * 0.5f < (corridor.Left + corridor.Right) * 0.5f;
 
     private static (int Start, int End, (float Left, float Right) Corridor)? ListingBand(
-        List<OxTextSpan> spans, List<Row> rows, int first, float minCorridor)
+        List<OxTextSpan> spans, List<Row> rows, RowExtents extents, int first, float minCorridor)
     {
-        var occupied = new List<(float Left, float Right)>();
+        var occupied = extents.Restart();
         (int Last, (float Left, float Right) Corridor)? band = null;
         int limit = Math.Min(rows.Count, first + MaxBandRows);
         for (int r = first; r < limit; r++)
         {
-            bool turned = false;
-            for (int i = rows[r].Start; i < rows[r].End && !turned; i++)
-            {
-                if (!OxDenseColumns.HasInk(spans[i])) continue;
-                turned = !IsUpright(spans[i]);
-                if (!turned) occupied.Add((spans[i].Bbox.X, spans[i].Bbox.X + spans[i].Bbox.Width));
-            }
-            if (turned) break;
-            occupied = Merge(occupied, 0.0f, touching: true);
+            if (extents.IsTurned(r) || extents.Covers(occupied)) break;
+            extents.AddRow(occupied, r);
             (float Left, float Right)? widest = null;
             for (int k = 1; k < occupied.Count; k++)
             {
@@ -289,6 +313,79 @@ internal static class OxSideBySide
         return merged;
     }
 
+    /// <summary>
+    /// The joined extents of each row, computed once, so that a walk that starts at every row in turn adds a row by
+    /// inserting its few extents instead of joining all of them again.
+    /// </summary>
+    private sealed class RowExtents
+    {
+        private readonly List<(float Left, float Right)>?[] rows;
+        private readonly List<(float Left, float Right)> joined = new();
+        private readonly float gap;
+        private readonly bool touching;
+        private readonly float left = float.PositiveInfinity, right = float.NegativeInfinity;
+
+        /// <param name="wholeRows">Whether a turned run takes its whole row out; without it only the run is left out.</param>
+        public RowExtents(List<OxTextSpan> spans, List<Row> source, float gap, bool touching, bool wholeRows)
+        {
+            (this.gap, this.touching) = (gap, touching);
+            rows = new List<(float Left, float Right)>?[source.Count];
+            for (int r = 0; r < rows.Length; r++)
+            {
+                List<(float Left, float Right)>? own = new();
+                for (int i = source[r].Start; i < source[r].End && own is not null; i++)
+                {
+                    if (!OxDenseColumns.HasInk(spans[i])) continue;
+                    var box = spans[i].Bbox;
+                    if (IsUpright(spans[i])) own.Add((box.X, box.X + MathF.Max(box.Width, 0.0f)));
+                    else if (wholeRows) own = null;
+                }
+                if (own is null) continue;
+                rows[r] = own = Merge(own, gap, touching);
+                if (own.Count == 0) continue;
+                left = MathF.Min(left, own[0].Left);
+                right = MathF.Max(right, own[^1].Right);
+            }
+        }
+
+        public bool IsTurned(int row) => rows[row] is null;
+
+        /// <summary>The one list of joined extents, emptied.</summary>
+        public List<(float Left, float Right)> Restart()
+        {
+            joined.Clear();
+            return joined;
+        }
+
+        /// <summary>Whether no row can open a gap in <paramref name="extents"/> any more.</summary>
+        public bool Covers(List<(float Left, float Right)> extents) =>
+            extents.Count == 1 && extents[0].Left <= left && extents[0].Right >= right;
+
+        public void AddRow(List<(float Left, float Right)> extents, int row)
+        {
+            foreach (var (from, to) in rows[row]!)
+            {
+                int at = extents.Count;
+                while (at > 0 && extents[at - 1].Left > from) at--;
+                int first = at, end = at;
+                if (first > 0 && Joins(extents[first - 1].Right, from)) first--;
+                float reached = to;
+                if (first < at) reached = MathF.Max(reached, extents[first].Right);
+                while (end < extents.Count && Joins(reached, extents[end].Left))
+                    reached = MathF.Max(reached, extents[end++].Right);
+                if (first == end)
+                {
+                    extents.Insert(at, (from, to));
+                    continue;
+                }
+                extents[first] = (first < at ? extents[first].Left : from, reached);
+                if (end - first > 1) extents.RemoveRange(first + 1, end - first - 1);
+            }
+        }
+
+        private bool Joins(float reached, float next) => next - reached < gap || (touching && next <= reached);
+    }
+
     // ── Columns of bulleted items ───────────────────────────────────────────────
 
     private const int MinColumnLines = 3;
@@ -321,7 +418,10 @@ internal static class OxSideBySide
         var marked = rows.ConvertAll(row => RowHasMarker(spans, row));
         if (marked.Count(m => m) < MinColumnLines) return;
         float minCorridor = Median(spans, s => OxDenseColumns.HasInk(s) && IsUpright(s));
+        var extents = new RowExtents(spans, rows, minCorridor, touching: false, wholeRows: false);
         int nextMarked = -1;
+        // What a band holds follows from its marker and its last row, so one that was turned down is not read again.
+        (int Marker, int Last) refused = (-1, -1);
         for (int first = 0; first < rows.Count;)
         {
             Cancel.Every(first, 0xF);
@@ -332,7 +432,7 @@ internal static class OxSideBySide
                 first = nextMarked - MaxBandRows + 1;
                 continue;
             }
-            if (BulletBand(spans, rows, marked, first, nextMarked, minCorridor) is not var (start, end, columns))
+            if (BulletBand(spans, rows, marked, extents, first, nextMarked, ref refused) is not var (start, end, columns))
             {
                 first++;
                 continue;
@@ -372,30 +472,27 @@ internal static class OxSideBySide
     }
 
     private static (int Start, int End, List<(float Left, float Right)> Columns)? BulletBand(
-        List<OxTextSpan> spans, List<Row> rows, List<bool> marked, int first, int marker, float minCorridor)
+        List<OxTextSpan> spans, List<Row> rows, List<bool> marked, RowExtents extents, int first, int marker,
+        ref (int Marker, int Last) refused)
     {
         List<OxTextSpan> InkOf(int r) =>
             spans.GetRange(rows[r].Start, rows[r].End - rows[r].Start).FindAll(s => OxDenseColumns.HasInk(s) && IsUpright(s));
-        // Extents already joined stay joined, so the columns carry over from row to row.
-        List<(float Left, float Right)> With(List<(float Left, float Right)> columns, List<OxTextSpan> ink)
-        {
-            var extents = new List<(float Left, float Right)>(columns);
-            extents.AddRange(ink.ConvertAll(s => (s.Bbox.X, s.Bbox.X + MathF.Max(s.Bbox.Width, 0.0f))));
-            return Merge(extents, minCorridor);
-        }
 
+        // Extents already joined stay joined, so the columns carry over from row to row.
         int last = -1;
-        var columns = new List<(float Left, float Right)>();
-        for (int r = first; r < Math.Min(rows.Count, first + MaxBandRows); r++)
+        var columns = extents.Restart();
+        int limit = Math.Min(rows.Count, first + MaxBandRows);
+        for (int r = first; r < limit && !extents.Covers(columns); r++)
         {
-            columns = With(columns, InkOf(r));
+            extents.AddRow(columns, r);
             if (columns.Count >= 2) last = r;
             else if (last >= 0) break;
         }
-        if (last < marker) return null;
+        if (last < marker || refused == (marker, last)) return null;
+        refused = (marker, last);
 
         int end = marker;
-        columns = new List<(float Left, float Right)>();
+        columns = extents.Restart();
         for (int r = marker; r <= last; r++)
         {
             var ink = InkOf(r);
@@ -404,7 +501,7 @@ internal static class OxSideBySide
                     s.Bbox.X + s.Bbox.Width * 0.5f >= c.Left - 4.0f && s.Bbox.X + s.Bbox.Width * 0.5f <= c.Right + 4.0f)))
                 break;
             if (ink.Count == 0 && !marked[r]) continue;
-            columns = With(columns, ink);
+            extents.AddRow(columns, r);
             end = r;
         }
         if (columns.Count < 2) return null;
@@ -418,6 +515,6 @@ internal static class OxSideBySide
             }
         int lists = lines.Count(c => c.All >= MinColumnLines && c.Bulleted >= 3 && c.Bulleted * 2 >= c.All);
         int longColumns = lines.Count(c => c.All >= MinColumnLines);
-        return lists >= 2 && lists == longColumns ? (marker, end, columns) : null;
+        return lists >= 2 && lists == longColumns ? (marker, end, columns.ToList()) : null;
     }
 }

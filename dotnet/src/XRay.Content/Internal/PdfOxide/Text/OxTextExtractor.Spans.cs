@@ -143,7 +143,7 @@ internal sealed partial class OxTextExtractor
     /// markers as a row preceding the author names they annotate. Snapping each
     /// candidate's Y onto its matched base puts them back in one Y-band.
     /// </remarks>
-    internal void SnapSuperscriptBaselines()
+    internal void SnapSuperscriptBaselines(Dictionary<(float X, float Y, float Size), float>? rawBaselines = null)
     {
         int n = Spans.Count;
         if (n < 2)
@@ -242,6 +242,7 @@ internal sealed partial class OxTextExtractor
             }
             if (bestBaseY is float baseY)
             {
+                rawBaselines?.TryAdd((sx, baseY, sfs), sy);
                 Spans[i].Bbox = WithY(Spans[i].Bbox, baseY);
             }
         }
@@ -1518,8 +1519,11 @@ internal sealed partial class OxTextExtractor
     /// <summary>Rust's <c>chars().count()</c> — Unicode scalar values, not UTF-16 units.</summary>
     private static int RuneCount(string s)
     {
-        int n = 0;
-        foreach (Rune _ in s.EnumerateRunes())
+        // Counted for the growing line at every merge, so the ordinary text without surrogates is not walked.
+        int surrogate = s.AsSpan().IndexOfAnyInRange('\uD800', '\uDFFF');
+        if (surrogate < 0) return s.Length;
+        int n = surrogate;
+        foreach (Rune _ in s.AsSpan(surrogate).EnumerateRunes())
         {
             n++;
         }
@@ -1537,11 +1541,8 @@ internal sealed partial class OxTextExtractor
 
     private static Rune? LastRune(string s)
     {
-        Rune? last = null;
-        foreach (Rune r in s.EnumerateRunes())
-        {
-            last = r;
-        }
+        if (s.Length == 0) return null;
+        Rune.DecodeLastFromUtf16(s, out Rune last, out _);
         return last;
     }
 
@@ -1575,6 +1576,7 @@ internal sealed partial class OxTextExtractor
 
     private static bool TouchesArabic(string t)
     {
+        if (!t.AsSpan().ContainsAnyInRange('\u0600', '\u08FF')) return false;
         foreach (Rune r in t.EnumerateRunes())
         {
             int c = r.Value;

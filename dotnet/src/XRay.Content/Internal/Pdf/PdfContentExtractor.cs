@@ -2,6 +2,8 @@
 // executes text-showing operators (Tj/TJ/'/"), and emits positioned text spans.
 // Approximates pdf_oxide's TextExtractor span output.
 using System.Text;
+using XRay.Content.Internal.PdfOxide;
+using XRay.Content.Internal.PdfOxide.Text;
 
 namespace XRay.Content.Internal.Pdf;
 
@@ -99,6 +101,8 @@ public sealed class PdfContentExtractor
         public int LineCap;
         public int LineJoin;
         public double StrokeAlpha = 1.0, FillAlpha = 1.0;
+        public OxColor StrokeColor = OxColor.Black, FillColor = OxColor.Black;
+        public bool Dashed;
         /// <summary>The box painting is confined to; null while nothing has clipped.</summary>
         public PathRect? Clip;
         public bool ClippedAway;
@@ -316,6 +320,14 @@ public sealed class PdfContentExtractor
             case "W": case "W*":
                 if (_currentOps.Count > 0) _pendingClip = PdfPath.ComputeBbox(_currentOps);
                 break;
+            // Device colours only, as document/paths.rs reads them for paths.
+            case "G": _gs.StrokeColor = DeviceColor(ops, 1); break;
+            case "g": _gs.FillColor = DeviceColor(ops, 1); break;
+            case "RG": _gs.StrokeColor = DeviceColor(ops, 3); break;
+            case "rg": _gs.FillColor = DeviceColor(ops, 3); break;
+            case "K": _gs.StrokeColor = DeviceColor(ops, 4); break;
+            case "k": _gs.FillColor = DeviceColor(ops, 4); break;
+            case "d": _gs.Dashed = ops.Count > 0 && HasOpenDash(_doc.Resolve(ops[0]) as PdfArray); break;
             case "J": _gs.LineCap = (int)Num(ops, 0); break;
             // Path operands are read as f32 upstream, so round them here too: a
             // rectangle's far corner is `x + width` in single precision, and a double
@@ -485,6 +497,29 @@ public sealed class PdfContentExtractor
             _gs.FillAlpha = Math.Clamp(fill, 0.0, 1.0);
     }
 
+    private static OxColor DeviceColor(List<PdfObject> ops, int components)
+    {
+        if (components == 1) return new OxColor((float)Num(ops, 0), (float)Num(ops, 0), (float)Num(ops, 0));
+        if (components == 3) return new OxColor((float)Num(ops, 0), (float)Num(ops, 1), (float)Num(ops, 2));
+        var (r, g, b) = OxTextExtractor.CmykToRgb(
+            (float)Num(ops, 0), (float)Num(ops, 1), (float)Num(ops, 2), (float)Num(ops, 3));
+        return new OxColor(r, g, b);
+    }
+
+    /// <summary>Whether a dash array leaves visible gaps (extractors/paths.rs, <c>visible_dash</c>).</summary>
+    private static bool HasOpenDash(PdfArray? dash)
+    {
+        if (dash is null || dash.Items.Count == 0) return false;
+        bool open = false, odd = dash.Items.Count % 2 == 1;
+        for (int i = 0; i < dash.Items.Count; i++)
+        {
+            double length = dash.Items[i].AsNumber() ?? 0.0;
+            if (!double.IsFinite(length) || length < 0.0) return false;
+            if ((odd || i % 2 == 1) && length > 0.0) open = true;
+        }
+        return open;
+    }
+
     private void FinalizePath(bool stroke, bool fill)
     {
         // Cap the collected set: a chart or map can paint tens of thousands of paths,
@@ -504,6 +539,9 @@ public sealed class PdfContentExtractor
             Filled = fill && _gs.FillAlpha > 0.0,
             LineCap = stroked ? _gs.LineCap : 0,
             StrokeWidth = stroked ? StrokeWidthOf(_gs) : 0.0,
+            StrokeColor = stroked ? _gs.StrokeColor : null,
+            FillColor = fill && _gs.FillAlpha > 0.0 ? _gs.FillColor : null,
+            Dashed = stroked && _gs.Dashed,
         };
 
         bool shows = true;
