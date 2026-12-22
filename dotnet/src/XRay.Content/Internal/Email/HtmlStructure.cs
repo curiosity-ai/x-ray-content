@@ -353,6 +353,28 @@ internal sealed class HtmlWalker
         else HandleOpenTag(tag, attrs);
     }
 
+    private readonly HashSet<string> _missingCloseTags = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Port of Rust `find_close_tag`: where the closing tag of the element just opened starts and
+    /// ends, in any case and with blanks before its bracket. One that is missing is remembered, so a
+    /// run of unclosed openers takes linear time.
+    /// </summary>
+    private (int Start, int End)? FindCloseTag(string tag)
+    {
+        if (_missingCloseTags.Contains(tag)) return null;
+        string open = "</" + tag;
+        for (int i = _pos; (i = _src.IndexOf(open, i, StringComparison.OrdinalIgnoreCase)) >= 0; i += open.Length)
+        {
+            int after = i + open.Length;
+            if (after < _src.Length && _src[after] != '>' && _src[after] != '/' && !char.IsWhiteSpace(_src[after])) continue;
+            int end = _src.IndexOf('>', after);
+            if (end >= 0) return (i, end + 1);
+        }
+        _missingCloseTags.Add(tag);
+        return null;
+    }
+
     private void HandleOpenTag(string tag, string attrs)
     {
         switch (tag)
@@ -538,25 +560,27 @@ internal sealed class HtmlWalker
                     if (name is not null && contentVal is not null) _metaEntries.Add((name, contentVal));
                 }
                 break;
+            case "title":
+                // The title names the document in a browser's tab; it is not in the text. One that
+                // is not closed within the head cannot be told from the body, and is left.
+                if (_inHead && FindCloseTag(tag) is { } close)
+                {
+                    string text = _src.Substring(_pos, Math.Min(close.Start - _pos, 4096));
+                    if (!text.Contains("<body", StringComparison.OrdinalIgnoreCase)
+                        && !text.Contains("</head", StringComparison.OrdinalIgnoreCase)) _pos = close.End;
+                }
+                break;
             case "script": case "style":
+                if (FindCloseTag(tag) is { } raw)
                 {
-                    string closeTag = $"</{tag}>";
-                    int closePos = _src.IndexOf(closeTag, _pos, StringComparison.Ordinal);
-                    if (closePos >= 0)
-                    {
-                        string block = _src.Substring(_pos, closePos - _pos);
-                        _pos = closePos + closeTag.Length;
-                        if (block.Trim().Length > 0) _builder.PushRawBlock(tag, block.Trim());
-                    }
-                    break;
+                    string block = _src.Substring(_pos, raw.Start - _pos).Trim();
+                    _pos = raw.End;
+                    if (block.Length > 0) _builder.PushRawBlock(tag, block);
                 }
+                break;
             case "video": case "audio":
-                {
-                    string closeTag = $"</{tag}>";
-                    int closePos = _src.IndexOf(closeTag, _pos, StringComparison.Ordinal);
-                    if (closePos >= 0) _pos = closePos + closeTag.Length;
-                    break;
-                }
+                if (FindCloseTag(tag) is { } media) _pos = media.End;
+                break;
             case "hr":
                 FlushParagraph();
                 break;
@@ -564,7 +588,7 @@ internal sealed class HtmlWalker
             case "header": case "footer": case "nav": case "details": case "summary":
                 FlushParagraph();
                 break;
-            // "span" | "html" | "body" | "title" | "link" and unknown: pass through.
+            // "span" | "html" | "body" | "link" and unknown: pass through.
             default:
                 break;
         }
@@ -909,7 +933,7 @@ internal sealed class HtmlWalker
         int idx;
         while (true)
         {
-            int candidate = attrs.IndexOf(search, searchFrom, StringComparison.Ordinal);
+            int candidate = attrs.IndexOf(search, searchFrom, StringComparison.OrdinalIgnoreCase);
             if (candidate < 0) return null;
             if (candidate == 0 || !IsAsciiAlphanumeric(attrs[candidate - 1])) { idx = candidate; break; }
             searchFrom = candidate + 1;
