@@ -304,4 +304,20 @@ public class PptExtractorTests
             catch (InvalidDataException) { }
         }
     }
+
+    [Fact]
+    public void ACompoundFileMayHoldGarbageAboveAStreamsSize()
+    {
+        var file = Deck(1, new (uint, byte[])[]
+        {
+            (1, Container(0x03E8, List(0, Persist(2, 256)))),
+            (2, Slide(Shape(Text(OtherText, "Readable")))),
+        });
+        // [MS-CFB] 2.6.1: in a version 3 file the high half of a directory entry's size is not to be relied on.
+        int directory = 512 * (1 + (int)BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(48)));
+        for (int entry = 0; entry < 3; entry++)
+            BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(directory + entry * 128 + 124), 0x00300031);
+
+        Assert.Equal(new[] { "Readable" }, TextOf(Read(file), 1));
+    }
 }
