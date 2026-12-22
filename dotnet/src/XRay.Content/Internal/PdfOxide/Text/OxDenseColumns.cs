@@ -46,6 +46,8 @@ internal static class OxDenseColumns
     private const int MinSplitLines = MinSpansPerSide;
     private const float MaxRedirectDistanceFraction = 0.25f;
     private const int MaxGutterCrossingLines = 1;
+    private const float RecoveryStartStepPts = 2.0f;
+    private const int MaxRecoveryStarts = 4096;
     private const float MaxOutOfBandDisagreementFraction = 0.08f;
     private const float MaxCrossGutterRowPairingFraction = 0.5f;
     private const float MinPanelValueNumericFraction = 0.8f;
@@ -391,13 +393,14 @@ internal static class OxDenseColumns
 
     /// <summary>Move the split inside the gaps that already hold it to where fewest lines cross it.</summary>
     private static float SlideAlongItsGutter(
-        List<OxTextSpan> spans, List<List<int>> bodyLines, float minGutter, float splitX)
+        List<OxTextSpan> spans, List<List<int>> bodyLines, CrossingCounts crossings, float minGutter, float splitX)
     {
-        int crossingNow = LinesCrossing(spans, bodyLines, splitX);
+        int crossingNow = crossings.At(splitX);
         if (crossingNow == 0) return splitX;
 
         float low = float.NegativeInfinity, high = float.PositiveInfinity;
         int holding = 0;
+        Cancel.ThrowIfRequested();
         foreach (var line in bodyLines)
         {
             foreach (var (left, right) in InkGaps(spans, line, minGutter))
@@ -426,10 +429,99 @@ internal static class OxDenseColumns
         for (int i = 1; i < edges.Count; i++)
         {
             float mid = (edges[i - 1] + edges[i]) / 2.0f, width = edges[i] - edges[i - 1];
-            int count = LinesCrossing(spans, bodyLines, mid);
+            int count = crossings.At(mid);
             if (best is not { } b || count < b.Count || (count == b.Count && width > b.Width)) best = (count, width, mid);
         }
         return best is { } found && found.Count < crossingNow ? found.Mid : splitX;
+    }
+
+    /// <summary>How many lines have ink across a given x, answered without walking the lines again.</summary>
+    private sealed class CrossingCounts
+    {
+        private readonly List<float> _starts = new(), _ends = new();
+
+        public CrossingCounts(List<OxTextSpan> spans, List<List<int>> bodyLines)
+        {
+            foreach (var line in bodyLines)
+            {
+                float start = 0f, end = float.NegativeInfinity;
+                foreach (int index in line.OrderBy(index => spans[index].Bbox.Left))
+                {
+                    var span = spans[index];
+                    if (!HasInk(span) || !(span.Bbox.Right > span.Bbox.Left)) continue;
+                    // Two boxes that only touch leave a point no ink crosses.
+                    if (span.Bbox.Left < end) end = MathF.Max(end, span.Bbox.Right);
+                    else
+                    {
+                        Close();
+                        (start, end) = (span.Bbox.Left, span.Bbox.Right);
+                    }
+                }
+                Close();
+
+                void Close()
+                {
+                    if (float.IsNegativeInfinity(end)) return;
+                    _starts.Add(start);
+                    _ends.Add(end);
+                }
+            }
+            _starts.Sort();
+            _ends.Sort();
+        }
+
+        public int At(float x) => Count(_starts, x, false) - Count(_ends, x, true);
+
+        private static int Count(List<float> sorted, float x, bool inclusive)
+        {
+            int low = 0, high = sorted.Count;
+            while (low < high)
+            {
+                int mid = (low + high) / 2;
+                if (sorted[mid] < x || (inclusive && sorted[mid] == x)) low = mid + 1; else high = mid;
+            }
+            return low;
+        }
+    }
+
+    /// <summary>
+    /// On a page that holds slanted text, whose measured width can shift the votes for the split, a split that many
+    /// lines cross sits inside a column. Try the slide from every point within reach and take the stretch the fewest
+    /// lines cross, nearest first, when both its sides read as columns
+    /// (<c>recover_split_crossed_by_many_lines</c>).
+    /// </summary>
+    internal static float RecoverSplitInsideAColumn(
+        List<OxTextSpan> spans, List<List<int>> lines, float pageWidth, float splitX)
+    {
+        if (!spans.Exists(span => span.Sheared)) return splitX;
+        float minGutter = MinGutter(pageWidth);
+        var bodyLines = BodyLines(spans, lines, pageWidth * FurnitureFraction);
+        var crossings = new CrossingCounts(spans, bodyLines);
+        if (crossings.At(splitX) < MinSplitLines) return splitX;
+        float reach = pageWidth * MaxRedirectDistanceFraction, first = splitX - reach;
+        float steps = MathF.Floor((splitX + reach - first) / RecoveryStartStepPts);
+        if (!(steps < MaxRecoveryStarts)) return splitX;
+
+        (int Count, float Distance, float X)? best = null;
+        var notColumns = new HashSet<float>();
+        float previous = float.NegativeInfinity;
+        for (int i = 0; i <= (int)steps; i++)
+        {
+            float start = first + i * RecoveryStartStepPts;
+            // Coordinates too large for the step to move the start.
+            if (start <= previous) return splitX;
+            previous = start;
+
+            float slid = SlideAlongItsGutter(spans, bodyLines, crossings, minGutter, start);
+            float distance = MathF.Abs(slid - splitX);
+            if (slid == start || !(distance <= reach) || notColumns.Contains(slid)) continue;
+            int count = crossings.At(slid);
+            if (count > MaxGutterCrossingLines) continue;
+            if (best is { } b && (count > b.Count || (count == b.Count && distance >= b.Distance))) continue;
+            if (BothSidesAreColumns(spans, bodyLines, slid)) best = (count, distance, slid);
+            else notColumns.Add(slid);
+        }
+        return best?.X ?? splitX;
     }
 
     /// <summary>
@@ -441,7 +533,8 @@ internal static class OxDenseColumns
     {
         float furnitureWidth = pageWidth * FurnitureFraction, minGutter = MinGutter(pageWidth);
         var bodyLines = BodyLines(spans, lines, furnitureWidth);
-        splitX = SlideAlongItsGutter(spans, bodyLines, minGutter, splitX);
+        splitX = SlideAlongItsGutter(spans, bodyLines, new CrossingCounts(spans, bodyLines), minGutter, splitX);
+        splitX = RecoverSplitInsideAColumn(spans, lines, pageWidth, splitX);
 
         bool cutsASpan = spans.Exists(span => span.Bbox.Left < splitX && span.Bbox.Right > splitX);
         bool insideATableGap = bodyLines.Count(line => HasInternalGapAt(spans, line, minGutter, splitX)) >= MinSplitLines;
