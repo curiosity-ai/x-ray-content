@@ -63,6 +63,11 @@ internal sealed record HtmlTable(List<List<string>> Cells, TableGrid Grid, List<
 /// </remarks>
 internal sealed class HtmlStructureCollector
 {
+    /// <summary>What the page says about itself, recorded by the same walk.</summary>
+    internal HtmlMeta.Collector Meta { get; } = new();
+
+    internal XRay.Content.Types.HtmlMetadata Metadata => Meta.Metadata;
+
     internal enum CaptureKind { Heading, Paragraph, ListItem }
 
     /// <summary>The text of a block being read.</summary>

@@ -19,7 +19,7 @@ public class HtmlMarkdownEscapeTests
     [InlineData("<p>&gt; not a quote</p>", "\\> not a quote")]
     [InlineData("<p>--- </p>", "\\---")]
     [InlineData("<p>a - b # c</p>", "a - b # c")]
-    [InlineData("<p>a<br># b</p>", "a  \n\\# b")]
+    [InlineData("<p>a<br># b</p>", "a\\\n\\# b")]
     [InlineData("<h2>C #</h2>", "## C \\#")]
     [InlineData("<h2>C#</h2>", "## C#")]
     public void AMarkerAtTheStartOfABlockIsText(string html, string expected) => Assert.Equal(expected, Md(html));
@@ -55,4 +55,28 @@ public class HtmlMarkdownEscapeTests
         Assert.Equal(400_000, MarkdownEscapes.LinkLabel(many).Length);
         Assert.NotEmpty(HtmlToMarkdown.Convert("<p>" + string.Concat(Enumerable.Repeat("- <b>a</b>", 20_000)) + "</p>"));
     }
+
+    /// <summary>A page's own header is navigation; the header of an article belongs to it.</summary>
+    [Fact]
+    public void ThePageHeaderIsLeftOutAndAnArticlesIsKept()
+    {
+        Assert.Equal("text\n", HtmlToMarkdown.Convert("<body><header>Site</header><p>text</p></body>"));
+        Assert.Equal("Byline\n\ntext\n", HtmlToMarkdown.Convert("<body><article><header><p>Byline</p></header><p>text</p></article></body>"));
+    }
+
+    [Fact]
+    public void AHardBreakIsWrittenSoThatTrimmingKeepsIt()
+        => Assert.Equal("a\\\nb\n", HtmlToMarkdown.Convert("<p>a<br>b</p>"));
+
+    [Fact]
+    public void ABreakInALinkStaysInItsLabel()
+        => Assert.Equal("[a\\\nb](/u)\n", HtmlToMarkdown.Convert("<p><a href=\"/u\"><br>a<br>b</a></p>").Replace("[\\\n", "["));
+
+    [Fact]
+    public void TheLabelOfAnOptionGroupIsNotText()
+        => Assert.Equal("a b\n", HtmlToMarkdown.Convert("<select><optgroup label=\"G\"><option>a</option><option>b</option></optgroup></select>"));
+
+    [Fact]
+    public void AttributeNamesReadInAnyLetterCase()
+        => Assert.Equal("![x](a.gif) [b](/u)\n", HtmlToMarkdown.Convert("<P><IMG SRC=\"a.gif\" ALT=\"x\"> <A HREF=\"/u\">b</A></P>"));
 }

@@ -96,7 +96,7 @@ internal static class HtmlToMarkdown
         var root = HtmlDom.Parse(prepared, out bool flattened);
         if (structure is not null) structure.DepthLimitReached = flattened;
         if (filter is not null) DropFurniture(root, filter);
-        return WithRoomFor(root, () => Convert(prepared, root, structure, plainText, options));
+        return WithRoomFor(root, () => Convert(html, prepared, root, structure, plainText, options));
     }
 
     /// <summary>Empties the <c>header</c> and <c>footer</c> elements the filter excludes (<c>apply_content_filter_to_html_options</c>).</summary>
@@ -115,7 +115,7 @@ internal static class HtmlToMarkdown
         }
     }
 
-    private static string Convert(string prepared, HNode root, HtmlStructureCollector? structure, bool plainText,
+    private static string Convert(string source, string prepared, HNode root, HtmlStructureCollector? structure, bool plainText,
         HtmlConversionOptions? options)
     {
         if (HasCustomElementTags(prepared) || HasInlineBlockMisnest(root))
@@ -125,13 +125,15 @@ internal static class HtmlToMarkdown
         }
 
         var sb = new StringBuilder();
-        string front = ExtractFrontmatter(root);
+        var head = HeadMetadata(root);
+        structure?.Meta.AddDocument(root, head, source);
+        string front = Frontmatter(head);
         sb.Append(front);
         if (front.Length > 0) sb.Append('\n');
 
         var ctx = new Ctx
         {
-            Structure = structure, Options = options ?? new HtmlConversionOptions(), PlainText = plainText, BlockOutput = sb,
+            Structure = structure, Meta = structure?.Meta, Options = options ?? new HtmlConversionOptions(), PlainText = plainText, BlockOutput = sb,
         };
         foreach (var child in root.Children)
             WalkNode(child, sb, ctx);
@@ -142,7 +144,7 @@ internal static class HtmlToMarkdown
         string outp = sb.ToString();
         outp = TrimLineEndWhitespace(outp);
         outp = CollapseExcessBlankLines(outp);
-        return outp;
+        return structure is null ? ExplicitBreaks(outp) : outp;
     }
 
     // ── html5ever repair (converter/main.rs) ────────────────────────────────
@@ -489,8 +491,7 @@ internal static class HtmlToMarkdown
             var rest = html.AsSpan(idx + 2);
             if (next == '!' && rest.StartsWith("--"))
             {
-                int end = html.IndexOf("-->", idx + 4, StringComparison.Ordinal);
-                idx = end < 0 ? n : end + 3;
+                idx = HtmlWalker.CommentEnd(html, idx);
             }
             else if (next == '!' && rest.StartsWith("[CDATA["))
             {
@@ -740,6 +741,8 @@ internal static class HtmlToMarkdown
         public int InlineDepth { get; init; }
         public bool InStrong { get; init; }
         public bool InLink { get; init; }
+        /// <summary>Inside a <c>select</c> or <c>datalist</c>, whose options are the words of one line.</summary>
+        public bool InOptionList { get; init; }
         /// <summary>Inside <c>&lt;pre&gt;</c>, where line breaks are text.</summary>
         public bool InCodeBlock { get; init; }
         /// <summary>The buffer of the code span being read, and the links in it by their place there.</summary>
@@ -758,6 +761,8 @@ internal static class HtmlToMarkdown
         /// <summary>Whether the document has written any text yet: white space before the first is nothing.</summary>
         public TextState State { get; init; } = new();
         public bool MeasureWidthOnly { get; init; }
+        /// <summary>Records the headings, links and images written; absent in a pass that reads a cell again.</summary>
+        public HtmlMeta.Collector? Meta { get; init; }
         // When set, every <table> handled contributes a 2D cell grid to this sink (mirrors the
         // crate's structure collector `push_table_data`): nested tables are emitted before their
         // parent, in the order the two cell-walks (render + collect) encounter them.
@@ -833,7 +838,7 @@ internal static class HtmlToMarkdown
         var scratch = new HtmlStructureCollector();
         var capture = scratch.BeginCapture(HtmlStructureCollector.CaptureKind.Paragraph);
         var buf = new StringBuilder();
-        var cctx = ctx with { InTableCell = true, CaptureCellText = true, Structure = scratch, ImageEmit = null, TableEmit = null };
+        var cctx = ctx with { InTableCell = true, CaptureCellText = true, Structure = scratch, Meta = null, ImageEmit = null, TableEmit = null };
         foreach (var c in cell.Children) WalkNode(c, buf, cctx);
         return scratch.EndCapture(capture).Text;
     }
@@ -847,17 +852,16 @@ internal static class HtmlToMarkdown
         // rendered — and recorded — and exists only to fill the grid returned from the text it
         // builds; leaving them attached records every link, image and nested table in a cell a
         // second time, into the very structure this walk is building.
-        var cctx = ctx with { InTableCell = true, Structure = null, ImageEmit = null, TableEmit = null };
+        var cctx = ctx with { InTableCell = true, Structure = null, Meta = null, ImageEmit = null, TableEmit = null };
         foreach (var c in cell.Children) WalkNode(c, buf, cctx);
         return NormalizeWhitespaceKeepNewlines(buf.ToString()).Trim();
     }
 
     // ── frontmatter (head_metadata.rs + main_helpers::extract_head_metadata) ─
-    private static string ExtractFrontmatter(HNode root)
+    private static SortedDictionary<string, string> HeadMetadata(HNode root)
     {
-        var head = FindHead(root);
-        if (head is null) return "";
-        // The first tag of a key wins, comparing names of any letter case, as in a browser.
+        // The first tag of a key wins, comparing names of any letter case, as in a browser. A `meta` or canonical
+        // `link` counts wherever it stands before the body's first content.
         var metadata = new SortedDictionary<string, string>(StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Record(string key, string value)
@@ -865,32 +869,71 @@ internal static class HtmlToMarkdown
             if (seen.Add(key)) metadata[key] = value;
         }
 
-        foreach (var child in head.Children)
+        void RecordTitle(HNode node)
         {
-            switch (child.Tag)
+            var title = new StringBuilder();
+            foreach (var text in node.Children)
+                if (text.Tag is null && !text.IsComment) title.Append(text.Text);
+            Record("title", HtmlReferences.Text(title.ToString().Trim()));
+        }
+
+        bool seenHead = false;
+        var pending = new Stack<(HNode Node, bool InHead)>();
+        for (int i = root.Children.Count - 1; i >= 0; i--) pending.Push((root.Children[i], false));
+        while (pending.TryPop(out var next))
+        {
+            var (node, inHead) = next;
+            if (node.IsComment) continue;
+            if (node.Tag is not { } tag)
             {
-                case "meta":
-                    if (child.Attr("content") is not { } raw) break;
-                    string content = HtmlWalker.DecodeEntitiesFull(raw);
-                    if (child.Attr("name") is { } name) Record($"meta-{name}", content);
-                    if (child.Attr("property") is { } property) Record($"meta-{property}", content);
+                if (string.IsNullOrWhiteSpace(HtmlReferences.Text(node.Text)) || pending.TryPeek(out var after) && after.Node.Tag == "html") continue;
+                break;
+            }
+            if (tag == "head" && seenHead || seenHead && tag.Contains(':')) continue;
+            if (tag is "html" or "head")
+            {
+                seenHead |= tag == "head";
+                for (int i = node.Children.Count - 1; i >= 0; i--) pending.Push((node.Children[i], inHead || tag == "head"));
+                continue;
+            }
+            if (tag is not ("base" or "basefont" or "bgsound" or "link" or "meta" or "noframes" or "noscript" or "script" or "style" or "template" or "title")) break;
+            switch (tag)
+            {
+                case "meta" when DecodedAttr(node, "content") is { } content:
+                    if (node.Attr("name") is { } name) Record($"meta-{name}", content);
+                    if (node.Attr("property") is { } property) Record($"meta-{property}", content);
                     break;
-                case "title":
-                    var title = new StringBuilder();
-                    foreach (var text in child.Children)
-                        if (text.Tag is null && !text.IsComment) title.Append(text.Text);
-                    Record("title", HtmlWalker.DecodeEntitiesFull(title.ToString().Trim()));
+                case "title" when inHead:
+                    RecordTitle(node);
                     break;
-                case "link":
-                    if (child.Attr("rel")?.Contains("canonical", StringComparison.Ordinal) == true && child.Attr("href") is { } canonical)
-                        Record("canonical", HtmlWalker.DecodeEntitiesFull(canonical));
+                case "link" when node.Attr("rel")?.Contains("canonical", StringComparison.Ordinal) == true && DecodedAttr(node, "href") is { } canonical:
+                    Record("canonical", canonical);
                     break;
-                case "base":
-                    if (child.Attr("href") is { } address) Record("base", HtmlWalker.DecodeEntitiesFull(address));
+                case "base" when DecodedAttr(node, "href") is { } address:
+                    Record("base", address);
                     break;
             }
         }
+        if (!seen.Contains("title") && FirstTitle(root, FindHead(root)) is { } first) RecordTitle(first);
         if (metadata.TryGetValue("title", out string? empty) && empty.Length == 0) metadata.Remove("title");
+        return metadata;
+    }
+
+    /// <summary>The first title outside the head that is not a drawing's or of content nobody sees (<c>first_document_title</c>).</summary>
+    private static HNode? FirstTitle(HNode root, HNode? head)
+    {
+        var pending = new Stack<HNode>([root]);
+        while (pending.TryPop(out var node))
+        {
+            if (node.Tag == "title") return node;
+            if (node == head || node.Tag is "svg" or "math" or "template" or "noscript" or "noembed" or "noframes") continue;
+            for (int i = node.Children.Count - 1; i >= 0; i--) pending.Push(node.Children[i]);
+        }
+        return null;
+    }
+
+    private static string Frontmatter(SortedDictionary<string, string> metadata)
+    {
         if (metadata.Count == 0) return "";
 
         var sb = new StringBuilder("---\n");
@@ -953,9 +996,6 @@ internal static class HtmlToMarkdown
 
     private static HNode? FindHead(HNode node)
     {
-        // Depth-first, document order, first non-empty <head> preferred but we
-        // take the first head that yields metadata (mirrors extract_head_metadata's
-        // "keep searching for a later one" only when empty; simplified: first head).
         if (node.Tag == "head") return node;
         foreach (var c in node.Children)
         {
@@ -1119,6 +1159,7 @@ internal static class HtmlToMarkdown
 
     private static void AppendSemantic(string text, Ctx ctx)
     {
+        ctx.Meta?.AppendText(text, ctx.InCode);
         if (ctx.Structure is not { } structure) return;
         if (ctx.InHeading && !ctx.InCode) structure.AppendHeadingText(text);
         else structure.AppendText(text);
@@ -1304,8 +1345,20 @@ internal static class HtmlToMarkdown
     }
 
     // ── preprocessing drop (preprocessing_helpers::should_drop_for_preprocessing) ─
-    private static bool ShouldDrop(string tag, HNode node) => ShouldDropForPreprocessing(
+    private static bool ShouldDrop(string tag, HNode node) => tag == "header" && IsPageHeader(node) || ShouldDropForPreprocessing(
         tag, node.Attr("role"), node.Attr("aria-label"), node.Attr("class"), node.Attr("id"));
+
+    /// <summary>A <c>header</c> of the body is the page's; one of an article, a section or the main content is content (<c>is_page_header</c>).</summary>
+    internal static bool IsPageHeader(HNode header)
+    {
+        bool inBody = false;
+        for (var at = header.Parent; at is not null; at = at.Parent)
+        {
+            if (at.Tag is "article" or "section" or "main") return false;
+            inBody |= at.Tag == "body";
+        }
+        return inBody;
+    }
 
     private static readonly string[] NavKeywords =
     {
@@ -1514,7 +1567,9 @@ internal static class HtmlToMarkdown
     {
         bool blankLine = text.EndsWith("\n\n", StringComparison.Ordinal);
         var final = new StringBuilder(text.Length + 2);
-        if (char.IsWhiteSpace(text[0]) && text[0] != '\f' && !fresh && SpaceIsOwed(output)) final.Append(' ');
+        if (EndsWith(output, "  \n") && UnicodeIndent(text) is { Length: > 0 } indent) final.Append(indent);
+        else if (char.IsWhiteSpace(text[0]) && text[0] != '\f' && !fresh && (SpaceIsOwed(output) || KeepsUnicodeSpace(node, text, output)))
+            final.Append(' ');
         final.Append(DropLineIndents(NormalizeWhitespaceKeepNewlines(text.Trim())));
 
         if (blankLine) final.Append("\n\n");
@@ -1535,6 +1590,36 @@ internal static class HtmlToMarkdown
         return final.ToString();
     }
 
+    /// <summary>The white space a line starts with, when some of it does not collapse (<c>unicode_line_indent</c>).</summary>
+    private static string UnicodeIndent(string text)
+    {
+        int end = 0;
+        bool kept = false;
+        while (end < text.Length && char.IsWhiteSpace(text[end]) && text[end] != '\f') kept |= IsUnicodeSpace(text[end++]);
+        if (!kept) return "";
+        var indent = new StringBuilder(end);
+        foreach (char c in text.AsSpan(0, end))
+        {
+            if (!IsCollapsible(c)) indent.Append(c);
+            else if (indent.Length > 0 && indent[^1] != ' ') indent.Append(' ');
+        }
+        return indent.ToString();
+    }
+
+    /// <summary>Whether a no-break space after an empty element, or a span that ends in a space, stays beside the space written.</summary>
+    private static bool KeepsUnicodeSpace(HNode node, string text, StringBuilder output)
+    {
+        if (output.Length == 0 || output[^1] != ' ' || UnicodeIndent(text).Length == 0 || node.Parent is not { } parent) return false;
+        int i = node.Index - 1;
+        while (i >= 0 && parent.Children[i].IsComment) i--;
+        if (i < 0 || parent.Children[i] is not { Tag: { } tag } before || tag == "br") return false;
+        HNode? last = null;
+        foreach (var at in Descendants(before))
+            if (at.Tag is null && !at.IsComment && at.Text.AsSpan().Trim().Length > 0) last = at;
+        if (last is null) return tag is "span" or "option" or "optgroup";
+        return tag == "span" && char.IsWhiteSpace(HtmlReferences.Text(last.Text)[^1]);
+    }
+
     // ── heading (block/heading.rs) ────────────────────────────────────────────
     private static void HandleHeading(string tag, HNode node, StringBuilder output, Ctx ctx)
     {
@@ -1553,15 +1638,17 @@ internal static class HtmlToMarkdown
 
         var text = new StringBuilder();
         var hctx = ctx with { InHeading = true, ConvertAsInline = true };
+        ctx.Meta?.BeginHeading();
         foreach (var c in node.Children) WalkNode(c, text, hctx);
 
         string trimmed = text.ToString().Trim();
+        ctx.Meta?.EndHeading(node, level, trimmed.Length > 0);
         if (trimmed.Length == 0) return;
         string normalized = NormalizeHeadingText(trimmed);
         PushHeading(output, ctx, level, normalized);
     }
 
-    private static string NormalizeHeadingText(string text)
+    internal static string NormalizeHeadingText(string text)
     {
         if (!text.Contains('\n') && !text.Contains('\r')) return text;
         var sb = new StringBuilder(text.Length);
@@ -2028,6 +2115,7 @@ internal static class HtmlToMarkdown
                 AppendMarkdownLink(link, EscapeLinkLabel(span.ToString()), href, title);
                 links.Add((output.Length, output.Length + raw.Length, link.ToString()));
             }
+            ctx.Meta?.AddLink(node, href, raw.Trim(), title);
             output.Append(raw);
             return;
         }
@@ -2107,6 +2195,7 @@ internal static class HtmlToMarkdown
             label = href;
 
         if (label == "^" && href.StartsWith('#')) label = "↑";
+        ctx.Meta?.AddLink(node, href, label, title);
 
         // White space at the ends of a label separates the words around the link, also when the label is nothing
         // else (`link_label_edges`, `write_link_with_edges`).
@@ -2259,8 +2348,20 @@ internal static class HtmlToMarkdown
 
     internal static string NormalizeLinkLabel(string label)
     {
-        string collapsed = label.Replace('\n', ' ').Replace('\r', ' ');
-        return NormalizeWhitespaceKeepNewlines(collapsed).Trim();
+        if (label.AsSpan().Trim().Length == 0) return "";
+        // Hard breaks stay; every other white space run is one space (`normalize_link_label`).
+        const string Break = "  \n";
+        string[] lines = label.Split(Break);
+        for (int i = 0; i < lines.Length; i++)
+            lines[i] = NormalizeWhitespaceKeepNewlines(lines[i].Replace('\n', ' ').Replace('\r', ' '));
+        lines[0] = lines[0].TrimStart();
+        lines[^1] = lines[^1].TrimEnd();
+        int first = 0, last = lines.Length - 1;
+        while (first < last && lines[first].Length == 0) first++;
+        while (first < last && lines[last].Length == 0) last--;
+        string text = string.Join(Break, lines, first, last - first + 1);
+        // Two breaks in a row would read as a blank line, which ends the paragraph and the link with it.
+        return (first > 0 ? Break : "") + text.Replace(Break + Break, Break + "\\\n") + (last < lines.Length - 1 ? Break : "");
     }
 
     private static string EscapeLinkLabel(string text) => MarkdownEscapes.LinkLabel(text);
@@ -2457,41 +2558,29 @@ internal static class HtmlToMarkdown
     {
         switch (tag)
         {
-            // Collected, trimmed and set off by blank lines; an empty one disappears.
             case "form":
             case "fieldset":
-            {
-                if (ctx.ConvertAsInline) { WalkChildren(node, output, ctx); return; }
-                var content = new StringBuilder();
-                foreach (var c in node.Children) WalkNode(c, content, ctx);
-                string trimmed = content.ToString().Trim();
-                if (trimmed.Length == 0) return;
-                if (output.Length > 0 && !EndsWith(output, "\n\n")) output.Append("\n\n");
-                output.Append(trimmed).Append("\n\n");
+                HandleDiv(node, output, ctx);
                 return;
-            }
 
             // A fieldset's caption reads as bold text.
             case "legend":
             {
-                var content = new StringBuilder();
-                var legendCtx = ctx.ConvertAsInline ? ctx : ctx with { InStrong = true };
-                foreach (var c in node.Children) WalkNode(c, content, legendCtx);
-                string trimmed = content.ToString().Trim();
+                string trimmed = Rendered(ctx.ConvertAsInline ? ctx : ctx with { InStrong = true }).Trim();
                 if (trimmed.Length == 0) return;
                 if (ctx.ConvertAsInline) output.Append(trimmed);
-                else output.Append("**").Append(trimmed).Append("**").Append("\n\n");
+                else PushBlock(output, ctx, $"**{trimmed}**");
                 return;
             }
 
             case "label":
             {
-                var content = new StringBuilder();
-                foreach (var c in node.Children) WalkNode(c, content, ctx);
-                string trimmed = content.ToString().Trim();
+                if (ctx.InCodeBlock) { WalkChildren(node, output, ctx); return; }
+                string rendered = Rendered(ctx);
+                string trimmed = rendered.Trim();
                 if (trimmed.Length == 0) return;
                 output.Append(trimmed);
-                if (!ctx.ConvertAsInline) output.Append("\n\n");
+                if (rendered[^1] is ' ' or '\t') output.Append(' ');
                 return;
             }
 
@@ -2499,37 +2588,92 @@ internal static class HtmlToMarkdown
             case "input":
                 return;
 
-            // A group's label reads as bold text, then its options follow.
-            case "optgroup":
+            // Options are the words of one line (`form/option.rs::write_option`).
+            case "option" when ctx.InOptionList:
             {
-                string label = node.Attr("label") ?? "";
-                if (label.Length > 0) output.Append("**").Append(label).Append("**").Append('\n');
+                string word = Rendered(ctx).Trim();
+                if (word.Length == 0) return;
+                if (output.Length > 0 && !char.IsWhiteSpace(output[^1])) output.Append(' ');
+                output.Append(word);
+                return;
+            }
+
+            case "option": case "select": case "datalist":
+            {
+                string list = Rendered(ctx with { InOptionList = true });
+                string words = ctx.InCode ? list : list.Trim();
+                if (words.Length > 0) WriteControl(words);
+                return;
+            }
+
+            case "optgroup":
                 WalkChildren(node, output, ctx);
                 return;
-            }
 
-            case "option":
-            {
-                bool selected = node.Attr("selected") is not null;
-                var text = new StringBuilder();
-                foreach (var c in node.Children) WalkNode(c, text, ctx);
-                string trimmed = text.ToString().Trim();
-                if (trimmed.Length == 0) return;
-                if (selected && !ctx.ConvertAsInline) output.Append("* ");
-                output.Append(trimmed);
-                if (!ctx.ConvertAsInline) output.Append('\n');
-                return;
-            }
-
-            // The rest render in place and only differ in the separator they leave behind.
+            // The rest render in place, a space from the words beside them.
             default:
             {
-                int startLen = output.Length;
+                int start = output.Length;
+                bool separate = NeedsSpaceBefore(output);
                 WalkChildren(node, output, ctx);
-                if (ctx.ConvertAsInline || output.Length == startLen) return;
-                output.Append(tag is "select" or "datalist" ? "\n" : "\n\n");
+                if (ctx.InCode || output.Length == start) return;
+                if (separate && !char.IsWhiteSpace(output[start])) output.Insert(start, ' ');
+                if (tag == "button" || ctx.ConvertAsInline || !IsBlockElement(node.Parent?.Tag)) SeparateFromNextWord();
+                else output.Append("\n\n");
                 return;
             }
+        }
+
+        string Rendered(Ctx inner)
+        {
+            var content = new StringBuilder();
+            foreach (var c in node.Children) WalkNode(c, content, inner);
+            return content.ToString();
+        }
+
+        void WriteControl(string words)
+        {
+            if (NeedsSpaceBefore(output) && !char.IsWhiteSpace(words[0])) output.Append(' ');
+            output.Append(words);
+            SeparateFromNextWord();
+        }
+
+        void SeparateFromNextWord()
+        {
+            if (NeedsSpaceBefore(output) && WordFollows(node)) output.Append(' ');
+        }
+
+        static bool NeedsSpaceBefore(StringBuilder text) => text.Length > 0 && !char.IsWhiteSpace(text[^1]) && text[^1] is not ('(' or '[' or '{');
+    }
+
+    /// <summary>Whether a word comes next on the line, looking at a few nodes (<c>form/spacing.rs::word_follows</c>).</summary>
+    private static bool WordFollows(HNode node)
+    {
+        int budget = 64;
+        for (var at = node; at.Parent is { } parent; at = parent)
+        {
+            for (int i = at.Index + 1; i < parent.Children.Count; i++)
+                if (Leading(parent.Children[i]) is { } word) return word;
+            if (IsBlockElement(parent.Tag) || parent.Tag is "body" or "html") return false;
+        }
+        return false;
+
+        bool? Leading(HNode next)
+        {
+            if (budget-- <= 0) return false;
+            if (next.IsComment) return null;
+            switch (next.Tag)
+            {
+                case null:
+                    return next.Text.Length == 0 ? null
+                        : !char.IsWhiteSpace(next.Text[0]) && next.Text[0] is not ('.' or ',' or ';' or ':' or '!' or '?' or ')' or ']' or '}');
+                case "input" or "script" or "style" or "template" or "noscript": return null;
+                case "br": return false;
+                case "img": return true;
+            }
+            foreach (var child in next.Children)
+                if (Leading(child) is { } word) return word;
+            return null;
         }
     }
 
@@ -2559,6 +2703,7 @@ internal static class HtmlToMarkdown
     {
         if (ctx.Options.InlineDataMedia == InlineDataMedia.DropElement) return;
         string text = GraphicText(node);
+        ctx.Meta?.AppendText(text, ctx.InCode);
         if (ctx.InCode) { output.Append(text); return; }
         if (ctx.ConvertAsInline || ctx.Options.InlineDataMedia == InlineDataMedia.AltTextOnly) { output.Append(MarkdownEscapes.Text(text)); return; }
 
@@ -2725,6 +2870,8 @@ internal static class HtmlToMarkdown
         string? title = TitleOf(node);
 
         var inlineData = InlineDataTreatment(ctx, source);
+        ctx.Meta?.AddImage(node, src, alt, title);
+        if (inlineData != InlineDataMedia.DropElement) ctx.Meta?.AppendText(alt, ctx.InCode);
         if (inlineData != InlineDataMedia.Keep)
         {
             if (inlineData == InlineDataMedia.AltTextOnly) output.Append(alt);
@@ -2800,6 +2947,7 @@ internal static class HtmlToMarkdown
     /// <summary>The break in the text of the enclosing block (<c>line_break.rs::record_structure_break</c>).</summary>
     private static void RecordBreak(Ctx ctx)
     {
+        ctx.Meta?.AppendBreak(ctx.InCode);
         if (ctx.Structure is not { } structure || ctx.InCodeBlock || ctx.InLayoutCell || ctx.InTableCell && !ctx.CaptureCellText) return;
         if (ctx.InHeading && !ctx.InCode) structure.AppendHeadingBreak();
         else structure.AppendText(ctx.InHeading ? " " : "\n");
@@ -3623,6 +3771,7 @@ internal static class HtmlToMarkdown
         var prepassCtx = ctx with
         {
             MeasureWidthOnly = true,
+            Meta = null,
             Structure = null,
             ImageEmit = null,
             TableEmit = null,
@@ -4227,6 +4376,18 @@ internal static class HtmlToMarkdown
         return true;
     }
 
+    /// <summary>Writes each hard break as a backslash, the form that survives trimming (<c>NewlineStyle::Backslash</c>).</summary>
+    private static string ExplicitBreaks(string text)
+    {
+        if (!text.Contains("  \n", StringComparison.Ordinal)) return text;
+        var lines = text.Split('\n');
+        (char, int)? fence = null;
+        for (int i = 0; i < lines.Length; i++)
+            if (!AdvanceFence(ref fence, lines[i]) && lines[i].EndsWith("  ", StringComparison.Ordinal) && lines[i].AsSpan().Trim().Length > 0)
+                lines[i] = lines[i][..^2] + (i + 1 < lines.Length && lines[i + 1].AsSpan().Trim().Length > 0 ? "\\" : "");
+        return string.Join('\n', lines);
+    }
+
     private static int FrontMatterEnd(string raw)
     {
         int lineEnd = raw.IndexOf('\n');
@@ -4341,27 +4502,15 @@ internal sealed class HNode
     /// </summary>
     public bool CanonicalAttrs;
 
-    /// <summary>
-    /// Look up an attribute by exact name.
-    /// </summary>
-    /// <remarks>
-    /// Case-sensitive on the ordinary path, because the converter this ports is: the lenient
-    /// parser feeding it keeps attribute names as written and every lookup is an exact match,
-    /// so <c>&lt;A HREF=…&gt;</c> reaches the link handler with no href at all and degrades to
-    /// its label. A repaired document is the exception — html5ever's serializer writes every
-    /// name back lowercase, so there the match ignores case to stand in for that rewrite.
-    /// </remarks>
+    /// <summary>An attribute's value, whatever the letter case its name was written in; the first of a name counts.</summary>
     public string? Attr(string name)
     {
         if (Tag is null) return null;
-        _attrCache ??= new Dictionary<string, string?>(
-            CanonicalAttrs ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        _attrCache ??= new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         if (_attrCache.TryGetValue(name, out var cached)) return cached;
         // Attribute values are otherwise left as written: the lenient parser hands the handlers
         // the source bytes, and the markdown writer escapes what it emits.
-        string? v = CanonicalAttrs
-            ? HtmlWalker.ExtractAttr(AttrString, name)
-            : HtmlWalker.ExtractAttrExact(AttrString, name);
+        string? v = HtmlWalker.ExtractAttr(AttrString, name);
         if (v is not null && CanonicalAttrs) v = HtmlToMarkdown.CanonicalizeAttrValue(v);
         _attrCache[name] = v;
         return v;
