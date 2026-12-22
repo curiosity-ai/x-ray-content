@@ -101,10 +101,11 @@ public sealed class PdfExtractor : IExtractor
         // from shadowing a fuller one. Both are what upstream's own `prepare_emitted_tables`
         // does to the combined list, one pass later.
         var ruled = new List<RuledTable>();
-        try { ruled.AddRange(ExtractRuledTables(pageWords, pagePaths, TableDetectionConfig.Strict())); }
+        try { ruled.AddRange(ExtractRuledTables(pdf, pageWords, pagePaths, TableDetectionConfig.Strict())); }
         catch (Exception) when (Cancel.NotCancelling) { }
-        try { FoldTier(ruled, ExtractRuledTables(pageWords, pagePaths, TableDetectionConfig.Bordered()), r => r.Table); }
+        try { FoldTier(ruled, ExtractRuledTables(pdf, pageWords, pagePaths, TableDetectionConfig.Bordered()), r => r.Table); }
         catch (Exception) when (Cancel.NotCancelling) { }
+        AddWideTables(ruled, pdf, pageWords, pagePaths);
 
         // A table longer than a page arrives as a fragment per page, because every tier here
         // reads one page at a time. Joining them needs the ruling-line geometry, so it happens
@@ -115,11 +116,12 @@ public sealed class PdfExtractor : IExtractor
         // ruled tiers found, and letting it stand for one would silence the heuristic tier on
         // a page whose only ruled reading was a band too small to keep.
         var ruledPages = new HashSet<uint>(
-            ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
+            ruled.Where(r => !r.IsContinuationCandidate && !r.LeavesPageOpen).Select(r => r.Table.PageNumber));
         var (tables, continuations) = PdfTableContinuation.Join(ruled, t => PdfTableScripts.Annotate(t, tableMarks));
         // A table the structure tree declares stands wherever no ruled one lies: the rules also show merged cells,
         // which the tags are not read for.
         int ruledCount = tables.Count;
+        var standing = ruled.FindAll(r => r.LeavesPageOpen).ConvertAll(r => r.Table);
         foreach (var tagged in pdf.TaggedTables)
             if (!tables.Take(ruledCount).Concat(continuations).Any(t => t.PageNumber == tagged.PageNumber && !Disjoint(t, tagged)))
                 tables.Add(tagged);
@@ -129,12 +131,14 @@ public sealed class PdfExtractor : IExtractor
         // `allows_heuristic_table`): a figure's axis labels otherwise replace the grid its rules draw.
         try
         {
-            var taggedTables = tables.Skip(ruledCount).ToList();
+            standing.AddRange(tables.Skip(ruledCount));
             foreach (var found in PdfTableReconstruct.ExtractHeuristicTables(
                 pageSegments, allowSingleColumn: false, skipPages: ruledPages, pagePaths))
-                if (taggedTables.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
+                if (standing.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
         }
         catch (Exception) when (Cancel.NotCancelling) { }
+        tables.RemoveAll(t => t.PageNumber > 0 && pdf.GetPageMediaBox((int)t.PageNumber - 1) is var box
+            && PdfTableNormalize.IsPageLetterhead(t, box.ury - box.lly));
         foreach (var table in tables) PdfTableNormalize.RepairConsistentlyMergedNumericColumn(table);
 
         // Upstream reduces this combined list before emitting it (`prepare_emitted_tables`):
@@ -182,7 +186,9 @@ public sealed class PdfExtractor : IExtractor
             catch (Exception) when (Cancel.NotCancelling) { structured = null; }
         }
 
-        if (structured is not null && structured.Elements.Count > 0)
+        // The page text has none of them left, and a leader of unmapped dots would weld its entry to the page number.
+        if (structured is not null) lostGlyphs += PdfLostGlyphs.Strip(structured);
+        if (structured is not null && structured.Elements.Count > 0 && PdfStructureFidelity.KeepsText(structured, nativeText))
         {
             doc = structured;
         }
@@ -213,6 +219,11 @@ public sealed class PdfExtractor : IExtractor
 
         doc.MimeType = mimeType;
 
+        // Text whose font maps nothing is a guess: such a page is one to read as an image, as a scan is.
+        var unmappedPages = PdfPageFacts.UnmappedPages(pdf);
+        var scannedPages = scanDetection.ScannedPageNumbers(PdfScanDetect.DefaultScannedMinConfidence);
+        if (unmappedPages.Count > 0) scannedPages = [.. new SortedSet<uint>([.. scannedPages, .. unmappedPages])];
+
         doc.Metadata = new Metadata
         {
             Title = meta.Title,
@@ -236,7 +247,8 @@ public sealed class PdfExtractor : IExtractor
                     Height = meta.Height,
                     PageCount = meta.PageCount,
                     ScannedConfidence = (float)scanDetection.Confidence,
-                    ScannedPages = scanDetection.ScannedPageNumbers(PdfScanDetect.DefaultScannedMinConfidence),
+                    ScannedPages = scannedPages,
+                    FabricatedTextPages = unmappedPages,
                     RequiresPassword = meta.Encryption?.RequiresPassword,
                     AuthenticatedAs = meta.Encryption is { Supported: true } ea && ea.Authenticated != PdfAuthentication.None
                         ? ea.Authenticated.ToString().ToLowerInvariant() : null,
@@ -251,6 +263,7 @@ public sealed class PdfExtractor : IExtractor
         };
         doc.Metadata.Additional["extraction_method"] =
             System.Text.Json.JsonSerializer.SerializeToElement("native");
+        doc.Metadata.Additional["pdf_page_coordinate_frames"] = PdfPageFacts.CoordinateFrames(pdf);
 
         if (meta.CatalogVersion is not null)
             doc.Metadata.Additional["pdf_catalog_version"] =
@@ -293,7 +306,12 @@ public sealed class PdfExtractor : IExtractor
         bool documentIsStructured = structured is not null && ReferenceEquals(doc, structured);
         InjectUnrepresentedTableElements(
             doc, documentIsStructured || !config.OutputFormat.Equals(OutputFormat.Plain));
-        foreach (var table in doc.Tables) PdfTableScripts.Annotate(table, tableMarks);
+        foreach (var table in doc.Tables)
+        {
+            PdfTableScripts.Annotate(table, tableMarks);
+            table.SourceRuns = null;
+            table.SourceReread = null;
+        }
 
         lostGlyphs += PdfLostGlyphs.Strip(doc);
         if (lostGlyphs > 0)
@@ -565,21 +583,48 @@ public sealed class PdfExtractor : IExtractor
     // assembled page text (returned, joined by blank lines) and the font-metric
     /// <summary>Run one ruling-line tier over every page, keeping its grid geometry.</summary>
     private static List<RuledTable> ExtractRuledTables(
-        List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths, TableDetectionConfig config)
+        PdfDocument pdf, List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths, TableDetectionConfig config)
     {
         var tables = new List<RuledTable>();
         for (int i = 0; i < pageWords.Count && i < pagePaths.Count; i++)
         {
             Cancel.ThrowIfRequested();
+            int page = i;
+            List<Internal.PdfOxide.OxTextChar>? glyphs = null;
             uint pageNumber = (uint)(i + 1);
             try
             {
                 tables.AddRange(
-                    PdfSpatialTables.DetectPageRuledTables(pageWords[i], pagePaths[i], pageNumber, config));
+                    PdfSpatialTables.DetectPageRuledTables(
+                        pageWords[i], pagePaths[i], pageNumber, config, pdf.DecimalRoles.GetValueOrDefault(i),
+                        grid => PdfBodyPaint.ReplaceCollapsed(pdf, page, config, grid),
+                        () => glyphs ??= Internal.PdfOxide.Text.OxPageExtractor.ReadGlyphs(pdf, page)));
             }
             catch (Exception) when (Cancel.NotCancelling) { }
         }
         return tables;
+    }
+
+    /// <summary>Reads the table of sixteen to eighteen columns of each page the ruled tiers found nothing on.</summary>
+    private static void AddWideTables(
+        List<RuledTable> ruled, PdfDocument pdf, List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths)
+    {
+        HashSet<uint>? found = null;
+        for (int i = 0; i < pageWords.Count && i < pagePaths.Count; i++)
+        {
+            if (!PdfRuledTables.MayHoldWideTable(pageWords[i], pagePaths[i])) continue;
+            Cancel.ThrowIfRequested();
+            found ??= new HashSet<uint>(ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
+            uint pageNumber = (uint)(i + 1);
+            if (found.Contains(pageNumber)) continue;
+            int page = i;
+            try
+            {
+                if (PdfSpatialTables.DetectWideTable(pageWords[i], pagePaths[i], pageNumber, () => PdfPlainPage.Bounds(pdf, page)) is { } wide)
+                    ruled.Add(wide);
+            }
+            catch (Exception) when (Cancel.NotCancelling) { }
+        }
     }
 
     /// <summary>
@@ -795,6 +840,7 @@ public sealed class PdfExtractor : IExtractor
                     List<PdfPageText.LineSeg> lines;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null, preservedSpans = null;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? wordSpans = null;
+                    bool inTreeOrder = false;
                     float structurePageWidth = 0f, structurePageHeight = 0f;
                     if (options.UsePortedPdfSpans)
                     {
@@ -819,6 +865,7 @@ public sealed class PdfExtractor : IExtractor
                         // see PdfOxideSegments — so it keeps the spans whole rather than the
                         // assembler's lines.
                         structureSpans = oxResult.HierarchySpans;
+                        inTreeOrder = oxResult.InTreeOrder;
                         preservedSpans = oxResult.PreservedScriptSpans;
                         structurePageWidth = oxPage.PageWidth;
                         structurePageHeight = oxPage.PageHeight;
@@ -832,7 +879,7 @@ public sealed class PdfExtractor : IExtractor
                     // those yet.
                     segs = structureSpans is not null
                         ? PdfOxideSegments.FromPage(
-                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i))
+                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i), ordered: inTreeOrder)
                         : PdfStructure.SegmentsFromLines(lines);
                     // Paragraphs mark raised and lowered text; tables read it folded into its line.
                     if (preservedSpans is not null)
@@ -840,7 +887,7 @@ public sealed class PdfExtractor : IExtractor
                         marks = PdfTableScripts.Of(preservedSpans);
                         marked = PdfOxideSegments.FromPage(
                             preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
-                            preserveScripts: true, headingRoles?.GetValueOrDefault(i));
+                            preserveScripts: true, headingRoles?.GetValueOrDefault(i), inTreeOrder);
                     }
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word

@@ -21,6 +21,8 @@ internal sealed class RuledCell
     public int Rowspan = 1;
     public OxRect? Bbox;
     public bool IsHeader;
+    /// <summary>Whether the cell's one word stands out of the top of its paint.</summary>
+    public bool OverhangsPaint;
 
     public RuledCell() { }
     public RuledCell(string text, bool isHeader) { Text = text; IsHeader = isHeader; }
@@ -29,7 +31,7 @@ internal sealed class RuledCell
 
     public RuledCell Clone() => new(Text, IsHeader)
     {
-        Spans = new List<TableSpan>(Spans), Colspan = Colspan, Rowspan = Rowspan, Bbox = Bbox,
+        Spans = new List<TableSpan>(Spans), Colspan = Colspan, Rowspan = Rowspan, Bbox = Bbox, OverhangsPaint = OverhangsPaint,
     };
 }
 
@@ -72,6 +74,18 @@ internal sealed class RuledGrid
     /// <see cref="PdfTableContinuation"/>) and dropped if nothing claims it.
     /// </summary>
     public bool BelowThreshold;
+
+    /// <summary>
+    /// The page's one grid was read as a table only by the double rule painted under it
+    /// (`RecoveredIntersection::double_rule`).
+    /// </summary>
+    public bool FromDoubleRule;
+
+    /// <summary>Whether the rows were read from paint or rules that hold every word on them (`certifies_recovered_rows`).</summary>
+    public bool IsRecovered;
+
+    /// <summary>The words whose text was shared out among cells, each with the texts it became.</summary>
+    public List<(TableSpan Word, List<string> Parts)>? Moved;
 
     public IEnumerable<RuledCell> AllCells => Rows.SelectMany(r => r.Cells);
 }

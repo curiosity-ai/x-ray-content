@@ -189,4 +189,129 @@ public class PdfTableStitchTests
         // The recovered band's bottom edge becomes the chain's new floor.
         Assert.Equal(140.0, table.BoundingBox!.Y0);
     }
+
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(90f)]
+    [InlineData(180f)]
+    [InlineData(-90f)]
+    [InlineData(45f)]
+    public void FragmentsOfATurnedTableAreJoinedInTheOrderTheyRead(float degrees)
+    {
+        var tables = new List<Table>();
+        var segments = new List<SegmentData>();
+        foreach (var (bottom, top, rows) in new[]
+                 {
+                     (90.0, 110.0, new[] { new[] { "H1", "H2" }, ["H3", "H4"] }),
+                     (70.0, 89.0, new[] { new[] { "a", "b" }, ["c", "d"] }),
+                 })
+        {
+            var table = Fragment(1, 100, bottom, 300, top, rows);
+            table.BoundingBox = PdfStructure.TurnBox(table.BoundingBox!, degrees);
+            tables.Add(table);
+            float radians = degrees * System.MathF.PI / 180f, sin = System.MathF.Sin(radians), cos = System.MathF.Cos(radians);
+            float advance = 110f, cross = (float)bottom + 5f;
+            segments.Add(new SegmentData
+            {
+                Text = "row", X = advance * cos - cross * sin, Y = advance * sin + cross * cos, BaselineY = advance * sin + cross * cos,
+                Width = 100, Height = 10, FontSize = 10, RotationDegrees = degrees,
+            });
+        }
+
+        if (degrees == 45f)
+        {
+            // Not a quarter turn: the box would grow with every turn, so it is left alone.
+            Assert.Same(tables[0], Assert.Single(PdfTableStitch.StitchFragmentedTables([tables[0]], [segments])));
+            return;
+        }
+        var stitched = Assert.Single(PdfTableStitch.StitchFragmentedTables(tables, [segments]));
+        Assert.Equal([["H1 H3", "H2 H4"], ["a c", "b d"]], stitched.Cells);
+        var expected = PdfStructure.TurnBox(new BoundingBox { X0 = 100, Y0 = 70, X1 = 300, Y1 = 110 }, degrees);
+        Assert.Equal(expected.X0, stitched.BoundingBox!.X0, 0.01);
+        Assert.Equal(expected.Y0, stitched.BoundingBox.Y0, 0.01);
+        Assert.Equal(expected.X1, stitched.BoundingBox.X1, 0.01);
+        Assert.Equal(expected.Y1, stitched.BoundingBox.Y1, 0.01);
+    }
+
+    [Theory]
+    [InlineData(200, 2)]
+    [InlineData(198, 1)]
+    public void RuledTablesThatShareABorderStayApart(double top, int count)
+    {
+        Table upper = Fragment(1, 100, 200, 300, 240, ["A", "B"]), lower = Fragment(1, 100, 160, 300, top, ["1", "2"]);
+        upper.IsRuled = lower.IsRuled = true;
+        Assert.Equal(count, PdfTableStitch.StitchFragmentedTables([upper, lower], NoSegments).Count);
+    }
+
+    // ── A letterhead is no table (`pdf/table_normalize.rs`) ──────────────────
+
+    [Theory]
+    [InlineData("NORTHLAND|NATIONAL INSURANCE COMPANY;Select -- Plan A,B, C, & D|;|State Experience", 700, false, true)]
+    [InlineData("NORTHLAND|NATIONAL INSURANCE COMPANY;Plan A1|;|State Experience", 700, false, true)]
+    [InlineData("NORTHLAND|NATIONAL INSURANCE COMPANY;Plan A1|;|State Experience", 700, true, false)]
+    [InlineData("Plan A|120.00;Detail|;|Note", 700, false, false)]
+    [InlineData("Name|Amount;Alpha|;|Beta;Gamma|Delta", 700, false, false)]
+    [InlineData("Policy Holder|Benefit;Jane Doe|;|Covered", 380, false, false)]
+    public void ATwoColumnLetterheadIsNoTable(string cells, double top, bool ruled, bool letterhead)
+    {
+        var table = Fragment(1, 0, top - 60, 500, top, System.Linq.Enumerable.ToArray(
+            System.Linq.Enumerable.Select(cells.Split(';'), row => row.Split('|'))));
+        table.IsRuled = ruled;
+        Assert.Equal(letterhead, PdfTableNormalize.IsPageLetterhead(table, 792));
+    }
+
+    // ── A complete table keeps its rows ──────────────────────────────────────
+
+    private static SegmentData Printed(string text, float y) => new()
+    {
+        Text = text, X = 10, Y = y, BaselineY = y, Width = 80, Height = 10, FontSize = 10,
+    };
+
+    private static List<Table> WithCompleteTable(bool complete, double bottom, double top, params SegmentData[] segments)
+    {
+        var last = Fragment(1, 0, bottom, 100, top, ["g", "h"], ["i", "j"]);
+        last.IsComplete = complete;
+        return PdfTableStitch.StitchFragmentedTables(
+        [
+            Fragment(1, 0, 90, 100, 110, ["H1", "H2"], ["a", "b"]), Fragment(1, 0, 70, 100, 90, ["c", "d"], ["e", "f"]), last,
+        ], [[.. segments]]);
+    }
+
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 1)]
+    public void CompleteTablesAreNotJoined(bool complete, int count)
+    {
+        Table upper = Fragment(1, 0, 90, 100, 110, ["H1", "H2"], ["H3", "H4"]), lower = Fragment(1, 0, 70, 100, 90, ["a", "b"], ["c", "d"]);
+        upper.IsComplete = lower.IsComplete = complete;
+        var stitched = PdfTableStitch.StitchFragmentedTables([upper, lower], NoSegments);
+        Assert.Equal(count, stitched.Count);
+        if (complete) Assert.Equal([upper.Cells, lower.Cells], System.Linq.Enumerable.Select(stitched, t => t.Cells));
+    }
+
+    [Fact]
+    public void TheRowsOfACompleteTableAreNotTakenByTheOneAbove()
+    {
+        SegmentData[] rows = [Printed("12 34", 50), Printed("56 78", 40)];
+        var stitched = WithCompleteTable(true, 30, 60, rows);
+        Assert.Equal(2, stitched.Count);
+        Assert.Equal([["H1 a", "H2 b"], ["c e", "d f"]], stitched[0].Cells);
+
+        Assert.True(WithCompleteTable(false, 30, 60, rows)[0].Cells.Count > 2);
+    }
+
+    [Fact]
+    public void OnlyTheRowAboveACompleteTableIsRecovered()
+    {
+        foreach (var stitched in new[]
+                 {
+                     WithCompleteTable(true, 10, 50, Printed("12 34", 58), Printed("56 78", 40)),
+                     WithCompleteTable(true, 40, 50, Printed("12 34", 58), Printed("56 78", 40), Printed("90 11", 26)),
+                 })
+        {
+            Assert.Equal(2, stitched.Count);
+            Assert.Equal([["H1 a", "H2 b"], ["c e", "d f"], ["12", "34"]], stitched[0].Cells);
+            Assert.Equal(58, stitched[0].BoundingBox!.Y0);
+        }
+    }
 }

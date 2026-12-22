@@ -126,9 +126,7 @@ public static class PdfFilters
         {
             using var input = new MemoryStream(data, offset, data.Length - offset);
             using var ds = new DeflateStream(input, CompressionMode.Decompress);
-            using var outMs = new MemoryStream();
-            CopyBounded(ds, outMs, maxBytes);
-            return outMs.ToArray();
+            return ReadBounded(ds, maxBytes);
         }
         catch (Exception e) when (Cancel.NotCancelling && e is not Core.SecurityException)
         {
@@ -137,30 +135,40 @@ public static class PdfFilters
             {
                 using var input = new MemoryStream(data);
                 using var ds = new DeflateStream(input, CompressionMode.Decompress);
-                using var outMs = new MemoryStream();
-                CopyBounded(ds, outMs, maxBytes);
-                return outMs.ToArray();
+                return ReadBounded(ds, maxBytes);
             }
             catch (Exception e2) when (Cancel.NotCancelling && e2 is not Core.SecurityException) { return Array.Empty<byte>(); }
         }
     }
 
     /// <summary>
-    /// <see cref="Stream.CopyTo(Stream)"/> that gives up past <paramref name="maxBytes"/> and
-    /// notices a cancellation between chunks, so inflating a huge stream is neither unbounded nor
-    /// uninterruptible.
+    /// The whole of <paramref name="source"/>, giving up past <paramref name="maxBytes"/> and
+    /// noticing a cancellation between chunks, so inflating a huge stream is neither unbounded nor
+    /// uninterruptible. It grows in rented memory: a document has thousands of small streams.
     /// </summary>
-    private static void CopyBounded(Stream source, MemoryStream destination, long maxBytes)
+    private static byte[] ReadBounded(Stream source, long maxBytes)
     {
-        var buffer = new byte[81920];
-        int read;
-        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        const int chunk = 81920;
+        var pool = System.Buffers.ArrayPool<byte>.Shared;
+        byte[] buffer = pool.Rent(chunk);
+        int length = 0;
+        try
         {
-            Cancel.ThrowIfRequested();
-            destination.Write(buffer, 0, read);
-            if (destination.Length > maxBytes)
-                throw Core.SecurityException.ContentTooLarge(destination.Length, maxBytes);
+            int read;
+            while ((read = source.Read(buffer, length, Math.Min(chunk, buffer.Length - length))) > 0)
+            {
+                Cancel.ThrowIfRequested();
+                length += read;
+                if (length > maxBytes) throw Core.SecurityException.ContentTooLarge(length, maxBytes);
+                if (length < buffer.Length) continue;
+                byte[] larger = pool.Rent((int)Math.Min((long)length * 2, Array.MaxLength));
+                buffer.AsSpan(0, length).CopyTo(larger);
+                pool.Return(buffer);
+                buffer = larger;
+            }
+            return buffer.AsSpan(0, length).ToArray();
         }
+        finally { pool.Return(buffer); }
     }
 
     private static byte[] ApplyPredictor(byte[] data, PdfDict? parm, PdfDocument doc)

@@ -94,6 +94,22 @@ public sealed class Table
     [JsonIgnore]
     internal TableGrid? RetainedGrid { get; set; }
 
+    /// <summary>Whether drawn rules made this a table.</summary>
+    [JsonIgnore]
+    internal bool IsRuled { get; set; }
+
+    /// <summary>Whether the table already holds its logical rows, so that joining it with a neighbour would lose them.</summary>
+    [JsonIgnore]
+    internal bool IsComplete { get; set; }
+
+    /// <summary>The words a PDF table was read from, until the page's own text has been checked against them.</summary>
+    [JsonIgnore]
+    internal List<Internal.Pdf.PdfTableSources.Run>? SourceRuns { get; set; }
+
+    /// <summary>What the page's own text holds of cells that were read differently from it; kept as long as <see cref="SourceRuns"/>.</summary>
+    [JsonIgnore]
+    internal Internal.Pdf.PdfTableSources.Reread? SourceReread { get; set; }
+
     /// <summary>
     /// Whether the line breaks inside the cells are breaks the source asked for, which renderers keep
     /// as <c>&lt;br&gt;</c> instead of folding them into a space.

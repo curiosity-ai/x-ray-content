@@ -154,6 +154,23 @@ internal static partial class OxContentParser
     }
 
     /// <summary>
+    /// Hands every operator of a content stream to <paramref name="visit"/>. False where the visitor declines one,
+    /// where any byte does not parse, or past <paramref name="limit"/> operators (`visit_complete_content_stream`).
+    /// </summary>
+    internal static bool VisitComplete(byte[] data, int limit, Func<OxOperator, bool> visit)
+    {
+        using var scans = FailedScans.Begin();
+        for (int i = 0, left = limit; ; left--)
+        {
+            i = SkipWhitespaceAndComments(data, i);
+            if (i >= data.Length) return true;
+            if (left == 0 || !TryParseOperatorWithOperands(data, i, out int next, out var op) || next <= i || !visit(op!))
+                return false;
+            i = next;
+        }
+    }
+
+    /// <summary>
     /// Parse a content stream for path extraction, skipping BT/ET text blocks
     /// and parsing common path/state/colour operators straight from the bytes.
     /// </summary>

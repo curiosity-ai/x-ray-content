@@ -401,6 +401,9 @@ internal sealed partial class PdfTableCoverage
                 : paragraph.Lines.All(line => RowsCarry(lineText(line)));
         }
 
+        /// <summary>Whether a text has a token and the table holds all of them, as often as the text does.</summary>
+        public bool HoldsEvery(string text) => Count([text]) is { Count: > 0 } wanted && Within(wanted, _all);
+
         private bool RowsCarry(string line)
         {
             var wanted = Count([line]);

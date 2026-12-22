@@ -7,30 +7,25 @@ the working lists and mean nothing outside this file. C# paths are under `dotnet
 
 ## PDF
 
-Rust paths are under `xberg-native-pdf/src/structure/` unless they say otherwise.
+The table, script and heading entries that stood here were ported in a second pass on the same day. What is left:
 
-| Entry | What is missing |
+| What | Why |
 |---|---|
-| pdf1-80 | cell bullet space: no file of the corpus shows it, and the word matching of the reference was not ported for it |
-| pdf1-115 | three rules left of an entry otherwise ported: changelog version headings, demote_section_label_cells, classify_isolated_folio_header (structure/classify.rs) |
-| pdf1-147 | letterhead rejection |
-| pdf1-158 | decimal column headers: tagged_decimal_roles, centered_decimal_leaf_band and the cluster-tier decimal rules are missing |
-| pdf1-181 | nested script stacks: script_stack.rs, ordering_script_stacks, place_script_stacks_after_bases; read, not started. Ink extents of segments (SegmentData.ink_extent) are missing too: nist-sp811 p18 |
-| pdf1-197 | glyphs and tick labels beside a table by exact geometry (document/tables/source_ownership.rs) |
-| pdf1-210 | painted tables: filled_cells.rs prepare/accept, record_bands, painted_double_rule_grid, body_paint; pdf2-210 also needs the source-spanned certification of wide tables |
-| pdf1-213 | glyphs and tick labels beside a table by exact geometry (document/tables/source_ownership.rs) |
-| pdf1-214 | no matching rule was identified in the port and no input was found to check; treat as open |
-| pdf1-229 | glyphs and tick labels beside a table by exact geometry (document/tables/source_ownership.rs) |
-| pdf1-230 | painted tables: filled_cells.rs prepare/accept, record_bands, painted_double_rule_grid, body_paint; pdf2-210 also needs the source-spanned certification of wide tables |
-| pdf2-91 | partly there (outer column edges are closed, as in the reference), but the admission of a header band beside the line cluster and the leftover-rules reading (tables_from_leftover_rules) are missing; openstax-statistics p509 shows it |
-| pdf2-139 | partly there (outer column edges are closed, as in the reference), but the admission of a header band beside the line cluster and the leftover-rules reading (tables_from_leftover_rules) are missing; openstax-statistics p509 shows it |
-| pdf2-210 | painted tables: filled_cells.rs prepare/accept, record_bands, painted_double_rule_grid, body_paint; pdf2-210 also needs the source-spanned certification of wide tables |
-| pdf2-230 | painted tables: filled_cells.rs prepare/accept, record_bands, painted_double_rule_grid, body_paint; pdf2-210 also needs the source-spanned certification of wide tables |
-| pdf2-287 | no matching rule was identified in the port and no input was found to check; treat as open |
+| `classify_isolated_folio_header` (pdf1-115, `structure/classify.rs`) | upstream runs it only on pages a layout model measured, which the port's structure pass never receives |
+| `literal_prime.rs`, `decimal_power.rs` | formula pages; the corpus has one, `ntrs-20040081236-p36` |
+| the oblique overlay check over a whole page, and the joined `Columns` rule, when table fragments are joined | no file of the corpus shows them |
+| the guard that leaves the text around a wide table alone on pages with linked captions or images | the port's PDF structure does not record those links |
+| `scanned_confidence` | differs on `image_only_german_pdf`, `nougat_046`, `nougat_048`, `pdfa_021` and `pdfa_023` |
 | pdf1-308 | `IncludeDocumentStructure` would change the content of plain output; needs a decision |
 
-Also open: joining the fragments of a turned table, and the stop-word rule for ligature spaces. Twelve further entries are ported by
-rule, but their own input was not identified, so only the corpus figures support them.
+`wide_ruled_ownership` is left out because it cannot apply: tables are capped at 15 columns before it, and it needs 16.
+
+These are ported by rule only, with synthetic tests, because no file of the corpus shows them: table bodies read back from their paint
+(`body_paint.rs`), decimals of ruled columns split and taken from the text, recovered lines of wide tables, the `complete` flag, and
+columns no rule closes (`restore_open_year_columns`, `open_columns.rs`). Twelve further entries are ported by rule, but their own input
+was not identified, so only the corpus figures support them.
+
+In about 15 files the port differs on purpose: upstream runs neighbouring rows together there.
 
 ## Not on the changelog, found on the way
 

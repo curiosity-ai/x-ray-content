@@ -181,7 +181,7 @@ public sealed class PdfContentExtractor
         while (lex.Pos < lex.Length)
         {
             Cancel.Every(operatorCount++, 0xFF);
-            if (DateTime.UtcNow.Ticks > _deadline) { CutShort = true; return; }
+            if ((operatorCount & 0xFF) == 1 && DateTime.UtcNow.Ticks > _deadline) { CutShort = true; return; }
             lex.SkipWhitespace();
             if (lex.Pos >= lex.Length) break;
             byte b = lex.Buffer[lex.Pos];

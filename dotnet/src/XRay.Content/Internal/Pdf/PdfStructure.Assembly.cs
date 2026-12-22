@@ -41,7 +41,7 @@ public static partial class PdfStructure
     {
         // Turned text is read in its own frame, where the page's y orders nothing: there both the
         // tables and the paragraphs are compared in that frame.
-        float? turned = tables.Count > 0 ? MajorityRotation(paragraphs) : null;
+        float? turned = tables.Count > 0 ? MajorityRotation(paragraphs.SelectMany(p => p.Lines).SelectMany(l => l.Segments)) : null;
         if (tables.Count > 0)
         {
             var tokens = tables.Select(t => new PdfTableCoverage.Tokens(t)).ToList();
@@ -275,11 +275,11 @@ public static partial class PdfStructure
     // ── where a table goes ──────────────────────────────────────────────────────
 
     /// <summary>The rotation more than half of the runs share, or null when they are mostly upright.</summary>
-    private static float? MajorityRotation(List<PdfParagraph> paragraphs)
+    internal static float? MajorityRotation(IEnumerable<SegmentData> segments)
     {
         int total = 0;
         var turned = new Dictionary<float, int>();
-        foreach (var segment in paragraphs.SelectMany(p => p.Lines).SelectMany(l => l.Segments))
+        foreach (var segment in segments)
         {
             total++;
             if (!segment.IsUnrotated)
@@ -303,7 +303,7 @@ public static partial class PdfStructure
         return (left, bottom, right, top);
     }
 
-    private static BoundingBox TurnBox(BoundingBox box, float degrees)
+    internal static BoundingBox TurnBox(BoundingBox box, float degrees)
     {
         var turned = TurnRect(((float)box.X0, (float)box.Y0, (float)box.X1, (float)box.Y1), degrees);
         return new BoundingBox { X0 = turned.L, Y0 = turned.B, X1 = turned.R, Y1 = turned.T };

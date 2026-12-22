@@ -1445,7 +1445,7 @@ internal static partial class PdfTableReconstruct
         return IsDenseNumericRegion(region) ? Math.Min(adaptive, DenseNumericColumnGapCap) : adaptive;
     }
 
-    private static bool IsNumericWord(string text)
+    internal static bool IsNumericWord(string text)
     {
         int digits = 0, alphanumeric = 0;
         foreach (char c in text)

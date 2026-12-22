@@ -209,8 +209,8 @@ public class OxContentParserTests
         outer.FillColorSpace = "DeviceRGB";
         outer.FillColorRgb = (0.25f, 0.5f, 0.75f);
         outer.FillColorCmyk = (0f, 0f, 0f, 1f);
-        outer.FillColorComponents.Add(0.25f);
-        outer.DashArray.Add(3f);
+        outer.FillColorComponents = [0.25f];
+        outer.DashArray = [3f];
         outer.DashPhase = 1f;
         outer.LineWidth = 4f;
         outer.LineCap = 1;
@@ -224,7 +224,7 @@ public class OxContentParserTests
         outer.FillOverprint = true;
         outer.OverprintMode = 1;
         outer.FillPatternName = "P1";
-        outer.FillSpotInks.Add(("Pantone", 0.6f));
+        outer.FillSpotInks = [("Pantone", 0.6f)];
 
         stack.Save();
         Assert.Equal(2, stack.Depth);
@@ -239,10 +239,10 @@ public class OxContentParserTests
         inner.FontSize = 30f;
         inner.FillColorRgb = (1f, 1f, 1f);
         inner.FillColorCmyk = null;
-        inner.FillColorComponents.Add(0.9f);
-        inner.DashArray.Clear();
+        inner.FillColorComponents = [0.25f, 0.9f];
+        inner.DashArray = [];
         inner.BlendMode = "Screen";
-        inner.FillSpotInks.Clear();
+        inner.FillSpotInks = [];
 
         stack.Restore();
         Assert.Equal(1, stack.Depth);
@@ -315,12 +315,11 @@ public class OxContentParserTests
         Assert.False(state.IsDashed());
         Assert.False(state.IsDotted());
 
-        state.DashArray.AddRange(new[] { 1f, 1.5f });
+        state.DashArray = new[] { 1f, 1.5f };
         Assert.True(state.IsDashed());
         Assert.True(state.IsDotted());
 
-        state.DashArray.Clear();
-        state.DashArray.AddRange(new[] { 10f, 10f });
+        state.DashArray = new[] { 10f, 10f };
         Assert.True(state.IsDashed());
         Assert.False(state.IsDotted());
     }

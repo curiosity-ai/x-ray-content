@@ -59,7 +59,7 @@ internal static class OxSpanPostprocess
         PdfDocument doc, int pageIndex, List<OxTextSpan> spans, List<OxTextChar> chars)
     {
         var (llx, lly, urx, ury) = doc.GetPageMediaBox(pageIndex);
-        OxReadingOrder.DropOffpageSpans(spans, (float)llx, (float)lly, (float)urx, (float)ury);
+        OxPageBounds.DropOutside(doc, pageIndex, spans);
 
         // Recover decimal points mis-decoded as `¬` (U+00AC) in Computer-Modern math
         // subsets, where the /Differences names the decimal slot `logicalnot`.

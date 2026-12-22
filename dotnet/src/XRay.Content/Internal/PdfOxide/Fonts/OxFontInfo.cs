@@ -198,6 +198,11 @@ internal sealed partial class OxFontInfo
         }
     }
 
+    private OxMappingProvenance? _provenance;
+
+    /// <summary><see cref="BestMappingProvenance"/>, worked out once.</summary>
+    internal OxMappingProvenance Provenance() => _provenance ??= BestMappingProvenance();
+
     /// <summary>
     /// The most authoritative Unicode-mapping resource this font offers. A fact derived from
     /// the font's structure — which resources exist — not a decode of any character code, so

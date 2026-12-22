@@ -82,10 +82,10 @@ internal sealed class OxGraphicsState
     /// them. Empty means no explicit fill colour has been set yet — the implicit
     /// PDF default is DeviceGray black, recorded as FillColorRgb = (0,0,0).
     /// </summary>
-    internal List<float> FillColorComponents = new();
+    internal IReadOnlyList<float> FillColorComponents = [];
 
     /// <summary>Raw stroke-colour components from the most recent SC/SCN/G/RG/K.</summary>
-    internal List<float> StrokeColorComponents = new();
+    internal IReadOnlyList<float> StrokeColorComponents = [];
 
     // ── Line style ────────────────────────────────────────────────────────
 
@@ -93,7 +93,7 @@ internal sealed class OxGraphicsState
     internal float LineWidth = 1f;
 
     /// <summary>Dash pattern [on1, off1, …]; empty means a solid line.</summary>
-    internal List<float> DashArray = new();
+    internal IReadOnlyList<float> DashArray = [];
 
     /// <summary>Dash phase (offset into the pattern).</summary>
     internal float DashPhase;
@@ -142,10 +142,10 @@ internal sealed class OxGraphicsState
     /// reserved-name branch can dispatch on them. Empty means the fill came from
     /// a Device-family, CIE-based or Indexed source.
     /// </summary>
-    internal List<(string Ink, float Tint)> FillSpotInks = new();
+    internal IReadOnlyList<(string Ink, float Tint)> FillSpotInks = [];
 
     /// <summary>Stroke-side counterpart of <see cref="FillSpotInks"/> (§8.6.5.1).</summary>
-    internal List<(string Ink, float Tint)> StrokeSpotInks = new();
+    internal IReadOnlyList<(string Ink, float Tint)> StrokeSpotInks = [];
 
     /// <summary>
     /// Pattern selected by the most recent scn while the fill colour space is
@@ -155,17 +155,52 @@ internal sealed class OxGraphicsState
     /// </summary>
     internal string? FillPatternName;
 
-    /// <summary>Deep-enough copy for q/Q: the mutable collections are cloned so
-    /// a restored state never observes writes made inside the saved scope.</summary>
-    internal OxGraphicsState Clone()
+    /// <summary>
+    /// The copy q saves. The collections are read-only and replaced as a whole, so the copies share them: a page saves
+    /// its state thousands of times.
+    /// </summary>
+    internal OxGraphicsState Clone() => (OxGraphicsState)MemberwiseClone();
+
+    /// <summary>Takes every field of <paramref name="other"/>, which reuses this object where a clone allocates one.</summary>
+    internal void CopyFrom(OxGraphicsState other)
     {
-        var copy = (OxGraphicsState)MemberwiseClone();
-        copy.FillColorComponents = new List<float>(FillColorComponents);
-        copy.StrokeColorComponents = new List<float>(StrokeColorComponents);
-        copy.DashArray = new List<float>(DashArray);
-        copy.FillSpotInks = new List<(string, float)>(FillSpotInks);
-        copy.StrokeSpotInks = new List<(string, float)>(StrokeSpotInks);
-        return copy;
+        Ctm = other.Ctm;
+        TextMatrix = other.TextMatrix;
+        TextLineMatrix = other.TextLineMatrix;
+        CharSpace = other.CharSpace;
+        WordSpace = other.WordSpace;
+        HorizontalScaling = other.HorizontalScaling;
+        Leading = other.Leading;
+        FontName = other.FontName;
+        FontSize = other.FontSize;
+        TextRise = other.TextRise;
+        RenderMode = other.RenderMode;
+        TextWMode = other.TextWMode;
+        FillColorSpace = other.FillColorSpace;
+        StrokeColorSpace = other.StrokeColorSpace;
+        FillColorRgb = other.FillColorRgb;
+        StrokeColorRgb = other.StrokeColorRgb;
+        FillColorCmyk = other.FillColorCmyk;
+        StrokeColorCmyk = other.StrokeColorCmyk;
+        FillColorComponents = other.FillColorComponents;
+        StrokeColorComponents = other.StrokeColorComponents;
+        LineWidth = other.LineWidth;
+        DashArray = other.DashArray;
+        DashPhase = other.DashPhase;
+        LineCap = other.LineCap;
+        LineJoin = other.LineJoin;
+        MiterLimit = other.MiterLimit;
+        RenderingIntent = other.RenderingIntent;
+        Flatness = other.Flatness;
+        FillAlpha = other.FillAlpha;
+        StrokeAlpha = other.StrokeAlpha;
+        BlendMode = other.BlendMode;
+        FillOverprint = other.FillOverprint;
+        StrokeOverprint = other.StrokeOverprint;
+        OverprintMode = other.OverprintMode;
+        FillSpotInks = other.FillSpotInks;
+        StrokeSpotInks = other.StrokeSpotInks;
+        FillPatternName = other.FillPatternName;
     }
 
     /// <summary>
@@ -211,23 +246,50 @@ internal sealed class OxGraphicsStateStack
 {
     private readonly List<OxGraphicsState> _stack = new() { new OxGraphicsState() };
 
-    /// <summary>The current graphics state; the stack is never empty.</summary>
-    internal OxGraphicsState Current => _overflowState ?? _stack[^1];
+    /// <summary>
+    /// The levels q opened that nothing has looked at yet. A page of drawings saves its state for every shape, and most
+    /// of those states are dropped untouched, so a copy is made when <see cref="Current"/> is first asked for.
+    /// </summary>
+    private int _untouched;
+
+    /// <summary>The current graphics state, to read or write; the stack is never empty.</summary>
+    internal OxGraphicsState Current
+    {
+        get
+        {
+            for (; _untouched > 0; _untouched--) Push();
+            return _overflowState ?? _stack[^1];
+        }
+    }
+
+    /// <summary>States Q dropped, for the next q to fill again.</summary>
+    private readonly Stack<OxGraphicsState> _spare = new();
+
+    private void Push()
+    {
+        var top = _stack[^1];
+        if (_spare.TryPop(out var state)) state.CopyFrom(top);
+        else state = top.Clone();
+        _stack.Add(state);
+    }
+
+    /// <summary>The current graphics state, for reading only.</summary>
+    internal OxGraphicsState Seen => _overflowState ?? _stack[^1];
 
     /// <summary>Stack depth, always at least 1.</summary>
-    internal int Depth => _stack.Count;
+    internal int Depth => _stack.Count + _untouched;
 
     /// <summary>Save the current graphics state (q).</summary>
     internal void Save()
     {
-        if (_stack.Count >= MAX_DEPTH)
+        if (Depth >= MAX_DEPTH)
         {
             // Past the cap the levels are only counted, so the matching Q operators stay balanced.
             _overflowState ??= Current.Clone();
             _overflow++;
             return;
         }
-        _stack.Add(Current.Clone());
+        _untouched++;
     }
 
     /// <summary>
@@ -241,9 +303,14 @@ internal sealed class OxGraphicsStateStack
         {
             if (--_overflow == 0) _overflowState = null;
         }
-        else if (_stack.Count > _floor.Depth)
+        else if (Depth > _floor.Depth)
         {
-            _stack.RemoveAt(_stack.Count - 1);
+            if (_untouched > 0) _untouched--;
+            else
+            {
+                _spare.Push(_stack[^1]);
+                _stack.RemoveAt(_stack.Count - 1);
+            }
         }
     }
 
@@ -255,7 +322,7 @@ internal sealed class OxGraphicsStateStack
     {
         var outer = _floor;
         Save();
-        _floor = (_stack.Count, _overflow);
+        _floor = (Depth, _overflow);
         return outer;
     }
 
@@ -264,6 +331,7 @@ internal sealed class OxGraphicsStateStack
     {
         var (depth, overflow) = _floor;
         _floor = outer;
+        _untouched = Math.Max(Math.Min(Depth, depth) - _stack.Count, 0);
         if (_stack.Count > depth) _stack.RemoveRange(depth, _stack.Count - depth);
         _overflow = overflow;
         if (_overflow == 0) _overflowState = null;

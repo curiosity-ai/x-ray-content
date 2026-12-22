@@ -19,7 +19,7 @@ namespace XRay.Content.Internal.Pdf;
 
 internal sealed partial class PdfRuledTables
 {
-    private const float BandRuleSpanTol = 1.0f;
+    internal const float BandRuleSpanTol = 1.0f;
     private const int MinRowSplitEvidenceColumns = 2;
     private const int MinEvidencedClustersForSplit = 2;
 

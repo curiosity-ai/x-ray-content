@@ -143,12 +143,13 @@ internal sealed partial class OxTextExtractor
     /// markers as a row preceding the author names they annotate. Snapping each
     /// candidate's Y onto its matched base puts them back in one Y-band.
     /// </remarks>
-    internal void SnapSuperscriptBaselines(Dictionary<(float X, float Y, float Size), float>? rawBaselines = null)
+    /// <returns>Whether a span moved.</returns>
+    internal bool SnapSuperscriptBaselines(Dictionary<(float X, float Y, float Size), float>? rawBaselines = null)
     {
         int n = Spans.Count;
         if (n < 2)
         {
-            return;
+            return false;
         }
 
         // (x, y, width, fontSize) snapshot: reads must not see the Y values this loop writes.
@@ -169,6 +170,9 @@ internal sealed partial class OxTextExtractor
         {
             maxFs = MathF.Max(maxFs, snapshot[i].Fs);
         }
+        // A base is at least 1.15 times the size of its script.
+        if (!Array.Exists(snapshot, s => s.Fs > 0.0f && maxFs >= s.Fs * 1.15f)) return false;
+        bool any = false;
         float maxHalfEm = maxFs * 0.5f;
 
         var byOrder = new List<int>(n);
@@ -191,6 +195,7 @@ internal sealed partial class OxTextExtractor
             {
                 continue;
             }
+            if (maxFs < sfs * 1.15f) continue;
 
             // Closest base in Y wins, so a candidate sandwiched between two body lines
             // snaps onto the nearer one.
@@ -243,9 +248,11 @@ internal sealed partial class OxTextExtractor
             if (bestBaseY is float baseY)
             {
                 rawBaselines?.TryAdd((sx, baseY, sfs), sy);
+                any |= !Spans[i].Bbox.Y.Equals(baseY);
                 Spans[i].Bbox = WithY(Spans[i].Bbox, baseY);
             }
         }
+        return any;
     }
 
     /// <summary>Sort spans into reading order, top-to-bottom then left-to-right (text.rs:4105).</summary>
@@ -464,7 +471,7 @@ internal sealed partial class OxTextExtractor
         int? prevYRounded = null;
         float? prevX = null;
         string? prevText = null;
-        var seenContent = new Dictionary<string, (float X, float Y)>();
+        var seenContent = new KeptPositions(spans.Count);
 
         foreach (OxTextSpan span in spans)
         {
@@ -485,17 +492,7 @@ internal sealed partial class OxTextExtractor
                     && string.Equals(span.Text, prevTxt, StringComparison.Ordinal);
             }
 
-            // Phase 2: content — positions must OVERLAP, so the same word appearing
-            // twice at different places on one line is kept.
-            bool contentDuplicate = false;
-            if (Utf8Len(span.Text) >= 5 && seenContent.TryGetValue(span.Text, out (float X, float Y) prevPos))
-            {
-                float yDiff = MathF.Abs(span.Bbox.Y - prevPos.Y);
-                float xDiff = MathF.Abs(span.Bbox.X - prevPos.X);
-                contentDuplicate = yDiff < 2.0f && xDiff < 5.0f;
-            }
-
-            if (geometricDuplicate || contentDuplicate)
+            if (geometricDuplicate || seenContent.HasNear(span))
             {
                 continue;
             }
@@ -503,15 +500,61 @@ internal sealed partial class OxTextExtractor
             prevYRounded = yRounded;
             prevX = x;
             prevText = span.Text;
-
-            if (Utf8Len(span.Text) >= 5)
-            {
-                seenContent[span.Text] = (span.Bbox.X, span.Bbox.Y);
-            }
+            seenContent.Add(span);
             deduplicated.Add(span);
         }
 
         Spans = deduplicated;
+    }
+
+    /// <summary>
+    /// Where each text of the page was kept, to find a run drawn over itself (span_ordering.rs,
+    /// <c>is_content_duplicate_span</c>). The positions must overlap, so the same word twice on one line
+    /// is kept: a text of five bytes or more within 5 pt, a shorter one within a part of its glyph's
+    /// advance. Along a quarter-turned run the advance is the page's y.
+    /// </summary>
+    private sealed class KeptPositions(int capacity)
+    {
+        /// <summary>The most recent positions looked at for one text.</summary>
+        private const int MaxTracked = 32;
+        private const float LineTolerance = 2.0f;
+
+        private readonly Dictionary<string, (float X, float Y, Queue<(float X, float Y)>? All)> _seen = new(capacity, StringComparer.Ordinal);
+
+        public bool HasNear(OxTextSpan span)
+        {
+            if (!_seen.TryGetValue(span.Text, out var seen)) return false;
+            float turn = span.RotationDegrees % 180f;
+            if (turn < 0f) turn += 180f;
+            bool vertical = MathF.Abs(turn - 90f) < 45f;
+            float glyph = MathF.Max((vertical ? span.Bbox.Height : span.Bbox.Width) / MathF.Max(RuneCount(span.Text), 1), 0.1f);
+            float bar = Utf8Len(span.Text) >= 5 ? 5.0f : MathF.Min(glyph * DedupOverlapRatio, DedupOverlapCapPt);
+            if (seen.All is null) return Near(seen.X, seen.Y);
+            foreach (var (x, y) in seen.All)
+                if (Near(x, y)) return true;
+            return false;
+
+            bool Near(float x, float y)
+            {
+                float dx = MathF.Abs(span.Bbox.X - x), dy = MathF.Abs(span.Bbox.Y - y);
+                return vertical ? dx < LineTolerance && dy < bar : dy < LineTolerance && dx < bar;
+            }
+        }
+
+        public void Add(OxTextSpan span)
+        {
+            var at = (span.Bbox.X, span.Bbox.Y);
+            ref var seen = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_seen, span.Text, out bool known);
+            if (!known)
+            {
+                (seen.X, seen.Y) = at;
+                return;
+            }
+            // Most texts of a page occur once; only the others need a list.
+            seen.All ??= new Queue<(float, float)>([(seen.X, seen.Y)]);
+            if (seen.All.Count == MaxTracked) seen.All.Dequeue();
+            seen.All.Enqueue(at);
+        }
     }
 
     /// <summary>

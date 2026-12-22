@@ -385,13 +385,23 @@ internal sealed class HtmlTreeBuilder
         return node;
     }
 
+    /// <summary>The length to which text moved before a table is joined to the text there, so that many pieces stay cheap.</summary>
+    private const int MaxMergedText = 16 * 1024;
+
     /// <summary>Puts a node before the table it was written in ("foster parenting").</summary>
     private void InsertBeforeTable(HNode node)
     {
         if (!HoldsOnlyRows(Current.Tag)) { Append(Current, node); return; }
         int at = LastOpen(open => open.Tag == "table", null, true);
-        if (at > 0 && _open[at] is { Parent: { } parent } table) InsertAt(parent, table.Index, node);
-        else Append(Current, node);
+        if (at <= 0 || _open[at] is not { Parent: { } parent } table) { Append(Current, node); return; }
+        // Text moved next to text is one run with it, so the blank line between the two is kept.
+        if (node.Tag is null && table.Index > 0 && parent.Children[table.Index - 1] is { Tag: null } before
+            && before.Text.Length < MaxMergedText)
+        {
+            before.Text += node.Text;
+            return;
+        }
+        InsertAt(parent, table.Index, node);
     }
 
     // ── formatting elements ──────────────────────────────────────────────────

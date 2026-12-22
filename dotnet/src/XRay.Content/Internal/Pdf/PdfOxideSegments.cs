@@ -47,27 +47,33 @@ internal static class PdfOxideSegments
     /// with scripts folded into the base line.
     /// </param>
     /// <param name="headingRoles">The heading levels the page's marked content declares (<see cref="PdfTaggedHeadings"/>).</param>
+    /// <param name="ordered">The spans already have their reading order, from the structure tree.</param>
     public static List<SegmentData> FromPage(
         IReadOnlyList<OxTextSpan> spans, float pageWidth, float pageHeight, PdfPageView? view = null,
-        bool preserveScripts = false, Dictionary<int, byte>? headingRoles = null)
+        bool preserveScripts = false, Dictionary<int, byte>? headingRoles = null, bool ordered = false)
     {
         if (spans.Count == 0) return new List<SegmentData>();
 
         var work = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) work.Add(s.Clone());
         void Order(List<OxTextSpan> list) => OxTextFlowOrder.OrderForStructure(list, pageWidth, pageHeight);
-        OxSpanCompare.SortSpansByVisualRows(work);
-        if (preserveScripts) PdfScriptOrder.OrderOnBaseLines(work, Order);
-        else Order(work);
-        OxKeyValueRows.Reorder(work);
+        if (!ordered)
+        {
+            OxSpanCompare.SortSpansByVisualRows(work);
+            if (preserveScripts) PdfScriptOrder.OrderOnBaseLines(work, Order);
+            else Order(work);
+            OxKeyValueRows.Reorder(work);
+        }
         PdfArtifactTyping.ResolveUntypedPagination(work, view ?? PdfPageView.Upright(pageWidth, pageHeight));
         // Formulas are rebuilt before scripts are folded, while each run still has its own baseline.
         if (preserveScripts) work = PdfMathLatex.Rewrite(work);
         work = RejoinInlineScripts(work, preserveScripts);
 
         var segments = new List<SegmentData>(work.Count);
-        foreach (var span in work)
+        var projected = preserveScripts ? new SegmentData?[work.Count] : null;
+        for (int i = 0; i < work.Count; i++)
         {
+            var span = work[i];
             if (span.ArtifactType is not null) continue;
             if (span.Text.Trim().Length == 0) continue;
             // Text set with a rise is drawn above its box's own baseline.
@@ -90,8 +96,11 @@ internal static class PdfOxideSegments
                 RotationDegrees = span.RotationDegrees,
                 AssignedRole = span.Mcid is { } mcid && headingRoles is not null
                     && headingRoles.TryGetValue(mcid, out byte level) ? level : null,
+                InkXRange = span.InkXRange is { } ink ? (ink.Start, ink.End, span.Bbox.X, span.Bbox.Width) : null,
             });
+            if (projected is not null) projected[i] = segments[^1];
         }
+        if (projected is not null) PdfScriptEvidence.Collect(work, projected);
         return PdfStructure.DedupeRedrawnSegments(WithoutObliqueWatermarks(segments));
     }
 
