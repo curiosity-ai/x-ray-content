@@ -161,6 +161,48 @@ internal sealed class OxGraphicsState
     /// </summary>
     internal OxGraphicsState Clone() => (OxGraphicsState)MemberwiseClone();
 
+    /// <summary>Takes every field of <paramref name="other"/>, which reuses this object where a clone allocates one.</summary>
+    internal void CopyFrom(OxGraphicsState other)
+    {
+        Ctm = other.Ctm;
+        TextMatrix = other.TextMatrix;
+        TextLineMatrix = other.TextLineMatrix;
+        CharSpace = other.CharSpace;
+        WordSpace = other.WordSpace;
+        HorizontalScaling = other.HorizontalScaling;
+        Leading = other.Leading;
+        FontName = other.FontName;
+        FontSize = other.FontSize;
+        TextRise = other.TextRise;
+        RenderMode = other.RenderMode;
+        TextWMode = other.TextWMode;
+        FillColorSpace = other.FillColorSpace;
+        StrokeColorSpace = other.StrokeColorSpace;
+        FillColorRgb = other.FillColorRgb;
+        StrokeColorRgb = other.StrokeColorRgb;
+        FillColorCmyk = other.FillColorCmyk;
+        StrokeColorCmyk = other.StrokeColorCmyk;
+        FillColorComponents = other.FillColorComponents;
+        StrokeColorComponents = other.StrokeColorComponents;
+        LineWidth = other.LineWidth;
+        DashArray = other.DashArray;
+        DashPhase = other.DashPhase;
+        LineCap = other.LineCap;
+        LineJoin = other.LineJoin;
+        MiterLimit = other.MiterLimit;
+        RenderingIntent = other.RenderingIntent;
+        Flatness = other.Flatness;
+        FillAlpha = other.FillAlpha;
+        StrokeAlpha = other.StrokeAlpha;
+        BlendMode = other.BlendMode;
+        FillOverprint = other.FillOverprint;
+        StrokeOverprint = other.StrokeOverprint;
+        OverprintMode = other.OverprintMode;
+        FillSpotInks = other.FillSpotInks;
+        StrokeSpotInks = other.StrokeSpotInks;
+        FillPatternName = other.FillPatternName;
+    }
+
     /// <summary>
     /// Apply a text-space displacement to the text matrix on the active writing
     /// axis and return the resulting (Δe, Δf) user-space deltas.
@@ -215,9 +257,20 @@ internal sealed class OxGraphicsStateStack
     {
         get
         {
-            for (; _untouched > 0; _untouched--) _stack.Add(_stack[^1].Clone());
+            for (; _untouched > 0; _untouched--) Push();
             return _overflowState ?? _stack[^1];
         }
+    }
+
+    /// <summary>States Q dropped, for the next q to fill again.</summary>
+    private readonly Stack<OxGraphicsState> _spare = new();
+
+    private void Push()
+    {
+        var top = _stack[^1];
+        if (_spare.TryPop(out var state)) state.CopyFrom(top);
+        else state = top.Clone();
+        _stack.Add(state);
     }
 
     /// <summary>The current graphics state, for reading only.</summary>
@@ -253,7 +306,11 @@ internal sealed class OxGraphicsStateStack
         else if (Depth > _floor.Depth)
         {
             if (_untouched > 0) _untouched--;
-            else _stack.RemoveAt(_stack.Count - 1);
+            else
+            {
+                _spare.Push(_stack[^1]);
+                _stack.RemoveAt(_stack.Count - 1);
+            }
         }
     }
 

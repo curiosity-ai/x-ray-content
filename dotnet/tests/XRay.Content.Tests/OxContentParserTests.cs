@@ -315,12 +315,11 @@ public class OxContentParserTests
         Assert.False(state.IsDashed());
         Assert.False(state.IsDotted());
 
-        state.DashArray.AddRange(new[] { 1f, 1.5f });
+        state.DashArray = new[] { 1f, 1.5f };
         Assert.True(state.IsDashed());
         Assert.True(state.IsDotted());
 
-        state.DashArray.Clear();
-        state.DashArray.AddRange(new[] { 10f, 10f });
+        state.DashArray = new[] { 10f, 10f };
         Assert.True(state.IsDashed());
         Assert.False(state.IsDotted());
     }

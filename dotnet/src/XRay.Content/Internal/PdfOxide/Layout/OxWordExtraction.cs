@@ -95,12 +95,18 @@ internal static class OxWordExtraction
     /// </remarks>
     internal static List<OxGlyph> ToChars(OxTextSpan span)
     {
+        var result = new List<OxGlyph>(span.Text.Length);
+        AddChars(span, result);
+        return result;
+    }
+
+    private static void AddChars(OxTextSpan span, List<OxGlyph> result)
+    {
         int charCount = 0;
         foreach (Rune _ in span.Text.EnumerateRunes()) charCount++;
-        var result = new List<OxGlyph>(charCount);
         if (charCount == 0)
         {
-            return result;
+            return;
         }
         var runes = span.Text.EnumerateRunes();
 
@@ -127,7 +133,7 @@ internal static class OxWordExtraction
                 runes.MoveNext();
                 result.Add(MakeChar(span, runes.Current, charX, w));
             }
-            return result;
+            return;
         }
 
         if (span.CharWidths.Count == charCount)
@@ -140,7 +146,7 @@ internal static class OxWordExtraction
                 result.Add(MakeChar(span, runes.Current, x, w));
                 x += w;
             }
-            return result;
+            return;
         }
 
         float uniform = span.Bbox.Width / charCount;
@@ -149,7 +155,6 @@ internal static class OxWordExtraction
             runes.MoveNext();
             result.Add(MakeChar(span, runes.Current, span.Bbox.X + uniform * i, uniform));
         }
-        return result;
     }
 
     private static OxGlyph MakeChar(OxTextSpan span, Rune rune, float charX, float width) =>
@@ -253,9 +258,10 @@ internal static class OxWordExtraction
         {
             return 6.0f;
         }
-        var widths = chars.Select(c => c.Bbox.Width).ToList();
-        widths.Sort((a, b) => OxSpanCompare.SafeFloatCmp(a, b));
-        return widths[widths.Count / 2];
+        var widths = new long[chars.Count];
+        for (int i = 0; i < widths.Length; i++) widths[i] = OxSpanCompare.SortKey(chars[i].Bbox.Width, i);
+        Array.Sort(widths);
+        return chars[(int)widths[widths.Length / 2]].Bbox.Width;
     }
 
     /// <summary>
@@ -272,12 +278,14 @@ internal static class OxWordExtraction
 
         // Materialised once: the clustering loop below reads the same glyphs the page
         // statistics were computed from.
-        var allChars = new List<OxGlyph>();
+        int length = 0;
+        foreach (var s in spans) length += s.Text.Length;
+        var allChars = new List<OxGlyph>(length);
         var spanRanges = new List<(int Start, int End)>(spans.Count);
         foreach (var s in spans)
         {
             int start = allChars.Count;
-            allChars.AddRange(ToChars(s));
+            AddChars(s, allChars);
             spanRanges.Add((start, allChars.Count));
         }
         if (allChars.Count == 0)
@@ -305,11 +313,7 @@ internal static class OxWordExtraction
             {
                 continue;
             }
-            var spanChars = new List<OxGlyph>(end - start);
-            for (int i = start; i < end; i++)
-            {
-                spanChars.Add(allChars[i]);
-            }
+            var spanChars = allChars.GetRange(start, end - start);
 
             // Clustering per span, not across the page: a PDF span is usually a word or a line
             // fragment, so its own glyphs are the safe neighbourhood.
