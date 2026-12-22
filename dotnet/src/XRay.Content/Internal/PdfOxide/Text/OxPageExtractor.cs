@@ -56,6 +56,12 @@ internal static class OxPageExtractor
         /// and the TopToBottom path never runs it.
         /// </remarks>
         public List<OxTextSpan> HierarchySpans = new();
+
+        /// <summary>
+        /// The page in the order plain text reads it (Rust `structured_path_page_spans`), or null where
+        /// <see cref="Text"/> already has it: a right-to-left page with a structure tree.
+        /// </summary>
+        public List<OxTextSpan>? TextFlow;
     }
 
     /// <summary>
@@ -125,6 +131,21 @@ internal static class OxPageExtractor
         // way `extract_spans_filtered_with_reading_order` closes. The word path does not get
         // it: `postprocess_spans` never calls the applier.
         OxActualText.ApplyToSpans(doc, pageIndex, result.Text.Spans, mcWins);
+
+        // A tagged right-to-left page is read in the order its structure tree gives
+        // (Rust `prefer_tagged_rtl_structure_order`).
+        var mcidOrder = result.Text.Spans.Exists(s => OxWordExtraction.LooksRtl(s.Text))
+            ? OxStructureOrder.McidOrderForPage(doc, pageIndex)
+            : null;
+        if (mcidOrder is { Count: > 0 })
+            result.Text.Spans = OxPageOrder.PageReadingOrder(
+                result.Text.Spans, OxCharXOffsets.GetPageRotation(doc, pageIndex),
+                ((float)llx, (float)lly, (float)urx, (float)ury), mcidOrder);
+        else
+        {
+            result.TextFlow = new List<OxTextSpan>(hierarchySpans);
+            OxTextFlowOrder.Order(result.TextFlow, result.Text.PageWidth, result.Text.PageHeight);
+        }
 
         // `PageText.chars` is left empty: the per-glyph list is consumed by the stamp above
         // and nothing downstream asks for it whole.

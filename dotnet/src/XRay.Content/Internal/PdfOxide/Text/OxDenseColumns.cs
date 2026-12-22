@@ -774,7 +774,7 @@ internal static class OxDenseColumns
     }
 
     /// <summary>The share of rows with ink on both sides: high for a table, whose rows read across.</summary>
-    private static float CrossGutterRowPairing(List<OxTextSpan> spans, List<int> band, float splitX)
+    internal static float CrossGutterRowPairing(List<OxTextSpan> spans, List<int> band, float splitX)
     {
         var rows = RegionRows(spans, band);
         if (rows.Count == 0) return 0.0f;

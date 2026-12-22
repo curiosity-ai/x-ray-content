@@ -92,7 +92,13 @@ internal static class OxPageAssembler
     /// <paramref name="spans"/> is reordered in place by the two column repairs, exactly as
     /// upstream mutates <c>page_text_data.spans</c>.
     /// </summary>
-    public static PageAssembly Assemble(List<OxTextSpan> spans, float pageWidth)
+    public static PageAssembly Assemble(List<OxTextSpan> spans, float pageWidth) => Assemble(spans, null, pageWidth);
+
+    /// <summary>
+    /// Assembles <paramref name="spans"/>, or <paramref name="textFlow"/>, the same page in the order the structured
+    /// output reads it, unless the page is turned or drawn glyph by glyph (Rust `extract_page_text_column_aware`).
+    /// </summary>
+    public static PageAssembly Assemble(List<OxTextSpan> spans, List<OxTextSpan>? textFlow, float pageWidth)
     {
         if (spans.Count == 0) return new PageAssembly();
 
@@ -110,7 +116,7 @@ internal static class OxPageAssembler
 
         var assembly = rotated is null && IsFragmentedSpanList(spans)
             ? RebuildTextFromFragmentedSpans(spans)
-            : AssemblePageText(spans);
+            : AssemblePageText(rotated is null && textFlow is not null ? textFlow : spans);
         assembly.Text = OxLineWrapHyphens.Rejoin(assembly.Text);
 
         // The repaired text replaces the assembly's, but the line decomposition still

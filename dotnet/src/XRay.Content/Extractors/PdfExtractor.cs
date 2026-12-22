@@ -765,7 +765,10 @@ public sealed class PdfExtractor : IExtractor
                         var oxSpans = oxPage.Spans;
                         wordSpans = oxResult.WordSpans;
                         var assembly = XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.Assemble(
-                            XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(oxSpans), (float)pageWidth);
+                            XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(oxSpans),
+                            oxResult.TextFlow is { } flow
+                                ? XRay.Content.Internal.PdfOxide.Text.OxPageAssembler.WithoutObliqueWatermarks(flow) : null,
+                            (float)pageWidth);
                         pageText = assembly.Text;
                         lines = PdfPageText.LineSegsFromOx(assembly.Lines);
                         // Bridged AFTER assembly, so the word grid sees the column repairs' order.
