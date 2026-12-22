@@ -113,12 +113,17 @@ internal sealed class RuledPath
     public bool IsVertical(float tolerance) =>
         _axisShape && Bbox.Width < tolerance && Drawn.Height >= Drawn.Width;
 
-    /// <summary>Whether this is a frame around the whole page (elements/path.rs, <c>is_page_frame_rectangle</c>).</summary>
-    public bool IsPageFrame(in OxRect mediaBox)
+    /// <summary>
+    /// <paramref name="paths"/> without the rectangles that cover nine tenths of the page each way: a page's
+    /// background or frame, not a table's (elements/path.rs, <c>is_page_frame_rectangle</c>).
+    /// </summary>
+    public static List<PdfPath> WithoutPageFrames(List<PdfPath> paths, double pageWidth, double pageHeight)
     {
-        const float coverage = 0.9f;
-        if (!IsRectangle || !(mediaBox.Width > 0f) || !(mediaBox.Height > 0f)) return false;
-        return Bbox.Width >= mediaBox.Width * coverage && Bbox.Height >= mediaBox.Height * coverage;
+        const double coverage = 0.9;
+        if (!(pageWidth > 0) || !(pageHeight > 0) || !double.IsFinite(pageWidth) || !double.IsFinite(pageHeight)) return paths;
+        return paths.FindAll(p =>
+            !(Math.Abs(p.Bbox.Width) >= pageWidth * coverage && Math.Abs(p.Bbox.Height) >= pageHeight * coverage
+              && RectangleShape(p)));
     }
 
     private static bool RectangleShape(PdfPath path)

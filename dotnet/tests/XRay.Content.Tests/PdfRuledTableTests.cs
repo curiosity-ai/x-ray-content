@@ -231,4 +231,14 @@ public class PdfRuledTableTests
         var ruled = Assert.Single(Tables(rules.ToString()));
         Assert.Equal(["Blue part 3", "Blue part 4", "Blue part 5"], ruled.Cells.Select(r => r[0]));
     }
+
+    [Fact]
+    public void ARectangleOverTheWholePageIsNotATableRule()
+    {
+        // An A4 page: its background, a cell, and a thin bar across the page.
+        List<PdfPath> paths = [Fill(0, 0, 595, 842, 0.9f), Fill(100, 100, 80, 20, 0.9f), Fill(0, 50, 595, 1, 0.1f)];
+
+        Assert.Equal(paths.Skip(1), RuledPath.WithoutPageFrames(paths, 595, 842));
+        Assert.Equal(paths, RuledPath.WithoutPageFrames(paths, 0, 0));
+    }
 }

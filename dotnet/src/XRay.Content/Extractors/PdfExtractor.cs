@@ -843,7 +843,7 @@ public sealed class PdfExtractor : IExtractor
                     words = wordSpans is not null
                         ? PdfSpatialTables.WordsFromOxSpans(wordSpans)
                         : PdfSpatialTables.SpansToWords(spans);
-                    paths = extractor.Paths;
+                    paths = RuledPath.WithoutPageFrames(extractor.Paths, pageWidth, Math.Abs(mbUry - mbLly));
                 }
                 // AcroForm: interactive text-field values are stored as the widget's /V and are
                 // not drawn into the content stream when no appearance stream exists. pdf_oxide
