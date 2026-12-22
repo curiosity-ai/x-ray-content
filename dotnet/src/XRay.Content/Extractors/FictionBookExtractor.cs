@@ -202,7 +202,6 @@ public sealed class FictionBookExtractor : IExtractor
                     case "table": tableDepth++; break;
                     case "tr": inRow = true; currentRow = new List<string>(); break;
                     case "td" or "th" when inRow:
-                        reader.Budget.AddCells(1);
                         currentRow.Add(ExtractTextContent(reader));
                         break;
                 }
@@ -462,6 +461,7 @@ public sealed class FictionBookExtractor : IExtractor
                     // A table is nested directly inside the body, so parsing it here keeps it
                     // where the document put it.
                     var cells = ExtractTable(reader);
+                    cells = budget.Cells.Fit(cells, $"table {builder.TableCount + 1}");
                     if (cells.Count > 0) builder.PushTableFromCells(cells, null, null);
                 }
                 else if (tag == "body")
@@ -541,6 +541,7 @@ public sealed class FictionBookExtractor : IExtractor
                 else if (tag == "section" && inBody) sectionDepth = Math.Max(sectionDepth - 1, 0);
             }
         }
+        budget.Cells.Report(builder.Warnings, "fictionbook");
         return builder.Build();
     }
 
@@ -602,7 +603,8 @@ public sealed class FictionBookExtractor : IExtractor
         /// <summary>The next event, charged against the document's limits.</summary>
         public Ev Read()
         {
-            Budget.Step();
+            // Past a limit the document ends here, as if the file stopped at this point.
+            if (!Budget.Continue()) return new Ev(EvKind.Eof, "", "", Empty);
             var ev = Next();
             switch (ev.Kind)
             {
@@ -617,7 +619,7 @@ public sealed class FictionBookExtractor : IExtractor
                 // The Base64 of an embedded picture is one long run that is not read.
                 case EvKind.Text or EvKind.CData when !_inBinary:
                     Budget.CheckEntity(ev.Text);
-                    Budget.AccountText(Encoding.UTF8.GetByteCount(ev.Text));
+                    ev = ev with { Text = Budget.Fit(ev.Text) };
                     break;
             }
             foreach (var (name, value) in ev.Attributes) Budget.CheckAttr(name, value);

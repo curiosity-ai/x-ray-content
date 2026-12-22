@@ -519,7 +519,8 @@ internal sealed class XmlPullReader
     public XmlPullReader(string xml, SecurityLimits? limits = null)
     {
         _budget = new SecurityBudget(limits ?? new SecurityLimits());
-        _toks = Tokenize(xml, _budget);
+        // Counters of its own: were the steps to run out here, Read must still hand out what was read.
+        _toks = Tokenize(xml, new SecurityBudget(_budget.Limits));
     }
 
     public XmlToken Read()
@@ -544,8 +545,14 @@ internal sealed class XmlPullReader
                 break;
             case XmlEv.Text:
             case XmlEv.CData:
-                _budget.AccountText(Encoding.UTF8.GetByteCount(tok.Text.Trim()));
-                break;
+            {
+                string text = tok.Text.Trim();
+                string kept = _budget.Fit(text);
+                if (!_budget.Stopped) break;
+                // The text limit ends the document here, as if the file stopped at this point.
+                _i = _toks.Count;
+                return tok with { Text = kept };
+            }
         }
         return tok;
     }
@@ -609,7 +616,7 @@ internal sealed class XmlPullReader
                     {
                         int end = s.IndexOf("]]>", i + 9, StringComparison.Ordinal);
                         string body = end < 0 ? s.Substring(i + 9) : s.Substring(i + 9, end - (i + 9));
-                        budget.Step();
+                        if (!budget.Continue()) return result;
                         budget.CheckEntity(body);
                         result.Add(new XmlToken(XmlEv.CData, "", body, null));
                         i = end < 0 ? n : end + 3;
@@ -629,7 +636,7 @@ internal sealed class XmlPullReader
                     int gt = s.IndexOf('>', i + 2);
                     if (gt < 0) break;
                     string name = ParseName(s.Substring(i + 2, gt - (i + 2)).Trim());
-                    budget.Step();
+                    if (!budget.Continue()) return result;
                     result.Add(new XmlToken(XmlEv.End, name, "", null));
                     i = gt + 1;
                 }
@@ -641,7 +648,7 @@ internal sealed class XmlPullReader
                     bool empty = inner.EndsWith("/", StringComparison.Ordinal);
                     if (empty) inner = inner[..^1];
                     var (name, attrs) = ParseTag(inner);
-                    budget.Step();
+                    if (!budget.Continue()) return result;
                     result.Add(new XmlToken(empty ? XmlEv.Empty : XmlEv.Start, name, "", attrs));
                     i = gt + 1;
                 }
@@ -671,7 +678,7 @@ internal sealed class XmlPullReader
                 }
                 if (run.Length > 0)
                 {
-                    budget.Step();
+                    if (!budget.Continue()) return result;
                     string body = run.ToString();
                     budget.CheckEntity(body);
                     result.Add(new XmlToken(XmlEv.Text, "", body, null));

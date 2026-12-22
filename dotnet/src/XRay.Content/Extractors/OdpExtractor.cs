@@ -1,5 +1,6 @@
 // Ported from crates/xberg/src/extractors/odp.rs (OdpExtractor + extract_content).
 
+using XRay.Content.Internal.Archive;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
 using XRay.Content.Internal.Odf;
@@ -21,8 +22,7 @@ public sealed class OdpExtractor : IExtractor
     {
         byte[] bytes = content.ToArray();
 
-        using var stream = new MemoryStream(bytes, writable: false);
-        using var archive = ZipBombValidator.OpenValidated(stream, config.SecurityLimits);
+        using var archive = new ZipPackage(bytes, config.SecurityLimits);
         var doc = OdfPresentationParser.BuildInternalDocument(archive, config.SecurityLimits);
         doc.MimeType = mimeType;
 

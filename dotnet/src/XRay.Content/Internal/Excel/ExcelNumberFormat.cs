@@ -60,6 +60,18 @@ internal static class ExcelNumberFormat
             : RenderNumber(tokens, value);
     }
 
+    /// <summary>
+    /// A number with no format of its own, at the fifteen significant digits Excel keeps.
+    /// </summary>
+    /// <remarks>
+    /// Port of upstream's <c>format_excel_float</c>. A formula's result carries the binary noise
+    /// past those digits (<c>=0.1+0.2</c> is 0.30000000000000004), which Excel never shows.
+    /// </remarks>
+    public static string General(double value) =>
+        // Rounding the largest doubles up overflows; those keep the value as it is.
+        NumberText.Shortest(double.IsFinite(value) && NumberText.RoundTo15Digits(value) is var rounded
+            && double.IsFinite(rounded) ? rounded : value);
+
     /// <summary>Whether a format code renders its value as a date or a time.</summary>
     /// <remarks>
     /// Callers that keep dates and numbers apart — a reader deciding whether a cell is a date at
@@ -448,8 +460,7 @@ internal static class ExcelNumberFormat
         if (negative) value = -value;
 
         int decimals = tokens.Count(t => t.Kind == TokenKind.DecimalDigit);
-        string rounded = value.ToString(
-            "F" + decimals.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+        string rounded = FixedPoint(value, decimals);
         int dot = rounded.IndexOf('.');
         string integerDigits = dot < 0 ? rounded : rounded.Substring(0, dot);
         string decimalDigits = dot < 0 ? "" : rounded.Substring(dot + 1);
@@ -477,6 +488,42 @@ internal static class ExcelNumberFormat
 
         // Only the alignment padding is dropped, so trimming here removes nothing a reader wants.
         return sb.ToString().Trim();
+    }
+
+    /// <summary>
+    /// The magnitude <paramref name="value"/> with <paramref name="decimals"/> places, taken from the
+    /// fifteen significant digits Excel keeps.
+    /// </summary>
+    /// <remarks>
+    /// Printing the double itself shows its binary noise as soon as a format asks for more places
+    /// than it has: <c>.03</c> under twenty placeholders came out as <c>.02999999999999999889</c>.
+    /// It also rounds a half the wrong way where the nearest double lies below it (1.005 to two
+    /// places is 1.01 in Excel).
+    /// </remarks>
+    private static string FixedPoint(double value, int decimals)
+    {
+        // "d.ddddddddddddddE+xxx"
+        string scientific = value.ToString("E14", CultureInfo.InvariantCulture);
+        int e = scientific.IndexOf('E');
+        int point = int.Parse(scientific.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) + 1;
+        string digits = string.Concat(scientific.AsSpan(0, 1), scientific.AsSpan(2, e - 2));
+        if (point <= 0)
+        {
+            digits = new string('0', 1 - point) + digits;
+            point = 1;
+        }
+
+        int keep = point + decimals;
+        if (digits.Length < keep) digits = digits.PadRight(keep, '0');
+        bool up = digits.Length > keep && digits[keep] >= '5';
+        char[] kept = digits[..keep].ToCharArray();
+        for (int i = keep - 1; up && i >= 0; i--)
+        {
+            up = kept[i] == '9';
+            kept[i] = up ? '0' : (char)(kept[i] + 1);
+        }
+        string whole = (up ? "1" : "") + new string(kept, 0, point);
+        return decimals == 0 ? whole : $"{whole}.{new string(kept, point, decimals)}";
     }
 
     /// <summary>

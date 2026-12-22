@@ -716,6 +716,16 @@ public class WordPerfectTests
         Assert.Equal(1, events.Count(e => e.Kind == WpdEventKind.TableEnd));
     }
 
+    /// <summary>A definition of more columns than the format has is cut to them, and says so.</summary>
+    [Fact]
+    public void Wp5TableColumnsPastTheFormatsLimitAreReported()
+    {
+        byte[] file = Wp5Header(0x00, 0x0a, [.. Wp5TableDefinition(40), .. Wp5Group(0xDC, 0x01, 0, 0, 0, 0), .. Wp5Cell(0), .. "A1"u8]);
+        var doc = Assert.Single(new XRay.Content.Core.Extractor().Extract(
+            XRay.Content.Core.ExtractInput.FromBytes(file, "application/vnd.wordperfect"), new XRay.Content.Core.ExtractionConfig()).Results);
+        Assert.Contains("40 columns", Assert.Single(doc.ProcessingWarnings).Message);
+    }
+
     /// <summary>A 5.x slot the row above covers produces no cell of its own.</summary>
     [Fact]
     public void Wp5BoundFromAboveEmitsNoCell()

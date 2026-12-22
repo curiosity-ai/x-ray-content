@@ -60,6 +60,7 @@ internal sealed class DocxBodyWalker
     private readonly SecurityBudget _budget;
     private readonly List<ProcessingWarning> _warnings;
     private readonly bool _trackLinks;
+    private readonly DocxParts? _parts;
 
     private readonly Stack<TableState> _tables = new();
     private DocxParagraph? _bodyParagraph;
@@ -105,16 +106,25 @@ internal sealed class DocxBodyWalker
         public int DeletedCells, LiveCells;
         public readonly List<DocxRow> RowsWithDeletedCells = new();
 
+        /// <summary>The text of boxes anchored in the paragraph being read.</summary>
+        public readonly List<DocxParagraph> Boxes = new();
+
+        /// <summary>Whether the limit of cells was reached in this table: nothing more is added to it.</summary>
+        public bool Cut;
+
         public bool InDeletedContent => RowDeleted || CellDeleted;
     }
 
     public DocxBodyWalker(
-        Dictionary<string, string> rels, SecurityBudget budget, List<ProcessingWarning> warnings, bool trackLinks)
+        Dictionary<string, string> rels, SecurityBudget budget, List<ProcessingWarning> warnings, bool trackLinks,
+        DocxParts? parts = null)
     {
         _rels = rels;
         _budget = budget;
         _warnings = warnings;
         _trackLinks = trackLinks;
+        _parts = parts;
+        _spareSlots = Math.Min(Math.Max(0, budget.Limits.MaxTableCells), long.MaxValue / SlotsPerCell) * SlotsPerCell;
     }
 
     public bool IsDeletedNote(DocxNoteRef note) =>
@@ -142,7 +152,12 @@ internal sealed class DocxBodyWalker
                 parent = parent.Parent!;
             }
 
-            _budget.Step();
+            // Out of steps or text: leave what is open in good order, so that what was read stands.
+            if (!_budget.Continue())
+            {
+                node = null;
+                continue;
+            }
             if (node is XElement element)
             {
                 _budget.Enter();
@@ -190,16 +205,13 @@ internal sealed class DocxBodyWalker
                 if (_inFieldInstruction)
                 {
                     _link = null;
-                    string instruction = e.Value;
-                    _budget.CheckEntity(instruction);
-                    _budget.AccountText(instruction.Length);
-                    _instruction.Append(instruction);
+                    _instruction.Append(_budget.Fit(e.Value));
                 }
                 return false;
             case "delText": return false;
             case "tab" or "ptab": AppendGlyph("\t"); return false;
             case "noBreakHyphen": AppendGlyph("\u2011"); return false;
-            case "sym": AppendGlyph(Symbol(e)); return false;
+            case "sym": AppendGlyph(ReadSymbol(e)); return false;
             case "br" or "cr":
                 if (e.Name.LocalName == "br" && DocxReader.Attr(e, "type") == "page")
                 {
@@ -311,8 +323,7 @@ internal sealed class DocxBodyWalker
 
     private void AppendText(string text)
     {
-        _budget.CheckEntity(text);
-        _budget.AccountText(text.Length);
+        text = _budget.Fit(text);
         _runText.Append(text);
         if (text.Length > 0) _textSinceBreak = true;
     }
@@ -325,25 +336,17 @@ internal sealed class DocxBodyWalker
         _textSinceBreak = true;
     }
 
-    private string Symbol(XElement e)
+    private string ReadSymbol(XElement e)
     {
-        string? code = DocxReader.Attr(e, "char");
-        if (MapSymbol(code) is { } mapped) return mapped;
-        if (_run is not null)
-            DocxReader.Warn(_warnings, $"Could not map w:sym character code '{code}' in font '{DocxReader.Attr(e, "font")}'; "
-                                       + "inserted a placeholder");
-        return "\uFFFD";
+        string text = Symbol(e);
+        if (text == SymbolFonts.Unknown && _run is not null)
+            DocxReader.Warn(_warnings, $"Could not map w:sym character code '{DocxReader.Attr(e, "char")}' in font "
+                                       + $"'{DocxReader.Attr(e, "font")}'; inserted a placeholder");
+        return text;
     }
 
-    private static string? MapSymbol(string? code)
-    {
-        if (code is null) return null;
-        var digits = code.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? code.AsSpan(2) : code;
-        return uint.TryParse(digits, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var value)
-               && Rune.IsValid(value)
-            ? new Rune(value).ToString()
-            : null;
-    }
+    /// <summary>The character a <c>w:sym</c> shows, which depends on its font.</summary>
+    private static string Symbol(XElement e) => SymbolFonts.Decode(DocxReader.Attr(e, "font"), DocxReader.Attr(e, "char"));
 
     private static void ReadRunProperties(XElement rPr, DocxRun run)
     {
@@ -375,17 +378,18 @@ internal sealed class DocxBodyWalker
 
     private void AddMath(string latex, bool display)
     {
-        if (latex.Length == 0 || _dropped > 0) return;
-        _budget.AccountText(latex.Length);
+        // An equation cut short is no equation.
+        if (latex.Length == 0 || _dropped > 0 || _budget.Fit(latex).Length < latex.Length) return;
         CurrentParagraph?.Runs.Add(new DocxRun { MathLatex = latex, MathDisplay = display });
         _textSinceBreak = true;
     }
 
     private void NoteReference(XElement e, bool isEndnote)
     {
-        if (_run is null || DocxReader.Attr(e, "id") is not { } id || id is "-1" or "0") return;
+        if (_run is null || DocxReader.Attr(e, "id") is not { } id) return;
 
         var note = new DocxNoteRef(id, isEndnote);
+        if (id == "-1" || _parts?.Separators.Contains(note.Key) == true) return;
         bool recorded = _dropped == 0 && (_tables.Count > 0 || _bodyParagraph is not null);
         if (InDeletedContent) _notesInDeletedCells.Add(note.Key);
         if (!recorded) return;
@@ -441,6 +445,8 @@ internal sealed class DocxBodyWalker
         {
             if (table.Paragraph is { } inCell) table.Cell?.Paragraphs.Add(inCell);
             table.Paragraph = null;
+            table.Cell?.Paragraphs.AddRange(table.Boxes);
+            table.Boxes.Clear();
             return;
         }
         if (_bodyParagraph is not { } paragraph) return;
@@ -591,6 +597,18 @@ internal sealed class DocxBodyWalker
     private void AddDrawing(DocxDrawing drawing)
     {
         if (_dropped > 0) return;
+        for (int i = 0; i < drawing.TextBoxes.Count; i++)
+        {
+            drawing.TextBoxes[i] = _budget.Fit(drawing.TextBoxes[i]);
+            // A box drawn over a table is content of the cell it hangs on (a bar of a schedule, a note on a
+            // field), and read apart from it says nothing.
+            if (_tables.TryPeek(out var table) && table.Cell is not null)
+                foreach (string line in drawing.TextBoxes[i].Split('\n'))
+                    table.Boxes.Add(new DocxParagraph { Runs = { new DocxRun { Text = line } } });
+        }
+        drawing.TextBoxes.RemoveAll(text => text.Length == 0 || _tables.TryPeek(out var table) && table.Cell is not null);
+        if (drawing is { TextBoxes.Count: 0, ImageRid: null, HasDescription: false }) return;
+
         Drawings.Add(drawing);
         Elements.Add(new DocElement { Kind = DocElementKind.Drawing, Drawing = drawing });
         _textSinceBreak = true;
@@ -599,11 +617,11 @@ internal sealed class DocxBodyWalker
     /// <summary>A VML shape contributes only the text of its text box.</summary>
     private void AddVmlTextBox(XElement e)
     {
-        string text = TextBoxText(e);
-        if (text.Length > 0) AddDrawing(new DocxDrawing { TextBoxContent = text });
+        var boxes = TextBoxes(e);
+        if (boxes.Count > 0) AddDrawing(new DocxDrawing { TextBoxes = boxes });
     }
 
-    private static DocxDrawing ParseDrawing(XElement drawing)
+    private DocxDrawing ParseDrawing(XElement drawing)
     {
         var draw = new DocxDrawing();
         XElement? Find(string name) => drawing.Descendants().FirstOrDefault(e => e.Name.LocalName == name);
@@ -631,17 +649,18 @@ internal sealed class DocxBodyWalker
             draw.Offset = (Offset("positionH"), Offset("positionV"));
         }
 
-        string text = TextBoxText(drawing);
-        if (text.Length > 0) draw.TextBoxContent = text;
+        draw.TextBoxes = TextBoxes(drawing);
+        if (_parts?.DrawnText(drawing) is { } drawn) draw.TextBoxes.Add(drawn);
         return draw;
     }
 
     /// <summary>
-    /// The text of a shape's text boxes: one line per paragraph, empty ones left out. Ports
-    /// <c>collect_txbx_content_text</c> (<c>drawing.rs</c>).
+    /// The text of each of a shape's text boxes (a group has many): one line per paragraph, empty ones
+    /// left out. Ports <c>collect_txbx_content_text</c> (<c>drawing.rs</c>).
     /// </summary>
-    private static string TextBoxText(XElement shape)
+    private static List<string> TextBoxes(XElement shape)
     {
+        var boxes = new List<string>();
         var lines = new List<string>();
         var line = new StringBuilder();
         foreach (var box in shape.Descendants().Where(e => e.Name.LocalName == "txbxContent"))
@@ -660,15 +679,19 @@ internal sealed class DocxBodyWalker
                         "ptab" => "\t",
                         "br" or "cr" => "\n",
                         "noBreakHyphen" => "\u2011",
-                        "sym" => MapSymbol(DocxReader.Attr(e, "char")) ?? "\uFFFD",
+                        "sym" => Symbol(e),
+                        "oMath" when OmmlMath.ConvertOMath(e) is { Length: > 0 } latex => "$" + latex + "$",
                         _ => null,
                     };
                     if (glyph is not null && IsVisibleIn(e, paragraph, box)) line.Append(glyph);
                 }
                 if (line.Length > 0) lines.Add(line.ToString());
             }
+            string text = string.Join("\n", lines);
+            if (!string.IsNullOrWhiteSpace(text)) boxes.Add(text);
+            lines.Clear();
         }
-        return string.Join("\n", lines);
+        return boxes;
     }
 
     /// <summary>Whether a text box's glyph belongs to this paragraph (not one nested in it) and shows.</summary>
@@ -680,7 +703,7 @@ internal sealed class DocxBodyWalker
             if (ancestor == box) return true;
             if (ancestor == paragraph) inside = false;
             else if (inside && ancestor.Name.LocalName == "p") return false;
-            if (ancestor.Name.LocalName is "moveFrom" or "Fallback") return false;
+            if (ancestor.Name.LocalName is "moveFrom" or "Fallback" or "oMath") return false;
             if (ancestor.Name.LocalName == "sdtContent" && ReadControl(ancestor.Parent!).Placeholder) return false;
         }
         return true;
@@ -740,8 +763,7 @@ internal sealed class DocxBodyWalker
 
     private void AddPadding(DocxRow row, uint columns)
     {
-        _budget.AddCells(columns);
-        row.Cells.Add(new DocxCell { GridSpan = columns, IsGridPadding = true });
+        if (_tables.Count > 1 || TakeSlots(columns)) row.Cells.Add(new DocxCell { GridSpan = columns, IsGridPadding = true });
     }
 
     private void EndCell()
@@ -756,7 +778,13 @@ internal sealed class DocxBodyWalker
             table.DeletedCells++;
             return;
         }
-        _budget.AddCells(cell.GridSpan);
+        // A nested table is text of the cell around it, not a grid of its own.
+        if (_tables.Count == 1)
+        {
+            table.Cut |= cell.Paragraphs.Exists(paragraph => DocxRuns.HasText(paragraph.Runs)) && !_budget.Cells.TryTake();
+            if (table.Cut) return;
+            if (!TakeSlots(cell.GridSpan)) cell.GridSpan = 1;
+        }
         table.LiveCells++;
         table.Row?.Cells.Add(cell);
     }
@@ -772,11 +800,57 @@ internal sealed class DocxBodyWalker
             _textSinceBreak = table.TextSinceBreakBeforeRow;
             return;
         }
-        if (table.DeletedCells > 0 && table.LiveCells == 0) return;
+        if ((table.DeletedCells > 0 || table.Cut) && table.LiveCells == 0) return;
 
         if (table.GridAfter > 0) AddPadding(row, table.GridAfter);
         if (table.DeletedCells > 0) table.RowsWithDeletedCells.Add(row);
         table.Table.Rows.Add(row);
+    }
+
+    /// <summary>Grid positions a document may have for each cell the limit allows it.</summary>
+    private const long SlotsPerCell = 4;
+
+    /// <summary>
+    /// Grid positions that hold no cell of their own and may still be laid out. A span of a thousand columns costs the
+    /// file a few bytes and the grid a thousand strings.
+    /// </summary>
+    private long _spareSlots;
+
+    private bool TakeSlots(long count)
+    {
+        if (count <= _spareSlots)
+        {
+            _spareSlots -= count;
+            return true;
+        }
+        LimitWarnings.Note("max_table_cells", "docx",
+            $"Tables span more than {LimitWarnings.Number(_budget.Limits.MaxTableCells)} table cells (max_table_cells); "
+            + "blank columns past them were left out.");
+        return false;
+    }
+
+    /// <summary>
+    /// Keep a table's rectangle, its rows times its widest row, within what is left. Only a table with one row far
+    /// wider than the others loses anything: the end of that row.
+    /// </summary>
+    private void FitRectangle(DocxTable table)
+    {
+        if (table.Rows.Count == 0) return;
+        long width = table.Rows.Max(row => row.Cells.Sum(cell => (long)cell.GridSpan));
+        long blanks = width * table.Rows.Count - table.Rows.Sum(row => row.Cells.Sum(cell => (long)cell.GridSpan));
+        if (blanks <= 0 || TakeSlots(blanks)) return;
+
+        width = Math.Max(1, _spareSlots / table.Rows.Count);
+        foreach (var row in table.Rows)
+        {
+            long taken = 0;
+            int kept = 0;
+            while (kept < row.Cells.Count && (taken += row.Cells[kept].GridSpan) <= width) kept++;
+            if (kept == row.Cells.Count) continue;
+            row.Cells.RemoveRange(kept, row.Cells.Count - kept);
+            _budget.Cells.NoteCut("a table row far wider than the rest of its table");
+        }
+        _spareSlots = 0;
     }
 
     private void EndTable()
@@ -786,7 +860,7 @@ internal sealed class DocxBodyWalker
 
         // A row that lost a cell keeps the table's width, or its later cells would read under the
         // wrong columns.
-        static uint Width(DocxRow row) => (uint)row.Cells.Sum(cell => cell.GridSpan);
+        static uint Width(DocxRow row) => (uint)Math.Min(uint.MaxValue, row.Cells.Sum(cell => (long)cell.GridSpan));
         if (state.RowsWithDeletedCells.Count > 0)
         {
             uint width = table.Rows.Max(Width);
@@ -801,6 +875,13 @@ internal sealed class DocxBodyWalker
             return;
         }
 
+        if (state.Cut)
+        {
+            string name = $"table {Tables.Count + 1}";
+            if (table.Rows.Count == 0) _budget.Cells.NoteLeftOut(name);
+            else _budget.Cells.NoteCut($"{name} (after {table.Rows.Count} rows)");
+        }
+        FitRectangle(table);
         Tables.Add(table);
         Elements.Add(new DocElement { Kind = DocElementKind.Table, Table = table });
         _textSinceBreak = _pendingTableBreaks == 0;

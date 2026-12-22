@@ -36,7 +36,7 @@ internal sealed class MystMarkdown
             && !content.Contains(")=", StringComparison.Ordinal)) return content;
         var output = new StringBuilder(content.Length);
         var myst = new MystMarkdown(budget);
-        myst.Render(SplitLines(content), 0, output);
+        budget.Keep(() => myst.Render(SplitLines(content), 0, output));
         return output.ToString();
     }
 
@@ -293,31 +293,34 @@ internal sealed class MystMarkdown
             cells.Add(new JsonObject { ["cell_type"] = "markdown", ["metadata"] = new JsonObject(), ["source"] = source });
         }
 
-        for (int i = 0; i < lines.Count;)
+        budget.Keep(() =>
         {
-            budget.Step();
-            if (ParseDirective(lines[i].Trim()) is not { Fence: 0, Kind: "code-cell" } directive) { i++; continue; }
-            hasCode = true;
-            PushMarkdown(i);
-            int end = myst.ClosingLine(lines, i + 1, "```");
-            var (options, body) = myst.ParseOptions(lines, i + 1, end);
-            var cell = new JsonObject();
-            var tags = options.GetValueOrDefault("tags", "").TrimStart('[').TrimEnd(']').Split(',')
-                .Select(tag => tag.Trim().Trim('\'', '"')).Where(tag => tag.Length > 0).Select(tag => (JsonNode)tag).ToArray();
-            if (tags.Length > 0) cell["tags"] = new JsonArray(tags);
-            if (directive.Argument.Length > 0) cell["language"] = directive.Argument;
-            cells.Add(new JsonObject
+            for (int i = 0; i < lines.Count;)
             {
-                ["cell_type"] = "code",
-                ["metadata"] = cell,
-                ["source"] = string.Join('\n', lines[body..end].AsSpan()),
-                ["execution_count"] = null,
-                ["outputs"] = new JsonArray(),
+                budget.Step();
+                if (ParseDirective(lines[i].Trim()) is not { Fence: 0, Kind: "code-cell" } directive) { i++; continue; }
+                hasCode = true;
+                PushMarkdown(i);
+                int end = myst.ClosingLine(lines, i + 1, "```");
+                var (options, body) = myst.ParseOptions(lines, i + 1, end);
+                var cell = new JsonObject();
+                var tags = options.GetValueOrDefault("tags", "").TrimStart('[').TrimEnd(']').Split(',')
+                    .Select(tag => tag.Trim().Trim('\'', '"')).Where(tag => tag.Length > 0).Select(tag => (JsonNode)tag).ToArray();
+                if (tags.Length > 0) cell["tags"] = new JsonArray(tags);
+                if (directive.Argument.Length > 0) cell["language"] = directive.Argument;
+                cells.Add(new JsonObject
+                {
+                    ["cell_type"] = "code",
+                    ["metadata"] = cell,
+                    ["source"] = string.Join('\n', lines[body..end].AsSpan()),
+                    ["execution_count"] = null,
+                    ["outputs"] = new JsonArray(),
             });
             i = markdown = Math.Min(end + 1, lines.Count);
         }
+        });
         if (!hasCode) return null;
-        PushMarkdown(lines.Count);
+        if (!budget.Stopped) PushMarkdown(lines.Count);
         return new JsonObject { ["cells"] = cells, ["metadata"] = metadata.DeepClone(), ["nbformat"] = 4, ["nbformat_minor"] = 5 };
     }
 }

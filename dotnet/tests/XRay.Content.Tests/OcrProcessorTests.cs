@@ -53,6 +53,56 @@ public sealed class OcrProcessorTests
         public void Dispose() { }
     }
 
+    /// <summary>A recognizer that takes a given time, by default far longer than any ceiling tested, and obeys its token.</summary>
+    private sealed class SlowEngine(CancellationTokenSource? caller = null, int milliseconds = 30_000) : IOcrEngine
+    {
+        public OcrImageResult Recognize(ReadOnlySpan<byte> imageBytes, CancellationToken cancellationToken = default)
+        {
+            caller?.Cancel();
+            cancellationToken.WaitHandle.WaitOne(milliseconds);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new OcrImageResult("recognised text", 1);
+        }
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// The ceiling abandons a slow image; switched off, by the general switch or by a ceiling that
+    /// is not positive, the same image is read.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 20, 0)]
+    [InlineData(false, 20, 1)]
+    [InlineData(true, 0, 1)]
+    [InlineData(true, -1, 1)]
+    public void TheImageTimeoutCanBeSwitchedOff(bool enforce, int milliseconds, int expected)
+    {
+        var doc = DocumentWithImage();
+        var ocr = new OcrOptions { Mode = OcrMode.AllImages, PerImageTimeout = TimeSpan.FromMilliseconds(milliseconds) };
+        OcrProcessor.Process(doc, Array.Empty<byte>(), PngMime,
+            new ExtractionConfig { Ocr = ocr, Options = new XRayOptions { EnforceTimeLimits = enforce } },
+            _ => new SlowEngine(milliseconds: expected == 0 ? 30_000 : 200));
+
+        Assert.Equal(expected, OcrTexts(doc).Count);
+        Assert.Equal(1 - expected, doc.ProcessingWarnings.Count);
+        Assert.Equal(TimeSpan.FromMilliseconds(milliseconds), ocr.PerImageTimeout); // the caller's object is not touched
+    }
+
+    /// <summary>With the time limits off, the caller's token still stops a recognition.</summary>
+    [Fact]
+    public void TheCallersTokenStillStopsARecognitionWithoutTimeLimits()
+    {
+        using var source = new CancellationTokenSource();
+        var config = new ExtractionConfig
+        {
+            Ocr = new OcrOptions { Mode = OcrMode.AllImages },
+            Options = new XRayOptions { EnforceTimeLimits = false },
+        };
+        using (Cancel.Begin(source.Token))
+            Assert.ThrowsAny<OperationCanceledException>(() => OcrProcessor.Process(
+                DocumentWithImage(), Array.Empty<byte>(), PngMime, config, _ => new SlowEngine(source)));
+    }
+
     /// <summary>A document carrying one image, referenced by an image element between two
     /// paragraphs — the shape that makes inline placement observable.</summary>
     private static InternalDocument DocumentWithImage(int imageBytes = 64 * 64 * 3)

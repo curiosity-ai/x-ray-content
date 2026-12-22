@@ -86,6 +86,7 @@ internal sealed class DocReader
     private readonly DocPapx.ListTables _lists;
     private readonly DocCharacters _characters;
     private readonly DocPictures? _pictures;
+    private readonly SecurityBudget _pictureBudget;
 
     private DocReader(
         CompoundFile file, byte[] word, byte[] table, int pairs, bool readPictures, SecurityLimits limits,
@@ -93,8 +94,10 @@ internal sealed class DocReader
     {
         (_word, _table, _pairs, _budget, _warnings) = (word, table, pairs, budget, warnings);
         _lists = DocPapx.ListTables.Build(word, table, pairs);
-        _characters = DocCharacters.Read(word, table, pairs, _lists.Index, budget, warnings);
-        if (readPictures) _pictures = new DocPictures(file, word, table, pairs, _characters, limits, budget, warnings);
+        // Budgets of their own: formatting or pictures past a limit must not cost the text.
+        _characters = DocCharacters.Read(word, table, pairs, _lists.Index, new SecurityBudget(limits), warnings);
+        _pictureBudget = new SecurityBudget(limits);
+        if (readPictures) _pictures = new DocPictures(file, word, table, pairs, _characters, limits, _pictureBudget, warnings);
     }
 
     public static DocContent Read(
@@ -192,14 +195,13 @@ internal sealed class DocReader
                     + $"the WordDocument stream ({_word.Length} bytes); the piece's text beyond the stream end was dropped");
                 length = available;
             }
-            _budget.AccountText(length);
 
             var properties = DocCharacters.OfPiece(BinaryPrimitives.ReadUInt16LittleEndian(descriptor[6..]), groups);
             badProperties |= properties.Malformed;
             int story = 0;
             for (long k = 0; k < length; k++)
             {
-                Cancel.Every((int)k, 0xFFFF);
+                if ((k & (TextBlock - 1)) == 0 && !Charge(Math.Min(TextBlock, length - k))) return;
                 int at = (int)(offset + k * width);
                 char c = compressed ? OleUtil.Cp1252ToChar(_word[at]) : (char)(_word[at] | (_word[at + 1] << 8));
                 uint after = (uint)(at + width);
@@ -218,6 +220,15 @@ internal sealed class DocReader
         }
         if (badProperties)
             Warn("Missing or malformed DOC piece character properties were ignored; text and CHPX formatting were preserved");
+    }
+
+    /// <summary>Characters charged at a time.</summary>
+    private const int TextBlock = 4096;
+
+    private bool Charge(long characters)
+    {
+        Cancel.ThrowIfRequested();
+        return _budget.Keep(() => _budget.AccountText(characters));
     }
 
     /// <summary>
@@ -243,7 +254,7 @@ internal sealed class DocReader
     {
         var content = new DocContent();
         var positions = ReadParagraphs(stories[0], content.Paragraphs);
-        _pictures?.Read(positions, content.Pictures);
+        if (_pictures is not null) _pictureBudget.Keep(() => _pictures.Read(positions, content.Pictures));
 
         var subdocuments = content.Subdocuments;
         AddStories(stories[1], FootnoteTexts, DocStoryKind.Footnote, "Footnote table (PlcffndTxt)", "footnote text is reported as one footnote");

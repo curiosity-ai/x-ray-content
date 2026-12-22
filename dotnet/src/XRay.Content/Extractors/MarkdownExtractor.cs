@@ -42,11 +42,11 @@ public sealed class MarkdownExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Upstream's one-line growth guard: the input's own size is charged against
-        // `max_content_size` before parsing, so a document too large to render is refused
-        // rather than rendered and then found to be too large.
+        // Upstream charges the input's own size against `max_content_size` before parsing, and
+        // refuses a file over it. Here the text up to the limit is read, with a warning.
+        content = SecurityBudget.FromConfig(config).FitInput(content);
+        // Its own counter: rewriting MyST markup can add to the text.
         var budget = SecurityBudget.FromConfig(config);
-        budget.AccountText(content.Length);
         var decoded = SourceText.Decode(content);
         string text = decoded.Text;
         var (yaml, remaining, warning) = ExtractFrontmatter(text);
@@ -58,7 +58,7 @@ public sealed class MarkdownExtractor : IExtractor
             if (title is not null) metadata.Title = title;
         }
 
-        if (MystMarkdown.ParseNotebook(yaml, remaining, budget) is { } notebook)
+        if (MystMarkdown.ParseNotebook(yaml, remaining, SecurityBudget.FromConfig(config)) is { } notebook)
         {
             var cells = JupyterExtractor.RenderTextNotebook(notebook, mimeType, config, budget);
             foreach (var (key, value) in cells.Metadata.Additional) metadata.Additional[key] = value;

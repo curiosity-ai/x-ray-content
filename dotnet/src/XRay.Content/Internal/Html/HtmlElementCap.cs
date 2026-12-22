@@ -24,10 +24,33 @@ internal sealed class HtmlElementCap(SecurityLimits? limits)
         return count;
     }
 
-    public void Charge(string html)
+    /// <summary>Whether a page went over the limit. The rest of the input is then left out.</summary>
+    public bool Reached => _seen > _max;
+
+    /// <summary>
+    /// The page, or its start up to the limit, which a warning then says. Upstream refuses the page; a parser of
+    /// HTML reads the start of one as well as the whole.
+    /// </summary>
+    public string Fit(string html)
     {
-        _seen += CountTags(html);
-        if (_seen > _max) throw SecurityException.TooManyHtmlElements(_seen, _max);
+        if (Reached) return "";
+        long tags = CountTags(html);
+        if (tags <= _max - _seen)
+        {
+            _seen += tags;
+            return html;
+        }
+        int at = -1;
+        while (true)
+        {
+            at = html.IndexOf('<', at + 1);
+            Cancel.Every(_seen, 0xFFF);
+            if (at + 1 < html.Length && (char.IsAsciiLetter(html[at + 1]) || html[at + 1] is '!' or '?' or '/') && ++_seen > _max) break;
+        }
+        LimitWarnings.Note("max_html_elements", "security_limits",
+            $"Extraction stopped at the limit of {LimitWarnings.Number(_max)} HTML tags (max_html_elements); what came before was "
+            + "kept. Raise the limit to extract the rest.");
+        return html[..at];
     }
 
     /// <summary>Whether a page of its own is within the limit.</summary>

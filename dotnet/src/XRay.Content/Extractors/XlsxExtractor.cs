@@ -56,11 +56,12 @@ public sealed class XlsxExtractor : IExtractor
             _ => ".xlsx",
         };
 
+        var budget = SecurityBudget.FromConfig(config);
         bool officeMetadata = extension is ".xlsx" or ".xlsm" or ".xlam" or ".xltm";
         var workbook = extension == ".xlsb"
-            ? XlsbReader.Read(content, config.Options.ExcelNumberFormats, config.SecurityLimits)
-            : XlsxReader.Read(content, officeMetadata, config.Options.ExcelNumberFormats, config.SecurityLimits, config.Options.ExcelVisibleCellsOnly);
-        var doc = WorkbookToInternalDocument(workbook, config.OutputFormat);
+            ? XlsbReader.Read(content, config.Options.ExcelNumberFormats, budget)
+            : XlsxReader.Read(content, officeMetadata, config.Options.ExcelNumberFormats, budget, config.Options.ExcelVisibleCellsOnly);
+        var doc = WorkbookToInternalDocument(workbook, config.OutputFormat, budget);
         doc.MimeType = mimeType;
         // A workbook's pictures are not cells, so nothing above records them; the OCR pass reads
         // them off the document. `xl/media/` is the OOXML store, `Pictures/` the ODF one.
@@ -68,9 +69,9 @@ public sealed class XlsxExtractor : IExtractor
         return doc;
     }
 
-    private static InternalDocument WorkbookToInternalDocument(ExcelWorkbook workbook, OutputFormat format)
+    private static InternalDocument WorkbookToInternalDocument(ExcelWorkbook workbook, OutputFormat format, SecurityBudget budget)
     {
-        var doc = WorkbookDocument.Build(workbook, format);
+        var doc = SheetDocument.Build(workbook, format, budget);
 
         var excelMeta = new ExcelMetadata
         {

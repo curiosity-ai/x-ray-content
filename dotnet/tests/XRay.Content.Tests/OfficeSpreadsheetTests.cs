@@ -79,21 +79,22 @@ public class OfficeSpreadsheetTests
         var document = Read(Workbook([
             "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"1048576\"><c r=\"XFD1048576\"><v>2</v></c></row>",
             "<row r=\"1\"><c r=\"A1\"><v>3</v></c></row>"]));
-        Assert.Equal([["1"]], Cells(document));
+        Assert.Equal([["1", ""], ["", "2"]], Cells(document));
         Assert.Equal([["3"]], Cells(document, 1));
-        Assert.Contains("'S1' was cut after 1 rows", Assert.Single(document.ProcessingWarnings!).Message);
+        Assert.Contains("no content was lost: sheet \"S1\"", Assert.Single(document.ProcessingWarnings!).Message);
     }
 
     [Fact]
-    public void ASheetOverTheLimitKeepsTheRowsThatFit()
+    public void ASheetOverTheLimitKeepsTheCellsThatFit()
     {
         string row(int r) => $"<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\"><f>A{r}</f><v>{r}</v></c></row>";
         var document = Read(Workbook([row(1) + row(2) + row(3), row(1), "<row r=\"1\"><c r=\"A1\"><v>9</v></c></row>"]),
             limits: new SecurityLimits { MaxTableCells = 5 });
-        Assert.Equal(new[] { new[] { "1", "1" }, new[] { "2", "2" } }, Cells(document));
+        Assert.Equal(new[] { new[] { "1", "1" }, new[] { "2", "2" }, new[] { "3", "" } }, Cells(document));
         Assert.Equal("A1=A1; A2=A2", document.Metadata.Additional["formulas_S1"].GetString());
-        Assert.Equal("9", Cells(document, 1)[0][0]);
-        Assert.Equal(["S1", "S2"], document.ProcessingWarnings!.Select(w => w.Message.Split('\'')[1]));
+        Assert.Single(document.Tables);
+        Assert.EndsWith("Cut short: sheet \"S1\" (after cell A3). Left out: sheet \"S2\", sheet \"S3\". Raise the limit to extract the rest.",
+            Assert.Single(document.ProcessingWarnings!).Message);
     }
 
     [Fact]
@@ -153,8 +154,8 @@ public class OfficeSpreadsheetTests
     {
         var document = Ods("<table:table-row><table:table-cell office:value-type=\"float\" office:value=\"1\"/></table:table-row>"
             + "<table:table-row table:number-rows-repeated=\"1048575\"><table:table-cell table:number-columns-repeated=\"16384\" office:value-type=\"float\" office:value=\"2\"/></table:table-row>");
-        Assert.Empty(document.Tables);
-        Assert.Contains("was skipped", Assert.Single(document.ProcessingWarnings!).Message);
+        Assert.Equal(1_000_000, Cells(document).Sum(row => row.Count(cell => cell.Length > 0)));
+        Assert.Contains("Cut short: sheet", Assert.Single(document.ProcessingWarnings!).Message);
     }
 
     [Fact]

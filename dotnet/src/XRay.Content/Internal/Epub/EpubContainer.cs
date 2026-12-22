@@ -2,8 +2,8 @@
 // EPUB ZIP archive and container.xml / href-resolution utilities.
 
 using XRay.Content.Core;
+using XRay.Content.Internal.Archive;
 using XRay.Content.Types;
-using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
 
@@ -56,26 +56,24 @@ internal static class EpubContainer
         throw new EpubParseException("No rootfile found in container.xml");
     }
 
-    /// <summary>Most bytes read of one member. Ports <c>MAX_EPUB_MEMBER_SIZE</c>.</summary>
-    private const long MaxMemberSize = 16 * 1024 * 1024;
-
     /// <summary>
     /// A member by its path. A manifest writes its hrefs as URLs, so the path arrives decoded; a package whose
     /// entry name holds a literal <c>%</c> needs the name as written.
     /// </summary>
-    private static ZipArchiveEntry? Find(ZipArchive archive, string path) =>
+    private static ZipPackage.ZipPart? Find(ZipPackage archive, string path) =>
         archive.GetEntry(path) ?? archive.GetEntry(Uri.EscapeDataString(path).Replace("%2F", "/"));
 
     /// <summary>
     /// Read a text member in the encoding it declares. Throws when it is missing or is not text: an encrypted or
-    /// binary member must not read as replacement characters. Mirrors `read_file_from_zip`.
+    /// binary member must not read as replacement characters. Mirrors `read_file_from_zip`, without its ceiling of
+    /// 16 MiB a member: the limits of the package are what bounds one, by a <see cref="SecurityException"/>.
     /// </summary>
-    public static string ReadFileFromZip(ZipArchive archive, string path)
+    public static string ReadFileFromZip(ZipPackage archive, string path)
     {
         var entry = Find(archive, path) ?? throw new EpubParseException($"File not found in EPUB: {path}");
         byte[] bytes;
-        try { bytes = ZipBombValidator.ReadBounded(entry, MaxMemberSize); }
-        catch (Exception e) when (Cancel.NotCancelling) { throw new EpubParseException($"Failed to read file from EPUB: {e.Message}"); }
+        try { bytes = entry.ReadAll(); }
+        catch (Exception e) when (e is not SecurityException && Cancel.NotCancelling) { throw new EpubParseException($"Failed to read file from EPUB: {e.Message}"); }
 
         var decoded = SourceText.DecodeXml(bytes);
         return decoded.Lossy
@@ -84,10 +82,10 @@ internal static class EpubContainer
     }
 
     /// <summary>Read a binary entry from the ZIP, or an empty array if missing/unreadable.</summary>
-    public static byte[] ReadBytesFromZip(ZipArchive archive, string path)
+    public static byte[] ReadBytesFromZip(ZipPackage archive, string path)
     {
         if (Find(archive, path) is not { } entry) return [];
-        try { return ZipBombValidator.ReadBounded(entry, MaxMemberSize); }
+        try { return entry.ReadAll(); }
         catch (Exception) when (Cancel.NotCancelling) { return []; }
     }
 
@@ -95,7 +93,7 @@ internal static class EpubContainer
     /// The members <c>META-INF/encryption.xml</c> encrypts. Font obfuscation is no encryption: a package that
     /// lists only that reads like any other. Mirrors `parse_encrypted_members`.
     /// </summary>
-    public static HashSet<string> EncryptedMembers(ZipArchive archive, SecurityLimits? limits, List<ProcessingWarning> warnings)
+    public static HashSet<string> EncryptedMembers(ZipPackage archive, SecurityLimits? limits, List<ProcessingWarning> warnings)
     {
         var encrypted = new HashSet<string>(StringComparer.Ordinal);
         const string listing = "META-INF/encryption.xml";

@@ -35,7 +35,8 @@ public static class PlainRenderer
 
             if (elem.Kind.Tag == ElementKindTag.FootnoteRef)
             {
-                if (footnotes.RefNumber((uint)elementIndex) is not uint number) continue;
+                // A marker the paragraph already holds is not written after it as well.
+                if (RenderCommon.HasInlineMarker(elem) || footnotes.RefNumber((uint)elementIndex) is not uint number) continue;
                 AppendFootnoteMarker(sb, number, afterTextBlock);
                 afterTextBlock = true;
                 continue;

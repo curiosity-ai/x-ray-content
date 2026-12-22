@@ -40,7 +40,7 @@ internal sealed class DocCharacters
         var characters = new DocCharacters(paragraphs);
         if (DocPapx.Pair(word, table, pairs, 1) is { } sheet)
         {
-            if (ReadStyles(table, sheet.Start, sheet.Length, budget, out bool malformed) is { } styles) characters._styles = styles;
+            if (ReadStyles(table, sheet.Start, sheet.Length, out bool malformed) is { } styles) characters._styles = styles;
             if (malformed)
                 warnings.Add("Malformed DOC style character properties were ignored; text and direct formatting were preserved");
         }
@@ -60,7 +60,7 @@ internal sealed class DocCharacters
         var runs = new List<(uint, uint, Effect)>();
         for (int row = 0; row < pages; row++)
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             uint first = U32(index, row * 4), last = U32(index, row * 4 + 4);
             long page = (long)(U32(index, 4 * (pages + 1 + row)) & 0x003F_FFFF) * PageLength;
             if (first >= last || page + PageLength > word.Length) return null;
@@ -76,7 +76,7 @@ internal sealed class DocCharacters
         if (header > PageLength - 1) return false;
         for (int row = 0; row < count; row++)
         {
-            budget.Step();
+            if (!budget.Continue()) return true;
             uint start = U32(page, row * 4), end = U32(page, row * 4 + 4);
             if (start >= end) return false;
             int offset = page[4 * (count + 1) + row] * 2;
@@ -190,7 +190,7 @@ internal sealed class DocCharacters
 
     private readonly record struct Style(int Kind, int Base, PieceProperties Properties);
 
-    private static List<DocScript?>? ReadStyles(byte[] table, int start, int length, SecurityBudget budget, out bool malformed)
+    private static List<DocScript?>? ReadStyles(byte[] table, int start, int length, out bool malformed)
     {
         malformed = true;
         var sheet = table.AsSpan(start, length);
@@ -201,7 +201,6 @@ internal sealed class DocCharacters
         var styles = new List<Style?>();
         for (int i = 0; i < count; i++)
         {
-            budget.Step();
             if (position + 2 > sheet.Length) return null;
             int size = U16(sheet, position);
             position += 2;
@@ -214,7 +213,6 @@ internal sealed class DocCharacters
         var scripts = new List<DocScript?>(styles.Count);
         for (int i = 0; i < styles.Count; i++)
         {
-            budget.Step();
             if (!TryResolve(styles, i, out var script)) malformed = true;
             scripts.Add(script);
         }

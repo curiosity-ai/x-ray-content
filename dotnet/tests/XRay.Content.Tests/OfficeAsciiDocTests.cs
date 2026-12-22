@@ -106,7 +106,9 @@ public sealed class OfficeAsciiDocTests
         var result = OfficeTestFiles.Run(Encoding.UTF8.GetBytes(source), "text/asciidoc", OutputFormat.Plain,
             new SecurityLimits { MaxContentSize = 1_000_000 });
 
-        Assert.Empty(result.Results);
-        Assert.Single(result.Errors);
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.InRange(doc.Content.Length, 1, 1_000_100);
+        Assert.Contains(doc.ProcessingWarnings, w => w.Message.Contains("max_content_size"));
     }
 }

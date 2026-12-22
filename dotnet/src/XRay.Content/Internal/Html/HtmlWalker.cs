@@ -73,6 +73,17 @@ public sealed class HtmlWalker
 
     public void Walk()
     {
+        // The step and text limits end the walk where they are reached.
+        _budget.Keep(WalkBody);
+        while (_groupStack.Count > 0) { _b.PushGroupEnd(); _groupStack.RemoveAt(_groupStack.Count - 1); }
+
+        if (_b.NodeCount == 0 && _discarded.Length != 0)
+            _b.PushParagraph(_discarded.ToString(), new(), null, null);
+        _budget.Cells.Report(_b.Warnings, "html");
+    }
+
+    private void WalkBody()
+    {
         while (_pos < _src.Length)
         {
             Cancel.ThrowIfRequested();
@@ -86,19 +97,15 @@ public sealed class HtmlWalker
             else HandleText();
         }
         CloseParagraphContext();
-        while (_groupStack.Count > 0) { _b.PushGroupEnd(); _groupStack.RemoveAt(_groupStack.Count - 1); }
-
-        if (_b.NodeCount == 0 && _discarded.Length != 0)
-            _b.PushParagraph(_discarded.ToString(), new(), null, null);
     }
 
-    /// <summary>Charge a table's cells before it is handed to the builder.</summary>
-    private void ChargeCells(List<List<string>> grid)
+    /// <summary>Add a table, or as much of it as the table-cell limit still allows.</summary>
+    private void PushTable(List<List<string>> grid)
     {
-        long count = 0;
-        foreach (var row in grid) count += row.Count;
-        _budget.AddCells(count);
+        grid = _budget.Cells.Fit(grid, $"table {_b.TableCount + 1}");
+        if (grid.Count > 0) _b.PushTableFromCells(grid, null, null);
     }
+
 
     private bool Starts(string s) => string.CompareOrdinal(_src, _pos, s, 0, s.Length) == 0 && _pos + s.Length <= _src.Length;
 
@@ -567,9 +574,7 @@ public sealed class HtmlWalker
         if (table is null) return;
         HtmlToMarkdown.EmitTableTree(table, source =>
         {
-            if (source.Cells.Count == 0) return;
-            ChargeCells(source.Cells);
-            source.Push(_b);
+            if (source.Cells.Count > 0) source.Push(_b, _budget);
         }, (alt, src) => EmitImage(alt, src));
     }
 
@@ -593,16 +598,14 @@ public sealed class HtmlWalker
         if (!hasSpans)
         {
             var simple = rows.Select(r => r.Select(c => CellNormalize(c.Text)).ToList()).ToList();
-            ChargeCells(simple);
-            _b.PushTableFromCells(simple, null, null);
+            PushTable(simple);
             return;
         }
         // Advancing by colspan alone ignores the columns a rowspan from an earlier row still
         // covers, which slides every cell beneath one leftwards and out from under its header.
         var grid = Tables.GridFlatten.FlattenSpannedRows<CellMeta>(
             rows, c => (int)c.ColSpan, c => (int)c.RowSpan, c => CellNormalize(c.Text));
-        ChargeCells(grid);
-        _b.PushTableFromCells(grid, null, null);
+        PushTable(grid);
     }
 
     // ── inline formatting ─────────────────────────────────────────────────────

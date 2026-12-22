@@ -92,11 +92,12 @@ public class SecurityBudgetTests
     }
 
     /// <summary>
-    /// A zip whose declared sizes exceed the compression-ratio cap is refused from the central
-    /// directory alone, before a single entry is decompressed. The cap applies from 32 MiB on.
+    /// A zip entry whose declared sizes exceed the compression-ratio cap is skipped from the central
+    /// directory alone, before it is decompressed. Upstream refuses the archive. The cap applies from
+    /// 32 MiB on. See <see cref="ArchiveLimitTests"/>.
     /// </summary>
     [Fact]
-    public void AZipBombIsRefusedOnItsDeclaredSizes()
+    public void AZipBombIsSkippedOnItsDeclaredSizes()
     {
         byte[] zip = ZipOf(("bomb.txt", new string('A', 40_000_000)));
         var config = new ExtractionConfig { SecurityLimits = Tight(l => l.MaxCompressionRatio = 2) };
@@ -104,12 +105,10 @@ public class SecurityBudgetTests
         var result = new Extractor().Extract(
             ExtractInput.FromBytes(zip, "application/zip", "bomb.zip"), config);
 
-        var error = Assert.Single(result.Errors);
-        // Upstream reports the archive extractor's refusal as a validation failure, not a
-        // security one — the distinction is upstream's, and the error item carries it.
-        Assert.Equal("validation", error.ErrorType);
-        Assert.Equal(1002u, error.Code);
-        Assert.Contains("ZIP bomb", error.Message);
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.Empty(doc.Children ?? []);
+        Assert.Contains("ZIP bomb", Assert.Single(doc.ProcessingWarnings).Message);
     }
 
     [Fact]
@@ -143,8 +142,9 @@ public class SecurityBudgetTests
         Assert.Equal(1006u, error.Code);
     }
 
+    /// <summary>Cells are cut like text and steps are; see <see cref="TableCellLimitTests"/>.</summary>
     [Fact]
-    public void ACsvClaimingMoreCellsThanTheCapIsRefused()
+    public void ACsvWithMoreCellsThanTheCapIsCutThereAndSaysSo()
     {
         var text = new StringBuilder();
         for (int row = 0; row < 40; row++) text.Append(string.Join(',', Enumerable.Repeat("x", 40))).Append('\n');
@@ -158,9 +158,10 @@ public class SecurityBudgetTests
         config.StrictParse = true;
         var result = new Extractor().Extract(input, config);
 
-        var error = Assert.Single(result.Errors);
-        Assert.Equal("security", error.ErrorType);
-        Assert.Contains("table cells", error.Message);
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.Equal(100, doc.Tables.SelectMany(t => t.Cells).Sum(r => r.Count(c => c.Length > 0)));
+        Assert.Contains("limit of 100 table cells", Assert.Single(doc.ProcessingWarnings).Message);
     }
 
     [Fact]

@@ -56,7 +56,8 @@ public class MarkupRstTests
     {
         string rst = ".. |x| replace:: " + new string('a', 1000) + "\n\n" + string.Concat(Enumerable.Repeat("|x| ", 100));
         Assert.Contains("aaaa", Doc(rst).Elements[^1].Text);
-        Assert.Throws<SecurityException>(() => Doc(rst, new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxContentSize = 10_000 } }));
+        var cut = Doc(rst, new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxContentSize = 10_000 } });
+        Assert.InRange(cut.Elements.Sum(e => e.Text.Length), 1_000, 10_100);
     }
 
     [Theory]

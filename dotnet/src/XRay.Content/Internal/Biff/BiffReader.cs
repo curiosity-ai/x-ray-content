@@ -1,7 +1,10 @@
 using System.Globalization;
 using System.Text;
+using XRay.Content.Core;
 using XRay.Content.Internal.Cfb;
 using XRay.Content.Internal.Excel;
+using XRay.Content.Internal.Tables;
+using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Biff;
 
@@ -21,11 +24,11 @@ internal static class BiffReader
         public bool Hidden;
         public List<List<string>>? Cells;
 
-        /// <summary>
-        /// Decoded formula text, on a grid bounded by the cells that carry formulas rather than by
-        /// the used range — the two grids do not share an origin.
-        /// </summary>
-        public List<List<string>>? Formulas;
+        /// <summary>Whether the table-cell limit let none of the sheet's cells in.</summary>
+        public bool LeftOut;
+
+        public FormulaSummary Formulas { get; } = new();
+        public SheetExtras Extras { get; } = new();
     }
 
     private const int BOF = 0x0809;
@@ -49,6 +52,7 @@ internal static class BiffReader
     private const int FORMAT = 0x041E;
     private const int XF = 0x00E0;
     private const int EXTERNSHEET = 0x0017;
+    private const int CODEPAGE = 0x0042;
     private const int DATEMODE = 0x0022;
     private const int ROW = 0x0208;
     private const int COLINFO = 0x007D;
@@ -61,18 +65,24 @@ internal static class BiffReader
     /// Excel shows it. False keeps the bare value calamine hands the Rust original — see
     /// "Deviation: formatted Excel cells" in <c>CLAUDE.md</c>.
     /// </param>
-    public static List<Sheet> ReadSheets(CompoundFile comp, bool numberFormats = true, WorkbookBudget? budget = null, bool visibleOnly = false)
+    /// <param name="budget">The limits to read under; null takes the defaults.</param>
+    /// <param name="warnings">Takes what there is to say about single sheets.</param>
+    /// <param name="visibleOnly">Leave out the cells a sheet does not show; see <see cref="XRayOptions.ExcelVisibleCellsOnly"/>.</param>
+    public static List<Sheet> ReadSheets(
+        CompoundFile comp, bool numberFormats = true, SecurityBudget? budget = null, List<ProcessingWarning>? warnings = null,
+        bool visibleOnly = false)
     {
-        budget ??= new WorkbookBudget(null);
+        budget ??= SecurityBudget.Default();
         byte[] wb = comp.TryReadStream("/Workbook") ?? comp.TryReadStream("/Book")
             ?? throw new InvalidDataException("No Workbook/Book stream in XLS");
 
         var (sst, sheets, ctx, formats) = ParseGlobals(wb, numberFormats);
         foreach (var sheet in sheets)
         {
-            var (cells, formulas) = ParseSheet(wb, (int)sheet.StreamPos, sst, ctx, formats, sheet.Name, budget, visibleOnly);
-            sheet.Cells = cells;
-            sheet.Formulas = formulas;
+            Cancel.ThrowIfRequested();
+            ParseSheet(wb, (int)Math.Min(sheet.StreamPos, wb.Length), sst, ctx, formats, sheet,
+                // A hidden sheet that is not asked for only feeds the metadata.
+                visibleOnly && sheet.Hidden ? new SecurityBudget(budget.Limits) : budget, warnings ?? new(), visibleOnly);
         }
         return sheets;
     }
@@ -102,7 +112,12 @@ internal static class BiffReader
             else if (type == BOUNDSHEET8)
             {
                 long lbPlyPos = U32(wb, dataStart);
-                var s = new Sheet { StreamPos = lbPlyPos, Name = ReadShortXlString(wb, dataStart + 6), Hidden = (wb[dataStart + 4] & 3) != 0 };
+                var s = new Sheet
+                {
+                    StreamPos = lbPlyPos,
+                    Name = ctx.ShortString(wb, dataStart + 6, dataStart + len),
+                    Hidden = len >= 5 && (wb[dataStart + 4] & 3) != 0,
+                };
                 sheets.Add(s);
                 ctx.SheetNames.Add(s.Name);
                 pos = dataStart + len;
@@ -113,14 +128,19 @@ internal static class BiffReader
                 ctx.DefinedNames.Add(ReadDefinedName(wb, dataStart, len, ctx.Biff));
                 pos = dataStart + len;
             }
-            else if (type == DATEMODE)
-            {
-                formats.Date1904 = len >= 2 && U16(wb, dataStart) == 1;
-                pos = dataStart + len;
-            }
             else if (type == EXTERNSHEET)
             {
                 ParseExternSheet(wb, dataStart, len, ctx);
+                pos = dataStart + len;
+            }
+            else if (type == CODEPAGE)
+            {
+                if (ctx.IsPreBiff8) ctx.SetCodePage(U16(wb, dataStart));
+                pos = dataStart + len;
+            }
+            else if (type == DATEMODE)
+            {
+                formats.Date1904 = len >= 2 && U16(wb, dataStart) == 1;
                 pos = dataStart + len;
             }
             else if (type == FORMAT)
@@ -129,7 +149,7 @@ internal static class BiffReader
                 // an XLUnicodeString in BIFF8 and a byte-counted one before it.
                 int ifmt = U16(wb, dataStart);
                 formats.AddCode(ifmt, ctx.IsPreBiff8
-                    ? ReadByteCountedString(wb, dataStart + 2)
+                    ? ctx.ShortString(wb, dataStart + 2, dataStart + len)
                     : ReadXlString(wb, dataStart + 2));
                 pos = dataStart + len;
             }
@@ -291,26 +311,30 @@ internal static class BiffReader
         }
     }
 
-    // ── worksheet substream: cells ──────────────────────────────────────────────
-    private static (List<List<string>>? Cells, List<List<string>>? Formulas) ParseSheet(
-        byte[] wb, int start, List<string> sst, BiffFormulaContext ctx, ExcelCellFormats formats, string name, WorkbookBudget budget, bool visibleOnly)
+    // ── worksheet substream: cells, then objects, charts, notes and links ────────
+    private static void ParseSheet(
+        byte[] wb, int start, List<string> sst, BiffFormulaContext ctx, ExcelCellFormats formats,
+        Sheet sheet, SecurityBudget budget, List<ProcessingWarning> warnings, bool visibleOnly)
     {
         var visibility = visibleOnly ? new SheetVisibility() : null;
-        var cells = new SheetGrid(budget, name) { Visibility = visibility };
-        // The formulas' own grid is charged to a budget of its own: it only feeds the metadata.
-        var formulas = new SheetGrid(new WorkbookBudget(budget.Limits), name);
-        // A formula whose text result follows, with a shared formula's definition perhaps in between.
-        (int Row, int Col, string Formula)? awaitingText = null;
-        void TakeUnanswered()
-        {
-            if (awaitingText is { } formula) cells.AddFormulaWithoutResult(formula.Row, formula.Col, formula.Formula);
-            awaitingText = null;
-        }
+        var cells = new SheetCells(budget, sheet.Name) { Visibility = visibility };
+        var objects = new BiffSheetObjects(wb, ctx, sheet.Extras);
         int pos = start;
         // Expect a BOF at the sheet start.
         bool started = false;
         int depth = 0;
-        while (pos + 4 <= wb.Length)
+        // Where a formula whose result is text sits: the text is a STRING record of its own, with a
+        // shared-formula, array or table record possibly in between.
+        // One that never comes leaves the cell without a saved result.
+        (int Row, int Col, int Start, int End)? awaitingString = null;
+        void TakeUnanswered()
+        {
+            if (awaitingString is { } f)
+                cells.AddFormulaWithoutResult(f.Row, f.Col, BiffFormula.Parse(wb, f.Start, f.End, ctx, f.Row, f.Col));
+            awaitingString = null;
+        }
+
+        while (pos + 4 <= wb.Length && !cells.Truncated)
         {
             Cancel.ThrowIfRequested();
             int type = U16(wb, pos);
@@ -322,109 +346,96 @@ internal static class BiffReader
             {
                 depth++;
                 started = true;
+                // dt [MS-XLS 2.4.21]: 0x0020 is a chart, embedded in the sheet or a sheet itself.
+                if (len >= 4 && U16(wb, d + 2) == 0x0020) objects.BeginChart();
                 pos = d + len;
                 continue;
             }
             if (type == EOF)
             {
                 depth--;
+                objects.EndChart();
                 pos = d + len;
                 if (started && depth <= 0) break;
                 continue;
             }
 
-            if (cells.IsFull) break;
-            if (type is FORMULA or LABELSST or LABEL or RSTRING or RK or MULRK or NUMBER or BOOLERR) TakeUnanswered();
+            // A chart keeps a cache of its data in the very records cells use, addressed by point
+            // and series; read as cells they overwrite the sheet's top-left corner.
+            if (objects.InChart || type is not (LABELSST or LABEL or RSTRING or RK or MULRK or NUMBER
+                    or BOOLERR or FORMULA or STRING_REC))
+            {
+                if (visibility is not null && !objects.InChart) ReadVisibility(wb, type, d, len, visibility);
+                pos = objects.Read(type, d, len);
+                continue;
+            }
+            if (type != STRING_REC) TakeUnanswered();
+
+            int row = U16(wb, d), col = U16(wb, d + 2);
             switch (type)
             {
-                // Row [MS-XLS 2.4.221], ColInfo [2.4.53] and MergeCells [2.4.168].
-                case ROW when visibility is not null && len >= 14:
-                    if ((wb[d + 12] & 0x20) != 0 || (U16(wb, d + 6) & 0x7FFF) == 0) visibility.HiddenRows.Add(U16(wb, d));
-                    break;
-                case COLINFO when visibility is not null && len >= 10:
-                    if ((wb[d + 8] & 1) != 0 || U16(wb, d + 4) == 0) visibility.HiddenColumns.Add((U16(wb, d), U16(wb, d + 2)));
-                    break;
-                case MERGECELLS when visibility is not null:
-                    for (int at = d + 2; at + 8 <= d + len; at += 8)
-                        visibility.Merged.Add((U16(wb, at), U16(wb, at + 4), U16(wb, at + 2), U16(wb, at + 6)));
-                    break;
-                case STRING_REC when awaitingText is { } formula:
-                    AddCell(cells, formula.Row, formula.Col, ReadXlString(wb, d));
-                    awaitingText = null;
-                    break;
                 case LABELSST:
                 {
-                    int row = U16(wb, d), col = U16(wb, d + 2);
-                    int isst = (int)U32(wb, d + 6);
-                    string v = isst >= 0 && isst < sst.Count ? sst[isst] : "";
-                    AddCell(cells, row, col, v);
+                    long isst = U32(wb, d + 6);
+                    if (isst < sst.Count) AddCell(cells, row, col, sst[(int)isst]);
                     break;
                 }
                 case LABEL:
                 case RSTRING:
-                {
-                    int row = U16(wb, d), col = U16(wb, d + 2);
-                    string v = ReadXlString(wb, d + 6);
-                    AddCell(cells, row, col, v);
+                    AddCell(cells, row, col, ctx.LongString(wb, d + 6, d + len));
                     break;
-                }
                 case RK:
-                {
-                    int row = U16(wb, d), col = U16(wb, d + 2);
-                    double v = RkToDouble(U32(wb, d + 6));
-                    AddCell(cells, row, col, Render(formats, U16(wb, d + 4), v));
+                    AddCell(cells, row, col, Render(formats, U16(wb, d + 4), RkToDouble(U32(wb, d + 6))));
                     break;
-                }
                 case MULRK:
                 {
-                    int row = U16(wb, d), colFirst = U16(wb, d + 2);
                     int n = (len - 6) / 6;
                     for (int i = 0; i < n; i++)
                     {
                         // Each RkRec is { ixfe:u16, rk:u32 }; the RK value sits after the ixfe.
                         int rec = d + 4 + i * 6;
                         double v = RkToDouble(U32(wb, rec + 2));
-                        AddCell(cells, row, colFirst + i, Render(formats, U16(wb, rec), v));
+                        if (!AddCell(cells, row, col + i, Render(formats, U16(wb, rec), v))) break;
                     }
                     break;
                 }
                 case NUMBER:
                 {
-                    int row = U16(wb, d), col = U16(wb, d + 2);
                     double v = BitConverter.Int64BitsToDouble((long)U64(wb, d + 6));
                     AddCell(cells, row, col, Render(formats, U16(wb, d + 4), v));
                     break;
                 }
-                case BOOLERR:
-                {
-                    int row = U16(wb, d), col = U16(wb, d + 2);
-                    byte val = wb[d + 6];
-                    byte isErr = wb[d + 7];
-                    string v = isErr != 0 ? $"#ERR: {val}" : (val != 0 ? "true" : "false");
-                    AddCell(cells, row, col, v);
+                case BOOLERR when len >= 8:
+                    AddCell(cells, row, col, wb[d + 7] != 0
+                        ? ExcelError.Text(wb[d + 6])
+                        : wb[d + 6] != 0 ? "true" : "false");
                     break;
-                }
-                case FORMULA:
+                case STRING_REC:
+                    if (awaitingString is { } at)
+                    {
+                        AddCell(cells, at.Row, at.Col, ctx.LongString(wb, d, d + len));
+                        awaitingString = null;
+                    }
+                    break;
+                case FORMULA when len >= 14:
                 {
-                    int row = U16(wb, d), col = U16(wb, d + 2);
                     // The expression follows the 20-byte header. A shared or array formula decodes
                     // to empty text but still occupies its cell, which fixes where the grid starts.
-                    string expression = BiffFormula.Parse(wb, d + 20, d + len, ctx, row, col);
-                    formulas.Add(row, col, expression);
+                    string? formula = sheet.Formulas.WantsText || objects.MayBeHyperlink(wb, d + 20, d + len)
+                        ? BiffFormula.Parse(wb, d + 20, d + len, ctx, row, col)
+                        : null;
+                    sheet.Formulas.Add(row, col, formula);
+                    objects.FormulaLink(row, col, formula ?? "");
                     // Cached result: 8 bytes at d+6.
                     if (wb[d + 12] == 0xFF && wb[d + 13] == 0xFF)
                     {
-                        byte kind = wb[d + 6];
-                        if (kind == 0)
+                        switch (wb[d + 6])
                         {
-                            // String result follows in a STRING record.
-                            awaitingText = (row, col, expression);
+                            case 0: awaitingString = (row, col, d + 20, d + len); break;
+                            case 1: AddCell(cells, row, col, wb[d + 8] != 0 ? "true" : "false"); break;
+                            case 2: AddCell(cells, row, col, ExcelError.Text(wb[d + 8])); break;
+                            // 3 is an empty string.
                         }
-                        else if (kind == 1)
-                            AddCell(cells, row, col, wb[d + 8] != 0 ? "true" : "false");
-                        else if (kind == 2)
-                            AddCell(cells, row, col, $"#ERR: {wb[d + 8]}");
-                        // kind == 3 → empty string, skip.
                     }
                     else
                     {
@@ -438,7 +449,28 @@ internal static class BiffReader
         }
 
         TakeUnanswered();
-        return (cells.Build(), formulas.Build());
+        objects.Finish(cells);
+        if (visibility is not null) sheet.Extras.RemoveHidden(visibility);
+        sheet.LeftOut = cells.LeftOut;
+        sheet.Cells = cells.ToGrid(warnings);
+    }
+
+    /// <summary>Row [MS-XLS 2.4.221], ColInfo [2.4.53] and MergeCells [2.4.168]: what the sheet hides.</summary>
+    private static void ReadVisibility(byte[] wb, int type, int d, int len, SheetVisibility visibility)
+    {
+        switch (type)
+        {
+            case ROW when len >= 14:
+                if ((wb[d + 12] & 0x20) != 0 || (U16(wb, d + 6) & 0x7FFF) == 0) visibility.HiddenRows.Add(U16(wb, d));
+                break;
+            case COLINFO when len >= 10:
+                if ((wb[d + 8] & 1) != 0 || U16(wb, d + 4) == 0) visibility.HiddenColumns.Add((U16(wb, d), U16(wb, d + 2)));
+                break;
+            case MERGECELLS:
+                for (int at = d + 2; at + 8 <= d + len; at += 8)
+                    visibility.Merged.Add((U16(wb, at), U16(wb, at + 4), U16(wb, at + 2), U16(wb, at + 6)));
+                break;
+        }
     }
 
     /// <summary>
@@ -446,24 +478,11 @@ internal static class BiffReader
     /// nothing this renders.
     /// </summary>
     private static string Render(ExcelCellFormats formats, int ixfe, double value) =>
-        formats.Render(ixfe, value) ?? FormatNumber(value);
+        formats.Render(ixfe, value) ?? ExcelNumberFormat.General(value);
 
-    /// <summary>Read a byte-counted, single-byte string, which is how BIFF5 writes a Format
-    /// record's code.</summary>
-    private static string ReadByteCountedString(byte[] b, int off)
-    {
-        if (off >= b.Length) return "";
-        int cch = b[off];
-        var sb = new StringBuilder(cch);
-        for (int i = 0; i < cch && off + 1 + i < b.Length; i++) sb.Append((char)b[off + 1 + i]);
-        return sb.ToString();
-    }
-
-    private static void AddCell(SheetGrid cells, int row, int col, string val)
-    {
-        if (val.Length == 0) return; // Empty cells don't extend the used range.
-        cells.Add(row, col, val);
-    }
+    /// <summary>Record a cell; an empty one does not extend the used range here.</summary>
+    private static bool AddCell(SheetCells cells, int row, int col, string text) =>
+        text.Length == 0 || cells.Add(row, col, text);
 
     // ── value helpers ────────────────────────────────────────────────────────────
     internal static double RkToDouble(uint rk)
@@ -484,13 +503,8 @@ internal static class BiffReader
         return fx100 ? value / 100.0 : value;
     }
 
-    /// <summary>A number without a format of its own, to Excel's 15 significant digits.
-    /// Rust: <c>format_excel_float</c>.</summary>
-    internal static string FormatNumber(double v) =>
-        NumberText.Shortest(double.IsFinite(v) && NumberText.RoundTo15Digits(v) is var rounded && double.IsFinite(rounded) ? rounded : v);
-
     /// <summary>Read an XLUnicodeString (u16 char-count + flags byte + chars).</summary>
-    private static string ReadXlString(byte[] b, int off)
+    internal static string ReadXlString(byte[] b, int off)
     {
         if (off + 3 > b.Length) return "";
         int cch = U16(b, off);
@@ -507,7 +521,7 @@ internal static class BiffReader
     }
 
     /// <summary>Read a ShortXLUnicodeString (u8 char-count + flags byte + chars), used by BoundSheet8.</summary>
-    private static string ReadShortXlString(byte[] b, int off)
+    internal static string ReadShortXlString(byte[] b, int off)
     {
         if (off + 2 > b.Length) return "";
         int cch = b[off];
@@ -523,8 +537,8 @@ internal static class BiffReader
         return sb.ToString();
     }
 
-    private static int U16(byte[] b, int o) => o + 1 < b.Length ? b[o] | (b[o + 1] << 8) : 0;
-    private static uint U32(byte[] b, int o) =>
+    internal static int U16(byte[] b, int o) => o + 1 < b.Length ? b[o] | (b[o + 1] << 8) : 0;
+    internal static uint U32(byte[] b, int o) =>
         o + 3 < b.Length ? (uint)(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) : 0u;
-    private static ulong U64(byte[] b, int o) => U32(b, o) | ((ulong)U32(b, o + 4) << 32);
+    internal static ulong U64(byte[] b, int o) => U32(b, o) | ((ulong)U32(b, o + 4) << 32);
 }

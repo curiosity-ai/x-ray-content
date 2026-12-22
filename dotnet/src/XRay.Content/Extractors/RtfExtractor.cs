@@ -20,14 +20,9 @@ public sealed class RtfExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Upstream's one-line growth guard: the input's own size is charged against
-        // `max_content_size` before parsing, so a document too large to render is refused
-        // rather than rendered and then found to be too large.
-        var budget = SecurityBudget.FromConfig(config);
-        budget.AccountText(content.Length);
         if (content.StartsWith("\uFEFF"u8)) content = content[3..];
 
-        byte[]? expanded = RtfParser.ExpandBinaryPayloads(content, budget);
+        byte[]? expanded = RtfParser.ExpandBinaryPayloads(content);
         // Rust uses String::from_utf8_lossy; UTF8.GetString applies replacement fallback.
         string rtfContent = Encoding.UTF8.GetString(expanded ?? content);
         var textResult = RtfTextPass.Read(rtfContent);
@@ -43,6 +38,9 @@ public sealed class RtfExtractor : IExtractor
 
         var doc = BuildInternalDocument(rtfContent, textResult);
 
+        // Upstream charges the size of the file against `max_content_size` and refuses one over it.
+        // Most of a large one is pictures, so it is the text that is charged here, and cut.
+        ContentLimit.Apply(doc, config.SecurityLimits);
         doc.MimeType = mimeType;
         doc.Metadata = new Metadata
         {

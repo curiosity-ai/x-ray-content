@@ -3,7 +3,7 @@
 // Hangul OWPML container directly with System.IO.Compression + System.Xml.Linq. The sections are
 // read by Internal/Hwp/HwpxBody.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -20,47 +20,30 @@ public sealed class HwpxExtractor : IExtractor
 
     public int Priority => 50;
 
-    /// <summary>The most one part of the package inflates to.</summary>
-    private const long MaxMember = 100L * 1024 * 1024;
-
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         var limits = config.SecurityLimits ?? new SecurityLimits();
-        // The declared file size is refused before the zip is even opened: a container that
-        // large has nothing legitimate to say and reading its directory is work already done
-        // on an attacker's behalf.
-        if (content.Length > limits.MaxArchiveSize)
-            throw new ValidationException(
-                $"HWPX file exceeds size limit ({content.Length} > {limits.MaxArchiveSize} bytes)");
-
-        using var stream = new MemoryStream(content.ToArray(), writable: false);
-        ZipArchive archive;
-        try
-        {
-            archive = ZipBombValidator.OpenValidated(stream, limits);
-        }
-        catch (XRay.Content.Core.SecurityException e)
-        {
-            throw new ValidationException(e.Message);
-        }
-        using var _archive = archive;
+        using var archive = new ZipPackage(content.ToArray(), config.SecurityLimits);
 
         var builder = new InternalDocumentBuilder("hwpx");
         builder.SetMimeType(mimeType);
 
         string? Read(string path) =>
-            archive.GetEntry(path) is { } entry ? Decode(ZipBombValidator.ReadBounded(entry, MaxMember)) : null;
+            archive.GetEntry(path)?.TryReadAll() is { } part ? Decode(part) : null;
 
         // Metadata and the section list come from Contents/content.hpf (OPF).
         string? contentHpf = Read("Contents/content.hpf");
         var meta = ParseMetadata(contentHpf);
 
         var styles = new HwpxStyles(ParseOptional(Read("Contents/header.xml"), limits));
-        var body = new HwpxBody(archive, builder, styles, limits, MaxMember);
-        foreach (var path in ListSections(archive, contentHpf))
+        var body = new HwpxBody(archive, builder, styles, limits);
+        var sections = ListSections(archive, contentHpf);
+        foreach (var path in sections)
         {
-            if (Read(path) is not { } xml) continue;
-            body.ReadSection(XmlLimits.Parse(xml, LoadOptions.PreserveWhitespace, limits).Root!);
+            // One section over a limit costs that section, unless it is the only one.
+            var data = sections.Count == 1 ? archive.GetEntry(path)?.ReadAll() : archive.GetEntry(path)?.TryReadAll();
+            if (data is null) continue;
+            body.ReadSection(XmlLimits.Parse(Decode(data), LoadOptions.PreserveWhitespace, limits).Root!);
         }
         body.Finish();
 
@@ -119,7 +102,7 @@ public sealed class HwpxExtractor : IExtractor
 
     // ── section listing ──────────────────────────────────────────────────────
 
-    private static List<string> ListSections(ZipArchive archive, string? hpf)
+    private static List<string> ListSections(ZipPackage archive, string? hpf)
     {
         var sections = new List<string>();
 

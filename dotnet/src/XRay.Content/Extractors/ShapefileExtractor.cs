@@ -58,14 +58,31 @@ public sealed class ShapefileExtractor : IExtractor
         var archive = ZipReader.Read(content, budget);
         var names = archive.Info.FileList.Where(f => !f.IsDir).Select(f => f.Path).ToList();
         var members = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        foreach (var (name, bytes) in archive.FileBytes) members.TryAdd(name, bytes);
-
-        var warnings = new List<ProcessingWarning>();
+        var parts = LayerParts(names);
         var used = new HashSet<string>(StringComparer.Ordinal);
-        var layers = ReadLayers(names, members, used, SecurityBudget.FromConfig(config), warnings);
-        archive.FileBytes.RemoveAll(m => used.Contains(m.Key) || IndexExtensions.Contains(Path.GetExtension(m.Key)));
+        foreach (var part in parts)
+        {
+            used.Add(part.Shp);
+            if (part.Dbf is not null) used.Add(part.Dbf);
+        }
+        // Walking the members is what reads them, so the walk sets those of a layer aside and hands on the rest.
+        archive.FileBytes = Others(archive.FileBytes);
+
+        IEnumerable<KeyValuePair<string, byte[]>> Others(IEnumerable<KeyValuePair<string, byte[]>> all)
+        {
+            foreach (var member in all)
+            {
+                if (used.Contains(member.Key) || parts.Exists(p => p.Prj == member.Key)) members.TryAdd(member.Key, member.Value);
+                if (!used.Contains(member.Key) && !IndexExtensions.Contains(Path.GetExtension(member.Key))) yield return member;
+            }
+        }
+
+        var childWarnings = new List<ProcessingWarning>();
+        var children = ArchiveDocument.ExtractChildren(archive, config, budget, childWarnings);
         archive.TextContents.RemoveAll(m => used.Contains(m.Key));
-        var children = ArchiveDocument.ExtractChildren(archive, config, budget, warnings);
+        var warnings = new List<ProcessingWarning>();
+        var layers = ReadLayers(parts, members, SecurityBudget.FromConfig(config), warnings);
+        warnings.AddRange(childWarnings);
 
         var builder = NewDocument(mimeType);
         foreach (var warning in warnings) builder.AddWarning(warning);
@@ -101,12 +118,8 @@ public sealed class ShapefileExtractor : IExtractor
     /// a warning. A <c>.prj</c> stays a member of the archive as well.
     /// </summary>
     private static List<Layer> ReadLayers(
-        List<string> names, Dictionary<string, byte[]> members, HashSet<string> used, SecurityBudget budget, List<ProcessingWarning> warnings)
+        List<(string Shp, string? Dbf, string? Prj)> parts, Dictionary<string, byte[]> members, SecurityBudget budget, List<ProcessingWarning> warnings)
     {
-        var shapes = RootMembers(names, ".shp");
-        var shapeStems = shapes.Select(s => Path.GetFileNameWithoutExtension(s)).ToHashSet(StringComparer.Ordinal);
-        var tables = new Sidecars(RootMembers(names, ".dbf"), shapeStems);
-        var projections = new Sidecars(RootMembers(names, ".prj"), shapeStems);
         var layers = new List<Layer>();
         InvalidDataException? first = null;
 
@@ -125,12 +138,9 @@ public sealed class ShapefileExtractor : IExtractor
             }
         }
 
-        foreach (string shp in shapes)
+        foreach (var (shp, dbf, prj) in parts)
         {
             Cancel.ThrowIfRequested();
-            string? dbf = tables.For(shp), prj = projections.For(shp);
-            used.Add(shp);
-            if (dbf is not null) used.Add(dbf);
             if (Read(shp, "shapefile layer", bytes => ShapeFile.Parse(bytes, budget)) is not { } geometry) continue;
             layers.Add(new Layer(shp, dbf, geometry,
                 Read(dbf, "attribute table", bytes => AttributeTable.Parse(bytes, budget)),
@@ -138,6 +148,16 @@ public sealed class ShapefileExtractor : IExtractor
         }
         if (layers.Count == 0) throw first ?? new InvalidDataException("Shapefile archive contains no root-level `.shp` file");
         return layers;
+    }
+
+    /// <summary>The members each layer is made of.</summary>
+    private static List<(string Shp, string? Dbf, string? Prj)> LayerParts(List<string> names)
+    {
+        var shapes = RootMembers(names, ".shp");
+        var shapeStems = shapes.Select(s => Path.GetFileNameWithoutExtension(s)).ToHashSet(StringComparer.Ordinal);
+        var tables = new Sidecars(RootMembers(names, ".dbf"), shapeStems);
+        var projections = new Sidecars(RootMembers(names, ".prj"), shapeStems);
+        return shapes.Select(shp => (shp, tables.For(shp), projections.For(shp))).ToList();
     }
 
     private static List<string> RootMembers(List<string> names, string extension) => names

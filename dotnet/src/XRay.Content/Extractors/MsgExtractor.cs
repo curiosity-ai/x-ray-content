@@ -271,11 +271,10 @@ public sealed class MsgExtractor : IExtractor
 
         string? subject = ReadStringProp(comp, root, 0x0037, codepage);
         string? senderName = ReadStringProp(comp, root, 0x0C1A, codepage);
-        string? senderEmail = (ReadStringProp(comp, root, 0x0C1F, codepage) ?? ReadStringProp(comp, root, 0x0065, codepage));
-        if (senderEmail is { Length: 0 }) senderEmail = null;
-        string? fromEmail = senderEmail;
+        string? fromEmail = ReadSenderAddress(comp, root, codepage);
         string? body = ReadStringProp(comp, root, 0x1000, codepage);
-        string? htmlBody = ReadHtmlBody(comp, root, codepage);
+        // PR_HTML is written in the internet code page, not in that of the string properties.
+        string? htmlBody = ReadHtmlBody(comp, root, ReadIntProp(comp, root, 0x3FDE) ?? codepage);
         string? messageId = ReadStringProp(comp, root, 0x1035, codepage);
         if (messageId is { Length: 0 }) messageId = null;
 
@@ -335,6 +334,10 @@ public sealed class MsgExtractor : IExtractor
                     nestedEmbedded.Add(nested);
                     nestedEmbedded.AddRange(nested.NestedEmbeddedMessages);
                 }
+                else
+                    LimitWarnings.NoteItem("max_embedded_message_depth", "email",
+                        $"Messages attached more than {MaxEmbeddedMessageDepth} levels deep were not extracted",
+                        filename ?? "embedded_message");
                 attachments.Add(new EmailAttachment
                 {
                     Name = filename,
@@ -389,6 +392,37 @@ public sealed class MsgExtractor : IExtractor
             Metadata = metadata,
         };
     }
+
+    /// <summary>
+    /// The sender's address. For a sender inside the organisation PidTagSenderEmailAddress is a path in
+    /// the Exchange directory (<c>/O=ORG/OU=.../CN=...</c>), and the SMTP address is in a property of
+    /// its own, or at least in the transport headers. The path stays only when there is no other.
+    /// </summary>
+    private static string? ReadSenderAddress(CompoundFile comp, string root, uint? codepage)
+    {
+        const ushort senderEmailAddress = 0x0C1F, sentRepresentingEmailAddress = 0x0065;
+        const ushort senderSmtpAddress = 0x5D01, sentRepresentingSmtpAddress = 0x5D02;
+
+        string? first = null;
+        foreach (ushort id in new[] { senderEmailAddress, senderSmtpAddress, sentRepresentingSmtpAddress, sentRepresentingEmailAddress })
+        {
+            if (ReadStringProp(comp, root, id, codepage) is not { Length: > 0 } value) continue;
+            if (!IsDirectoryPath(value)) return value;
+            first ??= value;
+        }
+        if (first is null) return null;
+
+        // Transport headers are one of the message's properties only when it came from outside or was
+        // journalled.
+        string? headers = ReadStringProp(comp, root, 0x007D, codepage);
+        if (headers is not null && MimeParser.HeaderValue(headers, "From") is { } from
+            && AddressHeader.Parse(from).Mailboxes is [{ Address: { } address }, ..])
+            return address;
+        return first;
+    }
+
+    private static bool IsDirectoryPath(string address) =>
+        address.StartsWith("/o=", StringComparison.OrdinalIgnoreCase) && !address.Contains('@');
 
     /// <summary>PidTagAttachMethod: how an attachment's data is stored.</summary>
     private const ushort PidTagAttachMethod = 0x3705;
@@ -556,6 +590,8 @@ public sealed class MsgExtractor : IExtractor
             string? displayName = ReadStringProp(comp, path, 0x3001, codepage);
             string? emailAddr = ReadStringProp(comp, path, 0x39FE, codepage) ?? ReadStringProp(comp, path, 0x3003, codepage);
             if (emailAddr is { Length: 0 }) emailAddr = null;
+            // A recipient's directory path is no address when its name is known.
+            if (emailAddr is not null && IsDirectoryPath(emailAddr) && displayName is { Length: > 0 }) emailAddr = null;
 
             string formatted;
             if (displayName is { Length: > 0 } && emailAddr is not null && displayName != emailAddr)

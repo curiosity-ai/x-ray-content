@@ -1,5 +1,6 @@
 using System.Text;
 using XRay.Content.Core;
+using XRay.Content.Internal.Tables;
 using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Doc;
@@ -9,19 +10,17 @@ namespace XRay.Content.Internal.Doc;
 /// table of its own after the outer one, without repeating its text in the cell. Ports
 /// <c>extractors/doc/table.rs</c>.
 /// </summary>
-internal sealed class DocTableBuilder(SecurityBudget budget)
+internal sealed class DocTableBuilder(CellAllowance allowance)
 {
     /// <summary>The deepest nesting Word writes.</summary>
     private const int MaxDepth = 15;
 
-    private sealed class Pending(SecurityBudget budget)
+    private sealed class Pending
     {
         public readonly List<List<string>> Rows = new();
         public readonly List<TableCellAnnotation> Annotations = new();
         private List<string> _row = new();
         private AnnotatedText _cell = new();
-        private int _columns;
-        private long _reserved;
 
         /// <summary>A row ended: the paragraphs have the structure of a table.</summary>
         public bool HasRows { get; private set; }
@@ -50,11 +49,6 @@ internal sealed class DocTableBuilder(SecurityBudget budget)
 
         private void EndCell()
         {
-            // Markdown pads every row to the widest one, so the whole rectangle counts.
-            _columns = Math.Max(_columns, _row.Count + 1);
-            long cells = (long)(Rows.Count + 1) * _columns;
-            budget.AddCells(cells - _reserved);
-            _reserved = cells;
             foreach (var annotation in _cell.Annotations)
                 Annotations.Add(new TableCellAnnotation { Row = (uint)Rows.Count, Col = (uint)_row.Count, Annotation = annotation });
             _row.Add(_cell.ToString());
@@ -77,15 +71,16 @@ internal sealed class DocTableBuilder(SecurityBudget budget)
 
     /// <summary>Tables found inside cells, in the order they opened.</summary>
     private readonly List<Pending> _nested = new();
+    private int _tables;
 
     public void Add(DocParagraph paragraph, DocTableMark mark)
     {
         int depth = Math.Clamp((int)mark.Depth, 1, MaxDepth);
         while (_open.Count > depth) CloseInnermost();
-        if (_open.Count == 0) _open.Add(new Pending(budget));
+        if (_open.Count == 0) _open.Add(new Pending());
         if (depth == _open.Count + 1)
         {
-            _open.Add(new Pending(budget));
+            _open.Add(new Pending());
             _nested.Add(_open[^1]);
         }
         // A depth that skips a level has no table of its own; its text goes into the innermost open cell.
@@ -113,10 +108,13 @@ internal sealed class DocTableBuilder(SecurityBudget budget)
         {
             Cancel.ThrowIfRequested();
             if (table.IsBlank) continue;
+            var rows = allowance.Fit(table.Rows, $"table {++_tables}");
+            if (rows.Count == 0) continue;
             uint index = document.PushTable(new Table
             {
-                Cells = table.Rows,
-                CellAnnotations = table.Annotations.Count > 0 ? table.Annotations : null,
+                Cells = rows,
+                // Cells of a table that was cut may have moved.
+                CellAnnotations = table.Annotations.Count > 0 && rows == table.Rows ? table.Annotations : null,
             });
             document.PushElement(InternalElement.TextElement(ElementKind.Table(index), "", 0));
         }

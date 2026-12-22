@@ -21,13 +21,8 @@ public sealed class JupyterExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Upstream's one-line growth guard: the input's own size is charged against
-        // `max_content_size` before parsing, so a document too large to render is refused
-        // rather than rendered and then found to be too large.
-        var budget = SecurityBudget.FromConfig(config);
-        budget.AccountText(content.Length);
         var node = JsonNode.Parse(SourceText.Decode(content).Text) ?? throw new JsonException("invalid notebook");
-        return Render(node as JsonObject ?? new JsonObject(), mimeType, config, budget);
+        return Render(node as JsonObject ?? new JsonObject(), mimeType, config, SecurityBudget.FromConfig(config));
     }
 
     /// <summary>
@@ -53,10 +48,11 @@ public sealed class JupyterExtractor : IExtractor
         bool plain = config.OutputFormat.Which is OutputFormat.Kind.Plain or OutputFormat.Kind.Structured;
         foreach (var cell in notebook["cells"] as JsonArray ?? [])
         {
-            budget.Step();
+            Cancel.ThrowIfRequested();
             if (cell is not JsonObject c) continue;
+            // Every cell, also past a limit: a tag hides what the reader is not to see.
             if (config.ApplyNotebookCellTags) ApplyVisibilityTags(c);
-            if (Text(c["cell_type"]) == "markdown" && ExtractSource(c["source"]) is { Length: > 0 } source)
+            if (!budget.Stopped && Text(c["cell_type"]) == "markdown" && ExtractSource(c["source"]) is { Length: > 0 } source)
                 c["source"] = MystMarkdown.Preprocess(ResolveSavedExpressions(c, source, plain, budget), budget);
         }
 
@@ -115,11 +111,14 @@ public sealed class JupyterExtractor : IExtractor
             additional["cells"] = cellsMeta;
         }
 
-        var doc = BuildInternalDocument(notebook, plain, config, budget);
+        var doc = BuildInternalDocument(notebook, plain, config, new SecurityBudget(budget.Limits));
         doc.MimeType = mimeType;
         doc.Metadata = new Metadata { Language = languageName };
         foreach (var (k, v) in additional)
             doc.Metadata.Additional[k] = JsonSerializer.SerializeToElement(v, Json.Options);
+        // Upstream charges the size of the file against `max_content_size` and refuses one over it.
+        // Most of a large one is pictures, so it is the text that is charged here, and cut.
+        ContentLimit.Apply(doc, config.SecurityLimits);
         return doc;
     }
 
@@ -137,7 +136,7 @@ public sealed class JupyterExtractor : IExtractor
         bool withOutputs = config.JupyterCellRendering != JupyterCellRendering.Source;
         for (int cellIndex = 0; cellIndex < cells.Count; cellIndex++)
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             if (cells[cellIndex] is not JsonObject cell) continue;
             var images = new CellImages(cellIndex, builder, budget);
             string cellType = (cell["cell_type"] as JsonValue)?.ToString() ?? "unknown";
@@ -163,7 +162,6 @@ public sealed class JupyterExtractor : IExtractor
                     // Parsed by the markdown parser proper, not an ad-hoc line scan: a cell is
                     // markdown, so it gets the same treatment a .md file would — smart
                     // punctuation, emphasis, lists and all.
-                    budget.AccountText(trimmed.Length);
                     var cellDocument = MarkdownExtractor.BuildInternalDocument(Internal.Commonmark.MarkdownParser.Parse(trimmed), null);
                     AttachImages(cellDocument, images.Attachments(cell["attachments"] as JsonObject));
                     builder.AppendDocument(cellDocument);
@@ -177,7 +175,6 @@ public sealed class JupyterExtractor : IExtractor
                     // element alone rather than the whole cell.
                     if (withSource && trimmed.Length != 0)
                     {
-                        budget.AccountText(trimmed.Length);
                         string? language = CellLanguage(cell) ?? kernelLang;
                         uint idx = builder.PushCode(trimmed, language, null, null);
                         var attrs = new Dictionary<string, string>();
@@ -201,7 +198,7 @@ public sealed class JupyterExtractor : IExtractor
                     {
                         foreach (var outNode in outputs)
                         {
-                            budget.Step();
+                            if (!budget.Continue()) break;
                             if (outNode is JsonObject output) PushOutputElement(builder, output, plain, budget);
                         }
                         foreach (var outNode in outputs)
@@ -281,8 +278,7 @@ public sealed class JupyterExtractor : IExtractor
         {
             output.Append(source, at, start - at);
             string text = saved.GetValueOrDefault(source[(start + prefix.Length)..end]) ?? source[start..(end + 1)];
-            budget.AccountText(text.Length);
-            output.Append(text);
+            output.Append(budget.Fit(text));
             at = end + 1;
         }
         return output.Append(source, at, source.Length - at).ToString();
@@ -334,7 +330,7 @@ public sealed class JupyterExtractor : IExtractor
             var images = new List<(string, ExtractedImage)>();
             foreach (var (name, value) in attachments ?? [])
             {
-                budget.Step();
+                if (!budget.Continue()) break;
                 if (value is not JsonObject byType) continue;
                 string? type = Types.FirstOrDefault(byType.ContainsKey);
                 if (type is null) Warn(name, "has no supported image MIME type");
@@ -360,7 +356,6 @@ public sealed class JupyterExtractor : IExtractor
 
         private byte[]? Decode(string base64)
         {
-            budget.AccountText(base64.Length / 4 * 3);
             try { return Base64Text.Decode(base64); }
             catch (FormatException) { return null; }
         }
@@ -489,7 +484,7 @@ public sealed class JupyterExtractor : IExtractor
             text.Append("\nTraceback:");
             foreach (var line in traceback)
             {
-                budget.Step();
+                if (!budget.Continue()) break;
                 if (Text(line) is { } s) text.Append('\n').Append(TerminalText.Render(s));
             }
         }

@@ -156,6 +156,9 @@ public sealed class PdfContentExtractor
     /// <summary>Paths painted by the content processed so far (pdf_oxide `extract_paths`).</summary>
     public List<PdfPath> Paths => _paths;
 
+    /// <summary>The deadline passed before the content ended, so what was read is only its start.</summary>
+    public bool CutShort { get; private set; }
+
     public PdfContentExtractor(PdfDocument doc, long deadlineTicks) { _doc = doc; _deadline = deadlineTicks; }
 
     public List<TextSpan> Extract(byte[] content, PdfDict? resources)
@@ -178,7 +181,7 @@ public sealed class PdfContentExtractor
         while (lex.Pos < lex.Length)
         {
             Cancel.Every(operatorCount++, 0xFF);
-            if ((operatorCount & 0xFF) == 1 && DateTime.UtcNow.Ticks > _deadline) return;
+            if ((operatorCount & 0xFF) == 1 && DateTime.UtcNow.Ticks > _deadline) { CutShort = true; return; }
             lex.SkipWhitespace();
             if (lex.Pos >= lex.Length) break;
             byte b = lex.Buffer[lex.Pos];
@@ -716,7 +719,12 @@ public sealed class PdfContentExtractor
     {
         var xobj = _doc.Resolve(xobjects?.Get(name));
         if (xobj is not PdfStream st) return;
-        if (_doc.Resolve(st.Dict.Get("Subtype")).AsName() != "Form" || !_forms.TryEnter(st)) return;
+        if (_doc.Resolve(st.Dict.Get("Subtype")).AsName() != "Form") return;
+        if (!_forms.TryEnter(st))
+        {
+            if (_forms.Spent) PdfFormBudget.NoteSpent();
+            return;
+        }
         // Save state, apply form Matrix, run form content with its resources.
         _stack.Push(_gs.Clone());
         // A Form XObject is path-isolated at both boundaries: pdf_oxide discards whatever

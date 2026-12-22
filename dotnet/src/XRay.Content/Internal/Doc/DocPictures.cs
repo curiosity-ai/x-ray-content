@@ -67,9 +67,18 @@ internal sealed class DocPictures(
                 continue;
             }
             if (pictures.Count >= limits.MaxFilesInArchive)
-                throw SecurityException.TooManyFiles(pictures.Count + 1, limits.MaxFilesInArchive);
+            {
+                LimitWarnings.Note("max_files_in_archive", "doc",
+                    $"Only the first {LimitWarnings.Number(limits.MaxFilesInArchive)} pictures were kept (max_files_in_archive).");
+                break;
+            }
             // Every anchor of one picture gets its own copy, so every copy counts.
-            budget.AccountText(source.Picture.End - source.Picture.Start);
+            if (!budget.TryAccountText(source.Picture.End - source.Picture.Start))
+            {
+                LimitWarnings.Note("doc_picture_bytes", "doc",
+                    $"Pictures past a total of {LimitWarnings.Number(limits.MaxContentSize)} bytes were left out (max_content_size).");
+                break;
+            }
             pictures.Add(new DocPicture(position.Paragraph, position.Offset, position.Standalone, new ExtractedImage
             {
                 Data = source.Stream[source.Picture.Start..source.Picture.End],

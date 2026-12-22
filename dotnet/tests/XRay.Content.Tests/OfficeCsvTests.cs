@@ -13,12 +13,19 @@ public sealed class OfficeCsvTests
     {
         byte[] csv = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("a,b\n", 50)) + new string(',', 99) + "x\n");
 
-        // A CSV past the limit is read as text, with a warning.
         ExtractedDocument Read(long cells) =>
             Assert.Single(OfficeTestFiles.Run(csv, "text/csv", OutputFormat.Plain, new SecurityLimits { MaxTableCells = cells }).Results);
-        Assert.Contains("max_table_cells", Assert.Single(Read(5000).ProcessingWarnings).Message);
-        Assert.Empty(Read(5000).Tables);
-        Assert.Single(Read(5100).Tables);
+        // Only filled cells count, and a table that is mostly padding loses its blank columns first.
+        Assert.Equal((51, 100), Size(Read(5000)));
+        Assert.Empty(Read(5000).ProcessingWarnings);
+        Assert.Equal((51, 3), Size(Read(1000)));
+        Assert.Contains("no content was lost", Assert.Single(Read(1000).ProcessingWarnings).Message);
+        // Past the limit the cells before it are kept, with a warning.
+        Assert.Equal((25, 2), Size(Read(50)));
+        Assert.Contains("max_table_cells", Assert.Single(Read(50).ProcessingWarnings).Message);
+
+        static (int, int) Size(ExtractedDocument document) =>
+            (Assert.Single(document.Tables).Cells.Count, document.Tables[0].Cells.Max(row => row.Count));
     }
 
     [Fact]

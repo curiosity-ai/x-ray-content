@@ -965,6 +965,73 @@ counts their output as "rust failed, C# produced output".
       annotations, Photoshop list paragraphs as list items. The composite image is deliberately
       not offered to the OCR pass — producing it means rendering, which this extractor never does.
 
+## Deliberate deviations from upstream: spreadsheets and tables (2026-12-22)
+
+Each one is a case where the file says something upstream loses or misstates. A golden that differs for one of these
+reasons is not a regression.
+
+- **`max_table_cells` is 1,000,000, not 100,000,** counts filled cells only, and cuts inside a row. Upstream cuts at whole
+  rows. Blank grid positions are bounded apart from it (`Internal/Tables/CellAllowance.cs`), so one cell at `XFD1048576`
+  costs one cell. A used range that is nearly all blank loses its blank rows and columns, with a warning. The limit also
+  cuts HTML, ODT, ODP, CSV, DBF and Numbers tables, where upstream refuses or does not count.
+- **Comments, shapes and charts are document text.** Upstream has comments and hyperlinks as a metadata string and reads
+  no drawings. Links are `Uris` here as well; `hyperlinks_<sheet>` is kept for parity.
+- **Error cells read `#DIV/0!`,** as Excel shows them, where upstream prints `#ERR: Div0`.
+- **An ODS formula error** reads as the paragraph the cell shows; its value attribute is an empty string. ODS cell text
+  follows OpenDocument's white space rule and keeps tabs and line breaks.
+- **An `.xls` that is a zip** is read as the XLSX, XLSB or ODS it is. Upstream fails.
+- **A malformed sheet or `content.xml`** keeps the cells before the damage, with a warning.
+- **A chart inside an `.xls` sheet** no longer overwrites the sheet's first cells with its cached numbers.
+- **Pre-BIFF8 strings** are decoded with the workbook's code page.
+
+Ported on the way: fifteen-digit rounding of numbers without a format (office-98), the 1904 date system (office-60).
+
+## Deliberate deviations from upstream: e-mail, PDF and archives (2026-12-22)
+
+- **Names in address lines.** `To`, `CC`, `BCC` and `Reply-To` read `Name <address>`, as `From` does. Upstream writes
+  the addresses only.
+- **Undeclared character sets are looked for.** An HTML part with no charset uses the one in its `<meta>`; other text and
+  raw header bytes are read as UTF-8, else in the message's charset, else as windows-1252. `us-ascii` over 8-bit bytes
+  counts as undeclared. Upstream reads undeclared bodies as its mail parser does.
+- **An MSG sender or recipient is never an Exchange directory path** when the file holds an SMTP address (0x5D01, 0x5D02,
+  0x39FE, the transport headers) or a name.
+- **A PDF that ran out of time says so** in a warning with the pages that are missing. Upstream has no such limit.
+- **Standard-14 metrics count as real widths** when the span merger decides on a space; upstream trusts `/Widths` only
+  and splits words of producers that place every glyph.
+- **Codes of the Symbol font** in a PDF follow Adobe's encoding. Upstream's table is wrong from 0xB4 on: × reads ÷, ∑ reads ⊇.
+- **The Symbol encoding is for Symbol only.** Names in `/Differences` win over it, and TeX's `LMMathSymbols` fonts do not use
+  it. Upstream applies it to every font with "symbol" in its name, so `∈` in a LaTeX paper reads 2.
+- **A self-closing tag marks a PDF page as HTML only when it is an HTML empty element.** Upstream runs printed XML listings
+  through the HTML converter and drops their tags.
+- **Type 3 fonts whose glyphs are named by their codes** (`/a72`, TeX bitmap fonts) are read as those codes. Upstream
+  prints `?` for every letter.
+- **An e-mail body labelled base64 that is plainly words** stays as it is, character references are decoded in stripped
+  HTML, and language tags in encoded words (RFC 2231) are accepted.
+- **Operating system files in an archive** (`__MACOSX/`, `._name`, `Thumbs.db`) are left out of the text as well as the
+  children. Upstream leaves them out of the children only.
+
+Not ported with `TableCoverage`: `carried_where_printed`, split numbers and formulas.
+
+## Deliberate deviations from upstream: limits (2026-12-22)
+
+- **Limits on amount cut, they do not refuse.** `max_content_size`, `max_iterations`, `max_archive_size`,
+  `max_files_in_archive`, `max_compression_ratio` and `max_html_elements` keep what was read up to them and add one warning
+  per document naming the limit (`Core/LimitWarnings.cs`). Upstream fails the document, and fails a whole ZIP for one entry. Nesting
+  depth, `max_entity_length` and `max_pages` still refuse, as upstream does.
+- **`max_files_in_archive` is 100,000 and `max_archive_size` 2 GiB** (upstream 10,000 and 500 MiB). Both are shared by
+  nested archives, counted on the bytes really unpacked, and hold for tar, 7z and gzip. Entries are read one at a time.
+  The ratio is not applied to gzip and 7z, as upstream does not either.
+- **Office, OpenDocument, EPUB, HWPX and iWork files are held to the archive limits** (`Internal/Archive/ZipPackage.cs`,
+  where the numbers are justified), with five times the ratio and no ratio below 256 MiB. Upstream checks some of them,
+  with the archive ratio, and has its own ceilings for a part (16 MiB in EPUB, 100 MiB in ODF and HWPX), not kept here. A main part over a limit is a `security` error, any other part a warning.
+- **YAML, TOML and JSON over `max_content_size`** keep the values read so far as data. Upstream reads the file as text.
+- **`max_content_size` also holds for the text listed from an archive's own members.** Each child has the limit to
+  itself, and the documents of one archive together 500 MiB of text (or five times the limit), since all of them stay
+  in memory. Plain text, DOCX, EPUB and e-mail bodies are not counted against it, as they are not upstream.
+- **PDF bookmarks: 10,000 items, 500,000 named destinations in 100,000 tree nodes** (upstream 500, 2,000 and 500).
+- **Every fixed limit that leaves content out warns** (`SilentCutTests`). Limits that only bound a heuristic (table
+  detection, projection, scan detection, font tables) do not.
+
 ## Upstream sync, 2026-12-22
 
 `vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot, and the port was re-derived
@@ -1012,6 +1079,36 @@ rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of th
 - PDF: a Thai or Lao syllable drawn glyph by glyph under one `/ActualText` is as wide as all its glyphs. Upstream ends the run at the
   first move of the pen and writes a space after it.
 - GeoJSON keeps its full JSON. TIFF frames are copied as TIFF. EMF and WMF text is read only with `OcrMode.AllImages`.
+
+## Deliberate deviations from upstream: Word and PowerPoint (2026-12-22)
+
+Each one is a case where the file says something upstream loses, misplaces or misstates. A golden that differs for one of
+these reasons is not a regression. Checked against the 740 Word, PowerPoint and OpenDocument files of the corpus with an
+independent reading of the same files (their XML, or LibreOffice for `.ppt`).
+
+- **PPTX slides follow `p:sldIdLst`,** the order the presentation shows. Upstream sorts them by the number in the part
+  name, which is the order they were created in.
+- **PPTX elements are built from the slides,** not from a Markdown string parsed back. So every slide is a page (an empty
+  one too), a line of text that begins "1. " is not a list, nested lists stay nested, and formatting is an
+  annotation, never markers in the text. Bold lines of a slide stay separate lines in Markdown.
+- **Speaker notes go with the slide whose relationship (`.pptx`) or `NotesAtom` (`.ppt`) names them,** without the notes
+  page's slide number, date, header and footer. They follow their slide in the text of the document, `.odp` included: a
+  Markdown comment, `<aside class="notes">` in HTML, `::: notes` in Djot (`Rendering/SpeakerNotes`). They are also on its
+  page, beside the page's text (`PageContent.SpeakerNotes`). Upstream 2.0.0 leaves those of a `.pptx` out of the text and
+  writes those of a `.ppt` as a footnote.
+- **PPT placeholder text is matched to its shape by `OutlineTextRefAtom`,** not by comparing lines, and a deck whose
+  persist chain is damaged is read in stream order.
+- **Limits of amount keep what was read and warn** in Word, PowerPoint and RTF: table cells, text, steps, pictures.
+  Upstream refuses the file. An RTF is measured by its text, not by its file size, most of which can be pictures.
+- **PPT WordArt** is text (`gtextUNICODE`), and an encrypted `.ppt` yields a warning instead of nothing.
+- **`w:sym` is the character the symbol font draws** (`Internal/Ooxml/SymbolFonts.cs`: Symbol, Wingdings, Wingdings 2), so
+  a minus sign set in Symbol reads "−". Upstream writes the raw private-use code point.
+- **DOCX note markers stay where they are in the sentence** and are numbered as Word numbers them, by first reference;
+  upstream puts them at the end of the block. Which notes are separators comes from `w:type`, not from ids 0 and 1.
+- **A text box anchored in a table cell** is read once, in that cell. Each box is its own paragraph.
+- **DOCX charts and SmartArt** give their text, as in PPTX. Upstream reads neither.
+
+Known and left alone: reviewer comments in `.ppt`; private-use symbol characters in PPTX runs with an `a:sym` font.
 
 ## Upstream sync, 2026-09-09
 
@@ -2134,7 +2231,8 @@ hand-written ONNX runtime instead of a binding. See `tools/onnx-parity/README.md
 - [x] Document-structure tree derivation (for the structured object output).
 - [x] **Security limits** (`extractors/security.rs`). Ported 2026-08-26: `SecurityLimits` with
       upstream's defaults value for value, the five validators, the zip central-directory check
-      and the path-traversal predicate, threaded where upstream threads them. A refusal carries
+      and the path-traversal predicate, threaded where upstream threads them. (Limits on amount cut instead since
+      2026-12-22, see *Deliberate deviations from upstream: limits*.) A refusal carries
       upstream's `security`/1006 error item, or `validation`/1002 where the archive and HWPX
       extractors deliberately downgrade it. `--no-security` on the test runner lifts every limit
       so any difference can be attributed to them in one A/B.

@@ -254,6 +254,23 @@ public sealed class OxFontInfoTests : IDisposable
         Assert.Equal('.', f.GetEncodedChar(65));
     }
 
+    [Theory]
+    [InlineData("LMMathSymbols10-Regular", "comma", "V")] // a TeX font that only shares the word
+    [InlineData("Symbol", "comma", "ς")]                   // Symbol itself keeps its own encoding elsewhere
+    public void Differences_WinOverTheSymbolEncoding(string name, string glyph, string unnamed)
+    {
+        var b = new PdfBuilder();
+        int enc = b.AddObject($"<</Type/Encoding/Differences[50/{glyph} 51/unknownglyph]>>");
+        int descriptor = b.AddObject($"<</Type/FontDescriptor/FontName/{name}/Flags 4>>");
+        int font = b.AddObject($"<</Type/Font/Subtype/Type1/BaseFont/{name}/Encoding {enc} 0 R/FontDescriptor {descriptor} 0 R>>");
+        var (doc, dict) = b.Open(font);
+
+        var f = OxFontInfo.FromDict(dict, doc)!;
+        Assert.Equal(",", f.CharToUnicode(50));
+        Assert.Equal("3", f.CharToUnicode(51));
+        Assert.Equal(unnamed, f.CharToUnicode(0x56));
+    }
+
     [Fact]
     public void Differences_CompoundGlyphNameLandsInTheMultiCharMap()
     {

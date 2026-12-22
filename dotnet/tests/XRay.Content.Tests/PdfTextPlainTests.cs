@@ -57,6 +57,7 @@ public sealed class PdfTextPlainTests
     [InlineData("line<br/>break", true)]
     [InlineData("an <img src=\"x\" /> here", true)]
     [InlineData("<hr />", true)]
+    [InlineData("<LIBRARY><SHIM NAME=\"Hacker\" /></LIBRARY>", false)]
     [InlineData("plain text", false)]
     public void OnlyARealTagMarksAPageAsHtml(string text, bool expected) =>
         Assert.Equal(expected, PdfExtractor.ContainsHtmlMarkup(text));

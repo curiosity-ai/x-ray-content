@@ -1020,7 +1020,7 @@ internal sealed class HtmlWalker
         int idx;
         while (true)
         {
-            int candidate = attrs.IndexOf(search, searchFrom, StringComparison.Ordinal);
+            int candidate = attrs.IndexOf(search, searchFrom, StringComparison.OrdinalIgnoreCase);
             if (candidate < 0) return null;
             if (candidate == 0 || !IsAsciiAlphanumeric(attrs[candidate - 1])) { idx = candidate; break; }
             searchFrom = candidate + 1;

@@ -3,6 +3,7 @@ using System.Text;
 using XRay.Content.Core;
 using XRay.Content.Extractors;
 using XRay.Content.Internal.Ooxml;
+using XRay.Content.Types;
 using Xunit;
 
 namespace XRay.Content.Tests;
@@ -122,15 +123,12 @@ public sealed class PageLimitTests
 
     /// <summary>
     /// Upstream <c>fix(pptx,rst): clamp a declared list level</c>. <c>&lt;a:pPr lvl="…"&gt;</c> is
-    /// document-controlled text, and the level drives a per-level two-space indent loop:
-    /// <c>lvl="4294967294"</c> is several GB of indentation. PowerPoint's own list UI stops at 9
-    /// levels, so the cap is 8 — the same ceiling DOCX enforces for <c>w:ilvl</c>.
+    /// document-controlled text, and the level decides how deep a list nests. PowerPoint's own list UI
+    /// stops at 9 levels, so the cap is 8 — the same ceiling DOCX enforces for <c>w:ilvl</c>.
     /// </summary>
     [Fact]
-    public void AnOutOfRangePptxListLevelClampsToEightLevelsOfIndent()
+    public void AnOutOfRangePptxListLevelClampsToNineLevels()
     {
-        // A preceding paragraph makes the indent observable: a whole-document trim would otherwise
-        // remove exactly the indentation under test.
         byte[] pptx = Zip(
             ("ppt/_rels/presentation.xml.rels",
                 "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
@@ -144,12 +142,13 @@ public sealed class PageLimitTests
                 "<a:p><a:pPr lvl=\"4294967294\"><a:buChar char=\"\u2022\"/></a:pPr><a:r><a:t>Bomb</a:t></a:r></a:p>" +
                 "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"));
 
-        // Asserted on the reader's content string, where the indentation still exists: the
-        // extractor's block parser folds it back into a list item's depth.
-        string content = PptxReader.Extract(pptx, plain: false, injectPlaceholders: true).Content;
+        var doc = new PptxExtractor().Extract(
+            pptx, "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            new ExtractionConfig { OutputFormat = OutputFormat.Markdown });
 
-        // Matching the whole line, not just a prefix: a deeper indent satisfies a `Contains` on
-        // sixteen spaces too, which would make the bound vacuous.
-        Assert.Contains(content.Split('\n'), line => line == new string(' ', 16) + "- Bomb");
+        var item = Assert.Single(doc.Elements, e => e.Kind.Tag == ElementKindTag.ListItem);
+        Assert.Equal("Bomb", item.Text);
+        Assert.InRange((int)item.Depth, 1, 9);
+        Assert.Equal(9u, Assert.Single(PptxReader.Read(pptx).Slides[0].Blocks, b => b.Kind == PptxBlockKind.ListItem).Level);
     }
 }

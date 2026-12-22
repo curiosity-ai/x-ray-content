@@ -108,6 +108,20 @@ public class PdfTextFontTests
             + "/Encoding<</Differences[1/A 2/g2]>>/CharProcs<</A 6 0 R/g2 7 0 R>>>>",
             "<010201>", ("", "500 0 0 0 500 700 d1 0 0 500 700 re f"), ("", "500 0 d0")));
 
+    /// <summary>
+    /// TeX numbers the glyphs of a bitmap font by their codes. A text font's are read by them; a symbol
+    /// font, whose numbers name no letters, keeps the placeholder.
+    /// </summary>
+    [Theory]
+    [InlineData("97/a97 110/a110 115/a115 233/a233", "<73E96E61>", "s\u00E9na")]
+    [InlineData("48/a48 49/a49 50/a50 46/a46", "<322E3031>", "2.01")]
+    [InlineData("50/a50 102/a102 103/a103", "<326667>", "???")]
+    [InlineData("97/g1 110/g2 115/g3", "<736E61>", "???")]
+    public void TheNumberedGlyphsOfATexBitmapFontAreItsCodes(string differences, string shown, string expected) =>
+        Assert.Equal(expected, Text(
+            "<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[0.001 0 0 0.001 0 0]/FirstChar 46/LastChar 46/Widths[500]"
+            + $"/Encoding<</Differences[{differences}]>>/CharProcs<<>>>>", shown));
+
     [Fact]
     public void AnAbsentWidthTakesTheDescriptorsMissingWidth()
     {

@@ -196,4 +196,16 @@ public class DataStructuredTests
             "kml\n  Placemark\n    name\n    Berlin",
             Derive.DeriveExtractionResult(doc, includeDocumentStructure: false, OutputFormat.Plain).Content);
     }
+
+    /// <summary>These gave the message of an argument exception from inside the parser.</summary>
+    [Theory]
+    [InlineData("a = 1\n[ocr\nbackend = 1", "line 2")]
+    [InlineData("[[ocr]\n", "line 1")]
+    [InlineData("a = \"\\u12\"", "line 1")]
+    [InlineData("a = \"\\U00110000\"", "line 1")]
+    public void BrokenTomlSaysWhatIsWrong(string toml, string expected)
+    {
+        var error = Assert.Throws<FormatException>(() => Extract(toml, "application/toml"));
+        Assert.Contains(expected, error.Message);
+    }
 }

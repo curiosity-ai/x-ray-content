@@ -8,44 +8,84 @@ using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Ooxml;
 
-/// <summary>Result of reading a PPTX: the assembled markdown/plain content plus metadata.</summary>
+/// <summary>Result of reading a PPTX: the slides in presentation order plus metadata.</summary>
 public sealed class PptxResult
 {
-    public string Content = "";
-    public int SlideCount;   // actual number of slide parts
+    internal List<PptxSlide> Slides = new();
+    public int SlideCount;   // slides of the presentation
     public int ImageCount;   // Σ Image elements
     public int TableCount;   // Σ Table elements
     public uint AppSlideCount;             // docProps/app.xml <Slides>
     public List<string> SlideNames = new(); // app.xml TitlesOfParts
     public Dictionary<string, string> OfficeMetadata = new();
 
-    /// <summary>Each slide's content as parts, so the document is not rebuilt from <see cref="Content"/>.</summary>
-    internal List<PptxSlide> Slides = new();
     internal List<ProcessingWarning> Warnings = new();
     internal List<ExtractedUri> Hyperlinks = new();
-
-    /// <summary>The equations of text and list shapes, as LaTeX and whether they are displayed.</summary>
-    internal List<(string Latex, bool Display)> Formulas = new();
 }
 
-/// <summary>One slide as the document builder reads it. Rust: <c>PptxInternalSlide</c>.</summary>
-internal sealed record PptxSlide(uint Number, List<PptxSlidePart> Parts, string Content, string? Notes, string? Section);
+/// <summary>One slide: its title, its other content in reading order, and its speaker notes.</summary>
+internal sealed class PptxSlide
+{
+    public PptxText? Title;
+    public List<PptxBlock> Blocks = new();
+    public List<PptxText> Notes = new();
+
+    /// <summary>The section of the presentation the slide is in.</summary>
+    public string? Section;
+}
+
+internal enum PptxBlockKind { Text, ListItem, Table, Image }
+
+/// <summary>One line, list item, table or picture of a slide.</summary>
+internal sealed class PptxBlock
+{
+    public PptxBlockKind Kind;
+    public PptxText Text = new();
+
+    /// <summary>1-based nesting level of a list item, at most 9.</summary>
+    public uint Level;
+    public bool Ordered;
+    public List<List<PptxText>> Rows = new();
+    public bool FirstRowIsHeader;
+    public string? ImageDescription;
+    public string ImageTarget = "";
+}
+
+/// <summary>Formatted text, as runs.</summary>
+internal sealed class PptxText
+{
+    public List<PptxRun> Runs = new();
+
+    public string Plain => string.Concat(Runs.Select(r => r.Text));
+    public bool IsBlank => Runs.All(r => string.IsNullOrWhiteSpace(r.Text));
+}
+
+internal sealed class PptxRun
+{
+    public string Text = "";
+    public bool Bold, Italic, Underline, Strike;
+
+    /// <summary>An equation, whose text is LaTeX.</summary>
+    public bool IsMath;
+    public bool IsDisplayMath;
+    public string? LinkId;
+
+    /// <summary>A run formatted like this one.</summary>
+    public PptxRun With(string text)
+    {
+        var copy = (PptxRun)MemberwiseClone();
+        copy.Text = text;
+        return copy;
+    }
+}
 
 /// <summary>
-/// A piece of a slide: a table, a picture (<paramref name="ImageTarget"/> set, its description in
-/// <paramref name="Text"/>), or text in Markdown shape. Rust: <c>PptxInternalSlideElement</c>.
-/// </summary>
-internal sealed record PptxSlidePart(string Text, List<List<string>>? Table = null, bool FirstRowIsHeader = false, string? ImageTarget = null);
-
-/// <summary>
-/// Pure-managed PPTX reader — ports <c>extraction/pptx</c>. Builds the same markdown-ish
-/// (or plain) <c>content</c> string the Rust pipeline feeds into the InternalDocument block
-/// parser, plus office metadata.
+/// Pure-managed PPTX reader — ports <c>extraction/pptx</c>: the slides of the presentation with their
+/// titles, text, lists, tables, chart and SmartArt text and speaker notes, plus office metadata.
 /// </summary>
 public static class PptxReader
 {
-    public static PptxResult Extract(ReadOnlySpan<byte> content, bool plain, bool injectPlaceholders,
-        SecurityLimits? limits = null)
+    public static PptxResult Read(ReadOnlySpan<byte> content, SecurityLimits? limits = null)
     {
         using var pkg = new OoxmlPackage(content, limits);
         var result = new PptxResult();
@@ -58,42 +98,26 @@ public static class PptxReader
         result.SlideCount = slidePaths.Count;
         var sections = SectionNames(pkg);
 
-        var main = new ContentBuilder(plain);
-        for (int i = 0; i < slidePaths.Count; i++)
+        foreach (var path in slidePaths)
         {
             Cancel.ThrowIfRequested();
-            uint number = (uint)(i + 1);
-            var rels = SlideRelationships.Read(pkg, slidePaths[i]);
-            string? notes = ReadNotes(pkg, rels);
-
-            string slideContent = "";
-            var parts = new List<PptxSlidePart>();
-            if (pkg.ReadXml(slidePaths[i]) is { } xml && ParseSlide(xml) is { } elements)
+            uint number = (uint)result.Slides.Count + 1;
+            var elements = pkg.ReadXml(path) is { } xml ? ParseSlide(xml) : null;
+            if (elements is null)
             {
-                ResolveParts(pkg, rels, elements, result.Warnings);
-                result.ImageCount += elements.Count(e => e.Kind == SlideKind.Image);
-                result.TableCount += elements.Count(e => e.Kind == SlideKind.Table);
-                CollectRuns(elements, rels, result);
-
-                var order = ReadingOrder(elements);
-                int? title = FindTitle(elements, order);
-                slideContent = SlideToMarkdown(elements, order, title, plain, injectPlaceholders);
-                parts = SlideParts(elements, order, title, plain, injectPlaceholders);
+                Warn(result, $"Could not read slide {number} ('{path}'); slide content was not extracted");
+                elements = new List<SlideElement>();
             }
-            else
-            {
-                result.Warnings.Add(new ProcessingWarning
-                {
-                    Source = "pptx",
-                    Message = $"Could not read slide {number} ('{slidePaths[i]}'); slide content was not extracted",
-                });
-            }
+            var relationships = OoxmlParts.RelationshipsOf(pkg, path);
+            ResolveTargets(pkg, relationships, elements, result);
+            result.ImageCount += elements.Count(e => e.Kind == SlideKind.Image);
+            result.TableCount += elements.Count(e => e.Kind == SlideKind.Table);
 
-            main.AddText(slideContent);
-            if (notes is not null) main.AddNotes(notes);
-            result.Slides.Add(new PptxSlide(number, parts, slideContent, notes, sections.GetValueOrDefault(number)));
+            var slide = LayOut(elements);
+            slide.Notes = ReadNotes(pkg, relationships);
+            slide.Section = sections.GetValueOrDefault(number);
+            result.Slides.Add(slide);
         }
-        result.Content = main.Build();
 
         // Metadata
         var core = OfficeMetadata.ExtractCore(pkg);
@@ -102,24 +126,38 @@ public static class PptxReader
         return result;
     }
 
+    private static void Warn(PptxResult result, string message) =>
+        result.Warnings.Add(new ProcessingWarning { Source = "pptx", Message = message });
+
     // ── slide discovery + ordering ─────────────────────────────────────────────
+
+    /// <summary>
+    /// The parts of the slides, in the order the presentation shows them.
+    /// </summary>
+    /// <remarks>
+    /// <c>p:sldIdLst</c> states that order; the numbers in the part names are only the order in which the slides
+    /// were created, until something renumbers them. Upstream sorts by those numbers, and so does this when the
+    /// list cannot be read.
+    /// </remarks>
     private static List<string> FindSlidePaths(OoxmlPackage pkg)
     {
-        var paths = new List<string>();
-        var rels = pkg.ReadXml("ppt/_rels/presentation.xml.rels");
-        if (rels?.Root is not null)
-        {
-            foreach (var r in rels.Root.Elements().Where(e => e.Name.LocalName == "Relationship"))
-            {
-                var type = r.Attribute("Type")?.Value ?? "";
-                if (!type.Contains("slide") || type.Contains("slideMaster")) continue;
-                var target = r.Attribute("Target")?.Value;
-                if (target is null) continue;
-                if (target.StartsWith('/')) target = target[1..];
-                if (!target.StartsWith("ppt/", StringComparison.Ordinal)) target = "ppt/" + target;
-                paths.Add(target);
-            }
-        }
+        const string presentation = "ppt/presentation.xml";
+        var slides = OoxmlParts.RelationshipsOf(pkg, presentation)
+            .Where(r => !r.External && r.Type.EndsWith("/slide", StringComparison.Ordinal))
+            .ToList();
+
+        var byId = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var slide in slides) byId.TryAdd(slide.Id, slide.Target);
+        var listed = pkg.ReadXml(presentation)?.Root?.Elements()
+            .FirstOrDefault(e => e.Name.LocalName == "sldIdLst")?.Elements()
+            .Select(e => e.Attributes().FirstOrDefault(a => a.Name.LocalName == "id" && a.Name.NamespaceName.Length > 0)?.Value)
+            .Where(id => id is not null && byId.ContainsKey(id))
+            .Select(id => byId[id!])
+            .Distinct() // a slide is shown once; a list that repeats one must not multiply the work
+            .ToList();
+        if (listed is { Count: > 0 }) return listed;
+
+        var paths = slides.Select(s => s.Target).ToList();
         if (paths.Count == 0)
         {
             foreach (var name in pkg.PartNames)
@@ -143,51 +181,70 @@ public static class PptxReader
     /// <summary>The slide's shapes, or <c>null</c> when the part has no shape tree.</summary>
     private static List<SlideElement>? ParseSlide(XDocument doc)
     {
+        var elements = new List<SlideElement>();
         var cSld = doc.Root?.Descendants().FirstOrDefault(e => e.Name.LocalName == "cSld");
         var spTree = cSld?.Elements().FirstOrDefault(e => e.Name.LocalName == "spTree");
         if (spTree is null) return null;
-        var elements = new List<SlideElement>();
         foreach (var child in spTree.Elements())
         {
             Cancel.ThrowIfRequested();
-            ParseGroup(child, elements);
+            ParseGroup(child, elements, 0);
         }
         return elements;
     }
 
-    private static void ParseGroup(XElement node, List<SlideElement> elements)
+    /// <summary>Groups inside groups followed on a slide.</summary>
+    private const int MaxGroupNesting = 64;
+
+    private static void ParseGroup(XElement node, List<SlideElement> elements, int nesting)
     {
-        SlideElement? parsed = null;
+        if (nesting > MaxGroupNesting)
+        {
+            LimitWarnings.Note("max_shape_depth", "pptx", $"Shapes grouped more than {MaxGroupNesting} levels deep were not read.");
+            return;
+        }
+        var pos = ExtractPosition(node);
         switch (node.Name.LocalName)
         {
-            // Newer shapes come with a substitute for older readers: read one of the two.
-            case "AlternateContent":
-                int before = elements.Count;
-                foreach (var c in node.Elements().FirstOrDefault(e => e.Name.LocalName == "Choice")?.Elements() ?? [])
-                    ParseGroup(c, elements);
-                if (elements.Count == before)
-                    foreach (var c in node.Elements().FirstOrDefault(e => e.Name.LocalName == "Fallback")?.Elements() ?? [])
-                        ParseGroup(c, elements);
-                return;
+            case "sp" or "cxnSp":
+                var parsed = ParseSp(node);
+                if (parsed is not null) { parsed.Pos = pos; elements.Add(parsed); }
+                break;
+            case "graphicFrame":
+                var tbl = ParseGraphicFrame(node);
+                if (tbl is not null) { tbl.Pos = pos; elements.Add(tbl); }
+                break;
+            case "pic":
+                var img = ParsePic(node);
+                if (img is not null) { img.Pos = pos; elements.Add(img); }
+                break;
             case "grpSp":
-                foreach (var c in node.Elements()) ParseGroup(c, elements);
-                return;
-            case "sp" or "cxnSp": parsed = ParseSp(node); break;
-            case "graphicFrame": parsed = ParseGraphicFrame(node); break;
-            case "pic": parsed = ParsePic(node); break;
+                foreach (var c in node.Elements()) ParseGroup(c, elements, nesting + 1);
+                break;
+            // A shape a newer feature needs, with a stand-in for programs that lack it: a text box with an
+            // equation has a picture as its fallback, so the choice is the one that holds the text.
+            case "AlternateContent":
+            {
+                int before = elements.Count;
+                foreach (string alternative in new[] { "Choice", "Fallback" })
+                {
+                    foreach (var c in node.Elements().FirstOrDefault(e => e.Name.LocalName == alternative)?.Elements() ?? [])
+                        ParseGroup(c, elements, nesting + 1);
+                    if (elements.Count > before) break;
+                }
+                break;
+            }
         }
-        if (parsed is null) return;
-        parsed.Pos = ExtractPosition(node);
-        elements.Add(parsed);
     }
 
-    private static bool IsTitlePlaceholder(XElement sp)
+    private static bool IsTitlePlaceholder(XElement sp) => PlaceholderType(sp) is "title" or "ctrTitle";
+
+    private static string? PlaceholderType(XElement sp)
     {
-        var nvSpPr = sp.Elements().FirstOrDefault(e => e.Name.LocalName.StartsWith("nv", StringComparison.Ordinal));
+        var nvSpPr = sp.Elements().FirstOrDefault(e => e.Name.LocalName is "nvSpPr" or "nvCxnSpPr");
         var nvPr = nvSpPr?.Elements().FirstOrDefault(e => e.Name.LocalName == "nvPr");
         var ph = nvPr?.Elements().FirstOrDefault(e => e.Name.LocalName == "ph");
-        var type = ph?.Attribute("type")?.Value;
-        return type is "title" or "ctrTitle";
+        return ph?.Attribute("type")?.Value;
     }
 
     private static SlideElement? ParseSp(XElement sp)
@@ -206,7 +263,7 @@ public static class PptxReader
             foreach (var p in txBody.Elements().Where(e => e.Name.LocalName == "p"))
             {
                 var (level, ordered, hasBullet) = ParseListProperties(p);
-                el.Items.Add(new ListItem { Level = level, IsOrdered = ordered, HasBullet = hasBullet, Runs = ParseParagraph(p, true) });
+                el.Items.Add(new ListItem { Level = level, IsOrdered = ordered, HasBullet = hasBullet, Text = ParseParagraph(p) });
             }
             return el;
         }
@@ -214,7 +271,7 @@ public static class PptxReader
         {
             var el = new SlideElement { Kind = SlideKind.Text, IsTitle = isTitle };
             foreach (var p in txBody.Elements().Where(e => e.Name.LocalName == "p"))
-                el.Runs.AddRange(ParseParagraph(p, true));
+                el.Paragraphs.Add(ParseParagraph(p));
             return el;
         }
     }
@@ -226,9 +283,8 @@ public static class PptxReader
     /// <remarks>
     /// PowerPoint's own list UI caps nesting at 9 levels (<c>lvl</c> 0-8), mirroring the
     /// <c>w:ilvl</c> ceiling DOCX enforces for the same reason. <c>lvl</c> is document-controlled
-    /// text parsed with no upper bound: without this clamp a crafted <c>lvl="4294967294"</c> turns
-    /// the per-level two-space indent loop into ~4.29 billion appends — several GB of string
-    /// growth — instead of a bounded few.
+    /// text parsed with no upper bound, and what nests lists by it must not be led past what a slide
+    /// can show.
     /// </remarks>
     private const uint MaxListNestingLevel = 8;
 
@@ -250,36 +306,18 @@ public static class PptxReader
     }
 
     private const string TableNamespace = "http://schemas.openxmlformats.org/drawingml/2006/table";
-    private const string ChartNamespace = "http://schemas.openxmlformats.org/drawingml/2006/chart";
-    private const string DiagramNamespace = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
-    private const string DrawingMlNamespace = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    private const string DrawingMlNamespace = OoxmlParts.DrawingMlNamespace;
     private const string PresentationMlNamespace = "http://schemas.openxmlformats.org/presentationml/2006/main";
-    private const string MathNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/math";
-    private const string RelationshipsNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
     private static SlideElement? ParseGraphicFrame(XElement node)
     {
         // A graphic frame's payload is identified by its graphicData uri. A table is inline;
         // a chart or a SmartArt diagram is only a relationship id pointing at another part.
+        if (OoxmlParts.DrawnPart(node) is { } drawn)
+            return new SlideElement { Kind = drawn.IsChart ? SlideKind.Chart : SlideKind.SmartArt, RelId = drawn.RelId };
+
         var graphicData = node.Descendants().FirstOrDefault(n => n.Name.LocalName == "graphicData");
         string uri = graphicData?.Attribute("uri")?.Value ?? "";
-
-        if (uri == ChartNamespace)
-        {
-            string? relId = graphicData!.Elements()
-                .FirstOrDefault(n => n.Name.LocalName == "chart" && n.Name.NamespaceName == ChartNamespace)
-                ?.Attribute(XName.Get("id", RelationshipsNamespace))?.Value;
-            return relId is null ? null : new SlideElement { Kind = SlideKind.Chart, RelId = relId };
-        }
-
-        if (uri == DiagramNamespace)
-        {
-            string? relId = graphicData!.Elements()
-                .FirstOrDefault(n => n.Name.LocalName == "relIds" && n.Name.NamespaceName == DiagramNamespace)
-                ?.Attribute(XName.Get("dm", RelationshipsNamespace))?.Value;
-            return relId is null ? null : new SlideElement { Kind = SlideKind.SmartArt, RelId = relId };
-        }
-
         var gd = uri == TableNamespace ? graphicData : null;
         var tbl = gd?.Elements().FirstOrDefault(n => n.Name.LocalName == "tbl");
         if (tbl is null) return null;
@@ -288,20 +326,20 @@ public static class PptxReader
         var el = new SlideElement { Kind = SlideKind.Table, FirstRowIsHeader = firstRow is "1" or "true" };
         foreach (var tr in tbl.Elements().Where(e => e.Name.LocalName == "tr"))
         {
-            var row = new List<List<Run>>();
+            var row = new List<PptxText>();
             foreach (var tc in tr.Elements().Where(e => e.Name.LocalName == "tc"))
             {
-                var runs = new List<Run>();
+                var cell = new PptxText();
                 var body = tc.Elements().FirstOrDefault(e => e.Name.LocalName == "txBody");
-                if (body is not null)
-                    foreach (var p in body.Elements().Where(e => e.Name.LocalName == "p"))
-                    {
-                        var paragraph = ParseParagraph(p, false);
-                        // A cell renders on one line, so its paragraphs are separated by a space.
-                        if (runs.Count > 0 && paragraph.Count > 0) runs.Add(new Run { Text = " " });
-                        runs.AddRange(paragraph);
-                    }
-                row.Add(runs);
+                foreach (var p in body?.Elements().Where(e => e.Name.LocalName == "p") ?? [])
+                {
+                    var paragraph = ParseParagraph(p);
+                    if (paragraph.IsBlank) continue;
+                    if (cell.Runs.Count > 0) cell.Runs.Add(new PptxRun { Text = " " });
+                    // A cell is one line in every output.
+                    cell.Runs.AddRange(paragraph.Runs.Select(r => r.With(r.Text.Replace('\n', ' '))));
+                }
+                row.Add(cell);
             }
             el.TableRows.Add(row);
         }
@@ -325,73 +363,70 @@ public static class PptxReader
     /// </summary>
     /// <remarks>
     /// Besides `a:r`, two siblings carry text: `a:br`, an explicit in-paragraph line break, and
-    /// `a:fld`, a field (a slide number or date) whose rendered value PowerPoint caches in a
-    /// nested `a:t`, so it reads exactly like a run. An equation is OMML written straight into the
-    /// paragraph, inside `a14:m`, or in the preferred half of an `mc:AlternateContent`.
+    /// `a:fld`, a field — a slide number or date — whose rendered value PowerPoint caches in a
+    /// nested `a:t`, so it reads exactly like a run.
     /// </remarks>
-    private static List<Run> ParseParagraph(XElement p, bool addNewLine)
+    private static PptxText ParseParagraph(XElement p)
     {
-        var runs = new List<Run>();
-        foreach (var child in p.Elements())
+        var text = new PptxText();
+        AddRuns(p, text, 0);
+        SetEquationsApart(text.Runs);
+        return text;
+    }
+
+    /// <summary>An equation carries no whitespace of its own, so it gets a space on each side that has none.</summary>
+    private static void SetEquationsApart(List<PptxRun> runs)
+    {
+        for (int i = runs.Count - 1; i > 0; i--)
+        {
+            var (before, after) = (runs[i - 1], runs[i]);
+            if (!before.IsMath && !after.IsMath || before.Text.Length == 0 || after.Text.Length == 0) continue;
+            if (!char.IsWhiteSpace(before.Text[^1]) && !char.IsWhiteSpace(after.Text[0])) runs.Insert(i, new PptxRun { Text = " " });
+        }
+    }
+
+    private static void AddRuns(XElement container, PptxText text, int nesting)
+    {
+        if (nesting > MaxGroupNesting)
+        {
+            LimitWarnings.Note("max_run_depth", "pptx", $"Text nested more than {MaxGroupNesting} levels deep inside a paragraph was not read.");
+            return;
+        }
+        foreach (var child in container.Elements())
         {
             switch (child.Name.LocalName)
             {
-                case "r" or "fld": runs.Add(ParseRun(child)); break;
-                case "br": runs.Add(LineBreakRun()); break;
-                case "AlternateContent": runs.AddRange(ParseAlternateRuns(child)); break;
-                case "oMathPara" or "oMath" or "m":
-                    if (MathRun(child) is { } math) runs.Add(math);
+                case "r":
+                case "fld": text.Runs.Add(ParseRun(child)); break;
+                case "br": text.Runs.Add(new PptxRun { Text = "\n" }); break;
+                // An equation, in the Office 2010 wrapper or straight in the paragraph.
+                case "m": AddRuns(child, text, nesting + 1); break;
+                case "oMath": AddMath(OmmlMath.ConvertOMath(child), display: false); break;
+                case "oMathPara": AddMath(OmmlMath.ConvertOMathPara(child), display: true); break;
+                case "AlternateContent":
+                {
+                    int before = text.Runs.Count;
+                    foreach (string alternative in new[] { "Choice", "Fallback" })
+                    {
+                        if (child.Elements().FirstOrDefault(e => e.Name.LocalName == alternative) is { } taken)
+                            AddRuns(taken, text, nesting + 1);
+                        if (text.Runs.Count > before) break;
+                    }
                     break;
+                }
             }
         }
-        if (addNewLine && runs.Count > 0)
+
+        void AddMath(string latex, bool display)
         {
-            if (runs[^1].Latex is null) runs[^1].Text += "\n";
-            else runs.Add(LineBreakRun());
+            latex = latex.Replace('\n', ' ').Trim();
+            if (latex.Length > 0) text.Runs.Add(new PptxRun { Text = latex, IsMath = true, IsDisplayMath = display });
         }
-        return runs;
     }
 
-    private static List<Run> ParseAlternateRuns(XElement node)
+    private static PptxRun ParseRun(XElement r)
     {
-        if (node.Elements().FirstOrDefault(e => e.Name.LocalName == "Choice") is { } choice)
-        {
-            if (MathRun(choice) is { } math) return [math];
-            var runs = RunsBelow(choice);
-            if (runs.Count > 0) return runs;
-        }
-        return node.Elements().FirstOrDefault(e => e.Name.LocalName == "Fallback") is { } fallback ? RunsBelow(fallback) : [];
-    }
-
-    private static List<Run> RunsBelow(XElement container)
-    {
-        var runs = new List<Run>();
-        foreach (var e in container.Descendants().Where(e => e.Name.NamespaceName == DrawingMlNamespace))
-        {
-            if (e.Name.LocalName is "r" or "fld") runs.Add(ParseRun(e));
-            else if (e.Name.LocalName == "br") runs.Add(LineBreakRun());
-        }
-        return runs;
-    }
-
-    /// <summary>The first equation in or under <paramref name="container"/>. Rust: <c>omml_node_to_run</c>.</summary>
-    private static Run? MathRun(XElement container)
-    {
-        XElement? Find(string name) => container.DescendantsAndSelf()
-            .FirstOrDefault(e => e.Name.LocalName == name && e.Name.NamespaceName == MathNamespace);
-
-        var display = Find("oMathPara");
-        var formula = display ?? Find("oMath");
-        if (formula is null) return null;
-        string latex = display is null ? OmmlMath.ConvertOMath(formula) : OmmlMath.ConvertOMathPara(formula);
-        return latex.Length == 0 ? null : new Run { Latex = latex, Display = display is not null };
-    }
-
-    private static Run LineBreakRun() => new() { Text = "\n" };
-
-    private static Run ParseRun(XElement r)
-    {
-        var run = new Run();
+        var run = new PptxRun();
         var rPr = r.Elements().FirstOrDefault(e => e.Name.LocalName == "rPr");
         if (rPr is not null)
         {
@@ -404,10 +439,10 @@ public static class PptxReader
             var strike = rPr.Attribute("strike")?.Value;
             if (strike is not null) run.Strike = strike is "sngStrike" or "dblStrike";
             run.LinkId = rPr.Elements().FirstOrDefault(e => e.Name.LocalName == "hlinkClick")
-                ?.Attribute(XName.Get("id", RelationshipsNamespace))?.Value;
+                ?.Attribute(XName.Get("id", OoxmlParts.RelationshipsNamespace))?.Value;
         }
         var t = r.Elements().FirstOrDefault(e => e.Name.LocalName == "t");
-        if (t is not null) run.Text += t.Value;
+        if (t is not null) run.Text = t.Value.Replace("\r", "");
         return run;
     }
 
@@ -417,8 +452,9 @@ public static class PptxReader
     /// </summary>
     private static Position ExtractPosition(XElement node)
     {
-        var xfrm = node.Descendants().FirstOrDefault(n =>
-            n.Name.LocalName == "xfrm" && n.Name.NamespaceName is (DrawingMlNamespace or PresentationMlNamespace));
+        var xfrm = node.Descendants()
+            .FirstOrDefault(n => n.Name.LocalName == "xfrm"
+                && n.Name.NamespaceName is (DrawingMlNamespace or PresentationMlNamespace));
         if (xfrm is null) return default;
         var off = xfrm.Elements()
             .FirstOrDefault(n => n.Name.LocalName == "off" && n.Name.NamespaceName == DrawingMlNamespace);
@@ -436,22 +472,22 @@ public static class PptxReader
         return new Position { X = x, Y = y, Cx = cx, Cy = cy };
     }
 
-    // ── slide → content ────────────────────────────────────────────────────────
+    // ── slide → blocks ─────────────────────────────────────────────────────────
     /// <summary>
     /// Reading order: rows top to bottom, and left to right within a row. Shapes form a row when they
     /// sit side by side, so a box a little higher than its left-hand neighbour does not jump ahead of
     /// it. The sorts are stable: document order separates shapes that report no position.
     /// Rust: <c>reading_order</c>.
     /// </summary>
-    private static List<int> ReadingOrder(List<SlideElement> elements)
+    private static List<SlideElement> ReadingOrder(List<SlideElement> elements)
     {
-        var ordered = new List<int>(elements.Count);
+        var ordered = new List<SlideElement>(elements.Count);
         var row = new List<int>();
         Position anchor = default;
 
         void FlushRow()
         {
-            ordered.AddRange(row.OrderBy(i => elements[i].Pos.X).ThenBy(i => elements[i].Pos.Y));
+            ordered.AddRange(row.OrderBy(i => elements[i].Pos.X).ThenBy(i => elements[i].Pos.Y).Select(i => elements[i]));
             row.Clear();
         }
 
@@ -476,267 +512,159 @@ public static class PptxReader
         return (bottom - Math.Max(a.Y, b.Y)) * 2 >= Math.Max(a.Cy, b.Cy);
     }
 
-    /// <summary>The slide's title: its first title placeholder with text, else its first short text.</summary>
-    private static int? FindTitle(List<SlideElement> elements, List<int> order)
+    private static PptxSlide LayOut(List<SlideElement> elements)
     {
-        foreach (int index in order)
-            if (elements[index] is { Kind: SlideKind.Text, IsTitle: true } e && !string.IsNullOrWhiteSpace(JoinRuns(e.Runs, false)))
-                return index;
-        foreach (int index in order)
-            if (elements[index] is { Kind: SlideKind.Text } e
-                && JoinRuns(e.Runs, false) is var text && !string.IsNullOrWhiteSpace(text) && Encoding.UTF8.GetByteCount(text) < 100)
-                return index;
-        return null;
-    }
+        var slide = new PptxSlide();
+        var order = ReadingOrder(elements);
 
-    private static string TitleText(SlideElement title, bool plain) => JoinRuns(title.Runs, !plain).Replace("\n", " ").Trim();
+        // With no title placeholder that says anything, a short text stands in for one.
+        var title = order.Find(e => e is { Kind: SlideKind.Text, IsTitle: true } && !e.IsBlank)
+            ?? order.Find(e => e.Kind == SlideKind.Text && !e.IsBlank
+                && Encoding.UTF8.GetByteCount(string.Join(" ", e.Paragraphs.Select(p => p.Plain))) < 100);
+        if (title is not null) slide.Title = OneLine(title.Paragraphs);
 
-    private static string SlideToMarkdown(List<SlideElement> elements, List<int> order, int? title, bool plain, bool injectPlaceholders)
-    {
-        var builder = new ContentBuilder(plain);
-        if (title is { } index) builder.AddTitle(TitleText(elements[index], plain));
-        foreach (int i in order)
-            if (i != title) AddElement(builder, elements[i], plain, injectPlaceholders);
-        return builder.Build();
-    }
-
-    /// <summary>The slide in pieces. A title keeps its marker in plain output too, and a table its cells:
-    /// only the renderer decides how they are written. Rust: <c>to_internal_elements</c>.</summary>
-    private static List<PptxSlidePart> SlideParts(List<SlideElement> elements, List<int> order, int? title, bool plain, bool injectPlaceholders)
-    {
-        var parts = new List<PptxSlidePart>();
-        if (title is { } index)
+        foreach (var e in order)
         {
-            var heading = new ContentBuilder(false);
-            heading.AddTitle(TitleText(elements[index], plain));
-            parts.Add(new PptxSlidePart(heading.Build()));
-        }
-
-        foreach (int i in order)
-        {
-            if (i == title) continue;
-            var e = elements[i];
+            if (e == title) continue;
             switch (e.Kind)
             {
+                case SlideKind.Text:
+                    foreach (var p in e.Paragraphs) AddLines(p, slide.Blocks);
+                    break;
                 case SlideKind.Table:
-                    parts.Add(new PptxSlidePart("", TableCells(e, plain), e.FirstRowIsHeader));
+                    if (e.TableRows.Any(row => row.Count > 0))
+                        slide.Blocks.Add(new PptxBlock { Kind = PptxBlockKind.Table, Rows = e.TableRows, FirstRowIsHeader = e.FirstRowIsHeader });
+                    break;
+                case SlideKind.List:
+                    foreach (var item in e.Items)
+                    {
+                        if (!item.HasBullet) AddLines(item.Text, slide.Blocks);
+                        else if (!item.Text.IsBlank)
+                            slide.Blocks.Add(new PptxBlock
+                            {
+                                Kind = PptxBlockKind.ListItem, Text = item.Text, Level = item.Level, Ordered = item.IsOrdered,
+                            });
+                    }
                     break;
                 case SlideKind.Image:
-                    if (!plain && injectPlaceholders)
-                        parts.Add(new PptxSlidePart((e.Description ?? "").Replace('\n', ' ').Replace("\r", "").Trim(), ImageTarget: e.Target ?? ""));
+                    slide.Blocks.Add(new PptxBlock
+                    {
+                        Kind = PptxBlockKind.Image, ImageDescription = e.Description, ImageTarget = e.Target ?? "",
+                    });
                     break;
-                default:
-                    var builder = new ContentBuilder(plain);
-                    AddElement(builder, e, plain, injectPlaceholders);
-                    if (builder.Build() is { Length: > 0 } text) parts.Add(new PptxSlidePart(text));
+                case SlideKind.Chart:
+                case SlideKind.SmartArt:
+                    if (e.ResolvedText is not null)
+                        AddLines(new PptxText { Runs = { new PptxRun { Text = e.ResolvedText } } }, slide.Blocks);
                     break;
             }
         }
-        return parts;
+        return slide;
     }
 
-    private static List<List<string>> TableCells(SlideElement table, bool plain) =>
-        table.TableRows.Select(row => row.Select(cell => JoinRuns(cell, !plain)).ToList()).ToList();
-
-    private static void AddElement(ContentBuilder builder, SlideElement e, bool plain, bool injectPlaceholders)
+    private static void AddLines(PptxText text, List<PptxBlock> blocks)
     {
-        switch (e.Kind)
+        foreach (var line in Lines(text)) blocks.Add(new PptxBlock { Kind = PptxBlockKind.Text, Text = line });
+    }
+
+    /// <summary>The lines of a text that say something, cut at its line breaks.</summary>
+    internal static IEnumerable<PptxText> Lines(PptxText text)
+    {
+        var line = new PptxText();
+        foreach (var run in text.Runs)
         {
-            case SlideKind.Text:
-                builder.AddText(JoinRuns(e.Runs, !plain));
-                break;
-            case SlideKind.Table:
-                builder.AddTable(TableCells(e, plain));
-                break;
-            case SlideKind.List:
-                foreach (var item in e.Items)
+            var pieces = run.Text.Split('\n', '\v');
+            for (int i = 0; i < pieces.Length; i++)
+            {
+                if (i > 0)
                 {
-                    var itemText = JoinRuns(item.Runs, !plain);
-                    if (item.HasBullet) builder.AddListItem(item.Level, item.IsOrdered, itemText);
-                    else builder.AddText(itemText);
+                    if (!line.IsBlank) yield return line;
+                    line = new PptxText();
                 }
-                break;
-            case SlideKind.Image:
-                if (injectPlaceholders) builder.AddImageWithDesc(e.Description, e.Target ?? "");
-                break;
-            case SlideKind.Chart or SlideKind.SmartArt:
-                if (e.ResolvedText is not null) builder.AddText(e.ResolvedText);
-                break;
+                if (pieces[i].Length > 0) line.Runs.Add(run.With(pieces[i]));
+            }
         }
+        if (!line.IsBlank) yield return line;
     }
 
-    /// <summary>
-    /// A paragraph's runs as one string. Text runs are contiguous, so "Sum" and "mary" read "Summary";
-    /// an equation carries no source whitespace and gets a space on each side that has none. Runs that
-    /// render alike are joined first, so a bold word split across runs has one pair of markers.
-    /// Rust: <c>join_runs_with_spacing</c>.
-    /// </summary>
-    private static string JoinRuns(List<Run> runs, bool asMarkdown)
+    /// <summary>Paragraphs as one line, what breaks them apart as a space.</summary>
+    internal static PptxText OneLine(IEnumerable<PptxText> paragraphs)
     {
-        var sb = new StringBuilder();
-        bool previousIsMath = false;
-        for (int start = 0, end; start < runs.Count; start = end)
+        var result = new PptxText();
+        foreach (var line in paragraphs.SelectMany(Lines))
         {
-            var run = runs[start];
-            for (end = start + 1; end < runs.Count && RendersAlike(run, runs[end]); end++) { }
-            string source = end - start == 1 ? run.Text : string.Concat(runs.GetRange(start, end - start).Select(r => r.Text));
-            string text = run.Latex is { } latex
-                ? asMarkdown ? run.Display ? $"$${latex}$$" : $"${latex}$" : latex
-                : asMarkdown ? run.RenderAsMd(source) : source;
-            if (text.Length == 0) continue;
-
-            bool isMath = run.Latex is not null;
-            if ((isMath || previousIsMath) && sb.Length > 0 && !char.IsWhiteSpace(sb[^1]) && !char.IsWhiteSpace(text[0])) sb.Append(' ');
-            sb.Append(text);
-            previousIsMath = isMath;
+            // The space continues the formatting before it, so a span may run on over the join.
+            if (result.Runs.Count > 0)
+                result.Runs.Add(result.Runs[^1] is { IsMath: false } last ? last.With(" ") : new PptxRun { Text = " " });
+            result.Runs.AddRange(line.Runs);
         }
-        return sb.ToString();
+        return result;
     }
 
-    private static bool RendersAlike(Run a, Run b) =>
-        a.Latex is null && b.Latex is null && a.LinkId == b.LinkId
-        && (a.Bold, a.Italic, a.Underline, a.Strike) == (b.Bold, b.Italic, b.Underline, b.Strike);
-
-    /// <summary>Collect the links of every run, and the equations outside table cells, where an equation
-    /// is part of its cell.</summary>
-    private static void CollectRuns(List<SlideElement> elements, SlideRelationships? rels, PptxResult result)
+    // ── parts a slide refers to ────────────────────────────────────────────────
+    private static void ResolveTargets(
+        OoxmlPackage pkg, List<OoxmlParts.Relationship> relationships, List<SlideElement> elements, PptxResult result)
     {
+        // Charts and diagrams are looked up by id alone, without filtering on relationship type:
+        // the diagram frame points at `diagramData`, which shares no substring with either name.
+        var byId = new Dictionary<string, OoxmlParts.Relationship>(StringComparer.Ordinal);
+        foreach (var r in relationships) byId[r.Id] = r;
+
         foreach (var e in elements)
         {
-            var text = e.Runs.Concat(e.Items.SelectMany(item => item.Runs)).ToList();
-            foreach (var run in text)
-                if (run.Latex is { } latex) result.Formulas.Add((latex, run.Display));
-            foreach (var run in text.Concat(e.TableRows.SelectMany(row => row).SelectMany(cell => cell)))
+            foreach (var run in e.Paragraphs.Concat(e.Items.Select(item => item.Text))
+                .Concat(e.TableRows.SelectMany(row => row)).SelectMany(text => text.Runs))
             {
-                if (run.LinkId is null || rels is null || !rels.Hyperlinks.TryGetValue(run.LinkId, out var url)) continue;
+                if (run.LinkId is null || !byId.TryGetValue(run.LinkId, out var link) || !link.Type.Contains("hyperlink")) continue;
                 string label = run.Text.Trim();
-                result.Hyperlinks.Add(new ExtractedUri { Url = url, Label = label.Length == 0 ? null : label, Kind = UriKind.Hyperlink });
-            }
-        }
-    }
-
-    /// <summary>What a slide points at. Rust: <c>parse_slide_rels</c>.</summary>
-    private sealed class SlideRelationships
-    {
-        private readonly string _folder;
-
-        /// <summary>Every target by id, whatever its type: a diagram frame points at <c>diagramData</c>.</summary>
-        public readonly Dictionary<string, string> Targets = new(StringComparer.Ordinal);
-        public readonly Dictionary<string, string> Images = new(StringComparer.Ordinal);
-        public readonly Dictionary<string, string> Hyperlinks = new(StringComparer.Ordinal);
-        public string? NotesTarget;
-
-        private SlideRelationships(string folder) => _folder = folder;
-
-        public static SlideRelationships? Read(OoxmlPackage pkg, string slidePath)
-        {
-            int slash = slidePath.LastIndexOf('/');
-            string folder = slash >= 0 ? slidePath[..slash] : "";
-            if (pkg.ReadXml($"{folder}/_rels/{slidePath[(slash + 1)..]}.rels")?.Root is not { } root) return null;
-
-            var rels = new SlideRelationships(folder);
-            foreach (var r in root.Descendants().Where(e => e.Name.LocalName == "Relationship"))
-            {
-                if (r.Attribute("Type")?.Value is not { } type || r.Attribute("Id")?.Value is not { } id
-                    || r.Attribute("Target")?.Value is not { } target) continue;
-                rels.Targets[id] = target;
-                if (type.EndsWith("/relationships/notesSlide", StringComparison.Ordinal)
-                    && r.Attribute("TargetMode")?.Value is null or "Internal")
-                    rels.NotesTarget = target;
-                if (type.Contains("image")) rels.Images[id] = target;
-                else if (type.Contains("hyperlink")) rels.Hyperlinks[id] = target;
-            }
-            return rels;
-        }
-
-        public string? Resolve(string target) => PathSafety.ResolveContainerEntry(_folder, target);
-    }
-
-    private static void ResolveParts(OoxmlPackage pkg, SlideRelationships? rels, List<SlideElement> elements, List<ProcessingWarning> warnings)
-    {
-        if (rels is null) return;
-        foreach (var e in elements)
-        {
-            if (e.Kind == SlideKind.Image && e.ImageId is not null) e.Target = rels.Images.GetValueOrDefault(e.ImageId);
-            if (e.RelId is null || !rels.Targets.TryGetValue(e.RelId, out var target)) continue;
-
-            bool isChart = e.Kind == SlideKind.Chart;
-            if (rels.Resolve(target) is { } path && pkg.ReadXml(path) is { } part)
-                e.ResolvedText = isChart ? ParseChartText(part) : ParseDiagramText(part);
-            else
-                warnings.Add(new ProcessingWarning
+                result.Hyperlinks.Add(new ExtractedUri
                 {
-                    Source = "pptx",
-                    Message = $"Could not read {(isChart ? "chart" : "SmartArt data")} part '{target}'; its text was not extracted",
+                    Url = link.Declared, Label = label.Length == 0 ? null : label, Kind = UriKind.Hyperlink,
                 });
+            }
+
+            if (e.Kind == SlideKind.Image && e.ImageId is not null
+                && byId.TryGetValue(e.ImageId, out var image) && image.Type.Contains("image"))
+            {
+                e.Target = image.Declared;
+            }
+            else if (e.Kind is SlideKind.Chart or SlideKind.SmartArt
+                && e.RelId is not null && byId.TryGetValue(e.RelId, out var part) && !part.External)
+            {
+                // A part that will not read or parse costs its text and nothing else; the rest of
+                // the slide is unaffected, so there is nothing to abort.
+                if (pkg.ReadXml(part.Target) is not { } partXml)
+                {
+                    Warn(result, $"Could not read {(e.Kind == SlideKind.Chart ? "chart" : "SmartArt data")} part "
+                                 + $"'{part.Declared}'; its text was not extracted");
+                    continue;
+                }
+                e.ResolvedText = e.Kind == SlideKind.Chart ? OoxmlParts.ChartText(partXml) : OoxmlParts.DiagramText(partXml);
+            }
         }
-    }
-
-    /// <summary>
-    /// A chart part's title followed by every cached value, which together are the only text a
-    /// chart carries — the plotted geometry itself is not text.
-    /// </summary>
-    private static string? ParseChartText(XDocument chart)
-    {
-        var parts = new List<string>();
-
-        var titleNode = chart.Descendants().FirstOrDefault(n => n.Name.LocalName == "title" && n.Name.NamespaceName == ChartNamespace);
-        if (titleNode is not null)
-        {
-            string title = string.Concat(titleNode.Descendants()
-                .Where(n => n.Name.LocalName == "t" && n.Name.NamespaceName == DrawingMlNamespace)
-                .Select(n => n.Value));
-            if (title.Trim().Length != 0) parts.Add(title);
-        }
-
-        var values = chart.Descendants()
-            .Where(n => n.Name.LocalName == "v" && n.Name.NamespaceName == ChartNamespace)
-            .Select(ChartValue)
-            .Where(v => v.Length != 0)
-            .ToList();
-        if (values.Count != 0) parts.Add(string.Join(", ", values));
-
-        return parts.Count == 0 ? null : string.Join("\n", parts);
-    }
-
-    /// <summary>A cached value without the digits binary storage adds to a number. Categories and series
-    /// names stay as written. Rust: <c>chart_numbers::value_text</c>.</summary>
-    private static string ChartValue(XElement value)
-    {
-        string text = value.Value.Trim();
-        bool numeric = false;
-        foreach (var ancestor in value.Ancestors().Where(a => a.Name.NamespaceName == ChartNamespace))
-        {
-            if (ancestor.Name.LocalName is "cat" or "tx") return text;
-            numeric |= ancestor.Name.LocalName is "numCache" or "numLit";
-        }
-        return numeric && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double number)
-            && double.IsFinite(number) && NumberText.RoundTo15Digits(number) is var rounded && double.IsFinite(rounded)
-            ? NumberText.Shortest(rounded)
-            : text;
-    }
-
-    /// <summary>Every diagram node's text; each lives in a normal DrawingML run body.</summary>
-    private static string? ParseDiagramText(XDocument diagram)
-    {
-        var texts = diagram.Descendants()
-            .Where(n => n.Name.LocalName == "t" && n.Name.NamespaceName == DrawingMlNamespace)
-            .Select(n => n.Value.Trim())
-            .Where(t => t.Length != 0)
-            .ToList();
-        return texts.Count == 0 ? null : string.Join("\n", texts);
     }
 
     // ── notes ──────────────────────────────────────────────────────────────────
-    /// <summary>The speaker notes the slide's own relationship names: notes parts are numbered
-    /// independently of slides. Rust: <c>extract_all_notes</c>.</summary>
-    private static string? ReadNotes(OoxmlPackage pkg, SlideRelationships? rels)
+
+    /// <summary>
+    /// The lines of a slide's notes page. The slide's own relationship names it: the parts are numbered in the
+    /// order they were created, so notes 3 is as a rule not the notes of slide 3.
+    /// </summary>
+    private static List<PptxText> ReadNotes(OoxmlPackage pkg, List<OoxmlParts.Relationship> relationships)
     {
-        if (rels?.NotesTarget is not { } target || rels.Resolve(target) is not { } path) return null;
-        if (pkg.ReadXml(path)?.Root is not { } root) return null;
-        return string.Join(" ", root.Descendants()
-            .Where(e => e.Name.LocalName == "t" && e.Name.NamespaceName == DrawingMlNamespace)
-            .Select(e => e.Value));
+        var lines = new List<PptxText>();
+        string? path = relationships
+            .Find(r => !r.External && r.Type.EndsWith("/notesSlide", StringComparison.Ordinal)).Target;
+        if (path is null || pkg.ReadXml(path)?.Root is not { } root) return lines;
+
+        foreach (var body in root.Descendants().Where(e => e.Name.LocalName == "txBody"))
+        {
+            // The page's slide number, date, header and footer are its furniture, not notes.
+            if (body.Parent is { } shape && PlaceholderType(shape) is "sldNum" or "dt" or "hdr" or "ftr") continue;
+            foreach (var p in body.Elements().Where(e => e.Name.LocalName == "p"))
+                lines.AddRange(Lines(ParseParagraph(p)));
+        }
+        return lines;
     }
 
     /// <summary>The section each slide belongs to, by slide number. Rust: <c>extract_section_names</c>.</summary>
@@ -801,152 +729,15 @@ public static class PptxReader
             m["custom_" + k] = v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.GetRawText();
     }
 
-    // ── content builder (ports pptx ContentBuilder) ─────────────────────────────
-    private sealed class ContentBuilder
-    {
-        private readonly bool _plain;
-        private readonly StringBuilder _c = new();
-        public ContentBuilder(bool plain) => _plain = plain;
-
-        private bool EndsWith(string s)
-        {
-            if (_c.Length < s.Length) return false;
-            for (int i = 0; i < s.Length; i++)
-                if (_c[_c.Length - s.Length + i] != s[i]) return false;
-            return true;
-        }
-
-        public void AddText(string text)
-        {
-            if (text.Trim().Length == 0) return;
-            if (_c.Length > 0 && !EndsWith("\n\n"))
-            {
-                if (!EndsWith("\n")) _c.Append('\n');
-                _c.Append('\n');
-            }
-            _c.Append(text);
-            if (!EndsWith("\n")) _c.Append('\n');
-        }
-
-        public void AddTitle(string title)
-        {
-            if (title.Trim().Length == 0) return;
-            if (!_plain) _c.Append("# ");
-            _c.Append(title.Trim());
-            _c.Append("\n\n");
-        }
-
-        public void AddTable(List<List<string>> rows)
-        {
-            if (rows.Count == 0) return;
-            int numCols = rows.Max(r => r.Count);
-            if (numCols == 0) return;
-            _c.Append('\n');
-            if (_plain)
-            {
-                foreach (var row in rows)
-                {
-                    for (int i = 0; i < row.Count; i++)
-                    {
-                        if (i > 0) _c.Append('\t');
-                        _c.Append(row[i]);
-                    }
-                    _c.Append('\n');
-                }
-            }
-            else
-            {
-                var widths = new int[numCols];
-                for (int i = 0; i < numCols; i++) widths[i] = 3;
-                foreach (var row in rows)
-                    for (int i = 0; i < row.Count; i++)
-                        widths[i] = Math.Max(widths[i], Encoding.UTF8.GetByteCount(row[i]));
-                for (int r = 0; r < rows.Count; r++)
-                {
-                    var row = rows[r];
-                    _c.Append('|');
-                    for (int i = 0; i < row.Count; i++)
-                        _c.Append(' ').Append(row[i].PadRight(widths[i])).Append(" |");
-                    for (int i = row.Count; i < numCols; i++)
-                        _c.Append(' ').Append("".PadRight(widths[i])).Append(" |");
-                    _c.Append('\n');
-                    if (r == 0)
-                    {
-                        _c.Append('|');
-                        for (int i = 0; i < numCols; i++)
-                            _c.Append(' ').Append(new string('-', widths[i])).Append(" |");
-                        _c.Append('\n');
-                    }
-                }
-            }
-        }
-
-        public void AddListItem(uint level, bool ordered, string text)
-        {
-            if (!_plain)
-            {
-                for (int k = 0; k < (int)Math.Max(0, (long)level - 1); k++) _c.Append("  ");
-                _c.Append(ordered ? "1." : "-");
-                _c.Append(' ');
-            }
-            _c.Append(text.Trim());
-            _c.Append('\n');
-        }
-
-        public void AddImageWithDesc(string? description, string target)
-        {
-            if (_plain) return;
-            var alt = (description ?? "").Replace("\n", " ").Replace("\r", "");
-            if (_c.Length > 0 && !EndsWith("\n")) _c.Append('\n');
-            _c.Append($"![{alt.Trim()}]({target})\n");
-        }
-
-        public void AddNotes(string notes)
-        {
-            if (notes.Trim().Length == 0) return;
-            _c.Append(_plain ? "\n\nNotes:\n" : "\n\n### Notes:\n");
-            _c.Append(notes);
-            _c.Append('\n');
-        }
-
-        public string Build() => _c.ToString().Trim();
-    }
-
     private struct Position { public long X, Y, Cx, Cy; }
 
     private enum SlideKind { Text, Table, Image, List, Chart, SmartArt }
-
-    private sealed class Run
-    {
-        public string Text = "";
-        public bool Bold, Italic, Underline, Strike;
-        public string? LinkId;
-
-        /// <summary>An equation, which has no <see cref="Text"/>.</summary>
-        public string? Latex;
-        public bool Display;
-
-        /// <summary><paramref name="text"/> in this run's markers, which wrap what is between its outer
-        /// whitespace: a closing marker after a space or line break would show literally.</summary>
-        public string RenderAsMd(string text)
-        {
-            string core = text.Trim();
-            if (core.Length == 0) return text;
-            int leading = text.Length - text.AsSpan().TrimStart().Length;
-            var result = core;
-            if (Bold) result = $"**{result}**";
-            if (Italic) result = $"*{result}*";
-            if (Underline) result = $"<u>{result}</u>";
-            if (Strike) result = $"~~{result}~~";
-            return text[..leading] + result + text[(leading + core.Length)..];
-        }
-    }
 
     private sealed class ListItem
     {
         public uint Level;
         public bool IsOrdered, HasBullet;
-        public List<Run> Runs = new();
+        public PptxText Text = new();
     }
 
     private sealed class SlideElement
@@ -954,15 +745,17 @@ public static class PptxReader
         public SlideKind Kind;
         public Position Pos;
         public bool IsTitle, FirstRowIsHeader;
-        public List<Run> Runs = new();
+        public List<PptxText> Paragraphs = new();
         public List<ListItem> Items = new();
-        public List<List<List<Run>>> TableRows = new();
+        public List<List<PptxText>> TableRows = new();
         public string? ImageId;
         public string? Target;
         public string? Description;
 
         /// <summary>Relationship id of a chart or diagram part, which lives in its own ZIP entry.</summary>
         public string? RelId;
+
+        public bool IsBlank => Paragraphs.All(p => p.IsBlank);
 
         /// <summary>Text recovered from that part once it has been read.</summary>
         public string? ResolvedText;

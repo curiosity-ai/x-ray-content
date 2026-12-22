@@ -72,9 +72,10 @@ public class MarkupArchiveTests
         byte[] outer = Zip(("a.zip", inner), ("b.zip", inner), ("c.zip", inner));
 
         // Three members of 40 kB, each holding 53 kB: the first fits after them, the others do not.
+        // Upstream leaves the two archives out; here they are listed, without the member that does not fit.
         var doc = Extract(outer, "application/zip", new SecurityLimits { MaxArchiveSize = inner.Length * 3 + 60_000 });
-        Assert.Equal("a.zip", Assert.Single(doc.Children!).Path);
-        Assert.Equal(2, doc.ProcessingWarnings.Count(w => w.Message.StartsWith("Failed to extract")));
+        Assert.Equal(new[] { 1, 0, 0 }, doc.Children!.Select(c => c.Result.Children?.Count ?? 0));
+        Assert.Contains(doc.ProcessingWarnings, w => w.Message.Contains("max_archive_size"));
 
         Assert.Equal(3, Extract(outer, "application/zip").Children!.Count);
     }
@@ -88,12 +89,13 @@ public class MarkupArchiveTests
     }
 
     [Fact]
-    public void NestedOutputIsBoundedByTheContentLimit()
+    public void TheContentLimitAppliesToEachMember()
     {
         byte[] zip = Zip(("a.org", Text(new string('a', 300))), ("b.org", Text(new string('b', 300))));
         var doc = Extract(zip, "application/zip", new SecurityLimits { MaxContentSize = 500 });
-        Assert.Equal("a.org", Assert.Single(doc.Children!).Path);
-        Assert.Contains(doc.ProcessingWarnings, w => w.Message.StartsWith("Skipped 'b.org' and the remaining"));
+        // Upstream counts the members together and leaves b.org out. Here the limit is on each document, and the
+        // text of an archive as a whole has a ceiling of its own (ArchiveBudget).
+        Assert.Equal(new[] { 300, 300 }, doc.Children!.Select(c => c.Result.Content.Length));
     }
 
     [Fact]
@@ -133,10 +135,11 @@ public class MarkupArchiveTests
     }
 
     [Fact]
-    public void ATarOverTheSizeLimitIsRefused()
+    public void ATarOverTheSizeLimitIsReadUpToItWithAWarning()
     {
         var result = Run(Tar(("a.txt", '0', Text("x"), 1L << 30)), "application/x-tar");
-        Assert.Contains("exceeds limit", Assert.Single(result.Errors).Message);
+        Assert.Empty(result.Errors);
+        Assert.NotEmpty(Assert.Single(result.Results).ProcessingWarnings);
     }
 
     [Fact]

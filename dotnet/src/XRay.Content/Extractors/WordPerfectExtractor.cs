@@ -517,11 +517,6 @@ public sealed class WordPerfectExtractor : IExtractor
 
     private static InternalDocument Extract(byte[] content, string mimeType, ExtractionConfig config)
     {
-        var limits = config.SecurityLimits ?? new SecurityLimits();
-        if (content.Length > limits.MaxContentSize)
-            throw new ValidationException(
-                $"WordPerfect file exceeds size limit ({content.Length} > {limits.MaxContentSize} bytes)");
-
         var parsed = WordPerfectReader.Parse(content);
 
         var builder = new InternalDocumentBuilder("wordperfect");
@@ -539,6 +534,9 @@ public sealed class WordPerfectExtractor : IExtractor
             throw new WpdParseException("WordPerfect document produced no extractable content");
 
         document.MimeType = mimeType;
+        // Upstream charges the size of the file against `max_content_size` and refuses one over it.
+        // Most of a large one is pictures, so it is the text that is charged here, and cut.
+        ContentLimit.Apply(document, config.SecurityLimits);
         return document;
     }
 }

@@ -320,6 +320,7 @@ internal static class ComrakBridge
                 }
                 case ElementKindTag.FootnoteRef:
                 {
+                    if (origIdx is int marked && RenderCommon.HasInlineMarker(doc.Elements[marked])) break;
                     uint? n = origIdx is int oi ? footnotes.RefNumber((uint)oi) : null;
                     if (n is uint num)
                     {
@@ -422,6 +423,15 @@ internal static class ComrakBridge
                     }
                     break;
                 }
+                case ElementKindTag.RawBlock when SpeakerNotes.Is(elemKind, elemAttributes):
+                    parent.Append(output == Target.Markdown
+                        ? new MdNode(NodeType.Raw)
+                        {
+                            Literal = LiteralSpan.Mark(LiteralSpan.WithoutMarkers(SpeakerNotes.Markdown(elemText))) + RawSeparator,
+                            IsLiteralSpan = true,
+                        }
+                        : new MdNode(NodeType.HtmlBlock) { Literal = SpeakerNotes.Html(elemText) });
+                    break;
                 case ElementKindTag.RawBlock:
                 {
                     // Consecutive raw blocks form one run, a block to a line, and a blank line ends the run, so
@@ -1254,6 +1264,14 @@ internal static class ComrakBridge
             }
             default: // Color, FontSize, Custom
             {
+                if (kind.NoteLabelIn(trimmed) is { } label && int.TryParse(label, out int number))
+                {
+                    parent.Append(new MdNode(NodeType.FootnoteReference)
+                    {
+                        FootnoteReference = new NodeFootnoteReference { Name = label, RefNum = number, Ix = number },
+                    });
+                    break;
+                }
                 // These add no markup of their own; what they hold is kept only for a formula inside it.
                 byte[] utf8 = Encoding.UTF8.GetBytes(trimmed);
                 if (innerForNode.Exists(a => TexText.IsValidMath(utf8, a)))

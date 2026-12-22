@@ -18,6 +18,7 @@ internal static class ContentTransferDecoder
         string enc = (cte ?? "").Trim().ToLowerInvariant();
         return enc switch
         {
+            "base64" when IsWords(bodyLatin1) => Latin1Bytes(bodyLatin1),
             "base64" => TryDecodeBase64(bodyLatin1) ?? RecoverBase64(bodyLatin1),
             "quoted-printable" => DecodeQuotedPrintable(bodyLatin1),
             // "7bit" | "8bit" | "binary" | "" | anything else -> raw bytes.
@@ -43,15 +44,7 @@ internal static class ContentTransferDecoder
     /// </summary>
     internal static byte[] RecoverBase64(string body)
     {
-        char previous = '\n';
-        bool afterBlank = false;
-        foreach (char c in body)
-        {
-            if (c is ' ' or '\t') { afterBlank = true; continue; }
-            if (afterBlank && IsBase64Char(previous) && IsBase64Char(c)) return Latin1Bytes(body);
-            previous = c;
-            afterBlank = false;
-        }
+        if (IsWords(body)) return Latin1Bytes(body);
 
         var symbols = new StringBuilder(body.Length);
         foreach (char c in body)
@@ -62,6 +55,21 @@ internal static class ContentTransferDecoder
         if (symbols.Length % 4 == 1) symbols.Length--;
         symbols.Append('=', (4 - symbols.Length % 4) % 4);
         return Base64Text.Decode(symbols.ToString());
+    }
+
+    /// <summary>Whether a line has a space between two symbols, which an encoder does not write.</summary>
+    private static bool IsWords(string body)
+    {
+        char previous = '\n';
+        bool afterBlank = false;
+        foreach (char c in body)
+        {
+            if (c is ' ' or '\t') { afterBlank = true; continue; }
+            if (afterBlank && IsBase64Char(previous) && IsBase64Char(c)) return true;
+            previous = c;
+            afterBlank = false;
+        }
+        return false;
     }
 
     private static byte[]? TryDecodeBase64(string bodyLatin1)

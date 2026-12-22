@@ -4,6 +4,7 @@
 // default); filtered/encrypted folders raise a parse error, mirroring the Rust error path.
 
 using System.Text;
+using XRay.Content.Core;
 using XRay.Content.Internal.Archive;
 
 namespace XRay.Content.Internal.SevenZip;
@@ -35,41 +36,92 @@ internal static class SevenZipReader
     private const int KName = 0x11;
     private const int KEncodedHeader = 0x17;
 
-    /// <summary>Read a 7z archive into the shared archive model (listing + text + raw bytes).</summary>
+    /// <summary>List a 7z archive, and unpack it one folder at a time as the result is walked.</summary>
+    /// <remarks>
+    /// A folder is one compressed stream holding many files, commonly all of them, so it is unpacked
+    /// whole, or up to the size limit when it is larger: the files in that part are kept. The ratio limit
+    /// is not applied, since a folder's ratio says nothing about any one file in it.
+    /// </remarks>
     public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
-        var (files, contents) = Parse(bytes, budget);
+        var (files, streams) = Parse(bytes, budget);
 
-        var result = new ArchiveReadResult();
+        var result = new ArchiveReadResult { Text = new SecurityBudget(budget.Limits) };
         result.Info.Format = "7Z";
-        ulong total = 0;
+        foreach (var f in files)
+            if (!f.IsDir) result.Info.TotalSize += f.Size;
         foreach (var f in files)
         {
-            if (!f.IsDir) total += f.Size;
+            if (!budget.TryTakeFile(files.Count)) break;
             result.Info.FileList.Add(new ArchiveFileEntry(f.Name, f.Size, f.IsDir));
         }
         result.Info.FileCount = files.Count;
-        result.Info.TotalSize = total;
-
-        for (int i = 0; i < files.Count; i++)
-        {
-            if (files[i].IsDir) continue;
-            if (contents[i] is { } content) result.AddMember(files[i].Name, content, budget);
-            else if (files[i].Size > 0) result.Unreadable.Add(files[i].Name);
-        }
+        if (streams is not null) result.FileBytes = ReadEntries(bytes, files, streams, result, budget);
         return result;
     }
 
-    private sealed record FileEntry(string Name, ulong Size, bool IsDir);
+    private static IEnumerable<KeyValuePair<string, byte[]>> ReadEntries(
+        byte[] bytes, List<FileEntry> files, StreamsInfo streams, ArchiveReadResult result, ArchiveBudget budget)
+    {
+        int listed = result.Info.FileList.Count;
+        Exception? failure = null;
+        bool decoded = false;
+        int at = 0; // the next file with a stream; those take the substreams in order
+        for (int f = 0; f < streams.Folders.Count; f++)
+        {
+            Cancel.ThrowIfRequested();
+            while (at < listed && !files[at].HasStream) at++;
+            if (at >= listed) yield break;
 
-    private static (List<FileEntry> Files, List<byte[]?> Contents) Parse(byte[] bytes, ArchiveBudget budget)
+            // A folder that cannot be decoded costs its own files, which a warning names.
+            byte[]? data = null;
+            long kept = 0;
+            try
+            {
+                data = DecodeFolder(bytes, streams, f, budget.BytesLeft, out kept);
+                decoded = true;
+            }
+            catch (Exception e) when (Cancel.NotCancelling) { failure = e; }
+            budget.Charge(kept);
+            long offset = 0;
+            foreach (long size in streams.SubStreamSizes[f])
+            {
+                Cancel.ThrowIfRequested();
+                while (at < listed && !files[at].HasStream) at++;
+                if (at >= listed) yield break;
+                string name = files[at++].Name;
+                if (data is null || size < 0 || size > streams.Folders[f].UnpackSize - offset)
+                {
+                    result.Unreadable.Add(name);
+                    if (size > 0) offset += Math.Min(size, long.MaxValue - offset);
+                    continue;
+                }
+                if (offset + size > kept)
+                {
+                    budget.NoteTooLarge(name);
+                    offset += size;
+                    continue;
+                }
+
+                byte[] piece = size == data.Length ? data : data.AsSpan((int)offset, (int)size).ToArray();
+                offset += size;
+                result.AddText(name, piece);
+                yield return new(name, piece);
+            }
+        }
+        if (failure is not null && !decoded) throw new SevenZipException(failure.Message);
+    }
+
+    private sealed record FileEntry(string Name, ulong Size, bool IsDir, bool HasStream);
+
+    private static (List<FileEntry> Files, StreamsInfo? Streams) Parse(byte[] bytes, ArchiveBudget budget)
     {
         if (bytes.Length < 32 || !bytes.AsSpan(0, 6).SequenceEqual(Signature))
             throw new SevenZipException("not a 7z archive");
 
         long nextHeaderOffset = checked((long)ReadU64(bytes, 12));
         long nextHeaderSize = checked((long)ReadU64(bytes, 20));
-        if (nextHeaderSize == 0) return (new List<FileEntry>(), new List<byte[]?>());
+        if (nextHeaderSize == 0) return (new List<FileEntry>(), null);
         if (32 + nextHeaderOffset + nextHeaderSize > bytes.Length)
             throw new SevenZipException("7z next-header out of range");
 
@@ -82,16 +134,18 @@ internal static class SevenZipReader
         {
             // The header itself is a compressed folder; decode it and re-parse.
             var si = ParseStreamsInfo(r);
-            var decoded = DecodeFolders(bytes, si, budget);
-            if (decoded.Count == 0) throw new SevenZipException("empty encoded header");
-            r = new Reader(decoded[0] ?? throw new SevenZipException("unreadable encoded header"));
+            if (si.Folders.Count == 0) throw new SevenZipException("empty encoded header");
+            byte[] decoded = DecodeFolder(bytes, si, 0, budget.BytesLeft, out long kept);
+            // Without its header an archive has no files to keep.
+            if (kept < si.Folders[0].UnpackSize)
+                throw new ValidationException("7z header unpacks to more than the archive size limit (max_archive_size)");
+            r = new Reader(decoded);
             id = (int)r.ReadNumber();
         }
         if (id != KHeader) throw new SevenZipException($"unexpected 7z header id 0x{id:X2}");
 
         StreamsInfo? streams = null;
         List<FileEntry>? files = null;
-        List<bool>? emptyStreamFlags = null;
 
         while (true)
         {
@@ -103,7 +157,7 @@ internal static class SevenZipReader
             }
             else if (prop == KFilesInfo)
             {
-                (files, emptyStreamFlags) = ParseFilesInfo(r);
+                files = ParseFilesInfo(r);
             }
             else
             {
@@ -112,52 +166,20 @@ internal static class SevenZipReader
         }
 
         files ??= new List<FileEntry>();
-        var contents = new List<byte[]?>(new byte[files.Count][]!);
-        for (int i = 0; i < files.Count; i++) contents[i] = null;
-
-        if (streams is not null && files.Count > 0)
+        if (streams is not null)
         {
-            // Decode all folders and slice into substreams.
-            var substreams = new List<(byte[]? Data, long Size)>();
-            var folderData = DecodeFolders(bytes, streams, budget);
-            for (int f = 0; f < folderData.Count; f++)
-            {
-                Cancel.ThrowIfRequested();
-                int n = streams.NumUnpackStreams[f];
-                if (n == 1)
-                {
-                    substreams.Add((folderData[f], streams.Folders[f].UnpackSize));
-                    continue;
-                }
-                long off = 0;
-                for (int s = 0; s < n; s++)
-                {
-                    long size = streams.SubStreamSizes[f][s];
-                    byte[]? piece = null;
-                    if (folderData[f] is { } data && size >= 0 && size <= data.Length - off)
-                        piece = data.AsSpan((int)off, (int)size).ToArray();
-                    off += Math.Max(size, 0);
-                    substreams.Add((piece, size));
-                }
-            }
-
-            // Files with a stream consume substreams in order.
+            // Files with a stream take the substreams in order.
             int next = 0;
-            for (int i = 0; i < files.Count; i++)
+            foreach (long size in streams.SubStreamSizes.SelectMany(sizes => sizes))
             {
-                Cancel.Every(i, 0x0F);
-                bool hasStream = emptyStreamFlags is null || !emptyStreamFlags[i];
-                if (!hasStream || files[i].IsDir) continue;
-                if (next < substreams.Count)
-                {
-                    contents[i] = substreams[next].Data;
-                    files[i] = files[i] with { Size = (ulong)Math.Max(substreams[next].Size, 0) };
-                    next++;
-                }
+                Cancel.Every(next, 0xFFF);
+                while (next < files.Count && !files[next].HasStream) next++;
+                if (next >= files.Count) break;
+                files[next] = files[next] with { Size = (ulong)Math.Max(0, size) };
+                next++;
             }
         }
-
-        return (files, contents);
+        return (files, streams);
     }
 
     // ── streams info ─────────────────────────────────────────────────────────────
@@ -291,7 +313,7 @@ internal static class SevenZipReader
         while (si.SubStreamSizes.Count < si.Folders.Count)
         {
             int f = si.SubStreamSizes.Count;
-            si.SubStreamSizes.Add(new List<long> { si.Folders[f].UnpackSize });
+            si.SubStreamSizes.Add(si.NumUnpackStreams[f] == 0 ? new List<long>() : new List<long> { si.Folders[f].UnpackSize });
         }
         return si;
     }
@@ -359,9 +381,11 @@ internal static class SevenZipReader
     }
 
     // ── files info ───────────────────────────────────────────────────────────────
-    private static (List<FileEntry>, List<bool>?) ParseFilesInfo(Reader r)
+    private static List<FileEntry> ParseFilesInfo(Reader r)
     {
         int numFiles = (int)r.ReadNumber();
+        // Each file has a name, two bytes at least, so a header this long cannot have more.
+        if (numFiles < 0 || numFiles > r.Remaining) throw new SevenZipException("7z file count out of range");
         List<bool>? emptyStream = null;
         List<bool>? emptyFile = null;
         var names = new List<string>();
@@ -402,7 +426,7 @@ internal static class SevenZipReader
             r.Position = end; // skip any unparsed remainder of the block
         }
 
-        var files = new List<FileEntry>(numFiles);
+        var files = new List<FileEntry>();
         int emptyIdx = 0;
         for (int i = 0; i < numFiles; i++)
         {
@@ -416,79 +440,48 @@ internal static class SevenZipReader
                 emptyIdx++;
                 isDir = !isEmptyFile;
             }
-            files.Add(new FileEntry(name, 0, isDir));
+            files.Add(new FileEntry(name, 0, isDir, !isEmptyStream));
         }
-        return (files, emptyStream);
+        return files;
     }
 
     // ── folder decoding ──────────────────────────────────────────────────────────
-    /// <summary>The content of each folder; null for one that cannot be decoded while another can.</summary>
-    private static List<byte[]?> DecodeFolders(byte[] archive, StreamsInfo si, ArchiveBudget budget)
+    /// <summary>
+    /// Unpack one folder, or at least its first <paramref name="most"/> bytes. <paramref name="kept"/>
+    /// is how many bytes of the result are data.
+    /// </summary>
+    private static byte[] DecodeFolder(byte[] archive, StreamsInfo si, int index, long most, out long kept)
     {
-        // Absolute offset of each packed stream.
-        var offsets = new long[si.PackSizes.Count];
-        long off = 32 + si.PackPos;
-        for (int i = 0; i < si.PackSizes.Count; i++)
-        {
-            offsets[i] = off;
-            off += si.PackSizes[i];
-        }
-
-        var result = new List<byte[]?>(si.Folders.Count);
-        Exception? failure = null;
-        foreach (var folder in si.Folders)
-        {
-            Cancel.ThrowIfRequested();
-            // The declared size is what the decoder allocates and stops at.
-            if (folder.UnpackSize < 0) throw new SevenZipException("7z unpack size out of range");
-            budget.Charge((ulong)folder.UnpackSize, "7z block");
-            try
-            {
-                result.Add(DecodeFolder(archive, si, offsets, folder));
-            }
-            catch (Exception e) when (Cancel.NotCancelling)
-            {
-                failure = e;
-                result.Add(null);
-            }
-        }
-        if (failure is not null && result.TrueForAll(data => data is null)) throw new SevenZipException(failure.Message);
-        return result;
-    }
-
-    private static byte[] DecodeFolder(byte[] archive, StreamsInfo si, long[] offsets, Folder folder)
-    {
+        var folder = si.Folders[index];
         if (folder.Coders.Count != 1)
             throw new SevenZipException("multi-coder 7z folders (filters/encryption) are unsupported");
 
         int ps = folder.PackStreamIndex;
-        if (ps >= offsets.Length) throw new SevenZipException("7z pack stream index out of range");
-        long start = offsets[ps];
+        if (ps < 0 || ps >= si.PackSizes.Count) throw new SevenZipException("7z pack stream index out of range");
+        long start = 32 + si.PackPos;
+        for (int i = 0; i < ps; i++) start += si.PackSizes[i];
         long size = si.PackSizes[ps];
         if (start < 0 || size < 0 || start > archive.Length - size) throw new SevenZipException("7z packed stream out of range");
         var packed = new ReadOnlyMemory<byte>(archive, (int)start, (int)size);
 
         var coder = folder.Coders[0];
         long unpackSize = folder.UnpackSize;
-        byte[] data;
+        if (unpackSize < 0) throw new SevenZipException("7z unpacked size out of range");
+        most = Math.Min(most, Array.MaxLength - Lzma.MaxStep);
+        kept = Math.Min(unpackSize, most);
         if (coder.CodecId.Length == 1 && coder.CodecId[0] == 0x00)
         {
-            data = packed.ToArray(); // Copy
+            kept = Math.Min(kept, packed.Length);
+            return packed[..(int)kept].ToArray(); // Copy
         }
-        else if (coder.CodecId.Length == 3 && coder.CodecId[0] == 0x03 && coder.CodecId[1] == 0x01 && coder.CodecId[2] == 0x01)
+        if (coder.CodecId.Length == 3 && coder.CodecId[0] == 0x03 && coder.CodecId[1] == 0x01 && coder.CodecId[2] == 0x01)
         {
             if (coder.Props.Length < 1) throw new SevenZipException("missing LZMA properties");
-            data = Lzma.DecodeLzma1(coder.Props[0], packed, unpackSize); // props[1..5] = dict size, unused
+            return Lzma.DecodeLzma1(coder.Props[0], packed, unpackSize, kept); // props[1..5] = dict size, unused
         }
-        else if (coder.CodecId.Length == 1 && coder.CodecId[0] == 0x21)
-        {
-            data = Lzma.DecodeLzma2(packed, unpackSize);
-        }
-        else
-        {
-            throw new SevenZipException($"unsupported 7z codec {Convert.ToHexString(coder.CodecId)}");
-        }
-        return data;
+        if (coder.CodecId.Length == 1 && coder.CodecId[0] == 0x21)
+            return Lzma.DecodeLzma2(packed, unpackSize, kept);
+        throw new SevenZipException($"unsupported 7z codec {Convert.ToHexString(coder.CodecId)}");
     }
 
     private static ulong ReadU64(byte[] b, int i) =>
@@ -502,6 +495,8 @@ internal static class SevenZipReader
         public int Position;
 
         public Reader(byte[] data) => _data = data;
+
+        public int Remaining => _data.Length - Position;
 
         public byte ReadByte()
         {
@@ -546,7 +541,7 @@ internal static class SevenZipReader
         /// <summary>MSB-first bit vector of <paramref name="count"/> bits.</summary>
         public List<bool> ReadBitVector(int count)
         {
-            var bits = new List<bool>(count);
+            var bits = new List<bool>();
             byte b = 0;
             int avail = 0;
             for (int i = 0; i < count; i++)

@@ -5,6 +5,7 @@
 // Distinct from the per-page widget scan in `PdfExtractor.CollectWidgetTextValues`: that one
 // splices values into a page's text at extraction time, this one models the document-wide
 // field tree with fully qualified names so filled values can be surfaced as document elements.
+using XRay.Content.Core;
 using System.Text;
 using XRay.Content.Internal.PdfOxide.Fonts;
 using XRay.Content.Types;
@@ -36,14 +37,19 @@ internal static class PdfFormFields
         return result;
     }
 
+    internal static void NoteTooDeep() =>
+        LimitWarnings.Note("pdf_form_field_depth", "pdf_form_fields",
+            $"Form fields nested more than {MaxFieldDepth} levels deep were not extracted.");
+
     private static void ExtractRecursive(
         PdfDocument pdf, PdfObject? fieldRef, string parentName, (PdfObject? Type, PdfObject? Value, PdfObject? Options) inherited,
         List<PdfAcroFormField> result, HashSet<PdfDict> visited, int depth)
     {
-        if (depth > MaxFieldDepth) return;
         var dict = pdf.Resolve(fieldRef).AsDict();
         // A field belongs to one parent; without this, two /Kids pointing back at it double the work per level.
-        if (dict is null || !visited.Add(dict)) return;
+        if (dict is null || visited.Contains(dict)) return;
+        if (depth > MaxFieldDepth) { NoteTooDeep(); return; }
+        visited.Add(dict);
         Cancel.ThrowIfRequested();
 
         string partialName = pdf.Resolve(dict.Get("T")).AsStringBytes() is { } nameBytes
@@ -176,6 +182,7 @@ internal static class PdfFormModel
 {
     private const int MaxDepth = 32;
     private const int MaxFields = 100_000;
+    private const int MaxOptions = 10_000;
 
     // Field flag bits (ISO 32000-1 Tables 221, 226, 228, 230; bit n is 1 << (n - 1)).
     private const uint ReadOnlyBit = 1u << 0;
@@ -221,9 +228,16 @@ internal static class PdfFormModel
         PdfDocument pdf, PdfObject? node, PdfDict? parent, string parentName, Inherited inherited,
         Dictionary<PdfDict, int> widgetPages, HashSet<PdfDict> visited, List<PdfFormField> result, int depth)
     {
-        if (depth > MaxDepth || result.Count >= MaxFields) return;
         var dict = pdf.Resolve(node).AsDict();
-        if (dict is null || !visited.Add(dict)) return;
+        if (dict is null || visited.Contains(dict)) return;
+        if (depth > MaxDepth) { PdfFormFields.NoteTooDeep(); return; }
+        if (result.Count >= MaxFields)
+        {
+            LimitWarnings.Note("pdf_form_fields", "pdf_form_fields",
+                $"Only the first {LimitWarnings.Number(MaxFields)} form fields were described.");
+            return;
+        }
+        visited.Add(dict);
 
         string partial = pdf.Resolve(dict.Get("T")).AsStringBytes() is { } t ? PdfFormFields.DecodeTextString(t) : "";
         string full = parentName.Length == 0 ? partial : partial.Length == 0 ? parentName : parentName + "." + partial;
@@ -384,6 +398,12 @@ internal static class PdfFormModel
         if (pdf.Resolve(opt).AsArray() is not { } array) return options;
         foreach (var item in array.Items)
         {
+            if (options.Count >= MaxOptions)
+            {
+                LimitWarnings.Note("pdf_form_options", "pdf_form_fields",
+                    $"Only the first {LimitWarnings.Number(MaxOptions)} choices of a form field were listed.");
+                break;
+            }
             switch (pdf.Resolve(item))
             {
                 case PdfString s:
@@ -399,7 +419,6 @@ internal static class PdfFormModel
                     break;
                 }
             }
-            if (options.Count >= 10_000) break;
         }
         return options;
     }

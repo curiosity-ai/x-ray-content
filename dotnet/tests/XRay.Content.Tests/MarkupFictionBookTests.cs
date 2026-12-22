@@ -26,9 +26,11 @@ public class MarkupFictionBookTests
     [Fact]
     public void TheDocumentIsReadWithinItsLimits()
     {
-        Assert.Throws<SecurityException>(() => Read("<body><p>" + new string('a', 200) + "</p></body>", new SecurityLimits { MaxContentSize = 100 }));
+        Assert.Equal(new string('a', 100), Read("<body><p>" + new string('a', 200) + "</p></body>", new SecurityLimits { MaxContentSize = 100 }).Elements[^1].Text);
         Assert.Throws<SecurityException>(() => Read("<body>" + string.Concat(Enumerable.Repeat("<section>", 50)) + "</body>", new SecurityLimits { MaxNestingDepth = 20, MaxXmlDepth = 20 }));
-        Assert.Throws<SecurityException>(() => Read("<body><table><tr><td>a</td><td>b</td></tr></table></body>", new SecurityLimits { MaxTableCells = 1 }));
+        var cut = Read("<body><table><tr><td>a</td><td>b</td></tr></table></body>", new SecurityLimits { MaxTableCells = 1 });
+        Assert.Equal("a", Assert.Single(Assert.Single(cut.Tables).Cells)[0]);
+        Assert.Contains("max_table_cells", Assert.Single(cut.ProcessingWarnings).Message);
     }
 
     [Fact]

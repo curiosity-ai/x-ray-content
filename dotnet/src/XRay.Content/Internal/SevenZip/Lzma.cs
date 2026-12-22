@@ -333,9 +333,28 @@ internal sealed class LzmaDecoder
 
 internal static class Lzma
 {
-    /// <summary>Decode a raw LZMA1 stream (no container header) into exactly unpackSize bytes.</summary>
-    public static byte[] DecodeLzma1(byte propsByte, ReadOnlyMemory<byte> packed, long unpackSize)
+    /// <summary>
+    /// The most one step writes: an LZMA2 chunk, or the longest match. Decoding stops at the end of a
+    /// step, so a buffer for a part of a stream needs that much more room than the part.
+    /// </summary>
+    public const int MaxStep = 1 << 21;
+
+    /// <summary>
+    /// Decode a raw LZMA1 stream (no container header) of unpackSize bytes, or, when
+    /// <paramref name="keep"/> is less, at least its first <paramref name="keep"/> bytes.
+    /// </summary>
+    public static byte[] DecodeLzma1(byte propsByte, ReadOnlyMemory<byte> packed, long unpackSize, long keep)
     {
+        if (keep < unpackSize)
+        {
+            var start = new byte[checked((int)Math.Min(unpackSize, keep + MaxStep))];
+            var partial = new LzmaDecoder(start);
+            partial.SetPropsByte(propsByte);
+            partial.ResetState();
+            partial.DecodeChunk(packed, (int)keep);
+            if (partial.OutPos < keep) throw new LzmaException("LZMA stream ended early");
+            return start;
+        }
         var output = new byte[checked((int)unpackSize)];
         var dec = new LzmaDecoder(output);
         dec.SetPropsByte(propsByte);
@@ -345,15 +364,19 @@ internal static class Lzma
         return output;
     }
 
-    /// <summary>Decode an LZMA2 stream (chunked LZMA with per-chunk reset control) into unpackSize bytes.</summary>
-    public static byte[] DecodeLzma2(ReadOnlyMemory<byte> packed, long unpackSize)
+    /// <summary>
+    /// Decode an LZMA2 stream (chunked LZMA with per-chunk reset control) of unpackSize bytes, or, when
+    /// <paramref name="keep"/> is less, at least its first <paramref name="keep"/> bytes.
+    /// </summary>
+    public static byte[] DecodeLzma2(ReadOnlyMemory<byte> packed, long unpackSize, long keep)
     {
-        var output = new byte[checked((int)unpackSize)];
+        keep = Math.Min(keep, unpackSize);
+        var output = new byte[checked((int)Math.Min(unpackSize, keep + MaxStep))];
         var dec = new LzmaDecoder(output);
         var span = packed;
         int pos = 0;
 
-        while (pos < span.Length && dec.OutPos < output.Length)
+        while (pos < span.Length && dec.OutPos < keep)
         {
             Cancel.ThrowIfRequested();
             byte control = span.Span[pos++];
@@ -393,7 +416,7 @@ internal static class Lzma
             }
         }
 
-        if (dec.OutPos != output.Length) throw new LzmaException("LZMA2 stream ended early");
+        if (dec.OutPos < keep) throw new LzmaException("LZMA2 stream ended early");
         return output;
     }
 }

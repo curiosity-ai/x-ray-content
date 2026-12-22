@@ -18,7 +18,7 @@ internal sealed class PptObjects
     private const int MaxPicture = 100 * 1024 * 1024;
 
     private readonly byte[] _stream;
-    private readonly PptPersist? _live;
+    private readonly PptLive? _live;
     private readonly SecurityLimits _limits;
     private readonly SecurityBudget _budget;
     private readonly List<ProcessingWarning> _warnings;
@@ -27,7 +27,7 @@ internal sealed class PptObjects
     /// <summary>The first slide that shows each picture of the blip store, and each embedded object.</summary>
     private readonly Dictionary<uint, uint> _slideByPicture = new(), _slideByObject = new();
 
-    public PptObjects(byte[] stream, PptPersist? live, SecurityLimits limits, SecurityBudget budget, List<ProcessingWarning> warnings)
+    public PptObjects(byte[] stream, PptLive? live, SecurityLimits limits, SecurityBudget budget, List<ProcessingWarning> warnings)
     {
         (_stream, _live, _limits, _budget, _warnings) = (stream, live, limits, budget, warnings);
         OfficeArt.Collect(stream, 0, stream.Length, _records);
@@ -38,7 +38,7 @@ internal sealed class PptObjects
         {
             Cancel.ThrowIfRequested();
             if (record.Start >= end) number = 0;
-            if (record.Type == PptPersist.Slide)
+            if (record.Type == PptReader.RtSlide)
             {
                 uint live0 = 0;
                 bool counts = live is null || live.NumberByOffset.TryGetValue(record.HeaderStart, out live0);
@@ -78,7 +78,7 @@ internal sealed class PptObjects
         int position = 0;
         while (position + 8 <= pictures.Length)
         {
-            _budget.Step();
+            if (!_budget.Continue()) break;
             if (OfficeArt.RecordAt(pictures, position, pictures.Length) is not { } record)
             {
                 Warn("Pictures stream ended with a truncated record; the remaining embedded images were not extracted");
@@ -94,7 +94,12 @@ internal sealed class PptObjects
                     + (length < 0 ? "is shorter than its header" : $"({length} bytes) exceeds the {MaxPicture}-byte size cap") + "; skipped");
                 continue;
             }
-            if (images.Count >= _limits.MaxFilesInArchive) throw SecurityException.TooManyFiles(images.Count + 1, _limits.MaxFilesInArchive);
+            if (images.Count >= _limits.MaxFilesInArchive)
+            {
+                LimitWarnings.Note("max_files_in_archive", "ppt",
+                    $"Only the first {LimitWarnings.Number(_limits.MaxFilesInArchive)} pictures were kept (max_files_in_archive).");
+                break;
+            }
             images.Add(new ExtractedImage
             {
                 Data = pictures[start..record.End],
@@ -145,7 +150,7 @@ internal sealed class PptObjects
             yield break;
         }
 
-        var document = _live.DocumentRecord;
+        var document = _live.Document;
         int listEnd = 0, embedEnd = 0;
         bool listSeen = false;
         foreach (var record in _records)

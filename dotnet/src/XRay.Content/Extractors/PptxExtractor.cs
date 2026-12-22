@@ -3,15 +3,19 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
 using XRay.Content.Internal.Ooxml;
+using XRay.Content.Rendering;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
 
 /// <summary>
-/// PowerPoint presentation extractor. Ports `extractors/pptx.rs` + `extraction/pptx`.
-/// Reads each slide into parts and builds an <see cref="InternalDocument"/> from them, as the Rust
-/// <c>build_internal_document</c> does.
+/// PowerPoint presentation extractor. Counterpart of `extractors/pptx.rs` + `extraction/pptx`.
 /// </summary>
+/// <remarks>
+/// Upstream writes the slides into one Markdown (or plain) string and parses that string back into elements. This
+/// builds the elements from the slides: the round trip took a line of text beginning "1. " for a list,
+/// flattened nested lists and wrote formatting as markers inside the text.
+/// </remarks>
 public sealed class PptxExtractor : IExtractor
 {
     public IEnumerable<string> SupportedMimeTypes => new[]
@@ -32,7 +36,7 @@ public sealed class PptxExtractor : IExtractor
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         bool plain = config.OutputFormat.Equals(OutputFormat.Plain);
-        var result = PptxReader.Extract(content, plain, injectPlaceholders: true, config.SecurityLimits);
+        var result = PptxReader.Read(content, config.SecurityLimits);
         var doc = BuildDocumentFromResult(result, mimeType, plain, SecurityBudget.FromConfig(config));
         // A slide's pictures are not part of what the reader emits, so the OCR pass would find
         // nothing to read in a deck of screenshots without this.
@@ -40,7 +44,8 @@ public sealed class PptxExtractor : IExtractor
         return doc;
     }
 
-    private static InternalDocument BuildDocumentFromResult(PptxResult result, string mimeType, bool plain, SecurityBudget budget)
+    private static InternalDocument BuildDocumentFromResult(
+        PptxResult result, string mimeType, bool plain, SecurityBudget budget)
     {
         var doc = BuildInternalDocument(result, plain, budget);
         doc.MimeType = mimeType;
@@ -86,217 +91,285 @@ public sealed class PptxExtractor : IExtractor
         };
         foreach (var link in result.Hyperlinks) doc.PushUri(link);
         doc.ProcessingWarnings.AddRange(result.Warnings);
-        SetPages(doc, result);
         return doc;
     }
 
-    /// <summary>A slide is a page. Its speaker notes are on the page, not in the text of the slide.
-    /// Rust: <c>ContentBuilder::end_slide</c>.</summary>
-    private static void SetPages(InternalDocument doc, PptxResult result)
-    {
-        if (result.Slides.Count == 0) return;
-        doc.RenderPrebuiltPages = true;
-        doc.PrebuiltPages = result.Slides.Select(slide => new PageContent
-        {
-            PageNumber = slide.Number,
-            Content = slide.Content,
-            Tables = doc.Tables.Where(table => table.PageNumber == slide.Number).ToList(),
-            IsBlank = slide.Content.Where(c => !char.IsWhiteSpace(c)).Take(3).Count() < 3
-                && slide.Parts.All(part => part.ImageTarget is null),
-            SpeakerNotes = slide.Notes,
-            SectionName = slide.Section,
-        }).ToList();
-    }
-
-    /// <summary>Ports Rust <c>PptxExtractor::build_internal_document</c>.</summary>
+    /// <summary>The slides as elements, each carrying its slide's number as its page.</summary>
     private static InternalDocument BuildInternalDocument(PptxResult result, bool plain, SecurityBudget budget)
     {
-        var slides = new SlideBuilder(result.Formulas, plain, budget);
-        foreach (var slide in result.Slides)
+        var slides = result.Slides;
+        var builder = new InternalDocumentBuilder("pptx");
+        var doc = builder.Build();
+        var pages = new List<PageContent>(slides.Count);
+        for (int i = 0; i < slides.Count; i++)
         {
             Cancel.ThrowIfRequested();
-            foreach (var part in slide.Parts) slides.Add(part, slide.Number);
+            uint number = (uint)i + 1;
+            int first = doc.Elements.Count;
+            PushSlide(builder, slides[i], number, plain, budget);
+            // The start and end of a list belong to the slide as well.
+            for (int e = first; e < doc.Elements.Count; e++) doc.Elements[e].Page = number;
+            var page = Page(doc, first, slides[i], number, budget);
+            pages.Add(page);
+            if (page.SpeakerNotes is { } notes) builder.PushRawBlock(SpeakerNotes.Format, notes, number);
         }
         // A deck with no title at all is marked as slides once.
-        if (!slides.SawTitle && result.SlideCount > 0) slides.Builder.PushSlide(1, null, 1);
-        return slides.Builder.Build();
+        if (slides.Count > 0 && slides.TrueForAll(slide => slide.Title is null)) builder.PushSlide(1, null, 1);
+        doc.PageCount = (uint)slides.Count;
+        doc.PrebuiltPages = pages.Count > 0 ? pages : null;
+        doc.RenderPrebuiltPages = true;
+        budget.Cells.Report(doc.ProcessingWarnings, "pptx");
+        return doc;
     }
 
-    private sealed class SlideBuilder(List<(string Latex, bool Display)> formulas, bool plain, SecurityBudget budget)
+    /// <summary>
+    /// A slide is a page. Its speaker notes stand beside the page's text, not in it, as upstream has it; the
+    /// document has them after the slide.
+    /// </summary>
+    private static PageContent Page(InternalDocument doc, int firstElement, PptxSlide slide, uint number, SecurityBudget budget)
     {
-        public readonly InternalDocumentBuilder Builder = new("pptx");
-        public bool SawTitle { get; private set; }
-
-        // The delimited forms of the deck's equations, longest first. Matching the exact strings the
-        // converter produced keeps author text that merely holds a `$` out of the formulas.
-        private readonly List<(string Form, string Latex)> _forms = formulas
-            .Select(f => (Form: f.Display ? $"$${f.Latex}$$" : $"${f.Latex}$", f.Latex))
-            .Distinct().OrderByDescending(f => f.Form.Length).ToList();
-        private readonly HashSet<string> _latex = formulas.Select(f => f.Latex).ToHashSet(StringComparer.Ordinal);
-
-        public void Add(PptxSlidePart part, uint slide)
+        var texts = new List<string>();
+        var tables = new List<Table>();
+        for (int e = firstElement; e < doc.Elements.Count; e++)
         {
-            budget.Step();
-            if (part.Table is { } cells) AddTable(cells, part.FirstRowIsHeader, slide);
-            else if (part.ImageTarget is { } target) AddParagraph($"![{part.Text}]({target})", slide);
-            else AddText(part.Text, slide);
-        }
-
-        private void AddTable(List<List<string>> cells, bool firstRowIsHeader, uint slide)
-        {
-            foreach (var row in cells)
+            var element = doc.Elements[e];
+            if (element.Kind.Tag == ElementKindTag.Table)
             {
-                budget.Step();
-                budget.AddCells(row.Count);
-                foreach (string cell in row) budget.AccountText(Encoding.UTF8.GetByteCount(cell));
+                var table = doc.Tables[(int)element.Kind.TableIndex];
+                tables.Add(table);
+                texts.Add(string.Join('\n', table.Cells.Select(row => string.Join('\t', row))));
             }
-            if (cells.Count > 0) Builder.PushTableFromCells(cells, firstRowIsHeader ? new List<string>(cells[0]) : null, slide, null);
+            else if (element.Text.Length > 0) texts.Add(element.Text);
         }
-
-        private void AddParagraph(string text, uint slide)
+        string content = string.Join("\n\n", texts);
+        string notes = budget.Fit(string.Join('\n', slide.Notes.Select(line => line.Plain.Trim())));
+        return new PageContent
         {
-            budget.AccountText(Encoding.UTF8.GetByteCount(text));
-            Builder.PushParagraph(text, new(), slide, null);
-        }
+            PageNumber = number,
+            Content = content,
+            Tables = tables,
+            IsBlank = content.Where(c => !char.IsWhiteSpace(c)).Take(3).Count() < 3
+                && !slide.Blocks.Exists(block => block.Kind == PptxBlockKind.Image),
+            SpeakerNotes = notes.Length > 0 ? notes : null,
+            SectionName = slide.Section,
+        };
+    }
 
-        private void AddFormulas(List<string> latex, uint slide)
+    private static void PushSlide(
+        InternalDocumentBuilder builder, PptxSlide slide, uint number, bool plain, SecurityBudget budget)
+    {
+        // Nesting levels of the lists open at this point, and whether the innermost is numbered.
+        var lists = new Stack<uint>();
+        bool ordered = false;
+        void CloseLists(uint deeperThan)
         {
-            foreach (string formula in latex)
+            while (lists.TryPeek(out uint level) && level > deeperThan)
             {
-                budget.AccountText(Encoding.UTF8.GetByteCount(formula));
-                Builder.PushFormula(formula, slide, null);
+                builder.EndList();
+                lists.Pop();
             }
         }
 
-        private void AddText(string content, uint slide)
+        // Null once the text limit is reached.
+        (string Text, List<TextAnnotation> Annotations)? Fit(PptxText line)
         {
-            foreach (var block in content.Split("\n\n"))
+            if (budget.Stopped) return null;
+            var (text, annotations) = Annotate(line);
+            if (!budget.TryFit(text, out string kept)) return null;
+            return (kept, kept.Length == text.Length ? annotations : ContentLimit.Clip(annotations, kept));
+        }
+
+        // An equation is an element of its own, ahead of the line it stood in, as upstream has it. In plain text,
+        // where nothing would mark it, one among words stays among them.
+        PptxText PushFormulas(PptxText line)
+        {
+            if (!line.Runs.Exists(run => run.IsMath)) return line;
+            if (plain && line.Runs.Count(run => run.Text.Trim().Length > 0) > 1) return line;
+            var rest = new PptxText();
+            foreach (var run in line.Runs)
             {
-                budget.Step();
-                string trimmed = block.Trim();
-                if (trimmed.Length == 0) continue;
-
-                if (trimmed.StartsWith("# ", StringComparison.Ordinal))
+                if (run.IsMath)
                 {
-                    SawTitle = true;
-                    var (titleText, titleFormulas) = SplitMath(trimmed[2..]);
-                    AddFormulas(titleFormulas, slide);
-                    string title = titleText.Trim();
-                    if (title.Length == 0) continue;
-                    budget.AccountText(Encoding.UTF8.GetByteCount(title));
-                    Builder.PushHeading(2, title, slide, null);
-                    continue;
+                    // An equation cut short is no equation.
+                    if (budget.Fit(run.Text).Length == run.Text.Length) builder.PushFormula(run.Text, number, null);
                 }
+                else if (rest.Runs.Count > 0 && rest.Runs[^1].Text is [.., var last] && char.IsWhiteSpace(last))
+                    rest.Runs.Add(run.With(run.Text.TrimStart()));
+                else rest.Runs.Add(run);
+            }
+            return rest;
+        }
 
-                if (trimmed.StartsWith('|'))
-                {
-                    var cells = ParseMarkdownTable(trimmed);
-                    if (cells.Count > 0) Builder.PushTableFromCells(cells, slide, null);
-                    continue;
-                }
+        void PushLine(PptxText line)
+        {
+            CloseLists(0);
+            line = PushFormulas(line);
+            if (line.IsBlank || Fit(line) is not var (text, annotations)) return;
+            uint index = builder.PushParagraph(text, annotations, number, null);
+            // Markdown would join bold lines in a row, taking them for one paragraph cut up. These are lines of a slide.
+            builder.SetAttribute(index, InternalElement.HardLineBreaksAttribute, "1");
+        }
 
-                AddLines(trimmed, slide);
+        if (slide.Title is { } title)
+        {
+            title = PushFormulas(title);
+            if (!title.IsBlank && Fit(title) is var (text, annotations))
+            {
+                uint heading = builder.PushHeading(2, text, number, null);
+                if (annotations.Count > 0) builder.SetAnnotations(heading, annotations);
             }
         }
 
-        private void AddLines(string block, uint slide)
+        foreach (var block in slide.Blocks)
         {
-            bool? inList = null; // null = no list open, else ordered flag
-            foreach (var line in SplitLines(block))
+            if (!budget.Continue()) break;
+            switch (block.Kind)
             {
-                var (text, formulas) = SplitMath(line);
-                string lt = text.Trim();
-                bool? ordered = null;
-                if (lt.StartsWith("- ", StringComparison.Ordinal)) (ordered, lt) = (false, lt[2..]);
-                else if (StripOrderedPrefix(lt) is { } rest) (ordered, lt) = (true, rest);
-
-                if (ordered != inList)
+                case PptxBlockKind.Text:
+                    PushLine(block.Text);
+                    break;
+                case PptxBlockKind.ListItem when plain:
+                    foreach (var line in PptxReader.Lines(block.Text)) PushLine(line);
+                    break;
+                case PptxBlockKind.ListItem:
                 {
-                    if (inList is not null) Builder.EndList();
-                    if (ordered is { } kind) Builder.PushList(kind);
-                    inList = ordered;
+                    var item = PushFormulas(PptxReader.OneLine([block.Text]));
+                    if (item.IsBlank || Fit(item) is not var (text, annotations)) break;
+                    // One list inside another for each deeper level, however many levels it skips.
+                    CloseLists(block.Level);
+                    if (lists.TryPeek(out uint open) && open == block.Level && ordered != block.Ordered) CloseLists(block.Level - 1);
+                    if (!lists.TryPeek(out open) || open < block.Level)
+                    {
+                        builder.PushList(block.Ordered);
+                        lists.Push(block.Level);
+                    }
+                    ordered = block.Ordered;
+                    builder.PushListItem(text, block.Ordered, annotations, number, null);
+                    break;
                 }
-
-                AddFormulas(formulas, slide);
-                if (ordered is { } item)
+                case PptxBlockKind.Table:
                 {
-                    budget.AccountText(Encoding.UTF8.GetByteCount(lt));
-                    Builder.PushListItem(lt, item, new(), slide, null);
+                    CloseLists(0);
+                    var cells = block.Rows
+                        .Select(row => row.Select(cell => budget.Fit(plain ? cell.Plain.Trim() : ToMarkdown(cell))).ToList()).ToList();
+                    cells = budget.Cells.Fit(cells, $"a table on slide {number}");
+                    if (cells.Count == 0) break;
+                    builder.PushTableFromCells(cells, block.FirstRowIsHeader ? new List<string>(cells[0]) : null, number, null);
+                    break;
                 }
-                else if (lt.Length > 0)
+                case PptxBlockKind.Image when !plain:
                 {
-                    AddParagraph(lt, slide);
+                    string alt = (block.ImageDescription ?? "").Replace("\r", "").Replace('\n', ' ').Trim();
+                    PushLine(new PptxText { Runs = { new PptxRun { Text = $"![{alt}]({block.ImageTarget})" } } });
+                    break;
                 }
             }
-            if (inList is not null) Builder.EndList();
         }
 
-        /// <summary>
-        /// Take the equations out of a line, in order. Plain text carries no delimiters, so there only a
-        /// line that is exactly one equation becomes it, and an equation among words stays among them.
-        /// Rust: <c>split_line_math</c>.
-        /// </summary>
-        private (string Text, List<string> Formulas) SplitMath(string line)
-        {
-            var found = new List<string>();
-            if (_forms.Count == 0) return (line, found);
-            if (plain)
-            {
-                if (!_latex.Contains(line.Trim())) return (line, found);
-                found.Add(line.Trim());
-                return ("", found);
-            }
+        CloseLists(0);
+    }
 
+    /// <summary>
+    /// A text and its formatting. Runs formatted alike are one span, or each would open and close its own
+    /// markers, and a span leaves out the whitespace at its ends, where a marker is not read as one.
+    /// </summary>
+    private static (string Text, List<TextAnnotation> Annotations) Annotate(PptxText line)
+    {
+        var sb = new StringBuilder();
+        var spans = new List<(int Start, int End, AnnotationKind Kind)>();
+        var starts = new int[] { -1, -1, -1, -1 };
+
+        void Update(int slot, bool on, AnnotationKind.Tag kind)
+        {
+            if (on)
+            {
+                if (starts[slot] < 0) starts[slot] = sb.Length;
+                return;
+            }
+            if (starts[slot] < 0) return;
+            int start = starts[slot], end = sb.Length;
+            starts[slot] = -1;
+            while (start < end && char.IsWhiteSpace(sb[start])) start++;
+            while (end > start && char.IsWhiteSpace(sb[end - 1])) end--;
+            if (end > start) spans.Add((start, end, new AnnotationKind { Which = kind }));
+        }
+
+        void UpdateAll(PptxRun? run)
+        {
+            Update(0, run?.Bold == true, AnnotationKind.Tag.Bold);
+            Update(1, run?.Italic == true, AnnotationKind.Tag.Italic);
+            Update(2, run?.Underline == true, AnnotationKind.Tag.Underline);
+            Update(3, run?.Strike == true, AnnotationKind.Tag.Strikethrough);
+        }
+
+        foreach (var run in Trim(line))
+        {
+            UpdateAll(run);
+            sb.Append(run.Text);
+        }
+        UpdateAll(null);
+
+        // Annotations count UTF-8 bytes. The offsets are looked up in one pass over the text.
+        string text = sb.ToString();
+        var bytes = new SortedDictionary<int, uint>();
+        foreach (var (start, end, _) in spans) bytes[start] = bytes[end] = 0;
+        int from = 0;
+        uint offset = 0;
+        foreach (int at in bytes.Keys.ToArray())
+        {
+            offset += (uint)Encoding.UTF8.GetByteCount(text.AsSpan(from, at - from));
+            bytes[at] = offset;
+            from = at;
+        }
+        return (text, spans.OrderBy(s => s.Start)
+            .Select(s => new TextAnnotation { Start = bytes[s.Start], End = bytes[s.End], Kind = s.Kind }).ToList());
+    }
+
+    /// <summary>The runs without the whitespace around the text as a whole.</summary>
+    private static List<PptxRun> Trim(PptxText text)
+    {
+        var runs = text.Runs.Where(r => r.Text.Length > 0).ToList();
+        while (runs.Count > 0 && string.IsNullOrWhiteSpace(runs[0].Text)) runs.RemoveAt(0);
+        while (runs.Count > 0 && string.IsNullOrWhiteSpace(runs[^1].Text)) runs.RemoveAt(runs.Count - 1);
+        if (runs.Count == 0) return runs;
+        runs[0] = runs[0].With(runs[0].Text.TrimStart());
+        runs[^1] = runs[^1].With(runs[^1].Text.TrimEnd());
+        return runs;
+    }
+
+    /// <summary>
+    /// A table cell with its formatting as Markdown, which is how a cell holds it. The markers go inside the
+    /// whitespace around a span, where they would not be read as markers; underlining has none.
+    /// </summary>
+    private static string ToMarkdown(PptxText cell)
+    {
+        var sb = new StringBuilder();
+        var runs = Trim(cell);
+        for (int i = 0; i < runs.Count;)
+        {
+            var run = runs[i];
             var text = new StringBuilder();
-            int copied = 0, at = line.IndexOf('$');
-            while (at >= 0)
+            if (run.IsMath)
             {
-                Cancel.ThrowIfRequested();
-                var match = _forms.FirstOrDefault(f => string.CompareOrdinal(line, at, f.Form, 0, f.Form.Length) == 0);
-                if (match.Form is null)
-                {
-                    at = line.IndexOf('$', at + 1);
-                    continue;
-                }
-                text.Append(line, copied, at - copied);
-                found.Add(match.Latex);
-                copied = at + match.Form.Length;
-                at = copied < line.Length ? line.IndexOf('$', copied) : -1;
+                string delimiter = run.IsDisplayMath ? "$$" : "$";
+                sb.Append(delimiter).Append(run.Text).Append(delimiter);
+                i++;
+                continue;
             }
-            if (found.Count == 0) return (line, found);
-            text.Append(line, copied, line.Length - copied);
-            return (string.Join(' ', text.ToString().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), found);
+            for (; i < runs.Count && !runs[i].IsMath && (runs[i].Bold, runs[i].Italic, runs[i].Strike) == (run.Bold, run.Italic, run.Strike); i++)
+                text.Append(runs[i].Text);
+            string span = text.ToString(), core = span.Trim();
+            string marker = (run.Strike ? "~~" : "") + (run.Italic ? "*" : "") + (run.Bold ? "**" : "");
+            if (core.Length == 0 || marker.Length == 0)
+            {
+                sb.Append(span);
+                continue;
+            }
+            int lead = span.Length - span.TrimStart().Length;
+            sb.Append(span, 0, lead).Append(marker).Append(core).Append(marker.Reverse().ToArray())
+                .Append(span, lead + core.Length, span.Length - lead - core.Length);
         }
-    }
-
-    private static string? StripOrderedPrefix(string line)
-    {
-        int i = 0;
-        while (i < line.Length && line[i] is >= '0' and <= '9') i++;
-        if (i == 0 || i + 2 > line.Length) return null;
-        if (line[i] == '.' && line[i + 1] == ' ') return line[(i + 2)..];
-        return null;
-    }
-
-    private static List<List<string>> ParseMarkdownTable(string tableText)
-    {
-        var cells = new List<List<string>>();
-        foreach (var line in SplitLines(tableText))
-        {
-            string trimmed = line.Trim();
-            if (trimmed.Length == 0) continue;
-            if (trimmed.Contains("---")) continue;
-            var row = trimmed.Trim('|').Split('|').Select(c => c.Trim()).ToList();
-            if (row.Count > 0) cells.Add(row);
-        }
-        return cells;
-    }
-
-    // Rust `str::lines()`: split on '\n', strip a trailing '\r'.
-    private static IEnumerable<string> SplitLines(string s)
-    {
-        foreach (var line in s.Split('\n'))
-            yield return line.EndsWith('\r') ? line[..^1] : line;
+        return sb.ToString();
     }
 
     private static JsonElement JsonString(string s) =>

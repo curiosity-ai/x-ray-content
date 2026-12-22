@@ -1,3 +1,5 @@
+using XRay.Content.Core;
+
 namespace XRay.Content.Internal.WordPerfect;
 
 /// <summary>
@@ -229,6 +231,9 @@ internal static class Wp5Parser
         // 5.x allows no nested table, so a new definition closes whatever was open.
         sink.EndTable();
         sink.DefineTable();
+        if (columns > MaxTableColumns)
+            LimitWarnings.Note("max_table_columns", "wordperfect",
+                $"A table claims {LimitWarnings.Number(columns)} columns; the format allows {MaxTableColumns}, and only those were laid out.");
         for (int i = 0; i < Math.Min(columns, MaxTableColumns); i++) sink.DefineTableColumn();
         sink.StartTable();
     }

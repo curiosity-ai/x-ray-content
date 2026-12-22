@@ -14,6 +14,7 @@
 // fonts get flags and metrics.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using XRay.Content.Internal.Pdf;
 
@@ -626,10 +627,37 @@ internal sealed partial class OxFontInfo
             }
         }
 
+        if (isType3 && encodingMap.Count == 0 && multiCharMap.Count == 0) ReadTexBitmapCodes(diffGlyphNames, encodingMap);
+
         if (encodingMap.Count > 0 || multiCharMap.Count > 0 || isType3)
             return new ParsedEncoding(OxEncoding.Custom(encodingMap), multiCharMap, diffGlyphNames);
 
         return new ParsedEncoding(OxEncoding.Standard("StandardEncoding"), new Dictionary<byte, string>(), diffGlyphNames);
+    }
+
+    /// <summary>
+    /// TeX's bitmap fonts name each glyph after its code (<c>/a72</c> at code 72), and in a text font of
+    /// TeX's the codes from the exclamation mark up are ASCII, with Latin-1's letters above them. Upstream
+    /// shows a question mark for every glyph of such a font. A symbol font, which numbers its glyphs the
+    /// same way, is told by the common letters it lacks and stays unread.
+    /// </summary>
+    private static void ReadTexBitmapCodes(Dictionary<byte, string> glyphNames, Dictionary<byte, char> encodingMap)
+    {
+        int common = 0, digits = 0, others = 0;
+        foreach (var (code, name) in glyphNames)
+        {
+            if (name == ".notdef") continue;
+            if (name.Length < 2 || !char.IsAsciiLetter(name[0])
+                || !int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out int number)
+                || number != code) return;
+            if (code is (byte)'a' or (byte)'e' or (byte)'n' or (byte)'o' or (byte)'r' or (byte)'s' or (byte)'t') common++;
+            if (code is >= (byte)'0' and <= (byte)'9') digits++;
+            else if (code is not ((byte)',' or (byte)'-' or (byte)'.')) others++;
+        }
+        if (common < 3 && (digits < 3 || others > 0)) return;
+
+        foreach (var (code, name) in glyphNames)
+            if (name != ".notdef" && code is > 0x20 and < 0x7F or >= 0xC0) encodingMap[code] = (char)code;
     }
 
     // -----------------------------------------------------------------------

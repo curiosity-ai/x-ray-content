@@ -46,7 +46,9 @@ internal static partial class OxContentParser
             }
             if (_ends!.Count < MaxRemembered) _ends.TryAdd(start, 0);
             _bytes += data.Length - start;
-            return Spent ? data.Length : -1;
+            if (!Spent) return -1;
+            NoteUnreadable(data, start, insideText: false);
+            return data.Length;
         }
 
         /// <summary>Whether the opener here was already scanned to the end; operands before it are read again.</summary>

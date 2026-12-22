@@ -3,6 +3,7 @@ using System.Text;
 using XRay.Content.Core;
 using XRay.Content.Internal.Biff;
 using XRay.Content.Internal.Excel;
+using XRay.Content.Internal.Tables;
 
 namespace XRay.Content.Internal.Ooxml;
 
@@ -30,11 +31,15 @@ public static class XlsbReader
     private const int BrtFmlaError = 0x000B;
     private const int BrtSstItem = 0x0013;
     private const int BrtBundleSh = 0x009C;
-    private const int BrtWbProp = 0x0099;
     private const int BrtFmt = 0x002C;
     private const int BrtXF = 0x002F;
     private const int BrtBeginCellXFs = 0x0269;
     private const int BrtEndCellXFs = 0x026A;
+    private const int BrtHLink = 0x01EE;
+    private const int BrtCommentAuthor = 0x0278;
+    private const int BrtBeginComment = 0x027B;
+    private const int BrtCommentText = 0x027D;
+    private const int BrtWbProp = 0x0099;
 
     /// <summary>Reads a workbook's sheets and metadata.</summary>
     /// <param name="content">The OOXML package.</param>
@@ -43,30 +48,33 @@ public static class XlsbReader
     /// False keeps the bare value calamine hands the Rust original — see "Deviation: formatted
     /// Excel cells" in <c>CLAUDE.md</c>.
     /// </param>
-    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats = true) => Read(content, numberFormats, null);
+    public static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats = true) =>
+        Read(content, numberFormats, SecurityBudget.Default());
 
-    internal static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats, SecurityLimits? limits)
+    internal static ExcelWorkbook Read(ReadOnlySpan<byte> content, bool numberFormats, SecurityBudget budget)
     {
-        using var pkg = new OoxmlPackage(content, limits);
-        var budget = new WorkbookBudget(limits);
-        var wb = new ExcelWorkbook { Warnings = budget.Warnings };
+        using var pkg = new OoxmlPackage(content, budget.Limits);
+        var wb = new ExcelWorkbook();
 
         var shared = ReadSharedStrings(pkg);
         var sheetRefs = ReadSheetOrder(pkg, out bool date1904);
         var formats = ReadCellFormats(pkg, numberFormats);
         formats.Date1904 = date1904;
 
+        var parts = new SheetParts(pkg, sheetRefs.Select(s => s.Name), "xl/workbook.bin");
+
         foreach (var (name, target, isHidden) in sheetRefs)
         {
             Cancel.ThrowIfRequested();
             if (target.Length == 0 || pkg.ReadBytes(target) is not { } part)
             {
-                budget.Warn($"Sheet '{name}' could not be processed and was skipped (its part '{target}' is missing)");
+                wb.Warn($"Sheet '{name}' could not be processed and was skipped (its part '{target}' is missing or could not be read)");
                 continue;
             }
-            var sheet = ProcessSheet(part, name, shared, formats, budget);
+            var sheet = ProcessSheet(wb, part, name, target, shared, formats, parts, budget);
             sheet.Hidden = isHidden;
             wb.Sheets.Add(sheet);
+            if (SheetLinks.Describe(sheet.Extras.Links) is { } links) wb.Metadata[$"hyperlinks_{name}"] = links;
         }
 
         // Mirrors read_excel_bytes ".xlsb": no office metadata, just sheet_count/sheet_names.
@@ -85,7 +93,7 @@ public static class XlsbReader
     {
         date1904 = false;
         var result = new List<(string, string, bool)>();
-        var bin = pkg.ReadBytes("xl/workbook.bin");
+        var bin = pkg.ReadMainBytes("xl/workbook.bin");
         if (bin is null) return result;
 
         // rId → target (relative to xl/), from the sibling XML rels part.
@@ -134,27 +142,34 @@ public static class XlsbReader
 
     // ── worksheet part → ExcelSheet ─────────────────────────────────────────────
     private static ExcelSheet ProcessSheet(
-        byte[] part, string name, List<string> shared, ExcelCellFormats formats, WorkbookBudget budget)
+        ExcelWorkbook wb, byte[] part, string name, string target, List<string> shared, ExcelCellFormats formats,
+        SheetParts parts, SecurityBudget budget)
     {
-        var grid = new SheetGrid(budget, name);
+        var cells = new SheetCells(budget, name);
+        var links = new List<SheetParts.RawLink>();
         int row = 0;
         foreach (var (id, data) in Records(part))
         {
-            if (grid.IsFull) break;
             if (id == BrtRowHdr)
             {
-                if (data.Length >= 4) row = (int)U32(data, 0);
+                Cancel.ThrowIfRequested();
+                if (data.Length >= 4) row = (int)Math.Min(U32(data, 0), int.MaxValue);
+                continue;
+            }
+            if (id == BrtHLink)
+            {
+                if (ReadHyperlink(data) is { } link) links.Add(link);
                 continue;
             }
             if (id < BrtCellBlank || id > BrtFmlaError || data.Length < 8) continue;
 
-            int col = (int)U32(data, 0);
+            int col = (int)Math.Min(U32(data, 0), int.MaxValue);
             // Cell [MS-XLSB 2.5.9]: the column, then a 24-bit index into cellXfs.
             int style = data[4] | (data[5] << 8) | (data[6] << 16);
             string? value = id switch
             {
                 BrtCellRk when data.Length >= 12 => Render(formats, style, BiffReader.RkToDouble(U32(data, 8))),
-                BrtCellError or BrtFmlaError when data.Length >= 9 => $"#ERR: {data[8]}",
+                BrtCellError or BrtFmlaError when data.Length >= 9 => ExcelError.Text(data[8]),
                 BrtCellBool or BrtFmlaBool when data.Length >= 9 => data[8] != 0 ? "true" : "false",
                 BrtCellReal or BrtFmlaNum when data.Length >= 16 =>
                     Render(formats, style, BitConverter.Int64BitsToDouble((long)U64(data, 8))),
@@ -163,17 +178,61 @@ public static class XlsbReader
                 _ => null,
             };
             if (string.IsNullOrEmpty(value)) continue;
-
-            grid.Add(row, col, value);
+            if (!cells.Add(row, col, value)) break;
         }
 
-        var cells = grid.Build();
-        return new ExcelSheet
+        var sheet = new ExcelSheet { Name = name, LeftOut = cells.LeftOut };
+        if (!cells.LeftOut) sheet.Extras = parts.Read(target, links, cells);
+        sheet.TableCells = cells.ToGrid(wb.Warnings);
+        return sheet;
+    }
+
+    /// <summary>BrtHLink [MS-XLSB 2.4.695]: the range, the relationship, then location, tooltip and
+    /// display text.</summary>
+    private static SheetParts.RawLink? ReadHyperlink(byte[] data)
+    {
+        if (data.Length < 16) return null;
+        int pos = 16;
+        string? rel = ReadNullableString(data, ref pos);
+        string? location = ReadString(data, ref pos);
+        ReadString(data, ref pos);
+        string? display = ReadString(data, ref pos);
+        return new SheetParts.RawLink(
+            CellReference.Format((int)Math.Min(U32(data, 0), int.MaxValue), (int)Math.Min(U32(data, 8), int.MaxValue)),
+            rel, location, string.IsNullOrEmpty(display) ? null : display, null);
+    }
+
+    /// <summary>The notes of a comments part: a list of authors, then range and text per note.</summary>
+    internal static IEnumerable<(string Cell, string? Author, string Text)> ReadComments(byte[]? part)
+    {
+        var authors = new List<string>();
+        string cell = "";
+        string? author = null;
+        foreach (var (id, data) in Records(part ?? []))
         {
-            Name = name,
-            Markdown = cells is null ? $"## {name}\n\n*Empty sheet*" : XlsxReader.GenerateMarkdown(name, cells),
-            TableCells = cells,
-        };
+            switch (id)
+            {
+                case BrtCommentAuthor:
+                {
+                    int pos = 0;
+                    authors.Add(ReadString(data, ref pos) ?? "");
+                    break;
+                }
+                case BrtBeginComment when data.Length >= 20:
+                {
+                    uint by = U32(data, 0);
+                    author = by < (uint)authors.Count ? authors[(int)by] : null;
+                    cell = CellReference.Format((int)Math.Min(U32(data, 4), int.MaxValue), (int)Math.Min(U32(data, 12), int.MaxValue));
+                    break;
+                }
+                case BrtCommentText:
+                {
+                    int pos = 1;
+                    yield return (cell, author, ReadString(data, ref pos) ?? "");
+                    break;
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -181,7 +240,7 @@ public static class XlsbReader
     /// nothing this renders.
     /// </summary>
     private static string Render(ExcelCellFormats formats, int style, double value) =>
-        formats.Render(style, value) ?? BiffReader.FormatNumber(value);
+        formats.Render(style, value) ?? ExcelNumberFormat.General(value);
 
     // ── styles.bin: BrtFmt + the cellXfs block ──────────────────────────────────
     /// <summary>

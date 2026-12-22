@@ -7,7 +7,7 @@
 //    this port always emits the structural element stream (plain/json parity target).
 //  - config.include_document_structure is not consulted (structure is derived downstream).
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using XRay.Content.Core;
 using XRay.Content.Internal.Epub;
 using XRay.Content.Types;
@@ -34,8 +34,7 @@ public sealed class EpubExtractor : IExtractor
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         byte[] bytes = content.ToArray();
-        using var ms = new MemoryStream(bytes, writable: false);
-        using var archive = ZipBombValidator.OpenValidated(ms, config.SecurityLimits);
+        using var archive = new ZipPackage(bytes, config.SecurityLimits);
 
         string containerXml = EpubContainer.ReadFileFromZip(archive, "META-INF/container.xml");
         string opfPath = EpubContainer.ParseContainerXml(containerXml, config.SecurityLimits);
@@ -122,12 +121,10 @@ public sealed class EpubExtractor : IExtractor
 
     /// <summary>Build the flat <see cref="InternalDocument"/> from the spine. Mirrors `build_internal_document`.</summary>
     private static InternalDocument BuildInternalDocument(
-        ZipArchive archive, List<EpubSpineDocument> spineDocuments, string? coverImagePath,
+        ZipPackage archive, List<EpubSpineDocument> spineDocuments, string? coverImagePath,
         SecurityLimits? limits)
     {
-        // An EPUB stops at its limit rather than failing on it: a book that runs the budget out
-        // mid-spine keeps the chapters already read. That is upstream's choice here specifically,
-        // which is why these calls report instead of throwing.
+        // A book that runs the budget out mid-spine keeps the chapters already read.
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
         var builder = new InternalDocumentBuilder("epub");
 
@@ -153,7 +150,12 @@ public sealed class EpubExtractor : IExtractor
 
         for (int index = 0; index < spineDocuments.Count; index++)
         {
-            if (!budget.TryStep()) break;
+            if (!budget.Continue())
+            {
+                // The markdown rendition is made from the same list.
+                spineDocuments.RemoveRange(index, spineDocuments.Count - index);
+                break;
+            }
 
             var spineDoc = spineDocuments[index];
             string filePath = spineDoc.FilePath;
@@ -215,7 +217,7 @@ public sealed class EpubExtractor : IExtractor
 
     /// <summary>Convert flat structure nodes into internal elements. Mirrors the mod.rs match loop.</summary>
     private static void ConvertNodes(
-        ZipArchive archive, InternalDocumentBuilder builder, List<StructNode> nodes, string filePath, int index)
+        ZipPackage archive, InternalDocumentBuilder builder, List<StructNode> nodes, string filePath, int index)
     {
         bool inList = false;
 

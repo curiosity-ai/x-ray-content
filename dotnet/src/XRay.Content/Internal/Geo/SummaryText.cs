@@ -71,11 +71,12 @@ internal static class SummaryText
     public static void Warn(InternalDocumentBuilder builder, string source, string message) =>
         builder.AddWarning(new ProcessingWarning { Source = source, Message = message });
 
-    /// <summary>A table with its header, charged to the document's cell budget.</summary>
+    /// <summary>A table with its header, or as much of it as the document's cell budget still allows.</summary>
     public static void PushTable(InternalDocumentBuilder builder, SecurityBudget budget, List<List<string>> rows)
     {
-        budget.AddCells((long)rows.Count * rows[0].Count);
-        builder.PushTableFromCells(rows, null, null);
+        rows = budget.Cells.Fit(rows, $"table {builder.TableCount + 1}");
+        if (rows.Count > 0) builder.PushTableFromCells(rows, null, null);
+        budget.Cells.Report(builder.Warnings, "xml");
     }
 
     /// <summary>The text nodes of the file after its summary, so nothing in it is lost.</summary>

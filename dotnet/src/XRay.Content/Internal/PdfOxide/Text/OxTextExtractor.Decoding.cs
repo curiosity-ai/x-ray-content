@@ -12,6 +12,7 @@
 // yield a supplementary-plane character (CJK Ext B, emoji, plane-1 math alphanumerics)
 // iterates runes here; iterating UTF-16 chars would split a surrogate pair and the
 // control-character filter would judge each half separately.
+using XRay.Content.Core;
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -126,6 +127,16 @@ internal static class OxTextDecoding
     /// </summary>
     private const int MaxStringBytes = 32_767;
 
+    /// <summary>As much of a shown string as is read.</summary>
+    internal static ReadOnlySpan<byte> WithinStringLimit(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length <= MaxStringBytes) return bytes;
+        LimitWarnings.Note("pdf_string_length", "pdf",
+            $"Only the first {LimitWarnings.Number(MaxStringBytes)} bytes of a text string are read, and a page shows a "
+            + "longer one, so part of its text is missing.");
+        return bytes[..MaxStringBytes];
+    }
+
     /// <summary>
     /// A new empty buffer capturing the current text state (<c>TjBuffer::new</c>). Everything
     /// the flush needs is pre-computed here because a font or state change ends the buffer,
@@ -189,7 +200,7 @@ internal static class OxTextDecoding
     /// </summary>
     internal static void Append(this OxTjBuffer buffer, ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length > MaxStringBytes) bytes = bytes[..MaxStringBytes];
+        bytes = WithinStringLimit(bytes);
 
         OxFontInfo? font = buffer.CachedFont;
         int lengthBefore = buffer.Unicode.Length;

@@ -4,13 +4,14 @@ using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Internal.Cfb;
 using XRay.Content.Internal.Ppt;
+using XRay.Content.Rendering;
 using XRay.Content.Types;
 
 namespace XRay.Content.Extractors;
 
 /// <summary>
 /// Native PowerPoint 97-2003 binary (.ppt) extractor. Ports <c>extractors/ppt.rs</c>: writes the slides
-/// <see cref="PptText"/> reads, and the pictures and embedded documents of <see cref="PptObjects"/>.
+/// <see cref="PptReader"/> reads, and the pictures and embedded documents of <see cref="PptObjects"/>.
 /// </summary>
 public sealed class PptExtractor : IExtractor
 {
@@ -31,15 +32,9 @@ public sealed class PptExtractor : IExtractor
         var warnings = new List<ProcessingWarning>();
         var limits = config.SecurityLimits ?? new SecurityLimits();
         var budget = SecurityBudget.FromConfig(config);
-        var live = PptPersist.Read(ppt, comp.TryReadStream("/Current User") ?? Array.Empty<byte>(), budget);
-        var (slides, text) = PptText.Read(ppt, live, budget);
-        var speakerNotes = text.Notes;
-        if (text.Truncated)
-            warnings.Add(new ProcessingWarning
-            {
-                Source = "ppt",
-                Message = "Record stream ended with a truncated record; the remaining presentation content was not extracted",
-            });
+        var slides = PptReader.Read(ppt, comp.TryReadStream("/Current User"), out var live, out var problems);
+        warnings.AddRange(problems.Select(message => new ProcessingWarning { Source = "ppt", Message = message }));
+        var speakerNotes = slides.Where(slide => slide.Notes is not null).Select(slide => slide.Notes!).ToList();
 
         var objects = new PptObjects(ppt, live, limits, budget, warnings);
         var images = config.NeedsImageData() && comp.TryReadStream("/Pictures") is { } pictures
@@ -48,7 +43,9 @@ public sealed class PptExtractor : IExtractor
         var children = objects.EmbeddedDocuments(config);
         int slideCount = slides.Count;
 
-        var doc = BuildInternalDocument(slides, images);
+        var doc = BuildInternalDocument(slides, images, budget);
+        ContentLimit.Apply(doc, limits);
+        budget.Cells.Report(warnings, "ppt");
         if (children.Count > 0) doc.Children = children;
         doc.MimeType = mimeType;
         doc.ProcessingWarnings.AddRange(warnings);
@@ -82,61 +79,47 @@ public sealed class PptExtractor : IExtractor
         return doc;
     }
 
-
-    private static InternalDocument BuildInternalDocument(List<PptSlide> slides, List<ExtractedImage> images)
+    /// <summary>
+    /// Every element carries its slide's number as its page, so the slides can be told apart in
+    /// <see cref="ExtractedDocument.Pages"/>.
+    /// </summary>
+    private static InternalDocument BuildInternalDocument(List<PptSlide> slides, List<ExtractedImage> images, SecurityBudget budget)
     {
         var b = new InternalDocumentBuilder("ppt");
         var bySlide = images.ToLookup(image => image.PageNumber);
         foreach (var slide in slides)
         {
             Cancel.ThrowIfRequested();
-            string trimmed = slide.Text.Trim();
-            var lines = trimmed.Length == 0 ? Array.Empty<string>() : trimmed.Split('\n');
-            var (title, titleLines) = ResolveTitle(slide, lines);
-            b.PushSlide(slide.Number, title, null);
+            var lines = slide.Texts.SelectMany(Lines).ToList();
+            // A title of several paragraphs is one line.
+            string? title = slide.Title is { } marked ? string.Join(" ", Lines(marked)) : null;
 
-            if (titleLines == 0)
+            // A title drawn as an ordinary text box is not marked as one: a short first line with something below it
+            // stands in for it.
+            if (title is null && lines.Count + slide.Tables.Count > 1 && lines.Count > 0 && Encoding.UTF8.GetByteCount(lines[0]) <= 80)
             {
-                if (trimmed.Length > 0) b.PushParagraph(trimmed, new(), null, null);
-            }
-            else
-            {
-                foreach (string line in lines.Skip(titleLines))
-                    if (line.Trim() is { Length: > 0 } text) b.PushParagraph(text, new(), null, null);
+                title = lines[0];
+                lines.RemoveAt(0);
             }
 
-            // The reference ties the notes to their slide: Markdown shows no definition without one.
-            string notesKey = $"slide-{slide.Number}-notes";
-            if (slide.Notes is not null)
-                b.PushFootnoteRef(slide.Number.ToString(CultureInfo.InvariantCulture), notesKey, null);
-            foreach (var table in slide.Tables) b.PushTableFromCells(table, slide.Number, null);
+            b.PushSlide(slide.Number, title, slide.Number);
+            foreach (var line in lines) b.PushParagraph(line, new(), slide.Number, null);
+
+            foreach (var table in slide.Tables)
+            {
+                var cells = budget.Cells.Fit(table, $"a table on slide {slide.Number}");
+                if (cells.Count > 0) b.PushTableFromCells(cells, slide.Number, null);
+            }
             foreach (var image in bySlide[slide.Number]) b.PushImage(null, image, image.PageNumber, null);
-            if (slide.Notes is { } notes) b.PushFootnoteDefinition(notes, notesKey, null);
+            if (slide.Notes is { } notes) b.PushRawBlock(SpeakerNotes.Format, notes, slide.Number);
         }
         // A picture no slide shows comes last.
         foreach (var image in bySlide[null]) b.PushImage(null, image, null, null);
         return b.Build();
     }
 
-    /// <summary>A slide's title and how many of its first lines it is: the title the file states, else a short
-    /// first line with something below it.</summary>
-    private static (string? Title, int Lines) ResolveTitle(PptSlide slide, string[] lines)
-    {
-        if (slide.Title is null)
-            return lines.Length > 0 && Encoding.UTF8.GetByteCount(lines[0]) <= 80 && (lines.Length > 1 || slide.Tables.Count > 0)
-                ? (lines[0], 1)
-                : (null, 0);
-
-        // A title of several paragraphs is one line.
-        string title = string.Join(" ", slide.Title.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0));
-        var joined = new StringBuilder();
-        for (int i = 0; i < lines.Length && joined.Length < title.Length; i++)
-        {
-            if (joined.Length > 0) joined.Append(' ');
-            if (joined.Append(lines[i].Trim()).Equals(title)) return (title, i + 1);
-        }
-        return (title, 0);
-    }
+    private static IEnumerable<string> Lines(string text) =>
+        text.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0);
 
     private static JsonElement JsonStr(string s) => JsonDocument.Parse(JsonSerializer.Serialize(s)).RootElement.Clone();
     private static JsonElement JsonNum(int n) => JsonDocument.Parse(n.ToString(System.Globalization.CultureInfo.InvariantCulture)).RootElement.Clone();

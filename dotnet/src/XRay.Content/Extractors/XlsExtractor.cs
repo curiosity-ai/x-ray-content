@@ -23,21 +23,29 @@ public sealed class XlsExtractor : IExtractor
     public IEnumerable<string> SupportedMimeTypes => new[] { "application/vnd.ms-excel" };
     public int Priority => 60;
 
-    private static readonly HashSet<string> StandardKeys = new()
-    {
-        "title", "subject", "created_by", "creator", "modified_by",
-        "created_at", "modified_at", "keywords", "language",
-    };
-
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        var comp = CompoundFile.Open(content);
-        var budget = new WorkbookBudget(config.SecurityLimits);
-        var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats, budget, config.Options.ExcelVisibleCellsOnly);
+        // The name says .xls and the bytes a zip: a modern workbook under the old extension, which
+        // Excel opens after a warning.
+        if (content.StartsWith("PK\u0003\u0004"u8) && ZipWorkbookMime(content) is { } actual)
+            return actual == OdsMime
+                ? new OdsExtractor().Extract(content, actual, config)
+                : new XlsxExtractor().Extract(content, actual, config);
 
-        var workbook = new ExcelWorkbook { Warnings = budget.Warnings };
-        workbook.Sheets.AddRange(sheets.Where(s => !s.Hidden || !config.Options.ExcelVisibleCellsOnly).Select(s => new ExcelSheet { Name = s.Name, TableCells = s.Cells, Hidden = s.Hidden }));
-        var doc = WorkbookDocument.Build(workbook, config.OutputFormat);
+        var comp = CompoundFile.Open(content);
+        var budget = SecurityBudget.FromConfig(config);
+        bool visibleOnly = config.Options.ExcelVisibleCellsOnly;
+        var workbook = new ExcelWorkbook();
+        var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats, budget, workbook.Warnings, visibleOnly);
+        workbook.Sheets.AddRange(sheets.Where(s => !s.Hidden || !visibleOnly).Select(s => new ExcelSheet
+        {
+            Name = s.Name,
+            TableCells = s.Cells,
+            Extras = s.Extras,
+            LeftOut = s.LeftOut,
+            Hidden = s.Hidden,
+        }));
+        var doc = SheetDocument.Build(workbook, config.OutputFormat, budget);
 
         var sheetNames = sheets.Select(s => s.Name).ToList();
         var excelMeta = new ExcelMetadata
@@ -59,8 +67,7 @@ public sealed class XlsExtractor : IExtractor
 
         foreach (var sheet in sheets)
         {
-            if (BiffFormula.CollectSheetFormulas(sheet.Formulas) is { } formulas)
-                additional[$"formulas_{sheet.Name}"] = JsonStr(formulas);
+            if (sheet.Formulas.Describe() is { } formulas) additional[$"formulas_{sheet.Name}"] = JsonStr(formulas);
         }
 
         doc.Metadata = new Metadata
@@ -70,6 +77,24 @@ public sealed class XlsExtractor : IExtractor
         };
         doc.MimeType = mimeType;
         return doc;
+    }
+
+    private const string OdsMime = "application/vnd.oasis.opendocument.spreadsheet";
+
+    /// <summary>The kind of workbook a zip holds, or null when it holds none.</summary>
+    private static string? ZipWorkbookMime(ReadOnlySpan<byte> content)
+    {
+        try
+        {
+            using var stream = new MemoryStream(content.ToArray(), writable: false);
+            using var zip = new System.IO.Compression.ZipArchive(stream);
+            if (zip.GetEntry("xl/workbook.bin") is not null)
+                return "application/vnd.ms-excel.sheet.binary.macroEnabled.12";
+            if (zip.GetEntry("xl/workbook.xml") is not null)
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            return zip.GetEntry("content.xml") is not null ? OdsMime : null;
+        }
+        catch (InvalidDataException) { return null; }
     }
 
     private static string FormatSheetNames(List<string> names)

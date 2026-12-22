@@ -1,3 +1,4 @@
+using XRay.Content.Core;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
@@ -300,6 +301,12 @@ public sealed class InternalDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PageContent>? PrebuiltPages { get; set; }
 
+    /// <summary>
+    /// The number of pages, for a format that states it. A page no element is on (an empty slide) is then a page
+    /// of the result all the same, so the numbers match the document's.
+    /// </summary>
+    [JsonIgnore] internal uint PageCount { get; set; }
+
     /// <summary>Whether the elements of a prebuilt page say all it does, so that a page can be rendered
     /// from them as the document is.</summary>
     internal bool RenderPrebuiltPages { get; set; }
@@ -382,5 +389,8 @@ public sealed class InternalDocument
     {
         if (Uris.Count < MaxUris)
             Uris.Add(uri);
+        else
+            LimitWarnings.Note("max_uris", "uris",
+                $"Only the first {LimitWarnings.Number(MaxUris)} links were listed. The text of the others was still extracted.");
     }
 }

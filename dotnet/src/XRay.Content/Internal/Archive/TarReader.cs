@@ -10,13 +10,39 @@ internal static class TarReader
 {
     private const int BlockSize = 512;
 
-    /// <summary>Read metadata, text contents and raw bytes from a (uncompressed) TAR archive.</summary>
-    /// <param name="alreadyCharged">Whether the archive's own bytes were decompressed under the budget, so that
-    /// its members are not charged a second time.</param>
-    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget, bool alreadyCharged = false)
+    /// <summary>
+    /// List an (uncompressed) TAR archive, and copy its entries out one at a time as the result is walked.
+    /// </summary>
+    /// <remarks>
+    /// Entries are slices of a file that is in memory already, so there is no compression ratio, and
+    /// their size is held against the limit here alone and not taken from what other archives share: a
+    /// <c>.tar.gz</c> would pay for the same bytes twice.
+    /// </remarks>
+    public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
-        var result = new ArchiveReadResult { Info = { Format = "TAR" } };
-        ulong totalSize = 0;
+        var limits = budget.Limits;
+        var result = new ArchiveReadResult { Info = { Format = "TAR" }, Text = new SecurityBudget(limits) };
+        var entries = Scan(bytes);
+        if (entries.Count == 0) throw new InvalidDataException("Failed to read TAR archive: no entries");
+
+        foreach (var entry in entries)
+            // Sizes are what the file claims, up to 2^64 each.
+            if (!entry.IsDir) result.Info.TotalSize += Math.Min(entry.Size, ulong.MaxValue - result.Info.TotalSize);
+        foreach (var entry in entries)
+        {
+            if (!budget.TryTakeFile(entries.Count)) break;
+            result.Info.FileList.Add(new ArchiveFileEntry(entry.Path, entry.Size, entry.IsDir));
+        }
+        result.Info.FileCount = entries.Count;
+        result.FileBytes = ReadEntries(bytes, entries.Take(result.Info.FileList.Count), result, budget, limits.MaxArchiveSize);
+        return result;
+    }
+
+    private readonly record struct TarEntry(string Path, ulong Size, bool IsDir, int DataOffset);
+
+    private static List<TarEntry> Scan(byte[] bytes)
+    {
+        var entries = new List<TarEntry>();
         long offset = 0;
         string? pendingName = null;
         ulong? pendingSize = null;
@@ -61,27 +87,35 @@ internal static class TarReader
             pendingSize = null;
 
             bool isDir = typeFlag == '5' || path.EndsWith('/');
-            if (!isDir) totalSize += size;
-            result.Info.FileList.Add(new ArchiveFileEntry(path, size, isDir));
-            if (result.Info.FileList.Count > budget.Limits.MaxFilesInArchive)
-                throw new ValidationException(
-                    $"TAR archive has too many files: {result.Info.FileList.Count} (max: {budget.Limits.MaxFilesInArchive})");
-            if (totalSize < size || totalSize > (ulong)budget.Limits.MaxArchiveSize)
-                throw new ValidationException(
-                    $"TAR archive total uncompressed size exceeds limit: {totalSize} bytes (max: {budget.Limits.MaxArchiveSize} bytes)");
-            if (isDir) continue;
-
-            if (size > available) { result.Unreadable.Add(path); continue; }
-            if (!alreadyCharged) budget.Charge(size, path);
-            result.AddMember(path, bytes.AsSpan((int)dataOffset, length).ToArray(), budget);
+            entries.Add(new TarEntry(path, size, isDir, (int)dataOffset));
         }
+        return entries;
+    }
 
-        if (result.Info.FileList.Count == 0)
-            throw new InvalidDataException("Failed to read TAR archive: no entries");
-
-        result.Info.FileCount = result.Info.FileList.Count;
-        result.Info.TotalSize = totalSize;
-        return result;
+    private static IEnumerable<KeyValuePair<string, byte[]>> ReadEntries(
+        byte[] bytes, IEnumerable<TarEntry> entries, ArchiveReadResult result, ArchiveBudget budget, long maxBytes)
+    {
+        long left = maxBytes;
+        foreach (var entry in entries)
+        {
+            Cancel.ThrowIfRequested();
+            if (entry.IsDir) continue;
+            // The archive ends inside the entry.
+            if (entry.Size > (ulong)(bytes.Length - entry.DataOffset))
+            {
+                result.Unreadable.Add(entry.Path);
+                continue;
+            }
+            if ((long)entry.Size > left)
+            {
+                budget.NoteTooLarge(entry.Path);
+                continue;
+            }
+            left -= (long)entry.Size;
+            byte[] data = bytes.AsSpan(entry.DataOffset, (int)entry.Size).ToArray();
+            result.AddText(entry.Path, data);
+            yield return new(entry.Path, data);
+        }
     }
 
     /// <summary>The records of a pax extended header: <c>length key=value\n</c>, the length counting the whole record.</summary>

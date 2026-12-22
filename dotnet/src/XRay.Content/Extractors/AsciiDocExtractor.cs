@@ -37,11 +37,11 @@ public sealed class AsciiDocExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        // Upstream's one-line growth guard: the input's own size is charged against
-        // `max_content_size` before parsing, so a document too large to render is refused
-        // rather than rendered and then found to be too large.
+        // Upstream charges the input's own size against `max_content_size` before parsing, and
+        // refuses a file over it. Here the text up to the limit is read, with a warning.
+        content = SecurityBudget.FromConfig(config).FitInput(content);
+        // Its own counter: what the text refers to is written out as often as it is named.
         var budget = SecurityBudget.FromConfig(config);
-        budget.AccountText(content.Length);
         var decoded = SourceText.Decode(content);
         string source = TextTransform.NormalizeLineEndings(decoded.Text);
 
@@ -707,8 +707,7 @@ internal sealed class AsciiDocParser
     /// <summary>Append an attribute's value, which a document may name any number of times.</summary>
     private void AppendValue(StringBuilder outBuf, string value)
     {
-        _budget.AccountText(value.Length);
-        outBuf.Append(value);
+        outBuf.Append(_budget.Fit(value));
     }
 
     /// <summary>The value of the defined attribute a <c>{name}</c> at <paramref name="pos"/> refers to.</summary>

@@ -23,7 +23,10 @@ public sealed class DbfExtractor : IExtractor
         {
             var tableRows = new List<List<string>>(parsed.Rows.Count + 1) { new(parsed.FieldNames) };
             tableRows.AddRange(parsed.Rows.Select(r => new List<string>(r)));
-            builder.PushTableFromCells(tableRows, null, null);
+            var budget = SecurityBudget.FromConfig(config);
+            tableRows = budget.Cells.Fit(tableRows, "the table");
+            if (tableRows.Count > 0) builder.PushTableFromCells(tableRows, null, null);
+            budget.Cells.Report(builder.Warnings, "dbf");
         }
 
         var doc = builder.Build();

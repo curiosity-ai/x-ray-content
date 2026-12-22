@@ -4,6 +4,7 @@
 // the comment (or a link's URI), /Rect, author, dates, colour, subject, and for the four
 // text-markup types the /QuadPoints boxes and the page text underneath them. Form widgets are
 // the form-field reader's business (PdfFormFields) and popups only position a parent's text.
+using XRay.Content.Core;
 using System.Globalization;
 using System.Text;
 using XRay.Content.Types;
@@ -58,9 +59,26 @@ internal static class PdfAnnotations
                     Message = $"annotation extraction failed for page {pageIndex + 1}: {e.Message}; annotations on this page were skipped",
                 });
             }
-            if (result.Count >= MaxAnnotationsTotal) break;
+            if (result.Count >= MaxAnnotationsTotal)
+            {
+                NoteIfMore(pdf, pageIndex + 1);
+                break;
+            }
         }
         return result;
+    }
+
+    private static void NoteIfMore(PdfDocument pdf, int firstPage)
+    {
+        for (int i = firstPage; i < pdf.PageCount; i++)
+            foreach (var dict in PageAnnotationDicts(pdf, i))
+            {
+                if (pdf.Resolve(dict.Get("Subtype")).AsName() is "Widget" or "Popup") continue;
+                LimitWarnings.Note("pdf_annotations", "pdf_annotations",
+                    $"The document has more than {LimitWarnings.Number(MaxAnnotationsTotal)} annotations; "
+                    + $"those from page {i + 1} on were not extracted.");
+                return;
+            }
     }
 
     /// <summary>The annotation dictionaries of a page, in order, unresolved entries dropped.</summary>
@@ -71,7 +89,13 @@ internal static class PdfAnnotations
         int n = 0;
         foreach (var item in annots.Items)
         {
-            if (n++ >= MaxAnnotationsPerPage) yield break;
+            if (n++ >= MaxAnnotationsPerPage)
+            {
+                LimitWarnings.NoteItem("pdf_page_annotations", "pdf_annotations",
+                    $"Only the first {LimitWarnings.Number(MaxAnnotationsPerPage)} annotations of a page are read, form fields "
+                    + "and attached files among them. There were more on", $"page {pageIndex + 1}");
+                yield break;
+            }
             Cancel.Every(n, 0xFF);
             var dict = pdf.Resolve(item).AsDict();
             if (dict is not null) yield return dict;

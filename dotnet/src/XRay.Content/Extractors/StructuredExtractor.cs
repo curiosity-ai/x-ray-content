@@ -47,8 +47,6 @@ public sealed class StructuredExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        long maxContent = (config.SecurityLimits ?? new SecurityLimits()).MaxContentSize;
-        if (content.Length > maxContent) throw SecurityException.ContentTooLarge(content.Length, maxContent);
         // A UTF-8 byte order mark is not part of the data, and the parsers reject it.
         byte[] bytes = (content.StartsWith("\uFEFF"u8) ? content[3..] : content).ToArray();
 
@@ -77,7 +75,8 @@ public sealed class StructuredExtractor : IExtractor
             _ => null,
         };
 
-        var doc = BuildInternalDocument(result, sourceFormat, language, config.SecurityLimits);
+        var budget = SecurityBudget.FromConfig(config);
+        var doc = BuildInternalDocument(result, sourceFormat, language, budget);
         doc.MimeType = mimeType;
 
         // The document's values live in the content and are not repeated here (`build_additional_metadata`).
@@ -103,11 +102,10 @@ public sealed class StructuredExtractor : IExtractor
     // ── document building ───────────────────────────────────────────────────
 
     private static InternalDocument BuildInternalDocument(
-        StructuredResult result, string sourceFormat, string? language, SecurityLimits? limits)
+        StructuredResult result, string sourceFormat, string? language, SecurityBudget budget)
     {
         // Structured input is where nesting is cheapest to write and most expensive to walk:
-        // a few kilobytes of `[[[[...]]]]` is a recursion the depth counter is here to stop.
-        var budget = new SecurityBudget(limits ?? new SecurityLimits());
+        // a few kilobytes of `[[[[...]]]]` is a recursion the depth counter in the budget stops.
         // Render document structure (headings, sub-headings, lists) from the parsed value for
         // every structured format, not just JSON objects: YAML, TOML and JSONL parse into the
         // same shape, and a top-level array (JSONL's natural shape, and valid JSON on its own)
@@ -130,8 +128,7 @@ public sealed class StructuredExtractor : IExtractor
 
         // Fallback: a single code block with the raw content.
         var fallback = new InternalDocumentBuilder(sourceFormat);
-        budget.AccountText(Encoding.UTF8.GetByteCount(result.Content));
-        fallback.PushCode(result.Content, language, null, null);
+        fallback.PushCode(budget.Fit(result.Content), language, null, null);
         return fallback.Build();
     }
 
@@ -145,7 +142,7 @@ public sealed class StructuredExtractor : IExtractor
                 budget.Enter();
                 foreach (var prop in value.EnumerateObject())
                 {
-                    budget.Step();
+                    if (!budget.Continue()) break;
                     budget.CheckEntity(prop.Name);
                     var val = prop.Value;
                     switch (val.ValueKind)
@@ -163,14 +160,14 @@ public sealed class StructuredExtractor : IExtractor
                             string str = val.GetString()!;
                             budget.CheckEntity(str);
                             string rendered = $"{prop.Name}: {str}";
-                            budget.AccountText(Encoding.UTF8.GetByteCount(rendered));
+                            if (!budget.TryFit(rendered, out rendered)) break;
                             builder.PushParagraph(rendered, new(), null, null);
                             break;
                         }
                         default:
                         {
                             string rendered = $"{prop.Name}: {SerdeJson.Compact(val)}";
-                            budget.AccountText(Encoding.UTF8.GetByteCount(rendered));
+                            if (!budget.TryFit(rendered, out rendered)) break;
                             builder.PushParagraph(rendered, new(), null, null);
                             break;
                         }
@@ -183,8 +180,7 @@ public sealed class StructuredExtractor : IExtractor
                 break;
             case JsonValueKind.String:
                 budget.CheckEntity(value.GetString()!);
-                budget.AccountText(Encoding.UTF8.GetByteCount(value.GetString()!));
-                builder.PushParagraph(value.GetString()!, new(), null, null);
+                if (budget.TryFit(value.GetString()!, out string only)) builder.PushParagraph(only, new(), null, null);
                 break;
             default:
                 builder.PushParagraph(SerdeJson.Compact(value), new(), null, null);
@@ -206,7 +202,7 @@ public sealed class StructuredExtractor : IExtractor
         bool listIsOpen = false;
         foreach (var value in values.EnumerateArray())
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             if (value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 if (listIsOpen) { builder.EndList(); listIsOpen = false; }
@@ -220,7 +216,7 @@ public sealed class StructuredExtractor : IExtractor
                     ? value.GetString()!
                     : SerdeJson.Compact(value);
                 budget.CheckEntity(text);
-                budget.AccountText(Encoding.UTF8.GetByteCount(text));
+                if (!budget.TryFit(text, out text)) break;
                 if (!listIsOpen) { builder.PushList(false); listIsOpen = true; }
                 builder.PushListItem(text, false, new(), null, null);
             }

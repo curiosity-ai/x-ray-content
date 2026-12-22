@@ -58,8 +58,12 @@ public sealed class HwpExtractor : IExtractor
             if (compressed)
             {
                 long limit = Math.Min(limits.MaxContentSize, budget);
-                var inflated = Inflate(data, limit, ref budget, out bool tooLarge);
-                if (tooLarge) throw SecurityException.ContentTooLarge(limit + 1, limit);
+                // A section is a run of records, so the start of one can be read without its end.
+                var inflated = Inflate(data, limit, ref budget, out bool tooLarge, keepStart: true);
+                if (tooLarge)
+                    LimitWarnings.Note("max_content_size", "security_limits",
+                        $"A section of the document unpacks to more than {LimitWarnings.Number(limit)} bytes (max_content_size, "
+                        + "max_archive_size); it was read up to there. Raise the limit to extract the rest.");
                 data = inflated ?? data;
             }
             anySection = true;
@@ -275,7 +279,7 @@ public sealed class HwpExtractor : IExtractor
     /// Inflate a stream, as raw deflate or else as zlib. Null when it is neither, or when it holds more
     /// than <paramref name="limit"/>. What was inflated comes off <paramref name="budget"/> either way.
     /// </summary>
-    private static byte[]? Inflate(byte[] data, long limit, ref long budget, out bool tooLarge)
+    private static byte[]? Inflate(byte[] data, long limit, ref long budget, out bool tooLarge, bool keepStart = false)
     {
         tooLarge = false;
         // A zlib stream has a two-byte header before the same data.
@@ -288,7 +292,7 @@ public sealed class HwpExtractor : IExtractor
             try
             {
                 tooLarge = !Cancel.CopyBounded(deflate, output, limit);
-                if (tooLarge) return null;
+                if (tooLarge) return keepStart ? output.ToArray() : null;
                 if (output.Length > 0) return output.ToArray();
             }
             catch (InvalidDataException) { }

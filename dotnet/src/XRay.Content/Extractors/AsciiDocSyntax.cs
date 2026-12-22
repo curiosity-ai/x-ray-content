@@ -172,7 +172,7 @@ internal static class AsciiDocTable
                 if (copy > 0)
                 {
                     if (!Charge(budget, 1)) { dropped = true; break; }
-                    budget.AccountText(text.Length);
+                    if (!budget.TryFit(text, out text)) break;
                 }
                 while (row.Count >= columns || FillCovered())
                 {

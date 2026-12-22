@@ -64,9 +64,10 @@ public sealed class PdfExtractor : IExtractor
             || config.OutputFormat.Equals(OutputFormat.Djot)
             || config.OutputFormat.Equals(OutputFormat.Html);
 
+        var pagesCutShort = new List<int>();
         pdf.KeepWhiteText = pdfOptions.KeepWhiteText;
         string nativeText = ExtractTextAndSegments(pdf, deadline, config.Options, out var pageSegments,
-            out var structureSegments, out var pageWords, out var pagePaths, out var tableMarks);
+            out var structureSegments, out var pageWords, out var pagePaths, out var tableMarks, pagesCutShort);
         int lostGlyphs = 0;
         nativeText = PdfLostGlyphs.Strip(nativeText, ref lostGlyphs);
 
@@ -345,6 +346,14 @@ public sealed class PdfExtractor : IExtractor
         if (Internal.Text.UndecodedTextDetection.Diagnose(nativeText) is { } undecoded)
             doc.ProcessingWarnings.Add(new ProcessingWarning { Source = "pdf", Message = undecoded });
 
+        // Pages the time limit left out look exactly like pages that do not exist, so say it.
+        if (pageSegments.Count < pdf.PageCount || pagesCutShort.Count > 0)
+            doc.ProcessingWarnings.Add(new ProcessingWarning
+            {
+                Source = "pdf",
+                Message = TimeLimitMessage(pageSegments.Count, pdf.PageCount, pagesCutShort, config.Options.PdfBudgetSeconds(pageCount)),
+            });
+
         if (pdf.PageCount < pageCount)
             doc.ProcessingWarnings.Add(new ProcessingWarning
             {
@@ -369,14 +378,9 @@ public sealed class PdfExtractor : IExtractor
                 Message = $"{pdf.SkippedStreams} stream read(s) skipped: the data expands far past what the size of the file can justify.",
             });
 
-        // The growth guard runs over the finished elements rather than the input: a PDF's own
-        // byte count says nothing about how much text it decompresses to, so the total is only
-        // knowable once the pages are read.
-        {
-            var budget = SecurityBudget.FromConfig(config);
-            foreach (var elem in doc.Elements)
-                budget.AccountText(System.Text.Encoding.UTF8.GetByteCount(elem.Text));
-        }
+        // Over the finished elements rather than the input: a PDF's own byte count says nothing about
+        // how much text it decompresses to, so the total is only knowable once the pages are read.
+        ContentLimit.Apply(doc, config.SecurityLimits);
 
         return doc;
     }
@@ -652,7 +656,9 @@ public sealed class PdfExtractor : IExtractor
     /// <summary>
     /// Whether the text holds a real self-closing tag: a name, then the end or white space. A
     /// bracketed address ending in a slash (<c>&lt;www.example.org/data/&gt;</c>) is not one
-    /// (<c>has_self_closing_tag</c>, <c>pdf/text.rs</c>).
+    /// (<c>has_self_closing_tag</c>, <c>pdf/text.rs</c>). Unlike upstream, the name must be one of HTML's
+    /// empty elements: on the page of a printed XML listing the tags are the text, and reading it as HTML
+    /// removes them.
     /// </summary>
     private static bool HasSelfClosingTag(string text)
     {
@@ -667,8 +673,9 @@ public sealed class PdfExtractor : IExtractor
                 int end = open + 1;
                 while (end < i && (char.IsAsciiLetterOrDigit(text[end])
                     || (end > open + 1 && text[end] is '-' or ':'))) end++;
-                if (end > open + 1 && char.IsAsciiLetter(text[open + 1])
-                    && (end == i || char.IsWhiteSpace(text[end])))
+                if ((end == i || char.IsWhiteSpace(text[end]))
+                    && text[(open + 1)..end].ToLowerInvariant() is "br" or "hr" or "img" or "input" or "wbr" or "col"
+                        or "area" or "base" or "embed" or "link" or "meta" or "param" or "source" or "track" or "p")
                     return true;
                 open = -1;
             }
@@ -795,7 +802,8 @@ public sealed class PdfExtractor : IExtractor
     internal static string ExtractTextAndSegments(
         PdfDocument pdf, long deadline, XRayOptions options,
         out List<List<SegmentData>> pageSegments, out List<List<SegmentData>> structureSegments,
-        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths, out List<List<PdfTableScripts.Mark>> tableMarks)
+        out List<List<TableSpan>> pageWords, out List<List<PdfPath>> pagePaths, out List<List<PdfTableScripts.Mark>> tableMarks,
+        List<int>? pagesCutShort = null)
     {
         int pageCount = pdf.PageCount;
         pageSegments = new List<List<SegmentData>>(pageCount);
@@ -891,6 +899,7 @@ public sealed class PdfExtractor : IExtractor
                         ? PdfSpatialTables.WordsFromOxSpans(wordSpans)
                         : PdfSpatialTables.SpansToWords(spans);
                     paths = RuledPath.WithoutPageFrames(extractor.Paths, pageWidth, Math.Abs(mbUry - mbLly));
+                    if (extractor.CutShort) pagesCutShort?.Add(i + 1);
                 }
                 // AcroForm: interactive text-field values are stored as the widget's /V and are
                 // not drawn into the content stream when no appearance stream exists. pdf_oxide
@@ -909,6 +918,15 @@ public sealed class PdfExtractor : IExtractor
             sb.Append(ApplyTextCleanup(pageText));
         }
         return sb.ToString();
+    }
+
+    private static string TimeLimitMessage(int read, int total, List<int> cutShort, double seconds)
+    {
+        string limit = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"The time limit for this PDF ({seconds:0.#} seconds, from the Pdf* settings of XRayOptions) ran out");
+        return read < total
+            ? $"{limit}: pages {read + 1} to {total} were not read, and the text holds the first {read} of {total} pages only."
+            : $"{limit} on page {cutShort[0]}: that page's content was not read to its end, and tables or text may be missing from it.";
     }
 
     /// <summary>

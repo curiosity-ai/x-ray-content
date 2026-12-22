@@ -92,6 +92,16 @@ public class XRayOptionsTests
     }
 
     [Fact]
+    public void TimeLimitsAreOnByDefaultAndCanBeSwitchedOff()
+    {
+        Assert.True(new XRayOptions().EnforceTimeLimits);
+        Assert.NotEqual(long.MaxValue, new XRayOptions().PdfDeadlineFromNow(10));
+        Assert.Equal(long.MaxValue, new XRayOptions { EnforceTimeLimits = false }.PdfDeadlineFromNow(10));
+        WithEnvironment("XRAY_TIME_LIMITS", "0", () =>
+            Assert.False(XRayOptions.FromEnvironment().EnforceTimeLimits));
+    }
+
+    [Fact]
     public void DeadlineIsInTheFutureAndGrowsWithPageCount()
     {
         long now = DateTime.UtcNow.Ticks;

@@ -3,7 +3,7 @@
 // The budget-gated text walk lives in EpubExtractor, which charges each spine document before
 // handing it here; these helpers stay budget-free so both callers share one implementation.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Text.RegularExpressions;
 using XRay.Content.Core;
@@ -42,7 +42,7 @@ internal static partial class EpubContent
 
     /// <summary>Read all body documents in spine order, downgrading per-item I/O failures to warnings.</summary>
     public static (List<EpubSpineDocument> Documents, List<ProcessingWarning> Warnings) ReadBodyDocuments(
-        ZipArchive archive, EpubPackageDocument package, HashSet<string> encryptedMembers, SecurityLimits? securityLimits)
+        ZipPackage archive, EpubPackageDocument package, HashSet<string> encryptedMembers, SecurityLimits? securityLimits)
     {
         var limits = securityLimits ?? new SecurityLimits();
         long depthLimit = Math.Min(limits.MaxXmlDepth, limits.MaxNestingDepth);
@@ -108,6 +108,11 @@ internal static partial class EpubContent
             {
                 rawXhtml = EpubContainer.ReadFileFromZip(archive, filePath);
             }
+            catch (SecurityException)
+            {
+                // One chapter over a limit costs that chapter; the warning naming it is recorded.
+                continue;
+            }
             catch (EpubParseException err)
             {
                 warnings.Add(new ProcessingWarning
@@ -121,7 +126,8 @@ internal static partial class EpubContent
 
             string normalizedXhtml = NormalizeXhtml(rawXhtml);
             // Before any parse of the member, and for one dropped below as well: each builds a tree too.
-            htmlCap.Charge(normalizedXhtml);
+            normalizedXhtml = htmlCap.Fit(normalizedXhtml);
+            if (normalizedXhtml.Length == 0 && htmlCap.Reached) break;
             if (NestingDepthExceeds(normalizedXhtml, depthLimit))
             {
                 warnings.Add(new ProcessingWarning

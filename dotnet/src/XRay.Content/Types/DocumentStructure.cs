@@ -92,6 +92,17 @@ public sealed class AnnotationKind
 
     private const string MathName = "xberg.math";
 
+    // Another custom kind the renderers understand, and this port's own. The name is reserved.
+    private const string NoteReferenceName = "xray.note_reference";
+
+    /// <summary>A span holding the marker of a footnote or endnote, written <c>[^label]</c>.</summary>
+    internal static AnnotationKind NoteReference(string label) =>
+        new() { Which = Tag.Custom, Name = NoteReferenceName, Value = label };
+
+    /// <summary>The label of the note a span refers to, else null.</summary>
+    internal string? NoteLabelIn(string span) =>
+        Which == Tag.Custom && Name == NoteReferenceName && span == $"[^{Value}]" ? Value : null;
+
     public static string TagString(Tag t) => t switch
     {
         Tag.Bold => "bold",

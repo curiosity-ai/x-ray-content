@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Text;
 using XRay.Content.Core;
 using XRay.Content.Extractors;
+using XRay.Content.Internal.Archive;
 using XRay.Content.Internal.IWork;
 using XRay.Content.Rendering;
 using XRay.Content.Types;
@@ -42,8 +43,7 @@ public class IWorkExtractorTests
         return buffer.ToArray();
     }
 
-    private static ZipArchive Open(byte[] package) =>
-        new(new MemoryStream(package, writable: false), ZipArchiveMode.Read);
+    private static ZipPackage Open(byte[] package) => new(package, null);
 
     // ── IWA container ────────────────────────────────────────────────────────────────────
 

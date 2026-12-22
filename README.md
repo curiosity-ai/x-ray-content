@@ -99,6 +99,52 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
 - **Archives** — ZIP, TAR, 7z, GZip, extracted recursively as child documents
 - **Source code** — resolved by extension or shebang
 
+## Spreadsheets
+
+A workbook extracts as a heading and a table per sheet. Numbers read as the sheet shows them (dates, percentages,
+currency), and errors as `#DIV/0!`, `#N/A` and so on. Besides the cells of XLSX, XLSB, XLS and ODS files:
+
+- **Hyperlinks** of cells and shapes, and of `HYPERLINK` formulas with a written-out address, are in
+  `ExtractedDocument.Uris` with the cell's text as label and the sheet's number as page.
+- **Comments**, notes and threaded replies follow the sheets, each naming its cell and author.
+- **Shapes and charts**: the text of text boxes, shapes and diagrams, and a chart's title, axis titles and series
+  names. A chart's numbers are added as a table only when no cell of the workbook holds them.
+
+**Large tables are cut, not refused.** `SecurityLimits.MaxTableCells` (1,000,000 by default) counts the filled cells of a
+document's tables. Past it, extraction keeps the cells in reading order up to the limit, succeeds, and adds a
+`ProcessingWarning` that names the limit, how many cells were kept, and which sheets or tables were cut short or left
+out. Sheet names and counts still describe the whole workbook.
+
+```csharp
+var config = new ExtractionConfig { SecurityLimits = new SecurityLimits { MaxTableCells = 5_000_000 } };
+```
+
+## Limits
+
+`SecurityLimits` bounds what one file may cost. Reaching one of these keeps what was read up to there and adds a
+`ProcessingWarning` that names the limit, once per document:
+
+| Limit | Default | Past it |
+|---|---|---|
+| `MaxContentSize` | 100 MiB of text (not counted for plain text, DOCX, EPUB and e-mail) | the rest of the text is left out |
+| `MaxIterations` | 10,000,000 processing steps | reading stops |
+| `MaxTableCells` | 1,000,000 filled cells | the rest of the cells are left out |
+| `MaxArchiveSize` | 2 GiB unpacked | entries that do not fit are left out; a gzip keeps its start |
+| `MaxFilesInArchive` | 100,000 entries | the rest are left out |
+| `MaxCompressionRatio` | 100:1, for entries of 32 MiB or more | the entry is skipped |
+| `MaxHtmlElements` | 1,000,000 tags | the rest of the page is left out; an e-mail's HTML body is read as text |
+
+The archive limits count the bytes really unpacked and include archives nested in the archive. They also hold for the
+formats that are ZIP files inside (Office, OpenDocument, EPUB, HWPX, iWork), where a part may compress to 500:1, or
+to anything below 256 MiB. There a picture, a chart or a slide over a limit is skipped with a warning; a file whose
+main part is over it fails with a `security` error, because nothing could be read without that part.
+
+`MaxPages` (none by default), the nesting limits and `MaxEntityLength` refuse the document instead.
+
+Some limits are fixed, among them 10,000 bookmarks, 1,000,000 instructions in a PDF page's content, archives and
+attachments nested three deep, 500 MiB of text from the files of one archive, and 100,000 listed links. They add a warning in the same way. A document inside an
+archive has warnings of its own, in `Children[i].Result`, and the archive's warnings name each child that was cut.
+
 ## PDF features
 
 ```csharp
@@ -156,6 +202,11 @@ into other libraries cannot be interrupted once started (`System.Text.Json` pars
 document, image decoding, `X-Ray.Psd`'s load, PDFium's page render), so the latency there is
 that one call. The lower-level APIs have cancellable counterparts in `CancellableApi`
 (`IExtractor.Extract(..., token)`, `RenderMarkdown`, `DeriveExtractionResult`, ...).
+
+Extraction also has two time limits of its own, on by default: a PDF gets 25 seconds plus 50 ms per
+page, and OCR gets two minutes per image. If your token already bounds the call, turn them off with
+`Options = new XRayOptions { EnforceTimeLimits = false }` on the config, or once for the process
+through `XRayOptions.Default`. The size and count limits in `SecurityLimits` stay in force.
 
 ## Optional OCR
 

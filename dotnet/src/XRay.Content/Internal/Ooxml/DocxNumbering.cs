@@ -37,11 +37,11 @@ internal sealed class DocxNumbering
 
         foreach (var el in root.Elements())
         {
-            budget.Step();
+            if (!budget.Continue()) break;
             if (el.Name.LocalName == "abstractNum" && AttrLong(el, "abstractNumId") is { } abstractId)
             {
                 foreach (var lvl in el.Elements().Where(e => e.Name.LocalName == "lvl"))
-                    if (ListLevel(lvl) is { } ilvl) numbering._shared[(abstractId, ilvl)] = ReadLevel(lvl, budget);
+                    if (ListLevel(lvl) is { } ilvl) numbering._shared[(abstractId, ilvl)] = ReadLevel(lvl);
             }
             else if (el.Name.LocalName == "num" && AttrLong(el, "numId") is { } numId)
             {
@@ -56,7 +56,7 @@ internal sealed class DocxNumbering
                         if (part.Name.LocalName == "startOverride" && DocxReader.ParseLong(DocxReader.Val(part)) is { } start)
                             numbering._startOverrides[(numId, overridden)] = start;
                         if (part.Name.LocalName == "lvl")
-                            numbering._overrides[(numId, overridden)] = ReadLevel(part, budget);
+                            numbering._overrides[(numId, overridden)] = ReadLevel(part);
                     }
                 }
             }
@@ -64,15 +64,15 @@ internal sealed class DocxNumbering
         return numbering;
     }
 
-    private static Level ReadLevel(XElement lvl, SecurityBudget budget)
+    private static Level ReadLevel(XElement lvl)
     {
         var level = new Level();
         foreach (var el in lvl.Elements())
         {
             switch (el.Name.LocalName)
             {
-                case "numFmt": level.Format = BoundedVal(el, budget); break;
-                case "lvlText": level.Text = BoundedVal(el, budget); break;
+                case "numFmt": level.Format = DocxReader.Val(el); break;
+                case "lvlText": level.Text = Template(el); break;
                 case "start": level.Start = DocxReader.ParseLong(DocxReader.Val(el)); break;
                 case "lvlRestart": level.Restart = DocxReader.ParseLong(DocxReader.Val(el)); break;
                 case "isLgl": level.IsLegal = DocxReader.FormatEnabled(el); break;
@@ -81,11 +81,15 @@ internal sealed class DocxNumbering
         return level;
     }
 
-    private static string? BoundedVal(XElement el, SecurityBudget budget)
+    /// <summary>Characters of a level's text; Word writes a few, and every paragraph of the list repeats them.</summary>
+    private const int MaxTemplate = 1024;
+
+    private static string? Template(XElement el)
     {
         var value = DocxReader.Val(el);
-        if (value is not null) budget.CheckEntity(value);
-        return value;
+        if (value is not { Length: > MaxTemplate }) return value;
+        LimitWarnings.Note("max_list_label", "docx", $"List labels longer than {MaxTemplate} characters were left out.");
+        return null;
     }
 
     private static long? AttrLong(XElement el, string name) => DocxReader.ParseLong(DocxReader.Attr(el, name));
@@ -174,7 +178,6 @@ internal sealed class DocxNumbering
         {
             if (template[i] != '%' || i + 1 >= template.Length || template[i + 1] is not (>= '1' and <= '9'))
             {
-                budget.AccountText(1);
                 label.Append(template[i]);
                 continue;
             }
@@ -183,12 +186,11 @@ internal sealed class DocxNumbering
             if (at > level) continue;
             string? format = isLegal ? "decimal" : Definition(numId, at)?.Format;
             if (FormatCounter(list[at] ?? Start(numId, at), format) is not { } counter) return null;
-            budget.AccountText(counter.Length);
             label.Append(counter);
         }
 
         string painted = label.ToString().Trim();
-        return painted.Length == 0 ? null : painted;
+        return painted.Length == 0 || budget.Fit(painted).Length < painted.Length ? null : painted;
     }
 
     internal static string? FormatCounter(long value, string? format)

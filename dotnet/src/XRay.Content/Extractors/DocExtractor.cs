@@ -77,12 +77,13 @@ public sealed class DocExtractor : IExtractor
 
         if (extracted.PlainText is { } text)
         {
-            PushBlankLineChunks(doc, text);
+            PushBlankLineChunks(doc, budget.Fit(text));
         }
         else
         {
             PushParagraphElements(doc, extracted, budget);
             PushSubdocuments(doc, extracted.Subdocuments);
+            budget.Cells.Report(doc.ProcessingWarnings, "doc");
         }
 
         return doc;
@@ -202,7 +203,7 @@ public sealed class DocExtractor : IExtractor
         // One entry per open container, holding whether it is ordered.
         var open = new List<bool>();
 
-        var table = new DocTableBuilder(budget);
+        var table = new DocTableBuilder(budget.Cells);
         int picture = 0;
 
         for (int i = 0; i < paragraphs.Count; i++)

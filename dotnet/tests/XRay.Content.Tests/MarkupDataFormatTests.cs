@@ -102,12 +102,12 @@ public class MarkupDataFormatTests
     }
 
     [Fact]
-    public void ADataFilePastTheContentLimitIsReadAsTextUpToIt()
+    public void ADataFilePastTheContentLimitIsReadUpToIt()
     {
         var result = Assert.Single(Run("{\"a\": \"ééé\"}", "application/json", limits: new SecurityLimits { MaxContentSize = 8 }).Results);
-        Assert.Equal("{\"a\": \"", result.Content);
-        Assert.Equal(2, result.ProcessingWarnings.Count);
-        Assert.Contains("max_content_size", result.ProcessingWarnings[0].Message);
+        // The limit counts the text that comes out, so the document keeps its structure.
+        Assert.Equal("a: éé", result.Content);
+        Assert.Contains("max_content_size", Assert.Single(result.ProcessingWarnings).Message);
     }
 
     [Fact]

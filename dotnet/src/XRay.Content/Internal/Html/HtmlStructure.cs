@@ -1,4 +1,5 @@
 using System.Text;
+using XRay.Content.Core;
 using XRay.Content.Types;
 
 namespace XRay.Content.Internal.Html;
@@ -44,9 +45,19 @@ internal sealed class StructureNode
 /// <c>&lt;th&gt;</c> roles they were laid out from.</summary>
 internal sealed record HtmlTable(List<List<string>> Cells, TableGrid Grid, List<TableCellAnnotation> Scripts)
 {
-    /// <summary>Pushes the table, with the superscripts and subscripts of its cells.</summary>
-    public void Push(InternalDocumentBuilder builder)
+    /// <summary>
+    /// Pushes the table, with the superscripts and subscripts of its cells, or as much of it as the table-cell
+    /// limit still allows. The grid and the marks describe the whole table, so a cut one goes without them.
+    /// </summary>
+    public void Push(InternalDocumentBuilder builder, SecurityBudget budget)
     {
+        var cells = budget.Cells.Fit(Cells, $"table {builder.TableCount + 1}");
+        if (cells.Count == 0) return;
+        if (!ReferenceEquals(cells, Cells))
+        {
+            builder.PushTableFromCells(cells, null, null);
+            return;
+        }
         builder.PushTableFromGrid(Cells, Grid, null, null);
         if (Scripts.Count > 0) builder.AnnotateLastTable(Scripts);
     }

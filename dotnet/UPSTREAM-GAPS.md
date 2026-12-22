@@ -32,5 +32,5 @@ In about 15 files the port differs on purpose: upstream runs neighbouring rows t
 - HTML input: white space from page layout in plain output, attribute order in `XmlExtractor`, separators between adjacent lists of
   one kind, empty task items, ruby.
 - SQLite and GeoPackage (they need a managed reader), Jupytext scripts (upstream uses tree-sitter), FictionBook images and links.
-- E-mail: nested `message/rfc822` bodies, RFC 2231 continued file names, encoded words split inside a character.
+- E-mail: nested `message/rfc822` parts of an `.eml` are read as body structure, not as messages of their own.
 - DOCX and PPTX revisions and comments, and OOXML embedded objects as child documents.

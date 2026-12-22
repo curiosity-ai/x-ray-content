@@ -5,7 +5,7 @@
 // schema; Numbers walks the reverse-engineered table schema and falls back to the same flat
 // scan when that finds nothing.
 
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using XRay.Content.Core;
 using XRay.Content.Internal.IWork;
@@ -20,9 +20,7 @@ public sealed class PagesExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var stream = new MemoryStream(content.ToArray(), writable: false);
-        // The outer container is validated before any package member is read.
-        using var archive = ZipBombValidator.OpenValidated(stream, config.SecurityLimits);
+        using var archive = new ZipPackage(content.ToArray(), config.SecurityLimits);
 
         var data = ParsePages(archive);
         var doc = Build(data);
@@ -44,7 +42,7 @@ public sealed class PagesExtractor : IExtractor
     /// comments and embedded data records elsewhere; the two groups stay separate so the body
     /// leads the output.
     /// </summary>
-    private static PagesData ParsePages(ZipArchive archive)
+    private static PagesData ParsePages(ZipPackage archive)
     {
         var data = new PagesData { Metadata = IwaContainer.ExtractMetadataFromZip(archive) };
         var paths = IwaContainer.CollectIwaPaths(archive);
@@ -146,9 +144,7 @@ public sealed class KeynoteExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var stream = new MemoryStream(content.ToArray(), writable: false);
-        // The outer container is validated before any package member is read.
-        using var archive = ZipBombValidator.OpenValidated(stream, config.SecurityLimits);
+        using var archive = new ZipPackage(content.ToArray(), config.SecurityLimits);
 
         var data = ParseKeynote(archive, config.SecurityLimits);
         var doc = Build(data);
@@ -165,7 +161,7 @@ public sealed class KeynoteExtractor : IExtractor
         public List<ProcessingWarning> Warnings = new();
     }
 
-    private static KeynoteData ParseKeynote(ZipArchive archive, SecurityLimits? limits = null)
+    private static KeynoteData ParseKeynote(ZipPackage archive, SecurityLimits? limits = null)
     {
         var data = new KeynoteData { Metadata = IwaContainer.ExtractMetadataFromZip(archive) };
         var paths = IwaContainer.CollectIwaPaths(archive);
@@ -241,12 +237,10 @@ public sealed class NumbersExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        using var stream = new MemoryStream(content.ToArray(), writable: false);
-        // The outer container is validated before any package member is read.
-        using var archive = ZipBombValidator.OpenValidated(stream, config.SecurityLimits);
+        using var archive = new ZipPackage(content.ToArray(), config.SecurityLimits);
 
         var data = NumbersParser.Parse(archive);
-        var doc = Build(data);
+        var doc = Build(data, SecurityBudget.FromConfig(config));
         doc.MimeType = mimeType;
         foreach (var warning in data.Warnings) doc.ProcessingWarnings.Add(warning);
         return doc;
@@ -257,7 +251,7 @@ public sealed class NumbersExtractor : IExtractor
     /// heading above the tables it holds, matching the xlsx/ods convention of headinging a
     /// sheet independently of its content rather than folding it into a table title.
     /// </summary>
-    private static InternalDocument Build(NumbersData data)
+    private static InternalDocument Build(NumbersData data, SecurityBudget budget)
     {
         var builder = new InternalDocumentBuilder("numbers");
         if (data.Metadata.Title is not null || data.Metadata.Authors is not null)
@@ -282,8 +276,10 @@ public sealed class NumbersExtractor : IExtractor
             }
 
             builder.PushHeading(table.SheetName is not null ? (byte)2 : (byte)1, table.Name, null, null);
-            builder.PushTableFromCells(table.Cells, null, null);
+            var cells = budget.Cells.Fit(table.Cells, $"table \"{table.Name}\"");
+            if (cells.Count > 0) builder.PushTableFromCells(cells, null, null);
         }
+        budget.Cells.Report(builder.Warnings, "numbers");
 
         return builder.Build();
     }
@@ -303,20 +299,20 @@ internal static class IWorkPaths
     /// Decompress one member, or record a warning naming it. A member that cannot be read is
     /// skipped rather than failing the document, but it never vanishes silently.
     /// </summary>
-    public static byte[]? ReadMember(ZipArchive archive, string path, List<ProcessingWarning> warnings)
+    public static byte[]? ReadMember(ZipPackage archive, string path, List<ProcessingWarning> warnings)
     {
         try
         {
             return IwaContainer.ReadIwaFile(archive, path);
         }
-        catch (Exception error) when (error is IwaFormatException or InvalidDataException)
+        catch (Exception error) when (error is IwaFormatException or InvalidDataException or SecurityException)
         {
             IwaContainer.PushMemberParseWarning(warnings, path, error);
             return null;
         }
     }
 
-    public static List<string> ReadTexts(ZipArchive archive, List<string> paths, List<ProcessingWarning> warnings)
+    public static List<string> ReadTexts(ZipPackage archive, List<string> paths, List<ProcessingWarning> warnings)
     {
         var texts = new List<string>();
         foreach (var path in paths)

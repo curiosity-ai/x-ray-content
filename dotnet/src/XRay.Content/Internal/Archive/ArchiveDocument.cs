@@ -16,8 +16,6 @@ internal static class ArchiveDocument
 
     [ThreadStatic] private static int _depth;
 
-    [ThreadStatic] private static ArchiveBudget? _budget;
-
     /// <summary>
     /// Reads an archive and builds its document under the extraction's one budget: the enclosing archive's,
     /// or a new one when this is the outermost.
@@ -30,16 +28,8 @@ internal static class ArchiveDocument
     public static InternalDocument WithBudget(
         ReadOnlySpan<byte> content, ExtractionConfig config, Func<byte[], ArchiveBudget, InternalDocument> extract)
     {
-        var outer = _budget;
-        _budget ??= new ArchiveBudget(config.SecurityLimits ?? new SecurityLimits());
-        try
-        {
-            return extract(content.ToArray(), _budget);
-        }
-        finally
-        {
-            _budget = outer;
-        }
+        using var scope = ArchiveBudget.Enter(config.SecurityLimits);
+        return extract(content.ToArray(), scope.Budget);
     }
 
     private readonly record struct FileDetail(string Path, ulong Size, bool IsDir);
@@ -50,6 +40,7 @@ internal static class ArchiveDocument
         var info = read.Info;
         string format = info.Format;
         var warnings = new List<ProcessingWarning>();
+        // First, because walking the entries is what reads them and fills TextContents.
         var children = ExtractChildren(read, config, budget, warnings);
 
         var archiveMeta = new ArchiveMetadata
@@ -95,43 +86,45 @@ internal static class ArchiveDocument
         return doc;
     }
 
-    /// <summary>Every member extracted through the public pipeline, bounded by the nesting depth and the budget.</summary>
+    /// <summary>
+    /// Every member extracted through the public pipeline, bounded by the nesting depth and the budget. What
+    /// was left out is named in <paramref name="warnings"/>.
+    /// </summary>
     internal static List<ArchiveEntry> ExtractChildren(
         ArchiveReadResult read, ExtractionConfig config, ArchiveBudget budget, List<ProcessingWarning> warnings)
     {
         var children = new List<ArchiveEntry>();
+        var filtered = new List<string>();
         void Warn(string message) => warnings.Add(new ProcessingWarning { Source = "archive", Message = message });
+
+        // Walking the entries is what reads them, so it happens at any depth. Past the last
+        // level TryExtractChild extracts none of them and has the warning say so.
+        int entryIndex = 0;
+        foreach (var (path, bytes) in read.FileBytes)
+        {
+            Cancel.Every(entryIndex++, 0x07);
+            string? mime = IsBookkeeping(path) ? null : DetectChildMime(path, bytes);
+            if (mime is null || mime == Mime.OctetStream) { filtered.Add(path); continue; }
+            if (!budget.HasRoomForText(path)) continue;
+
+            if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is { } entry)
+            {
+                children.Add(entry);
+                budget.ChargeText(entry.Result.Content.Length);
+            }
+        }
+        // Upstream filters the children only. A resource fork is binary whatever its name ends in, so it is
+        // no more text than it is a child; the listing has it.
+        read.TextContents.RemoveAll(text => IsBookkeeping(text.Key));
 
         if (read.Unreadable.Count > 0)
             Warn($"Skipped {read.Unreadable.Count} archive {Entries(read.Unreadable.Count)} that could not be read: "
                 + NameList(read.Unreadable));
-
-        if (_depth < MaxArchiveDepth && read.FileBytes.Count > 0)
+        if (filtered.Count > 0)
         {
-            int entryIndex = 0;
-            var filtered = new List<string>();
-            foreach (var (path, bytes) in read.FileBytes)
-            {
-                Cancel.Every(entryIndex++, 0x07);
-                string? mime = IsBookkeeping(path) ? null : DetectChildMime(path, bytes);
-                if (mime is null || mime == Mime.OctetStream) { filtered.Add(path); continue; }
-
-                if (TryExtractChild(path, bytes, mime, config, "archive_recursive_extraction", warnings) is not { } entry)
-                    continue;
-                if (budget.ChargeOutput(entry.Result.Content) is { } refused)
-                {
-                    Warn($"Skipped '{path}' and the remaining archive entries: extracted output across nested archives "
-                        + $"exceeds the max_content_size budget ({refused})");
-                    break;
-                }
-                children.Add(entry);
-            }
-            if (filtered.Count > 0)
-            {
-                filtered.Sort(StringComparer.Ordinal);
-                Warn($"Filtered {filtered.Count} bookkeeping/binary {Entries(filtered.Count)} (e.g. .DS_Store, __MACOSX, "
-                    + $"__pycache__, .pyc) from archive children: {NameList(filtered)}");
-            }
+            filtered.Sort(StringComparer.Ordinal);
+            Warn($"Filtered {filtered.Count} bookkeeping/binary {Entries(filtered.Count)} (e.g. .DS_Store, __MACOSX, "
+                + $"__pycache__, .pyc) from archive children: {NameList(filtered)}");
         }
         return children;
     }
@@ -143,8 +136,11 @@ internal static class ArchiveDocument
         ? string.Join(", ", names)
         : $"{string.Join(", ", names.Take(10))}, and {names.Count - 10} more";
 
-    /// <summary>Whether a path is a file an operating system or a tool keeps for itself (<c>is_archive_metadata_path</c>).</summary>
-    private static bool IsBookkeeping(string path)
+    /// <summary>
+    /// Port of <c>is_archive_metadata_path</c>: macOS's <c>__MACOSX/</c> and <c>._name</c> resource forks and
+    /// <c>.DS_Store</c>, Windows's <c>Thumbs.db</c> and <c>desktop.ini</c>, and Python's compiled files.
+    /// </summary>
+    internal static bool IsBookkeeping(string path)
     {
         string[] parts = path.Split('/', '\\');
         string name = parts[^1];
@@ -165,7 +161,12 @@ internal static class ArchiveDocument
         string path, byte[] bytes, string mime, ExtractionConfig config, string warningSource,
         List<ProcessingWarning> warnings)
     {
-        if (_depth >= MaxArchiveDepth) return null;
+        if (_depth >= MaxArchiveDepth)
+        {
+            LimitWarnings.NoteItem("max_archive_depth", warningSource,
+                $"Files nested more than {MaxArchiveDepth} levels deep (max_archive_depth) are not extracted", path);
+            return null;
+        }
         Cancel.ThrowIfRequested();
         _depth++;
         try
@@ -178,6 +179,7 @@ internal static class ArchiveDocument
                 warnings.Add(new ProcessingWarning { Source = warningSource, Message = $"Failed to extract '{path}': {msg}" });
                 return null;
             }
+            LimitWarnings.NoteChild(warningSource, path, childDoc);
             return new ArchiveEntry { Path = path, MimeType = mime, Result = childDoc };
         }
         catch (Exception ex) when (Cancel.NotCancelling)

@@ -125,7 +125,7 @@ public sealed class ExcelCellFormattingTests
 
     /// <summary>
     /// The switch back to upstream's rendering, which is what a run against the Rust goldens
-    /// needs: same workbook, bare values.
+    /// needs: same workbook, bare values at the fifteen digits its <c>format_excel_float</c> keeps.
     /// </summary>
     [Fact]
     public void TheSwitchRestoresTheUpstreamRendering()
@@ -176,7 +176,7 @@ public sealed class ExcelCellFormattingTests
         Assert.Contains("3.2%", flat);
         Assert.DoesNotContain("0.0322803582227086", flat);
 
-        // And with the switch off, exactly what it produced before.
+        // And with the switch off, the stored number to the fifteen digits Excel keeps, as upstream.
         var bare = Assert.Single(BiffReader.ReadSheets(comp, numberFormats: false)).Cells!;
         var bareFlat = bare.SelectMany(row => row).ToList();
         Assert.Contains("31200", bareFlat);

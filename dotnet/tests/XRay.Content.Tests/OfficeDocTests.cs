@@ -111,7 +111,23 @@ public sealed class OfficeDocTests
 
         var result = OfficeTestFiles.Run(doc.Build(), Mime, OutputFormat.Plain, new SecurityLimits { MaxTableCells = 3 });
 
-        Assert.NotEmpty(result.Errors);
+        // What fits is kept, and a warning says the rest is missing.
+        Assert.Equal(["A B", "C"], Assert.Single(result.Results).Tables.SelectMany(t => t.Cells).Select(row => string.Join(' ', row)));
+        Assert.Contains(result.Results[0].ProcessingWarnings, w => w.Message.Contains("max_table_cells", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TextPastTheLimitIsCutWithAWarning()
+    {
+        var doc = new DocBuilder { Body = "Hello there\rand more\r" };
+
+        var result = Assert.Single(OfficeTestFiles.Run(doc.Build(), Mime, OutputFormat.Plain, new SecurityLimits { MaxContentSize = 5_000 }).Results);
+        var longer = new DocBuilder { Body = string.Concat(Enumerable.Repeat("Hello there\r", 1000)) };
+        var cut = Assert.Single(OfficeTestFiles.Run(longer.Build(), Mime, OutputFormat.Plain, new SecurityLimits { MaxContentSize = 5_000 }).Results);
+
+        Assert.Empty(result.ProcessingWarnings);
+        Assert.StartsWith("Hello there", cut.Content);
+        Assert.Contains(cut.ProcessingWarnings, w => w.Message.Contains("max_content_size", StringComparison.Ordinal));
     }
 
     [Fact]

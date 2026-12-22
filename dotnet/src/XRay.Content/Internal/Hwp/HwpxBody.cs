@@ -1,5 +1,5 @@
 using System.Globalization;
-using System.IO.Compression;
+using XRay.Content.Internal.Archive;
 using System.Text;
 using System.Xml.Linq;
 using XRay.Content.Core;
@@ -15,7 +15,7 @@ namespace XRay.Content.Internal.Hwp;
 /// <c>unhwp</c> crate (<c>hwpx/section.rs</c>).
 /// </summary>
 internal sealed class HwpxBody(
-    ZipArchive archive, InternalDocumentBuilder builder, HwpxStyles styles, SecurityLimits limits, long maxMember)
+    ZipPackage archive, InternalDocumentBuilder builder, HwpxStyles styles, SecurityLimits limits)
 {
     private const string WarningSource = "hwpx";
     private const string PictureFolder = "BinData/";
@@ -23,12 +23,12 @@ internal sealed class HwpxBody(
     /// <summary>The grid positions one table is laid out on.</summary>
     private const long MaxGridCells = 100_000;
 
-    private readonly Dictionary<string, List<ZipArchiveEntry>> _pictures = archive.Entries
+    private readonly Dictionary<string, List<ZipPackage.ZipPart>> _pictures = archive.Entries
         .Where(e => e.FullName.StartsWith(PictureFolder, StringComparison.Ordinal) && e.Name.Length > 0)
         .GroupBy(e => Path.GetFileNameWithoutExtension(e.Name), StringComparer.Ordinal)
         .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
-    private readonly Dictionary<ZipArchiveEntry, byte[]?> _pictureData = new();
+    private readonly Dictionary<ZipPackage.ZipPart, byte[]?> _pictureData = new();
     private readonly List<(ContentLayer Layer, List<string> Paragraphs)> _furniture = new();
     private readonly TablePadding _padding = new();
     private uint _notes;
@@ -291,8 +291,9 @@ internal sealed class HwpxBody(
         var entry = found[0];
         if (!_pictureData.TryGetValue(entry, out byte[]? data))
         {
-            try { data = ZipBombValidator.ReadBounded(entry, maxMember); }
-            catch (Exception e) when (e is InvalidDataException or SecurityException && Cancel.NotCancelling)
+            try { data = entry.ReadAll(); }
+            catch (SecurityException) { /* over a limit, which a warning says */ }
+            catch (InvalidDataException e)
             {
                 Warn($"Image '{entry.FullName}' could not be read: {e.Message}");
             }

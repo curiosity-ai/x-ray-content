@@ -236,7 +236,7 @@ internal static class RtfParser
     /// The binary payload of each <c>\binN</c>, written as hexadecimal digits. A payload is arbitrary bytes, which the
     /// decoding of the document as text would change, and which may hold braces and backslashes.
     /// </summary>
-    public static byte[]? ExpandBinaryPayloads(ReadOnlySpan<byte> content, SecurityBudget budget)
+    public static byte[]? ExpandBinaryPayloads(ReadOnlySpan<byte> content)
     {
         MemoryStream? output = null;
         int copied = 0, index = 0;
@@ -261,7 +261,6 @@ internal static class RtfParser
                 continue;
             }
 
-            budget.AccountText((int)count);
             output ??= new MemoryStream(content.Length);
             output.Write(content[copied..index]);
             output.WriteByte((byte)' ');

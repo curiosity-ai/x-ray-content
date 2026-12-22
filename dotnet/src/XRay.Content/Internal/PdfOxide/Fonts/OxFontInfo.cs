@@ -810,13 +810,17 @@ internal sealed partial class OxFontInfo
 
         // ---- PRIORITY 2 (simple fonts): built-in symbolic encodings -------------------
         // §9.6.6.1: for symbolic fonts the /Encoding entry is ignored and codes map through
-        // the font's own built-in encoding — Symbol (Annex D.4), ZapfDingbats (D.5).
+        // the font's own built-in encoding — Symbol (Annex D.4), ZapfDingbats (D.5). A code that
+        // /Differences names is the exception: §9.6.6.2 lets a Type 1 font of any kind have those.
         if (IsSymbolic())
         {
             string fontNameLower = BaseFont.ToLowerInvariant();
-            if (fontNameLower.Contains("symbol", StringComparison.Ordinal))
+            if (Ooxml.SymbolFonts.IsSymbolFont(BaseFont))
             {
-                char? c = OxFontTables.SymbolEncodingLookup((byte)charCode);
+                char? c = DiffGlyphNames.TryGetValue((byte)charCode, out string? named)
+                          && OxFontSeams.GlyphNames?.GlyphNameToUnicode(named) is not null
+                    ? null
+                    : OxFontTables.SymbolEncodingLookup((byte)charCode);
                 if (c is not null) return c.Value.ToString();
             }
             else if (fontNameLower.Contains("zapf", StringComparison.Ordinal)

@@ -10,28 +10,28 @@ namespace XRay.Content.Internal.Ooxml;
 /// </summary>
 internal static class DocxRuns
 {
-    /// <summary>The run's text without its <c>[^n]</c> note literals, whose references are elements of
-    /// their own.</summary>
-    public static string TextWithoutNoteMarkers(DocxRun run)
+    /// <summary>
+    /// A run's text in pieces, its <c>[^n]</c> note literals apart from what is around them.
+    /// </summary>
+    public static IEnumerable<(string Text, string? NoteLabel)> Pieces(DocxRun run)
     {
-        if (run.NoteMarkers is not { Count: > 0 } markers) return run.Text;
-        var kept = new StringBuilder(run.Text.Length);
         int from = 0;
-        foreach (var (start, end) in markers)
+        foreach (var (start, end) in run.NoteMarkers ?? [])
         {
-            kept.Append(run.Text, from, start - from);
+            if (start > from) yield return (run.Text[from..start], null);
+            yield return (run.Text[start..end], run.Text[(start + 2)..(end - 1)]);
             from = end;
         }
-        return kept.Append(run.Text, from, run.Text.Length - from).ToString();
+        if (from < run.Text.Length) yield return (run.Text[from..], null);
     }
 
-    public static string ToText(List<DocxRun> runs, bool delimitMath = false, bool withNoteMarkers = true)
+    public static string ToText(List<DocxRun> runs, bool delimitMath = false)
     {
         var sb = new StringBuilder();
         string? previousMath = null;
         foreach (var run in runs)
         {
-            string piece = run.MathLatex ?? (withNoteMarkers ? run.Text : TextWithoutNoteMarkers(run));
+            string piece = run.MathLatex ?? run.Text;
             if (piece.Length == 0) continue;
             if (previousMath is not null && MathSymbols.NeedsSpaceAfterLatex(previousMath, piece)) sb.Append(' ');
             string delimiter = run.MathLatex is null || !delimitMath ? "" : run.MathDisplay ? "$$" : "$";
@@ -48,7 +48,7 @@ internal static class DocxRuns
     /// The runs as inline Markdown: emphasis, links and equations as markup. Script, underline and
     /// strikethrough, which Markdown writes as tags the renderer would escape, are annotations.
     /// </summary>
-    public static (string Text, List<TextAnnotation> Annotations) ToMarkdown(List<DocxRun> runs, bool withNoteMarkers = true)
+    public static (string Text, List<TextAnnotation> Annotations) ToMarkdown(List<DocxRun> runs)
     {
         var sb = new AnnotatedText();
         for (int i = 0; i < runs.Count;)
@@ -71,17 +71,20 @@ internal static class DocxRuns
 
             string emphasis = (first.Bold ? "**" : "") + (first.Italic ? "*" : "");
             var group = runs.GetRange(i, end - i)
-                .Select(run => (Run: run, Text: withNoteMarkers ? run.Text : TextWithoutNoteMarkers(run)))
-                .Where(part => part.Text.Length > 0).ToList();
+                .Where(run => run.Text.Length > 0).ToList();
             i = end;
             if (group.Count == 0) continue;
 
             if (first.HyperlinkUrl is not null) sb.Append("[");
             sb.Append(emphasis);
-            foreach (var (run, text) in group)
+            foreach (var run in group)
             {
                 uint start = sb.Length;
-                sb.Append(text);
+                foreach (var (text, noteLabel) in Pieces(run))
+                {
+                    if (noteLabel is null) sb.Append(text);
+                    else sb.Annotated(text, AnnotationKind.NoteReference(noteLabel));
+                }
                 if (run.Subscript) sb.Annotate(start, AnnotationKind.Tag.Subscript);
                 if (run.Superscript) sb.Annotate(start, AnnotationKind.Tag.Superscript);
                 if (run.Underline) sb.Annotate(start, AnnotationKind.Tag.Underline);
@@ -95,7 +98,7 @@ internal static class DocxRuns
 
     /// <summary>Several paragraphs as one text, their annotations moved along.</summary>
     public static (string Text, List<TextAnnotation> Annotations) JoinMarkdown(
-        IEnumerable<DocxParagraph> paragraphs, string separator, bool withNoteMarkers = true)
+        IEnumerable<DocxParagraph> paragraphs, string separator)
     {
         var sb = new AnnotatedText();
         bool first = true;
@@ -103,7 +106,7 @@ internal static class DocxRuns
         {
             if (!first) sb.Append(separator);
             first = false;
-            var (text, annotations) = ToMarkdown(paragraph.Runs, withNoteMarkers);
+            var (text, annotations) = ToMarkdown(paragraph.Runs);
             sb.AppendAnnotated(text, annotations);
         }
         return (sb.ToString(), sb.Annotations);
@@ -186,7 +189,7 @@ internal static class DocxTables
 
     private static (string, List<TextAnnotation>) CellMarkdown(DocxCell cell)
     {
-        var (text, annotations) = DocxRuns.JoinMarkdown(TextParagraphs(cell), "\n", withNoteMarkers: false);
+        var (text, annotations) = DocxRuns.JoinMarkdown(TextParagraphs(cell), "\n");
         return AnnotatedText.Trim(text, annotations);
     }
 

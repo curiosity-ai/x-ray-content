@@ -220,6 +220,7 @@ public sealed class StyledHtmlRenderer
                                + $"{RenderInline(elem, p)}</aside>");
                     break;
                 case ElementKindTag.FootnoteRef:
+                    if (RenderCommon.HasInlineMarker(elem)) break;
                     buf.Append($"<sup class=\"{p}footnote-ref\"><a href=\"#fn-{Esc(elem.Anchor ?? "")}\">"
                                + $"{Esc(elem.Text)}</a></sup>");
                     break;
@@ -265,6 +266,9 @@ public sealed class StyledHtmlRenderer
                     break;
                 }
 
+                case ElementKindTag.RawBlock when SpeakerNotes.Is(elem):
+                    buf.Append(SpeakerNotes.Html(elem.Text, p));
+                    break;
                 case ElementKindTag.RawBlock:
                 {
                     // Only a block that says it is HTML goes through verbatim. Most producers of
@@ -342,6 +346,8 @@ public sealed class StyledHtmlRenderer
         AnnotationKind.Tag.Strikethrough => $"<del>{span}</del>",
         AnnotationKind.Tag.Link when LinkUrl.IsSafeLink(kind.Url ?? "") =>
             $"<a class=\"{p}link\" href=\"{Esc(kind.Url ?? "")}\">{span}</a>",
+        _ when kind.NoteLabelIn(span) is { } label =>
+            $"<sup class=\"{p}footnote-ref\"><a href=\"#fn-fn{Esc(label)}\">{Esc(label)}</a></sup>",
         _ => span,
     };
 

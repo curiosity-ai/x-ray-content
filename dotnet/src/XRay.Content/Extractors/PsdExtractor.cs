@@ -218,7 +218,14 @@ public sealed class PsdExtractor : IExtractor
         var file = document.LinkedFiles.FirstOrDefault(f => f.Id == fileId);
         if (file is null) return;
         if (file.FileName.Length > 0) facts.LinkedFiles.Add(file.FileName);
-        if (!file.IsPhotoshopDocument || embeddedDepth >= MaxEmbeddedDepth) return;
+        if (!file.IsPhotoshopDocument) return;
+        if (embeddedDepth >= MaxEmbeddedDepth)
+        {
+            LimitWarnings.NoteItem("max_embedded_depth", "psd",
+                $"Smart objects nested more than {MaxEmbeddedDepth} levels deep were not read",
+                file.FileName.Length > 0 ? file.FileName : fileId);
+            return;
+        }
 
         PsdDocument embedded;
         try

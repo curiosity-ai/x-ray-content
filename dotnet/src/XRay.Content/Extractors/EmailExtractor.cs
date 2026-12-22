@@ -107,12 +107,17 @@ public sealed class EmailExtractor : IExtractor
             if (result.Metadata.TryGetValue(key, out var v)) headerEntries.Add((label, v));
         }
 
+        void AddAddresses(string label, string key)
+        {
+            if (result.AddressLines.TryGetValue(key, out var v)) headerEntries.Add((label, v));
+        }
+
         if (result.Subject is { } subject) headerEntries.Add(("Subject", subject));
         if (FormatSender(result) is { } from) headerEntries.Add(("From", from));
-        if (result.ToEmails.Count > 0) headerEntries.Add(("To", string.Join(", ", result.ToEmails)));
-        if (result.CcEmails.Count > 0) headerEntries.Add(("CC", string.Join(", ", result.CcEmails)));
-        if (result.BccEmails.Count > 0) headerEntries.Add(("BCC", string.Join(", ", result.BccEmails)));
-        AddMeta("Reply-To", "reply_to");
+        AddAddresses("To", "to");
+        AddAddresses("CC", "cc");
+        AddAddresses("BCC", "bcc");
+        AddAddresses("Reply-To", "reply_to");
         if (result.Date is { } date) headerEntries.Add(("Date", date));
         if (result.MessageId is { } messageId) headerEntries.Add(("Message-ID", messageId));
         AddMeta("In-Reply-To", "in_reply_to");

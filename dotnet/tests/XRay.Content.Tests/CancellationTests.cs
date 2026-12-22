@@ -9,12 +9,20 @@ using Xunit;
 
 namespace XRay.Content.Tests;
 
+/// <summary>Runs on its own: the tests measure time, and another test's load would count towards it.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class CancellationCollection
+{
+    public const string Name = "Cancellation timing";
+}
+
 /// <summary>
 /// The family's cancellation contract for <c>X-Ray.Content</c>: a token on the public entry
 /// points, polled at the loop boundaries that bound latency, surfacing as
 /// <see cref="OperationCanceledException"/> — never as an error item or a warning — and changing
 /// nothing when it is not cancelled.
 /// </summary>
+[Collection(CancellationCollection.Name)]
 public class CancellationTests
 {
     private const string DocxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -413,8 +421,10 @@ public class CancellationTests
 
         var result = new Extractor().Extract(ExtractInput.FromBytes(bytes, "application/gzip"), config);
 
-        var error = Assert.Single(result.Errors);
-        Assert.Equal("other", error.ErrorType == "validation" ? "other" : error.ErrorType);
-        Assert.Contains("exceeds", error.Message, StringComparison.Ordinal);
+        // What fits is kept, and the warning names the limit.
+        Assert.Empty(result.Errors);
+        var doc = Assert.Single(result.Results);
+        Assert.Equal(1024UL * 1024UL, Assert.IsType<ArchiveMetadata>(doc.Metadata.Format!.Payload).TotalSize);
+        Assert.Contains(doc.ProcessingWarnings, w => w.Message.Contains("max_archive_size", StringComparison.Ordinal));
     }
 }

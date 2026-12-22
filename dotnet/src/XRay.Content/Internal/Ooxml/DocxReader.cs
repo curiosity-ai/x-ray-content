@@ -16,8 +16,7 @@ public sealed class DocxRun
     public string? MathLatex;
     public bool MathDisplay;
 
-    /// <summary>Where <see cref="Text"/> holds a <c>[^n]</c> note literal. The page-boundary text
-    /// keeps the literal; an element replaces it with a reference of its own.</summary>
+    /// <summary>Where <see cref="Text"/> holds a <c>[^n]</c> note literal.</summary>
     internal List<(int Start, int End)>? NoteMarkers;
 }
 
@@ -85,7 +84,11 @@ public sealed class DocxDrawing
     /// with newlines and surfaced as a single paragraph, so a text box never contributes
     /// headings or list structure of its own.
     /// </summary>
-    public string? TextBoxContent;
+    public string? TextBoxContent => TextBoxes.Count == 0 ? null : string.Join("\n", TextBoxes);
+
+    /// <summary>The same, box by box: a group holds many, and each is a text of its own. The text of a chart
+    /// or a SmartArt diagram is one too.</summary>
+    internal List<string> TextBoxes = new();
 
     /// <summary>Whether <see cref="Description"/> is the author's text rather than the shape's name.</summary>
     internal bool HasDescription;
@@ -146,6 +149,33 @@ public sealed class DocxDocument
     internal List<Types.ProcessingWarning> Warnings = new();
 }
 
+/// <summary>What the body refers to in other parts: charts and SmartArt, and which note entries are no notes.</summary>
+internal sealed class DocxParts
+{
+    private readonly OoxmlPackage _pkg;
+    private Dictionary<string, OoxmlRelationship>? _targets;
+
+    public readonly HashSet<string> Separators = new(StringComparer.Ordinal);
+
+    public DocxParts(OoxmlPackage pkg, XElement? footnotes, XElement? endnotes)
+    {
+        _pkg = pkg;
+        foreach (var root in new[] { footnotes, endnotes })
+            foreach (var note in root?.Elements().Where(DocxReader.IsSeparator) ?? [])
+                Separators.Add(new DocxNoteRef(DocxReader.Attr(note, "id") ?? "", root == endnotes).Key);
+    }
+
+    /// <summary>The text of the chart or SmartArt diagram a drawing shows, which is a part of its own.</summary>
+    public string? DrawnText(XElement drawing)
+    {
+        if (OoxmlParts.DrawnPart(drawing) is not { } drawn) return null;
+        _targets ??= _pkg.Relationships("word/document.xml");
+        if (!_targets.TryGetValue(drawn.RelId, out var target) || target.External) return null;
+        if (_pkg.ReadXml(target.Target) is not { } xml) return null;
+        return drawn.IsChart ? OoxmlParts.ChartText(xml) : OoxmlParts.DiagramText(xml);
+    }
+}
+
 /// <summary>
 /// Pure-managed DOCX (WordprocessingML) parser. Ports <c>extraction/docx/parser.rs</c>,
 /// <c>styles/mod.rs</c>, <c>section.rs</c> and <c>table/mod.rs</c> for the pieces that drive content,
@@ -164,8 +194,11 @@ public static class DocxReader
         _styles = ReadStyles(pkg); // used by ResolveHeadingLevel
         doc.ImageRelationships = rels;
 
-        var body = new DocxBodyWalker(rels, budget, doc.Warnings, trackLinks: true);
-        if (pkg.ReadXml("word/document.xml")?.Root is { } root) body.Walk(root);
+        var footnotes = pkg.ReadXml("word/footnotes.xml")?.Root;
+        var endnotes = pkg.ReadXml("word/endnotes.xml")?.Root;
+        var parts = new DocxParts(pkg, footnotes, endnotes);
+        var body = new DocxBodyWalker(rels, budget, doc.Warnings, trackLinks: true, parts);
+        if (pkg.ReadMainXml("word/document.xml")?.Root is { } root) body.Walk(root);
         body.InsertInlineDrawingPageBreaks();
         doc.Elements = body.Elements;
         doc.Drawings = body.Drawings;
@@ -174,18 +207,20 @@ public static class DocxReader
         ReadHeadersAndFooters(pkg, relsXml, rels, body.Sections, doc, budget);
 
         // A note or comment referenced only from a deleted table row or cell went with it.
-        doc.Footnotes = ReadNotes(pkg, "word/footnotes.xml", "footnote", rels, doc.Warnings, budget);
+        doc.Footnotes = ReadNotes(footnotes, "footnote", rels, doc.Warnings, budget);
         doc.Footnotes.RemoveAll(note => body.IsDeletedNote(new DocxNoteRef(note.Id, false)));
-        doc.Endnotes = ReadNotes(pkg, "word/endnotes.xml", "endnote", rels, doc.Warnings, budget);
+        doc.Endnotes = ReadNotes(endnotes, "endnote", rels, doc.Warnings, budget);
         doc.Endnotes.RemoveAll(note => body.IsDeletedNote(new DocxNoteRef(note.Id, true)));
         // A comment has the same shape as a note (an id and a body) but lives in its own part and is
         // somebody's remark about the document rather than part of it.
-        doc.Comments = ReadNotes(pkg, "word/comments.xml", "comment", rels, doc.Warnings, budget);
+        doc.Comments = ReadNotes(pkg.ReadXml("word/comments.xml")?.Root, "comment", rels, doc.Warnings, budget);
         doc.Comments.RemoveAll(comment => body.IsDeletedComment(comment.Id));
         foreach (var id in body.CommentRefs.Except(doc.Comments.Select(comment => comment.Id)))
             Warn(doc.Warnings, $"Comment reference id {id} has no matching entry in comments.xml; the comment text was dropped");
 
         ApplyStyleNumbering(AllParagraphs(doc));
+        // The labels are of what was kept, also when a limit ended the reading.
+        if (budget.Stopped) budget = new Core.SecurityBudget(budget.Limits);
         var numbering = DocxNumbering.Read(pkg.ReadXml("word/numbering.xml")?.Root, budget);
         doc.NumberingOrdered = numbering.OrderedLevels();
         numbering.AssignLabels(doc, budget);
@@ -290,19 +325,16 @@ public static class DocxReader
     }
 
     private static List<DocxNote> ReadNotes(
-        OoxmlPackage pkg, string part, string kind, Dictionary<string, string> rels,
+        XElement? root, string kind, Dictionary<string, string> rels,
         List<Types.ProcessingWarning> warnings, Core.SecurityBudget budget)
     {
         var notes = new List<DocxNote>();
-        if (pkg.ReadXml(part)?.Root is not { } root) return notes;
+        if (root is null) return notes;
         foreach (var n in root.Elements().Where(e => e.Name.LocalName == kind))
         {
             Cancel.ThrowIfRequested();
             string id = Attr(n, "id") ?? "";
-            // The separators Word draws above notes are entries of the part too, and name themselves by
-            // `w:type`; ids -1 and 0 are theirs in files that omit it. Id 1 is the first real note. A
-            // comments part numbers its comments from 0 and reserves nothing.
-            if (kind != "comment" && (id is "-1" or "0" || Attr(n, "type") is not (null or "normal"))) continue;
+            if (kind != "comment" && IsSeparator(n)) continue;
 
             var walker = new DocxBodyWalker(rels, budget, warnings, trackLinks: false);
             walker.Walk(n);
@@ -312,6 +344,15 @@ public static class DocxReader
         }
         return notes;
     }
+
+    /// <summary>
+    /// Whether an entry of a notes part is one of the rules Word draws above notes. They name themselves by
+    /// <c>w:type</c>, or hold the rule itself in a file that omits it. The id says nothing: Word gives them -1
+    /// and 0, other programs give 0 and 1 to notes.
+    /// </summary>
+    internal static bool IsSeparator(XElement note) =>
+        Attr(note, "type") is not (null or "normal")
+        || note.Descendants().Any(e => e.Name.LocalName is "separator" or "continuationSeparator");
 
     internal static string? Attr(XElement el, string localName) =>
         el.Attributes().FirstOrDefault(a => a.Name.LocalName == localName)?.Value;

@@ -9,70 +9,83 @@ namespace XRay.Content.Internal.Archive;
 
 internal static class ZipReader
 {
-    /// <summary>Read metadata, text contents and raw bytes from a ZIP archive in one pass.</summary>
+    /// <summary>List a ZIP archive, and read its entries one at a time as the result is walked.</summary>
     /// <remarks>
-    /// The central directory is checked against the limits before a single entry is
-    /// decompressed, so a bomb is refused on its declared sizes rather than on the memory it has
-    /// already taken. Upstream reports that refusal as a validation failure rather than a security
-    /// one; the wrapping here is that distinction, not a swallowed error.
+    /// One at a time because the limit on them all together is 2 GiB. An entry over a limit is left out
+    /// with a warning (see <see cref="ArchiveBudget"/>); upstream refuses the archive on what its
+    /// directory declares.
     /// </remarks>
     public static ArchiveReadResult Read(byte[] bytes, ArchiveBudget budget)
     {
-        using var stream = new MemoryStream(bytes, writable: false);
-        ZipArchive archive;
-        try
+        var result = new ArchiveReadResult { Info = { Format = "ZIP" }, Text = new SecurityBudget(budget.Limits) };
+        using (var archive = Open(bytes))
         {
-            archive = ZipBombValidator.OpenValidated(stream, new SecurityLimits
+            bool listing = true;
+            int index = 0;
+            foreach (var entry in archive.Entries)
             {
-                MaxArchiveSize = budget.Remaining,
-                MaxFilesInArchive = budget.Limits.MaxFilesInArchive,
-                MaxCompressionRatio = budget.Limits.MaxCompressionRatio,
-            });
+                Cancel.Every(index++, 0xFF);
+                bool isDir = IsDirectory(entry);
+                ulong size = isDir ? 0 : (ulong)entry.Length;
+                result.Info.TotalSize += size;
+                listing = listing && budget.TryTakeFile(archive.Entries.Count);
+                if (listing) result.Info.FileList.Add(new ArchiveFileEntry(entry.FullName, size, isDir));
+            }
+            result.Info.FileCount = archive.Entries.Count;
         }
-        catch (XRay.Content.Core.SecurityException e)
-        {
-            throw new ValidationException(e.Message);
-        }
-        using var _archive = archive;
+        result.FileBytes = ReadEntries(bytes, result, budget);
+        return result;
+    }
 
-        var result = new ArchiveReadResult { Info = { Format = "ZIP" } };
-        ulong totalSize = 0;
-
-        foreach (var entry in archive.Entries)
+    private static IEnumerable<KeyValuePair<string, byte[]>> ReadEntries(
+        byte[] bytes, ArchiveReadResult result, ArchiveBudget budget)
+    {
+        using var archive = Open(bytes);
+        foreach (var entry in archive.Entries.Take(result.Info.FileList.Count))
         {
             Cancel.ThrowIfRequested();
+            if (IsDirectory(entry)) continue;
             string path = entry.FullName;
-            bool isDir = path.EndsWith("/", StringComparison.Ordinal);
-            ulong size = isDir ? 0 : (ulong)entry.Length;
-            if (!isDir) totalSize += size;
+            if (budget.IsSuspicious(path, entry.CompressedLength, entry.Length)) continue;
+            if (entry.Length > budget.BytesLeft)
+            {
+                budget.NoteTooLarge(path);
+                continue;
+            }
 
-            result.Info.FileList.Add(new ArchiveFileEntry(path, size, isDir));
-
-            if (isDir) continue;
-
-            // An encrypted or damaged member is named in a warning; the others are read.
             byte[] raw;
+            bool whole;
+            // An encrypted or damaged entry is named in a warning; the others are read.
             try
             {
-                using var member = entry.Open();
-                raw = budget.Read(member, path);
+                using var stream = entry.Open();
+                whole = ArchiveBudget.ReadBounded(stream, budget.BytesLeft,
+                    ArchiveBudget.SizeHint(entry.Length, entry.CompressedLength), out raw);
             }
             catch (Exception e) when (e is InvalidDataException or NotSupportedException or IOException && Cancel.NotCancelling)
             {
                 result.Unreadable.Add(path);
                 continue;
             }
-            result.AddMember(path, raw, budget);
+            budget.Charge(raw.Length);
+            if (!whole)
+            {
+                budget.NoteTooLarge(path);
+                continue;
+            }
+            result.AddText(path, raw);
+            yield return new(path, raw);
         }
-
-        result.Info.FileCount = archive.Entries.Count;
-        result.Info.TotalSize = totalSize;
-        return result;
     }
+
+    private static ZipArchive Open(byte[] bytes) =>
+        new(new MemoryStream(bytes, writable: false), ZipArchiveMode.Read);
+
+    private static bool IsDirectory(ZipArchiveEntry entry) => entry.FullName.EndsWith('/');
 
     /// <summary>Decode as UTF-8, returning null when the bytes are not valid UTF-8
     /// (mirrors Rust `read_to_string`/`String::from_utf8` which reject invalid UTF-8).</summary>
-    internal static string? TryDecodeUtf8(byte[] data)
+    internal static string? TryDecodeUtf8(ReadOnlySpan<byte> data)
     {
         try
         {

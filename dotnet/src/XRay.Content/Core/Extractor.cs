@@ -88,6 +88,7 @@ public sealed class Extractor
             }
             else
             {
+                using var limits = LimitWarnings.Begin();
                 InternalDocument internalDoc;
                 try { internalDoc = extractor.Extract(bytes, mimeType, config); }
                 catch (Exception e) when (Cancel.NotCancelling && ParseFallback.Reason(e, mimeType, config) is { } reason)
@@ -112,6 +113,7 @@ public sealed class Extractor
                 // Runs after the content is rendered, because the payloads are appended to that
                 // rendered text and not just recorded per image.
                 QrPostProcessor.Process(extracted, config);
+                limits.MoveTo(extracted);
                 result.Results.Add(extracted);
             }
         }

@@ -132,14 +132,17 @@ public class MarkupHtmlTests
         Assert.Empty(Extract("<div><p>text</p></div>", OutputFormat.Markdown).ProcessingWarnings);
 
     [Fact]
-    public void APageOverTheElementLimitIsRefused()
+    public void APageOverTheElementLimitIsReadUpToIt()
     {
         var limits = new SecurityLimits { MaxHtmlElements = 4 };
         Assert.Contains("two", Extract("<p>one</p><p>two</p>", OutputFormat.Plain, limits).Content);
-        var result = new Extractor().Extract(
-            ExtractInput.FromBytes("<p>one</p><p>two</p><br>"u8.ToArray(), "text/html"),
-            new ExtractionConfig { SecurityLimits = limits });
-        Assert.Contains("too many elements: 5 (max: 4)", Assert.Single(result.Errors).Message);
+        foreach (var format in new[] { OutputFormat.Plain, OutputFormat.Markdown })
+        {
+            var doc = Extract("<p>one</p><p>two</p><br>three", format, limits);
+            Assert.Contains("two", doc.Content);
+            Assert.DoesNotContain("three", doc.Content);
+            Assert.Contains("max_html_elements", Assert.Single(doc.ProcessingWarnings).Message);
+        }
     }
 
     [Fact]

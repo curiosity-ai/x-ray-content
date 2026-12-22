@@ -7,23 +7,49 @@ namespace XRay.Content.Core;
 /// <c>extractors/security.rs</c>.
 /// </summary>
 /// <remarks>
-/// Deliberately conservative: every value here is high enough that no legitimate document in
-/// the corpus comes near it, and low enough that a document engineered to exhaust memory or CPU
-/// is stopped before it does. The defaults are upstream's, value for value.
+/// <para>
+/// Every value here is high enough that no legitimate document in the corpus comes near it, and low
+/// enough that a document engineered to exhaust memory or CPU is stopped before it does. The defaults
+/// are upstream's, except <see cref="MaxTableCells"/>, <see cref="MaxArchiveSize"/> and
+/// <see cref="MaxFilesInArchive"/>, which are higher.
+/// </para>
+/// <para>
+/// The limits on amount (<see cref="MaxContentSize"/>, <see cref="MaxIterations"/>,
+/// <see cref="MaxTableCells"/> and the three archive limits) do not fail a document: extraction keeps
+/// what was read up to the limit and adds a <see cref="Types.ProcessingWarning"/> that names it.
+/// Upstream refuses the document instead. The limits on nesting, on one token
+/// (<see cref="MaxEntityLength"/>) and on pages (<see cref="MaxPages"/>) do refuse it.
+/// </para>
 /// </remarks>
 public sealed class SecurityLimits
 {
-    /// <summary>Maximum total uncompressed size of an archive (500 MiB).</summary>
+    /// <summary>
+    /// Maximum bytes unpacked from one archive (2 GiB), counting archives nested in it, or from one
+    /// file that is a ZIP inside: Office, OpenDocument, EPUB, HWPX, iWork.
+    /// </summary>
+    /// <remarks>
+    /// Counted on the bytes that come out of the decompressor, not on what the directory declares.
+    /// Archive entries past it are left out with a warning. An Office file loses the parts past it the
+    /// same way, except the part that holds its body: without that there is no document, so it is refused.
+    /// </remarks>
     [JsonPropertyName("max_archive_size")]
-    public long MaxArchiveSize { get; set; } = 500L * 1024 * 1024;
+    public long MaxArchiveSize { get; set; } = 2L * 1024 * 1024 * 1024;
 
-    /// <summary>Maximum compression ratio before an entry is called a bomb (100:1).</summary>
+    /// <summary>Maximum compression ratio of one archive entry (100:1).</summary>
+    /// <remarks>
+    /// An entry over it is skipped with a warning naming it; the others are extracted. It applies to
+    /// entries of 32 MiB and more. Parts of Office files compress far better than ordinary files, so
+    /// they are allowed five times this ratio, and any ratio up to 256 MiB.
+    /// </remarks>
     [JsonPropertyName("max_compression_ratio")]
     public long MaxCompressionRatio { get; set; } = 100;
 
-    /// <summary>Maximum number of entries in an archive.</summary>
+    /// <summary>
+    /// Maximum number of entries read from an archive (100,000), counting archives nested in it. The
+    /// rest are left out with a warning.
+    /// </summary>
     [JsonPropertyName("max_files_in_archive")]
-    public long MaxFilesInArchive { get; set; } = 10_000;
+    public long MaxFilesInArchive { get; set; } = 100_000;
 
     /// <summary>Maximum nesting depth for non-XML structures (protobuf, JSON).</summary>
     [JsonPropertyName("max_nesting_depth")]
@@ -38,11 +64,16 @@ public sealed class SecurityLimits
     [JsonPropertyName("max_entity_length")]
     public long MaxEntityLength { get; set; } = 1024 * 1024;
 
-    /// <summary>Maximum total text accumulated for one document (100 MiB).</summary>
+    /// <summary>
+    /// Maximum total text accumulated for one document (100 MiB, as UTF-8). Text past it is left out
+    /// with a warning.
+    /// </summary>
     [JsonPropertyName("max_content_size")]
     public long MaxContentSize { get; set; } = 100L * 1024 * 1024;
 
-    /// <summary>Maximum parser-loop turns for one document.</summary>
+    /// <summary>
+    /// Maximum parser-loop turns for one document (10,000,000). Reading stops there with a warning.
+    /// </summary>
     [JsonPropertyName("max_iterations")]
     public long MaxIterations { get; set; } = 10_000_000;
 
@@ -50,9 +81,19 @@ public sealed class SecurityLimits
     [JsonPropertyName("max_xml_depth")]
     public long MaxXmlDepth { get; set; } = 1024;
 
-    /// <summary>Maximum total table cells across one document.</summary>
+    /// <summary>
+    /// Maximum table cells kept from one document (1,000,000). Only cells that hold something
+    /// count.
+    /// </summary>
+    /// <remarks>
+    /// Extraction keeps the cells in reading order —
+    /// row by row, sheet by sheet, table by table — until the limit, stops there, and adds a
+    /// <see cref="Types.ProcessingWarning"/> naming the limit, how many cells were kept and what was
+    /// cut short or left out. A document over it never fails. Upstream's default is 100,000, which
+    /// ordinary workbooks pass.
+    /// </remarks>
     [JsonPropertyName("max_table_cells")]
-    public long MaxTableCells { get; set; } = 100_000;
+    public long MaxTableCells { get; set; } = 1_000_000;
 
     /// <summary>
     /// Maximum number of pages in a single document. <c>null</c> means unlimited.
@@ -117,6 +158,10 @@ public sealed class SecurityException : Exception
     internal static SecurityException ArchiveTooLarge(ulong size, long max) =>
         new(SecurityViolation.ArchiveTooLarge, $"Archive too large: {size} bytes (max: {max} bytes)");
 
+    internal static SecurityException PartTooLarge(string part, long max) =>
+        new(SecurityViolation.ArchiveTooLarge,
+            $"The part '{part}', which the document cannot be read without, unpacks to more than {max} bytes");
+
     internal static SecurityException TooManyFiles(long count, long max) =>
         new(SecurityViolation.TooManyFiles, $"Archive has too many files: {count} (max: {max})");
 
@@ -159,6 +204,10 @@ public sealed class SecurityException : Exception
 /// limit <see cref="SecurityLimits"/> advertises.
 /// </summary>
 /// <remarks>
+/// <see cref="Step"/>, <see cref="AccountText"/> and <see cref="AddCells"/> throw past their limit.
+/// This library's own extractors keep what they have instead and use the counters beside them:
+/// <see cref="Continue"/>, <see cref="Fit"/> and <see cref="Cells"/>.
+///
 /// Every counter accumulates with saturating arithmetic. The numbers being added come from
 /// attacker-controlled headers and can each sit near the top of the range, so an unchecked add
 /// would wrap a running total back down to something small and let the document through.
@@ -178,6 +227,7 @@ public sealed class SecurityBudget
 
     public SecurityBudget(SecurityLimits limits)
     {
+        Limits = limits;
         // Both knobs bound the same parse, so the budget honours the tighter of the two. Taking
         // the looser one would silently discard a caller's attempt to clamp nesting via either.
         _maxDepth = Math.Min(limits.MaxXmlDepth, limits.MaxNestingDepth);
@@ -185,7 +235,17 @@ public sealed class SecurityBudget
         _maxEntityLength = limits.MaxEntityLength;
         _maxContentSize = limits.MaxContentSize;
         _maxTableCells = limits.MaxTableCells;
+        Cells = new Internal.Tables.CellAllowance(limits.MaxTableCells);
     }
+
+    /// <summary>
+    /// The table cells this document may still keep. Extractors charge cells here, where reaching
+    /// the limit truncates; <see cref="AddCells"/> is the counter that refuses.
+    /// </summary>
+    internal Internal.Tables.CellAllowance Cells { get; }
+
+    /// <summary>The limits this budget was made with.</summary>
+    internal SecurityLimits Limits { get; }
 
     /// <summary>The budget a config asks for, or the defaults when it names none.</summary>
     public static SecurityBudget FromConfig(ExtractionConfig config) =>
@@ -212,6 +272,7 @@ public sealed class SecurityBudget
             MaxXmlDepth = limits.MaxNestingDepth,
             MaxTableCells = limits.MaxTableCells,
             MaxPages = limits.MaxPages,
+            MaxHtmlElements = limits.MaxHtmlElements,
         };
         return new SecurityBudget(l);
     }
@@ -264,7 +325,11 @@ public sealed class SecurityBudget
     /// applies to the value, attribute names being short by construction.</summary>
     public void CheckAttr(string name, string value) => CheckEntity(value);
 
-    /// <summary>Account for <paramref name="count"/> more table cells.</summary>
+    /// <summary>
+    /// Account for <paramref name="count"/> more table cells, refusing past
+    /// <see cref="SecurityLimits.MaxTableCells"/>. This library's own extractors truncate at that
+    /// limit instead and do not call it.
+    /// </summary>
     public void AddCells(long count)
     {
         _cells = SaturatingAdd(_cells, count);
@@ -273,12 +338,139 @@ public sealed class SecurityBudget
     }
 
     /// <summary>
+    /// Whether the text or step limit has been reached. Everything after that point is left out, so
+    /// that what is kept is the start of the document and not a selection from it.
+    /// </summary>
+    internal bool Stopped { get; private set; }
+
+    /// <summary>Whether it was the text limit that did it.</summary>
+    internal bool RanOutOfText { get; private set; }
+
+    /// <summary>
+    /// One parser-loop turn, false when the parser has to stop: the step limit is reached, which is
+    /// recorded as a warning, or <see cref="Fit"/> already ran out of text.
+    /// </summary>
+    internal bool Continue()
+    {
+        if (Stopped) return false;
+        if (TryStep()) return true;
+        StopSteps();
+        return false;
+    }
+
+    /// <summary>
+    /// Charge <paramref name="text"/> and return as much of it as the text limit still allows: all of
+    /// it, its start, or nothing. Cutting is recorded as a warning.
+    /// </summary>
+    internal string Fit(string text)
+    {
+        if (Stopped) return "";
+        long length = System.Text.Encoding.UTF8.GetByteCount(text);
+        long left = _maxContentSize - _contentSize;
+        if (length <= left)
+        {
+            _contentSize += length;
+            return text;
+        }
+        StopText();
+        return Utf8Prefix(text, left);
+    }
+
+    /// <summary>
+    /// <see cref="Fit"/> for a loop: false when nothing of the text may be added and the loop is over.
+    /// </summary>
+    internal bool TryFit(string text, out string kept)
+    {
+        kept = Fit(text);
+        return kept.Length > 0 || !Stopped;
+    }
+
+    /// <summary>
+    /// The part of an input that is itself text which the text limit allows, for the formats whose
+    /// output cannot be longer than their input.
+    /// </summary>
+    internal ReadOnlySpan<byte> FitInput(ReadOnlySpan<byte> content)
+    {
+        long left = Math.Max(0, _maxContentSize - _contentSize);
+        if (content.Length <= left)
+        {
+            _contentSize += content.Length;
+            return content;
+        }
+        StopText();
+        int end = (int)left;
+        // Nor inside a UTF-16 unit, for a file whose byte order mark says it is that.
+        if (content[0] is 0xFF or 0xFE) return content[..(end & ~1)];
+        // Not between the bytes of one character. No UTF-8 character has more than three of these.
+        for (int back = 0; back < 3 && end > 0 && (content[end] & 0xC0) == 0x80; back++) end--;
+        return content[..end];
+    }
+
+    /// <summary>
+    /// Run a walk that charges this budget with the counters that throw. When one of them reaches its
+    /// limit, what the walk has built stands and a warning is recorded. False when that happened.
+    /// Nesting and an overlong token are no limits of amount and still throw.
+    /// </summary>
+    internal bool Keep(Action walk)
+    {
+        try
+        {
+            walk();
+            return !Stopped;
+        }
+        catch (SecurityException e) when (e.Violation is SecurityViolation.TooManyIterations
+            or SecurityViolation.ContentTooLarge or SecurityViolation.TooManyCells)
+        {
+            if (e.Violation == SecurityViolation.TooManyIterations) StopSteps();
+            else if (e.Violation == SecurityViolation.ContentTooLarge) StopText();
+            else
+            {
+                Stopped = true;
+                LimitWarnings.Note("max_table_cells", "security_limits",
+                    $"Extraction stopped at the limit of {LimitWarnings.Number(_maxTableCells)} table cells "
+                    + "(max_table_cells); what was read up to there was kept. Raise the limit to extract the rest.");
+            }
+            return false;
+        }
+    }
+
+    private void StopSteps()
+    {
+        Stopped = true;
+        LimitWarnings.Note("max_iterations", "security_limits",
+            $"Extraction stopped at the limit of {LimitWarnings.Number(_maxIterations)} processing steps "
+            + "(max_iterations); what was read up to there was kept. Raise the limit to extract the rest.");
+    }
+
+    private void StopText()
+    {
+        Stopped = RanOutOfText = true;
+        LimitWarnings.Note("max_content_size", "security_limits",
+            $"Extraction stopped at the limit of {LimitWarnings.Number(_maxContentSize)} bytes of text "
+            + "(max_content_size); the text up to there was kept. Raise the limit to extract the rest.");
+    }
+
+    /// <summary>The longest start of <paramref name="text"/> that is no more than so many bytes of UTF-8.</summary>
+    internal static string Utf8Prefix(string text, long maxBytes)
+    {
+        long bytes = 0;
+        int end = 0;
+        while (end < text.Length)
+        {
+            // An unpaired surrogate decodes as U+FFFD, three bytes, which is what it encodes to.
+            System.Text.Rune.DecodeFromUtf16(text.AsSpan(end), out var rune, out int consumed);
+            bytes += rune.Utf8SequenceLength;
+            if (bytes > maxBytes) break;
+            end += consumed;
+        }
+        return text[..end];
+    }
+
+    /// <summary>
     /// <see cref="Step"/> that reports rather than throws.
     /// </summary>
     /// <remarks>
-    /// Some formats stop at the limit instead of failing on it — an EPUB that runs out of budget
-    /// mid-spine keeps the chapters it already read rather than returning nothing. That is
-    /// upstream's choice per call site, not a global one, so both shapes exist here.
+    /// It leaves saying so to the caller; <see cref="Continue"/> records the warning as well.
     /// </remarks>
     public bool TryStep()
     {
@@ -346,6 +538,11 @@ public static class DocumentLimits
 /// <summary>
 /// Archive-level checks, applied to a zip central directory before anything is decompressed.
 /// </summary>
+/// <remarks>
+/// They refuse the whole archive on what its directory declares. This library's own extractors do not
+/// use them: they skip what is over a limit, counting the bytes that are really unpacked. See
+/// <see cref="Internal.Archive.ZipPackage"/> and <see cref="Internal.Archive.ArchiveBudget"/>.
+/// </remarks>
 public static class ZipBombValidator
 {
     /// <summary>
@@ -388,7 +585,7 @@ public static class ZipBombValidator
     /// EMF/WMF drawings Office embeds for charts, which reach several MiB at 100-300:1 (GH#3416).
     /// The total-size cap still bounds the aggregate.
     /// </remarks>
-    private const ulong RatioFloor = 32 * 1024 * 1024;
+    internal const long RatioFloor = 32 * 1024 * 1024;
 
     public static void Validate(System.IO.Compression.ZipArchive archive, SecurityLimits limits)
     {
@@ -417,7 +614,7 @@ public static class ZipBombValidator
             totalUncompressed = SaturatingAdd(totalUncompressed, uncompressed);
             totalCompressed = SaturatingAdd(totalCompressed, compressed);
 
-            if (uncompressed > 0 && (compressed == 0 || uncompressed >= RatioFloor))
+            if (uncompressed > 0 && (compressed == 0 || uncompressed >= (ulong)RatioFloor))
             {
                 // A zero compressed size against a non-zero uncompressed one is not something any
                 // compressor produces; calling the ratio infinite stops the entry slipping past
@@ -431,7 +628,7 @@ public static class ZipBombValidator
                 throw SecurityException.ArchiveTooLarge(totalUncompressed, limits.MaxArchiveSize);
         }
 
-        if (totalCompressed > 0 && totalUncompressed >= RatioFloor)
+        if (totalCompressed > 0 && totalUncompressed >= (ulong)RatioFloor)
         {
             double ratio = (double)totalUncompressed / totalCompressed;
             if (ratio > maxRatio)
@@ -544,7 +741,10 @@ public sealed class ValidationException : Exception
     public ValidationException(string message) : base(message) { }
 }
 
-/// <summary>Charging rules for tabular input, shared by the spreadsheet extractors.</summary>
+/// <summary>
+/// Charging rules for tabular input that refuse past <see cref="SecurityLimits.MaxTableCells"/>.
+/// The library's own spreadsheet extractors truncate at that limit instead and do not use it.
+/// </summary>
 public static class TableBudget
 {
     /// <summary>

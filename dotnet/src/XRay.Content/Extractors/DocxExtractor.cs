@@ -28,7 +28,8 @@ public sealed class DocxExtractor : IExtractor
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
         using var pkg = new OoxmlPackage(content, config.SecurityLimits);
-        var doc = DocxReader.Parse(pkg, SecurityBudget.FromConfig(config));
+        var budget = SecurityBudget.FromConfig(config);
+        var doc = DocxReader.Parse(pkg, budget);
         var internalDoc = BuildInternalDocument(doc);
         PopulateImages(doc, internalDoc);
         // Relationship targets are `word/`-relative ("media/image1.png"), which is the shape
@@ -38,6 +39,7 @@ public sealed class DocxExtractor : IExtractor
         internalDoc.MimeType = mimeType;
         internalDoc.Metadata = BuildMetadata(pkg);
         internalDoc.ProcessingWarnings.AddRange(doc.Warnings);
+        budget.Cells.Report(internalDoc.ProcessingWarnings, "docx");
         SetPages(doc, internalDoc);
         return internalDoc;
     }
@@ -272,9 +274,11 @@ public sealed class DocxExtractor : IExtractor
             }
         }
 
+        /// <summary>Emit note references. Their markers are in the text, where the author put them.</summary>
         private void AddNoteRefs(List<DocxNoteRef>? refs)
         {
-            foreach (var note in refs ?? new()) _builder.PushFootnoteRef(note.Id, note.Key, _page);
+            foreach (var note in refs ?? new())
+                _builder.SetAttribute(_builder.PushFootnoteRef(note.Id, note.Key, _page), RenderCommon.InlineMarkerAttribute, "true");
         }
 
         private void AddTable(DocxTable table)
@@ -287,7 +291,7 @@ public sealed class DocxExtractor : IExtractor
                 converted.PageNumber = _page;
                 // The cells hold Markdown (links, emphasis); plain output takes the same grid as text.
                 _builder.SetAttribute(index, InternalElement.PlainTextAttribute, RenderCommon.RenderTablePlain(
-                    DocxTables.Grid(table, p => DocxRuns.ToText(p.Runs, delimitMath: true, withNoteMarkers: false))));
+                    DocxTables.Grid(table, p => DocxRuns.ToText(p.Runs, delimitMath: true))));
             }
             AddNoteRefs(table.NoteRefs);
         }
@@ -299,7 +303,7 @@ public sealed class DocxExtractor : IExtractor
             // inner paragraphs are layout and must not become headings or list items.
             string? description = drawing.ImageRid is null && drawing.HasDescription
                 && drawing.Description!.Any(char.IsLetterOrDigit) ? drawing.Description : null;
-            foreach (var text in new[] { description, drawing.TextBoxContent })
+            foreach (var text in drawing.TextBoxes.Prepend(description))
             {
                 if (string.IsNullOrWhiteSpace(text)) continue;
                 CloseLists();
@@ -507,6 +511,7 @@ public sealed class DocxExtractor : IExtractor
                     break;
                 case DocElementKind.Drawing:
                     if (el.Drawing!.HasDescription) { EnsureBlank(); sb.Append(el.Drawing.Description); }
+                    foreach (string box in el.Drawing.TextBoxes) { EnsureBlank(); sb.Append(box); }
                     break;
                 case DocElementKind.PageBreak:
                     sb.Append('\f');
@@ -560,7 +565,7 @@ public sealed class DocxExtractor : IExtractor
     }
 
     /// <summary>
-    /// The text of a paragraph's runs without its note markers, with inline equations in place as
+    /// The text of a paragraph's runs, its note markers in place, with inline equations in place as
     /// <c>$latex$</c>, the formatting as annotations, and the display equations, which become elements
     /// of their own. Ports Rust <c>collect_run_annotations</c>; offsets are UTF-8 byte offsets,
     /// matching the Rust <c>String::len()</c> the renderers expect.
@@ -579,20 +584,34 @@ public sealed class DocxExtractor : IExtractor
                 formulas.Add(display);
                 continue;
             }
-            string runText = run.MathLatex is { } inline
-                ? inline.Length > 0 ? "$" + inline + "$" : ""
-                : DocxRuns.TextWithoutNoteMarkers(run);
-            if (runText.Length == 0) continue;
-
-            text.Append(runText);
-            uint start = offset;
-            offset += (uint)Encoding.UTF8.GetByteCount(runText);
-            uint end = offset;
-            if (run.MathLatex is not null)
+            if (run.MathLatex is { } inline)
             {
-                annotations.Add(new TextAnnotation { Start = start, End = end, Kind = AnnotationKind.Math(display: false) });
+                if (inline.Length > 0) Append("$" + inline + "$", AnnotationKind.Math(display: false));
                 continue;
             }
+            foreach (var (piece, noteLabel) in DocxRuns.Pieces(run))
+            {
+                if (noteLabel is null) AppendFormatted(run, piece);
+                else Append(piece, AnnotationKind.NoteReference(noteLabel));
+            }
+        }
+
+        MergeAdjacentAnnotations(annotations);
+        return (text.ToString(), annotations, formulas);
+
+        void Append(string piece, AnnotationKind? kind)
+        {
+            uint start = offset;
+            text.Append(piece);
+            offset += (uint)Encoding.UTF8.GetByteCount(piece);
+            if (kind is not null) annotations.Add(new TextAnnotation { Start = start, End = offset, Kind = kind });
+        }
+
+        void AppendFormatted(DocxRun run, string piece)
+        {
+            uint start = offset;
+            Append(piece, null);
+            uint end = offset;
 
             void Add(AnnotationKind kind) =>
                 annotations.Add(new TextAnnotation { Start = start, End = end, Kind = kind });
@@ -617,9 +636,6 @@ public sealed class DocxExtractor : IExtractor
             if (run.HyperlinkUrl is { } url)
                 Add(new AnnotationKind { Which = AnnotationKind.Tag.Link, Url = url, Title = null });
         }
-
-        MergeAdjacentAnnotations(annotations);
-        return (text.ToString(), annotations, formulas);
     }
 
     /// <summary>

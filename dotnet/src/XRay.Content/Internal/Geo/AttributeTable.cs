@@ -76,6 +76,7 @@ internal sealed class AttributeTable
             if (!budget.TryAddCells(table._rows.Count == 0 ? 2 * table._fields.Count : table._fields.Count))
             {
                 table._truncated = true;
+                LimitWarnings.MarkReached("max_table_cells");
                 continue;
             }
             int at = 1;

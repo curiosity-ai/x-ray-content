@@ -85,7 +85,11 @@ internal sealed class ShapeFile
             if (feature.Type == "Null") file._nulls++;
             file._points += feature.Points ?? 0;
             if (!file._truncated && budget.TryAddCells(file._features.Count == 0 ? 2 * Columns : Columns)) file._features.Add(feature);
-            else file._truncated = true;
+            else if (!file._truncated)
+            {
+                file._truncated = true;
+                LimitWarnings.MarkReached("max_table_cells");
+            }
             offset = end;
         }
         return file;

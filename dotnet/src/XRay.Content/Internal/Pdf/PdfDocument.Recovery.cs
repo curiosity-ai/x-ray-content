@@ -2,6 +2,8 @@
 // does. Ports crates/xberg-native-pdf/src/document/objects.rs (scan_for_object,
 // recover_from_object_streams) and document/pages.rs (scan_for_page_refs,
 // page_with_inherited_attributes).
+using XRay.Content.Core;
+
 namespace XRay.Content.Internal.Pdf;
 
 public sealed partial class PdfDocument
@@ -134,14 +136,18 @@ public sealed partial class PdfDocument
 
         bool Add(int num, PdfDict dict)
         {
-            if (_pages!.Count >= (fromTree ? Math.Min(declared, MaxPages) : MaxPages)) return false;
+            // A tree says how many pages there are; what is left over is an earlier revision's.
+            if (fromTree && _pages!.Count >= declared) return false;
+            if (_pages!.Count >= MaxPageCount)
+            {
+                LimitWarnings.Note("pdf_pages", "pdf", $"Only the first {LimitWarnings.Number(MaxPageCount)} pages were read.");
+                return false;
+            }
             _pages.Add(WithInheritedAttributes(dict));
             _pageRefs?.Add(new PdfRef(num, _xref[num].Gen));
             return true;
         }
     }
-
-    private const int MaxPages = 100000;
 
     private PdfDict WithInheritedAttributes(PdfDict page)
     {

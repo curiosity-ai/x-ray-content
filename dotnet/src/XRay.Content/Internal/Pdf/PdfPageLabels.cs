@@ -4,6 +4,7 @@
 // /PageLabels (ISO 32000-1 §12.4.2) is a number tree keyed by zero-based page
 // index: roman-numeral front matter followed by arabic body pages, or
 // per-section prefixed numbering.
+using XRay.Content.Core;
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -106,9 +107,15 @@ internal static class PdfPageLabels
 
     private static void ParseNumberTree(PdfDocument doc, PdfObject treeObj, List<PageLabelRange> ranges, HashSet<PdfDict> visited, int depth)
     {
-        if (depth > MaxTreeDepth) return;
         var tree = doc.Resolve(treeObj).AsDict();
-        if (tree is null || !visited.Add(tree)) return;
+        if (tree is null || visited.Contains(tree)) return;
+        if (depth > MaxTreeDepth)
+        {
+            LimitWarnings.Note("pdf_page_labels", "pdf_page_labels",
+                $"Page labels nested more than {MaxTreeDepth} levels deep were not read, so some pages may carry the wrong label.");
+            return;
+        }
+        visited.Add(tree);
         Cancel.ThrowIfRequested();
 
         // A leaf node's /Nums is [pageIndex, labelDict, pageIndex, labelDict, …].
@@ -152,6 +159,9 @@ internal static class PdfPageLabels
         {
             string prefix = DecodeTextString(prefixBytes);
             range.Prefix = prefix.Length > MaxPrefixLength ? prefix[..MaxPrefixLength] : prefix;
+            if (prefix.Length > MaxPrefixLength)
+                LimitWarnings.Note("pdf_page_label_length", "pdf_page_labels",
+                    $"A page label was cut at {MaxPrefixLength} characters.");
         }
 
         if (doc.Resolve(dict.Get("St")).AsLong() is { } start && start > 0)

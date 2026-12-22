@@ -120,8 +120,10 @@ public class OfficeRtfTests
         Assert.Equal(data, Assert.Single(doc.Images!).Data);
         Assert.StartsWith("AFTER", doc.Content);
 
-        // The digits it is written as count against the size of the document.
-        Assert.Single(Run(file, Mime, OutputFormat.Plain, new SecurityLimits { MaxContentSize = file.Length }).Errors);
+        // A picture is no text, so the limit on text does not cost it.
+        var limited = Assert.Single(Run(file, Mime, OutputFormat.Plain, new SecurityLimits { MaxContentSize = 5 }).Results);
+        Assert.Single(limited.Images!);
+        Assert.StartsWith("AFTER", limited.Content);
     }
 
     [Theory]

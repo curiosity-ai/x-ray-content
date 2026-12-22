@@ -70,7 +70,12 @@ internal static class OfficeArt
     /// <summary>Every record between two offsets in stream order, containers followed by what they hold.</summary>
     public static void Collect(ReadOnlySpan<byte> data, int start, int end, List<ArtRecord> records, int depth = 0)
     {
-        if (depth > MaxDepth) return;
+        if (depth > MaxDepth)
+        {
+            LimitWarnings.Note("max_drawing_depth", "office_art",
+                $"Drawing records nested more than {MaxDepth} levels deep were not read; pictures or embedded documents may be missing.");
+            return;
+        }
         for (long at = start; RecordAt(data, at, end) is { } record; at = record.End)
         {
             Cancel.Every(records.Count, 0xFFF);
@@ -168,8 +173,9 @@ internal static class OfficeArt
     }
 
     /// <summary>The first JPEG or PNG in a run of records, their containers and file blocks included.</summary>
-    public static ArtPicture FindPicture(ReadOnlySpan<byte> data, int start, int end, SecurityBudget budget)
+    public static ArtPicture FindPicture(ReadOnlySpan<byte> data, int start, int end, SecurityBudget budget, int depth = 0)
     {
+        if (depth > MaxDepth) return ArtPicture.Unreadable;
         var found = ArtPicture.Empty;
         while (start < end)
         {
@@ -183,9 +189,7 @@ internal static class OfficeArt
                     if (record.End - record.Start < FileBlockLength) return ArtPicture.Unreadable;
                     from += FileBlockLength + data[record.Start + NameLengthOffset];
                 }
-                budget.Enter();
-                var inner = from <= record.End ? FindPicture(data, from, record.End, budget) : ArtPicture.Unreadable;
-                budget.Leave();
+                var inner = from <= record.End ? FindPicture(data, from, record.End, budget, depth + 1) : ArtPicture.Unreadable;
                 if (inner.IsImage) return inner;
                 if (inner.Unsupported) found = inner;
             }
