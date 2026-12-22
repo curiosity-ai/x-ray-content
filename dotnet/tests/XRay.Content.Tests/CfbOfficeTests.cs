@@ -54,6 +54,17 @@ public sealed class CfbOfficeTests
     }
 
     [Fact]
+    public void AStorageThatContainsItselfIsWalkedOnce()
+    {
+        var file = CfbBuilder.Build(("Loop", new byte[5000]));
+        int directory = 512 * (1 + BitConverter.ToInt32(file, 48));
+        file[directory + 128 + 66] = 1;                                      // the stream becomes a storage
+        BitConverter.GetBytes(1).CopyTo(file, directory + 128 + 76);         // whose child is entry 1, itself
+
+        Assert.Equal(new[] { "/Loop" }, CompoundFile.Open(file).Walk().Take(10).Select(e => e.Path));
+    }
+
+    [Fact]
     public void CompoundFileRejectsNonCfb()
     {
         Assert.ThrowsAny<Exception>(() => CompoundFile.Open(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }));

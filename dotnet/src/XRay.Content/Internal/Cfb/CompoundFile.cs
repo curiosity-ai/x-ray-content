@@ -118,12 +118,16 @@ internal sealed class CompoundFile
         int rootIdx = Array.FindIndex(_dir, e => e.Type == 5);
         if (rootIdx < 0) yield break;
         var stack = new Stack<(int idx, string parentPath)>();
+        // An entry has one parent. A damaged directory can make a storage its own descendant.
+        var seen = new HashSet<int> { rootIdx };
         // Push top-level children of root.
         foreach (int c in Children(rootIdx).AsEnumerable().Reverse())
             stack.Push((c, ""));
         while (stack.Count > 0)
         {
+            Cancel.ThrowIfRequested();
             var (idx, parent) = stack.Pop();
+            if (!seen.Add(idx)) continue;
             var e = _dir[idx];
             string path = parent + "/" + e.Name;
             yield return new CfbEntry(path, e.Name, e.IsStorage, e.IsStream);
