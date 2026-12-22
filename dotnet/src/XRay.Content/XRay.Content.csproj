@@ -32,10 +32,10 @@
            dotnet pack <x-ray-psd>/src/XRay.Psd -c Release -p:Version=0.1.0-local -o <feed>
            dotnet build dotnet/XRay.Content.sln -p:XRayPsdVersion=0.1.0-local -p:RestoreAdditionalProjectSources=<feed>
          Its core takes no dependencies, so this keeps extraction pure managed. -->
-    <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.10.7019</XRayPsdVersion>
+    <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.12.9820</XRayPsdVersion>
     <!-- The X-Ray.Cgm version CgmExtractor builds against, published from curiosity-ai/x-ray-others like
          X-Ray.Psd and overridden the same way (-p:XRayCgmVersion). -->
-    <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9777</XRayCgmVersion>
+    <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9820</XRayCgmVersion>
     <!-- The NanoOCR version the OCR pass builds against (published from curiosity-ai/nano-ocr). -->
     <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9638</NanoOcrVersion>
   </PropertyGroup>
@@ -69,8 +69,8 @@
          to supply SkiaSharp.NativeAssets.Linux.NoDependencies at this exact version: the managed
          package pulls only the Win32 and macOS natives, and the versions arriving transitively
          (PaddleOCR 3.119.0, PDFtoImage 4.150.1) do not satisfy it. -->
-    <PackageReference Include="SkiaSharp" Version="4.153.1" />
-    <PackageReference Include="System.Numerics.Tensors" Version="11.0.0" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <PackageReference Include="System.Numerics.Tensors" Version="11.0.1" />
     <!-- PSD/PSB structure and text; see XRayPsdVersion above. -->
     <PackageReference Include="X-Ray.Psd" Version="$(XRayPsdVersion)" />
     <!-- CGM text and structures; see XRayCgmVersion above. -->
