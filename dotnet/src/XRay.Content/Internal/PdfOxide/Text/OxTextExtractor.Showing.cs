@@ -802,10 +802,7 @@ internal sealed partial class OxTextExtractor
     internal void AppendAndAdvance(ReadOnlySpan<byte> text)
     {
         // §7.3.4.2 sets an implementation limit of 32,767 bytes per string.
-        if (text.Length > 32_767)
-        {
-            text = text[..32_767];
-        }
+        text = OxTextDecoding.WithinStringLimit(text);
 
         OxGraphicsState state = StateStack.Current;
         float fontSize = state.FontSize;
@@ -921,10 +918,7 @@ internal sealed partial class OxTextExtractor
     /// </summary>
     internal void AppendAdvanceBuffer(OxTjBuffer buffer, ReadOnlySpan<byte> text)
     {
-        if (text.Length > 32_767)
-        {
-            text = text[..32_767];
-        }
+        text = OxTextDecoding.WithinStringLimit(text);
 
         OxGraphicsState state = StateStack.Current;
         float fontSize = state.FontSize;
@@ -1278,10 +1272,7 @@ internal sealed partial class OxTextExtractor
     internal void ShowText(ReadOnlySpan<byte> text)
     {
         // §7.3.4.2 sets an implementation limit of 32,767 bytes per string.
-        if (text.Length > 32_767)
-        {
-            text = text[..32_767];
-        }
+        text = OxTextDecoding.WithinStringLimit(text);
 
         OxGraphicsState state0 = StateStack.Current;
         float fontSize = state0.FontSize;

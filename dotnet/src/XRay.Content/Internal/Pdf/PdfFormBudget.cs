@@ -1,3 +1,5 @@
+using XRay.Content.Core;
+
 namespace XRay.Content.Internal.Pdf;
 
 /// <summary>
@@ -15,8 +17,17 @@ internal sealed class PdfFormBudget
     private readonly HashSet<PdfStream> _active = new(ReferenceEqualityComparer.Instance);
     private long _bytes;
 
+    /// <summary>Whether the page has used up its budget, so that forms it draws from here on are left out.</summary>
+    public bool Spent => _bytes > MaxBytes;
+
     /// <summary>False for a form that is already being drawn, or once the page has used up its budget.</summary>
-    public bool TryEnter(PdfStream form) => _bytes <= MaxBytes && _active.Add(form);
+    public bool TryEnter(PdfStream form) => !Spent && _active.Add(form);
+
+    /// <summary>Record that a form's content was left out because of <see cref="Spent"/>.</summary>
+    public static void NoteSpent() =>
+        Core.LimitWarnings.Note("pdf_form_content", "pdf",
+            $"A page draws reusable content (Form XObjects) of more than {MaxBytes >> 20} MB; what it draws past "
+            + "that was not read.");
 
     public void Charge(byte[] content) => _bytes += content.LongLength + OverheadBytes;
 

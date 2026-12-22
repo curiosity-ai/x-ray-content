@@ -12,6 +12,7 @@
 // The generic operand reader replaces `crate::parser::parse_object` +
 // `crate::lexer::token`, which are not part of the content module but are the
 // tokenizer the content parser calls into.
+using XRay.Content.Core;
 using XRay.Content.Internal.Pdf;
 using System.Globalization;
 
@@ -57,6 +58,40 @@ internal static class OxContentParser
         }
     }
 
+    /// <summary>
+    /// Warn that a stream was read only up to <paramref name="at"/>, if what follows could show text. A
+    /// drawing of a million strokes is an ordinary map, and stopping in it loses nothing.
+    /// </summary>
+    private static void NoteOperatorCap(byte[] data, int at, int cap, bool insideText)
+    {
+        if (!insideText && !MayShowText(data, at)) return;
+        LimitWarnings.Note("pdf_operators", "pdf",
+            $"Only the first {LimitWarnings.Number(cap)} instructions of a page's content are read, and a page has "
+            + "more, so the end of its text is missing.");
+    }
+
+    private static void NoteUnreadable(byte[] data, int at, bool insideText)
+    {
+        if (!insideText && !MayShowText(data, at)) return;
+        LimitWarnings.Note("pdf_unreadable_content", "pdf",
+            "A page's content stopped making sense part way through and was read only up to there, so text may be "
+            + "missing.");
+    }
+
+    /// <summary>Whether one of the operators that show text, or draw a form that may, is ahead.</summary>
+    private static bool MayShowText(byte[] data, int at)
+    {
+        for (int i = Math.Max(at, 1); i + 1 < data.Length; i++)
+        {
+            Cancel.Every(i, 0xFFFF);
+            if (data[i] is not ((byte)'T' or (byte)'D')) continue;
+            if ((data[i], data[i + 1]) is not (((byte)'T', (byte)'j') or ((byte)'T', (byte)'J') or ((byte)'D', (byte)'o'))) continue;
+            if (data[i - 1] is not (<= (byte)' ' or (byte)')' or (byte)']' or (byte)'>')) continue;
+            if (i + 2 >= data.Length || data[i + 2] is <= (byte)' ' or (byte)'(' or (byte)'[' or (byte)'/' or (byte)'<') return true;
+        }
+        return false;
+    }
+
     // ══ Entry points ═══════════════════════════════════════════════════════
 
     /// <summary>
@@ -89,6 +124,7 @@ internal static class OxContentParser
 
                 if (operators.Count >= cap)
                 {
+                    NoteOperatorCap(data, i, cap, insideText: false);
                     break;
                 }
             }
@@ -97,6 +133,7 @@ internal static class OxContentParser
                 consecutiveErrors++;
                 if (consecutiveErrors >= MaxConsecutiveErrors)
                 {
+                    NoteUnreadable(data, i, insideText: false);
                     break;
                 }
 
@@ -801,6 +838,7 @@ internal static class OxContentParser
 
             if (opCount >= cap)
             {
+                NoteOperatorCap(data, i, cap, insideText);
                 break;
             }
 
@@ -843,6 +881,7 @@ internal static class OxContentParser
                     consecutiveErrors++;
                     if (consecutiveErrors >= MaxConsecutiveErrors)
                     {
+                        NoteUnreadable(data, i, insideText: true);
                         break;
                     }
 
@@ -939,6 +978,7 @@ internal static class OxContentParser
                     break;
 
                 default:
+                    if (scan.Kind == ScanKind.TooManyErrors) NoteUnreadable(data, scan.Rest, insideText: false);
                     return true;
             }
         }
@@ -1625,7 +1665,9 @@ internal static class OxContentParser
         internal static int Unterminated(byte[] data, int start)
         {
             _bytes += data.Length - start;
-            return _bytes > MaxBytes ? data.Length : -1;
+            if (_bytes <= MaxBytes) return -1;
+            NoteUnreadable(data, start, insideText: false);
+            return data.Length;
         }
 
         internal readonly ref struct Scope(long outer)

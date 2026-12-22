@@ -332,6 +332,10 @@ public sealed class MsgExtractor : IExtractor
                     nestedEmbedded.Add(nested);
                     nestedEmbedded.AddRange(nested.NestedEmbeddedMessages);
                 }
+                else
+                    LimitWarnings.NoteItem("max_embedded_message_depth", "email",
+                        $"Messages attached more than {MaxEmbeddedMessageDepth} levels deep were not extracted",
+                        filename ?? "embedded_message");
                 attachments.Add(new EmailAttachment
                 {
                     Name = filename,

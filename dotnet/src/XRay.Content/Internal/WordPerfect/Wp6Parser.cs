@@ -1,3 +1,5 @@
+using XRay.Content.Core;
+
 namespace XRay.Content.Internal.WordPerfect;
 
 /// <summary>
@@ -486,6 +488,9 @@ internal static class Wp6Parser
 
         sink.NoteBegin(endnote);
 
+        if (packetId > 0 && state.Depth >= MaxPacketDepth)
+            LimitWarnings.Note("max_note_depth", "wordperfect",
+                $"Notes nested more than {MaxPacketDepth} levels deep were not read.");
         var body = packetId > 0 && state.Depth < MaxPacketDepth
             ? state.Prefix.TextPacket(packetId)
             : null;

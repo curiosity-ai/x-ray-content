@@ -5,6 +5,7 @@
 // headings the font-size classifier could not see.
 using System;
 using System.Collections.Generic;
+using XRay.Content.Core;
 
 namespace XRay.Content.Internal.Pdf;
 
@@ -31,10 +32,21 @@ public sealed class PdfOutlineEntry
 internal static class PdfBookmarks
 {
     private const int MaxOutlineDepth = 50;
-    private const int MaxOutlineItems = 500;
+
+    /// <summary>Upstream reads 500, which a handbook's outline passes.</summary>
+    private const int MaxOutlineItems = 10_000;
+
     private const int MaxNameTreeDepth = 50;
-    private const int MaxNameTreeNodes = 500;
-    private const int MaxNamedDestinations = 2000;
+
+    /// <summary>
+    /// Named destinations and the tree nodes that hold them. Upstream reads 2,000 and 500. A document
+    /// names far more places than its outline points to (one for every figure, citation and footnote),
+    /// and they are sorted by name, so with either limit near that of the outline a bookmark would
+    /// lose its page long before the outline is cut. A producer may also write one name to a node.
+    /// </summary>
+    private const int MaxNamedDestinations = 500_000;
+    private const int MaxNameTreeNodes = 100_000;
+
     private const int MaxDestinationHops = 50;
 
     /// <summary>
@@ -66,20 +78,37 @@ internal static class PdfBookmarks
     }
 
     private static void Walk(
-        PdfDocument doc, PdfRef itemRef, int depth,
+        PdfDocument doc, PdfRef? next, int depth,
         Dictionary<string, PdfObject> named, Dictionary<PdfRef, int> pageNumbers,
         HashSet<PdfRef> visited, List<PdfOutlineEntry> entries)
     {
-        if (depth > MaxOutlineDepth || visited.Count >= MaxOutlineItems || !visited.Add(itemRef)) return;
+        // Siblings are a loop and not a recursion: they are what there are thousands of.
+        while (next is { } itemRef && !visited.Contains(itemRef))
+        {
+            Cancel.ThrowIfRequested();
+            if (depth > MaxOutlineDepth)
+            {
+                LimitWarnings.Note("pdf_bookmark_depth", "pdf_bookmarks",
+                    $"Bookmarks nested more than {MaxOutlineDepth} levels deep were not extracted.");
+                return;
+            }
+            if (visited.Count >= MaxOutlineItems)
+            {
+                LimitWarnings.Note("pdf_bookmarks", "pdf_bookmarks",
+                    $"Only the first {LimitWarnings.Number(MaxOutlineItems)} bookmarks were extracted.");
+                return;
+            }
+            visited.Add(itemRef);
 
-        var dict = doc.Resolve(itemRef).AsDict();
-        if (dict is null) return;
+            var dict = doc.Resolve(itemRef).AsDict();
+            if (dict is null) return;
 
-        var entry = ExtractEntry(doc, dict, depth, named, pageNumbers);
-        if (entry is not null) entries.Add(entry);
+            var entry = ExtractEntry(doc, dict, depth, named, pageNumbers);
+            if (entry is not null) entries.Add(entry);
 
-        if (dict.Get("First") is PdfRef child) Walk(doc, child, depth + 1, named, pageNumbers, visited, entries);
-        if (dict.Get("Next") is PdfRef sibling) Walk(doc, sibling, depth, named, pageNumbers, visited, entries);
+            Walk(doc, dict.Get("First") as PdfRef, depth + 1, named, pageNumbers, visited, entries);
+            next = dict.Get("Next") as PdfRef;
+        }
     }
 
     private static PdfOutlineEntry? ExtractEntry(
@@ -176,7 +205,7 @@ internal static class PdfBookmarks
         if (doc.Resolve(catalog.Get("Dests")).AsDict() is { } legacy)
             foreach (var kv in legacy.Map)
             {
-                if (destinations.Count >= MaxNamedDestinations) break;
+                if (destinations.Count >= MaxNamedDestinations) { NoteDestinationsCut(); break; }
                 destinations[kv.Key] = kv.Value;
             }
 
@@ -191,12 +220,22 @@ internal static class PdfBookmarks
     {
         public readonly HashSet<PdfRef> Visited = new();
         public int AttemptedNodes;
+
+        /// <summary>Entries read, which nodes sharing one array repeat without adding a destination.</summary>
+        public int Entries;
     }
+
+    private static void NoteDestinationsCut() =>
+        LimitWarnings.Note("pdf_named_destinations", "pdf_bookmarks",
+            "The document defines more named destinations than are read "
+            + $"({LimitWarnings.Number(MaxNamedDestinations)} destinations in {LimitWarnings.Number(MaxNameTreeNodes)} "
+            + "nodes), so some bookmarks and links may not name the page they lead to.");
 
     private static void CollectNameTree(
         PdfDocument doc, PdfObject obj, Dictionary<string, PdfObject> destinations, NameTreeBudget budget, int depth)
     {
-        if (depth > MaxNameTreeDepth || budget.AttemptedNodes >= MaxNameTreeNodes) return;
+        if (depth > MaxNameTreeDepth || budget.AttemptedNodes >= MaxNameTreeNodes) { NoteDestinationsCut(); return; }
+        Cancel.ThrowIfRequested();
         budget.AttemptedNodes++;
         if (obj is PdfRef r && !budget.Visited.Add(r)) return;
 
@@ -206,7 +245,11 @@ internal static class PdfBookmarks
         if (doc.Resolve(dict.Get("Names")).AsArray() is { } pairs)
             for (int i = 0; i + 1 < pairs.Items.Count; i += 2)
             {
-                if (destinations.Count >= MaxNamedDestinations) break;
+                if (destinations.Count >= MaxNamedDestinations || budget.Entries++ >= MaxNamedDestinations)
+                {
+                    NoteDestinationsCut();
+                    break;
+                }
                 if (pairs.Items[i] is PdfString key) destinations[Latin1(key.Bytes)] = pairs.Items[i + 1];
                 else if (pairs.Items[i] is PdfName nameKey) destinations[nameKey.Value] = pairs.Items[i + 1];
             }
@@ -215,7 +258,7 @@ internal static class PdfBookmarks
         if (kids is null) return;
         foreach (var kid in kids.Items)
         {
-            if (budget.AttemptedNodes >= MaxNameTreeNodes) break;
+            if (budget.AttemptedNodes >= MaxNameTreeNodes) { NoteDestinationsCut(); break; }
             CollectNameTree(doc, kid, destinations, budget, depth + 1);
         }
     }

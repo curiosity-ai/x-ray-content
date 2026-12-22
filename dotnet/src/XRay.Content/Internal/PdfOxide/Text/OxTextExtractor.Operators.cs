@@ -15,6 +15,7 @@
 // switch out four times — the two `…ColorN` copies differ only in dropped log lines — so the
 // port keeps one fill and one stroke copy and both operators call it. Every branch, its guard
 // and its component-count fallback are as written.
+using XRay.Content.Core;
 using System;
 using System.Collections.Generic;
 using XRay.Content.Internal.Pdf;
@@ -1173,6 +1174,11 @@ internal sealed partial class OxTextExtractor
         return CachedXObjectRefs.TryGetValue(name, out var resolved) ? resolved : null;
     }
 
+    /// <summary>Whether <paramref name="name"/> is a form not known to be free of text.</summary>
+    private bool MayDrawText(string name) =>
+        Document is { } doc && ResolveXObjectRef(name) is { } form
+        && !XObjectCaches.IsTextFree(form) && IsFormXObject(doc, form);
+
     /// <summary>
     /// Walk a Form XObject's content stream, extracting the text it paints. Image XObjects and
     /// anything that cannot be decoded are skipped.
@@ -1181,10 +1187,17 @@ internal sealed partial class OxTextExtractor
     {
         if (XObjectDepth >= MaxXObjectDepth)
         {
+            if (MayDrawText(name))
+                LimitWarnings.Note("pdf_form_depth", "pdf",
+                    $"Reusable content (Form XObjects) nested more than {MaxXObjectDepth} levels deep was not read.");
             return;
         }
         if (XObjectDecodeCount >= MaxXObjectDecodes)
         {
+            if (MayDrawText(name))
+                LimitWarnings.Note("pdf_forms_per_page", "pdf",
+                    $"A page draws more than {MaxXObjectDecodes} pieces of reusable content (Form XObjects); the text of "
+                    + "the rest was not read.");
             return;
         }
 
