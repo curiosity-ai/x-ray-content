@@ -74,7 +74,7 @@ public sealed class HtmlExtractor : IExtractor
         {
             metadata.OutputFormat = "markdown";
             string markdown = math is null ? contentText : HtmlToMarkdown.ConvertWithStructure(converted, false, out _, config.Html, config.ContentFilter);
-            markdown = MathmlCommentRe.Replace(ScriptMarks.ToTags(markdown), "");
+            markdown = HtmlToMarkdown.WithoutMathmlComments(ScriptMarks.ToTags(markdown));
             doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(math?.Write(markdown) ?? markdown);
         }
 
@@ -102,15 +102,6 @@ public sealed class HtmlExtractor : IExtractor
     /// <summary>An <c>alt</c> attribute's value.</summary>
     private static readonly Regex AltAttrRe = new(
         @"\balt\s*=\s*[""']([^""']*)[""']", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-
-    /// <summary>
-    /// The <c>&lt;!-- MathML: ... --&gt;</c> comment the markdown conversion emits inline for
-    /// every <c>&lt;math&gt;</c> element it converts. It serializes the raw MathML XML and leaks
-    /// straight into the pre-rendered content; it carries no value once the equation has been
-    /// recovered as LaTeX below, so it is stripped.
-    /// </summary>
-    private static readonly Regex MathmlCommentRe = new(
-        @"<!--\s*MathML:.*?-->\s*", RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
     /// <summary>
     /// Recover MathML equations as LaTeX <c>Formula</c> elements

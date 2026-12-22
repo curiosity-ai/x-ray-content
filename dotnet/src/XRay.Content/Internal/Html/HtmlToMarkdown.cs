@@ -959,7 +959,53 @@ internal static class HtmlToMarkdown
         // second time, into the very structure this walk is building.
         var cctx = ctx with { InTableCell = true, Structure = null, Meta = null, ImageEmit = null, TableEmit = null };
         foreach (var c in cell.Children) WalkNode(c, buf, cctx);
-        return NormalizeWhitespaceKeepNewlines(buf.ToString()).Trim();
+        return PlainStructureText(NormalizeWhitespaceKeepNewlines(WithoutMathmlComments(buf.ToString())).Trim());
+    }
+
+    /// <summary>
+    /// Drops the comment <see cref="HandleMath"/> writes before an equation's text (<c>MATHML_COMMENT_RE</c>). The same
+    /// words typed on a page are text: their <c>&lt;</c> is escaped.
+    /// </summary>
+    internal static string WithoutMathmlComments(string text)
+    {
+        const string Open = "<!-- MathML:";
+        int at = text.IndexOf(Open, StringComparison.Ordinal);
+        if (at < 0) return text;
+        var sb = new StringBuilder(text.Length);
+        int copied = 0;
+        while (at >= 0)
+        {
+            int next = at + Open.Length;
+            if (at == 0 || text[at - 1] != '\\')
+            {
+                int end = text.IndexOf("-->", next, StringComparison.Ordinal);
+                if (end < 0) break;
+                for (end += 3; end < text.Length && char.IsWhiteSpace(text[end]);) end++;
+                sb.Append(text, copied, at - copied);
+                copied = next = end;
+            }
+            at = text.IndexOf(Open, next, StringComparison.Ordinal);
+        }
+        return sb.Append(text, copied, text.Length - copied).ToString();
+    }
+
+    /// <summary>
+    /// A cell's text without the backslash that keeps <c>&lt;b</c> from opening a tag in Markdown: the structure holds
+    /// text, and each writer escapes it again (<c>extractors/html.rs::plain_structure_text</c>).
+    /// </summary>
+    private static string PlainStructureText(string text)
+    {
+        if (!text.Contains("\\<", StringComparison.Ordinal)) return text;
+        var sb = new StringBuilder(text.Length);
+        int backslashes = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            bool escapes = text[i] == '\\' && backslashes % 2 == 0;
+            backslashes = text[i] == '\\' ? backslashes + 1 : 0;
+            if (escapes && i + 2 < text.Length && text[i + 1] == '<' && (char.IsAsciiLetter(text[i + 2]) || text[i + 2] is '/' or '!' or '?')) continue;
+            sb.Append(text[i]);
+        }
+        return sb.ToString();
     }
 
     // ── frontmatter (head_metadata.rs + main_helpers::extract_head_metadata) ─
@@ -1788,7 +1834,7 @@ internal static class HtmlToMarkdown
             output.Append("\n\n");
         }
 
-        if (ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
+        if (ctx.InTableCell) SeparateBlockInCell(output, ctx);
 
         var text = new StringBuilder();
         var hctx = ctx with { InHeading = true, ConvertAsInline = true };
@@ -1830,7 +1876,7 @@ internal static class HtmlToMarkdown
         if (ctx.ConvertAsInline) { output.Append(text); return; }
         if (ctx.InTableCell)
         {
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
+            SeparateBlockInCell(output, ctx);
             output.Append(text);
             return;
         }
@@ -2052,9 +2098,34 @@ internal static class HtmlToMarkdown
         if (IsUnicodeSpace(content[0])) prefix = " ";
         if (IsUnicodeSpace(content[^1])) suffix = " ";
         if (prefix != " " || SpaceIsOwed(output)) output.Append(prefix);
-        output.Append(open).Append(trimmed).Append(close);
+        if (prefix.Length > 0 || !JoinsMark(output, open, node)) output.Append(open);
+        output.Append(trimmed).Append(close);
         AppendInlineSuffix(output, suffix, true, node);
     }
+
+    /// <summary>
+    /// Takes the mark that closed the element before this one of the same kind off, so that <c>&lt;b&gt;a&lt;/b&gt;&lt;b&gt;b&lt;/b&gt;</c>
+    /// is one bold run: <c>**a****b**</c> is not Markdown (<c>content.rs::merge_adjacent_emphasis</c>).
+    /// </summary>
+    private static bool JoinsMark(StringBuilder output, string mark, HNode node)
+    {
+        if (mark.Length == 0 || output.Length <= mark.Length || !EndsWith(output, mark)) return false;
+        char symbol = mark[0];
+        if (mark.AsSpan().ContainsAnyExcept(symbol) || output[^(mark.Length + 1)] is var before && (before == symbol || before == '\\')) return false;
+        if (MarkFamily(PrevSiblingTag(node)) is not { } family || family != MarkFamily(node.Tag)) return false;
+        output.Length -= mark.Length;
+        return true;
+    }
+
+    private static string? MarkFamily(string? tag) => tag switch
+    {
+        "strong" or "b" => "strong",
+        "em" or "i" or "cite" or "dfn" or "var" => "em",
+        "del" or "s" or "strike" => "del",
+        "ins" or "mark" or "u" => tag,
+        "code" or "kbd" or "samp" => "code",
+        _ => null,
+    };
 
     private static bool StartsInlineText(StringBuilder output, Ctx ctx) => ctx.BreakOwner is { } owner
         ? ReferenceEquals(owner.Output, output) && owner.Start == output.Length
@@ -2187,7 +2258,8 @@ internal static class HtmlToMarkdown
             {
                 if (line.Length == 0) continue;
                 if (written && !ReferenceEquals(code, line)) output.Append(ctx.InTableCell || ctx.InHeading ? " " : HardBreak);
-                RenderCodeWithEscaping(line, output);
+                if (!written && !line.Contains('`') && line.Trim(' ').Length > 0 && JoinsMark(output, "`", node)) output.Append(line).Append('`');
+                else RenderCodeWithEscaping(line, output);
                 written = true;
             }
         }
@@ -2202,7 +2274,9 @@ internal static class HtmlToMarkdown
         var (prefix, suffix, trimmed) = ChompInline(normalized);
         if (normalized.Trim().Length > 0)
         {
-            output.Append(prefix).Append('`').Append(trimmed).Append('`');
+            output.Append(prefix);
+            if (prefix.Length > 0 || !JoinsMark(output, "`", node)) output.Append('`');
+            output.Append(trimmed).Append('`');
             AppendInlineSuffix(output, suffix, trimmed.Length > 0, node);
         }
         else if (normalized.Length > 0)
@@ -2493,7 +2567,9 @@ internal static class HtmlToMarkdown
         if (dest.Length == 0) { output.Append("<>"); return; }
         if (dest[0] != '#') dest = PercentEncodeNonAscii(dest);
         dest = EscapeEntityAmpersands(dest);
-        if (dest.Contains(' ') || dest.Contains('\n'))
+        // An address is one line: a line break in the source would end the destination.
+        dest = dest.Replace('\n', ' ').Replace('\r', ' ').Replace('\t', ' ');
+        if (dest.Contains(' '))
         {
             // An angle-bracket destination may hold raw parentheses, but a raw `<`, `>` or an
             // unescaped `\` — which would otherwise merge with the next escaped character and
@@ -3319,7 +3395,7 @@ internal static class HtmlToMarkdown
         {
             // A cell is one line, so its code is one code span (`format_preformatted_cell_content`).
             string line = DedentCodeBlock(s.Trim('\n')).Replace('\n', ' ').Replace('\r', ' ');
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
+            SeparateBlockInCell(output, ctx);
             if (line.Length > 0) RenderCodeWithEscaping(line, output);
             ctx.Structure?.PushCode(processed, language);
             return;
@@ -3443,7 +3519,7 @@ internal static class HtmlToMarkdown
         if (trimmedContent.Length == 0) return;
         if (ctx.InTableCell)
         {
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
+            SeparateBlockInCell(output, ctx);
             output.Append(trimmedContent);
             return;
         }
@@ -4023,7 +4099,9 @@ internal static class HtmlToMarkdown
     private static void HandleTableWithContext(HNode node, StringBuilder output, Ctx ctx)
     {
         var tableOutput = new StringBuilder();
-        if (ctx.CaptureCellText) ctx.Structure!.NestedTables++;
+        // The text of a table inside a cell is the cell's. Upstream leaves it out of plain text, and nothing else
+        // reports it there, so a page laid out with nested tables loses most of what it says.
+        if (ctx.CaptureCellText) ctx.Structure!.SeparateWords();
         else ctx.Structure?.BeginTable(TableRows(node).Any() || node.Children.Exists(c => c.Tag == "caption"));
         var suspended = ctx.CaptureCellText ? null : ctx.Structure?.SuspendAll();
         HandleTable(node, tableOutput, ctx);
@@ -4036,7 +4114,7 @@ internal static class HtmlToMarkdown
             var grid = CollectGrid(node, ctx);
             ctx.TableEmit(grid);
         }
-        if (ctx.CaptureCellText) ctx.Structure!.NestedTables--;
+        if (ctx.CaptureCellText) ctx.Structure!.SeparateWords();
         else ctx.Structure?.EndTable(CollectGrid(node, ctx));
 
         if (tableOutput.Length == 0) return;

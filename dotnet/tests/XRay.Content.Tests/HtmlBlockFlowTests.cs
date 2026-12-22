@@ -64,6 +64,32 @@ public class HtmlBlockFlowTests
     }
 
     [Fact]
+    public void TheTextOfANestedTableIsInThePlainTextOfItsCell()
+    {
+        Assert.Equal("a i1 i2 i3 c z", Plain("<table><tr><td>a<table><tr><td>i1</td><td>i2</td></tr><tr><td>i3</td></tr></table>c</td><td>z</td></tr></table>"));
+        Assert.Equal("a b", Plain("<table><tr><td><div>a</div> <div> b</div></td></tr></table>").Replace("  ", "!"));
+    }
+
+    [Fact]
+    public void ACellHoldsTextWithoutTheEscapesOfMarkdown()
+    {
+        Assert.Contains("\"template<typename T>\"", Json("<table><tr><td>template&lt;typename T></td><td>x</td></tr></table>"));
+        Assert.Contains("\"x+1\"", Json("<table><tr><td><math><mi>x</mi><mo>+</mo><mn>1</mn></math></td><td>x</td></tr></table>"));
+    }
+
+    [Theory]
+    [InlineData("<b>a</b><strong>b</strong>", "**ab**")]
+    [InlineData("<i>a</i><em>b</em>", "*ab*")]
+    [InlineData("<b>a</b> <b>b</b>", "**a** **b**")]
+    [InlineData("<code>a</code><kbd>b</kbd>", "`ab`")]
+    public void MarksThatTouchAreJoined(string html, string expected) =>
+        Assert.Equal(expected, Markdown("<p>" + html + "</p>"));
+
+    [Fact]
+    public void AnAddressBrokenOverLinesIsOneLine() =>
+        Assert.Equal("a [k](<x  y>)", Markdown("<p>a <a href=\"x\n y\">k</a></p>"));
+
+    [Fact]
     public void ALineBreakThatEndsThePageBreaksNothing()
     {
         Assert.Equal("line1", Markdown("<p>line1<br><b> </b></p>"));

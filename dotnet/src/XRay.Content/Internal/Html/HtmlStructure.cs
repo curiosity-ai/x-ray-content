@@ -80,8 +80,21 @@ internal sealed class HtmlStructureCollector
         public int Bytes;
         public bool Suspended, AfterHeadingBreak;
 
+        /// <summary>A block ended here: a space goes before the next text that does not begin with one.</summary>
+        public bool OwesSpace;
+
         public void Append(ReadOnlySpan<char> text)
         {
+            if (OwesSpace && text.Length > 0)
+            {
+                OwesSpace = false;
+                if (!char.IsWhiteSpace(text[0]))
+                {
+                    for (int i = Open.Count - 1; i >= 0 && Open[i].Start == Bytes; i--) Open[i] = Open[i] with { Start = Bytes + 1 };
+                    Text.Append(' ');
+                    Bytes++;
+                }
+            }
             Text.Append(text);
             Bytes += Encoding.UTF8.GetByteCount(text);
             if (text.Length > 0) AfterHeadingBreak = false;
@@ -117,9 +130,6 @@ internal sealed class HtmlStructureCollector
 
     /// <summary>Whether the page nested deeper than the conversion follows, so that its structure was flattened.</summary>
     public bool DepthLimitReached { get; set; }
-
-    /// <summary>How many tables inside a cell being read are open: their text is their own, not the cell's.</summary>
-    public int NestedTables { get; set; }
 
     // ── text ─────────────────────────────────────────────────────────────────
     public Capture BeginCapture(CaptureKind kind)
@@ -172,13 +182,11 @@ internal sealed class HtmlStructureCollector
 
     public void AppendText(string text)
     {
-        if (NestedTables > 0) return;
         foreach (var capture in _captures) if (!capture.Suspended) capture.Append(text);
     }
 
     public void AppendHeadingText(string text)
     {
-        if (NestedTables > 0) return;
         foreach (var capture in _captures)
             if (!capture.Suspended)
                 capture.Append(capture.AfterHeadingBreak ? text.AsSpan().TrimStart(" \t\n\r") : text);
@@ -187,7 +195,6 @@ internal sealed class HtmlStructureCollector
     /// <summary>A line break in a heading: one space.</summary>
     public void AppendHeadingBreak()
     {
-        if (NestedTables > 0) return;
         foreach (var capture in _captures)
         {
             if (capture.Suspended) continue;
@@ -202,9 +209,8 @@ internal sealed class HtmlStructureCollector
     /// </summary>
     public void SeparateWords()
     {
-        if (NestedTables > 0) return;
         foreach (var capture in _captures)
-            if (!capture.Suspended && capture.Text.Length > 0 && !char.IsWhiteSpace(capture.Text[^1])) capture.Append(" ");
+            if (!capture.Suspended && capture.Text.Length > 0 && !char.IsWhiteSpace(capture.Text[^1])) capture.OwesSpace = true;
     }
 
     // ── elements ─────────────────────────────────────────────────────────────
