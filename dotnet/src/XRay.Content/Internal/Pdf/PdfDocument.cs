@@ -120,7 +120,7 @@ public sealed class PdfDocument
     {
         xrefStm = -1;
         if (pos < 0 || pos >= _buf.Length) return -1;
-        var lex = new PdfLexer(_buf, pos, ResolveRaw);
+        var lex = new PdfLexer(_buf, pos, ResolveLength);
         lex.SkipWhitespace();
         // Either "xref" keyword (table) or an object (xref stream).
         if (Match(lex.Pos, "xref"))
@@ -269,7 +269,7 @@ public sealed class PdfDocument
         // sections still supply keys (e.g. /Info) missing from the last trailer.
         foreach (long tpos in FindAll("trailer"))
         {
-            var lex = new PdfLexer(_buf, (int)tpos + 7, ResolveRaw);
+            var lex = new PdfLexer(_buf, (int)tpos + 7, ResolveLength);
             if (lex.ParseObject().AsDict() is PdfDict tr) MergeTrailer(tr);
         }
         if (!RootIsValid())
@@ -351,6 +351,23 @@ public sealed class PdfDocument
         }
     }
 
+    private int _lengthDepth;
+
+    /// <summary>
+    /// The target of a stream's indirect <c>/Length</c>. Reading it can meet another stream with an
+    /// indirect length (itself included), so a chain of them is given up on; the lexer then finds the end
+    /// of the stream by its <c>endstream</c> keyword, as it does for any wrong length.
+    /// </summary>
+    private PdfObject? ResolveLength(int num, int gen)
+    {
+        if (_lengthDepth >= MaxLengthChain) return null;
+        _lengthDepth++;
+        try { return ResolveRaw(num, gen); }
+        finally { _lengthDepth--; }
+    }
+
+    private const int MaxLengthChain = 4;
+
     // Raw load (no decryption): parse "n g obj ... endobj" at the xref offset.
     private PdfObject? ResolveRaw(int num, int gen)
     {
@@ -362,7 +379,7 @@ public sealed class PdfDocument
             return null;
         }
         if (e.Offset < 0 || e.Offset >= _buf.Length) return null;
-        var lex = new PdfLexer(_buf, (int)e.Offset, ResolveRaw);
+        var lex = new PdfLexer(_buf, (int)e.Offset, ResolveLength);
         return lex.ParseIndirectObject();
     }
 
@@ -371,9 +388,21 @@ public sealed class PdfDocument
     private List<PdfObject>? GetObjectStreamObjects(int streamObjNum)
     {
         if (_objStmCache.TryGetValue(streamObjNum, out var cached)) return cached;
+        // An object stream whose own dictionary needs an object from another one, and so on.
+        if (_objStmDepth >= MaxObjectStreamChain) return null;
         _objStmCache[streamObjNum] = null; // guard
+        _objStmDepth++;
+        try { return ReadObjectStream(streamObjNum); }
+        finally { _objStmDepth--; }
+    }
+
+    private const int MaxObjectStreamChain = 16;
+    private int _objStmDepth;
+
+    private List<PdfObject>? ReadObjectStream(int streamObjNum)
+    {
         if (!_xref.TryGetValue(streamObjNum, out var e) || e.InStream) return null;
-        var lex = new PdfLexer(_buf, (int)e.Offset, ResolveRaw);
+        var lex = new PdfLexer(_buf, (int)e.Offset, ResolveLength);
         var obj = lex.ParseIndirectObject();
         if (obj is not PdfStream st) return null;
         // Object streams are decrypted as a whole (their raw data), then parsed.
@@ -387,7 +416,7 @@ public sealed class PdfDocument
             Cancel.Every(i, 0x3FF);
             int off = first + offsets[i];
             if (off < 0 || off > data.Length) { list.Add(PdfObject.Null); continue; }
-            var l2 = new PdfLexer(data, off, ResolveRaw);
+            var l2 = new PdfLexer(data, off, ResolveLength);
             list.Add(l2.ParseObject());
         }
         _objStmCache[streamObjNum] = list;
@@ -401,7 +430,7 @@ public sealed class PdfDocument
         // Header data must be decoded; but header is in the decoded stream before First.
         byte[] data;
         try { data = PdfFilters.Decode(st, this); } catch (Exception) when (Cancel.NotCancelling) { return (nums, offsets); }
-        var lex = new PdfLexer(data, 0, ResolveRaw);
+        var lex = new PdfLexer(data, 0, ResolveLength);
         for (int i = 0; i < n; i++)
         {
             Cancel.Every(i, 0x3FF);
@@ -579,12 +608,33 @@ public sealed class PdfDocument
                 if (Resolve(it) is PdfStream s)
                 {
                     var d = PdfFilters.Decode(s, this);
+                    // The same stream may be listed any number of times.
+                    if (ms.Length + d.Length > PdfFilters.StreamCeiling(_buf.LongLength)) { SkippedStreams++; break; }
                     ms.Write(d, 0, d.Length);
                     ms.WriteByte((byte)'\n');
                 }
             }
         }
         return ms.ToArray();
+    }
+
+    /// <summary>Streams left out because they inflate past what the file's size can justify.</summary>
+    internal int SkippedStreams { get; set; }
+
+    private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
+    private long _decodedBytes;
+
+    /// <summary>
+    /// Counts a decoded stream towards the document's total, once however often it is decoded.
+    /// False when the document has expanded past what its size can justify.
+    /// </summary>
+    internal bool ChargeDecoded(PdfStream stream, long bytes)
+    {
+        if (_charged.Contains(stream)) return true;
+        if (_decodedBytes + bytes > PdfFilters.ExpansionCeiling(_buf.LongLength, PdfFilters.MinDocumentBytes, PdfFilters.MaxDocumentBytes)) return false;
+        _charged.Add(stream);
+        _decodedBytes += bytes;
+        return true;
     }
 
     public byte[] DecodeStream(PdfStream st) => PdfFilters.Decode(st, this);

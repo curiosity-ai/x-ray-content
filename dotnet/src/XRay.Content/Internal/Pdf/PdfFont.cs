@@ -245,12 +245,19 @@ public sealed class PdfFont
         }
     }
 
+    /// <summary>The largest CID there is (ISO 32000-1 Annex C).</summary>
+    private const int MaxCid = 0xFFFF;
+    private const int MaxCidWidthEntries = 16 * (MaxCid + 1);
+
     private static Dictionary<int, double> ParseCidWidths(PdfArray w, PdfDocument doc)
     {
         var map = new Dictionary<int, double>();
+        // Ranges are a few bytes each and may overlap, so the entries written are counted, not only kept.
+        int written = 0;
         int i = 0;
-        while (i < w.Items.Count)
+        while (i < w.Items.Count && written < MaxCidWidthEntries)
         {
+            Cancel.Every(i, 0x3FF);
             var first = doc.Resolve(w.Items[i]);
             if (first is not PdfNumber c) { i++; continue; }
             if (i + 1 >= w.Items.Count) break;
@@ -259,13 +266,17 @@ public sealed class PdfFont
             {
                 int cid = (int)c.Value;
                 foreach (var it in arr.Items)
+                {
+                    if (cid > MaxCid || written++ >= MaxCidWidthEntries) break;
                     map[cid++] = doc.Resolve(it).AsNumber() ?? 0;
+                }
                 i += 2;
             }
             else if (second is PdfNumber c2 && i + 2 < w.Items.Count)
             {
                 double wv = doc.Resolve(w.Items[i + 2]).AsNumber() ?? 0;
-                for (int cid = (int)c.Value; cid <= (int)c2.Value; cid++) map[cid] = wv;
+                int last = Math.Min((int)c2.Value, MaxCid);
+                for (int cid = Math.Max((int)c.Value, 0); cid <= last && written < MaxCidWidthEntries; cid++, written++) map[cid] = wv;
                 i += 3;
             }
             else i++;

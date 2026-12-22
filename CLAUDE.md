@@ -444,6 +444,14 @@ the feature, and the TestRunner's metadata normaliser ignores the PDF keys the p
   `Passwords` (never serialized), `ExtractAnnotations` (off, as upstream's `extract_annotations`),
   `ExtractEmbeddedFiles` (on; upstream does it unconditionally), `MaxEmbeddedFileBytes`,
   `AttachEmbeddedFileBytes`.
+- **Limits on what a file may ask for.** None of these are upstream's, and no corpus file reaches them. Nesting:
+  `PdfLexer.MaxNesting` (256, also the content parser's), `OxStructTree.MaxDepth`, chains of indirect
+  `/Length` and of object streams in `PdfDocument`. Trees by reference (page labels, form fields) keep a
+  visited set. Forms that draw forms share `PdfFormBudget` per page. Decoding: `PdfFilters.Decode` caps one stream
+  at 200 times its stored size (32 MiB to 128 MiB), or 20 times when that is more, and the document the same way (256
+  MiB to 2 GiB); a stream past it reads as empty and adds a processing warning. A loop over a range the file declares (`/W`, `/W2`, `bfrange`) counts what it
+  writes. New recursive code needs a depth limit, since a stack overflow cannot be caught. Tests:
+  `PdfHostileInputTests`, on a 1 MB stack.
 - **Encryption** (`Internal/Pdf/PdfDecryptor.cs`): the standard security handler for V1, V2, V4
   (RC4 or AESV2 through crypt filters) and V5 (AESV3, R5 and R6, algorithm 2.B), authenticating
   the user password and the owner password (algorithms 6, 7 and 2.A), the empty password last.

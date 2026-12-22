@@ -12,6 +12,7 @@
 // The generic operand reader replaces `crate::parser::parse_object` +
 // `crate::lexer::token`, which are not part of the content module but are the
 // tokenizer the content parser calls into.
+using XRay.Content.Internal.Pdf;
 using System.Globalization;
 
 namespace XRay.Content.Internal.PdfOxide.Content;
@@ -64,6 +65,7 @@ internal static class OxContentParser
     /// </summary>
     internal static List<OxOperator> ParseContentStream(byte[] data)
     {
+        using var scans = FailedScans.Begin();
         var operators = new List<OxOperator>(Math.Min(data.Length / 20, 100_000));
         int i = 0;
         int consecutiveErrors = 0;
@@ -120,6 +122,7 @@ internal static class OxContentParser
     /// </summary>
     internal static List<OxOperator> ParseContentStreamPathsOnly(byte[] data)
     {
+        using var scans = FailedScans.Begin();
         var operators = new List<OxOperator>(Math.Min(data.Length / 20, 100_000));
         int len = data.Length;
         int i = 0;
@@ -457,6 +460,7 @@ internal static class OxContentParser
     /// </summary>
     internal static List<OxOperator> ParseContentStreamTextOnly(byte[] data)
     {
+        using var scans = FailedScans.Begin();
         var operators = new List<OxOperator>(Math.Min(data.Length / 40, 50_000));
         int i = 0;
         int consecutiveErrors = 0;
@@ -590,6 +594,7 @@ internal static class OxContentParser
     /// </summary>
     internal static void ParseAndExecuteTextOnly(byte[] data, Func<OxOperator, bool> handler)
     {
+        using var scans = FailedScans.Begin();
         // Above 256 KB the prescan locates the text-bearing regions instead of
         // walking megabytes of path/colour operators byte by byte.
         if (data.Length > 256 * 1024)
@@ -658,6 +663,7 @@ internal static class OxContentParser
     /// </summary>
     internal static List<OxOperator> ParseContentStreamImagesOnly(byte[] data)
     {
+        using var scans = FailedScans.Begin();
         var operators = new List<OxOperator>(256);
         int i = 0;
         int consecutiveErrors = 0;
@@ -1593,6 +1599,38 @@ internal static class OxContentParser
 
             operands.Add(obj!);
             remaining = afterOperand;
+        }
+    }
+
+    /// <summary>
+    /// A string, array or dictionary that is never closed is scanned to the end of the stream before the parser
+    /// steps over one byte and tries again. This counts the bytes such scans have read, and once a stream has
+    /// cost too many it is taken to end where it stopped making sense.
+    /// </summary>
+    private static class FailedScans
+    {
+        private const long MaxBytes = 32L * 1024 * 1024;
+
+        [ThreadStatic] private static long _bytes;
+
+        /// <summary>A count of its own for one stream; a form drawn from inside another restores the outer one.</summary>
+        internal static Scope Begin()
+        {
+            var scope = new Scope(_bytes);
+            _bytes = 0;
+            return scope;
+        }
+
+        /// <summary>-1, "not closed", until the budget is spent; then the end of the data.</summary>
+        internal static int Unterminated(byte[] data, int start)
+        {
+            _bytes += data.Length - start;
+            return _bytes > MaxBytes ? data.Length : -1;
+        }
+
+        internal readonly ref struct Scope(long outer)
+        {
+            public void Dispose() => _bytes = outer;
         }
     }
 
@@ -2881,6 +2919,7 @@ internal static class OxContentParser
 
     private static int SkipLiteralStringRaw(byte[] data, int i)
     {
+        int start = i;
         i++; // past '('
         uint depth = 1;
         while (i < data.Length && depth > 0)
@@ -2906,11 +2945,12 @@ internal static class OxContentParser
             }
         }
 
-        return depth == 0 ? i : -1;
+        return depth == 0 ? i : FailedScans.Unterminated(data, start);
     }
 
     private static int SkipHexStringRaw(byte[] data, int i)
     {
+        int start = i;
         i++; // past '<'
         while (i < data.Length)
         {
@@ -2922,7 +2962,7 @@ internal static class OxContentParser
             i++;
         }
 
-        return -1;
+        return FailedScans.Unterminated(data, start);
     }
 
     private static int SkipNameRaw(byte[] data, int i)
@@ -2938,6 +2978,7 @@ internal static class OxContentParser
 
     private static int SkipArrayRaw(byte[] data, int i)
     {
+        int start = i;
         int pos = i + 1; // past '['
         uint depth = 1;
         while (pos < data.Length && depth > 0)
@@ -3021,11 +3062,12 @@ internal static class OxContentParser
             }
         }
 
-        return depth == 0 ? pos : -1;
+        return depth == 0 ? pos : FailedScans.Unterminated(data, start);
     }
 
     private static int SkipDictRaw(byte[] data, int i)
     {
+        int start = i;
         int pos = i + 2; // past '<<'
         uint depth = 1;
         while (pos < data.Length && depth > 0)
@@ -3086,7 +3128,7 @@ internal static class OxContentParser
             }
         }
 
-        return depth == 0 ? pos : -1;
+        return depth == 0 ? pos : FailedScans.Unterminated(data, start);
     }
 
     // ══ Generic operand reader (replaces lexer::token + parser::parse_object) ══
@@ -3097,13 +3139,13 @@ internal static class OxContentParser
     /// reference is illegal inside a content stream but the lookahead changes
     /// how many tokens are consumed, so it is reproduced here.
     /// </summary>
-    private static bool TryParseOperand(byte[] data, int pos, out int next, out OxOperand? obj)
+    private static bool TryParseOperand(byte[] data, int pos, out int next, out OxOperand? obj, int depth = 0)
     {
         int i = SkipWhitespaceAndComments(data, pos);
         next = i;
         obj = null;
 
-        if (i >= data.Length)
+        if (i >= data.Length || depth > PdfLexer.MaxNesting)
         {
             return false;
         }
@@ -3121,12 +3163,12 @@ internal static class OxContentParser
             }
 
             case (byte)'[':
-                return TryParseArray(data, i + 1, out next, out obj);
+                return TryParseArray(data, i + 1, out next, out obj, depth + 1);
 
             case (byte)'<':
                 if (i + 1 < data.Length && data[i + 1] == (byte)'<')
                 {
-                    return TryParseDictionary(data, i + 2, out next, out obj);
+                    return TryParseDictionary(data, i + 2, out next, out obj, depth + 1);
                 }
 
                 int hexEnd = SkipHexStringRaw(data, i);
@@ -3208,7 +3250,7 @@ internal static class OxContentParser
         return false;
     }
 
-    private static bool TryParseArray(byte[] data, int pos, out int next, out OxOperand? obj)
+    private static bool TryParseArray(byte[] data, int pos, out int next, out OxOperand? obj, int depth)
     {
         var items = new List<OxOperand>();
         int i = pos;
@@ -3231,7 +3273,7 @@ internal static class OxContentParser
                 return true;
             }
 
-            if (!TryParseOperand(data, i, out int afterItem, out OxOperand? item))
+            if (!TryParseOperand(data, i, out int afterItem, out OxOperand? item, depth))
             {
                 obj = null;
                 next = i;
@@ -3243,7 +3285,7 @@ internal static class OxContentParser
         }
     }
 
-    private static bool TryParseDictionary(byte[] data, int pos, out int next, out OxOperand? obj)
+    private static bool TryParseDictionary(byte[] data, int pos, out int next, out OxOperand? obj, int depth)
     {
         var entries = new Dictionary<string, OxOperand>(StringComparer.Ordinal);
         int i = pos;
@@ -3275,7 +3317,7 @@ internal static class OxContentParser
             (string key, int afterKey) = ParseNameWithEscapes(data, i);
             i = SkipWhitespaceAndComments(data, afterKey);
 
-            if (TryParseOperand(data, i, out int afterValue, out OxOperand? value))
+            if (TryParseOperand(data, i, out int afterValue, out OxOperand? value, depth))
             {
                 entries[key] = value!;
                 i = afterValue;
