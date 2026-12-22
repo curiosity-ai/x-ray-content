@@ -212,6 +212,11 @@ public sealed class PdfExtractor : IExtractor
 
         doc.MimeType = mimeType;
 
+        // Text whose font maps nothing is a guess: such a page is one to read as an image, as a scan is.
+        var unmappedPages = PdfPageFacts.UnmappedPages(pdf);
+        var scannedPages = scanDetection.ScannedPageNumbers(PdfScanDetect.DefaultScannedMinConfidence);
+        if (unmappedPages.Count > 0) scannedPages = [.. new SortedSet<uint>([.. scannedPages, .. unmappedPages])];
+
         doc.Metadata = new Metadata
         {
             Title = meta.Title,
@@ -235,7 +240,8 @@ public sealed class PdfExtractor : IExtractor
                     Height = meta.Height,
                     PageCount = meta.PageCount,
                     ScannedConfidence = (float)scanDetection.Confidence,
-                    ScannedPages = scanDetection.ScannedPageNumbers(PdfScanDetect.DefaultScannedMinConfidence),
+                    ScannedPages = scannedPages,
+                    FabricatedTextPages = unmappedPages,
                     RequiresPassword = meta.Encryption?.RequiresPassword,
                     AuthenticatedAs = meta.Encryption is { Supported: true } ea && ea.Authenticated != PdfAuthentication.None
                         ? ea.Authenticated.ToString().ToLowerInvariant() : null,
@@ -250,6 +256,7 @@ public sealed class PdfExtractor : IExtractor
         };
         doc.Metadata.Additional["extraction_method"] =
             System.Text.Json.JsonSerializer.SerializeToElement("native");
+        doc.Metadata.Additional["pdf_page_coordinate_frames"] = PdfPageFacts.CoordinateFrames(pdf);
 
         if (meta.CatalogVersion is not null)
             doc.Metadata.Additional["pdf_catalog_version"] =

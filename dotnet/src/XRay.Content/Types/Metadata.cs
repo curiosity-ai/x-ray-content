@@ -313,6 +313,12 @@ public sealed class PdfMetadata
     /// <summary>One-based page numbers graded at or above the configured confidence.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public List<uint>? ScannedPages { get; set; }
 
+    /// <summary>
+    /// One-based page numbers whose text no font in the file maps to characters, so that what was extracted is a guess.
+    /// They are also in <see cref="ScannedPages"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public List<uint>? FabricatedTextPages { get; set; }
+
     // ---- Port additions (no upstream counterpart); null for an unencrypted document. ----
 
     /// <summary>

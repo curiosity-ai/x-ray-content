@@ -99,6 +99,7 @@ internal static class OxPageExtractor
         var (spans, mcWins, placedPdfKeep, preserved) = ExtractSpans(doc, pageIndex, page, painted, result.ScriptBaselines);
         doc.NativeText[pageIndex] = TextCoverage(spans, (float)llx, (float)lly, (float)urx, (float)ury);
         if (spans.Count == 0) return result;
+        doc.MappingCounts[pageIndex] = PdfPageFacts.MappingCounts(spans);
 
         var chars = ExtractChars(doc, pageIndex, page, painted, placedPdfKeep);
 

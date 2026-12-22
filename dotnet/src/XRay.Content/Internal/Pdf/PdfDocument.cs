@@ -648,6 +648,9 @@ public sealed partial class PdfDocument
     /// </summary>
     internal Dictionary<int, (int Glyphs, float AreaRatio)> NativeText { get; } = new();
 
+    /// <summary>What each page read so far has of characters no font maps (<see cref="PdfPageFacts.MappingCounts"/>).</summary>
+    internal Dictionary<int, (int Unmapped, int Total)> MappingCounts { get; } = new();
+
     /// <summary>The tables the structure tree declares, collected as the pages are read.</summary>
     internal List<XRay.Content.Types.Table> TaggedTables { get; } = new();
 
