@@ -339,16 +339,17 @@ public class OxTextShowingTests
     }
 
     [Fact]
-    public void AVerticalSpaceSpanIsTallRatherThanWide()
+    public void ASpaceOfAVerticalFontRunsDownThePage()
     {
-        // Column detection reads width against height to decide a span's orientation.
+        // A vertical run is a line turned a quarter clockwise: its width is its length along the column.
         var ex = Extractor(CidFont("Identity-V"), wmode: 1);
 
         ex.InsertSpaceAsSpan();
 
         OxTextSpan space = Assert.Single(ex.Spans);
-        Assert.Equal(10.0f, space.Bbox.Width, 4);
-        Assert.Equal(2.5f, space.Bbox.Height, 4);
+        Assert.Equal(-90.0f, space.RotationDegrees);
+        Assert.Equal(2.5f, space.Bbox.Width, 4);
+        Assert.Equal(10.0f, space.Bbox.Height, 4);
     }
 
     [Theory]

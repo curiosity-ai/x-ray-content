@@ -223,6 +223,7 @@ internal sealed partial class OxTextExtractor
             Mirrored = buffer.Mirrored,
         };
         span.InkXRange = buffer.UserInkRange();
+        if (span.Wmode != 0) TurnColumn(span, buffer.UserPosX, buffer.UserPosY, totalWidth);
         SpanSequenceCounter += 1;
 
         PushSpan(span, buffer.Invisible, buffer.RenderMode);
@@ -1155,6 +1156,7 @@ internal sealed partial class OxTextExtractor
         };
         SpanSequenceCounter += 1;
 
+        if (wmode != 0) TurnColumn(span, userPos.X, userPos.Y, spaceHeight);
         PushSpan(span, PaintsInvisibleText(state), state.RenderMode);
 
         // The matrix is deliberately not advanced here: the caller applies the actual TJ
@@ -1303,6 +1305,7 @@ internal sealed partial class OxTextExtractor
             Mirrored = buffer.Mirrored,
         };
         span.InkXRange = buffer.UserInkRange();
+        if (span.Wmode != 0) TurnColumn(span, buffer.UserPosX, buffer.UserPosY, totalWidth);
         SpanSequenceCounter += 1;
 
         PushSpan(span, buffer.Invisible, buffer.RenderMode);

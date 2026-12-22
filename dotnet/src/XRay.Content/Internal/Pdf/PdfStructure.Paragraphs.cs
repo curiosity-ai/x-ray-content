@@ -736,15 +736,15 @@ public static partial class PdfStructure
     }
 
     /// <summary>
-    /// Thai or Lao text above a measured gap. Neither marks the end of a sentence, so its absence does not say that the
-    /// paragraph goes on, and the gap decides. Not upstream's, which joins such paragraphs.
+    /// Thai, Lao, Burmese or Khmer text above a measured gap. Thai and Lao do not mark the end of a sentence and the others
+    /// not always, so the missing mark does not say that the paragraph goes on, and the gap decides. Not upstream's, which joins such paragraphs.
     /// </summary>
     private static bool UnpunctuatedBeforeGap(PdfParagraph current, PdfParagraph next, float[] gaps)
     {
         string text = current.Lines.LastOrDefault()?.Segments.LastOrDefault()?.Text.TrimEnd() ?? "";
         return text.Length > 0 && next.Lines.Count > 0
             && System.Text.Rune.DecodeLastFromUtf16(text, out var last, out _) == System.Buffers.OperationStatus.Done
-            && PdfSegmentSpacing.IsThaiOrLao(last)
+            && PdfSegmentSpacing.IsSoutheastAsian(last)
             && next.Lines[0].BaselineY < current.Lines[^1].BaselineY
             && CrossesGap(gaps, next.Lines[0].BaselineY, current.Lines[^1].BaselineY);
     }

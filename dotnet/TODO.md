@@ -1066,12 +1066,16 @@ rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of th
 - HTML input: the text of a table nested in a cell stays in plain output (upstream drops it), and words of neighbouring blocks in a
   cell are separated by a space (upstream joins them). This accounts for most of the remaining HTML differences.
 - PDF: where headings and paragraphs hold under 70% of the words of the page text, Markdown and HTML are the page text, as upstream
-  does. Unlike upstream, each character of Chinese, Japanese, Thai and Lao counts as a word: by white space alone a line is one
+  does. Unlike upstream, each character of Chinese, Japanese, Thai, Lao, Burmese and Khmer counts as a word: by white space alone a line is one
   word, and files lost their headings with no text missing.
-- PDF: where a paragraph's line wraps, no space is written between Thai or Lao letters, nor beside Chinese and Japanese punctuation;
-  upstream writes one. Thai and Lao paragraphs are parted by the gap between them, since neither script ends a sentence with a mark;
-  upstream joins them. Korean keeps the space, because it wraps between words and inside them alike and the page does not say which.
-  `pdf/asian-scripts/` in the corpus covers all of these. Khmer, Burmese and vertical Japanese are not covered.
+- PDF: where a paragraph's line wraps, no space is written between Thai, Lao, Burmese or Khmer letters, nor beside Chinese and Japanese
+  punctuation; upstream writes one. A phrase space at a wrap is not drawn and is lost, which Burmese, with the most of them, shows
+  most. Paragraphs in these four are parted by the gap between them where no mark ends the sentence, and `\u104B`, `\u17D4` and
+  `\u17D5` end one; upstream joins them. Korean keeps the space, because it wraps between words and inside them alike and the page does not say which.
+  `pdf/asian-scripts/` in the corpus covers all of these. 
+- PDF: a run of a vertical font (`-V` encoding) is a line turned a quarter clockwise (`OxTextExtractor.TurnColumn`). Upstream writes
+  the column's length as a width to the left of the pen, drops long columns as off the page and sorts the rest wrongly. Vertical text
+  whose glyphs are placed one by one under a horizontal font, as browsers print it, is still read across.
 - PDF: a Thai or Lao syllable drawn glyph by glyph under one `/ActualText` is as wide as all its glyphs. Upstream ends the run at the
   first move of the pen and writes a space after it.
 - GeoJSON keeps its full JSON. TIFF frames are copied as TIFF. EMF and WMF text is read only with `OcrMode.AllImages`.
