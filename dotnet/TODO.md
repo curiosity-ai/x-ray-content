@@ -978,7 +978,7 @@ Files that match upstream 2.0.0, before and after, on the corpus at `dbf69e9` (`
 |---|---|---|---|---|
 | docx | 46 | 14 → 46 | 26 → 46 | 17 → 46 |
 | pptx | 11 | 1 → 11 | 3 → 11 | 3 → 11 |
-| pdf | 751 | 141 → 729 | 101 → 652 | 96 → 643 |
+| pdf | 751 | 141 → 729 | 101 → 647 | 96 → 638 |
 | html | 160 | 13 → 79 | 35 → 146 | 18 → 121 |
 
 Files that match in every dimension: md 345 → 773 of 775, json 5 → 285 of 285, txt 861 → 978 of 991, eml 71 → 90 of 112, epub 18 → 25 of 45,
