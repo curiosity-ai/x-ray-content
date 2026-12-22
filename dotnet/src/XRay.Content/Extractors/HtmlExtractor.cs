@@ -38,7 +38,7 @@ public sealed class HtmlExtractor : IExtractor
         // walk collects is the same either way, so only the fallback text changes.
         bool plainText = config.OutputFormat.Which == OutputFormat.Kind.Plain;
         string contentText = HtmlToMarkdown.ConvertWithStructure(html, plainText, out var structure);
-        var doc = MapStructure(structure, contentText, config.SecurityLimits);
+        var doc = MapStructure(structure, contentText, config.SecurityLimits, out bool tablesCut);
 
         // Upstream normalizes the input once, before anything reads it, so the metadata collector
         // — which runs inside its conversion — never sees a carriage return. This port collects
@@ -62,7 +62,9 @@ public sealed class HtmlExtractor : IExtractor
         if (config.OutputFormat.Which == OutputFormat.Kind.Markdown)
         {
             metadata.OutputFormat = "markdown";
-            doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(contentText);
+            // The conversion holds every table whole. Where the table-cell limit cut one, the
+            // markdown is rendered from the document instead, so both say the same.
+            if (!tablesCut) doc.PreRenderedContent = HtmlToMarkdown.NormalizeHtmlMarkdown(contentText);
         }
 
         doc.Metadata = metadata;
@@ -202,7 +204,7 @@ public sealed class HtmlExtractor : IExtractor
     /// with content but no recognised blocks.
     /// </summary>
     private static InternalDocument MapStructure(
-        HtmlStructureCollector structure, string content, SecurityLimits? limits)
+        HtmlStructureCollector structure, string content, SecurityLimits? limits, out bool tablesCut)
     {
         var budget = new SecurityBudget(limits ?? new SecurityLimits());
         var builder = new InternalDocumentBuilder("html");
@@ -210,6 +212,8 @@ public sealed class HtmlExtractor : IExtractor
         for (int i = 0; i < structure.Nodes.Count; i++)
             if (structure.Nodes[i].Parent < 0) roots.Add(i);
         WalkStructure(structure, roots, builder, budget);
+        budget.Cells.Report(builder.Warnings, "html");
+        tablesCut = budget.Cells.Exhausted;
         var doc = builder.Build();
 
         // Upstream pushes the conversion text verbatim, trailing newline and all — the html and
@@ -266,10 +270,8 @@ public sealed class HtmlExtractor : IExtractor
                 case StructureKind.Table:
                     if (node.Cells is { Count: > 0 })
                     {
-                        long cellCount = 0;
-                        foreach (var row in node.Cells) cellCount += row.Count;
-                        budget.AddCells(cellCount);
-                        b.PushTableFromCells(node.Cells, null, null);
+                        var cells = budget.Cells.Fit(node.Cells, $"table {b.TableCount + 1}");
+                        if (cells.Count > 0) b.PushTableFromCells(cells, null, null);
                     }
                     break;
                 case StructureKind.Image:

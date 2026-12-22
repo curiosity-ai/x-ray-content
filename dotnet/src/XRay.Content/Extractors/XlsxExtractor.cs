@@ -1,6 +1,7 @@
 using System.Text.Json;
 using XRay.Content.Core;
 using XRay.Content.Core.Ocr;
+using XRay.Content.Internal.Excel;
 using XRay.Content.Internal.Ooxml;
 using XRay.Content.Types;
 
@@ -55,12 +56,14 @@ public sealed class XlsxExtractor : IExtractor
             _ => ".xlsx",
         };
 
+        var budget = SecurityBudget.FromConfig(config);
         bool officeMetadata = extension is ".xlsx" or ".xlsm" or ".xlam" or ".xltm";
         var workbook = extension == ".xlsb"
-            ? XlsbReader.Read(content, config.Options.ExcelNumberFormats)
-            : XlsxReader.Read(content, officeMetadata, config.Options.ExcelNumberFormats);
-        TableBudget.ChargeSheets(SecurityBudget.FromConfig(config), workbook.Sheets.Select(sh => sh.TableCells));
-        var doc = WorkbookToInternalDocument(workbook);
+            ? XlsbReader.Read(content, config.Options.ExcelNumberFormats, budget)
+            : XlsxReader.Read(content, officeMetadata, config.Options.ExcelNumberFormats, budget);
+        var doc = WorkbookToInternalDocument(workbook, budget);
+        doc.ProcessingWarnings.AddRange(workbook.Warnings);
+        budget.Cells.Report(doc.ProcessingWarnings, "excel");
         doc.MimeType = mimeType;
         // A workbook's pictures are not cells, so nothing above records them; the OCR pass reads
         // them off the document. `xl/media/` is the OOXML store, `Pictures/` the ODF one.
@@ -68,9 +71,9 @@ public sealed class XlsxExtractor : IExtractor
         return doc;
     }
 
-    private static InternalDocument WorkbookToInternalDocument(ExcelWorkbook workbook)
+    private static InternalDocument WorkbookToInternalDocument(ExcelWorkbook workbook, SecurityBudget budget)
     {
-        var doc = BuildInternalDocument(workbook);
+        var doc = SheetDocument.Build(workbook.Sheets, HiddenSheetNames(workbook), budget);
 
         var excelMeta = new ExcelMetadata
         {
@@ -120,90 +123,13 @@ public sealed class XlsxExtractor : IExtractor
     /// </summary>
     /// <remarks>
     /// A sheet's own content carries no visibility flag; only the workbook's sheet list says
-    /// which are hidden, and the reader records that as metadata.
+    /// which are hidden, and the reader records that as metadata. A hidden sheet's heading says so,
+    /// which keeps hidden content distinguishable from visible content in the extracted text.
     /// </remarks>
     private static HashSet<string> HiddenSheetNames(ExcelWorkbook workbook) =>
         workbook.Metadata.TryGetValue("hidden_sheets", out string? names)
             ? new HashSet<string>(names.Split(", "), StringComparer.Ordinal)
             : new HashSet<string>(StringComparer.Ordinal);
-
-    /// <summary>
-    /// The suffix a hidden sheet's heading carries, so hidden content stays distinguishable from
-    /// visible content in the extracted text.
-    /// </summary>
-    private static string HiddenSuffix(HashSet<string> hiddenSheets, string sheetName) =>
-        hiddenSheets.Contains(sheetName) ? " (hidden)" : "";
-
-    private static InternalDocument BuildInternalDocument(ExcelWorkbook workbook)
-    {
-        var builder = new InternalDocumentBuilder("excel");
-        var pages = new List<PageContent>(workbook.Sheets.Count);
-        var hiddenSheets = HiddenSheetNames(workbook);
-
-        for (int i = 0; i < workbook.Sheets.Count; i++)
-        {
-            var sheet = workbook.Sheets[i];
-            uint pageNumber = (uint)(i + 1);
-            string? nameOpt = sheet.Name.Length == 0 ? null : sheet.Name;
-
-            if (sheet.TableCells is { Count: > 0 } cells)
-            {
-                if (sheet.Name.Length > 0)
-                    builder.PushHeading(2, sheet.Name + HiddenSuffix(hiddenSheets, sheet.Name), null, null);
-                builder.PushTableFromCells(cells, pageNumber, null);
-
-                string pageContent = sheet.Name.Length == 0
-                    ? sheet.Markdown
-                    : $"## {EscapeSheetNameForHeading(sheet.Name)}\n\n{sheet.Markdown}";
-
-                var table = new Table
-                {
-                    Cells = cells.Select(r => new List<string>(r)).ToList(),
-                    Markdown = sheet.Markdown,
-                    PageNumber = pageNumber,
-                };
-                pages.Add(new PageContent
-                {
-                    PageNumber = pageNumber,
-                    Content = pageContent,
-                    Tables = new List<Table> { table },
-                    IsBlank = false,
-                    SheetName = nameOpt,
-                });
-            }
-            else
-            {
-                string content = nameOpt is null ? "" : $"## {EscapeSheetNameForHeading(nameOpt)}\n\n";
-                pages.Add(new PageContent
-                {
-                    PageNumber = pageNumber,
-                    Content = content,
-                    IsBlank = true,
-                    SheetName = nameOpt,
-                });
-            }
-        }
-
-        var doc = builder.Build();
-        doc.PrebuiltPages = pages;
-        return doc;
-    }
-
-    private static readonly char[] InlineMetachars = { '\\', '`', '*', '_', '[', ']', '<', '>', '!' };
-
-    private static string EscapeSheetNameForHeading(string name)
-    {
-        name = name.TrimStart();
-        var sb = new System.Text.StringBuilder(name.Length + 8);
-        for (int i = 0; i < name.Length; i++)
-        {
-            char ch = name[i];
-            bool needsEscape = (i == 0 && ch is '#' or '>' or '-' or '*' or '+' or '~') || Array.IndexOf(InlineMetachars, ch) >= 0;
-            if (needsEscape) sb.Append('\\');
-            sb.Append(ch);
-        }
-        return sb.ToString();
-    }
 
     private static JsonElement JsonString(string s) =>
         JsonDocument.Parse(JsonSerializer.Serialize(s)).RootElement.Clone();

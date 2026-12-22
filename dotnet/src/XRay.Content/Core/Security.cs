@@ -9,7 +9,9 @@ namespace XRay.Content.Core;
 /// <remarks>
 /// Deliberately conservative: every value here is high enough that no legitimate document in
 /// the corpus comes near it, and low enough that a document engineered to exhaust memory or CPU
-/// is stopped before it does. The defaults are upstream's, value for value.
+/// is stopped before it does. The defaults are upstream's, value for value, except
+/// <see cref="MaxTableCells"/>. Every limit refuses the document, again except
+/// <see cref="MaxTableCells"/>, which keeps what was read up to it.
 /// </remarks>
 public sealed class SecurityLimits
 {
@@ -50,9 +52,19 @@ public sealed class SecurityLimits
     [JsonPropertyName("max_xml_depth")]
     public long MaxXmlDepth { get; set; } = 1024;
 
-    /// <summary>Maximum total table cells across one document.</summary>
+    /// <summary>
+    /// Maximum table cells kept from one document (1,000,000). Only cells that hold something
+    /// count.
+    /// </summary>
+    /// <remarks>
+    /// Unlike the other limits this one truncates: extraction keeps the cells in reading order —
+    /// row by row, sheet by sheet, table by table — until the limit, stops there, and adds a
+    /// <see cref="Types.ProcessingWarning"/> naming the limit, how many cells were kept and what was
+    /// cut short or left out. A document over it never fails. Upstream's default is 100,000, which
+    /// ordinary workbooks pass.
+    /// </remarks>
     [JsonPropertyName("max_table_cells")]
-    public long MaxTableCells { get; set; } = 100_000;
+    public long MaxTableCells { get; set; } = 1_000_000;
 
     /// <summary>
     /// Maximum number of pages in a single document. <c>null</c> means unlimited.
@@ -171,7 +183,14 @@ public sealed class SecurityBudget
         _maxEntityLength = limits.MaxEntityLength;
         _maxContentSize = limits.MaxContentSize;
         _maxTableCells = limits.MaxTableCells;
+        Cells = new Internal.Tables.CellAllowance(limits.MaxTableCells);
     }
+
+    /// <summary>
+    /// The table cells this document may still keep. Extractors charge cells here, where reaching
+    /// the limit truncates; <see cref="AddCells"/> is the counter that refuses.
+    /// </summary>
+    internal Internal.Tables.CellAllowance Cells { get; }
 
     /// <summary>The budget a config asks for, or the defaults when it names none.</summary>
     public static SecurityBudget FromConfig(ExtractionConfig config) =>
@@ -250,7 +269,11 @@ public sealed class SecurityBudget
     /// applies to the value, attribute names being short by construction.</summary>
     public void CheckAttr(string name, string value) => CheckEntity(value);
 
-    /// <summary>Account for <paramref name="count"/> more table cells.</summary>
+    /// <summary>
+    /// Account for <paramref name="count"/> more table cells, refusing past
+    /// <see cref="SecurityLimits.MaxTableCells"/>. This library's own extractors truncate at that
+    /// limit instead and do not call it.
+    /// </summary>
     public void AddCells(long count)
     {
         _cells = SaturatingAdd(_cells, count);
@@ -448,7 +471,10 @@ public sealed class ValidationException : Exception
     public ValidationException(string message) : base(message) { }
 }
 
-/// <summary>Charging rules for tabular input, shared by the spreadsheet extractors.</summary>
+/// <summary>
+/// Charging rules for tabular input that refuse past <see cref="SecurityLimits.MaxTableCells"/>.
+/// The library's own spreadsheet extractors truncate at that limit instead and do not use it.
+/// </summary>
 public static class TableBudget
 {
     /// <summary>

@@ -965,6 +965,27 @@ counts their output as "rust failed, C# produced output".
       annotations, Photoshop list paragraphs as list items. The composite image is deliberately
       not offered to the OCR pass — producing it means rendering, which this extractor never does.
 
+## Deliberate deviations from upstream: spreadsheets and tables (2026-12-22)
+
+Each one is a case where the file says something upstream loses or misstates. A golden that differs for one of these
+reasons is not a regression.
+
+- **`max_table_cells` is 1,000,000, not 100,000,** counts filled cells only, and cuts inside a row. Upstream cuts at whole
+  rows. Blank grid positions are bounded apart from it (`Internal/Tables/CellAllowance.cs`), so one cell at `XFD1048576`
+  costs one cell. A used range that is nearly all blank loses its blank rows and columns, with a warning. The limit also
+  cuts HTML, ODT, ODP, CSV, DBF and Numbers tables, where upstream refuses or does not count.
+- **Comments, shapes and charts are document text.** Upstream has comments and hyperlinks as a metadata string and reads
+  no drawings. Links are `Uris` here as well; `hyperlinks_<sheet>` is kept for parity.
+- **Error cells read `#DIV/0!`,** as Excel shows them, where upstream prints `#ERR: Div0`.
+- **An ODS formula error** reads as the paragraph the cell shows; its value attribute is an empty string. ODS cell text
+  follows OpenDocument's white space rule and keeps tabs and line breaks.
+- **An `.xls` that is a zip** is read as the XLSX, XLSB or ODS it is. Upstream fails.
+- **A malformed sheet or `content.xml`** keeps the cells before the damage, with a warning.
+- **A chart inside an `.xls` sheet** no longer overwrites the sheet's first cells with its cached numbers.
+- **Pre-BIFF8 strings** are decoded with the workbook's code page.
+
+Ported on the way: fifteen-digit rounding of numbers without a format (office-98), the 1904 date system (office-60).
+
 ## Upstream sync, 2026-12-22
 
 `vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it

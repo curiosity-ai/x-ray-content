@@ -21,6 +21,9 @@ internal sealed class ExcelCellFormats
     /// <summary>A workbook whose cells are all rendered as bare numbers.</summary>
     public static ExcelCellFormats Empty { get; } = new();
 
+    /// <summary>Whether the workbook counts days from 1 January 1904 rather than from 1900.</summary>
+    public bool Date1904 { get; set; }
+
     private readonly Dictionary<int, string> _codes = new();
     private readonly List<int> _cellFormats = new();
 
@@ -55,5 +58,5 @@ internal sealed class ExcelCellFormats
     /// reader's own rendering stands.
     /// </summary>
     public string? Render(int cellFormatIndex, double value) =>
-        _cellFormats.Count == 0 ? null : ExcelNumberFormat.Apply(CodeFor(cellFormatIndex), value);
+        _cellFormats.Count == 0 ? null : ExcelNumberFormat.Apply(CodeFor(cellFormatIndex), value, Date1904);
 }

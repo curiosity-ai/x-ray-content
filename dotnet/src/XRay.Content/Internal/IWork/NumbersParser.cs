@@ -474,15 +474,26 @@ internal static class NumbersParser
             ? text
             : null;
 
+    /// <summary>The largest table Numbers makes.</summary>
+    private const int MaxRows = 1_000_000, MaxColumns = 1_000;
+
+    /// <summary>The largest table whose untouched rows are still written out at full width.</summary>
+    private const long MaxPaddedCells = 4_000_000;
+
+    private static void Widen(List<string> row, int columns)
+    {
+        while (row.Count < columns) row.Add("");
+    }
+
     private static (string Name, List<List<string>> Cells)? ParseTable(
         ulong tableId, Dictionary<ulong, List<IwaObject>> objects, List<ProcessingWarning> warnings)
     {
         if (ObjectForType(objects, tableId, TableModelArchiveType) is not { } model) return null;
         var fields = ParseProtoFields(model.Payload);
         string name = ParseTableName(fields);
-        // A dimension that does not fit an int is treated as absent: the grid below is
-        // allocated eagerly, and upstream keeps that honest with a cell budget this port
-        // has no equivalent of.
+        // A dimension that does not fit an int is treated as absent. The size is a claim of a few
+        // bytes, so it is held to what Numbers itself allows, and a row takes up its width only
+        // once a tile fills it.
         int rows = FieldInt(fields, Field.TableRows) ?? 0;
         int columns = FieldInt(fields, Field.TableColumns) ?? 0;
         if (rows == 0 || columns == 0) return null;
@@ -491,14 +502,18 @@ internal static class NumbersParser
         var dataStoreFields = ParseProtoFields(dataStore);
         var (strings, richStrings) = ParseTableDictionaries(dataStoreFields, objects);
 
-        var cells = new List<List<string>>(rows);
-        for (int row = 0; row < rows; row++) cells.Add(Enumerable.Repeat("", columns).ToList());
+        rows = Math.Clamp(rows, 0, MaxRows);
+        columns = Math.Clamp(columns, 0, MaxColumns);
+        var cells = new List<List<string>>();
+        for (int row = 0; row < rows; row++) cells.Add(new List<string>());
 
         if (FirstBytes(dataStoreFields, Field.DataStoreTiles) is { } tileStorage)
         {
             var context = new TableFillContext(strings, richStrings, name, warnings);
-            FillTableTiles(tileStorage, objects, cells, context);
+            FillTableTiles(tileStorage, objects, cells, columns, context);
         }
+        if ((long)rows * columns <= MaxPaddedCells)
+            foreach (var row in cells) Widen(row, columns);
         return (name, cells);
     }
 
@@ -575,6 +590,7 @@ internal static class NumbersParser
         ReadOnlyMemory<byte> tileStorage,
         Dictionary<ulong, List<IwaObject>> objects,
         List<List<string>> cells,
+        int columns,
         TableFillContext context)
     {
         var storageFields = ParseProtoFields(tileStorage);
@@ -589,12 +605,12 @@ internal static class NumbersParser
 
             long rowOffset = (long)tileIndex * tileSize;
             if (rowOffset > int.MaxValue) throw new NumbersFormatException("Numbers tile row offset overflow");
-            FillTile(tile.Payload, (int)rowOffset, cells, context);
+            FillTile(tile.Payload, (int)rowOffset, cells, columns, context);
         }
     }
 
     private static void FillTile(
-        ReadOnlyMemory<byte> payload, int rowOffset, List<List<string>> cells, TableFillContext context)
+        ReadOnlyMemory<byte> payload, int rowOffset, List<List<string>> cells, int columns, TableFillContext context)
     {
         foreach (var rowInfo in FieldBytes(ParseProtoFields(payload), Field.TileRowInfo))
         {
@@ -623,6 +639,7 @@ internal static class NumbersParser
                 wideOffsets = false;
             }
 
+            Widen(cells[(int)rowIndex], columns);
             FillRow(cells[(int)rowIndex], storage.Span, offsets.Span, wideOffsets, context);
         }
     }

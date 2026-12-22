@@ -30,6 +30,37 @@ internal sealed class BiffFormulaContext
 
     /// <summary>BIFF5 and earlier pack row/column operands more tightly than BIFF8 does.</summary>
     public bool IsPreBiff8 => Biff != BiffVersion.Biff8;
+
+    /// <summary>
+    /// The encoding of a pre-BIFF8 workbook's strings, which are bytes in the code page its
+    /// CODEPAGE record names. BIFF8 strings say for themselves how they are stored.
+    /// </summary>
+    private Encoding _bytes = Encoding.GetEncoding(1252);
+
+    /// <summary>Take the workbook's code page; one this platform does not know changes nothing.</summary>
+    public void SetCodePage(int codePage)
+    {
+        // CodePage [MS-XLS 2.4.52]: Excel writes its own numbers for Macintosh Roman and Latin 1.
+        int known = codePage switch { 0x8000 => 10000, 0x8001 => 1252, 1200 => 1252, _ => codePage };
+        try { _bytes = Encoding.GetEncoding(known); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException) { }
+    }
+
+    /// <summary>A string counted by 16 bits: LABEL, RSTRING, STRING.</summary>
+    public string LongString(byte[] b, int at, int end) => IsPreBiff8
+        ? Bytes(b, at + 2, BiffReader.U16(b, at), end)
+        : BiffReader.ReadXlString(b, at);
+
+    /// <summary>A string counted by 8 bits: BOUNDSHEET, chart text, a pre-BIFF8 FORMAT.</summary>
+    public string ShortString(byte[] b, int at, int end) => IsPreBiff8
+        ? Bytes(b, at + 1, at < b.Length ? b[at] : 0, end)
+        : BiffReader.ReadShortXlString(b, at);
+
+    private string Bytes(byte[] b, int at, int count, int end)
+    {
+        count = Math.Min(count, Math.Min(end, b.Length) - at);
+        return count <= 0 ? "" : _bytes.GetString(b, at, count);
+    }
 }
 
 /// <summary>
@@ -349,7 +380,7 @@ internal static class BiffFormula
                     // PtgNum
                     stack.Add(f.Length);
                     if (p + 8 > limit) throw Eos("formula");
-                    f.Append(BiffReader.FormatNumber(BitConverter.Int64BitsToDouble(BitConverter.ToInt64(data, p))));
+                    f.Append(Excel.ExcelNumberFormat.General(BitConverter.Int64BitsToDouble(BitConverter.ToInt64(data, p))));
                     Advance(8);
                     break;
                 }
@@ -516,51 +547,6 @@ internal static class BiffFormula
 
         if (stack.Count != 1) throw InvalidFormula(stack.Count);
         return f.ToString();
-    }
-
-    /// <summary>Entries a single sheet contributes to workbook metadata before it is truncated.</summary>
-    private const int MaxMetadataEntriesPerSheet = 200;
-
-    /// <summary>
-    /// A sheet's formulas as <c>cell=formula</c> entries joined by <c>"; "</c>, or null when the
-    /// sheet has none.
-    /// </summary>
-    /// <remarks>
-    /// The cell reference is relative to the top-left of the block of cells that carry formulas,
-    /// not to the sheet: a lone formula anywhere on a sheet is reported as <c>A1</c>. That is what
-    /// the formula range gives, and the entries are a summary of what the sheet computes rather
-    /// than a map of where. Cells whose formula decoded to nothing — shared and array formulas
-    /// defined in another cell — are skipped, but they still count towards the grid origin.
-    /// </remarks>
-    public static string? CollectSheetFormulas(List<List<string>>? grid)
-    {
-        if (grid is null) return null;
-        var entries = new List<string>();
-        for (int r = 0; r < grid.Count && entries.Count < MaxMetadataEntriesPerSheet; r++)
-        {
-            var row = grid[r];
-            for (int c = 0; c < row.Count; c++)
-            {
-                if (row[c].Length == 0) continue;
-                entries.Add($"{ColumnLetters(c)}{(r + 1).ToString(CultureInfo.InvariantCulture)}={row[c]}");
-                if (entries.Count >= MaxMetadataEntriesPerSheet) break;
-            }
-        }
-        return entries.Count == 0 ? null : string.Join("; ", entries);
-    }
-
-    /// <summary>A zero-based column index as spreadsheet column letters, "A", "Z", "AA".</summary>
-    private static string ColumnLetters(int col)
-    {
-        var letters = new StringBuilder();
-        int n = col;
-        while (true)
-        {
-            letters.Insert(0, (char)('A' + n % 26));
-            n = n / 26 - 1;
-            if (n < 0) break;
-        }
-        return letters.ToString();
     }
 
     /// <summary>A 3d reference names its sheet through the XTI table.</summary>

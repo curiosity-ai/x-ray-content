@@ -66,6 +66,7 @@ internal static class OdfContentParser
         }
 
         ExtractHeadersFooters(archive, builder);
+        budget.Cells.Report(builder.Warnings, "odt");
         return builder.Build();
     }
 
@@ -112,10 +113,8 @@ internal static class OdfContentParser
                     var cells = ExtractTableCells(node);
                     if (cells.Count > 0)
                     {
-                        long cellCount = 0;
-                        foreach (var row in cells) cellCount += row.Count;
-                        budget.AddCells(cellCount);
-                        builder.PushTableFromCells(cells, null, null);
+                        cells = budget.Cells.Fit(cells, $"table {builder.TableCount + 1}");
+                        if (cells.Count > 0) builder.PushTableFromCells(cells, null, null);
                     }
                     break;
                 }

@@ -246,7 +246,7 @@ public sealed class NumbersExtractor : IExtractor
         using var archive = ZipBombValidator.OpenValidated(stream, config.SecurityLimits);
 
         var data = NumbersParser.Parse(archive);
-        var doc = Build(data);
+        var doc = Build(data, SecurityBudget.FromConfig(config));
         doc.MimeType = mimeType;
         foreach (var warning in data.Warnings) doc.ProcessingWarnings.Add(warning);
         return doc;
@@ -257,7 +257,7 @@ public sealed class NumbersExtractor : IExtractor
     /// heading above the tables it holds, matching the xlsx/ods convention of headinging a
     /// sheet independently of its content rather than folding it into a table title.
     /// </summary>
-    private static InternalDocument Build(NumbersData data)
+    private static InternalDocument Build(NumbersData data, SecurityBudget budget)
     {
         var builder = new InternalDocumentBuilder("numbers");
         if (data.Metadata.Title is not null || data.Metadata.Authors is not null)
@@ -282,8 +282,10 @@ public sealed class NumbersExtractor : IExtractor
             }
 
             builder.PushHeading(table.SheetName is not null ? (byte)2 : (byte)1, table.Name, null, null);
-            builder.PushTableFromCells(table.Cells, null, null);
+            var cells = budget.Cells.Fit(table.Cells, $"table \"{table.Name}\"");
+            if (cells.Count > 0) builder.PushTableFromCells(cells, null, null);
         }
+        budget.Cells.Report(builder.Warnings, "numbers");
 
         return builder.Build();
     }
