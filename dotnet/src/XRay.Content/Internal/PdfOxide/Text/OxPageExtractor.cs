@@ -57,6 +57,9 @@ internal static class OxPageExtractor
         /// </remarks>
         public List<OxTextSpan> HierarchySpans = new();
 
+        /// <summary>Whether every span list has the order of the structure tree, as a tagged right-to-left page does.</summary>
+        public bool InTreeOrder;
+
         /// <summary><see cref="HierarchySpans"/> with raised and lowered text on its own baseline.</summary>
         public List<OxTextSpan> PreservedScriptSpans = new();
 
@@ -153,9 +156,17 @@ internal static class OxPageExtractor
             ? OxStructureOrder.McidOrderForPage(doc, pageIndex)
             : null;
         if (mcidOrder is { Count: > 0 })
-            result.Text.Spans = OxPageOrder.PageReadingOrder(
-                result.Text.Spans, OxCharXOffsets.GetPageRotation(doc, pageIndex),
+        {
+            List<OxTextSpan> InTreeOrder(List<OxTextSpan> page) => OxPageOrder.PageReadingOrder(
+                page, OxCharXOffsets.GetPageRotation(doc, pageIndex),
                 ((float)llx, (float)lly, (float)urx, (float)ury), mcidOrder);
+            result.Text.Spans = InTreeOrder(result.Text.Spans);
+            result.HierarchySpans = InTreeOrder(hierarchySpans);
+            result.PreservedScriptSpans = InTreeOrder(preserved);
+            OxRtlOrder.KeepWordBoundaries(result.HierarchySpans);
+            OxRtlOrder.KeepWordBoundaries(result.PreservedScriptSpans);
+            result.InTreeOrder = true;
+        }
         else
         {
             result.TextFlow = new List<OxTextSpan>(hierarchySpans);

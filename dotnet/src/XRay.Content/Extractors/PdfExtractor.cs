@@ -796,6 +796,7 @@ public sealed class PdfExtractor : IExtractor
                     List<PdfPageText.LineSeg> lines;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? structureSpans = null, preservedSpans = null;
                     List<XRay.Content.Internal.PdfOxide.OxTextSpan>? wordSpans = null;
+                    bool inTreeOrder = false;
                     float structurePageWidth = 0f, structurePageHeight = 0f;
                     if (options.UsePortedPdfSpans)
                     {
@@ -820,6 +821,7 @@ public sealed class PdfExtractor : IExtractor
                         // see PdfOxideSegments — so it keeps the spans whole rather than the
                         // assembler's lines.
                         structureSpans = oxResult.HierarchySpans;
+                        inTreeOrder = oxResult.InTreeOrder;
                         preservedSpans = oxResult.PreservedScriptSpans;
                         structurePageWidth = oxPage.PageWidth;
                         structurePageHeight = oxPage.PageHeight;
@@ -833,7 +835,7 @@ public sealed class PdfExtractor : IExtractor
                     // those yet.
                     segs = structureSpans is not null
                         ? PdfOxideSegments.FromPage(
-                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i))
+                            structureSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i), ordered: inTreeOrder)
                         : PdfStructure.SegmentsFromLines(lines);
                     // Paragraphs mark raised and lowered text; tables read it folded into its line.
                     if (preservedSpans is not null)
@@ -841,7 +843,7 @@ public sealed class PdfExtractor : IExtractor
                         marks = PdfTableScripts.Of(preservedSpans);
                         marked = PdfOxideSegments.FromPage(
                             preservedSpans, structurePageWidth, structurePageHeight, PdfPageView.Of(pdf, i),
-                            preserveScripts: true, headingRoles?.GetValueOrDefault(i));
+                            preserveScripts: true, headingRoles?.GetValueOrDefault(i), inTreeOrder);
                     }
                     // The detector is fed words, not show-operator runs (upstream calls
                     // `extract_words`), and those come off their own pipeline: the word
