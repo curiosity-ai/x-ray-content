@@ -99,7 +99,26 @@ internal static class HtmlToMarkdown
         var root = HtmlDom.Parse(prepared, out bool flattened, out bool repaired);
         if (structure is not null) structure.DepthLimitReached = flattened;
         if (filter is not null) DropFurniture(root, filter);
+        KeepPageForm(root);
         return WithRoomFor(root, () => Convert(html, repaired || HasCustomElementTags(prepared), root, structure, plainText, options));
+    }
+
+    /// <summary>
+    /// A form is left out as interface, but a page may be written inside one from end to end (every ASP.NET Web Forms
+    /// page is). Upstream returns such a page empty; here a form is a block of the page when no text stands outside one.
+    /// </summary>
+    private static void KeepPageForm(HNode root)
+    {
+        var forms = new List<HNode>();
+        var pending = new Stack<HNode>([root]);
+        while (pending.TryPop(out var node))
+        {
+            if (node.Tag == "form") { forms.Add(node); continue; }
+            if (node.Tag is null && !node.IsComment && !string.IsNullOrWhiteSpace(node.Text)) return;
+            if (node.Tag is "head" or "title" or "nav" or "script" or "style" or "template" or "noscript") continue;
+            foreach (var child in node.Children) pending.Push(child);
+        }
+        foreach (var form in forms) form.Tag = "div";
     }
 
     /// <summary>Empties the <c>header</c> and <c>footer</c> elements the filter excludes (<c>apply_content_filter_to_html_options</c>).</summary>
@@ -854,7 +873,14 @@ internal static class HtmlToMarkdown
         public HtmlStructureCollector? Structure { get; init; }
     }
 
-    internal sealed class TextState { public bool Written; }
+    internal sealed class TextState
+    {
+        public bool Written;
+        public MediaEdge Media;
+    }
+
+    /// <summary>What the last nodes written began and ended with, where one of them is the text of a picture (<c>MediaBoundaryState</c>).</summary>
+    internal record struct MediaEdge(bool Pending, char First, char Last, bool FirstIsMedia);
 
     // ── table grid emission (structure collector) ────────────────────────────
     /// <summary>
@@ -1089,6 +1115,34 @@ internal static class HtmlToMarkdown
     internal static void WalkNode(HNode node, StringBuilder output, Ctx ctx)
     {
         if (node.IsComment) return;
+        var state = ctx.State;
+        var before = state.Media;
+        state.Media = default;
+        int start = output.Length;
+        WriteNode(node, output, ctx);
+
+        // The words of a picture stand apart from the words beside it (`finish_media_boundary`).
+        if (output.Length <= start) { state.Media = before; return; }
+        var now = state.Media;
+        char first = output[start];
+        char edge = char.IsWhiteSpace(first) || now.First == 0 ? first : now.First;
+        if (now.Last == 0) now.Last = output[^1];
+        if ((before.Pending || now.FirstIsMedia) && start > 0 && !char.IsWhiteSpace(output[start - 1])
+            && before.Last is not ('(' or '[' or '{') && !char.IsWhiteSpace(edge) && !".,;:!?)]}".Contains(edge))
+            output.Insert(start, ' ');
+        if (before.First != 0) now.FirstIsMedia = before.FirstIsMedia;
+        now.First = before.First != 0 ? before.First : edge;
+        state.Media = now;
+    }
+
+    private static void MarkPictureText(string text, Ctx ctx)
+    {
+        foreach (char c in text)
+            if (char.IsLetterOrDigit(c)) { ctx.State.Media = new MediaEdge(true, text[0], text[^1], true); return; }
+    }
+
+    private static void WriteNode(HNode node, StringBuilder output, Ctx ctx)
+    {
         if (node.Tag is null)
         {
             SeparateFromBlock(node, output, ctx);
@@ -1195,13 +1249,31 @@ internal static class HtmlToMarkdown
             if (node.Tag == "br" || !IsInlineContent(node)) return;
             if (node.Tag is null && node.Text.Length > 0 && char.IsWhiteSpace(node.Text[0])) return;
             if (PreviousContentBlock(node, false) is not { } block || block == "table") return;
-            while (output.Length > 0 && output[^1] is ' ' or '\t' or '\n') output.Length--;
-            EmitTableCellBreak(output, ctx);
+            SeparateBlockInCell(output, ctx);
             return;
         }
-        if (!ctx.InListItem && !ctx.InList && output.Length >= 2 && output[^1] == '\n' && output[^2] != '\n'
+        if (ctx.InListItem)
+        {
+            if (node.Tag is "h1" or "h2" or "h3" or "h4" or "h5" or "h6" or "blockquote") { StartLineInItem(output, ctx); return; }
+            // Text after a block of an item (`separate_in_list_item`): still the item's, so in its column.
+            if (node.Parent?.Tag is "ul" or "ol" || output.Length < 2 || output[^1] != '\n' || !IsInlineContent(node)) return;
+            if (PreviousContentBlock(node, false) is not { } before) return;
+            if (before is not ("h1" or "h2" or "h3" or "h4" or "h5" or "h6") && output[^2] != '\n') output.Append('\n');
+            output.Append(' ', ctx.ListIndentColumns);
+            return;
+        }
+        if (!ctx.InList && output.Length >= 2 && output[^1] == '\n' && output[^2] != '\n'
             && IsInlineContent(node) && PreviousContentBlock(node, false) is not null)
             output.Append('\n');
+    }
+
+    /// <summary>A block of an item after its first content: a line of its own, in the item's column.</summary>
+    private static void StartLineInItem(StringBuilder output, Ctx ctx)
+    {
+        if (EndsWithBareMarker(output) || output[^1] != '\n' && LastLineIsBlank(output)) return;
+        TrimTrailingWhitespace(output);
+        if (output[^1] != '\n') output.Append('\n');
+        output.Append(' ', ctx.ListIndentColumns);
     }
 
     private static bool IsInlineContent(HNode node) =>
@@ -1716,7 +1788,7 @@ internal static class HtmlToMarkdown
             output.Append("\n\n");
         }
 
-        if (ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+        if (ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
 
         var text = new StringBuilder();
         var hctx = ctx with { InHeading = true, ConvertAsInline = true };
@@ -1758,7 +1830,7 @@ internal static class HtmlToMarkdown
         if (ctx.ConvertAsInline) { output.Append(text); return; }
         if (ctx.InTableCell)
         {
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
             output.Append(text);
             return;
         }
@@ -1785,7 +1857,7 @@ internal static class HtmlToMarkdown
     {
         int contentStart = output.Length;
 
-        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|");
+        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, "\n");
         bool isListContinuation = ctx.InListItem && output.Length > 0 && !EndsWithBareMarker(output);
         bool afterCodeBlock = EndsWith(output, "```\n");
         // Inside a blockquote, sibling blocks (heading, list, table, pre) manage their own
@@ -1854,7 +1926,7 @@ internal static class HtmlToMarkdown
         while (ctx.InListItem && keptLength > 0 && output[keptLength - 1] is ' ' or '\t') keptLength--;
         string kept = output.ToString(keptLength, contentStart - keptLength);
 
-        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|");
+        bool isTableContinuation = ctx.InTableCell && output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, "\n");
         bool isListContinuation = ctx.InListItem && output.Length > 0 && !EndsWithBareMarker(output);
         bool needsLeadingSep = !ctx.InTableCell && !ctx.InListItem && !ctx.ConvertAsInline
             && output.Length > 0 && !EndsWith(output, "\n\n");
@@ -2898,6 +2970,7 @@ internal static class HtmlToMarkdown
         if (ctx.Options.InlineDataMedia == InlineDataMedia.DropElement) return;
         string text = GraphicText(node);
         ctx.Meta?.AppendText(text, ctx.InCode);
+        if (ctx.InCode || ctx.ConvertAsInline || ctx.Options.InlineDataMedia == InlineDataMedia.AltTextOnly) MarkPictureText(text, ctx);
         if (ctx.InCode) { output.Append(text); return; }
         if (ctx.ConvertAsInline || ctx.Options.InlineDataMedia == InlineDataMedia.AltTextOnly) { output.Append(MarkdownEscapes.Text(text)); return; }
 
@@ -3068,7 +3141,7 @@ internal static class HtmlToMarkdown
         if (inlineData != InlineDataMedia.DropElement) ctx.Meta?.AppendText(alt, ctx.InCode);
         if (inlineData != InlineDataMedia.Keep)
         {
-            if (inlineData == InlineDataMedia.AltTextOnly) output.Append(alt);
+            if (inlineData == InlineDataMedia.AltTextOnly) { MarkPictureText(alt, ctx); output.Append(alt); }
             return;
         }
 
@@ -3079,7 +3152,7 @@ internal static class HtmlToMarkdown
 
         // A picture in the cell of a table laid out as a list, or in a link there, is part of the page.
         bool altOnly = src.Length == 0 && alt.Length == 0 || (ctx.ConvertAsInline || ctx.InHeading) && !ctx.InLayoutCell;
-        if (ctx.InCode || altOnly) { output.Append(alt); return; }
+        if (ctx.InCode || altOnly) { MarkPictureText(alt, ctx); output.Append(alt); return; }
 
         // The alt text is escaped like a link label: an inert `alt` holding `]` and `(` would
         // otherwise close the image early and open a second, attacker-controlled link.
@@ -3107,7 +3180,14 @@ internal static class HtmlToMarkdown
     {
         ctx.Structure?.SeparateWords();
         TrimTrailingWhitespace(output);
-        if (output.Length > 0 && output[^1] != '\n') output.Append(' ');
+        if (output.Length > 0) output.Append(' ');
+    }
+
+    /// <summary>A block in a cell begins on the line of what stands before it (<c>separate_block_in_cell</c>).</summary>
+    private static void SeparateBlockInCell(StringBuilder output, Ctx ctx)
+    {
+        while (output.Length > 0 && output[^1] is ' ' or '\t' or '\n') output.Length--;
+        EmitTableCellBreak(output, ctx);
     }
 
     // ── br / hr ──────────────────────────────────────────────────────────────
@@ -3239,7 +3319,7 @@ internal static class HtmlToMarkdown
         {
             // A cell is one line, so its code is one code span (`format_preformatted_cell_content`).
             string line = DedentCodeBlock(s.Trim('\n')).Replace('\n', ' ').Replace('\r', ' ');
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
             if (line.Length > 0) RenderCodeWithEscaping(line, output);
             ctx.Structure?.PushCode(processed, language);
             return;
@@ -3363,7 +3443,7 @@ internal static class HtmlToMarkdown
         if (trimmedContent.Length == 0) return;
         if (ctx.InTableCell)
         {
-            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) EmitTableCellBreak(output, ctx);
+            if (output.Length > 0 && !EndsWith(output, "|") && !EndsWith(output, " ")) SeparateBlockInCell(output, ctx);
             output.Append(trimmedContent);
             return;
         }
@@ -3376,7 +3456,7 @@ internal static class HtmlToMarkdown
                 output.Append("\n\n");
             }
         }
-        else if (output.Length > 0)
+        else if (output.Length > 0 && !ctx.InListItem)
         {
             if (EndsWith(output, "\n\n")) output.Remove(output.Length - 1, 1);
             else if (!EndsWith(output, "\n")) output.Append("\n\n");
@@ -3385,8 +3465,11 @@ internal static class HtmlToMarkdown
         // Blank out whitespace-only lines, but keep the leading whitespace on a real content
         // line — code-block indentation and nested list markers are what makes a quoted block
         // child still read as that block.
+        bool first = true;
         foreach (var line in trimmedContent.Split('\n'))
         {
+            if (!first && ctx.InListItem) output.Append(' ', ctx.ListIndentColumns);
+            first = false;
             output.Append('>');
             if (line.AsSpan().Trim().Length > 0) output.Append(' ').Append(line);
             output.Append('\n');
@@ -3942,7 +4025,9 @@ internal static class HtmlToMarkdown
         var tableOutput = new StringBuilder();
         if (ctx.CaptureCellText) ctx.Structure!.NestedTables++;
         else ctx.Structure?.BeginTable(TableRows(node).Any() || node.Children.Exists(c => c.Tag == "caption"));
+        var suspended = ctx.CaptureCellText ? null : ctx.Structure?.SuspendAll();
         HandleTable(node, tableOutput, ctx);
+        if (suspended is not null) foreach (var capture in suspended) capture.Suspended = false;
 
         // The e-mail and e-book walker gets a nested table before the table around it; the document structure
         // has the outer one first.
@@ -4450,7 +4535,7 @@ internal static class HtmlToMarkdown
         return false;
     }
 
-    private static bool NextTextStartsWithWhitespace(HNode node)
+    private static bool WhitespaceFollows(HNode node)
     {
         var parent = node.Parent;
         if (parent is null) return false;
@@ -4460,7 +4545,7 @@ internal static class HtmlToMarkdown
             var s = siblings[i];
             if (s.IsComment) continue;
             if (s.Tag is not null) return false;
-            if (s.Text.Length > 0) return char.IsWhiteSpace(s.Text[0]);
+            if (s.Text.Length > 0) return string.IsNullOrWhiteSpace(s.Text);
         }
         return false;
     }
@@ -4468,7 +4553,7 @@ internal static class HtmlToMarkdown
     private static void AppendInlineSuffix(StringBuilder output, string suffix, bool hasCoreContent, HNode node)
     {
         if (suffix.Length == 0) return;
-        if (suffix == " " && hasCoreContent && NextTextStartsWithWhitespace(node)) return;
+        if (suffix == " " && hasCoreContent && WhitespaceFollows(node)) return;
         output.Append(suffix);
     }
 

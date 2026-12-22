@@ -236,6 +236,15 @@ internal sealed class HtmlStructureCollector
         return suspended;
     }
 
+    /// <summary>A table's text is its cells', not the paragraph's or the item's it stands in.</summary>
+    public List<Capture> SuspendAll()
+    {
+        SeparateWords();
+        var suspended = _captures.FindAll(c => !c.Suspended);
+        foreach (var capture in suspended) capture.Suspended = true;
+        return suspended;
+    }
+
     /// <summary>Text outside any block is a paragraph of its own.</summary>
     public void BeginLooseParagraph()
     {

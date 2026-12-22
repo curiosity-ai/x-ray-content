@@ -1,0 +1,80 @@
+using XRay.Content.Core;
+using XRay.Content.Types;
+using Xunit;
+
+namespace XRay.Content.Tests;
+
+/// <summary>How the blocks of a page, of a list item and of a cell stand beside the text around them.</summary>
+public class HtmlBlockFlowTests
+{
+    private static string Extract(string html, OutputFormat format) =>
+        new Extractor().Extract(ExtractInput.FromBytes(System.Text.Encoding.UTF8.GetBytes(html), "text/html"),
+            new ExtractionConfig { OutputFormat = format }).Results[0].Content.TrimEnd('\n');
+
+    private static string Markdown(string html) => Extract("<html><body>" + html + "</body></html>", OutputFormat.Markdown);
+    private static string Plain(string html) => Extract("<html><body>" + html + "</body></html>", OutputFormat.Plain);
+    private static string Json(string html) => Extract("<html><body>" + html + "</body></html>", OutputFormat.Json);
+
+    [Fact]
+    public void ATableInAParagraphIsReadOnce()
+    {
+        const string html = "<p>before<table><tr><td>cell</td></tr></table> after</p>";
+        Assert.Equal("cell\n\nbefore after", Plain(html));
+    }
+
+    [Fact]
+    public void TextAfterABlockOfAnItemStaysInTheItem()
+    {
+        Assert.Equal("- two\n  * n1\n\n  tail", Markdown("<ul><li>two<ul><li>n1</li></ul>tail</li></ul>"));
+        Assert.Equal("- c\n\n  **d**", Markdown("<ul><li><div>c</div><b>d</b></li></ul>"));
+    }
+
+    [Fact]
+    public void AHeadingAndAQuoteInAnItemBeginTheirOwnLine()
+    {
+        Assert.Equal("- q\n  ### H\n  i", Markdown("<ul><li>q<h3>H</h3>i</li></ul>"));
+        Assert.Equal("- after\n  > one\n  >\n  > two\n\n  z", Markdown("<ul><li>after<blockquote><p>one</p><p>two</p></blockquote>z</li></ul>"));
+    }
+
+    [Fact]
+    public void APageWrittenInsideOneFormIsThePage()
+    {
+        Assert.Equal("NTSB: **S**\n\ntext", Markdown("<form method=post><center>NTSB: <b>S</b></center><p>text</p></form>"));
+        Assert.Equal("text", Markdown("<form><p>search</p></form><p>text</p>"));
+    }
+
+    [Fact]
+    public void ARuleInACellIsFollowedByTheBlockAfterIt()
+    {
+        Assert.Contains("--- Q z", Json("<table><tr><td><hr><blockquote>Q</blockquote>z</td><td>x</td></tr></table>"));
+    }
+
+    [Theory]
+    [InlineData("<h2><img src=\"p.jpg\" alt=\"Photo\">DEA</h2>", "## Photo DEA")]
+    [InlineData("<h2>DEA<img src=\"p.jpg\" alt=\"Photo\"></h2>", "## DEA Photo")]
+    [InlineData("<h2><img src=\"p.jpg\" alt=\"Photo\">, 1999</h2>", "## Photo, 1999")]
+    public void TheWordsOfAPictureStandApartFromTheTextBesideIt(string html, string expected) =>
+        Assert.Equal(expected, Markdown(html));
+
+    [Fact]
+    public void ASpaceEndingAnElementIsKeptBesideAWordOnly()
+    {
+        Assert.Equal("the *name* spp.", Markdown("<p>the <i>name </i> spp.</p>"));
+        Assert.Equal("the name spp.", Plain("<p>the <i>name </i> spp.</p>"));
+    }
+
+    [Fact]
+    public void ALineBreakThatEndsThePageBreaksNothing()
+    {
+        Assert.Equal("line1", Markdown("<p>line1<br><b> </b></p>"));
+        Assert.Equal("text", Markdown("text<br>"));
+    }
+
+    [Fact]
+    public void ALinkHoldingOnlyACommentIsNamedByItsAddress() =>
+        Assert.Contains("(http://a.example/x)", Markdown("<p>see <a href=\"http://a.example/x\"><!-- logo --></a></p>"));
+
+    [Fact]
+    public void ALinkAroundAScriptKeepsWhatItSays() =>
+        Assert.Equal("ab", Markdown("<p>a<script>x()</script>b</p>"));
+}
