@@ -24,6 +24,7 @@ public static class Derive
         HtmlOutputConfig? htmlOutput = null, bool renderPagesInOutputFormat = false)
     {
         ResolveRelationships(doc);
+        AlignHeaderFlagWithRetainedGrids(doc);
         Cancel.ThrowIfRequested();
 
         string content = PlainRenderer.Render(doc);
@@ -510,8 +511,45 @@ public static class Derive
         }
     }
 
+    /// <summary>
+    /// A retained grid records the source's per-cell header roles and decides the header row of the
+    /// rendered table, so the published <see cref="Table.HasHeader"/> and <see cref="Table.Markdown"/>
+    /// have to say the same. The renderer keeps a DOCX table's first row as its header whatever the
+    /// grid says. Port of <c>align_header_flag_with_retained_grids</c>.
+    /// </summary>
+    private static void AlignHeaderFlagWithRetainedGrids(InternalDocument doc)
+    {
+        if (doc.SourceFormat == "docx") return;
+
+        foreach (var table in doc.Tables)
+        {
+            Cancel.ThrowIfRequested();
+            if (table.RetainedGrid is not { } grid || table.RetainedGridOccupancy() is null) continue;
+
+            bool sawFirstRow = false, hasHeader = false;
+            foreach (var cell in grid.Cells)
+            {
+                if (cell.Row != 0) continue;
+                sawFirstRow = true;
+                hasHeader |= cell.IsHeader;
+            }
+            if (!sawFirstRow || table.HasHeader == hasHeader) continue;
+
+            table.HasHeader = hasHeader;
+            table.Markdown = RenderCommon.TableToMarkdown(table);
+        }
+    }
+
     private static TableGrid TableToGrid(Table table)
     {
+        // The source's own grid carries its merged cells and header roles; without one that still
+        // describes the table, only a declared header row marks its cells as headers.
+        if (table.RetainedGrid is { } native && table.RetainedGridOccupancy() is not null) return native;
+
+        bool headerRow = table.HasHeaderRow;
+        Dictionary<(int, int), TableCellStyle>? styles = null;
+        foreach (var cellStyle in table.CellStyles ?? new())
+            (styles ??= new()).TryAdd(((int)cellStyle.Row, (int)cellStyle.Col), cellStyle);
         var grid = new TableGrid();
         int rows = table.Cells.Count;
         int cols = table.Cells.Count > 0 ? table.Cells.Max(r => r.Count) : 0;
@@ -522,6 +560,8 @@ public static class Derive
             var row = table.Cells[r];
             for (int c = 0; c < row.Count; c++)
             {
+                TableCellStyle? style = null;
+                styles?.TryGetValue((r, c), out style);
                 grid.Cells.Add(new GridCell
                 {
                     Content = row[c],
@@ -529,7 +569,9 @@ public static class Derive
                     Col = (uint)c,
                     RowSpan = 1,
                     ColSpan = 1,
-                    IsHeader = r == 0,
+                    IsHeader = r == 0 && headerRow,
+                    HeadingLevel = style?.HeadingLevel,
+                    StyleName = style?.StyleName,
                 });
             }
         }

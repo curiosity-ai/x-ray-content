@@ -100,7 +100,7 @@ public class RendererParityTests
             new() { "Name", "Age" },
             new() { "Alice", "30" },
         };
-        var doc = Build(b => b.PushTableFromCells(cells, null, null));
+        var doc = Build(b => b.PushTableFromCells(cells, cells[0], null, null));
         Assert.Equal("| Name | Age |\n| --- | --- |\n| Alice | 30 |\n", MarkdownRenderer.Render(doc));
         Assert.Equal(
             "<table>\n<thead>\n<tr>\n<th>Name</th>\n<th>Age</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>Alice</td>\n<td>30</td>\n</tr>\n</tbody>\n</table>\n",
