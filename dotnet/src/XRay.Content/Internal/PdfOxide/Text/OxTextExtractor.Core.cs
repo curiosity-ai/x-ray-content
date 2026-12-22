@@ -1117,20 +1117,20 @@ internal sealed partial class OxTextExtractor
         // Resolve each span's font resource alias ("F1") to the /BaseFont name the char-level
         // API already reports. After merging, so span reconstruction still keys off the raw
         // alias exactly as before.
-        var resolvedFonts = new List<string?>(Spans.Count);
+        // Neighbouring spans mostly share one alias, so its answer is kept for the next.
+        string? alias = null, baseFont = null;
+        OxMappingProvenance? provenance = null;
         foreach (var span in Spans)
         {
-            resolvedFonts.Add(
-                Fonts.TryGetValue(span.FontName, out var font) && font.BaseFont.Length > 0
-                    ? font.BaseFont
-                    : null);
-        }
-        for (int i = 0; i < Spans.Count; i++)
-        {
-            if (resolvedFonts[i] is { } baseFont)
+            if (alias != span.FontName)
             {
-                Spans[i].FontName = baseFont;
+                alias = span.FontName;
+                bool known = Fonts.TryGetValue(alias, out var font);
+                baseFont = known && font!.BaseFont.Length > 0 ? font.BaseFont : null;
+                provenance = known ? font!.Provenance() : null;
             }
+            span.Provenance = provenance;
+            if (baseFont is not null) span.FontName = baseFont;
         }
 
         var result = Spans;

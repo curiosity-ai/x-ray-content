@@ -8,7 +8,7 @@ namespace XRay.Content.Internal.Pdf;
 /// Ported from <c>xberg/src/pdf/structure/assembly.rs</c> (<c>segment_script</c>,
 /// <c>merge_adjacent_scripts</c>, <c>scripts_as_tex</c>) and the predicates of <c>pipeline.rs</c>
 /// (<c>is_edge_placed</c>, <c>is_script_unit_of</c>, <c>is_oversized_bracket_base</c>). Nested
-/// stacks are <see cref="PdfScriptStack"/>'s. Not ported: the span-provenance owners of <c>native/hierarchy/script_evidence.rs</c>.
+/// stacks are <see cref="PdfScriptStack"/>'s. Scripts proved from the page's spans are <see cref="PdfScriptEvidence"/>'s.
 /// </summary>
 internal static class PdfScripts
 {
@@ -61,6 +61,7 @@ internal static class PdfScripts
     private static Script Of(IReadOnlyList<SegmentData> segments, int index, List<int>?[]? stacks)
     {
         if (IsFullSizeAfterBracket(segments, index)) return default;
+        if (PdfScriptPart.IsAttached(segments[index])) return new Script(Kind.Superscript, true);
         var (script, _) = Based(segments, index, stacks);
         return script.Kind != Kind.None ? script : InUnit(segments, index, stacks);
     }

@@ -301,7 +301,7 @@ internal static class PdfStrayScripts
         paragraphs.AddRange(joined);
     }
 
-    private static void Refresh(PdfParagraph paragraph)
+    internal static void Refresh(PdfParagraph paragraph)
     {
         paragraph.Text = "";
         paragraph.WordCount = PdfStructure.ComputeWordCount("", paragraph.Lines);

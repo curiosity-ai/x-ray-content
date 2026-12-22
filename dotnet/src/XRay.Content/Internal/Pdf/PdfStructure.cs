@@ -39,6 +39,9 @@ public sealed class SegmentData
     /// </summary>
     internal (float Start, float End, float X, float Width)? InkXRange;
 
+    /// <summary>What <see cref="PdfScriptEvidence"/> proved this run to be, if anything.</summary>
+    internal PdfScriptPart? ScriptPart;
+
     /// <summary>
     /// Heading level (1-6) the PDF structure tree assigned, or <c>null</c> when it is unknown and
     /// must be inferred from font-size clustering.
@@ -398,6 +401,7 @@ public static partial class PdfStructure
         }
 
         MarkAuthorYearBibliographyEntries(allPageParagraphs);
+        foreach (var page in allPageParagraphs) PdfScriptEvidence.Attach(page);
         PdfDisplayMath.Split(allPageParagraphs);
         if (footnoteRule is not null)
             for (int i = 0; i < pageCount; i++)

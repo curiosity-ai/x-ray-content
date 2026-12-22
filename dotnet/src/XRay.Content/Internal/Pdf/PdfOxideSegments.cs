@@ -66,8 +66,10 @@ internal static class PdfOxideSegments
         work = RejoinInlineScripts(work, preserveScripts);
 
         var segments = new List<SegmentData>(work.Count);
-        foreach (var span in work)
+        var projected = preserveScripts ? new SegmentData?[work.Count] : null;
+        for (int i = 0; i < work.Count; i++)
         {
+            var span = work[i];
             if (span.ArtifactType is not null) continue;
             if (span.Text.Trim().Length == 0) continue;
             // Text set with a rise is drawn above its box's own baseline.
@@ -92,7 +94,9 @@ internal static class PdfOxideSegments
                     && headingRoles.TryGetValue(mcid, out byte level) ? level : null,
                 InkXRange = span.InkXRange is { } ink ? (ink.Start, ink.End, span.Bbox.X, span.Bbox.Width) : null,
             });
+            if (projected is not null) projected[i] = segments[^1];
         }
+        if (projected is not null) PdfScriptEvidence.Collect(work, projected);
         return PdfStructure.DedupeRedrawnSegments(WithoutObliqueWatermarks(segments));
     }
 

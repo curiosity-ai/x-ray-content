@@ -28,7 +28,7 @@ public static partial class PdfStructure
 
         /// <summary>A script joins its base without a space, whatever the gap between their boxes.</summary>
         public bool JoinsAsScript(SegmentData previous, SegmentData next) =>
-            !PdfSegmentSpacing.HasBoundarySpace(previous, next)
+            PdfScriptPart.Joins(previous, next) || !PdfSegmentSpacing.HasBoundarySpace(previous, next)
             && !(_lineStarts.Contains(previous) && PdfScripts.RaisedNumberHasWordGap(previous, next))
             && (PdfScriptRun.IsScriptRunOf(previous, next) || PdfScripts.IsEdgePlaced(previous, next));
     }
