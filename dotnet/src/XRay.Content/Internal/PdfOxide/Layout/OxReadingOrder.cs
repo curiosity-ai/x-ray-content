@@ -110,7 +110,7 @@ internal static partial class OxReadingOrder
 
         if (mode == Mode.TopToBottom)
         {
-            OxSpanCompare.SortSpansRowAware(result);
+            OxSpanCompare.SortSpansByVisualRows(result);
             return result;
         }
 

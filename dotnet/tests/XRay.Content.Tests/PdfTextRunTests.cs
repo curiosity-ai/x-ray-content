@@ -37,6 +37,12 @@ public class PdfTextRunTests
         Assert.Equal(Enumerable.Range(0, 6).Select(i => $"Label {i} {i}.50"), lines);
     }
 
+    /// <summary>A running head whose smaller date is raised to share the cap line of the number before it.</summary>
+    [Fact]
+    public void ASmallerRaisedValueStaysOnItsRow() =>
+        Assert.Equal("2024/1306 8.5.2024", Plain(
+            "BT /F1 9.554 Tf 1 0 0 1 518.74 762.633 Tm (8.5.2024) Tj /F1 12.74 Tf 1 0 0 1 268.61 760.025 Tm (2024/1306) Tj ET"));
+
     /// <summary>Two turned lines whose words share a page y a word gap apart (xberg span_merging.rs).</summary>
     [Fact]
     public void RunsTurnedByAnyAngleDoNotJoinAcrossThePage()

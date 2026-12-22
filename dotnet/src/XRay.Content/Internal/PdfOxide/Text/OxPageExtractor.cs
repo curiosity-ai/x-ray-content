@@ -114,7 +114,7 @@ internal static class OxPageExtractor
         var hierarchySpans = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) hierarchySpans.Add(s.Clone());
         OxReadingOrder.DropOffpageSpans(hierarchySpans, (float)llx, (float)lly, (float)urx, (float)ury);
-        OxSpanCompare.SortSpansRowAware(hierarchySpans);
+        OxSpanCompare.SortSpansByVisualRows(hierarchySpans);
         OxActualText.ApplyToSpans(doc, pageIndex, hierarchySpans, mcWins);
         result.HierarchySpans = hierarchySpans;
 

@@ -196,6 +196,30 @@ public class OxReadingOrderTests
         Assert.Equal(new[] { "keep" }, ordered.Select(s => s.Text));
     }
 
+    /// <summary>The cases of xberg-native-pdf lib.rs `issue_1560_visual_row*`: rows do not depend on a fixed grid.</summary>
+    [Theory]
+    [InlineData(0.0f)]
+    [InlineData(1.6f)]
+    public void VisualRowsDoNotDependOnWhereThePageSits(float shift)
+    {
+        var spans = new List<OxTextSpan>
+        {
+            Span("article", 68.279f, 623.481f + shift, 10, 8.6f, 8.6f),
+            Span("position", 50.0f, 622.401f + shift, 10, 8.6f, 8.6f),
+            Span("next", 50.0f, 610.0f + shift, 10, 8.6f, 8.6f),
+        };
+        OxSpanCompare.SortSpansByVisualRows(spans);
+        Assert.Equal(new[] { "position", "article", "next" }, spans.Select(s => s.Text));
+    }
+
+    [Fact]
+    public void VisualRowsOfTinyTextStayApart()
+    {
+        var spans = new List<OxTextSpan> { Span("bottom", 10, 9.7f, 1, 1, 1), Span("top", 90, 10, 1, 1, 1) };
+        OxSpanCompare.SortSpansByVisualRows(spans);
+        Assert.Equal(new[] { "top", "bottom" }, spans.Select(s => s.Text));
+    }
+
     [Fact]
     public void SafeFloatCmpPlacesNaNLast()
     {

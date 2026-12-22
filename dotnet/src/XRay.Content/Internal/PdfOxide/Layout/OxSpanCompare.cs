@@ -123,12 +123,46 @@ internal static class OxSpanCompare
     }
 
     /// <summary>
-    /// Sort spans into row-band reading order (pdf_oxide `sort_by_row_band`, and the
-    /// `ReadingOrder::TopToBottom` branch of `extract_spans_filtered_with_reading_order`).
+    /// Sorts spans into the rows the page shows, each left to right (Rust `utils::sort_by_visual_rows`, the
+    /// `ReadingOrder::TopToBottom` order). A row holds what lies within a quarter of its largest text below its topmost
+    /// baseline, at most <see cref="RowBandTolerancePt"/>, so membership does not depend on where a fixed grid falls.
     /// </summary>
-    public static void SortSpansRowAware(List<OxTextSpan> spans) =>
+    public static void SortSpansByVisualRows(List<OxTextSpan> spans)
+    {
+        const float toleranceScale = 0.25f;
+        static float Scale(OxTextSpan s) => MathF.Max(s.FontSize, s.Bbox.Height);
+
+        if (spans.Exists(s => !float.IsFinite(s.Bbox.Y) || !float.IsFinite(s.Bbox.X) || !float.IsFinite(Scale(s))))
+        {
+            SortStable(spans, (a, b) => RowAwareSpanCmp(a.Bbox.Y, a.Bbox.X, b.Bbox.Y, b.Bbox.X));
+            return;
+        }
+
         SortStable(spans, (a, b) =>
-            RowAwareSpanCmp(a.Bbox.Y, a.Bbox.X, b.Bbox.Y, b.Bbox.X));
+        {
+            int c = b.Bbox.Y.CompareTo(a.Bbox.Y);
+            return c != 0 ? c : a.Bbox.X.CompareTo(b.Bbox.X);
+        });
+        for (int start = 0; start < spans.Count;)
+        {
+            float anchor = spans[start].Bbox.Y, scale = MathF.Abs(Scale(spans[start]));
+            int end = start + 1;
+            while (end < spans.Count)
+            {
+                float larger = MathF.Max(scale, MathF.Abs(Scale(spans[end])));
+                if (anchor - spans[end].Bbox.Y > MathF.Min(larger * toleranceScale, RowBandTolerancePt)) break;
+                scale = larger;
+                end++;
+            }
+            if (end - start > 1)
+            {
+                var row = spans.GetRange(start, end - start);
+                SortStable(row, (a, b) => a.Bbox.X.CompareTo(b.Bbox.X));
+                for (int i = 0; i < row.Count; i++) spans[start + i] = row[i];
+            }
+            start = end;
+        }
+    }
 
     /// <summary>
     /// Sort into tategaki (vertical-writing) reading order: right-to-left across
