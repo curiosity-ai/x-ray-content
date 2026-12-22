@@ -205,6 +205,7 @@ internal sealed class HtmlFormatter
             case NodeType.TaskItem: return RenderTaskItem(node, entering);
             case NodeType.Alert: return RenderAlert(node, entering);
             case NodeType.Math: return RenderMath(node, entering);
+            case NodeType.Raw when node.IsLiteralUnderscore: if (entering) WriteStr("_"); return ChildRendering.Html;
             case NodeType.Raw:
             case NodeType.HtmlInline: if (entering) WriteStr(node.Literal); return ChildRendering.Html;
             case NodeType.HtmlBlock:

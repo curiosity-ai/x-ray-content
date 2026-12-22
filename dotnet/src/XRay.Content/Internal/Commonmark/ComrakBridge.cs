@@ -680,8 +680,7 @@ internal static class ComrakBridge
         new(NodeType.Text) { Literal = RenderCommon.NormalizeInlineText(text) };
 
     /// <summary>
-    /// Appends text, with an underscore that would open emphasis as the character reference
-    /// <c>&amp;#95;</c>: a run opens only when no letter or digit precedes it and a non-blank follows, so an
+    /// Appends text, with an underscore that would open emphasis as a literal one: a run opens only when no letter or digit precedes it and a non-blank follows, so an
     /// underscore inside a word and a fill-in blank stay as they are.
     /// </summary>
     private static void AppendText(MdNode parent, string text)
@@ -697,7 +696,7 @@ internal static class ComrakBridge
             if (opens)
             {
                 if (start < i) parent.Append(new MdNode(NodeType.Text) { Literal = normalized[start..i] });
-                for (int k = i; k < end; k++) parent.Append(new MdNode(NodeType.Raw) { Literal = "&#95;" });
+                for (int k = i; k < end; k++) parent.Append(MdNode.LiteralUnderscore());
                 start = end;
             }
             i = end;
@@ -885,7 +884,8 @@ internal static class ComrakBridge
         var root = new MdNode(NodeType.Document);
         if (BuildTable(table, table.HasHeader, Target.Markdown) is not { } node) return "";
         root.Append(node);
-        return CommonMarkFormatter.Format(root);
+        var (masked, spans) = LiteralSpan.Mask(CommonMarkFormatter.Format(root));
+        return LiteralSpan.Restore(masked, spans);
     }
 
     /// <summary>
