@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Xml.Linq;
+using XRay.Content.Core;
 
 namespace XRay.Content.Internal.Ooxml;
 
@@ -13,11 +14,21 @@ public sealed class OoxmlPackage : IDisposable
     private readonly ZipArchive _archive;
     private readonly Dictionary<string, ZipArchiveEntry> _entries = new(StringComparer.Ordinal);
 
-    public OoxmlPackage(ReadOnlySpan<byte> content)
+    // Rust: MAX_UNCOMPRESSED_FILE_SIZE (extraction/docx/mod.rs).
+    private const long MaxPartBytes = 100L * 1024 * 1024;
+
+    private readonly SecurityLimits _limits;
+
+    public OoxmlPackage(ReadOnlySpan<byte> content) : this(content, null) { }
+
+    /// <summary>Open a package, checking its declared sizes against <paramref name="limits"/> (the
+    /// defaults when <c>null</c>) before any part is read.</summary>
+    public OoxmlPackage(ReadOnlySpan<byte> content, SecurityLimits? limits)
     {
+        _limits = limits ?? new SecurityLimits();
         // ZipArchive needs a seekable stream; copy the bytes into a MemoryStream.
         var ms = new MemoryStream(content.ToArray(), writable: false);
-        _archive = new ZipArchive(ms, ZipArchiveMode.Read);
+        _archive = ZipBombValidator.OpenValidated(ms, _limits);
         foreach (var e in _archive.Entries)
             _entries[e.FullName] = e; // later duplicates win, like a dict insert
     }
@@ -27,10 +38,7 @@ public sealed class OoxmlPackage : IDisposable
     public byte[]? ReadBytes(string partName)
     {
         if (!_entries.TryGetValue(Normalize(partName), out var entry)) return null;
-        using var s = entry.Open();
-        using var ms = new MemoryStream();
-        Cancel.CopyTo(s, ms);
-        return ms.ToArray();
+        return ZipBombValidator.ReadBounded(entry, Math.Min(MaxPartBytes, _limits.MaxArchiveSize));
     }
 
     public string? ReadString(string partName)
@@ -44,8 +52,8 @@ public sealed class OoxmlPackage : IDisposable
     {
         var text = ReadString(partName);
         if (text is null) return null;
-        try { return Cancel.ParseXml(text, LoadOptions.PreserveWhitespace); }
-        catch (Exception) when (Cancel.NotCancelling) { return null; }
+        try { return XmlLimits.Parse(text, LoadOptions.PreserveWhitespace, _limits); }
+        catch (Exception e) when (e is not SecurityException && Cancel.NotCancelling) { return null; }
     }
 
     /// <summary>All part names, in archive order.</summary>

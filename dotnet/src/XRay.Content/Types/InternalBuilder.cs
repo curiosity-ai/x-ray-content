@@ -146,6 +146,9 @@ public sealed class InternalDocumentBuilder
         _doc.PushElement(elem);
     }
 
+    /// <summary>A page break that names the page it ends.</summary>
+    internal void PushPageBreak(uint page) => _doc.PushElement(MakeElement(ElementKind.PageBreak, "", 0, page, null, null));
+
     public uint PushSlide(uint number, string? title, uint? page)
     {
         var attrs = title is null ? null : SingleAttr("title", title);
@@ -216,6 +219,11 @@ public sealed class InternalDocumentBuilder
     public void SetAttributes(uint index, Dictionary<string, string> attributes)
     {
         if (index < _doc.Elements.Count) _doc.Elements[(int)index].Attributes = attributes;
+    }
+
+    internal void SetAttribute(uint index, string key, string value)
+    {
+        if (index < _doc.Elements.Count) _doc.Elements[(int)index].SetAttribute(key, value);
     }
 
     public void SetAnnotations(uint index, List<TextAnnotation> annotations)

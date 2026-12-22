@@ -10,20 +10,45 @@ public static class PlainRenderer
     {
         var sb = new StringBuilder(doc.Elements.Count * 80);
         ushort? lastHeadingDepth = null;
+        var footnotes = new FootnoteCollector(doc);
+        // Whether the last thing written is a text block a note reference can join.
+        bool afterTextBlock = false;
 
         int elementIndex = 0;
         foreach (var elem in doc.Elements)
         {
+            uint index = (uint)elementIndex;
             Cancel.Every(elementIndex++, 0x3FF);
             if (elem.Layer != ContentLayer.Body) continue;
             if (elem.Kind.IsContainerStart || elem.Kind.IsContainerEnd) continue;
+
+            if (elem.Kind.Tag == ElementKindTag.FootnoteRef)
+            {
+                if (footnotes.RefNumber(index) is not { } number) continue;
+                AppendNoteReference(sb, number, afterTextBlock);
+                afterTextBlock = true;
+                continue;
+            }
+            if (elem.HasAttribute(InternalElement.ImageReferenceAttribute))
+            {
+                afterTextBlock = false;
+                if (elem.Kind.Tag == ElementKindTag.Image && elem.Kind.ImageIndex < doc.Images.Count
+                    && doc.Images[(int)elem.Kind.ImageIndex].OcrResult is { Content.Length: > 0 } recognised)
+                    sb.Append(recognised.Content).Append("\n\n");
+                continue;
+            }
+
+            string text = elem.Attributes is not null
+                && elem.Attributes.TryGetValue(InternalElement.PlainTextAttribute, out var projected) ? projected : elem.Text;
+            afterTextBlock = text.Length > 0 && elem.Kind.Tag is ElementKindTag.Title or ElementKindTag.Heading
+                or ElementKindTag.Paragraph or ElementKindTag.ListItem or ElementKindTag.DefinitionDescription;
 
             switch (elem.Kind.Tag)
             {
                 case ElementKindTag.Title:
                 case ElementKindTag.Heading:
                 case ElementKindTag.Paragraph:
-                    if (elem.Text.Length > 0)
+                    if (text.Length > 0)
                     {
                         bool isHeading = elem.Kind.Tag == ElementKindTag.Heading;
                         if (isHeading)
@@ -44,9 +69,14 @@ public static class PlainRenderer
 
                         if (isHeading && elem.Attributes is not null)
                         {
-                            sb.Append(elem.Text);
+                            if (elem.ListItemSourceLabel is { Length: > 0 } number) sb.Append(number).Append(' ');
+                            sb.Append(text);
                             var filtered = elem.Attributes
-                                .Where(kv => !kv.Key.StartsWith("xmlns") && kv.Value.Length > 0)
+                                .Where(kv => !kv.Key.StartsWith("xmlns") && kv.Value.Length > 0
+                                    && !kv.Key.StartsWith(InternalElement.InternalAttributePrefix, StringComparison.Ordinal)
+                                    && kv.Key is not (InternalElement.StyleNameAttribute
+                                        or InternalElement.ListItemSourceLabelAttribute
+                                        or InternalElement.SourceHeadingLevelAttribute))
                                 .OrderBy(kv => kv.Key, StringComparer.Ordinal)
                                 .Select(kv => $"{kv.Key}: {kv.Value}")
                                 .ToList();
@@ -59,7 +89,7 @@ public static class PlainRenderer
                         }
                         else
                         {
-                            sb.Append(elem.Text);
+                            sb.Append(text);
                         }
 
                         if (isHeading) sb.Append('\n');
@@ -76,7 +106,7 @@ public static class PlainRenderer
                         sb.Append(plainLabel);
                         sb.Append(' ');
                     }
-                    sb.Append(elem.Text);
+                    sb.Append(text);
                     sb.Append('\n');
                     break;
 
@@ -99,8 +129,8 @@ public static class PlainRenderer
                             var table = doc.Tables[ti];
                             // An extractor that already rendered canonical plain text for this
                             // table stores it on the element; prefer it over re-rendering cells.
-                            string tableStr = elem.Text.Length > 0
-                                ? elem.Text
+                            string tableStr = text.Length > 0
+                                ? text
                                 : table.Cells.Count > 0
                                     ? RenderCommon.RenderTablePlain(table.Cells)
                                     : table.Markdown;
@@ -240,6 +270,8 @@ public static class PlainRenderer
             {
                 if (elem.Kind.Tag == ElementKindTag.FootnoteDefinition && elem.Layer == ContentLayer.Footnote)
                 {
+                    if (elem.Anchor is not null && footnotes.AnchorNumber(elem.Anchor) is { } number)
+                        sb.Append("[^").Append(number).Append("]: ");
                     sb.Append(elem.Text);
                     sb.Append("\n\n");
                 }
@@ -278,6 +310,20 @@ public static class PlainRenderer
         // Trim trailing whitespace, no trailing newline.
         string result = sb.ToString();
         return result.Substring(0, RenderCommon.TrimEndLen(result));
+    }
+
+    /// <summary>Write a note reference: at the end of the block that cites it, or as its own.</summary>
+    private static void AppendNoteReference(StringBuilder sb, uint number, bool afterTextBlock)
+    {
+        string marker = $"[^{number}]";
+        if (!afterTextBlock)
+        {
+            sb.Append(marker).Append("\n\n");
+            return;
+        }
+        int end = sb.Length;
+        while (end > 0 && sb[end - 1] == '\n') end--;
+        sb.Insert(end, marker);
     }
 
     private static bool EndsWith(StringBuilder sb, string suffix)

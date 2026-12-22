@@ -114,6 +114,10 @@ internal static class ComrakBridge
                     {
                         Heading = new NodeHeading { Level = Math.Clamp(elemKind.Level, MinHeadingLevel, MaxHeadingLevel) },
                     };
+                    if (elemAttributes is not null
+                        && elemAttributes.TryGetValue(InternalElement.ListItemSourceLabelAttribute, out var number)
+                        && number.Length > 0)
+                        AppendLabel(heading, number);
                     BuildInlines(heading, elemText, elemAnnotations);
                     parent.Append(heading);
                     break;
@@ -141,12 +145,14 @@ internal static class ComrakBridge
                         && rawLabel.Length > 0
                         ? rawLabel
                         : null;
+                    int? ordinal = elemKind.Ordered && sourceLabel is not null ? DecimalOrdinal(sourceLabel) : null;
+                    if (ordinal is not null) sourceLabel = null;
                     bool numbered = elemKind.Ordered && sourceLabel is null;
                     var itemList = new NodeList
                     {
                         ListType = numbered ? ListType.Ordered : ListType.Bullet,
                         BulletChar = (byte)'-',
-                        Start = 1,
+                        Start = ordinal ?? 1,
                         Tight = true,
                         Delimiter = ListDelimType.Period,
                     };
@@ -158,7 +164,21 @@ internal static class ComrakBridge
                     item.Append(itemPara);
 
                     MdNode listParent;
-                    if (parent.Type == NodeType.List)
+                    if (parent.Type == NodeType.List && ordinal is { } wanted && NextOrdinal(parent) != wanted)
+                    {
+                        // The source's own number does not follow from the list so far: a restart, or
+                        // the first item of a list that does not start at one.
+                        if (parent.FirstChild is null) parent.List = itemList;
+                        else
+                        {
+                            var restarted = new MdNode(NodeType.List) { List = itemList };
+                            parent.Parent!.Append(restarted);
+                            if (containerStack.Count > 0 && containerStack[^1].Node == parent) containerStack[^1].Node = restarted;
+                            parent = restarted;
+                        }
+                        listParent = parent;
+                    }
+                    else if (parent.Type == NodeType.List)
                     {
                         // A run opened by ListStart is already numbered; a labelled item joining it
                         // has to demote the whole run, or the writer resumes counting around it.
@@ -178,6 +198,7 @@ internal static class ComrakBridge
                         parent.Append(implicitList);
                         listParent = implicitList;
                     }
+                    item.List.Start = ordinal ?? NextOrdinal(listParent) ?? 1;
                     listParent.Append(item);
                     break;
                 }
@@ -270,7 +291,7 @@ internal static class ComrakBridge
                         };
                         MdNode inlineParent;
                         var last = parent.LastChild;
-                        if (last is { Type: NodeType.Paragraph }) inlineParent = last;
+                        if (last is { Type: NodeType.Paragraph or NodeType.Heading }) inlineParent = last;
                         else
                         {
                             inlineParent = new MdNode(NodeType.Paragraph);
@@ -508,6 +529,20 @@ internal static class ComrakBridge
         return root;
     }
 
+    /// <summary>The number of a decimal list label such as <c>3.</c>, or <c>null</c> for any other label.</summary>
+    private static int? DecimalOrdinal(string label) =>
+        label.Length is > 1 and <= 10 && label[^1] == '.' && label.AsSpan(0, label.Length - 1).IndexOfAnyExceptInRange('0', '9') < 0
+        && (label.Length == 2 || label[0] != '0')
+            ? int.Parse(label.AsSpan(0, label.Length - 1))
+            : null;
+
+    /// <summary>The number the next item of an ordered list gets. Each item keeps its own in
+    /// <see cref="NodeList.Start"/>, as comrak's do.</summary>
+    private static int? NextOrdinal(MdNode list) =>
+        list.List.ListType != ListType.Ordered ? null
+        : list.LastChild is { Type: NodeType.Item } last ? last.List.Start + 1
+        : list.List.Start;
+
     private static void PopContainer(List<ContainerEntry> stack, ContainerKind target)
     {
         for (int i = stack.Count - 1; i >= 0; i--)
@@ -521,6 +556,30 @@ internal static class ComrakBridge
     }
 
     // ---- node constructors ----------------------------------------------
+
+    /// <summary>A heading's own number, before its text.</summary>
+    private static void AppendLabel(MdNode parent, string label)
+    {
+        // A line break would end the heading line.
+        label = label.Replace('\r', ' ').Replace('\n', ' ');
+        // After the `#` marks `1.` is not a list marker, but a text node that is one gets escaped.
+        if (label.Length is >= 2 and <= 10 && label[^1] is '.' or ')' && label.AsSpan(0, label.Length - 1).IndexOfAnyExceptInRange('0', '9') < 0)
+        {
+            parent.Append(new MdNode(NodeType.Raw) { Literal = label });
+            parent.Append(MkText(" "));
+            return;
+        }
+        int start = 0;
+        for (int i = 0; i < label.Length; i++)
+        {
+            string? reference = label[i] switch { '*' => "&#42;", '[' => "&#91;", ']' => "&#93;", _ => null };
+            if (reference is null) continue;
+            if (i > start) parent.Append(MkText(label[start..i]));
+            parent.Append(new MdNode(NodeType.Raw) { Literal = reference });
+            start = i + 1;
+        }
+        parent.Append(MkText(label[start..] + " "));
+    }
 
     private static MdNode MkText(string text) =>
         new(NodeType.Text) { Literal = RenderCommon.NormalizeInlineText(text) };
@@ -1027,12 +1086,28 @@ internal static class ComrakBridge
                 parent.Append(link);
                 break;
             }
+            case AnnotationKind.Tag.Custom when kind.MathDisplay is { } display && MathLiteral(span, display) is { } tex:
+                parent.Append(new MdNode(NodeType.Math)
+                {
+                    Math = new NodeMath { DollarMath = true, DisplayMath = display, Literal = tex },
+                });
+                break;
             default: // Color, FontSize, Custom
                 parent.Append(MkText(trimmed));
                 break;
         }
 
         if (trailingWs.Length > 0) parent.Append(MkText(trailingWs));
+    }
+
+    /// <summary>The TeX between the dollar signs of an annotated equation.</summary>
+    private static string? MathLiteral(string span, bool display)
+    {
+        string delimiter = display ? "$$" : "$";
+        if (!display && span.StartsWith("$$", StringComparison.Ordinal)) return null;
+        if (span.Length <= 2 * delimiter.Length || !span.StartsWith(delimiter, StringComparison.Ordinal)
+            || !span.EndsWith(delimiter, StringComparison.Ordinal)) return null;
+        return span[delimiter.Length..^delimiter.Length];
     }
 
     private static int CeilCharBoundary(byte[] bytes, int index)

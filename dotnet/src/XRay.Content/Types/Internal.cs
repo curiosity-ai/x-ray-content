@@ -145,6 +145,48 @@ public sealed class InternalElement
     /// </remarks>
     public const string ListItemSourceLabelAttribute = "list_marker";
 
+    /// <summary>Attribute key holding the readable name of the paragraph's style.</summary>
+    internal const string StyleNameAttribute = "style_name";
+
+    /// <summary>Attribute key holding a heading level Markdown cannot write (7 to 9).</summary>
+    internal const string SourceHeadingLevelAttribute = "source_heading_level";
+
+    /// <summary>Attribute key marking an entry of a table of contents.</summary>
+    internal const string TocEntryAttribute = "toc_entry";
+
+    /// <summary>Prefix of the attributes an extractor leaves for the renderers. They never reach the
+    /// public structure tree.</summary>
+    internal const string InternalAttributePrefix = "xberg:internal:";
+
+    /// <summary>What the plain renderer writes for the element instead of its text or table.</summary>
+    internal const string PlainTextAttribute = InternalAttributePrefix + "markdown-plain-text";
+
+    /// <summary>Marks an image the plain renderer leaves out: its description is not the author's.</summary>
+    internal const string ImageReferenceAttribute = InternalAttributePrefix + "markdown-image-reference";
+
+    /// <summary>Marks a text whose newlines are line breaks the source asked for.</summary>
+    internal const string HardLineBreaksAttribute = InternalAttributePrefix + "hard-line-breaks";
+
+    /// <summary>The attributes a caller may see, or <c>null</c> when there are none.</summary>
+    internal Dictionary<string, string>? PublicAttributes
+    {
+        get
+        {
+            if (Attributes is null) return null;
+            var visible = Attributes.Where(kv => !kv.Key.StartsWith(InternalAttributePrefix, StringComparison.Ordinal))
+                .ToDictionary(kv => kv.Key, kv => kv.Value);
+            return visible.Count == 0 && Attributes.Count > 0 ? null : visible;
+        }
+    }
+
+    internal bool HasAttribute(string key) => Attributes?.ContainsKey(key) == true;
+
+    internal void SetAttribute(string key, string value) =>
+        (Attributes ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] = value;
+
+    /// <summary>The text as a reader sees it, with the source's own list label or heading number.</summary>
+    internal string TextWithSourceLabel => ListItemSourceLabel is { Length: > 0 } label ? label + " " + Text : Text;
+
     /// <summary>
     /// The literal source list-marker text, if one was captured.
     /// </summary>
@@ -222,6 +264,10 @@ public sealed class InternalDocument
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PageContent>? PrebuiltPages { get; set; }
+
+    /// <summary>Whether the elements of a prebuilt page say all it does, so that a page can be rendered
+    /// from them as the document is.</summary>
+    internal bool RenderPrebuiltPages { get; set; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PreRenderedContent { get; set; }

@@ -436,6 +436,7 @@ public sealed class FootnoteEntry
 public sealed class FootnoteCollector
 {
     private readonly Dictionary<uint, uint> _refNumbers = new();
+    private readonly Dictionary<string, uint> _anchorNumbers = new();
     private readonly List<FootnoteEntry> _definitions = new();
 
     public FootnoteCollector(InternalDocument doc)
@@ -477,7 +478,7 @@ public sealed class FootnoteCollector
             }
         }
 
-        var anchorToNumber = new Dictionary<string, uint>();
+        var anchorToNumber = _anchorNumbers;
         uint nextNumber = 1;
         for (int i = 0; i < doc.Elements.Count; i++)
         {
@@ -515,6 +516,8 @@ public sealed class FootnoteCollector
     }
 
     public uint? RefNumber(uint elemIndex) => _refNumbers.TryGetValue(elemIndex, out var n) ? n : null;
+
+    internal uint? AnchorNumber(string anchor) => _anchorNumbers.TryGetValue(anchor, out var n) ? n : null;
 
     public IReadOnlyList<FootnoteEntry> Definitions => _definitions;
 }

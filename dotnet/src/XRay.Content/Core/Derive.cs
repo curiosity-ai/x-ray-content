@@ -42,7 +42,8 @@ public static class Derive
         // Not for a page the extractor prebuilt: that content is already rendered, and it carries
         // what the element stream does not — a sheet's name as its heading, say — so re-rendering
         // the page's elements would lose it.
-        if (renderPagesInOutputFormat && pages is not null && formatted is not null && doc.PrebuiltPages is null)
+        if (renderPagesInOutputFormat && pages is not null && formatted is not null
+            && (doc.PrebuiltPages is null || doc.RenderPrebuiltPages))
             RenderPagesFormatted(doc, pages, outputFormat, htmlOutput);
 
         Cancel.ThrowIfRequested();
@@ -301,7 +302,7 @@ public static class Derive
                 Page = elem.Page,
                 Bbox = elem.Bbox,
                 Annotations = annotations,
-                Attributes = elem.Attributes is null ? null : new Dictionary<string, string>(elem.Attributes),
+                Attributes = elem.PublicAttributes,
             };
             int idx = nodes.Count;
             nodes.Add(node);
