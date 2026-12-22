@@ -340,6 +340,7 @@ public static partial class PdfStructure
                 break;
             default:
                 if (runs?.JoinsAsScript(previous, next) != true
+                    && (sameLine || !PdfSegmentSpacing.WrapsWithoutSpace(previous, previousWord, next, word))
                     && PdfSegmentSpacing.SegmentsNeedSpace(previous, previousWord, next, word, sameLine ? true : null))
                     text.Append(' ');
                 break;

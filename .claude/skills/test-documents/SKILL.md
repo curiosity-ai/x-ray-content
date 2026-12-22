@@ -48,6 +48,12 @@ read them through `XRAY_TEST_DOCUMENTS` or the submodule and return early when a
 classes also build their PDFs in test code (`SyntheticPdf`, which can encrypt) so the features are
 covered without a corpus. Regenerating needs `pip install reportlab pikepdf`.
 
+## The `pdf/asian-scripts/` folder
+
+Generated PDFs in Chinese, Japanese (mixed, and kana alone), Korean, Thai, Lao and Vietnamese (the control, with spaces), each in
+a normal and a `-narrow` column, with the source text in `<name>.txt`: one line per heading or paragraph. `PdfAsianScriptTests`
+compares the extraction with that text. The folder's README says how to regenerate them.
+
 ## The `psd/` folder
 
 Photoshop fixtures for `PsdExtractor`: Patchy's PSD/PSB fixtures with their Photoshop reference

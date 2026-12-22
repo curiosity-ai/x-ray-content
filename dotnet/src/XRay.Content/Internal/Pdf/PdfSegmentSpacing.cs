@@ -131,6 +131,23 @@ internal static class PdfSegmentSpacing
             && Rune.DecodeFromUtf16(next, out var first, out _) == System.Buffers.OperationStatus.Done
             && IsUnspacedScript(first));
 
+    /// <summary>
+    /// Whether a paragraph's line wraps between the two words with no space there: Thai and Lao, and Chinese and Japanese
+    /// beside their punctuation. Not upstream's, which writes a space at each of these wraps. It holds for a wrap only:
+    /// Thai and Lao put a space between phrases, and within a line that one is drawn. It is no part of
+    /// <see cref="SegmentsNeedSpace"/>, which also decides whether two paragraphs are one.
+    /// </summary>
+    public static bool WrapsWithoutSpace(SegmentData prevRun, string prev, SegmentData nextRun, string next)
+    {
+        if (!CrossesVisualLineBreak(prevRun, nextRun) || HasBoundarySpace(prevRun, nextRun)) return false;
+        Rune.DecodeLastFromUtf16(prev, out var last, out _);
+        Rune.DecodeFromUtf16(next, out var first, out _);
+        return (IsThaiOrLao(last) && IsThaiOrLao(first))
+            || (PdfTableCore.IsUnspacedScriptChar(last) && PdfTableCore.IsUnspacedScriptChar(first));
+    }
+
+    public static bool IsThaiOrLao(Rune rune) => rune.Value is >= 0x0E00 and <= 0x0EFF;
+
     /// <param name="sameLine">Whether the caller already knows the two runs share a line; <c>null</c> measures it.</param>
     public static bool SegmentsNeedSpace(
         SegmentData prev, string prevWord, SegmentData next, string nextWord, bool? sameLine = null)
