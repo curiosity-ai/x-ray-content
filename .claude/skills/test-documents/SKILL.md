@@ -26,7 +26,7 @@ git submodule update --init --depth 1 test_documents
 ```
 
 - Unit tests resolve fixtures relative to the test assembly,
-  `../../../../../../test_documents/<relative>` from `bin/<cfg>/net10.0/`
+  `../../../../../../test_documents/<relative>` from `bin/<cfg>/net11.0/`
   (`CorpusPresenceTests.CorpusRoot`). Most fixture-backed tests **return early when the file is
   missing**, so a corpus-less run reports green while asserting nothing;
   `CorpusPresenceTests.TheFixtureCorpusIsPresent` is the one loud failure for that. Read it before

@@ -1,4 +1,4 @@
-# X-Ray.Content — C# / .NET 10 Port
+# X-Ray.Content — C# / .NET 11 Port
 
 Part of the **X-Ray** family of .NET libraries; this is its content-extraction package.
 
@@ -206,7 +206,7 @@ Port the native-only path. `derive.rs` is large; port incrementally, guided by g
 ```
 dotnet/
   XRay.Content.sln
-  Directory.Build.props          # net10.0, nullable, implicit usings
+  Directory.Build.props          # net11.0, nullable, implicit usings
   src/XRay.Content/              # the NuGet library
     Types/                       #   InternalDocument, ElementKind, Metadata, Table, ExtractedDocument, ...
     Rendering/                   #   Plain / Markdown / Html / Json renderers + common
@@ -357,6 +357,8 @@ The loop that works:
   `CancellationToken` (an added overload, last parameter), and `Core/Cancel` installs it in an
   `AsyncLocal` for the extent of the call, so no extractor signature carries it. See
   [Cancellation contract](#cancellation-contract) before adding a loop, a `catch`, or a public API.
+- Decode a document's base64 with `Internal/Base64Text`, not `Convert.FromBase64String`: .NET 11 rejects text whose last symbol has
+  unused bits set, which real mail contains. .NET 11 also verifies a zip member's CRC-32 while reading, as upstream's zip crate does.
 - No `unsafe`, no P/Invoke to native libs — pure managed so the NuGet package is portable.
   This is why layout detection ships as a hand-written ONNX runtime (`Internal/Onnx`)
   rather than a binding to ONNX Runtime: the Rust build links `ort` natively, which a

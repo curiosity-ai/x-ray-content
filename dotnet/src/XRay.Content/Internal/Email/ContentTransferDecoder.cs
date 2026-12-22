@@ -61,7 +61,7 @@ internal static class ContentTransferDecoder
         }
         if (symbols.Length % 4 == 1) symbols.Length--;
         symbols.Append('=', (4 - symbols.Length % 4) % 4);
-        return Convert.FromBase64String(symbols.ToString());
+        return Base64Text.Decode(symbols.ToString());
     }
 
     private static byte[]? TryDecodeBase64(string bodyLatin1)
@@ -92,7 +92,7 @@ internal static class ContentTransferDecoder
         int pad = (4 - data.Length % 4) % 4;
         try
         {
-            return Convert.FromBase64String(data + new string('=', pad));
+            return Base64Text.Decode(data + new string('=', pad));
         }
         catch (FormatException)
         {

@@ -24,7 +24,7 @@ The whole family is also available through its umbrella package,
 package. It is built in its own repository, [curiosity-ai/x-ray](https://github.com/curiosity-ai/x-ray).
 
 Package ids are hyphenated; the API lives under the `XRay.Content` namespace, since a hyphen is
-not valid in a C# identifier. Targets `net10.0`.
+not valid in a C# identifier. Targets `net11.0`.
 
 ## Extract a document
 

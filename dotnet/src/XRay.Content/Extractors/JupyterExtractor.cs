@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using XRay.Content.Internal;
 using XRay.Content.Core;
 using XRay.Content.Internal.Markup;
 using XRay.Content.Internal.MathMarkup;
@@ -360,7 +361,7 @@ public sealed class JupyterExtractor : IExtractor
         private byte[]? Decode(string base64)
         {
             budget.AccountText(base64.Length / 4 * 3);
-            try { return Convert.FromBase64String(base64); }
+            try { return Base64Text.Decode(base64); }
             catch (FormatException) { return null; }
         }
 

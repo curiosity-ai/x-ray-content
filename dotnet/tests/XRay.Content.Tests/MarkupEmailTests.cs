@@ -24,6 +24,8 @@ public class MarkupEmailTests
     [InlineData("SGVs>bG8=\r\nV29ybGQ=\r\n", "Hello")]
     [InlineData("SGVsbG8gV2>\r\n", "Hello W")]
     [InlineData("SGVsbG8=\r\n", "Hello")]
+    [InlineData("SGVsbG9=\r\n", "Hello")]
+    [InlineData("SGVsbG8gVx==\r\n", "Hello W")]
     public void MalformedBase64IsReadAsFarAsItGoes(string body, string expected) => Assert.Equal(expected, Text("base64", body));
 
     [Fact]

@@ -1,5 +1,4 @@
 using XRay.Content.Internal.Pdf;
-using XRay.Content.Internal.PdfOxide.Text;
 using XRay.Content.Internal.PdfOxide;
 using XRay.Content.Internal.PdfOxide.Text;
 using XRay.Content.Internal.PdfOxide.Layout;

@@ -24,7 +24,7 @@ dotnet add package X-Ray.Content
 The package id is hyphenated; the API lives under the `XRay.Content` namespace, since a hyphen is not
 valid in a C# identifier.
 
-Targets `net10.0`.
+Targets `net11.0`.
 
 ## Extract a document
 
