@@ -117,14 +117,7 @@ public static class Derive
 
     private static IEnumerable<(PageContent Page, InternalDocument Slice)> PageSlices(InternalDocument doc, List<PageContent> pages)
     {
-        var byPage = new Dictionary<uint, List<InternalElement>>();
-        foreach (var elem in doc.Elements)
-        {
-            if (elem.Page is not uint page) continue;
-            if (!byPage.TryGetValue(page, out var list)) byPage[page] = list = new List<InternalElement>();
-            list.Add(elem);
-        }
-
+        var byPage = ElementsByPage(doc);
         foreach (var page in pages)
         {
             Cancel.ThrowIfRequested();
@@ -143,6 +136,92 @@ public static class Derive
 
             yield return (page, slice);
         }
+    }
+
+    /// <summary>
+    /// The elements of each page, inside the lists, quotes and groups that are open around them. A list that
+    /// crosses a page is written on both, and an ordered one goes on counting where the page before stopped,
+    /// as upstream's pages do, which it cuts out of one rendering (<c>rendering/paged.rs</c>).
+    /// </summary>
+    private static Dictionary<uint, List<InternalElement>> ElementsByPage(InternalDocument doc)
+    {
+        var byPage = new Dictionary<uint, (List<InternalElement> Elements, List<OpenContainer> Open)>();
+        var open = new List<OpenContainer>();
+
+        static void CloseDownTo(List<InternalElement> elements, List<OpenContainer> written, int count)
+        {
+            for (int i = written.Count - 1; i >= count; i--)
+            {
+                var end = written[i].Start.Kind.Tag switch
+                {
+                    ElementKindTag.ListStart => ElementKind.ListEnd,
+                    ElementKindTag.QuoteStart => ElementKind.QuoteEnd,
+                    _ => ElementKind.GroupEnd,
+                };
+                elements.Add(InternalElement.TextElement(end, "", written[i].Start.Depth));
+            }
+            written.RemoveRange(count, written.Count - count);
+        }
+
+        foreach (var elem in doc.Elements)
+        {
+            Cancel.ThrowIfRequested();
+            if (elem.Kind.IsContainerStart) { open.Add(new OpenContainer(elem)); continue; }
+            if (elem.Kind.IsContainerEnd)
+            {
+                if (open.Count > 0) open.RemoveAt(open.Count - 1);
+                continue;
+            }
+
+            var list = open.Count > 0 && open[^1].Start.Kind.Tag == ElementKindTag.ListStart ? open[^1] : null;
+            bool counted = list is not null && elem.Kind.Tag == ElementKindTag.ListItem && elem.Kind.Ordered;
+            if (counted)
+                list!.Ordinal = elem.ListItemSourceLabel is { } label && ParseOrdinal(label) is { } own ? own : list.Ordinal + 1;
+            if (elem.Page is not uint page) continue;
+
+            if (!byPage.TryGetValue(page, out var slice)) byPage[page] = slice = (new(), new());
+            // An outer list with no item on this page yet would only add an empty item around the inner one.
+            var around = open.FindAll(c => ReferenceEquals(c, open[^1]) || c.ItemPage == page || c.Start.Kind.Tag != ElementKindTag.ListStart);
+            int same = 0;
+            while (same < around.Count && same < slice.Open.Count && ReferenceEquals(around[same], slice.Open[same])) same++;
+            CloseDownTo(slice.Elements, slice.Open, same);
+            foreach (var container in around.Skip(same))
+            {
+                slice.Elements.Add(container.Start);
+                slice.Open.Add(container);
+            }
+            slice.Elements.Add(counted && list!.ItemPage != page && list.Ordinal > 1 && elem.ListItemSourceLabel is null
+                ? WithOrdinal(elem, list.Ordinal) : elem);
+            if (list is not null && elem.Kind.Tag == ElementKindTag.ListItem) list.ItemPage = page;
+        }
+
+        foreach (var (elements, written) in byPage.Values) CloseDownTo(elements, written, 0);
+        return byPage.ToDictionary(kv => kv.Key, kv => kv.Value.Elements);
+    }
+
+    /// <summary>A list, quote or group being read; of a list, its last item's number and page.</summary>
+    private sealed class OpenContainer(InternalElement start)
+    {
+        public readonly InternalElement Start = start;
+        public int Ordinal;
+        public uint? ItemPage;
+    }
+
+    private static int? ParseOrdinal(string label) =>
+        label.EndsWith('.') && int.TryParse(label.AsSpan(0, label.Length - 1), System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out int n) ? n : null;
+
+    /// <summary>A copy of a list item that states its number.</summary>
+    private static InternalElement WithOrdinal(InternalElement item, int ordinal)
+    {
+        var copy = new InternalElement
+        {
+            Id = item.Id, Kind = item.Kind, Text = item.Text, Depth = item.Depth, Page = item.Page, Bbox = item.Bbox,
+            Layer = item.Layer, Annotations = item.Annotations, Anchor = item.Anchor,
+            Attributes = item.Attributes is null ? null : new(item.Attributes, StringComparer.Ordinal),
+        };
+        copy.SetListItemSourceLabel(ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+        return copy;
     }
 
     private static string? RenderFormatted(
