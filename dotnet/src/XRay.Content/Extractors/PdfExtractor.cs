@@ -100,10 +100,11 @@ public sealed class PdfExtractor : IExtractor
         // from shadowing a fuller one. Both are what upstream's own `prepare_emitted_tables`
         // does to the combined list, one pass later.
         var ruled = new List<RuledTable>();
-        try { ruled.AddRange(ExtractRuledTables(pageWords, pagePaths, TableDetectionConfig.Strict())); }
+        try { ruled.AddRange(ExtractRuledTables(pdf, pageWords, pagePaths, TableDetectionConfig.Strict())); }
         catch (Exception) when (Cancel.NotCancelling) { }
-        try { FoldTier(ruled, ExtractRuledTables(pageWords, pagePaths, TableDetectionConfig.Bordered()), r => r.Table); }
+        try { FoldTier(ruled, ExtractRuledTables(pdf, pageWords, pagePaths, TableDetectionConfig.Bordered()), r => r.Table); }
         catch (Exception) when (Cancel.NotCancelling) { }
+        AddWideTables(ruled, pdf, pageWords, pagePaths);
 
         // A table longer than a page arrives as a fragment per page, because every tier here
         // reads one page at a time. Joining them needs the ruling-line geometry, so it happens
@@ -114,11 +115,12 @@ public sealed class PdfExtractor : IExtractor
         // ruled tiers found, and letting it stand for one would silence the heuristic tier on
         // a page whose only ruled reading was a band too small to keep.
         var ruledPages = new HashSet<uint>(
-            ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
+            ruled.Where(r => !r.IsContinuationCandidate && !r.LeavesPageOpen).Select(r => r.Table.PageNumber));
         var (tables, continuations) = PdfTableContinuation.Join(ruled, t => PdfTableScripts.Annotate(t, tableMarks));
         // A table the structure tree declares stands wherever no ruled one lies: the rules also show merged cells,
         // which the tags are not read for.
         int ruledCount = tables.Count;
+        var standing = ruled.FindAll(r => r.LeavesPageOpen).ConvertAll(r => r.Table);
         foreach (var tagged in pdf.TaggedTables)
             if (!tables.Take(ruledCount).Concat(continuations).Any(t => t.PageNumber == tagged.PageNumber && !Disjoint(t, tagged)))
                 tables.Add(tagged);
@@ -128,12 +130,14 @@ public sealed class PdfExtractor : IExtractor
         // `allows_heuristic_table`): a figure's axis labels otherwise replace the grid its rules draw.
         try
         {
-            var taggedTables = tables.Skip(ruledCount).ToList();
+            standing.AddRange(tables.Skip(ruledCount));
             foreach (var found in PdfTableReconstruct.ExtractHeuristicTables(
                 pageSegments, allowSingleColumn: false, skipPages: ruledPages, pagePaths))
-                if (taggedTables.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
+                if (standing.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
         }
         catch (Exception) when (Cancel.NotCancelling) { }
+        tables.RemoveAll(t => t.PageNumber > 0 && pdf.GetPageMediaBox((int)t.PageNumber - 1) is var box
+            && PdfTableNormalize.IsPageLetterhead(t, box.ury - box.lly));
         foreach (var table in tables) PdfTableNormalize.RepairConsistentlyMergedNumericColumn(table);
 
         // Upstream reduces this combined list before emitting it (`prepare_emitted_tables`):
@@ -292,7 +296,11 @@ public sealed class PdfExtractor : IExtractor
         bool documentIsStructured = structured is not null && ReferenceEquals(doc, structured);
         InjectUnrepresentedTableElements(
             doc, documentIsStructured || !config.OutputFormat.Equals(OutputFormat.Plain));
-        foreach (var table in doc.Tables) PdfTableScripts.Annotate(table, tableMarks);
+        foreach (var table in doc.Tables)
+        {
+            PdfTableScripts.Annotate(table, tableMarks);
+            table.SourceRuns = null;
+        }
 
         lostGlyphs += PdfLostGlyphs.Strip(doc);
         if (lostGlyphs > 0)
@@ -561,7 +569,7 @@ public sealed class PdfExtractor : IExtractor
     // assembled page text (returned, joined by blank lines) and the font-metric
     /// <summary>Run one ruling-line tier over every page, keeping its grid geometry.</summary>
     private static List<RuledTable> ExtractRuledTables(
-        List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths, TableDetectionConfig config)
+        PdfDocument pdf, List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths, TableDetectionConfig config)
     {
         var tables = new List<RuledTable>();
         for (int i = 0; i < pageWords.Count && i < pagePaths.Count; i++)
@@ -571,11 +579,34 @@ public sealed class PdfExtractor : IExtractor
             try
             {
                 tables.AddRange(
-                    PdfSpatialTables.DetectPageRuledTables(pageWords[i], pagePaths[i], pageNumber, config));
+                    PdfSpatialTables.DetectPageRuledTables(
+                        pageWords[i], pagePaths[i], pageNumber, config, pdf.DecimalRoles.GetValueOrDefault(i)));
             }
             catch (Exception) when (Cancel.NotCancelling) { }
         }
         return tables;
+    }
+
+    /// <summary>Reads the table of sixteen to eighteen columns of each page the ruled tiers found nothing on.</summary>
+    private static void AddWideTables(
+        List<RuledTable> ruled, PdfDocument pdf, List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths)
+    {
+        HashSet<uint>? found = null;
+        for (int i = 0; i < pageWords.Count && i < pagePaths.Count; i++)
+        {
+            if (!PdfRuledTables.MayHoldWideTable(pageWords[i], pagePaths[i])) continue;
+            Cancel.ThrowIfRequested();
+            found ??= new HashSet<uint>(ruled.Where(r => !r.IsContinuationCandidate).Select(r => r.Table.PageNumber));
+            uint pageNumber = (uint)(i + 1);
+            if (found.Contains(pageNumber)) continue;
+            int page = i;
+            try
+            {
+                if (PdfSpatialTables.DetectWideTable(pageWords[i], pagePaths[i], pageNumber, () => PdfPlainPage.Bounds(pdf, page)) is { } wide)
+                    ruled.Add(wide);
+            }
+            catch (Exception) when (Cancel.NotCancelling) { }
+        }
     }
 
     /// <summary>

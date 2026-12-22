@@ -88,6 +88,7 @@ internal static class PdfTaggedTables
     {
         var result = new List<Table>();
         if (OxStructureOrder.TaggedTableRows(pdf, pageIndex) is not { Count: > 0 } declared) return result;
+        if (PdfDecimalRoles.Of(declared, pageIndex, spans) is { } roles) pdf.DecimalRoles[pageIndex] = roles;
 
         var byMcid = new Dictionary<int, List<OxTextSpan>>();
         foreach (var span in spans)

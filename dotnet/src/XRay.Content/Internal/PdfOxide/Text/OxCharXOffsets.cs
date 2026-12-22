@@ -150,6 +150,9 @@ internal static class OxCharXOffsets
                 int steps = 0;
                 while (j < idx.Count && steps < MatchWindow)
                 {
+                    // A space joined to a run from another text object is not in the glyphs: were it to take the next
+                    // real one, the short word before that would be placed over the word after it.
+                    if (char.IsWhiteSpace(g) && !char.IsWhiteSpace(accurate[idx[j]].Char)) break;
                     if (accurate[idx[j]].Char == g)
                     {
                         assigned[k] = accurate[idx[j]].OriginX; hasAnchor[k] = true;
