@@ -53,6 +53,17 @@ public sealed class PdfStructureFidelityTests
     }
 
     [Fact]
+    public void EachChineseCharacterIsAWord()
+    {
+        const string lines = "第一章 总则\n为了保护民事主体的合法权益，\n调整民事关系，维护社会和经济秩序，\n适应发展要求，制定本法。";
+        string joined = lines.Replace("\n", "");
+        Assert.Equal(1.0, PdfStructureFidelity.Coverage(Document(joined), lines));
+        Assert.False(PdfStructureFidelity.KeepsText(Document(joined[..15]), lines));
+        // A character outside the basic plane is one word too, and Latin words beside Chinese keep whole.
+        Assert.Equal(20 / 21.0, PdfStructureFidelity.Coverage(Document(Words(18) + "中\U00020000"), Words(18) + " 中 \U00020000 \U00020001"));
+    }
+
+    [Fact]
     public void AFewWordsAreNotJudged() =>
         Assert.True(PdfStructureFidelity.KeepsText(Document("Title"), "Title and body"));
 }
