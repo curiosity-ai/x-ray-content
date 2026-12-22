@@ -319,4 +319,15 @@ public class SheetContentTests
         var doc = Extract(Ods([("S", "\n <table:table-row>\n  <table:table-cell office:value-type=\"string\">\n   <text:p>one\n     two<text:s text:c=\"2\"/>x</text:p>\n   <text:p>b</text:p>\n  </table:table-cell>\n </table:table-row>\n")]), OdsMime, "a.ods");
         Assert.Equal("one two  x\nb", doc.Tables[0].Cells[0][0]);
     }
+
+    // ── container by content ────────────────────────────────────────────────
+
+    [Fact]
+    public void AWorkbookNamedXlsIsReadAsWhatItIs()
+    {
+        var doc = Extract(Xlsx([("S", $"<sheetData><row r=\"1\">{Cell("A1", "modern")}</row></sheetData>")]), XlsMime, "old.xls");
+        Assert.Contains("modern", doc.Content);
+        Assert.Contains("odf", Extract(Ods([("S", OdsRows(1, 1, "odf"))]), XlsMime, "old.xls").Content);
+        Assert.Contains("bin", Extract(Xlsb([("S", XlsbCells(1, 1, "bin"))]), XlsMime, "old.xls").Content);
+    }
 }

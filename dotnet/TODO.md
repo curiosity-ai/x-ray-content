@@ -979,6 +979,7 @@ reasons is not a regression.
 - **Error cells read `#DIV/0!`,** as Excel shows them, where upstream prints `#ERR: Div0`.
 - **An ODS formula error** reads as the paragraph the cell shows; its value attribute is an empty string. ODS cell text
   follows OpenDocument's white space rule and keeps tabs and line breaks.
+- **An `.xls` that is a zip** is read as the XLSX, XLSB or ODS it is. Upstream fails.
 - **A malformed sheet or `content.xml`** keeps the cells before the damage, with a warning.
 - **A chart inside an `.xls` sheet** no longer overwrites the sheet's first cells with its cached numbers.
 - **Pre-BIFF8 strings** are decoded with the workbook's code page.

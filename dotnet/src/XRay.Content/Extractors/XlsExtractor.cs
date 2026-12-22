@@ -25,6 +25,13 @@ public sealed class XlsExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
+        // The name says .xls and the bytes a zip: a modern workbook under the old extension, which
+        // Excel opens after a warning.
+        if (content.StartsWith("PK\u0003\u0004"u8) && ZipWorkbookMime(content) is { } actual)
+            return actual == OdsMime
+                ? new OdsExtractor().Extract(content, actual, config)
+                : new XlsxExtractor().Extract(content, actual, config);
+
         var comp = CompoundFile.Open(content);
         var budget = SecurityBudget.FromConfig(config);
         var sheets = BiffReader.ReadSheets(comp, config.Options.ExcelNumberFormats, budget);
@@ -68,6 +75,24 @@ public sealed class XlsExtractor : IExtractor
         };
         doc.MimeType = mimeType;
         return doc;
+    }
+
+    private const string OdsMime = "application/vnd.oasis.opendocument.spreadsheet";
+
+    /// <summary>The kind of workbook a zip holds, or null when it holds none.</summary>
+    private static string? ZipWorkbookMime(ReadOnlySpan<byte> content)
+    {
+        try
+        {
+            using var stream = new MemoryStream(content.ToArray(), writable: false);
+            using var zip = new System.IO.Compression.ZipArchive(stream);
+            if (zip.GetEntry("xl/workbook.bin") is not null)
+                return "application/vnd.ms-excel.sheet.binary.macroEnabled.12";
+            if (zip.GetEntry("xl/workbook.xml") is not null)
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            return zip.GetEntry("content.xml") is not null ? OdsMime : null;
+        }
+        catch (InvalidDataException) { return null; }
     }
 
     private static readonly HashSet<string> NoHiddenSheets = new();
