@@ -651,6 +651,9 @@ public sealed partial class PdfDocument
     /// <summary>The tables the structure tree declares, collected as the pages are read.</summary>
     internal List<XRay.Content.Types.Table> TaggedTables { get; } = new();
 
+    /// <summary>The declared tables that can settle the header rows of a ruled one, by zero-based page.</summary>
+    internal Dictionary<int, List<PdfDecimalRoles.Witness>> DecimalRoles { get; } = new();
+
     private readonly HashSet<PdfStream> _charged = new(ReferenceEqualityComparer.Instance);
     private long _decodedBytes;
 

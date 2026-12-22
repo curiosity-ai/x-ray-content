@@ -309,7 +309,8 @@ internal static partial class PdfSpatialTables
     /// of a table whose rows are all on the other side of it.
     /// </summary>
     public static List<RuledTable> DetectPageRuledTables(
-        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, TableDetectionConfig config)
+        List<TableSpan> spans, List<PdfPath> paths, uint pageNumber, TableDetectionConfig config,
+        List<PdfDecimalRoles.Witness>? decimalRoles = null)
     {
         var result = new List<RuledTable>();
         var lines = RulingPaths(spans, paths);
@@ -323,6 +324,7 @@ internal static partial class PdfSpatialTables
             // continuation candidate is exempt from, since being too small is what makes it
             // one; the prose rejection still applies to both.
             if (!IsPublic(found, lines, ref rulings)) continue;
+            if (decimalRoles is not null) PdfDecimalRoles.Retain(found, decimalRoles);
             bool open = found.FromDoubleRule && !ReadsWithoutPaint(spans, lines, ref rulings);
             foreach (var t in PdfRuledTables.SplitTitledSections(found))
             {

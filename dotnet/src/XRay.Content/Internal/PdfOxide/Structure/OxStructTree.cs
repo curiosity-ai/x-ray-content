@@ -116,7 +116,7 @@ internal static class OxStructTree
     }
 
     /// <summary>Two per level of elements. Tagged documents nest a few dozen levels at most.</summary>
-    private const int MaxDepth = 512;
+    internal const int MaxDepth = 512;
 
     private static OxStructElem? ParseStructElem(
         PdfDocument doc,

@@ -100,9 +100,9 @@ public sealed class PdfExtractor : IExtractor
         // from shadowing a fuller one. Both are what upstream's own `prepare_emitted_tables`
         // does to the combined list, one pass later.
         var ruled = new List<RuledTable>();
-        try { ruled.AddRange(ExtractRuledTables(pageWords, pagePaths, TableDetectionConfig.Strict())); }
+        try { ruled.AddRange(ExtractRuledTables(pdf, pageWords, pagePaths, TableDetectionConfig.Strict())); }
         catch (Exception) when (Cancel.NotCancelling) { }
-        try { FoldTier(ruled, ExtractRuledTables(pageWords, pagePaths, TableDetectionConfig.Bordered()), r => r.Table); }
+        try { FoldTier(ruled, ExtractRuledTables(pdf, pageWords, pagePaths, TableDetectionConfig.Bordered()), r => r.Table); }
         catch (Exception) when (Cancel.NotCancelling) { }
         AddWideTables(ruled, pdf, pageWords, pagePaths);
 
@@ -296,7 +296,11 @@ public sealed class PdfExtractor : IExtractor
         bool documentIsStructured = structured is not null && ReferenceEquals(doc, structured);
         InjectUnrepresentedTableElements(
             doc, documentIsStructured || !config.OutputFormat.Equals(OutputFormat.Plain));
-        foreach (var table in doc.Tables) PdfTableScripts.Annotate(table, tableMarks);
+        foreach (var table in doc.Tables)
+        {
+            PdfTableScripts.Annotate(table, tableMarks);
+            table.SourceRuns = null;
+        }
 
         lostGlyphs += PdfLostGlyphs.Strip(doc);
         if (lostGlyphs > 0)
@@ -565,7 +569,7 @@ public sealed class PdfExtractor : IExtractor
     // assembled page text (returned, joined by blank lines) and the font-metric
     /// <summary>Run one ruling-line tier over every page, keeping its grid geometry.</summary>
     private static List<RuledTable> ExtractRuledTables(
-        List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths, TableDetectionConfig config)
+        PdfDocument pdf, List<List<TableSpan>> pageWords, List<List<PdfPath>> pagePaths, TableDetectionConfig config)
     {
         var tables = new List<RuledTable>();
         for (int i = 0; i < pageWords.Count && i < pagePaths.Count; i++)
@@ -575,7 +579,8 @@ public sealed class PdfExtractor : IExtractor
             try
             {
                 tables.AddRange(
-                    PdfSpatialTables.DetectPageRuledTables(pageWords[i], pagePaths[i], pageNumber, config));
+                    PdfSpatialTables.DetectPageRuledTables(
+                        pageWords[i], pagePaths[i], pageNumber, config, pdf.DecimalRoles.GetValueOrDefault(i)));
             }
             catch (Exception) when (Cancel.NotCancelling) { }
         }

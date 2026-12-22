@@ -128,4 +128,39 @@ public class PdfDecimalHeaderTests
         Assert.Equal(labels, table.Rows[1].IsHeader);
         Assert.False(table.Rows[2].IsHeader);
     }
+
+    // ── Declared roles (`tagged_decimal_roles.rs`) ───────────────────────────
+
+    [Theory]
+    [InlineData(1, "TH", true)]
+    [InlineData(2, "TH", false)]
+    [InlineData(1, "TD", false)]
+    [InlineData(0, "TH", false)]
+    public void OneDeclaredTableSettlesWhetherDecimalsAreHeaders(int declared, string secondRow, bool header)
+    {
+        var content = new System.Text.StringBuilder("0 G 1 w ");
+        foreach (int y in new[] { 40, 60, 80, 100 }) content.Append($"20 {y} m 170 {y} l S ");
+        foreach (int x in new[] { 20, 70, 120, 170 }) content.Append($"{x} 40 m {x} 100 l S ");
+        var tree = new System.Text.StringBuilder("<</S/Table/Pg 3 0 R/K[");
+        string[][] rows = [["Group", "East", "West"], ["Version", "1.0", "2.0"], ["Body", "0.95", "0.85"]];
+        for (int r = 0; r < 3; r++)
+        {
+            tree.Append("<</S/TR/K[");
+            for (int c = 0; c < 3; c++)
+            {
+                tree.Append($"<</S/{(r == 0 ? "TH" : r == 1 ? secondRow : "TD")}/K {r * 3 + c}>>");
+                content.Append($"/Span<</MCID {r * 3 + c}>>BDC BT /F1 8 Tf 1 0 0 1 {24 + 50 * c} {85 - 20 * r} Tm ({rows[r][c]}) Tj ET EMC\n");
+            }
+            tree.Append("]>>");
+        }
+        tree.Append("]>>");
+        string tables = string.Concat(System.Linq.Enumerable.Repeat(tree.ToString(), declared));
+        var pdf = SyntheticPdf.OnePage(content.ToString(), catalogExtras: "/StructTreeRoot 6 0 R/MarkInfo<</Marked true>>");
+        pdf.Add($"<</Type/StructTreeRoot/K<</S/Document/K[{tables}]>>>>");
+
+        var result = new Core.Extractor().Extract(Core.ExtractInput.FromBytes(pdf.Build(), "application/pdf"), new Core.ExtractionConfig());
+        var table = Assert.Single(result.Results[0].Tables);
+        Assert.Equal(["Version", "1.0", "2.0"], table.Cells[1]);
+        Assert.Equal(header, table.RetainedGrid?.Cells.Exists(c => c.Row == 1 && c.Col == 1 && c.IsHeader) == true);
+    }
 }
