@@ -39,7 +39,7 @@ public class PdfPageTreeInheritanceTests
     }
 
     [Fact]
-    public void TheOutermostAncestorsMediaBoxWins()
+    public void TheNearestAncestorsMediaBoxWins()
     {
         var doc = PdfDocument.Open(BuildNestedPageTree(
             "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 595 842]>>",
@@ -47,7 +47,7 @@ public class PdfPageTreeInheritanceTests
             "<</Type/Page/Parent 3 0 R>>"));
 
         var (llx, lly, urx, ury) = doc.GetPageMediaBox(0);
-        Assert.Equal((0, 0, 595, 842), (llx, lly, urx, ury));
+        Assert.Equal((0, 0, 612, 792), (llx, lly, urx, ury));
     }
 
     [Fact]

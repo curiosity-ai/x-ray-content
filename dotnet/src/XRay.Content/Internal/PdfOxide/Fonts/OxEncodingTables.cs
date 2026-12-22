@@ -363,6 +363,15 @@ internal static class OxEncodingTables
     internal static char? PdfDocEncodingLookup(byte code) => code switch
     {
         // ASCII range (0-127)
+        0x18 => '\u02D8', // breve
+        0x19 => '\u02C7', // caron
+        0x1A => '\u02C6', // modifier circumflex
+        0x1B => '\u02D9', // dot above
+        0x1C => '\u02DD', // double acute
+        0x1D => '\u02DB', // ogonek
+        0x1E => '\u02DA', // ring above
+        0x1F => '\u02DC', // small tilde
+        0xA0 => '\u20AC', // Euro
         <= 0x7F => (char)code,
 
         // PDFDocEncoding special range (128-159)
@@ -755,8 +764,8 @@ internal static class OxEncodingTables
                 // quotes and accents. Annex D Table D.1.
                 if (code >= 32 && code <= 126)
                 {
-                    // 0x27 is quoteright (U+2019); every other printable ASCII code is identity.
-                    char ch = code == 0x27 ? '\u2019' : (char)code;
+                    // 0x27 is quoteright and 0x60 is quoteleft; every other printable ASCII code is identity.
+                    char ch = code switch { 0x27 => '\u2019', 0x60 => '\u2018', _ => (char)code };
                     return ch.ToString();
                 }
                 char? std = code switch

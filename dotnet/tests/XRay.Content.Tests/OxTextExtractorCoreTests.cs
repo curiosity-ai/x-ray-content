@@ -732,63 +732,49 @@ public sealed class OxTextExtractorCoreTests
         Assert.Equal(OxMcidScope.Page(7), Assert.Single(extractor.Spans).McidScope);
     }
 
-    // ---- the /PlacedPDF pre-scan -------------------------------------------------
+    // ---- /PlacedPDF regions ------------------------------------------------------
 
-    [Fact]
-    public void APageWithoutThePlacedPdfTagIsNotScanned()
-    {
-        Assert.False(OxTextExtractor.PlacedPdfTextDominates(Ascii("BT (hello) Tj ET")));
-    }
+    private static OxTextSpan PlacedSpan(string text, bool placed, float y = 700f) =>
+        new() { Text = text, FontSize = 10f, InPlacedPdf = placed, Bbox = new OxRect(72f, y, 400f, 10f) };
 
     [Fact]
     public void ASmallPlacedRegionIsTreatedAsADecorativeFigure()
     {
-        string stream = "/PlacedPDF BMC BT (" + new string('x', 200) + ") Tj ET EMC";
-
         // Below the 800-character floor a placed region is a logo or a caption, not a body.
-        Assert.False(OxTextExtractor.PlacedPdfTextDominates(Ascii(stream)));
+        Assert.False(OxTextExtractor.PlacedPdfTextIsKept(new() { PlacedSpan(new string('x', 200), placed: true) }));
     }
 
     [Fact]
     public void APlacedRegionThatDominatesThePageIsKept()
     {
-        string body = new('x', 2000);
-        string stream = $"/PlacedPDF BMC BT ({body}) Tj ET EMC BT (running header) Tj ET";
-
-        Assert.True(OxTextExtractor.PlacedPdfTextDominates(Ascii(stream)));
-    }
-
-    [Fact]
-    public void APlacedRegionThatRepeatsTheSurroundingTextStaysSuppressed()
-    {
-        var words = new StringBuilder();
-        for (int i = 0; i < 200; i++)
+        Assert.True(OxTextExtractor.PlacedPdfTextIsKept(new()
         {
-            words.Append("alpha beta gamma delta ");
-        }
-        string stream = $"/PlacedPDF BMC BT ({words}) Tj ET EMC BT ({words}) Tj ET";
+            PlacedSpan(new string('x', 2000), placed: true),
+            PlacedSpan("running header", placed: false, y: 760f),
+        }));
+    }
 
-        // A placed region whose words all appear outside it is a duplicate overlay.
-        Assert.False(OxTextExtractor.PlacedPdfTextDominates(Ascii(stream)));
+    [Theory]
+    [InlineData("alpha beta gamma delta ")]
+    [InlineData("\u0430\u043b\u044c\u0444\u0430 ")] // no ASCII word: judged by its lines
+    public void APlacedRegionThatRepeatsTheSurroundingTextIsDropped(string words)
+    {
+        string text = string.Concat(System.Linq.Enumerable.Repeat(words, 200));
+
+        Assert.False(OxTextExtractor.PlacedPdfTextIsKept(new()
+        {
+            PlacedSpan(text, placed: true), PlacedSpan(text, placed: false, y: 300f),
+        }));
     }
 
     [Fact]
-    public void APlacedPdfRegionSuppressesItsTextUnlessThePageSaysOtherwise()
+    public void APlacedRegionOfItsOwnTextIsKeptBesideAsMuchOtherText()
     {
-        var extractor = NewExtractor();
-
-        extractor.ExecuteOperatorPublic(new OxOperator.BeginMarkedContent("PlacedPDF"));
-        Show(extractor, "galley");
-        extractor.ExecuteOperatorPublic(OxOperator.EndMarkedContent.Instance);
-        Assert.Empty(extractor.Spans);
-
-        // The per-page pre-scan flips this on when the placed region IS the page's body.
-        extractor.PlacedPdfKeep = true;
-        extractor.ExecuteOperatorPublic(new OxOperator.BeginMarkedContent("PlacedPDF"));
-        Show(extractor, "article body");
-        extractor.ExecuteOperatorPublic(OxOperator.EndMarkedContent.Instance);
-
-        Assert.Equal(new[] { "article body" }, SpanTexts(extractor));
+        Assert.True(OxTextExtractor.PlacedPdfTextIsKept(new()
+        {
+            PlacedSpan(string.Concat(System.Linq.Enumerable.Repeat("\u0430\u043b\u044c\u0444\u0430 ", 200)), placed: true),
+            PlacedSpan(string.Concat(System.Linq.Enumerable.Repeat("beta ", 200)), placed: false, y: 300f),
+        }));
     }
 
     [Fact]

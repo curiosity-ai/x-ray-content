@@ -55,13 +55,12 @@ internal static class PdfOxideSegments
         if (spans.Count == 0) return new List<SegmentData>();
 
         // The caller supplies `TopToBottom` spans — the order upstream's structure path asks
-        // for, and not the ColumnAware order the text assembler gets. The row-band sort is
+        // for, and not the ColumnAware order the text assembler gets. The visual-row sort is
         // re-imposed anyway so the repairs below always start from the order they were
-        // written against; on an already-sorted list it is a no-op, the comparator being a
-        // total order on (Y band, X) and the sort stable.
+        // written against; on an already-sorted list it is a no-op.
         var work = new List<OxTextSpan>(spans.Count);
         foreach (var s in spans) work.Add(s.Clone());
-        OxSpanCompare.SortSpansRowAware(work);
+        OxSpanCompare.SortSpansByVisualRows(work);
 
         ReorderPageReadingOrder(work, pageWidth, pageHeight);
         work = RejoinInlineScripts(work);
@@ -85,6 +84,7 @@ internal static class PdfOxideSegments
                 IsItalic = span.IsItalic,
                 IsMonospace = span.IsMonospace,
                 BaselineY = span.Bbox.Y,
+                InferredSpaces = PdfTextRepair.InferredSpacesOf(span.Text, span.InferredSpaceOffsets),
                 RotationDegrees = span.RotationDegrees,
             });
         }

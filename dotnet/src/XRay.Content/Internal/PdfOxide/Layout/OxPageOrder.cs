@@ -227,7 +227,9 @@ internal static class OxPageOrder
 
             int last = end;
             while (last > start + 1 && IsSpace(ordered[last - 1])) last--;
-            if (last - start >= 2) ordered.Reverse(start, last - start);
+            // Words that already run from the right, as a structure tree orders them, are in reading order.
+            // Both ends are words: the run starts at one, and trailing blanks were cut.
+            if (last - start >= 2 && ordered[start].Bbox.X < ordered[last - 1].Bbox.X) ordered.Reverse(start, last - start);
             i = end;
         }
     }

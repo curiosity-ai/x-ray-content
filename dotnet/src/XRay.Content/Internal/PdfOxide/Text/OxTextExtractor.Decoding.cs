@@ -29,6 +29,8 @@ internal enum OxByteMode
     TwoByte,
     /// <summary>Shift-JIS variable-width (1 or 2 bytes depending on lead byte).</summary>
     ShiftJIS,
+    /// <summary>The mixed widths of an embedded CMap's code space (§9.7.6.2).</summary>
+    Codespace,
 }
 
 /// <summary>
@@ -91,7 +93,7 @@ internal static class OxTextDecoding
         // Pure horizontal fast path, which covers virtually all text.
         if (MathF.Abs(b) < 1e-4f && MathF.Abs(c) < 1e-4f)
         {
-            return 0.0f;
+            return a < 0.0f ? 180.0f : 0.0f;
         }
 
         float deg = MathF.Atan2(b, a) * (180.0f / MathF.PI);
@@ -111,6 +113,9 @@ internal static class OxTextDecoding
         return deg;
     }
 
+    /// <summary>Whether the rendering matrix mirrors the run's glyphs.</summary>
+    internal static bool RunIsMirrored(in OxMatrix combined) => combined.A * combined.D - combined.B * combined.C < 0.0f;
+
     private static readonly float[] Quadrants = { 0.0f, 90.0f, 180.0f, -90.0f };
 
     // ---- TjBuffer (text.rs:1958-2098) --------------------------------------------
@@ -129,26 +134,14 @@ internal static class OxTextDecoding
     internal static OxTjBuffer NewTjBuffer(OxGraphicsState state, int? mcid, OxFontInfo? cachedFont)
     {
         OxMatrix combined = state.Ctm.Multiply(state.TextMatrix);
-        float effectiveFontSize =
-            state.FontSize * MathF.Sqrt(combined.D * combined.D + combined.B * combined.B);
-        float userHScale = MathF.Sqrt(combined.A * combined.A + combined.C * combined.C);
+        (float userHScale, float sizeScale) = OxMatrix.TextScales(state.TextMatrix, state.Ctm);
+        float effectiveFontSize = state.FontSize * sizeScale;
 
-        bool isMonospace = false;
-        if (cachedFont is not null)
-        {
-            if (cachedFont.Flags is { } flags && (flags & 1) != 0)
-            {
-                isMonospace = true;
-            }
-            else
-            {
-                string name = cachedFont.BaseFont.ToUpperInvariant();
-                isMonospace = name.Contains("COURIER", StringComparison.Ordinal)
-                    || name.Contains("CONSOLAS", StringComparison.Ordinal)
-                    || name.Contains("MONO", StringComparison.Ordinal)
-                    || name.Contains("FIXED", StringComparison.Ordinal);
-            }
-        }
+        // An OCR layer's font says nothing about the pitch of the text under it.
+        bool isMonospace = cachedFont is not null
+            && state.RenderMode is not (3 or 7)
+            && !cachedFont.IsGlyphless
+            && ((cachedFont.Flags is { } flags && (flags & 1) != 0) || cachedFont.HasMonospaceName);
 
         OxPoint textPos = state.TextMatrix.TransformPoint(0.0f, 0.0f);
         OxPoint userPos = state.Ctm.TransformPoint(textPos.X, textPos.Y);
@@ -181,6 +174,11 @@ internal static class OxTextDecoding
             // regardless of text/CTM scale (§9.3.7).
             TextRise = state.FontSize > 0.0f ? state.TextRise / state.FontSize : 0.0f,
             RenderMode = state.RenderMode,
+            Sheared = OxMatrix.ShearsUprightRun(state.TextMatrix, state.Ctm),
+            Mirrored = RunIsMirrored(combined),
+            Invisible = OxTextExtractor.PaintsInvisibleText(state),
+            UnmappedType3 = cachedFont is { Subtype: "Type3" } type3
+                && type3.BestMappingProvenance() == OxMappingProvenance.Fallback,
         };
     }
 
@@ -194,6 +192,7 @@ internal static class OxTextDecoding
         if (bytes.Length > MaxStringBytes) bytes = bytes[..MaxStringBytes];
 
         OxFontInfo? font = buffer.CachedFont;
+        int lengthBefore = buffer.Unicode.Length;
 
         if (font is not null && font.Subtype != "Type0")
         {
@@ -239,13 +238,15 @@ internal static class OxTextDecoding
                 // '\0' in the table means "multi-char mapping, U+FFFD, or unmapped" — rare
                 // enough to be worth the full cascade only here.
                 string? mapped = font.CharToUnicode(b);
-                AppendFiltered(buffer.Unicode, mapped ?? FallbackCharToUnicode(b));
+                AppendFiltered(buffer.Unicode, mapped ?? (buffer.UnmappedType3 ? "?" : FallbackCharToUnicode(b)));
             }
+            buffer.RecordDecode(lengthBefore, bytes.Length == 1);
             return;
         }
 
         // Type0 (CID) fonts and the no-font case need the full multi-byte decode.
         buffer.Unicode.Append(DecodeTextToUnicode(bytes, font));
+        if (lengthBefore == 0) buffer.RecordDecode(0, bytes.Length <= 4 && OxTextCharIter.Codes(bytes, font).Count == 1);
     }
 
     /// <summary>
@@ -372,10 +373,26 @@ internal static class OxTextDecoding
             || lower.Contains("utf-8", StringComparison.Ordinal);
     }
 
+    /// <summary>Length of a UTF-8 code by its lead byte; an invalid lead byte is one long, so a walk cannot stall.</summary>
+    internal static int Utf8CodeWidth(byte lead) => lead switch
+    {
+        >= 0xC0 and <= 0xDF => 2,
+        >= 0xE0 and <= 0xEF => 3,
+        >= 0xF0 and <= 0xF7 => 4,
+        _ => 1,
+    };
+
     /// <summary>How many bytes one character code occupies for this font.</summary>
     internal static OxByteMode GetByteMode(OxFontInfo? font)
     {
         if (font is null || font.Subtype != "Type0") return OxByteMode.OneByte;
+
+        if (font.EmbeddedCidMap is { } cidMap && cidMap.CodespaceWidths.Length > 0)
+        {
+            ReadOnlySpan<int> widths = cidMap.CodespaceWidths;
+            if (widths.Length > 1 || widths[0] > 2) return OxByteMode.Codespace;
+            return widths[0] == 2 ? OxByteMode.TwoByte : OxByteMode.OneByte;
+        }
 
         // §9.7.5: `begincodespacerange` is authoritative. A CJK font whose /Encoding is a
         // custom CMap stream matches none of the name patterns below, and reading it
@@ -457,35 +474,17 @@ internal static class OxTextDecoding
             // Codes here are 1-4 bytes segmented by UTF-8 lead-byte rules, which overflow the
             // 16-bit codes TextCharIter yields. The ToUnicode CMap of such a font is keyed by
             // the same multi-byte codes, so the segmented value resolves directly.
-            int n = bytes.Length;
-            int i = 0;
-            while (i < n)
+            foreach ((uint code, _) in OxTextCharIter.Codes(bytes, font))
             {
-                byte lead = bytes[i];
-                int width = lead switch
-                {
-                    <= 0x7F => 1,
-                    >= 0xC0 and <= 0xDF => 2,
-                    >= 0xE0 and <= 0xEF => 3,
-                    >= 0xF0 and <= 0xF7 => 4,
-                    _ => 1, // invalid lead byte: consume one so the walk cannot stall
-                };
-                width = Math.Min(width, n - i);
-
-                uint code = 0;
-                for (int k = i; k < i + width; k++) code = (code << 8) | bytes[k];
-
-                string s = font.CharToUnicode(code) ?? FallbackCharToUnicode(code);
-                if (s != "�" || PreserveUnmappedGlyphs) raw.Append(s);
-                i += width;
+                // A Type0 glyph without a Unicode value stays as U+FFFD (see PdfLostGlyphs).
+                raw.Append(font.CharToUnicode(code) ?? FallbackCharToUnicode(code));
             }
         }
         else
         {
-            foreach ((ushort charCode, _) in new OxTextCharIter(bytes, font))
+            foreach ((uint charCode, _) in new OxTextCharIter(bytes, font))
             {
-                string s = font.CharToUnicode(charCode) ?? FallbackCharToUnicode(charCode);
-                if (s != "�" || PreserveUnmappedGlyphs) raw.Append(s);
+                raw.Append(font.CharToUnicode(charCode) ?? FallbackCharToUnicode(charCode));
             }
         }
 
@@ -510,31 +509,56 @@ internal ref struct OxTextCharIter
 {
     private readonly ReadOnlySpan<byte> _bytes;
     private readonly OxByteMode _byteMode;
+    private readonly OxCidCMap? _cidMap;
     private int _index;
-    private (ushort CharCode, int BytesConsumed) _current;
+    private (uint CharCode, int BytesConsumed) _current;
 
     internal OxTextCharIter(ReadOnlySpan<byte> bytes, OxFontInfo? font)
     {
         _bytes = bytes;
         _byteMode = OxTextDecoding.GetByteMode(font);
+        _cidMap = font?.EmbeddedCidMap;
         _index = 0;
         _current = default;
     }
 
     public OxTextCharIter GetEnumerator() => this;
 
-    public (ushort CharCode, int BytesConsumed) Current => _current;
+    /// <summary>
+    /// The codes a string shows. A UTF-8 CMap's are segmented by the lead byte (up to four bytes),
+    /// anything else by the font's byte mode.
+    /// </summary>
+    internal static List<(uint Code, int Bytes)> Codes(ReadOnlySpan<byte> bytes, OxFontInfo? font)
+    {
+        var codes = new List<(uint, int)>(bytes.Length / 2 + 1);
+        if (font is null || !OxTextDecoding.FontHasUtf8CMap(font))
+        {
+            foreach ((uint code, int consumed) in new OxTextCharIter(bytes, font)) codes.Add((code, consumed));
+            return codes;
+        }
+        for (int i = 0; i < bytes.Length;)
+        {
+            int width = Math.Min(OxTextDecoding.Utf8CodeWidth(bytes[i]), bytes.Length - i);
+            uint code = 0;
+            for (int k = 0; k < width; k++) code = (code << 8) | bytes[i + k];
+            codes.Add((code, width));
+            i += width;
+        }
+        return codes;
+    }
+
+    public (uint CharCode, int BytesConsumed) Current => _current;
 
     public bool MoveNext()
     {
         if (_index >= _bytes.Length) return false;
 
-        ushort charCode;
+        uint charCode;
         int consumed;
 
         if (_byteMode == OxByteMode.TwoByte && _index + 1 < _bytes.Length)
         {
-            charCode = (ushort)((_bytes[_index] << 8) | _bytes[_index + 1]);
+            charCode = (uint)((_bytes[_index] << 8) | _bytes[_index + 1]);
             consumed = 2;
         }
         else if (_byteMode == OxByteMode.ShiftJIS)
@@ -543,7 +567,7 @@ internal ref struct OxTextCharIter
             bool isLead = (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC);
             if (isLead && _index + 1 < _bytes.Length)
             {
-                charCode = (ushort)((b << 8) | _bytes[_index + 1]);
+                charCode = (uint)((b << 8) | _bytes[_index + 1]);
                 consumed = 2;
             }
             else
@@ -551,6 +575,12 @@ internal ref struct OxTextCharIter
                 charCode = b;
                 consumed = 1;
             }
+        }
+        else if (_byteMode == OxByteMode.Codespace && _cidMap is not null)
+        {
+            consumed = Math.Max(1, _cidMap.CodeLength(_bytes, _index));
+            charCode = 0;
+            for (int i = 0; i < consumed; i++) charCode = (charCode << 8) | _bytes[_index + i];
         }
         else
         {

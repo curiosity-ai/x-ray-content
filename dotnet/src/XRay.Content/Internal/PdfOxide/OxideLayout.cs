@@ -85,6 +85,9 @@ public sealed class OxTextChar
     public float Ascent;
     public float Descent;
     public float[]? Matrix;
+
+    /// <summary>White where the page may be white: invisible unless something is painted under it.</summary>
+    internal bool PaintsWhite;
 }
 
 /// <summary>A run of glyphs sharing one text state, as the span merger left it.</summary>
@@ -136,6 +139,42 @@ public sealed class OxTextSpan
     public bool RtlDrawLogical;
 
     /// <summary>
+    /// Indexes in <see cref="Text"/> of the spaces the extractor inferred from the drawing position, as opposed to
+    /// a space glyph the document shows. Ascending.
+    /// </summary>
+    internal List<int> InferredSpaceOffsets = new();
+    /// <summary>Painted white: content only where something else was painted under it.</summary>
+    internal bool PaintsWhite;
+
+    /// <summary>Shown inside a /PlacedPDF region, whose text may repeat the page's.</summary>
+    internal bool InPlacedPdf;
+    /// <summary>The run starts where a TJ array left the pen.</summary>
+    internal bool ContinuesPen;
+    /// <summary>Drawn with render mode 3 on the page itself: the text layer of a scan.</summary>
+    internal bool OcrLayer;
+    /// <summary>Whether the span still is the one ligature glyph that was drawn.</summary>
+    internal bool IsExpandedLigature => LigatureGlyph && PdfOxide.Text.OxTextHelpers.IsLigatureExpansion(Text);
+    /// <summary>The span is one glyph that decodes to the letters of a Latin ligature.</summary>
+    internal bool LigatureGlyph;
+    /// <summary>The baseline is upright and the glyphs are slanted by the text matrix.</summary>
+    internal bool Sheared;
+    /// <summary>The text rendering matrix mirrors the glyphs.</summary>
+    internal bool Mirrored;
+    private (float Start, float End, float X, float Width)? _ink;
+
+    /// <summary>
+    /// Where the visible glyphs start and end on x, which the box overstates by the tracking after the last glyph
+    /// or by a leading space. Null when unknown, and once the box moved or was resized after the range was recorded.
+    /// </summary>
+    internal (float Start, float End)? InkXRange
+    {
+        get => _ink is { } ink && ink.X == Bbox.X && ink.Width == Bbox.Width ? (ink.Start, ink.End) : null;
+        set => _ink = value is { } range && float.IsFinite(range.Start) && float.IsFinite(range.End) && range.Start <= range.End
+            ? (range.Start, range.End, Bbox.X, Bbox.Width)
+            : null;
+    }
+
+    /// <summary>
     /// A copy whose per-glyph lists are its own. The merge pass rewrites
     /// <see cref="CharWidths"/> in place, so a shallow copy would let a span corrupt the
     /// one it was cloned from — which is what Rust's derived Clone avoids by deep-copying
@@ -146,6 +185,7 @@ public sealed class OxTextSpan
         var copy = (OxTextSpan)MemberwiseClone();
         copy.CharWidths = new List<float>(CharWidths);
         copy.CharXOffsets = new List<float>(CharXOffsets);
+        copy.InferredSpaceOffsets = new List<int>(InferredSpaceOffsets);
         return copy;
     }
 }

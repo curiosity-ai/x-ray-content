@@ -274,7 +274,7 @@ internal sealed partial class OxCMap
     internal static OxCMap ParseToUnicodeCMap(byte[] data)
     {
         OxCMap cmap = new();
-        string content = Encoding.UTF8.GetString(data);
+        string content = StripComments(Encoding.UTF8.GetString(data));
 
         // `/WMode N def` sits at the top level of the stream, outside any begin…end block, so a
         // lexical scan is enough and avoids a second tokenizer pass.
@@ -299,7 +299,7 @@ internal sealed partial class OxCMap
         // Poppler all implement.
         foreach ((bool isRange, int s, int e) in BfSectionsInDocumentOrder(content))
         {
-            foreach (string line in Lines(content, s, e))
+            foreach (string line in isRange ? BfRangeRecords(content[s..e]) : Lines(content, s, e))
             {
                 Cancel.ThrowIfRequested();
                 if (isRange)
@@ -410,21 +410,110 @@ internal sealed partial class OxCMap
     /// </remarks>
     internal static byte? ParseWModeDirective(string content)
     {
-        StringBuilder cleaned = new(content.Length);
-        bool first = true;
-        foreach (string line in Lines(content, 0, content.Length))
-        {
-            Cancel.ThrowIfRequested();
-            if (!first) cleaned.Append('\n');
-            first = false;
-            int idx = line.IndexOf('%');
-            cleaned.Append(idx >= 0 ? line.Substring(0, idx) : line);
-        }
-
-        Match m = WModeRegex().Match(cleaned.ToString());
+        Match m = WModeRegex().Match(StripComments(content));
         if (!m.Success) return null;
         if (!uint.TryParse(m.Groups[1].Value, out uint value)) return null;
         return value switch { 0 => (byte)0, 1 => (byte)1, _ => null };
+    }
+
+    /// <summary>
+    /// The CMap without its PostScript comments, which run from '%' to the end of the line and
+    /// may hold section delimiters of their own.
+    /// </summary>
+    private static string StripComments(string content)
+    {
+        if (!content.Contains('%')) return content;
+        StringBuilder cleaned = new(content.Length);
+        for (int i = 0; i < content.Length;)
+        {
+            int end = content.AsSpan(i).IndexOfAny('\r', '\n');
+            end = end < 0 ? content.Length : i + end;
+            int comment = content.AsSpan(i, end - i).IndexOf('%');
+            cleaned.Append(content, i, comment < 0 ? end - i : comment);
+            if (end < content.Length) cleaned.Append(content[end]);
+            i = end + 1;
+        }
+        return cleaned.ToString();
+    }
+
+    /// <summary>
+    /// The records of a bfrange section: a line each, except that an array of destinations may
+    /// run over several (<c>line_parsers.rs</c>, <c>for_each_bfrange_record</c>).
+    /// </summary>
+    private static IEnumerable<string> BfRangeRecords(string section)
+    {
+        var lines = new List<string>();
+        foreach (string raw in section.Split('\n', '\r'))
+        {
+            string trimmed = raw.Trim();
+            if (trimmed.Length > 0) lines.Add(trimmed);
+        }
+
+        string suffix = "";
+        for (int next = 0; suffix.Length > 0 || next < lines.Count;)
+        {
+            string line = suffix.Length > 0 ? suffix : lines[next++];
+            suffix = "";
+            int opening = line.IndexOf('[');
+            string? header = opening >= 0 ? line[..opening]
+                : next < lines.Count && lines[next][0] == '[' ? line
+                : null;
+            int offset = header is null ? -1 : ArrayHeaderOffset(header);
+            if (offset >= 0)
+            {
+                foreach (Match prefix in SeqRegex().Matches(line[..offset])) yield return prefix.Value;
+                line = line[offset..];
+            }
+            else if (opening < 0)
+            {
+                yield return line;
+                continue;
+            }
+
+            int depth = 0;
+            int end = ArrayEnd(line, ref depth);
+            if (end >= 0)
+            {
+                yield return line[..end];
+                suffix = line[end..].Trim();
+                continue;
+            }
+
+            var record = new StringBuilder(line);
+            while (next < lines.Count)
+            {
+                string more = lines[next++];
+                end = ArrayEnd(more, ref depth);
+                record.Append(' ').Append(more, 0, end < 0 ? more.Length : end);
+                if (end < 0) continue;
+                suffix = more[end..].Trim();
+                break;
+            }
+            yield return record.ToString();
+        }
+    }
+
+    /// <summary>Where the source range of an array record starts: the last two hex strings before it.</summary>
+    private static int ArrayHeaderOffset(string header)
+    {
+        int last = header.LastIndexOf('<');
+        int offset = last <= 0 ? -1 : header.LastIndexOf('<', last - 1);
+        if (offset < 0) return -1;
+        ReadOnlySpan<char> pair = header.AsSpan(offset).TrimEnd();
+        int close = pair.IndexOf('>');
+        int second = last - offset;
+        return close > 0 && close < second && pair[(close + 1)..second].IsWhiteSpace()
+            && pair[second..].IndexOf('>') == pair.Length - second - 1 ? offset : -1;
+    }
+
+    private static int ArrayEnd(string fragment, ref int depth)
+    {
+        for (int i = 0; i < fragment.Length; i++)
+        {
+            if (fragment[i] == '[') depth++;
+            else if (fragment[i] == ']' && depth > 0 && --depth == 0) return i + 1;
+        }
+        return -1;
     }
 
     /// <summary>
@@ -560,17 +649,21 @@ internal sealed partial class OxCMap
     {
         // Array form is tried first: `<005F> <0061> [<00660066> <00660069> <00660066006C>]`
         // maps 0x5F, 0x60, 0x61 to "ff", "fi", "ffl".
-        Match arr = ArrayRegex().Match(line);
-        if (arr.Success)
+        if (line.Contains('[') || line.Contains(']'))
         {
+            // A record with two arrays, or half of one, says nothing certain about any code.
+            if (line.IndexOf('[') != line.LastIndexOf('[') || line.IndexOf(']') != line.LastIndexOf(']')) return null;
+            Match arr = ArrayRegex().Match(line);
+            if (!arr.Success) return null;
             if (!TryParseHex(StripWhitespace(arr.Groups[1].Value.Trim()), out uint start)) return null;
             if (!TryParseHex(StripWhitespace(arr.Groups[2].Value.Trim()), out uint end)) return null;
 
-            List<string> dstHexes = new();
+            // An entry that is no hex string keeps its place, so the codes after it stay right.
+            List<string?> dstHexes = new();
             foreach (Match h in HexTokenRegex().Matches(arr.Groups[3].Value))
             {
                 string s = StripWhitespace(h.Groups[1].Value.Trim());
-                if (s.Length != 0) dstHexes.Add(s);
+                dstHexes.Add(s.Length != 0 && s.All(char.IsAsciiHexDigit) ? s : null);
             }
 
             // §9.10.3 requires exactly (hi - lo + 1) entries; upstream is deliberately lenient and
@@ -580,7 +673,8 @@ internal sealed partial class OxCMap
             List<(uint, string)> result = new();
             for (int i = 0; i < dstHexes.Count && (uint)i < rangeSize; i++)
             {
-                DstOutcome outcome = DecodeArrayDestination(dstHexes[i], out string dst);
+                if (dstHexes[i] is not { } hex) continue;
+                DstOutcome outcome = DecodeArrayDestination(hex, out string dst);
                 if (outcome == DstOutcome.Abort) return null;
                 if (outcome == DstOutcome.Skip) continue;
                 result.Add((unchecked(start + (uint)i), dst));

@@ -72,7 +72,7 @@ public static class Derive
             Children = doc.Children,
             Attachments = doc.Attachments,
             FormFields = doc.FormFields,
-            Annotations = doc.Annotations,
+            Annotations = doc.Annotations ?? doc.UnlistedAnnotations,
             Uris = uris,
             FormattedContent = formatted,
             PlainContent = content,
@@ -351,6 +351,7 @@ public static class Derive
                 Content = content.ToString(),
                 Tables = tables,
                 ImageIndices = imageIndices,
+                Viewports = doc.PageViewports?.GetValueOrDefault(pageNum),
             });
         }
         return pages;

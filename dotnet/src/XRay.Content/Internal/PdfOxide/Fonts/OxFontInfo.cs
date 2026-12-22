@@ -85,6 +85,8 @@ internal sealed partial class OxFontInfo
     /// authoritative.
     /// </summary>
     public Dictionary<byte, string> DiffGlyphNames = new();
+    /// <summary>Character code to CID of an /Encoding CMap stream (Type0 fonts only).</summary>
+    public OxCidCMap? EmbeddedCidMap;
     /// <summary>0 = horizontal, 1 = vertical (tategaki), resolved from the /Encoding CMap.</summary>
     public byte Wmode;
     /// <summary>Per-CID vertical metrics from /W2; null on horizontal-only fonts.</summary>
@@ -133,6 +135,69 @@ internal sealed partial class OxFontInfo
 
     public bool HasTrueTypeCmap() => GetTrueTypeCMap() is not null;
 
+    private Dictionary<ushort, List<ushort[]>>? _ligatureRules;
+    private Dictionary<ushort, List<ushort>>? _cidsByGid;
+
+    /// <summary>
+    /// The letters of a ligature the /ToUnicode CMap leaves out, from the font's own substitution
+    /// rules: each component's glyph read back to a CID that the CMap does map. Null when a
+    /// component has none, or when two rules disagree.
+    /// </summary>
+    private string? GsubLigatureLetters(uint charCode)
+    {
+        if (CidFontType != "CIDFontType2" || charCode > 0xFFFF || EmbeddedFontData is null
+            || ToUnicode is not { IsParsed: true } cmap) return null;
+        _ligatureRules ??= OxLigatureComponents.Rules(EmbeddedFontData);
+        ushort gid = CidToGidMap?.GetGid((ushort)charCode) ?? (ushort)charCode;
+        if (!_ligatureRules.TryGetValue(gid, out List<ushort[]>? rules)) return null;
+
+        string? found = null;
+        foreach (ushort[] glyphs in rules)
+        {
+            var letters = new System.Text.StringBuilder();
+            foreach (ushort glyph in glyphs)
+            {
+                if (LetterOfGlyph(cmap, glyph) is not { } letter) return null;
+                letters.Append(letter);
+            }
+            string text = letters.ToString();
+            if (found is not null && found != text) return null;
+            found = text;
+        }
+        return found;
+    }
+
+    private string? LetterOfGlyph(IOxCMap cmap, ushort gid)
+    {
+        if (_cidsByGid is null)
+        {
+            _cidsByGid = new Dictionary<ushort, List<ushort>>();
+            if (CidToGidMap is { IsExplicit: true } map)
+            {
+                for (int cid = 0; cid <= ushort.MaxValue; cid++)
+                {
+                    ushort g = map.GetGid((ushort)cid);
+                    if (g == 0) continue;
+                    if (!_cidsByGid.TryGetValue(g, out List<ushort>? list)) _cidsByGid[g] = list = [];
+                    list.Add((ushort)cid);
+                }
+            }
+        }
+        if (CidToGidMap is not { IsExplicit: true }) return Letter(gid);
+        if (!_cidsByGid.TryGetValue(gid, out List<ushort>? cids)) return null;
+        foreach (ushort cid in cids)
+            if (Letter(cid) is { } text) return text;
+        return null;
+
+        string? Letter(ushort cid)
+        {
+            if (cmap.Lookup(cid) is not { Length: > 0 } text) return null;
+            foreach (char c in text)
+                if (char.IsControl(c) || c is '\uFFFD' or '\uFFFE' or '\uFFFF') return null;
+            return text;
+        }
+    }
+
     /// <summary>
     /// The most authoritative Unicode-mapping resource this font offers. A fact derived from
     /// the font's structure — which resources exist — not a decode of any character code, so
@@ -152,6 +217,15 @@ internal sealed partial class OxFontInfo
             return OxMappingProvenance.PredefinedCMap;
 
         if (HasTrueTypeCmap()) return OxMappingProvenance.EmbeddedCmap;
+
+        // A Type 3 font whose glyph names are the producer's own numbering names no character.
+        if (Subtype == "Type3" && DiffGlyphNames.Count > 0)
+        {
+            bool anyResolves = false;
+            foreach (string name in DiffGlyphNames.Values)
+                if (OxGlyphNames.GlyphNameToUnicode(name) is not null) { anyResolves = true; break; }
+            if (!anyResolves) return OxMappingProvenance.Fallback;
+        }
 
         // A simple font always resolves through /Encoding → glyph name → AGL, and a symbolic
         // Symbol/ZapfDingbats through its built-in encoding.
@@ -486,19 +560,82 @@ internal sealed partial class OxFontInfo
     }
 
     /// <summary>
-    /// Character code → Unicode per §9.10.2. Ligatures (U+FB00–FB06) are preserved here;
-    /// splitting them is a context decision the text pipeline makes, keeping this a pure
-    /// encoding layer.
+    /// Character code → Unicode per §9.10.2, with ligatures (U+FB00–FB06) as their letters.
     /// </summary>
     public string? CharToUnicode(uint charCode)
     {
         if (_unicodeMemo.TryGetValue(charCode, out string? cached)) return cached;
 
         string? decoded = CharToUnicodeUncached(charCode);
-        string? result = decoded is null ? null : OxFontTables.NormalizeCjkRadicalForms(decoded);
-        _unicodeMemo[charCode] = result;
+        string? result = decoded is null ? null : Normalize(decoded);
+        if (_unicodeMemo.Count < MaxUnicodeMemoEntries) _unicodeMemo[charCode] = result;
         return result;
     }
+
+    private const int MaxUnicodeMemoEntries = 1 << 16;
+
+    /// <summary>
+    /// Presentation forms to the characters they present: radicals to ideographs, ligatures to
+    /// their letters, and a symbol font's bracket pieces out of the private use area.
+    /// </summary>
+    private string Normalize(string decoded)
+    {
+        string s = OxFontTables.NormalizeCjkRadicalForms(decoded);
+        bool ligature = false, bracket = false;
+        foreach (char c in s)
+        {
+            ligature |= OxFontTables.IsLigatureChar(c);
+            bracket |= OxFontTables.SymbolBracket(c) != c;
+        }
+        bracket = bracket && IsSymbolFont();
+        if (!ligature && !bracket) return s;
+
+        var sb = new System.Text.StringBuilder(s.Length + 2);
+        foreach (char c in s)
+        {
+            if (OxFontTables.ExpandLigatureChar(c) is { } letters) sb.Append(letters);
+            else sb.Append(bracket ? OxFontTables.SymbolBracket(c) : c);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Whether the font's name says it draws symbols rather than letters.</summary>
+    public bool IsSymbolFont()
+    {
+        string name = BaseFont[(BaseFont.IndexOf('+') is 6 ? 7 : 0)..].ToLowerInvariant();
+        return name.Contains("symbol", StringComparison.Ordinal)
+            || name.Contains("zapf", StringComparison.Ordinal)
+            || name.Contains("dingbat", StringComparison.Ordinal)
+            || name.Contains("wingdings", StringComparison.Ordinal)
+            || name.Contains("webdings", StringComparison.Ordinal)
+            || name.StartsWith("marlett", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The CID a character code selects (§9.7.5): through the embedded CMap, a predefined CMap
+    /// keyed by Unicode, or the code itself. Widths and vertical metrics are kept by CID.
+    /// </summary>
+    public ushort CodeToCid(uint code)
+    {
+        if (EmbeddedCidMap is not null) return EmbeddedCidMap.Lookup(code) ?? 0;
+        ushort identity = code <= ushort.MaxValue ? (ushort)code : (ushort)0;
+        if (!Encoding.IsStandard) return identity;
+
+        string name = Encoding.Name!;
+        if (OxUnicodeKeyedCMaps.IsUtf8(name))
+        {
+            return OxUnicodeKeyedCMaps.ScalarOfUtf8Code(code) is { } scalar
+                ? OxUnicodeKeyedCMaps.UnicodeToCid(name, CidSystemInfo, scalar) ?? 0
+                : (ushort)0;
+        }
+        return OxUnicodeKeyedCMaps.IsTwoByte(name)
+            ? OxUnicodeKeyedCMaps.UnicodeToCid(name, CidSystemInfo, code) ?? 0
+            : identity;
+    }
+
+    /// <summary><see cref="CodeToCid"/> for a composite font; a simple font's widths go by code.</summary>
+    public ushort CodeToCidIfType0(uint code) =>
+        Subtype == "Type0" ? CodeToCid(code) : code <= ushort.MaxValue ? (ushort)code : (ushort)0;
 
     private string? CharToUnicodeUncached(uint charCode)
     {
@@ -541,7 +678,14 @@ internal sealed partial class OxFontInfo
                     }
 
                     if (effectiveHit == "�") return "�";
-                    if (isC0Control) return "�";
+                    if (isC0Control)
+                    {
+                        // The /Differences name still says what the glyph is.
+                        if (Subtype != "Type0" && charCode <= 0xFF
+                            && DiffGlyphNames.TryGetValue((byte)charCode, out string? diffName)
+                            && OxGlyphNames.GlyphNameToUnicodeString(diffName) is { } named) return named;
+                        return "�";
+                    }
 
                     // Interception A: when a present ToUnicode resolves a code to a
                     // non-sensible symbol (e.g. U+00AC) but the font's authoritative glyph
@@ -774,6 +918,8 @@ internal sealed partial class OxFontInfo
                         }
                     }
 
+                    if (GsubLigatureLetters(charCode) is { } ligatureLetters) return ligatureLetters;
+
                     // A present-but-empty /ToUnicode maps nothing, so it counts as absent —
                     // otherwise an Identity-ordered font with an empty CMap drops all its text.
                     bool hasUsableToUnicode = ToUnicode is not null && ToUnicode.IsParsed && ToUnicode.Count > 0;
@@ -842,7 +988,7 @@ internal sealed partial class OxFontInfo
             0xFB05 or 0xFB06 => "st",
             _ => null,
         };
-        return ligature;
+        return ligature ?? (OxUnmappedMinus.IsMinus(this, charCode) ? "−" : null);
     }
 
     /// <summary>Heuristic italic check on the font name.</summary>

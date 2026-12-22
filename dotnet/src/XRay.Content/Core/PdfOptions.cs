@@ -63,6 +63,30 @@ public sealed class PdfOptions
     [JsonPropertyName("attach_embedded_file_bytes")]
     public bool AttachEmbeddedFileBytes { get; set; }
 
+    /// <summary>
+    /// Keep white text that sits on nothing but the page. Off by default, as upstream's
+    /// <c>keep_white_text</c> is: such text is not visible, and is usually a hidden duplicate or a
+    /// blanked value. What was left out is reported as a <c>pdf_white_text</c> warning.
+    /// </summary>
+    [JsonPropertyName("keep_white_text")]
+    public bool KeepWhiteText { get; set; }
+
+    /// <summary>
+    /// List the annotations in the rendered output (upstream's <c>annotations_in_content</c>). On by default. Off keeps
+    /// them on <see cref="Types.ExtractedDocument.Annotations"/> alone. Read only with <see cref="ExtractAnnotations"/>.
+    /// </summary>
+    [JsonPropertyName("annotations_in_content")]
+    public bool AnnotationsInContent { get; set; } = true;
+
+    /// <summary>
+    /// Extract the first pages only, blank ones included (upstream's <c>pdf_page_limit</c>). Null, the default, extracts
+    /// all of them. The result keeps the document's page count and names the skipped pages in a
+    /// <c>pdf_page_limit</c> warning; <see cref="SecurityLimits"/> still count every page.
+    /// </summary>
+    [JsonPropertyName("page_limit")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PageLimit { get; set; }
+
     /// <summary>The passwords to try, in order, without the implicit empty one.</summary>
     internal List<string> CandidatePasswords()
     {

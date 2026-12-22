@@ -117,7 +117,10 @@ internal static class OxSpanPostprocess
         if (OxReadingOrder.IsTategakiPage(spans))
             spans = OxSpanCompare.SortVerticalTategaki(spans, s => s.Bbox);
         else
+        {
             spans = OxReadingOrder.OrderSpansColumnAware(spans);
+            OxKeyValueRows.Reorder(spans);
+        }
 
         // Per-span rotation firewall: runs drawn with a rotated text matrix break the
         // axis-aligned assumptions of the sort above, so lift them out (preserving the
@@ -152,7 +155,7 @@ internal static class OxSpanPostprocess
         // following span when the diacritic is centred over the base glyph. PDFs that
         // pre-shape accented Latin emit the marks as separate show operators at the base
         // glyph's X, which without this reads "´Ecole" instead of "École".
-        spans = ApplyCombiningMarkComposition(spans);
+        spans = OxSpacingAccents.Fold(spans, rot == 180 ? Array.Empty<OxTextChar>() : chars, CombiningFor);
 
         // Stamp spec-aligned per-glyph x-origins onto the finalized spans so the glyph walk
         // reports real positions instead of drifting prefix-sums. Runs last, on the fully
@@ -667,62 +670,4 @@ internal static class OxSpanPostprocess
         '\u02DA' => '\u030A', // ring above
         _ => null,
     };
-
-    /// <summary>
-    /// Fold a spacing diacritic into the base letter it sits over
-    /// (`apply_combining_mark_composition`).
-    /// </summary>
-    /// <remarks>
-    /// Two shapes are handled: the pair already merged into one span by the span merger
-    /// (both glyphs shared a text-matrix origin), and the diacritic left on a span of its
-    /// own immediately before the base. The result is NFC-composed, so a precomposed
-    /// codepoint comes out where Unicode has one.
-    /// </remarks>
-    internal static List<OxTextSpan> ApplyCombiningMarkComposition(List<OxTextSpan> spans)
-    {
-        // Already-merged pairs: a leading diacritic plus an alphabetic base in one span.
-        foreach (var span in spans)
-        {
-            if (span.Text.Length < 2) continue;
-            if (CombiningFor(span.Text[0]) is not char combining) continue;
-            char based = span.Text[1];
-            if (!char.IsLetter(based)) continue;
-
-            var composed = new StringBuilder(span.Text.Length + 2);
-            composed.Append(based).Append(combining).Append(span.Text, 2, span.Text.Length - 2);
-            span.Text = composed.ToString().Normalize(NormalizationForm.FormC);
-        }
-
-        // Pairwise: the diacritic on its own one-character span, the base on the next.
-        int i = 0;
-        while (i + 1 < spans.Count)
-        {
-            var mark = spans[i];
-            if (mark.Text.Length != 1 || CombiningFor(mark.Text[0]) is not char combining)
-            {
-                i++;
-                continue;
-            }
-
-            // Same line, with the diacritic anchored over the base letter's left edge.
-            var next = spans[i + 1];
-            bool sameLine = MathF.Abs(mark.Bbox.Y - next.Bbox.Y)
-                < MathF.Max(mark.FontSize, next.FontSize) * 0.6f;
-            bool overlapsX = MathF.Abs(mark.Bbox.X - next.Bbox.X) <= 1.5f;
-            if (!(sameLine && overlapsX)) { i++; continue; }
-
-            if (next.Text.Length == 0) { i++; continue; }
-            char based = next.Text[0];
-            if (!char.IsLetter(based)) { i++; continue; }
-
-            var composed = new StringBuilder(next.Text.Length + 2);
-            composed.Append(based).Append(combining).Append(next.Text, 1, next.Text.Length - 1);
-            next.Text = composed.ToString().Normalize(NormalizationForm.FormC);
-            // Empty out the diacritic span; the retain below drops it.
-            mark.Text = "";
-            i += 2;
-        }
-
-        return spans.Where(s => s.Text.Length != 0).ToList();
-    }
 }

@@ -262,6 +262,14 @@ public sealed class InternalDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PdfAnnotation>? Annotations { get; set; }
 
+    /// <summary>Annotations the result carries and no renderer lists (<c>PdfOptions.AnnotationsInContent</c> off).</summary>
+    [JsonIgnore]
+    internal List<PdfAnnotation>? UnlistedAnnotations { get; set; }
+
+    /// <summary>The viewports of the pages that define any, by 1-based page number.</summary>
+    [JsonIgnore]
+    internal Dictionary<uint, List<PageViewport>>? PageViewports { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PageContent>? PrebuiltPages { get; set; }
 

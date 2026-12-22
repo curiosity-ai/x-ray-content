@@ -16,7 +16,7 @@ namespace XRay.Content.Internal.PdfOxide.Text;
 /// NOTE 6 a text string should be as long as possible, so showing operators are folded
 /// together until a positioning command or state change forces the run to end.
 /// </summary>
-internal sealed class OxTjBuffer
+internal sealed partial class OxTjBuffer
 {
     internal System.Text.StringBuilder Unicode = new();
     internal OxMatrix StartMatrix = OxMatrix.Identity;
@@ -194,6 +194,9 @@ internal sealed partial class OxTextExtractor
         /// `map(..).unwrap_or(true)` does.</summary>
         public bool HasExplicitWidths(string fontName) =>
             !_owner.Fonts.TryGetValue(fontName, out var font) || font.HasExplicitWidths();
+
+        public bool HasStandardFontMetrics(string fontName) =>
+            _owner.Fonts.TryGetValue(fontName, out var font) && font.HasStandardFontMetrics();
 
         public bool SawReversedChars => _owner.SawReversedChars;
     }

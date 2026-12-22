@@ -4,11 +4,9 @@
 // `parse_marked_content_ref` (725-785) and `resolve_mcr_scope` (786-863), plus the
 // `StructTreeRoot` / `StructElem` / `StructChild` shapes of `structure/types.rs`.
 //
-// Only the fields the /ActualText applier reads are carried: the element's own
-// `/ActualText`, its `/Pg`, and its children. `/S` is still required, because a `/K` entry
-// without it is not a structure element and has to fall through to the marked-content
-// reference form. The type it names is not classified and `/RoleMap` is not read: nothing
-// on this path distinguishes one structure type from another.
+// Only what the /ActualText applier and the declared tables read is carried: the element's
+// type mapped through `/RoleMap`, its `/ActualText`, its `/Pg`, and its children. `/S` is
+// required: a `/K` entry without it falls through to the marked-content reference form.
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -39,6 +37,9 @@ internal abstract class OxStructChild
 internal sealed class OxStructElem
 {
     public readonly List<OxStructChild> Children = new();
+
+    /// <summary>The standard structure type: `/S`, mapped through the tree's `/RoleMap`.</summary>
+    public string Role = "";
 
     /// <summary>Zero-based page index from `/Pg`, when it resolves to a page of this document.</summary>
     public int? Page;
@@ -80,6 +81,7 @@ internal static class OxStructTree
         if (rootDict is null) return null;
 
         var tree = new OxStructTreeRoot();
+        var roles = doc.Resolve(rootDict.Get("RoleMap")).AsDict();
 
         if (rootDict.Get("K") is not { } kRaw) return tree;
 
@@ -92,13 +94,13 @@ internal static class OxStructTree
                 // Record root element ids before descending, so a back-reference from a
                 // descendant to this root reads as a cycle.
                 if (elemObj is PdfRef r && !visited.Add(r.Number)) continue;
-                if (ParseStructElem(doc, elemObj, pageMap, visited, 0) is { } elem)
+                if (ParseStructElem(doc, elemObj, pageMap, visited, 0, roles, null) is { } elem)
                     tree.RootElements.Add(elem);
             }
         }
         else
         {
-            if (ParseStructElem(doc, k, pageMap, visited, 0) is { } elem)
+            if (ParseStructElem(doc, k, pageMap, visited, 0, roles, null) is { } elem)
                 tree.RootElements.Add(elem);
         }
 
@@ -121,7 +123,9 @@ internal static class OxStructTree
         PdfObject? obj,
         Dictionary<int, int> pageMap,
         HashSet<int> visited,
-        int depth)
+        int depth,
+        PdfDict? roles,
+        int? inheritedPage)
     {
         // The visited set stops cycles, not a long chain. The walkers over the finished tree recurse too, so
         // this is what bounds them.
@@ -143,7 +147,7 @@ internal static class OxStructTree
                     if (!visited.Add(objRef.Number)) return null;
                     var target = doc.LoadObject(objRef.Number, objRef.Generation);
                     if (target is null) return null;
-                    return ParseStructElem(doc, target, pageMap, visited, depth + 1);
+                    return ParseStructElem(doc, target, pageMap, visited, depth + 1, roles, inheritedPage);
                 }
                 return null;
             }
@@ -152,9 +156,9 @@ internal static class OxStructTree
 
         // /S is required; without it this is not a structure element and the caller falls
         // back to reading the dictionary as a marked-content reference.
-        if (dict.Get("S").AsName() is null) return null;
+        if (dict.Get("S").AsName() is not { } type) return null;
 
-        var elem = new OxStructElem();
+        var elem = new OxStructElem { Role = roles?.Get(type).AsName() ?? type };
 
         if (dict.Get("Pg") is PdfRef pgRef && pageMap.TryGetValue(pgRef.Number, out int pageNum))
             elem.Page = pageNum;
@@ -174,11 +178,11 @@ internal static class OxStructTree
                 var kResolved = doc.LoadObject(kRef.Number, kRef.Generation);
                 if (kResolved is null) return elem;
                 if (kResolved.AsDict() is not null && !visited.Add(kRef.Number)) return elem;
-                ParseKChildren(doc, kResolved, elem, pageMap, visited, depth + 1);
+                ParseKChildren(doc, kResolved, elem, pageMap, visited, depth + 1, roles, inheritedPage);
             }
             else
             {
-                ParseKChildren(doc, doc.Resolve(kRaw), elem, pageMap, visited, depth + 1);
+                ParseKChildren(doc, doc.Resolve(kRaw), elem, pageMap, visited, depth + 1, roles, inheritedPage);
             }
         }
 
@@ -191,15 +195,19 @@ internal static class OxStructTree
         OxStructElem parent,
         Dictionary<int, int> pageMap,
         HashSet<int> visited,
-        int depth)
+        int depth,
+        PdfDict? roles,
+        int? inheritedPage)
     {
+        // An element without /Pg is on its nearest ancestor's page.
+        inheritedPage = parent.Page ?? inheritedPage;
+        int page = inheritedPage ?? 0;
         switch (kObj)
         {
-            case PdfNumber { IsInteger: true } mcidNum:
+            case PdfNumber { IsInteger: true, AsLong: >= 0 and <= int.MaxValue } mcidNum:
             {
                 // A bare integer child names an MCID in the page's own content stream; the
                 // /MCR dictionary form is reserved for cross-stream references (§14.7.5.4.2).
-                int page = parent.Page ?? 0;
                 parent.Children.Add(new OxStructChild.Mcr((int)mcidNum.AsLong, page, OxMcidScope.Page(page)));
                 break;
             }
@@ -215,9 +223,8 @@ internal static class OxStructTree
                     var child = doc.Resolve(childRaw);
                     switch (child)
                     {
-                        case PdfNumber { IsInteger: true } mcidNum:
+                        case PdfNumber { IsInteger: true, AsLong: >= 0 and <= int.MaxValue } mcidNum:
                         {
-                            int page = parent.Page ?? 0;
                             parent.Children.Add(
                                 new OxStructChild.Mcr((int)mcidNum.AsLong, page, OxMcidScope.Page(page)));
                             break;
@@ -225,9 +232,9 @@ internal static class OxStructTree
                         case PdfDict:
                         case PdfStream:
                         {
-                            if (ParseStructElem(doc, child, pageMap, visited, depth + 1) is { } childElem)
+                            if (ParseStructElem(doc, child, pageMap, visited, depth + 1, roles, inheritedPage) is { } childElem)
                                 parent.Children.Add(new OxStructChild.Elem(childElem));
-                            else if (ParseMarkedContentRef(doc, child, pageMap) is { } mcr)
+                            else if (ParseMarkedContentRef(doc, child, pageMap, page) is { } mcr)
                                 parent.Children.Add(mcr);
                             break;
                         }
@@ -237,9 +244,9 @@ internal static class OxStructTree
                             if (!visited.Add(innerRef.Number)) break;
                             var target = doc.LoadObject(innerRef.Number, innerRef.Generation);
                             if (target is null) break;
-                            if (ParseStructElem(doc, target, pageMap, visited, depth + 1) is { } innerElem)
+                            if (ParseStructElem(doc, target, pageMap, visited, depth + 1, roles, inheritedPage) is { } innerElem)
                                 parent.Children.Add(new OxStructChild.Elem(innerElem));
-                            else if (ParseMarkedContentRef(doc, target, pageMap) is { } innerMcr)
+                            else if (ParseMarkedContentRef(doc, target, pageMap, page) is { } innerMcr)
                                 parent.Children.Add(innerMcr);
                             break;
                         }
@@ -251,9 +258,9 @@ internal static class OxStructTree
             case PdfDict:
             case PdfStream:
             {
-                if (ParseStructElem(doc, kObj, pageMap, visited, depth + 1) is { } childElem)
+                if (ParseStructElem(doc, kObj, pageMap, visited, depth + 1, roles, inheritedPage) is { } childElem)
                     parent.Children.Add(new OxStructChild.Elem(childElem));
-                else if (ParseMarkedContentRef(doc, kObj, pageMap) is { } mcr)
+                else if (ParseMarkedContentRef(doc, kObj, pageMap, page) is { } mcr)
                     parent.Children.Add(mcr);
                 break;
             }
@@ -263,9 +270,9 @@ internal static class OxStructTree
                 if (!visited.Add(kRef.Number)) break;
                 var target = doc.LoadObject(kRef.Number, kRef.Generation);
                 if (target is null) break;
-                if (ParseStructElem(doc, target, pageMap, visited, depth + 1) is { } refElem)
+                if (ParseStructElem(doc, target, pageMap, visited, depth + 1, roles, inheritedPage) is { } refElem)
                     parent.Children.Add(new OxStructChild.Elem(refElem));
-                else if (ParseMarkedContentRef(doc, target, pageMap) is { } refMcr)
+                else if (ParseMarkedContentRef(doc, target, pageMap, page) is { } refMcr)
                     parent.Children.Add(refMcr);
                 break;
             }
@@ -274,21 +281,20 @@ internal static class OxStructTree
 
     /// <summary>
     /// A marked-content reference dictionary (§14.7.5.4.2): `/MCID` is required, `/Pg`
-    /// names the page (defaulting to page 0), and `/Stm` names the content stream that
+    /// names the page (the enclosing element's when absent), and `/Stm` names the content stream that
     /// holds the MCID when it is not the page's own.
     /// </summary>
     private static OxStructChild? ParseMarkedContentRef(
-        PdfDocument doc, PdfObject obj, Dictionary<int, int> pageMap)
+        PdfDocument doc, PdfObject obj, Dictionary<int, int> pageMap, int page)
     {
         var dict = obj.AsDict();
         if (dict is null) return null;
 
         if (dict.Get("Type").AsName() is { } typeName && typeName != "MCR") return null;
 
-        if (dict.Get("MCID") is not PdfNumber mcidNum) return null;
+        if (dict.Get("MCID") is not PdfNumber mcidNum || mcidNum.AsLong is < 0 or > int.MaxValue) return null;
         int mcid = (int)mcidNum.AsLong;
 
-        int page = 0;
         if (dict.Get("Pg") is PdfRef pgRef && pageMap.TryGetValue(pgRef.Number, out int resolvedPage))
             page = resolvedPage;
 

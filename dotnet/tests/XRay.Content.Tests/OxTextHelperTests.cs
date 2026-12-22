@@ -76,8 +76,8 @@ public class OxTextHelperTests
     public void MonospaceNearMissesDoNotMatch()
     {
         Assert.False(OxTextHelpers.IsMonospaceFont("Helvetica"));
-        // "fira code" is a spaced marker: the unspaced brand name misses.
-        Assert.False(OxTextHelpers.IsMonospaceFont("FiraCode-Regular"));
+        Assert.False(OxTextHelpers.IsMonospaceFont("MonotypeCorsiva"));
+        Assert.False(OxTextHelpers.IsMonospaceFont("ABCDEF+SFTTextRegular"));
         // The "ocr " marker carries a trailing space, so "OCR-A" misses.
         Assert.False(OxTextHelpers.IsMonospaceFont("OCR-A"));
     }

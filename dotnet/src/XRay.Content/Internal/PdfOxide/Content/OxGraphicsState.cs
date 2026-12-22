@@ -212,13 +212,23 @@ internal sealed class OxGraphicsStateStack
     private readonly List<OxGraphicsState> _stack = new() { new OxGraphicsState() };
 
     /// <summary>The current graphics state; the stack is never empty.</summary>
-    internal OxGraphicsState Current => _stack[^1];
+    internal OxGraphicsState Current => _overflowState ?? _stack[^1];
 
     /// <summary>Stack depth, always at least 1.</summary>
     internal int Depth => _stack.Count;
 
     /// <summary>Save the current graphics state (q).</summary>
-    internal void Save() => _stack.Add(Current.Clone());
+    internal void Save()
+    {
+        if (_stack.Count >= MAX_DEPTH)
+        {
+            // Past the cap the levels are only counted, so the matching Q operators stay balanced.
+            _overflowState ??= Current.Clone();
+            _overflow++;
+            return;
+        }
+        _stack.Add(Current.Clone());
+    }
 
     /// <summary>
     /// Restore the previous graphics state (Q). Unbalanced Q operators are
@@ -227,9 +237,44 @@ internal sealed class OxGraphicsStateStack
     /// </summary>
     internal void Restore()
     {
-        if (_stack.Count > 1)
+        if (_overflow > _floor.Overflow)
+        {
+            if (--_overflow == 0) _overflowState = null;
+        }
+        else if (_stack.Count > _floor.Depth)
         {
             _stack.RemoveAt(_stack.Count - 1);
         }
     }
+
+    /// <summary>
+    /// Save the state for a Form XObject, which §8.10.1 paints as if inside q … Q. Until
+    /// <see cref="EndForm"/> an extra Q in the form cannot reach the caller's states.
+    /// </summary>
+    internal (int Depth, int Overflow) BeginForm()
+    {
+        var outer = _floor;
+        Save();
+        _floor = (_stack.Count, _overflow);
+        return outer;
+    }
+
+    /// <summary>Return to the state the form was entered with, whatever q the form left open.</summary>
+    internal void EndForm((int Depth, int Overflow) outer)
+    {
+        var (depth, overflow) = _floor;
+        _floor = outer;
+        if (_stack.Count > depth) _stack.RemoveRange(depth, _stack.Count - depth);
+        _overflow = overflow;
+        if (_overflow == 0) _overflowState = null;
+        Restore();
+    }
+
+    /// <summary>Nesting past this is counted, not stored (graphics_state.rs, <c>MAX_GRAPHICS_STATE_DEPTH</c>).</summary>
+    private const int MAX_DEPTH = 256;
+
+    private int _overflow;
+    private OxGraphicsState? _overflowState;
+    /// <summary>The level Q does not go below: the page's first state, or the one a form started with.</summary>
+    private (int Depth, int Overflow) _floor = (1, 0);
 }
