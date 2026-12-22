@@ -978,15 +978,14 @@ Files that match upstream 2.0.0, before and after, on the corpus at `dbf69e9` (`
 |---|---|---|---|---|
 | docx | 46 | 14 → 46 | 26 → 46 | 17 → 46 |
 | pptx | 11 | 1 → 11 | 3 → 11 | 3 → 11 |
-| pdf | 751 | 141 → 613 | 101 → 458 | 96 → 457 |
+| pdf | 751 | 141 → 706 | 101 → 577 | 96 → 582 |
 | html | 160 | 13 → 79 | 35 → 141 | 18 → 121 |
 
 Files that match in every dimension: md 345 → 773 of 775, json 5 → 285 of 285, txt 861 → 978 of 991, eml 71 → 90 of 112, epub 18 → 25 of 45,
 rst, org, tex, typ, ipynb, yaml, toml, doc, rtf, ods, odp, csv and zip all of them.
 
-- **PDF is slower**: 90 corpus files take 19.4 s in Markdown against 11.3 s for 26.12.9798.
+- **PDF is slower**: 90 corpus files take 16.1 s in Markdown against 10.7 s for 26.12.9798 (best of three, .NET 11).
 - PDF metadata matches no golden because upstream adds `pdf_page_coordinate_frames` and `fabricated_text_pages`, which the port does not write.
-- Some PDF tables that came out as a wrong table now come out as paragraphs, until the ruled-table detector is ported.
 - `tar` and `tgz` differ on purpose: binary `._*` members go through charset detection.
 
 ### Decided: not followed
