@@ -9,6 +9,37 @@ internal static class PdfTableNormalize
 {
     private const int MinRepeatedDataRows = 8;
     private const int MinWideTableColumns = 16;
+    /// <summary>Letterheads start within the top fifteen percent of the page.</summary>
+    private const double LetterheadTopBand = 0.15;
+    private const int MaxLetterheadRows = 3;
+    private const int MaxLetterheadCells = 5;
+
+    /// <summary>
+    /// Whether a table that no rule draws is the letterhead of its page (`is_page_letterhead_table`,
+    /// `pdf/table_normalize.rs`): two columns in the top band, one row at most with both filled, and one with only the
+    /// left and one with only the right. A real table repeats its columns or carries values.
+    /// </summary>
+    public static bool IsPageLetterhead(Table table, double pageHeight)
+    {
+        if (table.IsRuled || table.RetainedGrid is not null || table.Cells.Count > MaxLetterheadRows || !(pageHeight > 0)
+            || table.BoundingBox is not { } box || box.Y1 < pageHeight * (1.0 - LetterheadTopBand)
+            || !table.Cells.TrueForAll(static row => row.Count == 2))
+            return false;
+        int filled = 0, full = 0;
+        bool leftOnly = false, rightOnly = false, words = false;
+        foreach (var row in table.Cells)
+        {
+            string left = row[0].Trim(), right = row[1].Trim();
+            filled += (left.Length > 0 ? 1 : 0) + (right.Length > 0 ? 1 : 0);
+            if (left.Length > 0 && right.Length > 0) full++;
+            leftOnly |= left.Length > 0 && right.Length == 0;
+            rightOnly |= left.Length == 0 && right.Length > 0;
+            // A plan name may hold a digit without being a value.
+            if (PdfTableCore.TextIsValue(left) || PdfTableCore.TextIsValue(right)) return false;
+            words |= left.Any(char.IsWhiteSpace) || right.Any(char.IsWhiteSpace);
+        }
+        return filled <= MaxLetterheadCells && full <= 1 && leftOnly && rightOnly && words;
+    }
 
     /// <summary>
     /// Split one column boundary that the detector collapsed, and report whether anything changed.

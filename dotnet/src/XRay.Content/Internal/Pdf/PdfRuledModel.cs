@@ -21,6 +21,8 @@ internal sealed class RuledCell
     public int Rowspan = 1;
     public OxRect? Bbox;
     public bool IsHeader;
+    /// <summary>Whether the cell's one word stands out of the top of its paint.</summary>
+    public bool OverhangsPaint;
 
     public RuledCell() { }
     public RuledCell(string text, bool isHeader) { Text = text; IsHeader = isHeader; }
@@ -29,7 +31,7 @@ internal sealed class RuledCell
 
     public RuledCell Clone() => new(Text, IsHeader)
     {
-        Spans = new List<TableSpan>(Spans), Colspan = Colspan, Rowspan = Rowspan, Bbox = Bbox,
+        Spans = new List<TableSpan>(Spans), Colspan = Colspan, Rowspan = Rowspan, Bbox = Bbox, OverhangsPaint = OverhangsPaint,
     };
 }
 

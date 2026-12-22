@@ -82,27 +82,23 @@ internal sealed class PdfPaintedCells
             for (int c = 0; c < _columns; c++)
                 if (!SameCell(cells[c], _words[r * _columns + c])) return false;
         }
-        return PdfRuledTables.IsRealGrid(table) && !PdfRuledTables.LooksLikeProse(table);
+        if (!PdfRuledTables.IsRealGrid(table) || PdfRuledTables.LooksLikeProse(table)) return false;
+        MarkOverhangs(table);
+        return true;
     }
 
-    /// <summary>
-    /// For each cell of an accepted table, row by row, the box of its one word where that word stands up to the row
-    /// tolerance out of the top of its painted cell; null where no cell has such a word.
-    /// </summary>
-    public OxRect?[]? Overhangs(RuledGrid table)
+    /// <summary>Marks the cells of an accepted table whose one word stands up to the row tolerance out of the top of the paint.</summary>
+    private void MarkOverhangs(RuledGrid table)
     {
-        OxRect?[]? result = null;
         int i = 0;
         foreach (var row in table.Rows)
         {
             foreach (var cell in row.Cells)
             {
-                if (_words[i].Count == 1 && Overhang(cell, _cells[i].Bbox, _words[i][0], _tolerance) is { } box)
-                    (result ??= new OxRect?[_words.Length])[i] = box;
+                cell.OverhangsPaint = _words[i].Count == 1 && Overhang(cell, _cells[i].Bbox, _words[i][0], _tolerance) is not null;
                 i++;
             }
         }
-        return result;
     }
 
     internal static OxRect? Overhang(RuledCell cell, OxRect paint, TableSpan word, float tolerance)

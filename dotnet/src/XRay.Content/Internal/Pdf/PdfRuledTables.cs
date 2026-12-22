@@ -262,6 +262,8 @@ internal sealed partial class PdfRuledTables
             BoundingBox = table.Bbox is { } b ? new BoundingBox { X0 = b.X, Y0 = b.Y, X1 = b.X + b.Width, Y1 = b.Y + b.Height } : null,
             Columns = HasCompleteLeadingHeader(table) ? new List<string>(cells[0]) : null,
             RetainedGrid = roles || spans ? grid : null,
+            IsRuled = true,
+            SourceRuns = PdfTableSources.Capture(table),
         };
     }
 

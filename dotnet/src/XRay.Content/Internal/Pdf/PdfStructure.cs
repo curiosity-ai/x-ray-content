@@ -328,6 +328,7 @@ public static partial class PdfStructure
                     : PdfLayoutTables.ExtractTablesFromLayoutHints(
                         words, hints, i, pageHeights[i], 0.5f,
                         allowSingleColumn: false, prevalidatedColumns: true);
+                pageTables.RemoveAll(t => PdfTableNormalize.IsPageLetterhead(t, pageHeights[i]));
             }
             catch (Exception) when (Cancel.NotCancelling) { pageTables = new List<Table>(); }
             tablesByPage.Add(pageTables);
@@ -385,6 +386,7 @@ public static partial class PdfStructure
 
         MarkAuthorYearBibliographyEntries(allPageParagraphs);
         PdfDisplayMath.Split(allPageParagraphs);
+        PdfTableSources.Reconcile(allPageParagraphs, allPageSegments, coverageByPage);
         if (footnoteRule is not null)
             for (int i = 0; i < pageCount; i++)
                 ClassifyLinkedFootnote(allPageParagraphs[i], (uint)(i + 1), ruledTables, () => footnoteRule(i), witnesses);

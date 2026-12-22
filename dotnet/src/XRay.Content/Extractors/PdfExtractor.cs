@@ -136,6 +136,8 @@ public sealed class PdfExtractor : IExtractor
                 if (standing.TrueForAll(t => t.PageNumber != found.PageNumber || Disjoint(t, found))) tables.Add(found);
         }
         catch (Exception) when (Cancel.NotCancelling) { }
+        tables.RemoveAll(t => t.PageNumber > 0 && pdf.GetPageMediaBox((int)t.PageNumber - 1) is var box
+            && PdfTableNormalize.IsPageLetterhead(t, box.ury - box.lly));
         foreach (var table in tables) PdfTableNormalize.RepairConsistentlyMergedNumericColumn(table);
 
         // Upstream reduces this combined list before emitting it (`prepare_emitted_tables`):
