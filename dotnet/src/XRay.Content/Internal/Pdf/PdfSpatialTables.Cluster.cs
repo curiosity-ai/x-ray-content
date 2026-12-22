@@ -98,7 +98,7 @@ internal static partial class PdfSpatialTables
         // segment with a table-height stroke width must cluster with the rules its drawn
         // bar actually touches, not the ones near its geometric speck.
         var rendered = lines.Select(p => p.RenderedBbox()).ToList();
-        var uf = new UnionFind(lines.Count);
+        var uf = new RuledUnionFind(lines.Count);
 
         var validIndices = Enumerable.Range(0, lines.Count)
             .Where(i => lines[i].IsTablePrimitive())
@@ -384,7 +384,7 @@ internal static partial class PdfSpatialTables
         var tables = new List<GridTable>();
         foreach (var cluster in GroupLinesIntoClusters(lines, config))
             tables.AddRange(DetectTablesInCluster(spans, lines, cluster, config));
-        return tables.Where(IsValidTable).ToList();
+        return tables;
     }
 
     private static List<GridTable> DetectTablesInCluster(
@@ -799,10 +799,12 @@ internal static partial class PdfSpatialTables
 
                 tableRow.Cells.Add(new GridCell
                 {
-                    Text = ExtractCellText(cellSpanIndices, spans),
+                    Text = PdfRuledTables.ExtractCellText(cellSpanIndices.ConvertAll(i => spans[i])),
                     SpanIndices = new List<int>(cellSpanIndices),
                     Bbox = cellBbox,
                     IsHeader = isHeader,
+                    Colspan = mergeInfo[rowIdx][colIdx].Colspan,
+                    Rowspan = mergeInfo[rowIdx][colIdx].Rowspan,
                 });
             }
             tableRows.Add(tableRow);

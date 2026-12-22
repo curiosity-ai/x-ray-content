@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using XRay.Content.Internal.PdfOxide;
 
 namespace XRay.Content.Internal.Pdf;
 
@@ -75,6 +76,12 @@ public sealed class PdfPath
     public double StrokeWidth;
     /// <summary>0 = butt, 1 = round, 2 = projecting square (the `J` operand).</summary>
     public int LineCap;
+    /// <summary>The colour the outline is painted in, null when it is not stroked.</summary>
+    internal OxColor? StrokeColor;
+    /// <summary>The colour the inside is painted in, null when it is not filled.</summary>
+    internal OxColor? FillColor;
+    /// <summary>Whether the outline is drawn with a dash pattern that leaves gaps.</summary>
+    internal bool Dashed;
 
     /// <summary>Rust's <c>f32::EPSILON</c>: the gap between 1.0 and the next float.</summary>
     private const float SingleEpsilon = 1.1920929e-7f;

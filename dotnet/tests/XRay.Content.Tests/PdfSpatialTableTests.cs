@@ -285,12 +285,11 @@ public class PdfSpatialTableTests
     /// <summary>
     /// Two rows sharing one tall cell: the row rule between them stops at the column it
     /// splits, so the tall cell's nearest bottom-right corner is missing and it has to be
-    /// closed against the next gridline along. Its text belongs to the first of the two rows,
-    /// the way <see cref="XRay.Content.Internal.Tables.GridFlatten"/> places every other
-    /// format's merged cells.
+    /// closed against the next gridline along. A word goes to the row its own centre lies in, as
+    /// in the reference (<c>assign_spans_to_intersection_grid</c>).
     /// </summary>
     [Fact]
-    public void AVerticallyMergedCellKeepsItsTextOnTheFirstRowItSpans()
+    public void AWordOfAVerticallyMergedCellGoesToTheRowItsCentreLiesIn()
     {
         var paths = GridPaths();
         // Splits only the leftmost column of the 76..108 band.
@@ -308,8 +307,8 @@ public class PdfSpatialTableTests
         };
 
         var table = Assert.Single(PdfSpatialTables.DetectPageTables(spans, paths, 1, TableDetectionConfig.Strict()));
-        Assert.Equal(new List<string> { "East", "1,655", "1,702" }, table.Cells[3]);
-        Assert.Equal(new List<string> { "West", "", "" }, table.Cells[4]);
+        Assert.Equal(new List<string> { "East", "", "" }, table.Cells[3]);
+        Assert.Equal(new List<string> { "West", "1,655", "1,702" }, table.Cells[4]);
     }
 
     /// <summary>

@@ -946,7 +946,7 @@ internal sealed partial class OxTextExtractor
     };
 
     /// <summary>Quadrilinear interpolation over <see cref="CmykCorners"/> (color/mod.rs:594).</summary>
-    private static (float R, float G, float B) CmykToRgb(float c, float m, float y, float k)
+    internal static (float R, float G, float B) CmykToRgb(float c, float m, float y, float k)
     {
         c = Math.Clamp(c, 0.0f, 1.0f);
         m = Math.Clamp(m, 0.0f, 1.0f);
