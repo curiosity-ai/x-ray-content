@@ -131,7 +131,7 @@ public sealed class PsdExtractorTests
             "# photoshop-smart-filter-unsharp-motion\n\n"
             + "## Unsharp Mask 175 2.5 7\n\n### Unfiltered source\n\n"
             + "## Motion Blur 37 12\n\n### Unfiltered source\n\n"
-            + "## _Unfiltered source\n\n### Unfiltered source\n",
+            + "## &#95;Unfiltered source\n\n### Unfiltered source\n",
             doc.Content);
         Assert.Equal(["Unfiltered source.psb"], Additional<List<string>>(doc, "linked_files"));
         // The counts are the outer document's own.
