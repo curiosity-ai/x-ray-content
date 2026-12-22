@@ -69,7 +69,7 @@ internal static partial class PdfTableReconstruct
             var rulings = ColumnRulings(paths, pageHeight);
 
             var pageTables = ReconstructPageRegionTables(
-                regions, pageHeight, pageNumber, allowSingleColumn, rules, rulings);
+                regions, pageHeight, pageNumber, allowSingleColumn, rules, rulings, paths, pageFrame);
             // On a page with turned text the words were read in the text's own frame; the box goes back to the page's.
             if (!pageFrame)
                 foreach (var table in pageTables)
@@ -398,19 +398,50 @@ internal static partial class PdfTableReconstruct
     /// </summary>
     private static List<Table> ReconstructPageRegionTables(
         List<List<HocrWord>> regions, float pageHeight, uint pageNumber,
-        bool allowSingleColumn, int[] regionRules, List<(float X, float Top, float Bottom)> rulings)
+        bool allowSingleColumn, int[] regionRules, List<(float X, float Top, float Bottom)> rulings,
+        List<PdfPath> paths, bool pageFrame)
     {
+        if (pageFrame)
+            regions = regions.Select((region, i) => WithoutLeadingTitles(region, pageHeight, regionRules[i] > 0) ?? region).ToList();
         var tables = new List<Table>();
+        var definitions = new HashSet<Table>();
         int index = 0;
         while (index < regions.Count)
         {
             int horizontalRules = regionRules[index];
+            if (ReconstructTitledSections(regions[index], pageHeight, pageNumber, allowSingleColumn, horizontalRules)
+                is { } sections)
+            {
+                tables.AddRange(sections);
+                index++;
+                continue;
+            }
+
+            int bandEnd = index + 1;
+            var merged = regions[index];
+            while (bandEnd < regions.Count && RuledBandsContinue(merged, regions[bandEnd], paths, pageHeight))
+                merged = merged.Concat(regions[bandEnd++]).ToList();
+            if (bandEnd > index + 1
+                && ReconstructRuledBandTable(merged, pageHeight, pageNumber, allowSingleColumn, paths) is { } banded)
+            {
+                tables.Add(banded);
+                index = bandEnd;
+                continue;
+            }
+
             var head = ReconstructLabelHeavyFinancialRegion(regions[index], pageHeight, pageNumber);
             if (head is null)
             {
-                if (AdmitsGenericReconstruction(regions[index], horizontalRules, allowSingleColumn, rulings))
-                    tables.AddRange(ReconstructRegionTables(
-                    regions[index], pageHeight, pageNumber, allowSingleColumn, horizontalRules));
+                var generic = AdmitsGenericReconstruction(regions[index], horizontalRules, allowSingleColumn, rulings)
+                    ? ReconstructRegionTables(regions[index], pageHeight, pageNumber, allowSingleColumn, horizontalRules)
+                    : new List<Table>();
+                if (generic.Count == 0 && SegmentDefinitionRegion(
+                        regions[index], pageHeight, pageNumber, allowSingleColumn, paths) is { } grids)
+                {
+                    generic = grids;
+                    definitions.UnionWith(grids);
+                }
+                tables.AddRange(generic);
                 index++;
                 continue;
             }
@@ -442,6 +473,22 @@ internal static partial class PdfTableReconstruct
 
             tables.Add(StitchLabelHeavyFinancialSections(chain, pageNumber));
             index = chainEnd;
+        }
+        return StitchDefinitionTables(tables, definitions);
+    }
+
+    /// <summary>A table for each titled part of a region, or null unless every part reads as exactly one.</summary>
+    private static List<Table>? ReconstructTitledSections(
+        List<HocrWord> region, float pageHeight, uint pageNumber, bool allowSingleColumn, int horizontalRules)
+    {
+        if (SplitTitledRegion(region, pageHeight) is not { } sections) return null;
+        var tables = new List<Table>(sections.Count);
+        foreach (var section in sections)
+        {
+            var built = ReconstructRegionTables(section.Words, pageHeight, pageNumber, allowSingleColumn, horizontalRules);
+            if (built.Count != 1) return null;
+            AddSectionTitles(built[0], section);
+            tables.Add(built[0]);
         }
         return tables;
     }
@@ -517,7 +564,8 @@ internal static partial class PdfTableReconstruct
     {
         rejectedColumns = 0;
         if (grid.Count == 0 || grid[0].Count == 0) return null;
-        if (PostProcessTable(grid, layoutGuided: true, allowSingleColumn, columnPositions, definitionGrid: false)
+        bool definitionGrid = HasDefinitionShape(grid) && TracksAlignAcrossRows(region, columnPositions);
+        if (PostProcessTable(grid, layoutGuided: true, allowSingleColumn, columnPositions, definitionGrid)
             is not { } processed) return null;
         var cleaned = processed.Cells;
         RepairHeuristicHeaderDelimiters(cleaned);
@@ -525,7 +573,9 @@ internal static partial class PdfTableReconstruct
 
         // Text statistics cannot see that continuous prose was bucketed into a grid: its words run across the column
         // boundaries on most rows, which the borderless test measures.
-        if (!IsWellFormedBorderlessTable(cleaned, region, columnPositions, horizontalRules))
+        if (!(definitionGrid
+                ? IsWellFormedDefinitionGrid(cleaned, region, columnPositions, horizontalRules)
+                : IsWellFormedBorderlessTable(cleaned, region, columnPositions, horizontalRules)))
         {
             rejectedColumns = cleaned[0].Count;
             return null;

@@ -136,4 +136,66 @@ public class PdfTableRegionsTests
         Assert.Equal(4, rows.Count);
         Assert.Equal(new[] { "City of Example 5.0% due 2030", "100", "101" }, rows[1]);
     }
+
+    [Fact]
+    public void ACentredTitleIsLeftOutOfTheTableUnderIt()
+    {
+        var page = Rows(700, 14, new float[] { 60, 160, 260, 360 },
+            new[] { "Region", "Spring", "Summer", "Winter" }, new[] { "Alpha Province", "10.5", "20.5", "30.5" },
+            new[] { "Beta", "11.5", "21.5", "31.5" }, new[] { "Gamma and Islands", "12.5", "22.5", "32.5" },
+            new[] { "Delta", "13.5", "23.5", "33.5" }, new[] { "Omega", "14.5", "24.5", "34.5" });
+        page.Add(Word("Quarterly shipments of manufactured goods by region of origin and destination", 45, 718, 360));
+        var table = Assert.Single(Tables(page));
+        Assert.Equal(new[] { "Region", "Spring", "Summer", "Winter" }, table.Cells[0]);
+        Assert.True(table.BoundingBox!.Y1 < 718);
+    }
+
+    [Fact]
+    public void ShortNamesWithValuesAreATable()
+    {
+        Assert.True(PdfTableReconstruct.HasDefinitionShape(new List<List<string>>
+        {
+            new() { "Name", "Value" }, new() { "alpha", "10" }, new() { "beta", "on" }, new() { "gamma", "*" },
+        }));
+        // A sentence in the value column is not a value.
+        Assert.False(PdfTableReconstruct.HasDefinitionShape(new List<List<string>>
+        {
+            new() { "Name", "Value" }, new() { "alpha", "10" }, new() { "beta", "this runs on" }, new() { "gamma", "3" },
+        }));
+    }
+
+    [Fact]
+    public void RuledBandsOnTheSameColumnsAreOneTable()
+    {
+        float[] x = { 60, 160, 260, 360 };
+        string[][] Band(int from) => Enumerable.Range(from, 3)
+            .Select(r => new[] { r == from ? $"Group{from}" : "", $"{r}1.5", $"{r}2.5", $"{r}3.5" }).ToArray();
+        var page = Rows(700, 14, x, new[] { new[] { "Name", "First", "Second", "Third" } }.Concat(Band(1)).ToArray());
+        page.AddRange(Rows(616, 14, x, Band(4)));
+        page.AddRange(Rows(616 - 42, 14, x, Band(7)[0]));
+        var table = Assert.Single(Tables(page, Rule(55, 400, 698), Rule(55, 400, 600)));
+        Assert.Equal(new[] { "Name", "First", "Second", "Third" }, table.Cells[0]);
+        Assert.Equal(table.Cells[0], table.Columns);
+        Assert.Equal(8, table.Cells.Count);
+        Assert.Contains(table.RetainedGrid!.Cells, cell => cell.Content == "Group1" && cell.RowSpan == 3);
+    }
+
+    [Fact]
+    public void TitledTablesBelowEachOtherAreSeparate()
+    {
+        float[] x = { 60, 160, 260, 360 };
+        string[][] Section(string a) => new[]
+        {
+            new[] { "Region", "Spring", "Summer", "Winter" }, new[] { $"Province {a}", "10.5", "20.5", "30.5" },
+            new[] { $"Beta{a}", "11.5", "21.5", "31.5" }, new[] { $"Gamma and Islands {a}", "12.5", "22.5", "32.5" }, new[] { $"Delta{a}", "13.5", "23.5", "33.5" },
+            new[] { $"Omega{a}", "14.5", "24.5", "34.5" },
+        };
+        var page = new List<SegmentData> { Word("Goods sent north", 60, 714) };
+        page.AddRange(Rows(700, 14, x, Section("n")));
+        page.Add(Word("Goods sent south", 60, 616));
+        page.AddRange(Rows(602, 14, x, Section("s")));
+        var tables = Tables(page);
+        Assert.Equal(new[] { "Goods sent north", "Goods sent south" }, tables.Select(t => t.Cells[0][0]));
+        Assert.All(tables, t => Assert.Equal(7, t.Cells.Count));
+    }
 }
