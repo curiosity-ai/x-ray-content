@@ -986,6 +986,23 @@ reasons is not a regression.
 
 Ported on the way: fifteen-digit rounding of numbers without a format (office-98), the 1904 date system (office-60).
 
+## Deliberate deviations from upstream: e-mail, PDF and archives (2026-12-22)
+
+- **Names in address lines.** `To`, `CC`, `BCC` and `Reply-To` read `Name <address>`, as `From` does. Upstream writes
+  the addresses only.
+- **Undeclared character sets are looked for.** An HTML part with no charset uses the one in its `<meta>`; other text and
+  raw header bytes are read as UTF-8, else in the message's charset, else as windows-1252. `us-ascii` over 8-bit bytes
+  counts as undeclared. Upstream reads undeclared bodies as its mail parser does.
+- **An MSG sender or recipient is never an Exchange directory path** when the file holds an SMTP address (0x5D01, 0x5D02,
+  0x39FE, the transport headers) or a name.
+- **A PDF that ran out of time says so** in a warning with the pages that are missing. Upstream has no such limit.
+- **Standard-14 metrics count as real widths** when the span merger decides on a space; upstream trusts `/Widths` only
+  and splits words of producers that place every glyph.
+- **Operating system files in an archive** (`__MACOSX/`, `._name`, `Thumbs.db`) are left out of the text as well as the
+  children. Upstream leaves them out of the children only.
+
+Not ported with `TableCoverage`: `carried_where_printed`, split numbers and formulas.
+
 ## Upstream sync, 2026-12-22
 
 `vendor/xberg/` was brought from `5717407b` (1.1.3) to `97c2defb` (2.0.0), 7,597 commits, as a snapshot. **Nothing has been ported from it
