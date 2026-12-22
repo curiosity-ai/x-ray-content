@@ -186,7 +186,8 @@ internal sealed partial class OxTextExtractor
         for (int i = 0; i < n; i++)
         {
             (float sx, float sy, _, float sfs) = snapshot[i];
-            if (sfs <= 0.0f)
+            // A turned run's Y does not say which line it is on.
+            if (sfs <= 0.0f || Spans[i].RotationDegrees != 0.0f)
             {
                 continue;
             }
@@ -205,7 +206,7 @@ internal sealed partial class OxTextExtractor
                     continue;
                 }
                 (float bx, float by, float bw, float bfs) = snapshot[j];
-                if (bfs <= sfs * 1.15f)
+                if (bfs < sfs * 1.15f)
                 {
                     continue;
                 }

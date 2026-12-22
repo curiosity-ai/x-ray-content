@@ -462,6 +462,7 @@ internal static class OxPageAssembler
             else groups.Add(new List<OxTextSpan> { span });
         }
 
+        var notes = OxNumericNotes.Of(spans);
         var text = new StringBuilder();
         for (int gi = 0; gi < groups.Count; gi++)
         {
@@ -473,12 +474,11 @@ internal static class OxPageAssembler
             float fontSize = 0.0f;
             foreach (var span in group) fontSize = MathF.Max(fontSize, span.FontSize);
             float spaceThreshold = fontSize * 0.5f;
-            float prevEndX = float.NegativeInfinity;
-            foreach (var span in group)
+            for (int i = 0; i < group.Count; i++)
             {
-                if (!float.IsInfinity(prevEndX) && span.Bbox.X - prevEndX > spaceThreshold) text.Append(' ');
-                text.Append(span.Text);
-                prevEndX = span.Bbox.X + span.Bbox.Width;
+                if (i > 0 && RebuiltWordGap(text, group[i - 1], group[i], i + 1 < group.Count ? group[i + 1] : null, spaceThreshold, notes))
+                    text.Append(' ');
+                text.Append(group[i].Text);
             }
             assembly.Lines.Add(new AssembledLine
             {
@@ -489,6 +489,33 @@ internal static class OxPageAssembler
         assembly.Text = text.ToString();
         return assembly;
     }
+
+    /// <summary>
+    /// Whether a seam of the rebuild separates two words (Rust `push_rebuild_seam`): by the right span's own size, as
+    /// the span assembler does, except that a script on its symbol and a CJK seam keep the line's wider test.
+    /// </summary>
+    private static bool RebuiltWordGap(
+        StringBuilder text, OxTextSpan previous, OxTextSpan span, OxTextSpan? following, float lineThreshold, OxNumericNotes notes)
+    {
+        if (notes.NeedsBoundary(previous, span, following)) return true;
+        float gap = span.Bbox.X - (previous.Bbox.X + previous.Bbox.Width);
+        bool isScript = span.FontSize < previous.FontSize * 0.8f
+            && (MathF.Abs(span.TextRise) >= 0.10f || MathF.Abs(span.Bbox.Y - previous.Bbox.Y) >= previous.FontSize * 0.1f);
+        if (isScript || IsCjkSeam(LastRune(previous.Text)) || IsCjkSeam(FirstRune(span.Text)))
+            return gap > lineThreshold;
+        // A space glyph on either side already marks the gap.
+        return !(text.Length > 0 && char.IsWhiteSpace(text[^1])) && !StartsWithWhitespace(span.Text)
+            && gap > span.FontSize * VisualWordGapRatio;
+    }
+
+    private static int FirstRune(string text) => System.Text.Rune.DecodeFromUtf16(text, out var rune, out _) == System.Buffers.OperationStatus.Done ? rune.Value : 0;
+
+    private static int LastRune(string text) => System.Text.Rune.DecodeLastFromUtf16(text, out var rune, out _) == System.Buffers.OperationStatus.Done ? rune.Value : 0;
+
+    /// <summary>Han, kana, Hangul, their punctuation and the fullwidth forms.</summary>
+    private static bool IsCjkSeam(int c) =>
+        c is >= 0x3000 and <= 0x30FF or >= 0x3400 and <= 0x4DBF or >= 0x4E00 and <= 0x9FFF or >= 0xAC00 and <= 0xD7AF
+            or >= 0xF900 and <= 0xFAFF or >= 0xFF00 and <= 0xFFEF or >= 0x20000 and <= 0x323AF;
 
     // ── Sparse two-column repair (reorder_sparse_two_column_page) ───────────────
     //
